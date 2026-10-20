@@ -3,17 +3,18 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
+    num::NonZeroUsize,
     ops::{Range, RangeInclusive},
     sync::Arc,
 };
 
-use bytes::Bytes;
-use engine_traits::GetObjectOptions;
+use engine_traits::ListObjectContent;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
-use kvengine::dfs::{Dfs, FileType};
+use kvengine::dfs::{Dfs, FileType, Options};
 use raft::eraftpb::Entry;
 use rfenginepb::{
     RaftEntrySegment, RaftEntrySegmentDataFile, RaftEntrySegmentRegionBlock, RaftGroupBackupMeta,
+    RegionExport,
 };
 use rfstore::store::raft_group_backup::format::{
     RAFT_ENTRY_SEGMENT_OBJECT_PREFIX, RaftEntrySegmentBlock, decode_segment,
@@ -23,16 +24,158 @@ use rfstore::store::raft_group_backup::format::{
 use super::{decode_error_source, segment_id_from_object_key, segment_trace::SegmentObjectTrace};
 use crate::{
     error::{Error, RaftGroupBackupError, Result},
-    metrics::NATIVE_BR_COMMITTED_LOG_SEGMENT_PHYSICAL_BYTES,
     restore_keyspace::ReportRestoreStepTrait,
 };
+
+const LIST_PAGE_SIZE: u32 = 1_000;
+
+/// One inclusive replay range per Region. Gaps between backup ranges are
+/// extremely rare; any exports in those gaps are retained.
+pub(super) struct ReplayRanges(BTreeMap<u64, RangeInclusive<u64>>);
+
+impl ReplayRanges {
+    pub fn new(intervals: impl IntoIterator<Item = (u64, RangeInclusive<u64>)>) -> Self {
+        let mut regions = BTreeMap::<u64, RangeInclusive<u64>>::new();
+        for (region_id, interval) in intervals {
+            regions
+                .entry(region_id)
+                .and_modify(|range| {
+                    *range = (*range.start()).min(*interval.start())
+                        ..=(*range.end()).max(*interval.end());
+                })
+                .or_insert(interval);
+        }
+        Self(regions)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Selects data files with any overlapping block, independently of export
+    /// order and duplicate coverage.
+    pub fn files<'a>(&'a self, segment: &'a RaftEntrySegment) -> impl Iterator<Item = u64> + 'a {
+        segment
+            .segment_data
+            .iter()
+            .flat_map(|data| data.data_files.iter())
+            .filter(|file| {
+                file.region_blocks
+                    .iter()
+                    .any(|block| self.overlap(block).is_some())
+            })
+            .map(|file| file.id)
+    }
+
+    fn overlap(&self, block: &RaftEntrySegmentRegionBlock) -> Option<RangeInclusive<u64>> {
+        let range = self.0.get(&block.region_id)?;
+        let start = (*range.start()).max(block.first_index);
+        let end = (*range.end()).min(block.last_index);
+        (start <= end).then_some(start..=end)
+    }
+}
+
+pub(super) fn replay_interval(region: &RegionExport) -> Option<(u64, RangeInclusive<u64>)> {
+    let state = region.get_state();
+    let index = state.get_initial_snapshot().index;
+    (index < state.exported_index).then(|| (region.region_id, index + 1..=state.exported_index))
+}
+
+/// Archive listing and segment metadata reads through one DFS backend.
+pub struct BackupStorage<'a> {
+    dfs: &'a dyn Dfs,
+}
+
+impl<'a> BackupStorage<'a> {
+    /// Borrows the DFS backend used by this archive.
+    pub fn new(dfs: &'a dyn Dfs) -> Self {
+        Self { dfs }
+    }
+
+    /// Streams decoded segment metadata with at most `concurrency` concurrent
+    /// DFS reads.
+    /// Panics if `concurrency` cannot be converted to a nonzero `usize`.
+    pub fn read_segment_metadata<C>(
+        &self,
+        concurrency: C,
+    ) -> impl Stream<Item = Result<RaftEntrySegment>> + Send + '_
+    where
+        C: TryInto<NonZeroUsize>,
+        C::Error: std::fmt::Debug,
+    {
+        let concurrency = concurrency
+            .try_into()
+            .expect("metadata concurrency must be a nonzero usize");
+        self.read_segment_metadata_with_size(concurrency)
+            .map_ok(|(segment, _)| segment)
+    }
+
+    pub(super) fn read_segment_metadata_with_size(
+        &self,
+        concurrency: NonZeroUsize,
+    ) -> impl Stream<Item = Result<(RaftEntrySegment, u64)>> + Send + '_ {
+        self.list_segment_objects()
+            .map_ok(move |object| async move {
+                let segment_id = segment_id_from_object_key(&object.key)?;
+                let size = object.size;
+                let data = self
+                    .dfs
+                    .read_file(
+                        segment_id,
+                        Options::default().with_type(FileType::RaftLogSegment),
+                    )
+                    .await?;
+                let segment = decode_segment_metadata(&data, segment_id)?;
+                Ok((segment, size))
+            })
+            .try_buffer_unordered(concurrency.get())
+    }
+
+    pub(super) fn list_segment_objects(
+        &self,
+    ) -> impl Stream<Item = Result<ListObjectContent>> + Send + '_ {
+        let suffix = format!(".{}", FileType::RaftLogSegment.suffix());
+        self.list_objects(RAFT_ENTRY_SEGMENT_OBJECT_PREFIX)
+            .try_filter(move |object| futures::future::ready(object.key.ends_with(&suffix)))
+    }
+
+    pub(super) fn list_objects<'s>(
+        &'s self,
+        prefix: &'s str,
+    ) -> impl Stream<Item = Result<ListObjectContent>> + Send + 's {
+        stream::try_unfold(Some(String::new()), move |cursor| async move {
+            let Some(cursor) = cursor else {
+                return Ok::<_, Error>(None);
+            };
+            let (objects, _, next) = self
+                .dfs
+                .list(&cursor, Some(prefix), Some(LIST_PAGE_SIZE))
+                .await?;
+            Ok(Some((
+                stream::iter(objects.into_iter().map(Ok::<_, Error>)),
+                next,
+            )))
+        })
+        .try_flatten()
+    }
+}
+
+fn decode_segment_metadata(data: &[u8], segment_id: u64) -> Result<RaftEntrySegment> {
+    decode_segment(data).map_err(|source| {
+        RaftGroupBackupError::Decode {
+            context: format!("segment {segment_id}"),
+            source: decode_error_source(source),
+        }
+        .into()
+    })
+}
 
 /// Segment source and Region selection shared by listing and file downloads.
 /// The caller owns download futures and controls admission to replay.
 pub struct SegmentDownloader {
     dfs: Arc<dyn Dfs>,
     cluster_id: u64,
-    region_logs: BTreeMap<u64, RangeInclusive<u64>>,
+    region_logs: ReplayRanges,
     reporter: Arc<dyn ReportRestoreStepTrait>,
 }
 
@@ -100,59 +243,41 @@ impl SegmentDownloader {
         meta: &RaftGroupBackupMeta,
         reporter: Arc<dyn ReportRestoreStepTrait>,
     ) -> Self {
-        let region_logs = meta
-            .regions
-            .iter()
-            .filter_map(|region| {
-                let state = region.get_state();
-                let index = state.get_initial_snapshot().index;
-                (index < state.exported_index)
-                    .then(|| (region.region_id, index + 1..=state.exported_index))
-            })
-            .collect();
         Self {
             dfs,
             cluster_id: meta.cluster_id,
-            region_logs,
+            region_logs: ReplayRanges::new(meta.regions.iter().filter_map(replay_interval)),
             reporter,
         }
     }
 
-    /// Lists all segment metadata keys. Region selection uses their Raft index
+    /// Lists all segment IDs. Region selection uses their Raft index
     /// ranges, independently of publication order. Complete snapshots skip
     /// listing.
-    pub async fn list_segments(&self) -> Result<Vec<(u64, String)>> {
-        if self.region_logs.is_empty() {
+    pub async fn list_segments(&self) -> Result<Vec<u64>> {
+        if self.region_logs.0.is_empty() {
             return Ok(Vec::new());
         }
-        let mut start_after = String::new();
-        let mut selected = Vec::new();
-        loop {
-            let (objects, _, next) = self
-                .dfs
-                .list(&start_after, Some(RAFT_ENTRY_SEGMENT_OBJECT_PREFIX), None)
-                .await?;
-            for object in objects {
-                selected.push((segment_id_from_object_key(&object.key)?, object.key));
-            }
-            let Some(next) = next else {
-                return Ok(selected);
-            };
-            start_after = next;
-        }
+        let storage = BackupStorage::new(self.dfs.as_ref());
+        storage
+            .list_segment_objects()
+            .and_then(|object| futures::future::ready(segment_id_from_object_key(&object.key)))
+            .try_collect()
+            .await
     }
 
     /// Selects blocks by Raft index and yields lazy range-download futures.
     /// The caller controls data download admission.
     pub fn read_files<'a>(
         &'a self,
-        objects: Vec<(u64, String)>,
+        segment_ids: Vec<u64>,
         metadata_concurrency: usize,
     ) -> impl Stream<Item = Result<impl Future<Output = Result<ReplayBatch>> + Send + 'a>> + Send + 'a
     {
-        self.reporter.start_replay_segments(objects.len() as u64);
-        let segments = stream::iter(objects)
-            .map(|object| self.read_segment(object))
+        self.reporter
+            .start_replay_segments(segment_ids.len() as u64);
+        let segments = stream::iter(segment_ids)
+            .map(|segment_id| self.read_segment(segment_id))
             .buffered(metadata_concurrency.max(1));
         let files = segments
             .map(move |segment| {
@@ -166,39 +291,30 @@ impl SegmentDownloader {
         // blocks beyond such a hole instead of collecting and sorting metadata.
         let orders = self
             .region_logs
+            .0
             .iter()
             .map(|(&id, range)| (id, RegionReadOrder::new(range.start() - 1)))
             .collect();
-        order_files(files, orders).map_ok(move |file| async move {
-            Ok(split_data_file(
-                self.read_data_file(file).await?,
-                self.cluster_id,
-            ))
-        })
+        order_files(files, orders).map_ok(move |file| self.read_data_file(file))
     }
 
     /// Reads metadata without selecting Regions or starting data-file
     /// downloads.
-    async fn read_segment(&self, (segment_id, key): (u64, String)) -> Result<DownloadedSegment> {
+    async fn read_segment(&self, segment_id: u64) -> Result<DownloadedSegment> {
         let trace = Arc::new(SegmentObjectTrace::segment(
             self.cluster_id,
             segment_id,
-            &key,
             self.reporter.clone(),
         ));
-        let data = self.read_object(key, GetObjectOptions::default()).await?;
+        let data = self
+            .dfs
+            .read_file(
+                segment_id,
+                Options::default().with_type(FileType::RaftLogSegment),
+            )
+            .await?;
         trace.download_finished(data.len());
-        let segment = decode_segment(&data).map_err(|source| RaftGroupBackupError::Decode {
-            context: format!("segment {segment_id}"),
-            source: decode_error_source(source),
-        })?;
-        if segment.cluster_id != self.cluster_id {
-            return Err(RaftGroupBackupError::InvalidArchive(format!(
-                "segment {segment_id} belongs to cluster {}, expected {}",
-                segment.cluster_id, self.cluster_id,
-            ))
-            .into());
-        }
+        let segment = decode_segment_metadata(&data, segment_id)?;
         Ok(DownloadedSegment {
             metadata: segment,
             trace,
@@ -216,14 +332,9 @@ impl SegmentDownloader {
             .flat_map(|data| data.data_files.into_vec())
         {
             for block in file.region_blocks.into_vec() {
-                let Some(target) = self.region_logs.get(&block.region_id) else {
+                let Some(log_range) = self.region_logs.overlap(&block) else {
                     continue;
                 };
-                if block.first_index > *target.end() || block.last_index < *target.start() {
-                    continue;
-                }
-                let log_range =
-                    block.first_index.max(*target.start())..=block.last_index.min(*target.end());
                 let start = block.compressed_offset;
                 let end = start.checked_add(block.compressed_length).ok_or_else(|| {
                     RaftGroupBackupError::InvalidArchive(format!(
@@ -246,37 +357,30 @@ impl SegmentDownloader {
         Ok(selected)
     }
 
-    async fn read_data_file(&self, read: FileRead) -> Result<DownloadedFile> {
-        let key = self
-            .dfs
-            .file_key(read.file.id, FileType::RaftLogSegmentData);
-        let trace = SegmentObjectTrace::data_file(&read.trace, &read.file, &key);
+    async fn read_data_file(&self, read: FileRead) -> Result<ReplayBatch> {
+        let trace = SegmentObjectTrace::data_file(&read.trace, &read.file);
         let data = self
-            .read_object(
-                key,
-                GetObjectOptions {
-                    start_off: Some(read.range.start),
-                    end_off: Some(read.range.end),
-                },
+            .dfs
+            .read_file(
+                read.file.id,
+                Options::default()
+                    .with_type(FileType::RaftLogSegmentData)
+                    .with_start_off(read.range.start)
+                    .with_end_off(read.range.end),
             )
             .await?;
-        let expected_length = read.range.end - read.range.start;
-        if data.len() as u64 != expected_length {
-            return Err(RaftGroupBackupError::InvalidArchive(format!(
-                "segment data file {} range length mismatch: expected {expected_length}, got {}",
-                read.file.id,
-                data.len(),
-            ))
-            .into());
-        }
         trace.download_finished(data.len());
-        Ok(DownloadedFile { read, data, trace })
-    }
-
-    async fn read_object(&self, key: String, opts: GetObjectOptions) -> Result<Bytes> {
-        let data = self.dfs.get_object(key.clone(), key, opts).await?;
-        NATIVE_BR_COMMITTED_LOG_SEGMENT_PHYSICAL_BYTES.observe(data.len() as f64);
-        Ok(data)
+        let blocks = segment_data_file_blocks(
+            data,
+            &read.file,
+            read.range.start,
+            &BTreeSet::from([read.block().region_id]),
+        )
+        .map_err(|source| RaftGroupBackupError::Decode {
+            context: format!("segment data file {}", read.file.id),
+            source: decode_error_source(source),
+        })?;
+        Ok(ReplayBatch::new(blocks, trace, read.trace))
     }
 }
 
@@ -407,28 +511,131 @@ fn order_files<'a>(
     }
 }
 
-/// Compressed bytes retain their selection until decoding on the consumer.
-struct DownloadedFile {
-    read: FileRead,
-    data: Bytes,
-    trace: SegmentObjectTrace,
+#[cfg(test)]
+pub(super) mod test_util {
+    use std::ops::RangeInclusive;
+
+    use bytes::Bytes;
+    use kvengine::dfs::{Dfs, FileType, Options};
+    use protobuf::Message;
+    use rfenginepb::{
+        RaftEntrySegment, RaftEntrySegmentData, RaftEntrySegmentDataFile,
+        RaftEntrySegmentRegionBlock,
+    };
+
+    pub fn segment(id: u64, files: &[(u64, u64, RangeInclusive<u64>)]) -> RaftEntrySegment {
+        let mut segment = RaftEntrySegment::default();
+        segment.version = 1;
+        segment.segment_id = id;
+        segment.cluster_id = 7;
+        let mut data = RaftEntrySegmentData::default();
+        for (file_id, region_id, range) in files {
+            data.data_files.push(RaftEntrySegmentDataFile {
+                id: *file_id,
+                region_blocks: vec![RaftEntrySegmentRegionBlock {
+                    region_id: *region_id,
+                    first_index: *range.start(),
+                    last_index: *range.end(),
+                    ..Default::default()
+                }]
+                .into(),
+                ..Default::default()
+            });
+        }
+        segment.segment_data.push(data);
+        segment
+    }
+
+    pub fn encoded_segment(mut segment: RaftEntrySegment) -> Bytes {
+        segment.checksum = 0;
+        segment.checksum = crc32c::crc32c(&segment.write_to_bytes().unwrap());
+        segment.write_to_bytes().unwrap().into()
+    }
+
+    pub async fn put_object(dfs: &dyn Dfs, key: String, data: Bytes) -> u64 {
+        let size = data.len() as u64;
+        dfs.put_object(key.clone(), data, key).await.unwrap();
+        size
+    }
+
+    pub async fn put_segment(dfs: &dyn Dfs, metadata: RaftEntrySegment) -> u64 {
+        let id = metadata.segment_id;
+        let data = encoded_segment(metadata);
+        let size = data.len() as u64;
+        dfs.create(
+            id,
+            data,
+            Options::default().with_type(FileType::RaftLogSegment),
+        )
+        .await
+        .unwrap();
+        size
+    }
 }
 
-fn split_data_file(download: DownloadedFile, cluster_id: u64) -> ReplayBatch {
-    let FileRead {
-        file,
-        range,
-        trace: segment_trace,
-        ..
-    } = download.read;
-    let region_ids = file
-        .region_blocks
-        .iter()
-        .map(|block| block.region_id)
-        .collect::<BTreeSet<_>>();
-    let blocks = segment_data_file_blocks(download.data, &file, range.start, &region_ids, cluster_id)
-            // Selection retains exactly one block, checks its offset addition,
-            // and verifies that the download has exactly that block's length.
-            .expect("selected block must fit its validated range download");
-    ReplayBatch::new(blocks, download.trace, segment_trace)
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use bytes::Bytes;
+    use kvengine::dfs::{FileType::RaftLogSegment, new_dfs_from_config};
+    use test_cloud_server::oss::prepare_dfs;
+
+    use super::{
+        test_util::{put_object, put_segment, segment},
+        *,
+    };
+
+    #[test]
+    fn test_metadata_source_reads_each_segment_once_and_skips_other_objects() {
+        let (_path, oss, config) = prepare_dfs("reference-metadata");
+        let dfs = new_dfs_from_config(config);
+        dfs.get_runtime().block_on(async {
+            let dfs = dfs.as_ref();
+            let metadata_bytes = put_segment(dfs, segment(1, &[(101, 1, 11..=15)])).await
+                + put_segment(dfs, segment(2, &[(102, 1, 16..=20)])).await;
+            let key = format!("{}/raft_log/segments/ignored.tmp", dfs.get_prefix());
+            put_object(dfs, key, Bytes::from_static(b"ignored")).await;
+
+            let storage = BackupStorage::new(dfs);
+            let segment_ids = storage
+                .read_segment_metadata(2)
+                .map_ok(|metadata| metadata.segment_id)
+                .try_collect::<HashSet<_>>()
+                .await
+                .unwrap();
+
+            assert_eq!(segment_ids, HashSet::from([1, 2]));
+            assert_eq!(
+                oss.read_bytes_stats_for_path("/raft_log/segments/") as u64,
+                metadata_bytes
+            );
+            assert_eq!(oss.read_bytes_stats_for_path("/raft_log/segment_data/"), 0);
+        });
+    }
+
+    #[test]
+    fn test_metadata_source_propagates_corruption() {
+        let (_path, _oss, config) = prepare_dfs("invalid-reference-metadata");
+        let dfs = new_dfs_from_config(config);
+        dfs.get_runtime().block_on(async {
+            let dfs = dfs.as_ref();
+            let storage = BackupStorage::new(dfs);
+            dfs.create(
+                1,
+                Bytes::from_static(b"corrupt metadata"),
+                Options::default().with_type(RaftLogSegment),
+            )
+            .await
+            .unwrap();
+
+            let error = storage
+                .read_segment_metadata(NonZeroUsize::MIN)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap_err();
+
+            assert!(error.to_string().contains("segment 1"), "{error}");
+        });
+    }
 }

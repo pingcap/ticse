@@ -527,7 +527,8 @@ requirements for the replay/restore boundary:
 - Cluster identity validation belongs exclusively to the top-level API. Replay
   tasks and snapshot wire representations carry operational state, without
   cluster/keyspace identity fields added solely for validation. Restore policy
-  receives any required source identity through trusted runtime context.
+  receives any required source identity through trusted runtime context. Segment
+  readers and object addressing are independent of stored cluster IDs.
 - Replay engine configuration requires separate validation; keep it independent
   of the established restore engine configuration.
 
@@ -570,12 +571,21 @@ loads the materialized snapshots into the keyspace pipeline
   ranges are redundant and can be discarded before data download. Selection owns
   target filtering; ordering owns continuity. Unresolved deferred blocks fail at
   metadata EOF; the restore adapter checks final coverage.
-- `SegmentDownloader` owns archive addressing independently of Session execution.
-  Range requests read only selected compressed blocks. The driver bounds concurrent
-  downloads and replay batches; this count limit does not bound metadata or total
-  process memory. Batches retain their bytes through apply and flush. Complete
-  snapshots require no archive reads. Apply resolves table and transaction-file
-  references.
+- `SegmentDownloader` selects Regions independently of Session execution. DFS
+  owns file addressing; range requests read only selected compressed blocks.
+  The driver bounds concurrent downloads and replay batches; this count limit
+  does not bound metadata or total process memory. Batches retain their bytes
+  through apply and flush. Complete snapshots require no archive reads. Apply
+  resolves table and transaction-file references.
+- [Reference collection](src/raft_group_backup/stats.rs) keeps one inclusive replay
+  envelope per Region across the backup set. It conservatively retains exports
+  between disjoint intervals; rare holes justify this precision tradeoff and
+  keep selection simple and independent of the replay path.
+  Snapshots sharing a Region, epoch and index may name different physical files,
+  so that identity only deduplicates statistics. Restore owns continuity and
+  content validation separately from reference inventory. Keep reference evaluation
+  independent of statistics and DFS scheduling: callers need to choose metadata
+  sources and execution policy independently.
 - Manifest construction validates only that selected Region states form one
   exact, gap-free keyspace tree. It must not read segments or add per-Region
   content preflight checks unless a concrete end-to-end failure can violate the

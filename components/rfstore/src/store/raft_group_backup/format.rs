@@ -103,7 +103,6 @@ pub struct RaftEntrySegmentBlock {
     file_id: u64,
     first_index: u64,
     last_index: u64,
-    cluster_id: u64,
     compression_type: u32,
     data: Bytes,
 }
@@ -118,7 +117,6 @@ impl RaftEntrySegmentBlock {
             })?;
         if segment.entries.first().map(|entry| entry.index) != Some(self.first_index)
             || segment.entries.last().map(|entry| entry.index) != Some(self.last_index)
-            || segment.cluster_id != self.cluster_id
             || segment
                 .entries
                 .iter()
@@ -147,7 +145,6 @@ pub fn segment_data_file_blocks(
     file: &RaftEntrySegmentDataFile,
     range_start: u64,
     region_ids: &BTreeSet<u64>,
-    cluster_id: u64,
 ) -> Result<Vec<RaftEntrySegmentBlock>> {
     let mut selected_blocks = file
         .region_blocks
@@ -185,7 +182,6 @@ pub fn segment_data_file_blocks(
             file_id: file.id,
             first_index: block.first_index,
             last_index: block.last_index,
-            cluster_id,
             compression_type: file.compression_type,
             data: data.slice(relative_start as usize..relative_end as usize),
         });
@@ -226,9 +222,8 @@ pub(super) fn decode_blocks(
     file: &RaftEntrySegmentDataFile,
     start: u64,
     regions: &BTreeSet<u64>,
-    cluster: u64,
 ) -> Result<Vec<(u64, Vec<Entry>)>> {
-    segment_data_file_blocks(data, file, start, regions, cluster)?
+    segment_data_file_blocks(data, file, start, regions)?
         .into_iter()
         .map(|block| Ok((block.region_id, block.decode()?)))
         .collect()
@@ -310,13 +305,12 @@ mod tests {
                     &file,
                     range.start,
                     &requested,
-                    907
                 )
                 .unwrap(),
                 expected
             );
             assert_eq!(
-                decode_blocks(data.clone(), &file, 0, &BTreeSet::from([999]), 907).unwrap(),
+                decode_blocks(data.clone(), &file, 0, &BTreeSet::from([999])).unwrap(),
                 Vec::new()
             );
         }
@@ -349,7 +343,7 @@ mod tests {
             ..Default::default()
         });
         let requested = BTreeSet::from([211]);
-        let mut blocks = segment_data_file_blocks(data.clone(), &file, 0, &requested, 907).unwrap();
+        let mut blocks = segment_data_file_blocks(data.clone(), &file, 0, &requested).unwrap();
         assert_eq!(blocks.len(), 1);
         let block = blocks.pop().unwrap();
         // Queued blocks must share the download rather than copy its allocation.
@@ -369,11 +363,10 @@ mod tests {
         segment.version = 2;
         decode_segment(&checked_bytes(&mut segment)).unwrap_err();
 
-        decode_blocks(data.clone(), &file, 0, &requested, 908).unwrap_err();
         for (download, start) in [(data.slice(1..), 1), (data.slice(..data.len() - 1), 0)] {
-            decode_blocks(download, &file, start, &requested, 907).unwrap_err();
+            decode_blocks(download, &file, start, &requested).unwrap_err();
         }
         file.region_blocks[0].region_id = 307;
-        decode_blocks(data, &file, 0, &BTreeSet::from([307]), 907).unwrap_err();
+        decode_blocks(data, &file, 0, &BTreeSet::from([307])).unwrap_err();
     }
 }

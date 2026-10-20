@@ -196,8 +196,8 @@ fn replay_backup(
         );
         session.load(backup_meta.regions.to_vec())?;
         session.next_completed().await?;
-        let objects = downloader.list_segments().await?;
-        let files = downloader.read_files(objects, file_concurrency);
+        let segment_ids = downloader.list_segments().await?;
+        let files = downloader.read_files(segment_ids, file_concurrency);
         drive_replay(files, &mut session, file_concurrency).await?;
         for progress in session.regions() {
             let state = progress.export.get_state();
@@ -355,19 +355,14 @@ mod tests {
     }
 
     fn compressed_replay_batch(data: Bytes, file: RaftEntrySegmentDataFile) -> ReplayBatch {
-        let trace = Arc::new(SegmentObjectTrace::segment(
-            0,
-            0,
-            "test segment",
-            Arc::new(TestReporter),
-        ));
-        let file_trace = SegmentObjectTrace::data_file(&trace, &file, "test file");
+        let trace = Arc::new(SegmentObjectTrace::segment(0, 0, Arc::new(TestReporter)));
+        let file_trace = SegmentObjectTrace::data_file(&trace, &file);
         let region_ids = file
             .region_blocks
             .iter()
             .map(|block| block.region_id)
             .collect();
-        let blocks = segment_data_file_blocks(data, &file, 0, &region_ids, 0).unwrap();
+        let blocks = segment_data_file_blocks(data, &file, 0, &region_ids).unwrap();
         ReplayBatch::new(blocks, file_trace, trace)
     }
 
@@ -554,7 +549,7 @@ mod tests {
         entries: Vec<RaftEntryRecord>,
         upload_data: bool,
     ) {
-        use kvengine::dfs::FileType;
+        use kvengine::dfs::{FileType, Options};
 
         let keyspaces = snapshots
             .iter()
@@ -579,11 +574,14 @@ mod tests {
         for (offset, (keyspace, entries)) in groups.into_iter().enumerate() {
             let (data, mut file) = encoded_data_file(1, entries);
             file.id = 100_000 + id * 10 + offset as u64;
-            let object = env.dfs.file_key(file.id, FileType::RaftLogSegmentData);
             if upload_data {
                 env.dfs
                     .get_runtime()
-                    .block_on(env.dfs.put_object(object.clone(), data, object))
+                    .block_on(env.dfs.create(
+                        file.id,
+                        data,
+                        Options::default().with_type(FileType::RaftLogSegmentData),
+                    ))
                     .unwrap();
             }
             let mut group = RaftEntrySegmentData::default();
@@ -591,13 +589,13 @@ mod tests {
             group.data_files.push(file);
             metadata.segment_data.push(group);
         }
-        let object = env.dfs.file_key(id, FileType::RaftLogSegment);
         env.dfs
             .get_runtime()
-            .block_on(
-                env.dfs
-                    .put_object(object.clone(), encoded_segment(metadata), object),
-            )
+            .block_on(env.dfs.create(
+                id,
+                encoded_segment(metadata),
+                Options::default().with_type(FileType::RaftLogSegment),
+            ))
             .unwrap();
     }
 
@@ -706,21 +704,21 @@ mod tests {
         }
 
         env.dfs.get_runtime().block_on(async {
-            use kvengine::dfs::FileType;
+            use kvengine::dfs::{FileType, Options};
 
             // A later metadata error must not delay the first contiguous input.
-            let invalid = "streaming-probe.invalid".to_owned();
+            let invalid_id = 4001;
             env.dfs
-                .put_object(invalid.clone(), Bytes::from_static(b"bad"), invalid.clone())
+                .create(
+                    invalid_id,
+                    Bytes::from_static(b"bad"),
+                    Options::default().with_type(FileType::RaftLogSegment),
+                )
                 .await
                 .unwrap();
             let downloader =
                 SegmentDownloader::new(env.dfs.clone(), &input, Arc::new(TestReporter));
-            let objects = vec![
-                (1001, env.dfs.file_key(1001, FileType::RaftLogSegment)),
-                (3001, invalid),
-            ];
-            let files = downloader.read_files(objects, 1);
+            let files = downloader.read_files(vec![1001, invalid_id], 1);
             futures::pin_mut!(files);
             let first = files.try_next().await.unwrap().unwrap();
             let batch = first.await.unwrap();
@@ -732,8 +730,7 @@ mod tests {
             ));
 
             // A deferred block whose prefix never arrives must fail at EOF.
-            let objects = vec![(450, env.dfs.file_key(450, FileType::RaftLogSegment))];
-            let files = downloader.read_files(objects, 1);
+            let files = downloader.read_files(vec![450], 1);
             futures::pin_mut!(files);
             let error = files.try_next().await.err().unwrap();
             assert!(matches!(

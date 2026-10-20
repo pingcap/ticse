@@ -6,7 +6,10 @@ use rfenginepb::RaftEntrySegmentDataFile;
 use slog_global::info;
 use tikv_util::time::Instant;
 
-use crate::restore_keyspace::ReportRestoreStepTrait;
+use crate::{
+    metrics::NATIVE_BR_COMMITTED_LOG_SEGMENT_PHYSICAL_BYTES,
+    restore_keyspace::ReportRestoreStepTrait,
+};
 
 /// Traces an object's lifetime. Releasing a segment's last reference advances
 /// the reporter's progress; replay errors are handled by the caller.
@@ -23,15 +26,13 @@ impl SegmentObjectTrace {
     pub fn segment(
         cluster_id: u64,
         segment_id: u64,
-        key: &str,
         reporter: Arc<dyn ReportRestoreStepTrait>,
     ) -> Self {
         let span_id = rand::random::<u64>();
         info!("committed-log segment download started";
             "span_id" => format_args!("s{span_id:016x}"),
             "cluster_id" => cluster_id,
-            "segment_id" => segment_id,
-            "object_key" => key);
+            "segment_id" => segment_id);
         Self {
             span_id,
             segment_id,
@@ -42,13 +43,12 @@ impl SegmentObjectTrace {
     }
 
     /// Starts a data-file download in the segment's span namespace.
-    pub fn data_file(segment: &Self, file: &RaftEntrySegmentDataFile, key: &str) -> Self {
+    pub fn data_file(segment: &Self, file: &RaftEntrySegmentDataFile) -> Self {
         info!("committed-log data file download started";
             "span_id" => format_args!("s{:016x}", segment.span_id),
             "segment_id" => segment.segment_id,
             "data_file_id" => file.id,
-            "data_file" => ?file,
-            "object_key" => key);
+            "data_file" => ?file);
         Self {
             span_id: segment.span_id,
             segment_id: segment.segment_id,
@@ -60,6 +60,7 @@ impl SegmentObjectTrace {
 
     /// Records download completion before decoding or replay.
     pub fn download_finished(&self, bytes: usize) {
+        NATIVE_BR_COMMITTED_LOG_SEGMENT_PHYSICAL_BYTES.observe(bytes as f64);
         info!("committed-log object download finished";
             "span_id" => format_args!("s{:016x}", self.span_id),
             "segment_id" => self.segment_id,

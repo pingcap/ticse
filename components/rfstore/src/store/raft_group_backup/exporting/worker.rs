@@ -627,7 +627,7 @@ mod tests {
                         .map(|block| block.region_id)
                         .collect();
                     let data = read_object(dfs, file.id, FileType::RaftLogSegmentData).await;
-                    for (region, history) in decode_blocks(data, &file, 0, &regions, 907).unwrap() {
+                    for (region, history) in decode_blocks(data, &file, 0, &regions).unwrap() {
                         entries
                             .entry((keyspace.keyspace_id, region))
                             .or_insert_with(Vec::new)
