@@ -17,7 +17,7 @@ use kvengine::{
     ia::util::IaConfig,
     metrics::{
         ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC,
-        ENGINE_STORAGE_CLASS_TRANSITION_COUNTER,
+        ENGINE_STORAGE_CLASS_TRANSITION_COUNTER, ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER,
     },
     table::blobtable::builder::BlobTableBuildOptions,
 };
@@ -1022,6 +1022,11 @@ pub(crate) async fn verify_cluster(
         TXN_FILE_LOCK_REJECT_IN_NORMAL_PATH_COUNTER.get(),
         0,
         "unexpected txn-file lock rejects on normal path"
+    );
+    assert_eq!(
+        ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER.get(),
+        0,
+        "unexpected EXTRA_CF entry in txn-file conflict scan"
     );
 
     // Check statistics.

@@ -16,7 +16,7 @@ use std::{
     iter::Iterator,
     ops::Deref,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex},
     thread,
     time::Duration,
     vec,
@@ -35,10 +35,12 @@ pub use crate::test_engine::*;
 use crate::{
     shard::ShardDataBuilder,
     table::{
-        BIT_DELETE, BoundedDataSet, ChecksumType, DataBound, InnerKey, OP_PUT,
+        BIT_DELETE, BoundedDataSet, ChecksumType, DataBound, InnerKey, OP_PUT, PessimisticAction,
+        TXN_FILE_FORMAT_V2, TxnChunk, TxnChunkBuilder, TxnFile,
         file::{File, InMemFile},
         memtable::{CfTable, MemTableImplementation},
         sstable::{BlockCache, L0Builder, L0Table, SsTable},
+        txn_file::{TxnCtx, TxnFileId},
     },
     tests::test_txn_file::{build_txn_chunk, make_lock_prefix, make_txn_file_refs},
     *,
@@ -883,6 +885,28 @@ fn test_iterator_range_clamped_to_snapshot_bounds() {
         iter.next();
     }
     assert_eq!(keys, vec![key2, key3]);
+}
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+fn test_iterator_range_preserves_x_prefixed_inner_bound(#[case] crossbeam: bool) {
+    let (engine, applier_tx) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
+            opts.enable_crossbeam_memtable = crossbeam;
+        });
+    let row = engine.key_builder.gen_row_outer_key(1, 1);
+    let outer = |key: &[u8]| Bytes::from([&row[..4], key].concat());
+    let mut wb = WriteBatch::new(1);
+    wb.put(WRITE_CF, &row, b"value", 0, &[], 1);
+    write_data(wb, &applier_tx);
+
+    let shard = engine.get_shard(1).unwrap();
+    let snap = SnapAccess::new(&shard);
+    let mut iter = snap.new_iterator(WRITE_CF, false, false, Some(u64::MAX), true);
+    // The t-prefixed row is below xabc0; stripping xabc would admit it.
+    iter.set_range(outer(b"xabc0"), outer(b"z"));
+    assert!(!iter.valid());
 }
 
 #[test]
@@ -3071,6 +3095,305 @@ async fn new_table(
     saved_vals: &mut Vec<Rc<Vec<u8>>>,
 ) -> SsTable {
     new_table_ext(engine, id, begin, end, move |_| version, del, saved_vals).await
+}
+
+fn txn_file_extra_cf_fixture(engine: &TestEngine, bounds: std::ops::Range<usize>) -> TxnFile {
+    let chunk_id = 8001;
+    build_txn_chunk(engine, 10, 14, chunk_id, |_| OP_PUT, None);
+    engine
+        .txn_chunk_mgr
+        .prepare(chunk_id, EncryptionState::Disabled, IoType::Other)
+        .unwrap();
+    let kb = engine.key_builder();
+    let lower = kb.i_to_inner_key(bounds.start);
+    let upper = kb.i_to_inner_key(bounds.end);
+    let ctx = TxnCtx::new(
+        vec![].into(),
+        make_lock_prefix(kb.i_to_outer_key(10), 15).into(),
+        15,
+        lower.as_ref(),
+        upper.as_ref(),
+    );
+    TxnFile::new(
+        TxnFileId::new(1, 1, 15),
+        vec![engine.txn_chunk_mgr.get(chunk_id).unwrap()],
+        ctx,
+    )
+    .unwrap()
+}
+
+#[rstest]
+#[case::current_memtable(false, false)]
+#[case::flushed_l0(true, false)]
+#[case::stable_level(true, true)]
+fn test_txn_file_extra_cf_greatest_key_sources(#[case] flush: bool, #[case] stable: bool) {
+    ::test_util::init_log_for_test();
+    let (engine, tx) = new_test_engine_api_v2();
+    let txn_file = txn_file_extra_cf_fixture(&engine, 10..14);
+    let kb = engine.key_builder();
+    let key = kb.i_to_outer_key(13);
+    let status_key = encode_extra_txn_status_key(&key, 10);
+    let mut wb = WriteBatch::new(1);
+    wb.put(
+        EXTRA_CF,
+        &status_key,
+        &[0],
+        0,
+        &UserMeta::new(10, 20).to_array(),
+        20,
+    );
+    // An out-of-range WRITE_CF cursor must not bypass the fallback.
+    wb.put(
+        WRITE_CF,
+        &kb.i_to_outer_key(20),
+        b"v",
+        0,
+        &UserMeta::new(11, 21).to_array(),
+        21,
+    );
+    write_data(wb, &tx);
+    if flush {
+        switch_mem_table(&tx);
+        assert!(try_wait(
+            || engine.get_shard_stat(1).mem_table_count == 1,
+            10
+        ));
+        assert!(!engine.get_shard(1).unwrap().get_data().l0_tbls.is_empty());
+    }
+    if stable {
+        let shard = engine.get_shard(1).unwrap();
+        let table = new_extra_cf_table(&engine, 8002, &kb.i_to_inner_key(13).as_ref(), &[(10, 20)]);
+        let mut cf = ShardCfBuilder::new(EXTRA_CF);
+        cf.add_table(table, 1);
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_l0_tbls(vec![]);
+        builder.set_cfs([ShardCf::new(WRITE_CF), ShardCf::new(LOCK_CF), cf.build()]);
+        shard.set_data(builder.build());
+    }
+
+    let snap = engine.get_snap_access(1).unwrap();
+    let (conflict_key, meta) = snap.get_txn_file_conflict_write(&txn_file).unwrap();
+    assert_eq!(conflict_key, key);
+    assert_eq!((meta.start_ts, meta.commit_ts), (10, 20));
+}
+
+#[rstest]
+#[case::older_commit(vec![(10, 14)], None)]
+#[case::equal_commit(vec![(10, 15)], None)]
+#[case::rollback(vec![(30, 0)], None)]
+#[case::multiple_statuses(vec![(30, 0), (12, 14), (10, 20)], Some((10, 20)))]
+fn test_txn_file_extra_cf_status_semantics(
+    #[case] records: Vec<(u64, u64)>,
+    #[case] expected: Option<(u64, u64)>,
+) {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_api_v2();
+    let txn_file = txn_file_extra_cf_fixture(&engine, 10..14);
+    let shard = engine.get_shard(1).unwrap();
+    let key = engine.key_builder().i_to_inner_key(13);
+    for (start_ts, commit_ts) in records {
+        put_extra_cf_memtable_record(
+            &shard.get_writable_mem_table(),
+            &key.as_ref(),
+            start_ts,
+            commit_ts,
+        );
+    }
+
+    let snap = shard.new_snap_access();
+    let actual = snap
+        .get_txn_file_conflict_write(&txn_file)
+        .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts));
+    assert_eq!(
+        actual,
+        expected.map(|(start_ts, commit_ts)| (
+            engine.key_builder().i_to_outer_key(13),
+            start_ts,
+            commit_ts,
+        ))
+    );
+}
+
+static TXN_FILE_EXTRA_CF_METRIC_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[rstest]
+#[case::same_memtable(false)]
+#[case::over_persisted_status(true)]
+fn test_txn_file_extra_cf_tombstone_hides_old_status(
+    #[case] persisted: bool,
+    #[values(false, true)] later_status: bool,
+) {
+    ::test_util::init_log_for_test();
+    let (engine, tx) = new_test_engine_api_v2();
+    let txn_file = txn_file_extra_cf_fixture(&engine, 10..14);
+    let key_builder = engine.key_builder();
+    let key = key_builder.i_to_outer_key(if later_status { 10 } else { 13 });
+    let status_key = encode_extra_txn_status_key(&key, 10);
+    let mut wb = WriteBatch::new(1);
+    wb.put(
+        EXTRA_CF,
+        &status_key,
+        &[0],
+        0,
+        &UserMeta::new(10, 20).to_array(),
+        20,
+    );
+    if later_status {
+        wb.put(
+            EXTRA_CF,
+            &encode_extra_txn_status_key(&key_builder.i_to_outer_key(13), 11),
+            &[0],
+            0,
+            &UserMeta::new(11, 21).to_array(),
+            21,
+        );
+    }
+    write_data(wb, &tx);
+    if persisted {
+        switch_mem_table(&tx);
+        assert!(try_wait(
+            || engine.get_shard_stat(1).mem_table_count == 1,
+            10
+        ));
+    }
+    let mut wb = WriteBatch::new(1);
+    wb.put(EXTRA_CF, &status_key, &[], BIT_DELETE, &[], 25);
+    write_data(wb, &tx);
+
+    let _guard = TXN_FILE_EXTRA_CF_METRIC_TEST_LOCK.lock().unwrap();
+    let counter = &crate::metrics::ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER;
+    let before = counter.get();
+    let snap = engine.get_snap_access(1).unwrap();
+    assert_eq!(
+        snap.get_txn_file_conflict_write(&txn_file)
+            .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts)),
+        later_status.then(|| (key_builder.i_to_outer_key(13), 11, 21))
+    );
+    assert_eq!(counter.get(), before);
+}
+
+#[rstest]
+#[case::before_lower(10, false)]
+#[case::at_lower(11, true)]
+#[case::before_upper(12, true)]
+#[case::at_upper(13, false)]
+#[case::after_greatest(14, false)]
+fn test_txn_file_extra_cf_half_open_bounds(
+    #[case] status_index: usize,
+    #[case] conflicts: bool,
+    #[values(false, true)] shard_bound: bool,
+) {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_api_v2();
+    let txn_file = txn_file_extra_cf_fixture(&engine, if shard_bound { 10..14 } else { 11..13 });
+    let shard = engine.get_shard(1).unwrap();
+    let kb = engine.key_builder();
+    let key = kb.i_to_inner_key(status_index);
+    put_extra_cf_memtable_record(&shard.get_writable_mem_table(), &key.as_ref(), 10, 20);
+    if shard_bound {
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_range(ShardRange::new(
+            &kb.i_to_outer_key(11),
+            &kb.i_to_outer_key(13),
+        ));
+        shard.set_data(builder.build());
+    }
+
+    let snap = shard.new_snap_access();
+    assert_eq!(
+        snap.get_txn_file_conflict_write(&txn_file)
+            .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts)),
+        conflicts.then(|| (kb.i_to_outer_key(status_index), 10, 20))
+    );
+}
+
+#[rstest]
+#[case::short_key(b"z".to_vec(), UserMeta::new(10, 20).to_array().to_vec(), true)]
+#[case::forged_suffix(encode_extra_txn_status_key(b"a", 11).to_vec(), UserMeta::new(10, 20).to_array().to_vec(), true)]
+#[case::empty_meta(encode_extra_txn_status_key(b"a", 10).to_vec(), vec![], true)]
+#[case::short_meta(encode_extra_txn_status_key(b"a", 10).to_vec(), vec![USER_META_FORMAT_V1], true)]
+#[case::unknown_format(encode_extra_txn_status_key(b"a", 10).to_vec(), vec![0; USER_META_SIZE], true)]
+#[case::oversized_meta(encode_extra_txn_status_key(b"a", 10).to_vec(), [UserMeta::new(10, 20).to_array().as_slice(), &[0]].concat(), true)]
+fn test_txn_file_extra_cf_ignores_side_data(
+    #[case] side_key: Vec<u8>,
+    #[case] side_meta: Vec<u8>,
+    #[case] unexpected_entry: bool,
+    #[values(false, true)] real_status_after: bool,
+) {
+    ::test_util::init_log_for_test();
+    let (engine, tx) = new_test_engine();
+
+    // The short side-data key z sorts after the seek key a and before zz.
+    let mut chunk_builder = TxnChunkBuilder::new(8001, 64, None, TXN_FILE_FORMAT_V2);
+    for key in [b"a".as_slice(), b"zz".as_slice()] {
+        chunk_builder.add_entry(
+            InnerKey::from_inner_buf(key),
+            OP_PUT,
+            PessimisticAction::SkipCheck,
+            b"value",
+        );
+    }
+    let mut chunk_bytes = vec![];
+    chunk_builder.finish(&mut chunk_bytes);
+    let chunk = TxnChunk::new(
+        Arc::new(InMemFile::new(8001, chunk_bytes.into())),
+        BlockCache::None,
+        EncryptionState::Disabled,
+    )
+    .unwrap();
+    let ctx = TxnCtx::new(
+        vec![].into(),
+        make_lock_prefix(b"a".to_vec(), 15).into(),
+        15,
+        InnerKey::from_inner_buf(b""),
+        InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+    );
+    let txn_file = TxnFile::new(TxnFileId::new(1, 1, 15), vec![chunk], ctx).unwrap();
+    let mut wb = WriteBatch::new(1);
+    wb.put(EXTRA_CF, &side_key, b"side-data", 0, &side_meta, 20);
+    if real_status_after {
+        wb.put(
+            EXTRA_CF,
+            &encode_extra_txn_status_key(b"zz", 12),
+            &[0],
+            0,
+            &UserMeta::new(12, 25).to_array(),
+            25,
+        );
+    }
+    write_data(wb, &tx);
+
+    let _guard = TXN_FILE_EXTRA_CF_METRIC_TEST_LOCK.lock().unwrap();
+    let counter = &crate::metrics::ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER;
+    let before = counter.get();
+    let snap = engine.get_snap_access(1).unwrap();
+    let conflict = snap
+        .get_txn_file_conflict_write(&txn_file)
+        .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts));
+    assert_eq!(
+        conflict,
+        real_status_after.then(|| (b"zz".to_vec(), 12, 25))
+    );
+    assert_eq!(counter.get() - before, u64::from(unexpected_entry));
+}
+
+#[test]
+fn test_txn_file_extra_cf_preserves_write_cf_precedence() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_api_v2();
+    let txn_file = txn_file_extra_cf_fixture(&engine, 10..14);
+    let shard = engine.get_shard(1).unwrap();
+    let memtable = shard.get_writable_mem_table();
+    let kb = engine.key_builder();
+    put_extra_cf_memtable_record(&memtable, &kb.i_to_inner_key(10).as_ref(), 10, 20);
+    put_write_cf_memtable_record(&memtable, &kb.i_to_outer_key(13), 11, 21);
+
+    let snap = shard.new_snap_access();
+    assert_eq!(
+        snap.get_txn_file_conflict_write(&txn_file)
+            .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts)),
+        Some((kb.i_to_outer_key(13), 11, 21))
+    );
 }
 
 fn new_extra_cf_table(

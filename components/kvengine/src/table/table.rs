@@ -923,8 +923,10 @@ impl OwnedInnerKey {
         }
     }
 
+    /// Borrows the normalized inner key without stripping another keyspace
+    /// prefix.
     pub fn as_ref(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(&self.inner)
+        InnerKey { key: &self.inner }
     }
 
     pub fn into_inner(self) -> bytes::Bytes {
