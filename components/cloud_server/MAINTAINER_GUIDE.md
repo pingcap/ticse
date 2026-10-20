@@ -508,10 +508,13 @@ The storage scheduler also owns experimental adaptive foreground write admission
 under `storage.write-admission` (default `off`; `dryrun` and `auto` available).
 It runs after TxnFile conversion and before latches/task slots, with one Store
 budget and equal-cost keyspace service. WAL/apply lifetime observations come from
-rfstore; LSM epochs come from kvengine's existing usage collector. Missing/stale
-observations do not authorize recovery. Permits last through actual completion,
-including after early RPC responses. Existing downstream flow control and
-high-priority cleanup bypasses remain in force. This is separate from physical IO
+rfstore. With dynamic admission and Store enforcement enabled, allocation-lifetime
+memtable observations feed early regulation and an independent emergency guard.
+The permit owns the downstream Store bypass across mode switches; Region control
+and existing cleanup bypasses remain in force. Off/DryRun and unowned requests
+retain the legacy Store curve. Missing/stale observations cannot authorize
+recovery. Permits last through actual completion, including early RPC responses.
+This is separate from physical IO
 isolation and from the read CPU controls below; see
 [adaptive write admission](../../doc/features/adaptive-write-admission.md).
 

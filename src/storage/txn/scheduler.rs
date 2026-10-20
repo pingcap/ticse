@@ -845,6 +845,12 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             inner,
             _engine: PhantomData,
         };
+        if let Some(engine) = scheduler.inner.engine.as_ref() {
+            scheduler
+                .inner
+                .write_admission
+                .observe_store_memory(engine.store_memory_sample());
+        }
         scheduler.spawn_async_batch_resolve_loop(batch_resolve_worker);
         scheduler.spawn_write_admission_loop();
         scheduler
@@ -1937,14 +1943,17 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let region_limiter = snap.as_ref().map(|snap| snap.get_limiter().clone());
 
         let deadline = task.cmd.deadline();
-        if let Some(permit) = self
+        let store_admitted = if let Some(permit) = self
             .inner
             .get_task_slot(cid)
             .get_mut(&cid)
             .and_then(|context| context.admission_permit.as_mut())
         {
             permit.mark_started();
-        }
+            permit.owns_store_limiter()
+        } else {
+            false
+        };
         let write_result = {
             let context = WriteContext {
                 lock_mgr: &self.inner.lock_mgr,
@@ -2150,7 +2159,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             keyspace_id,
             self.inner.flow_controller.clone(),
             region_limiter,
-        );
+        )
+        .with_store_admission(store_admitted);
         if flow_control.enabled() {
             if flow_control.is_unlimited() {
                 // no need to delay if unthrottled, just call consume to record write flow
@@ -2759,12 +2769,21 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         request_cost: Option<u64>,
         detailed_diagnostics: Option<bool>,
     ) -> std::result::Result<(), &'static str> {
-        self.inner.write_admission.update_config(
-            mode.map(AdmissionMode::try_from).transpose()?,
-            key_cost,
-            request_cost,
-            detailed_diagnostics,
-        )
+        let mode = mode.map(AdmissionMode::try_from).transpose()?;
+        if mode.is_some() {
+            if let Some(engine) = self.inner.engine.as_ref() {
+                let sample = engine.store_memory_sample();
+                // Prepare the legacy curve before publishing Off/DryRun. Do
+                // not globally disable it: old unowned requests still use it.
+                if mode != Some(AdmissionMode::Auto) {
+                    engine.update_memtables_usage(sample.bytes);
+                }
+                self.inner.write_admission.observe_store_memory(sample);
+            }
+        }
+        self.inner
+            .write_admission
+            .update_config(mode, key_cost, request_cost, detailed_diagnostics)
     }
 
     #[cfg(test)]

@@ -1471,7 +1471,11 @@ Why:
 
 ### 25.1 Store And Region Limiters
 
-- Store limiter throttles write throughput based on memtable usage.
+- Store limiter retains its byte-rate curve for unowned/Off/DryRun requests.
+  Dynamic foreground admission uses its independent `store_guard` with the same
+  soft/hard limits; a request-lifetime permit bypasses only the old Store bucket.
+  The guard never blocks committed apply or reclamation and does not convert cost
+  to bytes. Region limiters remain independent.
 - Store enforcement can be disabled independently of Region limiters at startup.
   Keep its configured soft/hard boundaries when disabled: Store LSM observations
   still use the soft boundary, independently of token-bucket enforcement.
@@ -1535,6 +1539,10 @@ Why:
 
 ### Adaptive write-admission observations
 
+- Engine-scoped memtable allocation counters charge Arena block capacity and
+  Crossbeam retained-object estimates until final readers release them. Shared
+  split backing is charged once. Their O(1) snapshots include retired generations,
+  exclude unapplied writes/RSS, and do not replace periodic usage-stat semantics.
 - `EngineCore::write_pressure` shares Store-wide WAL/apply batch lifetime
   observations with the foreground scheduler. It never blocks engine work.
 - Each tracker also measures the union of outstanding-work intervals between

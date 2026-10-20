@@ -1083,6 +1083,13 @@ Experimental foreground write-admission calibration:
   from elastic spending in the Store bucket too. Reactivation never seeds
   credit; grace expiry and reduced capacity discard excess positive credit.
   Idle elastic credit is not retained, and negative balances survive idle.
+- With dynamic admission and Store enforcement enabled, one-second allocation
+  observations regulate the same `R` before the independent Store memory guard
+  closes new grants. Permits record Store ownership: only owned requests bypass
+  the downstream Store byte bucket, including across mode changes. Region control
+  is unchanged; Off/DryRun prepare and retain the legacy curve. Allocation charges
+  include retired reader-held memtables but exclude unapplied work and RSS.
+  Hysteresis and conservative headroom are not an absolute memory bound.
 - Ordinary grants consume a Store-wide positive-credit bucket as well as their
   private or elastic ledger. Only elastic ledgers can borrow within the debt
   window; a legal command beyond the current envelope uses a single-flight

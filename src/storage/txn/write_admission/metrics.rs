@@ -395,6 +395,16 @@ lazy_static! {
         "Actual relative write cost observed in dryrun"
     )
     .unwrap();
+    static ref STORE_FLOW: IntCounterVec = register_int_counter_vec!(
+        "tikv_storage_write_admission_store_flow_total",
+        "Request-lifetime Store flow ownership; skip is not a byte charge",
+        &["action", "quantity"]
+    ).unwrap();
+    static ref MEMORY: GaugeVec = register_gauge_vec!(
+        "tikv_storage_write_admission_store_memory",
+        "Allocation observations, independent safety guard and memory rate candidates",
+        &["kind"]
+    ).unwrap();
     pub static ref OUTCOMES: IntCounterVec = register_int_counter_vec!(
         "tikv_storage_write_admission_requests_total",
         "Admission decisions",
@@ -410,7 +420,62 @@ lazy_static! {
     .unwrap();
 }
 
+/// Record the actual downstream ownership branch, not the instantaneous mode.
+pub fn record_store_flow(action: &str, bytes: usize) {
+    STORE_FLOW.with_label_values(&[action, "commands"]).inc();
+    STORE_FLOW
+        .with_label_values(&[action, "bytes"])
+        .inc_by(bytes as u64);
+}
+
 pub fn record<T>(c: &Controller<T>, p: Pressure, now: Instant, detailed: bool) {
+    let memory = &c.memory;
+    let guard = &memory.guard;
+    for (name, value) in [
+        (
+            "enabled",
+            f64::from(guard.enabled() && c.io_budget.is_some()),
+        ),
+        (
+            "allocated_bytes",
+            guard.sample.map_or(f64::NAN, |s| s.bytes as f64),
+        ),
+        (
+            "soft_limit_bytes",
+            guard.sample.map_or(f64::NAN, |s| s.soft as f64),
+        ),
+        (
+            "hard_limit_bytes",
+            guard.sample.map_or(f64::NAN, |s| s.hard as f64),
+        ),
+        (
+            "source_age_seconds",
+            guard.sample.map_or(f64::NAN, |s| {
+                now.saturating_duration_since(s.at).as_secs_f64()
+            }),
+        ),
+        ("growth_bytes_per_second", guard.growth),
+        ("projected_bytes", guard.projected(now)),
+        (
+            "paused",
+            f64::from(c.mode == Mode::Auto && c.io_budget.is_some() && guard.blocked(now)),
+        ),
+        ("guard_entries", guard.entries as f64),
+        ("guard_exits", guard.exits as f64),
+        (
+            "grant_cost_per_second",
+            memory.grant_rate.unwrap_or(f64::NAN),
+        ),
+        ("rate_cuts", memory.cuts as f64),
+        ("rate_probes", memory.probes as f64),
+        ("probe_rollbacks", memory.rollbacks as f64),
+        (
+            "recovery_delay_seconds",
+            memory.recovery_delay.as_secs_f64(),
+        ),
+    ] {
+        MEMORY.with_label_values(&[name]).set(value);
+    }
     let reserved = c.reserved_head_status(now);
     let mut ceiling_values = BTreeMap::new();
     for (keyspace_id, rate, burst, tokens) in c.tenant_ceiling_status() {

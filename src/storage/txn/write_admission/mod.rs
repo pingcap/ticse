@@ -5,6 +5,7 @@
 
 pub(super) mod budget;
 pub(super) mod controller;
+mod memory;
 mod metrics;
 mod recovery;
 
@@ -25,7 +26,7 @@ use self::controller::{
 pub use self::{
     budget::Config as IoConfig,
     controller::{CostModel, Mode, Rejection, TenantCeilingPolicy},
-    metrics::{outcome, record_timer_wakeup},
+    metrics::{outcome, record_store_flow, record_timer_wakeup},
 };
 
 pub enum Action<T> {
@@ -70,6 +71,15 @@ pub struct Admission<T> {
 }
 
 impl<T> Admission<T> {
+    /// Refresh only the independent memory producer, including before a mode
+    /// handoff. Never sample the single-consumer WAL/apply observers here.
+    pub fn observe_store_memory(&self, sample: kvengine::limiter::store_guard::MemorySample) {
+        let mut controller = self.controller.lock();
+        let process = tikv_util::sys::memory_usage_over_throttling_level().is_some();
+        controller
+            .memory
+            .observe(Some(sample), process, Instant::now());
+    }
     #[cfg(test)]
     pub fn new(
         limits: Limits,
@@ -296,6 +306,10 @@ impl<T> Admission<T> {
         let now = Instant::now();
         let before = (controller.state, controller.rate);
         controller.memory_pressure = tikv_util::sys::memory_usage_over_throttling_level().is_some();
+        let process = controller.memory_pressure;
+        controller
+            .memory
+            .observe(observation.store_memory, process, now);
         let mut pressure = observation.pressure;
         pressure.store_lsm_ratio = observation.store_lsm_ratio;
         if controller.io_budget.is_some() {
@@ -305,16 +319,24 @@ impl<T> Admission<T> {
                 _ => Health::Unknown,
             };
         }
+        if controller.io_budget.is_some() && controller.memory.guard.enabled() {
+            let guard = &controller.memory.guard;
+            let sample = guard.sample.unwrap();
+            pressure.store_lsm_ratio = Some(sample.bytes as f64 / sample.soft as f64);
+            pressure.lsm.at = sample.at;
+            pressure.lsm.health = if !guard.fresh(now) {
+                Health::Unknown
+            } else if guard.projected(now) >= sample.soft as f64 {
+                Health::Pressured
+            } else {
+                Health::Healthy
+            };
+        }
         controller.update_feedback(pressure, observation.io, now);
         let detailed = self.detailed_diagnostics.load(Ordering::Relaxed);
         controller.track_budget_backlog(now);
         metrics::record(&controller, pressure, now, detailed);
-        metrics::record_io(
-            &controller,
-            observation.io,
-            observation.store_lsm_ratio,
-            now,
-        );
+        metrics::record_io(&controller, observation.io, pressure.store_lsm_ratio, now);
         if detailed {
             self.diagnostics.lock().record(
                 &controller,
@@ -359,6 +381,11 @@ pub struct Permit<T> {
 }
 
 impl<T> Permit<T> {
+    /// Request-lifetime ownership survives Off/Auto switches. The scheduler
+    /// must skip only this request's downstream Store byte limiter.
+    pub fn owns_store_limiter(&self) -> bool {
+        self.reservation.as_ref().unwrap().store_admitted
+    }
     pub fn mark_started(&mut self) {
         self.started = true;
     }
@@ -392,6 +419,7 @@ impl<T> Drop for Permit<T> {
 #[derive(Default)]
 pub struct Sampler {
     generation: u64,
+    memory: Option<kvengine::limiter::store_guard::MemorySample>,
 }
 
 /// Values read exactly once from the producers on one sampler tick. Fast ages
@@ -399,6 +427,7 @@ pub struct Sampler {
 /// not completion percentiles. An absent producer is not a healthy zero.
 #[derive(Clone, Copy, Debug)]
 pub struct Observation {
+    pub store_memory: Option<kvengine::limiter::store_guard::MemorySample>,
     pub pressure: Pressure,
     pub wal: Option<kvengine::write_pressure::WorkSample>,
     pub apply: Option<kvengine::write_pressure::WorkSample>,
@@ -409,11 +438,25 @@ pub struct Observation {
 
 impl Sampler {
     pub fn new() -> Self {
-        Self { generation: 0 }
+        Self {
+            generation: 0,
+            memory: None,
+        }
     }
 
     pub fn sample(&mut self, engine: Option<&kvengine::Engine>) -> Observation {
-        self.sample_at(engine.map(|engine| &engine.write_pressure), Instant::now())
+        let now = Instant::now();
+        if let Some(engine) = engine {
+            if self.memory.is_none_or(|s| {
+                now.saturating_duration_since(s.at)
+                    >= kvengine::limiter::store_guard::SAMPLE_INTERVAL
+            }) {
+                self.memory = Some(engine.store_memory_sample());
+            }
+        }
+        let mut observation = self.sample_at(engine.map(|engine| &engine.write_pressure), now);
+        observation.store_memory = self.memory;
+        observation
     }
 
     fn sample_at(
@@ -428,6 +471,7 @@ impl Sampler {
             health: Health::Unknown,
         };
         let mut observation = Observation {
+            store_memory: None,
             pressure: Pressure {
                 store_lsm_ratio: None,
                 wal: unknown,

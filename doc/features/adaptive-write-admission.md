@@ -46,6 +46,22 @@ that does not mean the memtable usage or LSM pressure source is unavailable.
 This switch supports controlled validation and does not establish that the
 current AC policy safely replaces StoreLimiter.
 
+With dynamic admission and Store enforcement enabled, Auto instead combines
+early memory regulation with the independent Store emergency guard. One-second
+O(1) observations count Arena allocation capacity and Crossbeam retained-object
+estimates, including reader-held retired generations, independently of the
+legacy heartbeat/submitted-size gauges. The guard reserves a quarter of the
+soft/hard gap and projects positive growth across observation/response latency.
+It can stop new foreground grants, including guarantee and probes; it never
+blocks apply/flush and cannot retract old writes. Low-water confirmation and
+small, backed-off probes reopen the same R without minting credit. This is not
+an absolute memory bound or follower fan-in coordination.
+
+A permit records Store ownership at grant. Owned requests skip only the later
+Store byte consume/refund, preserving RegionLimiter. Off/DryRun and unowned
+requests keep the legacy path; handoff refreshes its curve before publishing
+the new mode. The current startup flag does not enable protection when false.
+
 ## Cost and placement
 
 Admission runs after TxnFile conversion and before latch acquisition/task-slot
@@ -152,7 +168,7 @@ reclaimed by their admission deadline or shutdown.
 | --- | --- |
 | Raft IO/WAL | The recent one-second physical persist, channel/pending wait, batch size, and live queue age are the preferred feedback. The coarse WAL batch lifetime/busy signal is a fallback in the same IO domain, not another independent cut vote. |
 | Apply | Committed batch lifetime through apply completion, including queued/paused/split work; age or completed interval peak >= 100 ms. |
-| LSM | The existing roughly 10 s Store memtable usage/soft-limit ratio; a fresh generation with ratio >= 1 is pressure. Region memtable/L0 pressure remains with RegionLimiter in this version. |
+| LSM | Combined Auto uses one-second allocation observations: soft pressure first cuts elastic, continued growth/headroom exhaustion can reduce equal guarantees, and an independent guard pauses grants near hard. Uncombined experiments retain the roughly 10 s Store usage source. Region pressure stays with RegionLimiter. |
 
 Fast observations run every 100 ms. Ordinary Raft IO cuts require three consecutive
 disjoint pressured one-second windows; missing or unpressured windows reset the
@@ -204,7 +220,7 @@ latency for about five seconds, and at least three windows of genuinely
 rate-constrained demand. Apply-only recovery retains the stricter IO health
 checks; its historical work point is a recovery hint, not another budget.
 
-After Store LSM has reduced R, bounded upward probes use the periodic-demand
+For the uncombined policy, after Store LSM has reduced R, bounded upward probes use the periodic-demand
 and small-queue checks below, independently of request-level tenant activation
 or a missing historical work point. Each increase still requires fresh healthy
 Apply and detailed IO observations and retirement of pre-action grants and Raft
@@ -216,8 +232,11 @@ it does not convert admission cost into memtable bytes or establish a hard
 memory bound. This slow-source gate remains armed after the cut cause clears.
 Each accepted probe raises R by 5%, then validates the slow source again before
 another increase. A cut or mode switch interrupts outstanding probe validation;
-Off/DryRun time cannot validate a probe. Existing downward votes, thresholds and
-multipliers are unchanged.
+Off/DryRun time cannot validate a probe. These uncombined compatibility rules do not add a second cut to combined memory
+regulation. The combined path anchors soft cuts to actual grants, keeps the
+equal-guarantee boundary until capacity pressure requires crossing it, and
+validates small recovery probes for 20 seconds with rollback/backoff. Shared
+IO/apply and memory candidates still change only one R per decision.
 
 A bounded upward probe, including recovery from an IO-only cut, recognizes
 periodic batches whose elastic grants use at least 95% of their available rate
@@ -236,8 +255,9 @@ admission controls only this scheduler's foreground commands. Heavy restore,
 replication, ingest or compaction traffic can therefore keep foreground admission
 restricted without being directly limited by it. L0/memtable occupancy is the
 initial LSM proxy, not a calibrated compaction-debt model. Existing region/Store
-flow control remains enabled by default as downstream protection; Store
-enforcement can be disabled separately as described above.
+Region flow control remains downstream. Store behavior follows request-lifetime
+ownership in combined Auto, with the legacy path retained for other requests;
+enforcement can be disabled separately for controlled experiments as above.
 
 Metrics use the `tikv_storage_write_admission_` prefix: mode/state/reason, effective
 pressure per domain, R/tokens, pending/in-flight usage, active keyspaces, admitted
@@ -331,6 +351,10 @@ a leader's tenant and cannot coordinate voting-follower Stores.
 Protected pending/in-flight bytes and slots come from the existing Store
 resource limits, rather than per-keyspace configuration. The sum of private
 burst, elastic burst/debt, outstanding grants and at most one probe must remain
-bounded. StoreLimiter and RegionLimiter remain downstream protection by default
-in this experimental version; validate Auto with their pacing effects avoided
-first, then test combined enforcement separately.
+bounded. RegionLimiter retains its downstream protection. Combined Auto uses
+Store memory feedback and the emergency guard through admission, while retaining
+the legacy Store curve for unowned requests. Validate steady overload, flush
+degradation, restoration, accounting and both mode handoffs with fixed topology.
+The `store_memory` gauges distinguish allocation bytes, projection, real grants,
+rate cuts/probes and guard state; `store_flow_total` separately counts admitted
+Store skips and legacy byte consume/refund visits. A skip is not a byte charge.

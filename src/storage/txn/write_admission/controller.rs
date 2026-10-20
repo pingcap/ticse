@@ -235,6 +235,7 @@ pub enum Rejection {
 /// Accounting follows the reservation until actual scheduler completion.
 #[derive(Debug)]
 pub struct Reservation {
+    pub store_admitted: bool,
     tenant: u32,
     pub cost: u64,
     memory: usize,
@@ -296,6 +297,7 @@ pub struct TenantResources {
 }
 
 pub struct Controller<T> {
+    pub memory: super::memory::MemoryPolicy,
     pub cost_model: CostModel,
     pub mode: Mode,
     pub state: State,
@@ -348,6 +350,7 @@ pub struct Controller<T> {
 impl<T> Controller<T> {
     pub fn new(limits: Limits, now: Instant) -> Self {
         Self {
+            memory: super::memory::MemoryPolicy::new(now),
             cost_model: CostModel::default(),
             mode: Mode::Off,
             state: State::Bootstrap,
@@ -433,6 +436,7 @@ impl<T> Controller<T> {
         reset.set_mode(self.mode, now);
         reset.reason = "cost_model_change";
         reset.memory_pressure = self.memory_pressure;
+        reset.memory.guard = std::mem::take(&mut self.memory.guard);
         reset.closed = self.closed;
         // No live reservations remain. Forget old cost history, fairness state
         // and budget together; the new unit starts without positive tokens.
@@ -599,6 +603,7 @@ impl<T> Controller<T> {
         }
         self.refill(now);
         self.mode = mode;
+        self.memory.mode_changed(now);
         self.recovery.mode_changed(now);
         self.budget_epoch += 1;
         if self.io_budget.is_some() {
@@ -1006,6 +1011,7 @@ impl<T> Controller<T> {
         if self.mode != Mode::Auto
             || self.closed
             || self.memory_pressure
+            || (self.io_budget.is_some() && self.memory.guard.blocked(now))
             || self.inflight_count >= self.limits.inflight_count
         {
             return None;
@@ -1243,9 +1249,11 @@ impl<T> Controller<T> {
             self.next_probe = now + PROBE_INTERVAL;
         }
         self.observe(request.cost, now);
+        self.memory.admitted(request.cost);
         Some(Action::Run(
             pending.payload,
             Reservation {
+                store_admitted: self.io_budget.is_some() && self.memory.guard.enabled(),
                 tenant: request.tenant,
                 cost: request.cost,
                 memory: request.memory,
@@ -1377,8 +1385,11 @@ impl<T> Controller<T> {
             return;
         }
 
-        self.recovery
-            .observe(pressure.lsm, pressure.store_lsm_ratio, now);
+        let combined = self.memory.guard.enabled();
+        if !combined {
+            self.recovery
+                .observe(pressure.lsm, pressure.store_lsm_ratio, now);
+        }
         let drained = self
             .inflight_grants
             .first()
@@ -1438,6 +1449,11 @@ impl<T> Controller<T> {
             health[0] = io_decision.health;
         }
         self.dynamic_health = health;
+        if combined {
+            // Store memory has one candidate producer. Do not also spend the
+            // old heartbeat epoch on a second multiplicative LSM cut.
+            self.decrease_pending[2] = false;
+        }
         // Live IO stall is a lane gate on the same rate partition, so apply
         // its latest state even when this tick does not change R.
         self.allocate_io(now);
@@ -1459,24 +1475,42 @@ impl<T> Controller<T> {
         } else {
             0
         });
-        let causes = safety_causes | if io_cut { IO_CAUSE } else { 0 };
         let rate = self.rate.expect("dynamic admission has a finite rate");
+        let nominal = self.io_budget.as_ref().unwrap().active_count() as f64
+            * self.io_budget.as_ref().unwrap().config.guarantee_rate;
+        let demand = self.pending_count() > 0 || self.inflight_count > 0;
+        let memory_candidate = if now.saturating_duration_since(self.last_adjust) >= ADJUST_INTERVAL
+        {
+            self.memory
+                .candidate(rate, nominal, demand, now)
+                .filter(|next| next.is_normal() && *next < rate)
+        } else {
+            None
+        };
+        let causes = safety_causes
+            | if io_cut { IO_CAUSE } else { 0 }
+            | if memory_candidate.is_some() {
+                LSM_CAUSE
+            } else {
+                0
+            };
 
         if causes != 0 && now.saturating_duration_since(self.last_adjust) >= ADJUST_INTERVAL {
-            let nominal = self.io_budget.as_ref().unwrap().active_count() as f64
-                * self.io_budget.as_ref().unwrap().config.guarantee_rate;
             let ordinary_floor = rate.min(nominal);
             let can_cross_guarantee = safety_causes != 0 || io_decision.guarantee_overload;
-            let next = if can_cross_guarantee {
+            let next = if safety_causes != 0 || (io_cut && can_cross_guarantee) {
                 rate * DECREASE
-            } else {
+            } else if io_cut {
                 (rate * DECREASE).max(ordinary_floor)
+            } else {
+                rate
             };
+            let next = memory_candidate.map_or(next, |candidate| next.min(candidate));
             if next.is_normal() && next < rate {
                 self.rate = Some(next);
                 self.state = State::Regulated;
                 self.dynamic_causes |= causes;
-                self.reason = if safety_causes & LSM_CAUSE != 0 {
+                self.reason = if causes & LSM_CAUSE != 0 {
                     "lsm"
                 } else if safety_causes & APPLY_CAUSE != 0 {
                     "apply"
@@ -1487,6 +1521,10 @@ impl<T> Controller<T> {
                     self.validated_rate = None;
                 }
                 self.recovery.cut(safety_causes & LSM_CAUSE != 0, now);
+                if memory_candidate.is_some() {
+                    self.memory.cut(now);
+                    self.io_budget.as_mut().unwrap().reset_positive(now);
+                }
                 self.last_adjust = now;
                 self.healthy_since = None;
                 self.action_grant_watermark = self.next_grant_id;
@@ -1512,10 +1550,11 @@ impl<T> Controller<T> {
         let exploring = self.dynamic_causes == 0;
         // Once LSM has regulated this Store, bounded IO probes also require
         // slow-source validation after every increase, even after causes clear.
-        let guarded_recovery = self.recovery.enabled;
+        let guarded_recovery = self.recovery.enabled && !combined;
         let probing_io = exploring
             || self.dynamic_causes == IO_CAUSE
-            || (guarded_recovery && self.dynamic_causes & APPLY_CAUSE == 0);
+            || ((guarded_recovery || (combined && self.memory.regulated))
+                && self.dynamic_causes & APPLY_CAUSE == 0);
         self.recovery.blocked = if self.memory_pressure {
             super::recovery::Block::Memory
         } else if health[1] != Health::Healthy {
@@ -1529,6 +1568,7 @@ impl<T> Controller<T> {
         };
         let eligible_health = !lane_paused
             && safety_healthy
+            && self.memory.recovery_ready(now)
             && (!guarded_recovery || detailed_io)
             && if probing_io && detailed_io {
                 // Tiny physical queue oscillations can hold strict recovery
@@ -1610,6 +1650,7 @@ impl<T> Controller<T> {
             self.recovery.confirm(rate);
             self.recovery.probe(rate, next, now);
         }
+        self.memory.probe(rate, now);
         self.rate = Some(next);
         self.reason = if safety_recovery {
             "safety_recovery"
@@ -2382,6 +2423,63 @@ mod tests {
             c.dynamic_causes & (APPLY_CAUSE | LSM_CAUSE),
             APPLY_CAUSE | LSM_CAUSE
         );
+    }
+
+    #[test]
+    fn test_store_ownership_and_held_permit_survive_mode_switches() {
+        let at = Instant::now();
+        let mut c = dynamic_controller(at);
+        c.memory.observe(
+            Some(kvengine::limiter::store_guard::MemorySample {
+                at,
+                bytes: 100,
+                soft: 600,
+                hard: 1000,
+                enabled: true,
+            }),
+            false,
+            at,
+        );
+        c.enqueue(request(1, 10, at), 1, at).unwrap();
+        let now = at + Duration::from_millis(200);
+        let (_, permit) = run(&mut c, now);
+        assert!(permit.store_admitted);
+        assert_eq!(c.inflight_count, 1);
+        c.set_mode(Mode::Off, now);
+        c.set_mode(Mode::DryRun, now);
+        c.set_mode(Mode::Auto, now);
+        assert!(permit.store_admitted);
+        c.complete(permit, false, now);
+        assert_eq!(c.inflight_count, 0);
+        assert_eq!(c.inflight_bytes, 0);
+    }
+
+    #[test]
+    fn test_memory_emergency_blocks_guarantee_and_probe_before_latches() {
+        let at = Instant::now();
+        let mut c = dynamic_controller(at);
+        c.memory.observe(
+            Some(kvengine::limiter::store_guard::MemorySample {
+                at,
+                bytes: 1000,
+                soft: 600,
+                hard: 1000,
+                enabled: true,
+            }),
+            false,
+            at,
+        );
+        c.enqueue(request(1, 10, at), 1, at).unwrap();
+        c.enqueue(request(3, 100, at), 3, at).unwrap();
+        assert!(c.poll(at + Duration::from_millis(200)).is_none());
+        assert_eq!(c.inflight_count, 0);
+        assert_eq!(c.pending_count(), 2);
+        c.set_mode(Mode::Off, at + Duration::from_millis(200));
+        assert!(matches!(
+            c.poll(at + Duration::from_millis(200)),
+            Some(Action::Reject(_, Rejection::ModeChange))
+        ));
+        assert!(c.memory.guard.paused);
     }
 
     #[test]

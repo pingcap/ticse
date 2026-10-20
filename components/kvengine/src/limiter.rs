@@ -1,5 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
+pub mod store_guard;
+
 use std::{
     marker::PhantomData,
     sync::{
@@ -196,6 +198,11 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
     /// off.
     pub fn soft_resource_limit(&self) -> u64 {
         self.options.soft_limit
+    }
+
+    /// Configured hard boundary, independently of legacy token enforcement.
+    pub fn hard_resource_limit(&self) -> u64 {
+        self.options.hard_limit
     }
 
     pub fn speed_limit(&self) -> f64 {
@@ -1304,6 +1311,7 @@ mod tests {
         assert!(!limiter.enabled());
         assert!(limiter.is_unlimited(0));
         assert_eq!(limiter.soft_resource_limit(), 1024);
+        assert_eq!(limiter.hard_resource_limit(), 2048);
         // The existing quota metric describes enforcement, not the configured
         // LSM reference boundary retained above.
         assert_eq!(limiter.resource_max_limit(), 0);

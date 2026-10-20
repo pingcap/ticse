@@ -73,6 +73,7 @@ impl FlowController {
 pub const CLOUD_MIN_THROTTLE_SPEED: u64 = 1024 * 1024; // 1MB/s
 
 pub struct FlowControlHelper {
+    store_admitted: bool,
     region_id: u64,
     write_size: usize,
     keyspace_id: u32,
@@ -89,6 +90,7 @@ impl FlowControlHelper {
         region_limiter: Option<RegionLimiter>,
     ) -> Self {
         Self {
+            store_admitted: false,
             region_id,
             write_size,
             keyspace_id,
@@ -97,12 +99,20 @@ impl FlowControlHelper {
         }
     }
 
+    /// This request's admission permit owns Store regulation for its entire
+    /// lifetime, even if the global admission mode changes before async_write.
+    /// Region limiters retain their original accounting and waits.
+    pub fn with_store_admission(mut self, store_admitted: bool) -> Self {
+        self.store_admitted = store_admitted;
+        self
+    }
+
     pub fn enabled(&self) -> bool {
         self.flow_controller.enabled() || self.region_limiter.as_ref().is_some_and(|s| s.enabled())
     }
 
     pub fn is_unlimited(&self) -> bool {
-        self.flow_controller.is_unlimited(self.region_id)
+        (self.store_admitted || self.flow_controller.is_unlimited(self.region_id))
             && self
                 .region_limiter
                 .as_ref()
@@ -113,7 +123,18 @@ impl FlowControlHelper {
         let store = match self.flow_controller.as_ref() {
             FlowController::NoLimit => ThrottleDelay::UNLIMITED,
             FlowController::Cloud(controller) => {
-                controller.consume_delay(self.region_id, self.write_size, self.keyspace_id)
+                if self.store_admitted {
+                    super::write_admission::record_store_flow("admission_skip", self.write_size);
+                    ThrottleDelay::UNLIMITED
+                } else {
+                    if controller.enabled() {
+                        super::write_admission::record_store_flow(
+                            "legacy_consume",
+                            self.write_size,
+                        );
+                    }
+                    controller.consume_delay(self.region_id, self.write_size, self.keyspace_id)
+                }
             }
         };
         let region = self
@@ -126,8 +147,13 @@ impl FlowControlHelper {
     }
 
     pub fn unconsume(&self) {
-        self.flow_controller
-            .unconsume(self.region_id, self.write_size);
+        if !self.store_admitted {
+            if self.flow_controller.enabled() {
+                super::write_admission::record_store_flow("legacy_refund", self.write_size);
+            }
+            self.flow_controller
+                .unconsume(self.region_id, self.write_size);
+        }
         if let Some(s) = self.region_limiter.as_ref() {
             s.unconsume(self.region_id, self.write_size);
         }
@@ -209,6 +235,47 @@ mod tests {
         let delay = helper.consume();
         assert!(!delay.is_zero());
         assert_eq!(delay.limiter, "region-memtable");
+    }
+
+    #[test]
+    fn test_admission_ownership_skips_store_charge_and_refund_only() {
+        let store = Arc::new(enabled_store_limiter());
+        store.set_speed_limit(0, 1.0);
+        let region = RegionLimiter::new(
+            LimiterOptions {
+                enable: true,
+                ..Default::default()
+            },
+            LimiterOptions::default(),
+        );
+        region.set_speed_limits(1.0, f64::INFINITY);
+        let helper = FlowControlHelper::new(
+            1,
+            4096,
+            910_019,
+            Arc::new(FlowController::Cloud(store.clone())),
+            Some(region),
+        )
+        .with_store_admission(true);
+        let delay = helper.consume();
+        assert_eq!(delay.limiter, "region-memtable");
+        assert_eq!(store.total_bytes_consumed(0), 0);
+        helper.unconsume();
+        assert_eq!(store.total_bytes_consumed(0), 0);
+
+        // An unowned request still uses the legacy bucket. The decision does
+        // not depend on any process-global mode at execution or refund time.
+        let legacy = FlowControlHelper::new(
+            1,
+            4096,
+            910_020,
+            Arc::new(FlowController::Cloud(store.clone())),
+            None,
+        );
+        assert_eq!(legacy.consume().limiter, "store-memtable");
+        assert_eq!(store.total_bytes_consumed(0), 4096);
+        legacy.unconsume();
+        assert_eq!(store.total_bytes_consumed(0), 0);
     }
 
     #[test]
