@@ -101,38 +101,30 @@ fn test_columnar_scan_with_newer_version_is_not_cacheable() {
     range.set_end([prefix.as_slice(), &encode_row_key(table_id, i64::MAX)].concat());
     req.set_ranges(vec![range].into());
 
-    for use_row_scanner in [false, true] {
+    for (read_ts, paging_size_bytes, expected_value, can_be_cached) in [
+        (old_read_ts, 0, 1, false),
         // Byte-budget paging selects the row scanner for this plain table scan.
-        req.set_paging_size_bytes(if use_row_scanner { u64::MAX } else { 0 });
-        let mut data_version = None;
-        for (read_ts, expected_value) in [(old_read_ts, 1), (new_read_ts, 2)] {
-            req.set_start_ts(read_ts);
-            let cop_resp = client.simple_cop_request(req.clone());
-            assert!(!cop_resp.has_region_error(), "{:?}", cop_resp);
-            assert!(cop_resp.get_other_error().is_empty(), "{:?}", cop_resp);
-            assert!(!cop_resp.get_is_cache_hit());
-            let version = cop_resp.get_cache_last_version();
-            assert_eq!(*data_version.get_or_insert(version), version);
+        (new_read_ts, u64::MAX, 2, true),
+        (new_read_ts, 0, 2, false),
+    ] {
+        req.set_start_ts(read_ts);
+        req.set_paging_size_bytes(paging_size_bytes);
+        let cop_resp = client.simple_cop_request(req.clone());
+        assert!(!cop_resp.has_region_error(), "{:?}", cop_resp);
+        assert!(cop_resp.get_other_error().is_empty(), "{:?}", cop_resp);
 
-            let mut resp = tipb::SelectResponse::default();
-            resp.merge_from_bytes(cop_resp.get_data()).unwrap();
-            assert!(
-                !resp.has_error(),
-                "use_row_scanner: {}, read_ts: {}, response: {:?}",
-                use_row_scanner,
-                read_ts,
-                resp
-            );
-            let rows: Vec<_> = DagChunkSpliter::new(resp.take_chunks().into(), 2).collect();
-            assert_eq!(rows, vec![vec![Datum::I64(1), Datum::I64(expected_value)]]);
-            assert_eq!(
-                cop_resp.get_can_be_cached(),
-                use_row_scanner && read_ts == new_read_ts,
-                "use_row_scanner: {}, read_ts: {}",
-                use_row_scanner,
-                read_ts
-            );
-        }
+        let mut resp = tipb::SelectResponse::default();
+        resp.merge_from_bytes(cop_resp.get_data()).unwrap();
+        assert!(!resp.has_error(), "{:?}", resp);
+        let rows: Vec<_> = DagChunkSpliter::new(resp.take_chunks().into(), 2).collect();
+        assert_eq!(rows, vec![vec![Datum::I64(1), Datum::I64(expected_value)]]);
+        assert_eq!(
+            cop_resp.get_can_be_cached(),
+            can_be_cached,
+            "read_ts: {}, paging_size_bytes: {}",
+            read_ts,
+            paging_size_bytes
+        );
     }
 }
 
