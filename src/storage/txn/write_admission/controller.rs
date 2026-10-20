@@ -307,6 +307,7 @@ impl TenantBlock {
         Self::ElasticCredit,
     ];
 
+    /// Stable metric label for this diagnostic head state.
     pub fn label(self) -> &'static str {
         match self {
             Self::None => "none",

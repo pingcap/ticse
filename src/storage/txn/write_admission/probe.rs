@@ -8,11 +8,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Retains at most five disjoint IO health/demand windows for one Store.
 #[derive(Default)]
 pub struct Exploration {
     windows: VecDeque<(Instant, bool, bool)>,
 }
 impl Exploration {
+    /// Discard exploration evidence without changing credit or controller
+    /// actions.
     pub fn clear(&mut self) {
         self.windows.clear();
     }
@@ -46,15 +49,18 @@ impl Exploration {
                 now.saturating_duration_since(*at) <= Duration::from_millis(500)
             })
     }
+    /// Number of completed IO windows retained for diagnostics.
     pub fn len(&self) -> usize {
         self.windows.len()
     }
+    /// Count of healthy retained windows.
     pub fn healthy(&self) -> usize {
         self.windows
             .iter()
             .filter(|(_, healthy, _)| *healthy)
             .count()
     }
+    /// Count of healthy retained windows with executable credit-bound demand.
     pub fn demand(&self) -> usize {
         self.windows
             .iter()

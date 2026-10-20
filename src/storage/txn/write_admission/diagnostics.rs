@@ -76,6 +76,7 @@ pub struct Timer {
     started: Option<Instant>,
 }
 impl Timer {
+    /// Start a phase timer only when detailed diagnostics are enabled.
     pub fn new(phase: Phase, enabled: bool) -> Self {
         Self {
             phase,
@@ -90,6 +91,7 @@ impl Drop for Timer {
         }
     }
 }
+/// Record a completed phase in seconds; callers gate detailed diagnostics.
 pub fn record(phase: Phase, seconds: f64) {
     LOOP_TIMES[phase as usize].observe(seconds);
 }
@@ -99,6 +101,8 @@ pub struct Guard<'a, T> {
     guard: Option<MutexGuard<'a, T>>,
     timing: Option<(Operation, Instant, Instant)>,
 }
+/// Acquire the controller mutex, publishing enabled wait/hold timing after
+/// unlock.
 pub fn lock<T>(mutex: &Mutex<T>, operation: Operation, enabled: bool) -> Guard<'_, T> {
     let before = enabled.then(Instant::now);
     let guard = mutex.lock();
