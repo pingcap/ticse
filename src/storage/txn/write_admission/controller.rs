@@ -1587,12 +1587,16 @@ impl<T> Controller<T> {
         let since = *self.healthy_since.get_or_insert(now);
         let healthy_for = now.saturating_duration_since(since);
         let budget = self.io_budget.as_ref().unwrap();
+        let (elastic_pending, private_pending, _) = self.budget_backlog();
+        let memory_recovery_demand =
+            combined && self.memory.regulated && (elastic_pending || private_pending);
         let binding = (if probing_io && detailed_io {
             io_decision.probe_binding
         } else {
             io_decision.binding
         }) || budget.shortfall > 0.0
-            || self.has_elastic_backlog();
+            || elastic_pending
+            || (memory_recovery_demand && io_decision.partition_binding);
         if self.dynamic_causes == 0 && io_healthy && io_decision.recover && binding && drained {
             self.validated_rate = Some(rate);
             self.validated_active_set_epoch = budget.active_set_epoch();
@@ -1628,7 +1632,7 @@ impl<T> Controller<T> {
             && io_decision.old_work_retired
             && historical.is_some_and(|point| rate < point);
         let io_recovery = if probing_io && detailed_io {
-            io_decision.probe_ready
+            io_decision.probe_ready || (memory_recovery_demand && io_decision.partition_probe_ready)
         } else {
             io_healthy && (io_decision.recover || (coarse_io && drained))
         };
@@ -2155,6 +2159,63 @@ mod tests {
         assert_eq!(c.recovery.attempts, 2);
         assert_eq!(c.recovery.confirmed, 1);
         assert_eq!(c.recovery.interrupted, 0);
+    }
+
+    #[test]
+    fn test_fast_memory_recovery_recognizes_alternating_partition_waits() {
+        for memory_bytes in [None, Some(400), Some(650)] {
+            let now = Instant::now();
+            let mut c = dynamic_controller(now);
+            c.dynamic_causes = LSM_CAUSE;
+            c.state = State::Regulated;
+            c.rate = Some(1_600.0);
+            c.allocate_io(now);
+            if memory_bytes.is_some() {
+                c.memory.cut(now);
+            }
+            let mut pending = request(2, 800, now);
+            pending.deadline = now + Duration::from_secs(60);
+            c.enqueue(pending, 1, now).unwrap();
+
+            for second in 1..=26 {
+                super::super::budget::tests::seed_alternating_partition_demand(
+                    c.io_budget.as_mut().unwrap(),
+                );
+                for tick in 1..=10 {
+                    let generation = (second - 1) * 10 + tick;
+                    let at = now + Duration::from_millis(generation * 100);
+                    if let Some(bytes) = memory_bytes {
+                        c.memory.observe(
+                            Some(kvengine::limiter::store_guard::MemorySample {
+                                at,
+                                bytes,
+                                soft: 600,
+                                hard: 2000,
+                                enabled: true,
+                            }),
+                            false,
+                            at,
+                        );
+                    }
+                    let io = super::super::budget::tests::sample(at, generation, 100);
+                    c.update_feedback(pressure(at, generation, Health::Healthy), Some(io), at);
+                    if second < 20 && memory_bytes != Some(650) {
+                        assert_eq!(c.rate, Some(1_600.0));
+                    }
+                }
+            }
+
+            if memory_bytes == Some(400) {
+                assert_eq!(c.rate, Some(1_680.0));
+                assert_eq!(c.memory.probes, 1);
+                assert_eq!(c.reason, "healthy_probe");
+            } else {
+                // Slow-only feedback keeps its existing demand rule. Fast
+                // feedback above soft must still veto every recovery probe.
+                assert!(c.rate.unwrap() <= 1_600.0);
+                assert_eq!(c.memory.probes, 0);
+            }
+        }
     }
 
     #[test]

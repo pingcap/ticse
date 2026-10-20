@@ -1091,6 +1091,9 @@ Experimental foreground write-admission calibration:
   include retired reader-held memtables but exclude unapplied work and RSS.
   Actual-grant anchors apply only to elastic capacity, never unused private
   guarantees; proportional guarantee cuts require renewed headroom evidence.
+  After fast memory regulation, recovery demand counts the union of runnable
+  private/elastic credit waits: alternating queue heads must not look idle.
+  This alternative demand gate retains all memory and IO health checks.
   Hysteresis and conservative headroom are not an absolute memory bound.
 - Ordinary grants consume a Store-wide positive-credit bucket as well as their
   private or elastic ledger. Only elastic ledgers can borrow within the debt
