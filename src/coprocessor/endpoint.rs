@@ -29,7 +29,6 @@ use futures::{
     channel::{mpsc, oneshot},
     prelude::*,
 };
-use futures_util::future::try_join_all;
 use kvengine::{
     KvEngineConfig, SnapAccess,
     context::{IaCtx, SnapCtx},
@@ -2628,7 +2627,10 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
         tp => return Err(Error::Other(format!("unsupported tp {}", tp))),
     };
     let deadline = Deadline::from_now(max_handle_duration);
-    let mut resp = check_deadline(handler.handle_request(), deadline).await??;
+    let mut resp =
+        kvengine::ia::abort_on_memory_limit(check_deadline(handler.handle_request(), deadline))
+            .await
+            .map_err(|_| Error::MemoryQuotaExceeded)???;
 
     let mut exec_summary = ExecSummary::default();
     handler.collect_scan_summary(&mut exec_summary);
@@ -2678,19 +2680,24 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
     })
 }
 
+/// Prefetch missing SST segments and retain the returned guards through request
+/// execution. Memory stores skip the batch when full admission is unavailable.
 pub async fn prefetch_ia_remote_segments(
     tag: &str,
     snap_ctx: &SnapCtx,
     snap_access: &SnapAccess,
     ranges: &[coppb::KeyRange],
     deadline: Deadline,
-) -> Result<Option<f64> /* cache_hit */> {
+) -> Result<(
+    Option<f64>, // cache_hit
+    Vec<kvengine::ia::manager::PrefetchedSegment>,
+)> {
     if snap_access.is_sync() {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
     let IaCtx::Enabled(ia_mgr, _) = &snap_ctx.ia_ctx else {
         debug_assert!(false, "IA must be enabled when snap is async");
-        return Ok(None);
+        return Ok((None, Vec::new()));
     };
     fail_point!("prefetch_ia_remote_segments_err", |action| {
         match action.as_deref() {
@@ -2713,17 +2720,26 @@ pub async fn prefetch_ia_remote_segments(
     }
 
     if segments.is_empty() {
-        return Ok(Some(1.0));
+        return Ok((Some(1.0), Vec::new()));
     }
     segments.sort();
     segments.dedup();
+    let Some(reservations) = timeout_at(deadline, ia_mgr.reserve_prefetch(&segments))
+        .await
+        .map_err(|_| Error::DeadlineExceeded)?
+        .map_err(|err| -> Error { box_err!("reserve prefetch segments failed: {:?}", err) })?
+    else {
+        return Ok((None, Vec::new()));
+    };
+    let mut reservations = reservations.into_iter();
     info!("{} prefetch remote segments", tag; "segments" => ?segments);
 
     let prefetch_segments = segments.len();
     let keyspace_id = snap_access.get_keyspace_id();
     let from_ia_region = snap_access.from_ia_region();
-    let mut tasks = vec![];
+    let mut tasks = tokio::task::JoinSet::new();
     for (ident, ftype) in segments {
+        let reservation = reservations.next();
         let tag = tag.to_string();
         let mgr = ia_mgr.clone();
         let dfs = snap_ctx.dfs.clone();
@@ -2735,6 +2751,7 @@ pub async fn prefetch_ia_remote_segments(
                 deadline,
                 Some(dfs.deref()),
                 from_ia_region,
+                reservation,
             ).map_err(|err| -> Error {
                 error!("{} prefetch segment failed", tag; "ident" => %ident, "ftype" => ?ftype, "err" => ?err);
                 if let kvengine::table::Error::DeadlineExceeded(_) = err {
@@ -2744,19 +2761,31 @@ pub async fn prefetch_ia_remote_segments(
                 }
             }).await
         };
-        tasks.push(ia_mgr.spawn(TrackedFuture::new(task)));
+        {
+            let _enter = ia_mgr.enter_runtime();
+            tasks.spawn(tikv_util::init_task_local(TrackedFuture::new(task)));
+        }
     }
 
-    match timeout_at(deadline, try_join_all(tasks)).await {
-        Ok(res) => {
-            let res = res.map_err(|err| -> Error {
+    let collect = async move {
+        let mut retained = Vec::new();
+        while let Some(result) = tasks.join_next().await {
+            let segment = result.map_err(|err| -> Error {
                 box_err!("{} prefetch: join tasks failed: {:?}", tag, err)
-            })?;
-            res.into_iter().collect::<Result<()>>()?;
+            })??;
+            if let Some(segment) = segment {
+                retained.push(segment);
+            }
+        }
+        Ok::<_, Error>(retained)
+    };
+    match timeout_at(deadline, collect).await {
+        Ok(res) => {
+            let retained = res?;
             let cache_hit = (total_segments - prefetch_segments) as f64 / total_segments as f64;
             info!("{} prefetch ia remote segments", tag;
                 "prefetch_segments" => prefetch_segments, "cache_hit" => cache_hit);
-            Ok(Some(cache_hit))
+            Ok((Some(cache_hit), retained))
         }
         Err(_) => Err(Error::DeadlineExceeded),
     }

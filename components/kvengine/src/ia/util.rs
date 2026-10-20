@@ -338,11 +338,11 @@ pub enum IaCapacity {
         main_queue: QueueOptions,
     },
     MemoryCap(AbsoluteOrPercentSize),
-    /// Small queue in memory & main queue in disk.
+    /// Small queue in memory and a configured main-queue target.
     MemoryAndDiskCap(
         AbsoluteOrPercentSize, // mem_cap
         Vec<PathBuf>,          // local_dirs
-        AbsoluteOrPercentSize, // disk_cap
+        AbsoluteOrPercentSize, // main_queue_cap
     ),
 }
 
@@ -561,6 +561,8 @@ impl IaManagerOptionsBuilder {
         }
 
         let mut options = IaManagerOptions {
+            bounded_memory_store: false,
+            memory_limiter: None,
             small_queue: QueueOptions::default(),
             main_queue: QueueOptions::default(),
             segment_size,
@@ -605,6 +607,11 @@ pub struct IaConfig {
     pub mem_cap: AbsoluteOrPercentSize,
     #[online_config(skip)]
     pub disk_cap: AbsoluteOrPercentSize,
+    /// Main-queue capacity target for memory-backed IA. Percentages use the
+    /// process/container memory limit and are clamped by the shared retention
+    /// budget at manager startup. Ignored by disk-backed IA.
+    #[online_config(skip)]
+    pub memory_main_queue_cap: AbsoluteOrPercentSize,
     #[online_config(skip)]
     pub segment_size: i64,
     #[online_config(skip)]
@@ -644,6 +651,7 @@ impl Default for IaConfig {
         Self {
             mem_cap: Default::default(),
             disk_cap: Default::default(),
+            memory_main_queue_cap: AbsoluteOrPercentSize::Percent(100.0),
             segment_size: IA_SEGMENT_SIZE_DEF,
             freq_update_interval: ReadableDuration(IA_FREQ_UPDATE_INTERVAL_DEF),
             dfs_concurrency: IA_DFS_CONCURRENCY_DEF,
@@ -668,7 +676,15 @@ impl Default for IaConfig {
 
 impl IaConfig {
     pub fn to_manager_options(&self, data_paths: Vec<PathBuf>) -> Result<IaManagerOptions> {
-        let cap = IaCapacity::MemoryAndDiskCap(self.mem_cap, data_paths, self.disk_cap);
+        self.to_manager_options_with_main_queue_cap(data_paths, self.disk_cap)
+    }
+
+    pub fn to_manager_options_with_main_queue_cap(
+        &self,
+        data_paths: Vec<PathBuf>,
+        main_queue_cap: AbsoluteOrPercentSize,
+    ) -> Result<IaManagerOptions> {
+        let cap = IaCapacity::MemoryAndDiskCap(self.mem_cap, data_paths, main_queue_cap);
         let sync_read_concurrency = if self.disable_sync_read {
             0
         } else {
@@ -703,6 +719,7 @@ impl IaConfig {
         Self {
             mem_cap: 0.into(),
             disk_cap: 0.into(),
+            memory_main_queue_cap: 0.into(),
             ..Default::default()
         }
     }

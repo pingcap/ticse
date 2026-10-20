@@ -288,7 +288,16 @@ impl SnapAccess {
         if matches!(ctx.ia_ctx, IaCtx::Disabled(_)) {
             tables_size += estimate_tables_size_from_snapshot(snap, ctx.prepare_type);
         }
-        let mem_limiter_guard = match memory_limiter.acquire(tables_size as u64) {
+        let mut admission = memory_limiter.acquire(tables_size as u64);
+        if let (Err(exceeded), IaCtx::Enabled(manager, _)) = (&admission, &ctx.ia_ctx) {
+            if tables_size as u64 <= memory_limiter.capacity() {
+                // Evict cache entries through FIFO before retrying admission;
+                // backing held by active readers remains charged until released.
+                manager.reclaim_memory(*exceeded).await?;
+                admission = memory_limiter.acquire(tables_size as u64);
+            }
+        }
+        let mem_limiter_guard = match admission {
             Ok(guard) => guard,
             Err(exceeded_size) => {
                 warn!("{} memory limit exceeded", tag;
@@ -3999,6 +4008,7 @@ pub struct CloudColumnarReader {
     schema: Schema,
     keyspace_id: u32,
     ia_ctx: IaCtx,
+    prefetched_segments: Vec<crate::ia::manager::PrefetchedSegment>,
     inited: bool,
 
     read_block_cost: f64,
@@ -4158,6 +4168,7 @@ impl CloudColumnarReader {
             read_block_cost: 0.0,
             serialize_cost: 0.0,
             ia_ctx,
+            prefetched_segments: Vec::new(),
             inited: false,
         };
         // Do not call init here to avoid blocking the dispatch thread.
@@ -4168,7 +4179,7 @@ impl CloudColumnarReader {
         if let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx {
             let ia_mgr = ia_mgr.clone();
             let start = Instant::now_coarse();
-            let prefetch = self
+            let (prefetch, prefetched_segments) = self
                 .runtime
                 .block_on(self.reader.prefetch_ia_remote_segments(
                     &self.tag,
@@ -4181,6 +4192,7 @@ impl CloudColumnarReader {
                         format!("prefetch_ia_remote_segments failed: {:?}", e).into(),
                     )
                 })?;
+            self.prefetched_segments = prefetched_segments;
             COLUMNAR_PREFETCH_HISTOGRAM.observe(start.saturating_elapsed_secs());
             COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM.observe(prefetch.unwrap_or(1.0) * 100.0);
         }
