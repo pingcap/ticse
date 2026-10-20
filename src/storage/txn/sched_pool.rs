@@ -352,7 +352,6 @@ impl SchedPool {
                     &mut extras,
                     &TaskMetadata {
                         keyspace_id,
-                        sql_class_id: 0,
                         sql_digest: None,
                         fair_cpu_admission: None,
                     },
@@ -561,7 +560,6 @@ mod tests {
                 &mut extras,
                 &TaskMetadata {
                     keyspace_id: 7,
-                    sql_class_id: 0,
                     sql_digest: None,
                     fair_cpu_admission: None,
                 },

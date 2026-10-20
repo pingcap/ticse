@@ -573,10 +573,9 @@ Where it matters.
   validation instead of being treated as a refill-cadence optimization.
 - `enable-fair-allocation` is a legacy-throttle burst-share guard. It is not the
   read-pool keyspace fairness switch.
-- SQL CPU budgets are node-local. Static class policies keep their configured
-  keyspaces local, including class zero; startup-opt-in `auto-sql-cpu` keeps all
-  tenants local even before pressure enables digest discovery. Both paths retain
-  the upstream SQL identity across KV and coprocessor requests. Remote workers
+- SQL CPU budgets are node-local. Startup-opt-in `auto-sql-cpu` keeps all
+  tenants local even before pressure enables digest discovery. Requests retain
+  the upstream SQL digest across KV and coprocessor requests. Remote workers
   do not share these budgets, so offloading would bypass their limits.
 
 ### Coprocessor concurrency compatibility
@@ -986,8 +985,8 @@ Heuristics used.
 - Only batch normal priority GETs.
 - Batch size is capped by MAX_BATCH_GET_REQUEST_COUNT.
 - Batching depends on pool size and queue size.
-- Batches are partitioned by keyspace and static SQL class, plus the stable
-  digest when `auto-sql-cpu` is enabled, regardless of current tenant pressure.
+- Batches are partitioned by keyspace and, when `auto-sql-cpu` is enabled,
+  the stable SQL digest, regardless of current tenant pressure.
   Load-based split also partitions by Region so the shared read-pool future has
   one Region CPU owner. Its resource tag carries every point key in that Region
   batch and charges the future CPU once.

@@ -18,9 +18,6 @@ pub struct CpuThrottleConfig {
     /// gets 2 cores, etc.
     pub keyspace_cpu_quotas: String,
 
-    /// Startup-fixed JSON selectors and fractional tenant CPU caps.
-    pub sql_class_cpu_limits: String,
-
     /// Uniform per-tenant CPU cap ratio for Essential.
     /// 0.0 disables tenant cap mode.
     /// > 0.0 auto-creates per-keyspace buckets with this cap against node CPU.
@@ -164,35 +161,6 @@ impl Default for CpuThrottleConfig {
 }
 
 impl CpuThrottleConfig {
-    /// Validates the startup SQL class rules and reports whether any exist.
-    pub fn has_sql_class_limits(&self) -> Result<bool, String> {
-        crate::sql_class::has_sql_class_cpu_limits(&self.sql_class_cpu_limits)
-    }
-
-    /// Validates fixed policy and ensures every tenant can obtain a parent
-    /// quota.
-    pub fn validate_sql_class_limits(&self) -> Result<(), String> {
-        self.auto_sql_cpu.validate()?;
-        let keyspaces = crate::sql_class::sql_class_keyspaces(&self.sql_class_cpu_limits)?;
-        if self.tenant_max_cpu_ratio == 0.0 {
-            let quotas = self.keyspace_cpu_us();
-            for keyspace_id in keyspaces {
-                let finite_config_quota = matches!(
-                    quotas.get(&keyspace_id),
-                    Some(quota) if *quota > 0 && *quota < u64::MAX
-                );
-                let pd_can_supply_quota = self.enable_pd_service_limit
-                    && (self.pd_override_config || !quotas.contains_key(&keyspace_id));
-                if !finite_config_quota && !pd_can_supply_quota {
-                    return Err(format!(
-                        "SQL class keyspace {keyspace_id} requires a finite keyspace_cpu_quotas entry, tenant_max_cpu_ratio, or PD service limits allowed to override its configured quota"
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Convert millicores to microseconds per refill interval
     ///
     /// # Arguments
@@ -381,7 +349,7 @@ impl CpuThrottleConfig {
 
     /// Validate configuration
     pub fn validate(&self) -> Result<(), String> {
-        self.validate_sql_class_limits()?;
+        self.auto_sql_cpu.validate()?;
         if self.high_watermark <= self.low_watermark {
             return Err(format!(
                 "high_watermark ({}) must be greater than low_watermark ({})",
@@ -521,45 +489,6 @@ impl CpuThrottleConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_sql_class_policy_requires_a_possible_finite_parent_quota() {
-        let mut config = CpuThrottleConfig::default();
-        config.sql_class_cpu_limits = r#"[{"keyspace_id":7,"class_id":1,"name":"batch","max_ratio":0.8,"resource_groups":["batch"]}]"#.into();
-        config.enable_pd_service_limit = false;
-        config.tenant_max_cpu_ratio = 0.0;
-        config.keyspace_cpu_quotas.clear();
-        config.validate_sql_class_limits().unwrap_err();
-        config.keyspace_cpu_quotas = "7:0".into();
-        config.validate_sql_class_limits().unwrap_err();
-        config.keyspace_cpu_quotas = "7:1000".into();
-        config.validate_sql_class_limits().unwrap();
-        config.keyspace_cpu_quotas.clear();
-        config.enable_pd_service_limit = true;
-        config.validate_sql_class_limits().unwrap();
-        config.enable_pd_service_limit = false;
-        config.tenant_max_cpu_ratio = 0.5;
-        config.validate_sql_class_limits().unwrap();
-    }
-
-    #[test]
-    fn test_sql_class_policy_rejects_unlimited_quota_that_pd_cannot_override() {
-        let mut config = CpuThrottleConfig::default();
-        config.sql_class_cpu_limits = r#"[{"keyspace_id":7,"class_id":1,"name":"batch","max_ratio":0.8,"resource_groups":["batch"]}]"#.into();
-        config.enable_pd_service_limit = true;
-        config.pd_override_config = false;
-        config.keyspace_cpu_quotas = "7:0".into();
-        config.validate_sql_class_limits().unwrap_err();
-
-        // PD skips explicitly configured tenants unless override is enabled.
-        config.pd_override_config = true;
-        config.validate_sql_class_limits().unwrap();
-        config.pd_override_config = false;
-        config.keyspace_cpu_quotas = "8:0".into();
-        config.validate_sql_class_limits().unwrap();
-        config.keyspace_cpu_quotas = "7:1000".into();
-        config.validate_sql_class_limits().unwrap();
-    }
 
     #[test]
     fn test_millicores_to_us_conversion() {

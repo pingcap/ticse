@@ -1222,7 +1222,6 @@ mod tests {
         fn admit(
             &self,
             _keyspace_id: u32,
-            _sql_class_id: u32,
             _sql_digest: Option<[u8; 32]>,
             _task_type: u8,
             _deadline: Option<std::time::Instant>,
@@ -1291,7 +1290,6 @@ mod tests {
             &mut extras,
             &TaskMetadata {
                 keyspace_id: 1,
-                sql_class_id: 0,
                 sql_digest: None,
                 fair_cpu_admission: Some(FairCpuAdmissionMetadata {
                     task_type: FairCpuTaskType::KvScanLock as u8,

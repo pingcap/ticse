@@ -1726,8 +1726,6 @@ impl Drop for CpuTokenHandle {
 /// CPU throttle manager
 /// Manages global and per-keyspace token buckets
 pub struct CpuThrottleManager {
-    /// Startup-fixed tenant/class budgets used only by fair CPU admission.
-    sql_class_cpu_limits: crate::sql_class::SqlClassCpuLimits,
     /// Pressure-triggered accounting and a temporary dominant-digest cap.
     auto_sql_cpu_limits: crate::auto_sql::AutoSqlCpuLimits,
     /// Global token bucket
@@ -2084,20 +2082,12 @@ impl CpuThrottleManager {
             }
         }
 
-        let sql_class_cpu_limits = crate::sql_class::SqlClassCpuLimits::new(
-            &config.sql_class_cpu_limits,
-            refill_interval_ms,
-            burst_window_ms,
-        )
-        .expect("SQL class CPU configuration must be validated before manager construction");
-
         CpuThrottleManager {
             auto_sql_cpu_limits: crate::auto_sql::AutoSqlCpuLimits::new(
                 config.auto_sql_cpu.clone(),
                 refill_interval_ms,
                 burst_window_ms,
             ),
-            sql_class_cpu_limits,
             global_bucket,
             fair_global_cpu_gate_registered: AtomicBool::new(false),
             fair_charge_state: AtomicU64::new(pack_fair_charge_state(FAIR_CHARGE_SCALE_ONE, 0)),
@@ -2427,31 +2417,12 @@ impl CpuThrottleManager {
         Ok((handle, false))
     }
 
-    /// Whether fixed or automatic policy requires query-aware CPU admission.
-    pub fn has_sql_class_limits(&self) -> bool {
-        !self.sql_class_cpu_limits.is_empty() || self.auto_sql_cpu_enabled()
-    }
-
-    /// Whether a tenant needs query-aware queues and local execution. Automatic
-    /// policy requires this even while cold, before a digest has been selected.
-    pub fn has_sql_class_limits_for_keyspace(&self, keyspace_id: u32) -> bool {
-        self.sql_class_cpu_limits.contains_keyspace(keyspace_id) || self.auto_sql_cpu_enabled()
-    }
-
-    /// Whether the tenant has fixed selectors that require classifying tags.
-    /// Automatic-only tenants extract their digest separately and can skip
-    /// static classification entirely.
-    pub fn has_sql_class_selectors(&self, keyspace_id: u32) -> bool {
-        self.sql_class_cpu_limits.contains_keyspace(keyspace_id)
-    }
-
     /// Whether read requests must retain their upstream SQL digest.
     pub fn auto_sql_cpu_enabled(&self) -> bool {
         self.auto_sql_cpu_limits.enabled()
     }
 
-    /// The current automatic target. Static classes remain independently
-    /// enforceable; the digest identity never replaces their class IDs.
+    /// Current exact SQL digest selected for a tenant's automatic child cap.
     pub fn limited_sql_digest(&self, keyspace_id: u32) -> Option<[u8; 32]> {
         self.auto_sql_cpu_limits.target_digest(keyspace_id)
     }
@@ -2462,24 +2433,7 @@ impl CpuThrottleManager {
         self.auto_sql_cpu_limits.maintain(Instant::now());
     }
 
-    /// Enumerates policy tenants so PD can discover their quota before traffic.
-    pub fn sql_class_keyspace_ids(&self) -> impl Iterator<Item = u32> + '_ {
-        self.sql_class_cpu_limits.keyspace_ids()
-    }
-
-    /// Classifies an RPC within its tenant. Exact resource-group matches take
-    /// precedence over SQL digest matches; zero is the unclassified class.
-    pub fn classify_sql(
-        &self,
-        keyspace_id: u32,
-        resource_group_name: &str,
-        sql_digest: &[u8],
-    ) -> u32 {
-        self.sql_class_cpu_limits
-            .classify(keyspace_id, resource_group_name, sql_digest)
-    }
-
-    fn sql_class_parent_quota_us(&self, keyspace_id: u32) -> Option<u64> {
+    fn query_parent_quota_us(&self, keyspace_id: u32) -> Option<u64> {
         self.tenant_cap_quota_us().or_else(|| {
             self.keyspace_buckets
                 .get(&keyspace_id)
@@ -2487,95 +2441,49 @@ impl CpuThrottleManager {
         })
     }
 
-    fn synchronize_sql_class_quota(&self, keyspace_id: u32) {
+    fn synchronize_query_cpu_quota(&self, keyspace_id: u32) {
         // Call only after dropping keyspace DashMap guards. Admission takes
         // the ledger lock before reading the quota map, so reversing that
         // order here would deadlock concurrent quota updates and dispatch.
-        self.sql_class_cpu_limits
-            .synchronize_quota(keyspace_id, || self.sql_class_parent_quota_us(keyspace_id));
         self.auto_sql_cpu_limits.synchronize_quota(
             keyspace_id,
-            || self.sql_class_parent_quota_us(keyspace_id),
+            || self.query_parent_quota_us(keyspace_id),
             Instant::now(),
         );
     }
 
-    /// Returns the next retry time if a configured tenant or SQL class lacks
-    /// CPU budget. Missing or unlimited parent quotas wait for a finite quota.
-    /// Tenants without SQL class policy retain the existing global-only path.
-    pub fn sql_class_cpu_retry_at(&self, keyspace_id: u32, class_id: u32) -> Option<Instant> {
-        self.sql_class_cpu_limits
-            .retry_at(keyspace_id, class_id, || {
-                self.sql_class_parent_quota_us(keyspace_id)
-            })
-    }
-
-    /// Charges measured, unscaled CPU to the configured tenant and selected
-    /// SQL class. Class zero charges the tenant only. Returns true when either
-    /// budget is exhausted; the caller must also charge the global controller.
-    /// Final CPU tails must be charged even after cancellation or completion.
-    pub fn consume_sql_class_cpu(&self, keyspace_id: u32, class_id: u32, cpu_us: u64) -> bool {
-        self.sql_class_cpu_limits
-            .consume(keyspace_id, class_id, cpu_us, || {
-                self.sql_class_parent_quota_us(keyspace_id)
-            })
-    }
-
-    /// Checks fixed and automatically selected child budgets against one
-    /// tenant parent. An automatic-only tenant gets a measured parent ledger;
-    /// fixed-policy tenants keep their existing parent without double charging.
+    /// Checks the measured tenant parent and any selected exact-digest child.
+    /// Unknown, zero or unlimited quotas bypass automatic accounting until a
+    /// usable finite quota is discovered. CPU is charged after execution.
     pub fn query_cpu_retry_at(
         &self,
         keyspace_id: u32,
-        class_id: u32,
         sql_digest: Option<&[u8; 32]>,
     ) -> Option<Instant> {
-        let fixed = self.sql_class_cpu_retry_at(keyspace_id, class_id);
-        if !self.auto_sql_cpu_enabled() {
-            return fixed;
-        }
-        let has_fixed = self.sql_class_cpu_limits.contains_keyspace(keyspace_id);
-        let parent_exhausted = has_fixed && self.sql_class_cpu_retry_at(keyspace_id, 0).is_some();
-        let automatic = self.auto_sql_cpu_limits.retry_at(
+        self.auto_sql_cpu_limits.retry_at(
             keyspace_id,
             sql_digest,
-            !has_fixed,
-            parent_exhausted,
-            || self.sql_class_parent_quota_us(keyspace_id),
+            || self.query_parent_quota_us(keyspace_id),
             Instant::now(),
-        );
-        match (fixed, automatic) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        }
+        )
     }
 
-    /// Accounts one measured checkpoint/tail exactly once to each applicable
-    /// budget. Automatic discovery includes untagged CPU in the denominator,
-    /// but only valid SQL fingerprints can become a throttling target.
+    /// Charges a measured, unscaled checkpoint or tail once to the tenant and
+    /// its selected digest. Unknown tags count toward aggregate CPU only.
+    /// The caller also charges the global controller, including final tails.
     pub fn consume_query_cpu(
         &self,
         keyspace_id: u32,
-        class_id: u32,
         sql_digest: Option<&[u8; 32]>,
         cpu_us: u64,
     ) -> bool {
-        let fixed = self.consume_sql_class_cpu(keyspace_id, class_id, cpu_us);
-        if !self.auto_sql_cpu_enabled() {
-            return fixed;
-        }
-        let has_fixed = self.sql_class_cpu_limits.contains_keyspace(keyspace_id);
-        let parent_exhausted = has_fixed && self.sql_class_cpu_retry_at(keyspace_id, 0).is_some();
-        let automatic = self.auto_sql_cpu_limits.observe_cpu(
+        self.auto_sql_cpu_limits.observe_cpu(
             keyspace_id,
             sql_digest,
             cpu_us,
-            !has_fixed,
-            parent_exhausted,
-            || self.sql_class_parent_quota_us(keyspace_id),
+            || self.query_parent_quota_us(keyspace_id),
             Instant::now(),
-        );
-        fixed || automatic
+        )
     }
 
     /// Returns the next retry deadline when fair read-pool dispatch is blocked.
@@ -2845,7 +2753,6 @@ impl CpuThrottleManager {
             return;
         }
         self.global_bucket.reset_to_capacity();
-        self.sql_class_cpu_limits.reset_after_dry_run();
         self.auto_sql_cpu_limits.reset_after_dry_run();
         update_global_bucket_metrics(&self.global_bucket);
     }
@@ -3754,14 +3661,11 @@ impl CpuThrottleManager {
             CPU_THROTTLE_TENANT_CAP_QUOTA_US.set(0);
             CPU_THROTTLE_TENANT_CAP_RATIO.set(ratio);
         }
-        // Fair SQL reads can use the uniform cap without ever creating a
-        // legacy keyspace bucket. Reconcile those policy tenants as well,
-        // including when disabling the cap leaves their parent unknown.
-        for keyspace_id in self.sql_class_cpu_limits.keyspace_ids() {
-            self.synchronize_sql_class_quota(keyspace_id);
-        }
+        // Automatic reads can use the uniform cap without ever creating a
+        // legacy keyspace bucket. Reconcile all tracked tenants, including
+        // when disabling the cap leaves their parent unknown.
         for keyspace_id in self.auto_sql_cpu_limits.keyspace_ids() {
-            self.synchronize_sql_class_quota(keyspace_id);
+            self.synchronize_query_cpu_quota(keyspace_id);
         }
     }
 
@@ -3975,7 +3879,7 @@ impl CpuThrottleManager {
             .with_label_values(&[keyspace_label])
             .set(clamp_gauge_value(bucket.current_refill_rate()));
         inflight_state.update_inflight_metrics(inflight_us, capacity_us);
-        self.synchronize_sql_class_quota(keyspace_id);
+        self.synchronize_query_cpu_quota(keyspace_id);
     }
 
     /// Add or update keyspace bucket.
@@ -4074,7 +3978,7 @@ impl CpuThrottleManager {
         self.keyspace_quotas.remove(&keyspace_id);
         self.burst_usage_tracker.remove_keyspace(keyspace_id);
         self.keyspace_inflight_states.remove(&keyspace_id);
-        self.synchronize_sql_class_quota(keyspace_id);
+        self.synchronize_query_cpu_quota(keyspace_id);
 
         let keyspace_label = keyspace_label(keyspace_id);
         let keyspace_label = keyspace_label.as_ref();
@@ -4164,192 +4068,119 @@ mod tests {
 
     const REFILL_INTERVAL_MATRIX_MS: [u64; 6] = [100, 50, 20, 10, 5, 1];
 
-    fn sql_class_config() -> CpuThrottleConfig {
+    fn auto_sql_config() -> CpuThrottleConfig {
         let mut config = CpuThrottleConfig::default();
-        config.refill_interval_ms = 60_000;
-        config.burst_window_ms = 60_000;
-        config.sql_class_cpu_limits = r#"[{"keyspace_id":1,"class_id":7,"name":"batch","max_ratio":0.8,"resource_groups":["batch"]}]"#.to_owned();
+        config.enabled = true;
+        config.refill_interval_ms = 100;
+        config.burst_window_ms = 100;
+        config.auto_sql_cpu.enabled = true;
         config
     }
 
+    /// Keep manager calls deterministic without changing their production
+    /// clock: a ledger never moves backward from this explicit future instant.
+    fn freeze_query_ledger(manager: &CpuThrottleManager, keyspace_id: u32) -> Instant {
+        let now = Instant::now() + Duration::from_secs(60);
+        assert!(
+            manager
+                .auto_sql_cpu_limits
+                .retry_at(
+                    keyspace_id,
+                    None,
+                    || manager.query_parent_quota_us(keyspace_id),
+                    now
+                )
+                .is_none()
+        );
+        now
+    }
+
     #[test]
-    fn test_sql_class_cpu_follows_pd_quota_without_charging_global_twice() {
-        let manager = CpuThrottleManager::new(sql_class_config(), 10_000, Default::default());
-        assert!(manager.has_sql_class_limits());
-        assert!(manager.has_sql_class_limits_for_keyspace(1));
-        assert!(!manager.has_sql_class_limits_for_keyspace(2));
-        assert_eq!(manager.classify_sql(1, "batch", &[]), 7);
-        assert!(manager.sql_class_cpu_retry_at(1, 7).is_some());
+    fn test_auto_sql_parent_follows_pd_discovery_removal_without_charging_global_twice() {
+        let manager = CpuThrottleManager::new(auto_sql_config(), 10_000, Default::default());
+        assert!(manager.auto_sql_cpu_enabled());
+        assert!(manager.query_cpu_retry_at(1, None).is_none());
+        assert!(!manager.consume_query_cpu(1, Some(&[1; 32]), 20_000));
         assert!(manager.update_keyspace_quota_for_pd_service_limit(1, 1_000));
-        assert!(manager.sql_class_cpu_retry_at(1, 7).is_none());
-        assert!(manager.consume_sql_class_cpu(1, 7, 801));
-        assert!(manager.sql_class_cpu_retry_at(1, 7).is_some());
-        assert!(manager.sql_class_cpu_retry_at(1, 0).is_none());
+        freeze_query_ledger(&manager, 1);
+        assert!(manager.consume_query_cpu(1, Some(&[1; 32]), 1_001));
+        assert!(manager.query_cpu_retry_at(1, None).is_some());
         assert_eq!(manager.global_available(), 10_000);
-        // PD removal and restoration must not erase the child CPU debt.
+
+        // Unknown quota explicitly releases automatic state. Rediscovery
+        // restores one measured parent, including for unclassified work.
         assert!(manager.remove_keyspace_for_pd_service_limit(1));
-        assert!(manager.sql_class_cpu_retry_at(1, 0).is_some());
-        assert!(manager.update_keyspace_quota_for_pd_service_limit(1, 1_000));
-        assert!(manager.sql_class_cpu_retry_at(1, 7).is_some());
+        assert!(manager.query_cpu_retry_at(1, None).is_none());
+        assert!(manager.auto_sql_cpu_limits.keyspace_ids().is_empty());
         assert!(manager.update_keyspace_quota_for_pd_service_limit(1, 2_000));
-        assert!(manager.sql_class_cpu_retry_at(1, 7).is_none());
-        assert!(manager.sql_class_cpu_retry_at(2, 0).is_none());
+        freeze_query_ledger(&manager, 1);
+        assert!(!manager.consume_query_cpu(1, None, 1_999));
+        assert!(manager.consume_query_cpu(1, Some(&[2; 32]), 1));
+        assert!(manager.query_cpu_retry_at(1, None).is_some());
+        assert!(manager.query_cpu_retry_at(2, None).is_none());
+        assert_eq!(manager.global_available(), 10_000);
     }
 
     #[test]
-    fn test_sql_class_cpu_follows_uniform_cap_and_resets_dry_run_debt() {
-        let mut config = sql_class_config();
-        config.tenant_max_cpu_ratio = 0.5;
-        config.enforce_global_limit = true;
-        config.enable_pd_service_limit = false;
-        let manager = CpuThrottleManager::new(config, 10_000, Default::default());
-        let quota = manager.tenant_cap_quota_us().unwrap();
-        assert!(manager.sql_class_cpu_retry_at(1, 7).is_none());
-        assert!(manager.consume_sql_class_cpu(1, 7, quota + 1));
-        manager.update_tenant_max_cpu_ratio(0.25);
-        assert!(manager.sql_class_cpu_retry_at(1, 0).is_some());
-        assert!(manager.sql_class_cpu_retry_at(1, 7).is_some());
-        manager.register_fair_global_cpu_gate();
-        manager.reset_fair_global_cpu_after_dry_run();
-        assert!(manager.sql_class_cpu_retry_at(1, 0).is_none());
-        assert!(manager.sql_class_cpu_retry_at(1, 7).is_none());
-        manager.update_tenant_max_cpu_ratio(0.0);
-        assert!(manager.sql_class_cpu_retry_at(1, 0).is_some());
-    }
-
-    #[test]
-    fn test_sql_class_quota_decrease_uses_new_rate_before_next_admission() {
+    fn test_auto_sql_manager_quota_updates_settle_before_next_admission() {
         for use_pd in [false, true] {
-            let mut config = sql_class_config();
-            config.refill_interval_ms = 10;
-            config.burst_window_ms = 10;
-            let manager = CpuThrottleManager::new(config, 10_000, [(1, 1_000)].into());
-            manager.sql_class_cpu_limits.set_elapsed_ms_for_test(0);
-            assert!(manager.consume_sql_class_cpu(1, 7, 801));
-
-            manager.sql_class_cpu_limits.set_elapsed_ms_for_test(5);
+            let manager = CpuThrottleManager::new(auto_sql_config(), 10_000, [(1, 1_000)].into());
+            let now = freeze_query_ledger(&manager, 1);
+            assert!(manager.consume_query_cpu(1, None, 1_001));
             if use_pd {
                 assert!(manager.update_keyspace_quota_for_pd_service_limit(1, 500));
             } else {
                 manager.update_config_keyspace_quotas([(1, 500)].into());
             }
-            // No admission runs between the update and the refill boundary.
-            // The 400us child refill must leave 1us of debt, rather than
-            // repaying it using the previous 800us rate.
-            manager.sql_class_cpu_limits.set_elapsed_ms_for_test(10);
-            assert!(manager.sql_class_cpu_retry_at(1, 7).is_some());
-            assert!(manager.sql_class_cpu_retry_at(1, 0).is_none());
-            manager.sql_class_cpu_limits.set_elapsed_ms_for_test(20);
-            assert!(!manager.consume_sql_class_cpu(1, 7, 398));
-            assert!(manager.consume_sql_class_cpu(1, 7, 1));
+            // No admission reads the updated quota before this refill. The
+            // manager must already have synchronized the ledger's new rate.
+            manager
+                .auto_sql_cpu_limits
+                .maintain(now + Duration::from_millis(100));
+            assert!(!manager.consume_query_cpu(1, None, 498));
+            assert!(manager.consume_query_cpu(1, Some(&[1; 32]), 1));
+            manager.update_keyspace_quota(1, 2_000);
+            manager
+                .auto_sql_cpu_limits
+                .maintain(now + Duration::from_millis(200));
+            assert!(!manager.consume_query_cpu(1, None, 1_999));
+            assert!(manager.consume_query_cpu(1, Some(&[2; 32]), 1));
         }
     }
 
     #[test]
-    fn test_sql_class_quota_increase_refills_at_new_rate_without_admission() {
-        let mut config = sql_class_config();
-        config.refill_interval_ms = 10;
-        config.burst_window_ms = 10;
-        let manager = CpuThrottleManager::new(config, 10_000, [(1, 1_000)].into());
-        manager.sql_class_cpu_limits.set_elapsed_ms_for_test(0);
-        assert!(manager.consume_sql_class_cpu(1, 7, 801));
-        manager.sql_class_cpu_limits.set_elapsed_ms_for_test(5);
-        manager.update_keyspace_quota(1, 2_000);
-
-        manager.sql_class_cpu_limits.set_elapsed_ms_for_test(10);
-        // With the new 1600us refill the child is full. A lazy quota update
-        // here would refill only 800us first and leave it one token short.
-        assert!(!manager.consume_sql_class_cpu(1, 7, 1_599));
-        assert!(manager.consume_sql_class_cpu(1, 7, 1));
-    }
-
-    #[test]
-    fn test_sql_class_pd_removal_does_not_refill_debt_while_quota_unknown() {
-        let mut config = sql_class_config();
-        config.refill_interval_ms = 10;
-        config.burst_window_ms = 10;
-        let manager = CpuThrottleManager::new(config, 10_000, [(1, 1_000)].into());
-        manager.sql_class_cpu_limits.set_elapsed_ms_for_test(0);
-        assert!(manager.consume_sql_class_cpu(1, 7, 801));
-        manager.sql_class_cpu_limits.set_elapsed_ms_for_test(5);
-        assert!(manager.remove_keyspace_for_pd_service_limit(1));
-
-        // Simulate a long discovery gap with no request or admission checks.
-        manager.sql_class_cpu_limits.set_elapsed_ms_for_test(100);
-        assert!(manager.update_keyspace_quota_for_pd_service_limit(1, 1_000));
-        assert!(manager.sql_class_cpu_retry_at(1, 7).is_some());
-        assert!(manager.sql_class_cpu_retry_at(1, 0).is_none());
-        manager.sql_class_cpu_limits.set_elapsed_ms_for_test(110);
-        assert!(!manager.consume_sql_class_cpu(1, 7, 798));
-        assert!(manager.consume_sql_class_cpu(1, 7, 1));
-    }
-
-    #[test]
-    fn test_sql_class_uniform_cap_changes_without_legacy_keyspace_bucket() {
-        let mut config = sql_class_config();
-        config.refill_interval_ms = 10;
-        config.burst_window_ms = 10;
+    fn test_auto_sql_uniform_cap_without_legacy_bucket_and_dry_run_reset() {
+        let mut config = auto_sql_config();
         config.tenant_max_cpu_ratio = 0.5;
         config.enforce_global_limit = true;
         config.enable_pd_service_limit = false;
         let manager = CpuThrottleManager::new(config, 10_000, Default::default());
-        manager.sql_class_cpu_limits.set_elapsed_ms_for_test(0);
-        let child_quota = (manager.tenant_cap_quota_us().unwrap() as f64 * 0.8).floor() as u64;
-        assert!(manager.consume_sql_class_cpu(1, 7, child_quota + 1));
+        let initial_quota = manager.tenant_cap_quota_us().unwrap();
+        let now = freeze_query_ledger(&manager, 1);
+        assert!(manager.consume_query_cpu(1, None, initial_quota + 1));
         assert_eq!(manager.keyspace_available(1), None);
 
-        manager.sql_class_cpu_limits.set_elapsed_ms_for_test(5);
         manager.update_tenant_max_cpu_ratio(0.25);
-        manager.sql_class_cpu_limits.set_elapsed_ms_for_test(10);
-        assert!(manager.sql_class_cpu_retry_at(1, 7).is_some());
-        assert!(manager.sql_class_cpu_retry_at(1, 0).is_none());
+        let lower_quota = manager.tenant_cap_quota_us().unwrap();
+        manager
+            .auto_sql_cpu_limits
+            .maintain(now + Duration::from_millis(100));
+        assert!(!manager.consume_query_cpu(1, None, lower_quota - 2));
+        assert!(manager.consume_query_cpu(1, Some(&[1; 32]), 1));
+        assert!(manager.query_cpu_retry_at(1, None).is_some());
+        assert_eq!(manager.keyspace_available(1), None);
 
-        // Disabling and restoring the cap must not refill an idle policy
-        // tenant from a rate that was no longer configured.
+        manager.register_fair_global_cpu_gate();
+        manager.reset_fair_global_cpu_after_dry_run();
+        assert!(manager.query_cpu_retry_at(1, None).is_none());
         manager.update_tenant_max_cpu_ratio(0.0);
-        manager.sql_class_cpu_limits.set_elapsed_ms_for_test(100);
+        assert!(manager.auto_sql_cpu_limits.keyspace_ids().is_empty());
+        assert!(manager.query_cpu_retry_at(1, None).is_none());
         manager.update_tenant_max_cpu_ratio(0.25);
-        assert!(manager.sql_class_cpu_retry_at(1, 7).is_some());
+        freeze_query_ledger(&manager, 1);
+        assert!(!manager.consume_query_cpu(1, None, lower_quota - 1));
+        assert!(manager.consume_query_cpu(1, None, 1));
         assert_eq!(manager.keyspace_available(1), None);
-        manager.sql_class_cpu_limits.set_elapsed_ms_for_test(110);
-        assert!(manager.sql_class_cpu_retry_at(1, 7).is_none());
-    }
-
-    #[test]
-    fn test_sql_class_concurrent_charges_and_quota_updates_preserve_all_cpu() {
-        let mut config = sql_class_config();
-        config.refill_interval_ms = 10;
-        config.burst_window_ms = 10;
-        let manager = CpuThrottleManager::new(config, 10_000, [(1, 1_000)].into());
-        manager.sql_class_cpu_limits.set_elapsed_ms_for_test(0);
-        assert!(manager.sql_class_cpu_retry_at(1, 7).is_none());
-        let barrier = Barrier::new(9);
-        thread::scope(|scope| {
-            for _ in 0..8 {
-                let manager = &manager;
-                let barrier = &barrier;
-                scope.spawn(move || {
-                    barrier.wait();
-                    for _ in 0..100 {
-                        manager.consume_sql_class_cpu(1, 7, 1);
-                    }
-                });
-            }
-            barrier.wait();
-            for _ in 0..100 {
-                manager.update_keyspace_quota(1, 500);
-                manager.update_keyspace_quota(1, 2_000);
-            }
-        });
-        manager.update_keyspace_quota(1, 1_000);
-        assert!(manager.sql_class_cpu_retry_at(1, 7).is_some());
-        assert!(!manager.consume_sql_class_cpu(1, 0, 199));
-        assert!(manager.consume_sql_class_cpu(1, 0, 1));
-
-        assert!(manager.consume_sql_class_cpu(1, 7, 13));
-        manager.sql_class_cpu_limits.set_elapsed_ms_for_test(10);
-        assert!(!manager.consume_sql_class_cpu(1, 7, 786));
-        assert!(manager.consume_sql_class_cpu(1, 7, 1));
     }
 
     /// Preserve the explicit 100ms interval used by the fixed microsecond

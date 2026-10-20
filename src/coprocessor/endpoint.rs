@@ -391,12 +391,12 @@ fn is_low_priority_dag_request(
 
 fn unary_fair_cpu_task_type(
     req_tag: ReqTag,
-    has_sql_class_limits: bool,
+    auto_sql_cpu_enabled: bool,
 ) -> Option<FairCpuTaskType> {
     match req_tag {
         ReqTag::select => Some(FairCpuTaskType::DagSelect),
         ReqTag::index => Some(FairCpuTaskType::DagIndex),
-        _ if has_sql_class_limits => Some(FairCpuTaskType::OtherRead),
+        _ if auto_sql_cpu_enabled => Some(FairCpuTaskType::OtherRead),
         _ => None,
     }
 }
@@ -963,13 +963,10 @@ impl<E: Engine> Endpoint<E> {
         self.set_remote_url(kvengine_config);
     }
 
-    /// Keeps tenants with static or automatic SQL CPU accounting on the node
-    /// that owns their budgets until remote workers share that protocol.
-    fn remote_context_for_keyspace(&self, keyspace_id: u32) -> Option<RemoteContext> {
-        if self
-            .read_pool
-            .has_sql_class_limits_for_keyspace(keyspace_id)
-        {
+    /// Keeps automatic SQL CPU accounting on the node that owns its budgets
+    /// until remote workers share that protocol.
+    fn remote_context_for_request(&self) -> Option<RemoteContext> {
+        if self.read_pool.auto_sql_cpu_enabled() {
             None
         } else {
             self.remote_ctx.clone()
@@ -1106,7 +1103,7 @@ impl<E: Engine> Endpoint<E> {
                 } else {
                     ReqTag::index
                 };
-                let remote_ctx = self.remote_context_for_keyspace(context.get_keyspace_id());
+                let remote_ctx = self.remote_context_for_request();
                 let lazy_remote_pattern = remote_ctx
                     .as_ref()
                     .filter(|ctx| {
@@ -1283,8 +1280,7 @@ impl<E: Engine> Endpoint<E> {
 
                 Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
-                let remote_ctx =
-                    self.remote_context_for_keyspace(req_ctx.context.get_keyspace_id());
+                let remote_ctx = self.remote_context_for_request();
                 if !is_streaming {
                     remote_dispatch_precharge_bytes = estimate_remote_db9_dispatch_extra_bytes(
                         &db9,
@@ -1361,8 +1357,7 @@ impl<E: Engine> Endpoint<E> {
                     cop_req,
                     ..Default::default()
                 };
-                let remote_ctx =
-                    self.remote_context_for_keyspace(req_ctx.context.get_keyspace_id());
+                let remote_ctx = self.remote_context_for_request();
                 let quota_limiter = self.quota_limiter.clone();
                 builder = Box::new(move |snap, req_ctx| {
                     statistics::analyze::AnalyzeContext::<_, F>::new_with_quota(
@@ -1413,8 +1408,7 @@ impl<E: Engine> Endpoint<E> {
                     cop_req,
                     ..Default::default()
                 };
-                let remote_ctx =
-                    self.remote_context_for_keyspace(req_ctx.context.get_keyspace_id());
+                let remote_ctx = self.remote_context_for_request();
                 builder = Box::new(move |snap, req_ctx| {
                     checksum::ChecksumContext::new(
                         checksum,
@@ -1891,11 +1885,8 @@ impl<E: Engine> Endpoint<E> {
         let req_tag = r.req_tag;
         let priority = req_ctx.context.get_priority();
         let keyspace_id = req_ctx.context.get_keyspace_id();
-        let sql_class_id = self.read_pool.sql_class_id(&req_ctx.context);
         let sql_digest = self.read_pool.sql_digest(&req_ctx.context);
-        let has_sql_class_limits = self
-            .read_pool
-            .has_sql_class_limits_for_keyspace(keyspace_id);
+        let auto_sql_cpu_enabled = self.read_pool.auto_sql_cpu_enabled();
         let region_id = req_ctx.context.region_id;
         let task_id = req_ctx.build_task_id();
         #[cfg(feature = "testexport")]
@@ -1922,7 +1913,7 @@ impl<E: Engine> Endpoint<E> {
         let tracker = Box::new(Tracker::new(req_ctx, r.req_tag, self.slow_log_threshold));
         allocated_bytes += tracker.approximate_mem_size();
 
-        let remote_ctx = self.remote_context_for_keyspace(keyspace_id);
+        let remote_ctx = self.remote_context_for_request();
         let (resource_enabled, resource_dry_run, resource_debug) = self
             .resource_controller
             .as_ref()
@@ -1951,7 +1942,7 @@ impl<E: Engine> Endpoint<E> {
         let (tx, rx) = oneshot::channel();
         let request_memory_quota_guard =
             Arc::new(Mutex::new(OwnedAllocated::new(self.memory_quota.clone())));
-        let fair_cpu_task_type = unary_fair_cpu_task_type(req_tag, has_sql_class_limits);
+        let fair_cpu_task_type = unary_fair_cpu_task_type(req_tag, auto_sql_cpu_enabled);
         let poll_cpu_recorder = read_limiter.as_ref().and_then(|read_limiter| {
             if !read_limiter.is_cpu_throttle_enabled() || fair_cpu_task_type.is_none() {
                 return None;
@@ -1966,7 +1957,7 @@ impl<E: Engine> Endpoint<E> {
             })
         });
         let fair_global_cpu_gate_active = self.read_pool.uses_fair_global_cpu_gate()
-            && (poll_cpu_recorder.is_some() || has_sql_class_limits);
+            && (poll_cpu_recorder.is_some() || auto_sql_cpu_enabled);
         let future = Self::handle_unary_request_impl(
             self.semaphore.clone(),
             tracker,
@@ -1992,11 +1983,10 @@ impl<E: Engine> Endpoint<E> {
             (Some(recorder), Some(task_type)) => ReadPoolTaskOptions::default()
                 .with_poll_cpu_recorder(recorder.clone() as Arc<dyn ReadPoolTaskPollCpuRecorder>)
                 .with_fair_cpu_admission(task_type, Some(request_deadline)),
-            (None, Some(task_type)) if has_sql_class_limits => ReadPoolTaskOptions::default()
+            (None, Some(task_type)) if auto_sql_cpu_enabled => ReadPoolTaskOptions::default()
                 .with_fair_cpu_admission(task_type, Some(request_deadline)),
             _ => ReadPoolTaskOptions::default(),
         }
-        .with_sql_class(sql_class_id)
         .with_sql_digest(sql_digest);
         let read_pool = self.read_pool.clone();
         TrackedFuture::new(async move {
@@ -2357,16 +2347,12 @@ impl<E: Engine> Endpoint<E> {
     }
 
     /// Attaches SQL CPU accounting to read paths outside legacy unary DAG
-    /// admission. Without static or automatic SQL limits, these paths retain
+    /// admission. Without automatic SQL limits, these paths retain
     /// their existing scheduling.
     fn other_read_task_options(&self, req_ctx: &ReqContext) -> ReadPoolTaskOptions {
         let mut options = ReadPoolTaskOptions::default()
-            .with_sql_class(self.read_pool.sql_class_id(&req_ctx.context))
             .with_sql_digest(self.read_pool.sql_digest(&req_ctx.context));
-        if !self
-            .read_pool
-            .has_sql_class_limits_for_keyspace(req_ctx.context.get_keyspace_id())
-        {
+        if !self.read_pool.auto_sql_cpu_enabled() {
             return options;
         }
         options = options.with_fair_cpu_admission(
@@ -3744,7 +3730,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sql_class_policy_enables_cpu_admission_for_non_dag_requests() {
+    fn test_auto_sql_enables_cpu_admission_for_non_dag_requests() {
         for tag in [
             ReqTag::db9_select,
             ReqTag::db9_index,
@@ -3772,14 +3758,21 @@ mod tests {
         }
     }
 
-    fn build_sql_class_test_endpoint<E: Engine>(
+    fn build_auto_sql_test_endpoint<E: Engine>(
         engine: E,
+        enabled: bool,
     ) -> (Endpoint<E>, Arc<CpuThrottleManager>, ReadPool) {
         let cpu_config = resource_control::CpuThrottleConfig {
             enabled: true,
             refill_interval_ms: 60_000,
             burst_window_ms: 60_000,
-            sql_class_cpu_limits: r#"[{"keyspace_id":1,"class_id":7,"name":"batch","max_ratio":0.8,"resource_groups":["batch"]}]"#.into(),
+            auto_sql_cpu: resource_control::AutoSqlCpuSettings {
+                enabled,
+                window: tikv_util::config::ReadableDuration::millis(10),
+                min_cpu_time: tikv_util::config::ReadableDuration::millis(1),
+                cooldown_windows: 60,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let manager = Arc::new(CpuThrottleManager::new(
@@ -3790,10 +3783,11 @@ mod tests {
         let mut resource_config = resource_control::Config::default();
         resource_config.enabled = true;
         resource_config.cpu_throttle.enabled = true;
+        resource_config.cpu_throttle.auto_sql_cpu.enabled = enabled;
         let read_limiter = ReadLimiter::new(resource_config.clone());
         read_limiter.set_cpu_throttle_manager(manager.clone());
         let read_pool =
-            crate::read_pool::build_single_worker_sql_class_test_pool(engine, read_limiter.clone());
+            crate::read_pool::build_single_worker_auto_sql_test_pool(engine, read_limiter.clone());
         let mut endpoint = Endpoint::new(
             &Config::default(),
             read_pool.handle(),
@@ -3810,7 +3804,15 @@ mod tests {
         (endpoint, manager, read_pool)
     }
 
-    fn sql_class_test_requests(engine: &TestKvEngine) -> Vec<coppb::Request> {
+    const AUTO_SQL_TEST_DIGEST: [u8; 32] = [0x11; 32];
+
+    fn set_auto_sql_test_digest(context: &mut kvproto::kvrpcpb::Context) {
+        let mut tag = tipb::ResourceGroupTag::default();
+        tag.set_sql_digest(AUTO_SQL_TEST_DIGEST.to_vec());
+        context.set_resource_group_tag(tag.write_to_bytes().unwrap());
+    }
+
+    fn auto_sql_test_requests(engine: &TestKvEngine) -> Vec<coppb::Request> {
         let dag = make_remote_test_dag_request(engine, ExecType::TypeTableScan);
 
         let mut db9_dag = Db9DagRequest::default();
@@ -3848,72 +3850,76 @@ mod tests {
     }
 
     #[test]
-    fn test_sql_class_policy_keeps_all_coprocessor_request_types_local() {
+    fn test_auto_sql_keeps_all_coprocessor_request_types_local() {
         let engine = TestKvEngine::new().unwrap();
-        let (mut endpoint, _, _pool) = build_sql_class_test_endpoint(engine.clone());
-        endpoint.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
-            // Invalid URIs fail synchronously, making a remote dispatch visible
-            // without a worker, network retries, or a failpoint.
-            remote_worker_addr: "%%%invalid-sql-class-remote-uri%%%".into(),
-            remote_coprocessor_addr: "%%%invalid-sql-class-remote-uri%%%".into(),
-            remote_coprocessor_min_blocks_size: 0,
-            // Every fixture has one range. Keep it below the lazy-pattern
-            // threshold so the first DAG request is immediately eligible for
-            // offload, without collecting local execution samples first.
-            remote_coprocessor_num_ranges: 2,
-            remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
-            ..Default::default()
-        })));
+        for enabled in [false, true] {
+            let (mut endpoint, _, _pool) = build_auto_sql_test_endpoint(engine.clone(), enabled);
+            endpoint.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
+                // Invalid URIs reveal offload without a remote worker or retries.
+                remote_worker_addr: "%%%invalid-auto-sql-remote-uri%%%".into(),
+                remote_coprocessor_addr: "%%%invalid-auto-sql-remote-uri%%%".into(),
+                remote_coprocessor_min_blocks_size: 0,
+                // Every fixture has one range; make it immediately eligible.
+                remote_coprocessor_num_ranges: 2,
+                remote_coprocessor_min_process_duration:
+                    tikv_util::config::ReadableDuration::millis(1),
+                ..Default::default()
+            })));
 
-        for request in sql_class_test_requests(&engine) {
-            // Both the explicitly classified and default classes must stay
-            // local. Exercise parsing, handler construction and execution.
-            for group in ["", "batch"] {
-                let mut local_request = request.clone();
-                local_request
-                    .mut_context()
-                    .mut_resource_control_context()
-                    .set_resource_group_name(group.into());
-                let response = block_on_sql_class_request(
-                    endpoint.parse_and_handle_unary_request(local_request, None),
-                );
-                assert!(
-                    !response.has_region_error() && response.get_other_error().is_empty(),
-                    "policy tenant request type {}, group {group:?}: {:?}",
-                    request.get_tp(),
-                    &*response,
-                );
+            for request in auto_sql_test_requests(&engine) {
+                // Automatic accounting keeps every tenant local, including
+                // unknown quotas and untagged SQLs before pressure discovery.
+                for keyspace_id in [1, 2] {
+                    for tagged in [false, true] {
+                        let mut request = request.clone();
+                        request.mut_context().set_keyspace_id(keyspace_id);
+                        if tagged {
+                            set_auto_sql_test_digest(request.mut_context());
+                        }
+                        let tp = request.get_tp();
+                        let response = block_on_auto_sql_request(
+                            endpoint.parse_and_handle_unary_request(request, None),
+                        );
+                        if enabled {
+                            assert!(
+                                !response.has_region_error()
+                                    && response.get_other_error().is_empty(),
+                                "automatic SQL request type {}, tenant {}, tagged {}: {:?}",
+                                tp,
+                                keyspace_id,
+                                tagged,
+                                &*response,
+                            );
+                        } else {
+                            assert!(
+                                response.get_other_error().contains("invalid"),
+                                "disabled automatic SQL request type {} must dispatch remotely: {:?}",
+                                tp,
+                                &*response,
+                            );
+                        }
+                    }
+                }
             }
-
-            let mut remote_request = request.clone();
-            remote_request.mut_context().set_keyspace_id(2);
-            let response = block_on_sql_class_request(
-                endpoint.parse_and_handle_unary_request(remote_request, None),
-            );
-            assert!(
-                response.get_other_error().contains("invalid"),
-                "non-policy tenant request type {} must still dispatch remotely: {:?}",
-                request.get_tp(),
-                &*response,
-            );
         }
     }
 
-    fn block_on_sql_class_request<F: std::future::Future>(request: F) -> F::Output {
-        // The request deadline is shorter than the bucket's 60-second refill.
-        // Bound the test independently so a missing deadline wakeup cannot
-        // pass after eventually receiving the same timeout error on refill.
+    fn block_on_auto_sql_request<F: std::future::Future>(request: F) -> F::Output {
+        // Exhausted budgets outlast this independent five-second bound: the
+        // automatic child's debt needs about 7.5 seconds of continuous refill,
+        // and the global bucket refills after 60 seconds. A missing deadline
+        // wakeup must not pass by waiting for budget recovery.
         let timeout = futures_timer::Delay::new(Duration::from_secs(5));
         futures::pin_mut!(request, timeout);
         match block_on(futures::future::select(request, timeout)) {
             futures::future::Either::Left((response, _)) => response,
             futures::future::Either::Right(_) => {
-                panic!("SQL class request did not complete within five seconds")
+                panic!("automatic SQL CPU request did not complete within five seconds")
             }
         }
     }
 
-    fn assert_sql_class_deadline_response(response: &coppb::Response) {
+    fn assert_auto_sql_deadline_response(response: &coppb::Response) {
         let mut expected = errorpb::Error::default();
         set_deadline_exceeded_busy_error(&mut expected);
         expected.set_message(Error::DeadlineExceeded.to_string());
@@ -3921,44 +3927,45 @@ mod tests {
     }
 
     #[test]
-    fn test_sql_class_parent_budget_gates_analyze_and_checksum() {
+    fn test_auto_sql_parent_budget_gates_analyze_and_checksum() {
         let engine = TestKvEngine::new().unwrap();
-        let (endpoint, manager, _pool) = build_sql_class_test_endpoint(engine.clone());
-        assert!(manager.consume_sql_class_cpu(1, 0, 1_000_001));
+        let (endpoint, manager, _pool) = build_auto_sql_test_endpoint(engine.clone(), true);
+        assert!(manager.consume_query_cpu(1, None, 1_200_000));
 
-        for mut request in sql_class_test_requests(&engine)
+        for mut request in auto_sql_test_requests(&engine)
             .into_iter()
             .filter(|request| matches!(request.get_tp(), REQ_TYPE_ANALYZE | REQ_TYPE_CHECKSUM))
         {
             request.mut_context().set_max_execution_duration_ms(50);
             let response =
-                block_on_sql_class_request(endpoint.parse_and_handle_unary_request(request, None));
-            assert_sql_class_deadline_response(&response);
+                block_on_auto_sql_request(endpoint.parse_and_handle_unary_request(request, None));
+            assert_auto_sql_deadline_response(&response);
         }
     }
 
     #[test]
-    fn test_sql_class_global_budget_does_not_delay_endpoint_timeout_cleanup() {
+    fn test_auto_sql_global_budget_does_not_delay_endpoint_timeout_cleanup() {
         let engine = TestKvEngine::new().unwrap();
-        let (endpoint, manager, _pool) = build_sql_class_test_endpoint(engine.clone());
+        let (endpoint, manager, _pool) = build_auto_sql_test_endpoint(engine.clone(), true);
         assert!(manager.consume_fair_global_cpu(10_000_001));
 
-        for mut request in sql_class_test_requests(&engine) {
+        for mut request in auto_sql_test_requests(&engine) {
             request.mut_context().set_max_execution_duration_ms(50);
-            request
-                .mut_context()
-                .mut_resource_control_context()
-                .set_resource_group_name("batch".into());
+            set_auto_sql_test_digest(request.mut_context());
             let response =
-                block_on_sql_class_request(endpoint.parse_and_handle_unary_request(request, None));
-            assert_sql_class_deadline_response(&response);
+                block_on_auto_sql_request(endpoint.parse_and_handle_unary_request(request, None));
+            assert_auto_sql_deadline_response(&response);
         }
         assert!(manager.fair_global_cpu_dispatch_retry_at().is_some());
-        assert!(manager.sql_class_cpu_retry_at(1, 7).is_none());
+        assert!(
+            manager
+                .query_cpu_retry_at(1, Some(&AUTO_SQL_TEST_DIGEST))
+                .is_none()
+        );
     }
 
     #[test]
-    fn test_sql_class_expired_stream_does_not_resume_handler_after_yield() {
+    fn test_auto_sql_expired_stream_does_not_resume_handler_after_yield() {
         struct YieldingStream {
             manager: Arc<CpuThrottleManager>,
             progress: Arc<AtomicUsize>,
@@ -3968,7 +3975,10 @@ mod tests {
         impl RequestHandler for YieldingStream {
             async fn handle_streaming_request(&mut self) -> HandlerStreamStepResult {
                 self.progress.fetch_add(1, Ordering::SeqCst);
-                assert!(self.manager.consume_sql_class_cpu(1, 7, 800_001));
+                assert!(
+                    self.manager
+                        .consume_query_cpu(1, Some(&AUTO_SQL_TEST_DIGEST), 900_000)
+                );
                 assert!(self.manager.consume_fair_global_cpu(10_000_001));
                 yatp::task::future::yield_to_scheduler().await;
                 // Deadline cleanup must drop this suspended handler future
@@ -3979,15 +3989,14 @@ mod tests {
         }
 
         let engine = TestKvEngine::new().unwrap();
-        let (endpoint, manager, _pool) = build_sql_class_test_endpoint(engine.clone());
+        let (endpoint, manager, _pool) = build_auto_sql_test_endpoint(engine.clone(), true);
+        crate::read_pool::seed_auto_sql_target(&manager, 1, AUTO_SQL_TEST_DIGEST);
         let mut request = make_remote_test_dag_request(&engine, ExecType::TypeTableScan);
-        // Leave time for the snapshot and initial handler poll, while retaining
-        // an independent five-second bound below the 60-second token refill.
+        // Leave time for the snapshot and initial handler poll. The exhausted
+        // budgets outlast the independent five-second test bound, so only
+        // deadline cleanup can complete the suspended request in time.
         request.mut_context().set_max_execution_duration_ms(500);
-        request
-            .mut_context()
-            .mut_resource_control_context()
-            .set_resource_group_name("batch".into());
+        set_auto_sql_test_digest(request.mut_context());
         let mut parsed = endpoint
             .parse_request_and_check_memory_locks(request, None, true, u64::MAX)
             .unwrap();
@@ -4001,7 +4010,7 @@ mod tests {
             }
             .into_boxed())
         });
-        let responses = block_on_sql_class_request(
+        let responses = block_on_auto_sql_request(
             endpoint
                 .handle_stream_request(parsed)
                 .unwrap()
@@ -4011,18 +4020,23 @@ mod tests {
 
         assert_eq!(progress.load(Ordering::SeqCst), 1);
         assert_eq!(responses.len(), 1);
-        assert_sql_class_deadline_response(&responses[0]);
+        assert_auto_sql_deadline_response(&responses[0]);
         assert!(manager.fair_global_cpu_dispatch_retry_at().is_some());
-        assert!(manager.sql_class_cpu_retry_at(1, 7).is_some());
+        assert!(
+            manager
+                .query_cpu_retry_at(1, Some(&AUTO_SQL_TEST_DIGEST))
+                .is_some()
+        );
     }
 
     #[test]
-    fn test_sql_class_streaming_checks_child_and_default_class_parent_budgets() {
+    fn test_auto_sql_streaming_checks_target_and_untagged_parent_budgets() {
         let engine = TestKvEngine::new().unwrap();
-        let (endpoint, manager, _pool) = build_sql_class_test_endpoint(engine.clone());
+        let (endpoint, manager, _pool) = build_auto_sql_test_endpoint(engine.clone(), true);
+        crate::read_pool::seed_auto_sql_target(&manager, 1, AUTO_SQL_TEST_DIGEST);
         let request = make_remote_test_dag_request(&engine, ExecType::TypeTableScan);
         let responses = |request| {
-            block_on_sql_class_request(
+            block_on_auto_sql_request(
                 endpoint
                     .parse_and_handle_stream_request(request, None)
                     .collect::<Vec<_>>(),
@@ -4030,7 +4044,7 @@ mod tests {
         };
         let assert_deadline = |responses: Vec<coppb::Response>| {
             assert_eq!(responses.len(), 1);
-            assert_sql_class_deadline_response(&responses[0]);
+            assert_auto_sql_deadline_response(&responses[0]);
         };
         let assert_success = |responses: Vec<coppb::Response>| {
             assert!(
@@ -4042,23 +4056,20 @@ mod tests {
             );
         };
 
-        // Exhaust only the matched class. Losing either its class metadata or
-        // its admission metadata would incorrectly let this request execute.
-        assert!(manager.consume_sql_class_cpu(1, 7, 800_001));
+        // Exhaust only the discovered digest. Losing its identity or admission
+        // metadata would incorrectly let this request execute.
+        assert!(manager.consume_query_cpu(1, Some(&AUTO_SQL_TEST_DIGEST), 900_000));
         let mut batch_request = request.clone();
-        batch_request
-            .mut_context()
-            .mut_resource_control_context()
-            .set_resource_group_name("batch".into());
+        set_auto_sql_test_digest(batch_request.mut_context());
         batch_request
             .mut_context()
             .set_max_execution_duration_ms(50);
         assert_deadline(responses(batch_request));
         assert_success(responses(request.clone()));
 
-        // Default-class streaming work still shares the tenant parent budget;
-        // the other tenant retains its previous scheduling behavior.
-        assert!(manager.consume_sql_class_cpu(1, 0, 1_000_001));
+        // Untagged streaming work still shares the tenant parent budget;
+        // an unknown-quota tenant retains independent scheduling.
+        assert!(manager.consume_query_cpu(1, None, 1_200_000));
         let mut default_request = request.clone();
         default_request
             .mut_context()
@@ -4070,35 +4081,37 @@ mod tests {
     }
 
     #[test]
-    fn test_sql_class_streaming_installs_permit_only_for_policy_tenants() {
+    fn test_auto_sql_streaming_installs_permit_for_all_tenants_when_enabled() {
         let engine = TestKvEngine::new().unwrap();
-        let (endpoint, _, _pool) = build_sql_class_test_endpoint(engine.clone());
-        for (keyspace_id, expected_permit) in [(1, true), (2, false)] {
-            let mut request = make_remote_test_dag_request(&engine, ExecType::TypeTableScan);
-            request.mut_context().set_keyspace_id(keyspace_id);
-            let mut parsed = endpoint
-                .parse_request_and_check_memory_locks(request, None, true, u64::MAX)
+        for enabled in [false, true] {
+            let (endpoint, _, _pool) = build_auto_sql_test_endpoint(engine.clone(), enabled);
+            for keyspace_id in [1, 2] {
+                let mut request = make_remote_test_dag_request(&engine, ExecType::TypeTableScan);
+                request.mut_context().set_keyspace_id(keyspace_id);
+                let mut parsed = endpoint
+                    .parse_request_and_check_memory_locks(request, None, true, u64::MAX)
+                    .unwrap();
+                // Keep parsing and scheduling; report the permit observed by
+                // the handler instead of executing a scan.
+                parsed.handler_builder = Box::new(|_, _: &_| {
+                    Ok(StreamFromClosure::new(|_| {
+                        let active = tikv_util::yatp_pool::is_fair_cpu_dispatch_active();
+                        let mut response = coppb::Response::default();
+                        response.set_data(vec![u8::from(active)]);
+                        Ok((Some(response), true))
+                    })
+                    .into_boxed())
+                });
+                let responses = block_on_auto_sql_request(
+                    endpoint
+                        .handle_stream_request(parsed)
+                        .unwrap()
+                        .try_collect::<Vec<_>>(),
+                )
                 .unwrap();
-            // Keep the parsed context and actual scheduling path. Replace only
-            // execution so the response reports the permit seen by the handler.
-            parsed.handler_builder = Box::new(|_, _: &_| {
-                Ok(StreamFromClosure::new(|_| {
-                    let active = tikv_util::yatp_pool::is_fair_cpu_dispatch_active();
-                    let mut response = coppb::Response::default();
-                    response.set_data(vec![u8::from(active)]);
-                    Ok((Some(response), true))
-                })
-                .into_boxed())
-            });
-            let responses = block_on_sql_class_request(
-                endpoint
-                    .handle_stream_request(parsed)
-                    .unwrap()
-                    .try_collect::<Vec<_>>(),
-            )
-            .unwrap();
-            assert_eq!(responses.len(), 1);
-            assert_eq!(responses[0].get_data(), &[u8::from(expected_permit)]);
+                assert_eq!(responses.len(), 1);
+                assert_eq!(responses[0].get_data(), &[u8::from(enabled)]);
+            }
         }
     }
 

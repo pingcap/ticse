@@ -2,8 +2,7 @@
 
 `resource-control.cpu-throttle.auto-sql-cpu` discovers a dominant SQL digest
 when a tenant approaches its **node-local foreground read CPU quota**. It is
-disabled by default. The existing [fixed SQL class policies](sql-class-cpu-quota.md)
-remain available and apply alongside the automatic limit.
+disabled by default.
 
 ## Configuration
 
@@ -28,8 +27,7 @@ coprocessor requests. The tenant must have a positive, finite quota from static
 configuration, PD allocation, or `tenant-max-cpu-ratio`. Parent quota updates
 continue to apply online. Unknown, zero or unlimited quota values do not
 provide a usable denominator, so automatic detection waits until a positive,
-finite quota becomes known. Removing that quota releases automatic state;
-fixed policies retain their existing requirement for a finite parent.
+finite quota becomes known. Removing that quota releases automatic state.
 
 ## Runtime behavior
 
@@ -50,8 +48,7 @@ The selected digest receives a child budget of `max-ratio` times the current
 parent quota. For example, a 4-core tenant and ratio 0.8 give that SQL a
 sustainable 3.2-core ceiling. All concurrent requests for that digest share
 the ceiling, including BatchGet and Cop DAG requests. The tenant parent still
-limits all reads together. Fixed classes retain their independent caps, with
-the parent charged only once.
+limits all reads together, with each CPU charge counted once in the parent.
 
 Low utilization must persist for `cooldown-windows` windows before discovery
 and the automatic child cap are removed. Recent child-budget throttling
@@ -69,11 +66,11 @@ CSE does not parse SQL text. Clients must carry a consistent SQL digest in
 `ResourceGroupTag` across requests and retries. Every automatic-mode read
 retains its digest even while the tenant is cold, so queries already running
 when observation starts can be accounted at their next CPU checkpoint or
-poll tail. Get batches preserve `(keyspace, fixed class, digest)` identity.
+poll tail. Get batches preserve `(keyspace, digest)` identity.
 Malformed or absent digests share the unclassified identity.
 
-The outer fair queue remains keyed by tenant. Within each fixed class there
-are at most two scheduling partitions: the automatically limited digest and
+The outer fair queue remains keyed by tenant. Each priority level has two
+SQL scheduling partitions: the automatically limited digest and
 the remaining requests. A target change repartitions existing queued work
 without changing its enqueue order or deadline. The normal scheduling cost
 does not grow with the number of distinct SQL digests. A blocked digest
@@ -98,9 +95,8 @@ cluster-wide classifier or shared budget is introduced.
 
 Discovery and tenant state are bounded. `max-tenants` includes cold aggregate
 ledgers, so size it for the number of active tenants on a node. When no state
-slot is available, automatic-only
-tenants with finite quotas must wait for a slot rather than bypass their
-parent quota. Idle ledgers expire after `idle-ttl` without CPU or admission
+slot is available, tenants with finite quotas must wait for a slot rather than
+bypass their parent quota. Idle ledgers expire after `idle-ttl` without CPU or admission
 activity, and only after their debt is repaid. Denied admission attempts count
 as activity. The `tikv_cpu_throttle_auto_sql_events_total` counter reports
 transitions, parent/child waits and capacity outcomes with bounded event labels.

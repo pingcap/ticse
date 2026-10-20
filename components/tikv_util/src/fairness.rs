@@ -186,7 +186,7 @@ where
             Ok(task) => task,
             Err(skipped_key) => {
                 // Concurrent pushes/pops can produce a false-ready group, and
-                // SQL class throttling makes non-empty blocked groups routine.
+                // SQL digest throttling makes non-empty blocked groups routine.
                 // Snapshot and sort the remaining candidates once instead of
                 // rescanning the entire registry for every blocked group. Each
                 // group is attempted at most once in this pop call.
@@ -1610,7 +1610,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sql_class_ready_group_keeps_single_scan_fast_path() {
+    fn test_auto_sql_ready_group_keeps_single_scan_fast_path() {
         const GROUP_COUNT: u32 = 128;
         let len_checks = Arc::new(AtomicUsize::new(0));
         let queue = new_scan_counting_queue(GROUP_COUNT, len_checks.clone());
@@ -1629,7 +1629,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sql_class_blocked_groups_require_at_most_two_registry_scans() {
+    fn test_auto_sql_blocked_groups_require_at_most_two_registry_scans() {
         const GROUP_COUNT: u32 = 128;
         let len_checks = Arc::new(AtomicUsize::new(0));
         let queue = new_scan_counting_queue(GROUP_COUNT, len_checks.clone());
@@ -1653,7 +1653,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sql_class_last_ready_group_requires_at_most_two_registry_scans() {
+    fn test_auto_sql_last_ready_group_requires_at_most_two_registry_scans() {
         const GROUP_COUNT: u32 = 128;
         let len_checks = Arc::new(AtomicUsize::new(0));
         let queue = new_scan_counting_queue(GROUP_COUNT, len_checks.clone());
@@ -1676,7 +1676,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sql_class_fallback_clamps_only_attempted_groups() {
+    fn test_auto_sql_fallback_clamps_only_attempted_groups() {
         let queue = new_test_fair_queue();
         for key in 1..=4 {
             queue.push(key, key);

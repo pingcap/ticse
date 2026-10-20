@@ -15,7 +15,6 @@ mod monitor;
 mod publisher;
 mod resource;
 mod service_limit_fetcher;
-mod sql_class;
 mod subscriber;
 mod usage;
 mod util;

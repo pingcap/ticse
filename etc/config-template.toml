@@ -1500,18 +1500,6 @@
 ## Hot update supported.
 # keyspace-cpu-quotas = ""
 
-## Startup-fixed SQL class limits for node-local foreground read CPU.
-## Requires resource-control and CPU throttling enabled, and the unified
-## keyspace-fair YATP pool for both storage and coprocessor reads.
-## Each class shares max_ratio of its tenant's finite CPU quota; unclassified
-## reads also charge the tenant parent. Resource-group matches precede SQL
-## digest matches. Digests are 64-character hexadecimal SQL fingerprints.
-## Policy tenants execute coprocessor requests locally, without HTTP offload.
-## See doc/features/sql-class-cpu-quota.md for scope and rollout details.
-## Restart required. JSON example (keyspace 42, batch work capped at 80%):
-## sql-class-cpu-limits = '[{"keyspace_id":42,"class_id":1,"name":"batch","max_ratio":0.8,"resource_groups":["batch"]}]'
-# sql-class-cpu-limits = '[]'
-
 ## Uniform per-tenant CPU cap ratio for Essential mode.
 ## 0 disables the mode. When > 0, unknown keyspaces auto-create per-tenant
 ## buckets with the same cap, calculated from node logical CPU cores.

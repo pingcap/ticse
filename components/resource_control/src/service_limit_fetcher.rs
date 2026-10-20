@@ -125,13 +125,6 @@ impl ServiceLimitFetcher {
             fetcher.known_keyspaces.insert(keyspace_id);
         }
 
-        // Policy tenants wait for a finite parent quota before dispatch. Seed
-        // discovery independently of the coprocessor registration path so KV
-        // requests can make progress even when they are the first traffic.
-        for keyspace_id in fetcher.cpu_throttle_manager.sql_class_keyspace_ids() {
-            fetcher.known_keyspaces.insert(keyspace_id);
-        }
-
         let thread_fetcher = fetcher.clone();
         let handle = std::thread::Builder::new()
             .name("pd-service-limit-fetcher".to_string())
@@ -184,9 +177,6 @@ impl ServiceLimitFetcher {
             thread_handle: Mutex::new(None),
         });
         for keyspace_id in fetcher.config_keyspaces.read().unwrap().iter().copied() {
-            fetcher.known_keyspaces.insert(keyspace_id);
-        }
-        for keyspace_id in fetcher.cpu_throttle_manager.sql_class_keyspace_ids() {
             fetcher.known_keyspaces.insert(keyspace_id);
         }
         fetcher
@@ -600,16 +590,9 @@ impl ServiceLimitFetcher {
             "[ServiceLimitFetcher] remove keyspace";
             "keyspace_id" => keyspace_id,
         );
-        // Keep startup policy tenants discoverable after a transient removal;
-        // their blocked KV work cannot register itself through legacy ingress.
-        // Automatic-only tenants register at ingress and each live fair-pool
-        // admission, so existing requests can rediscover quota when resumed.
-        if !self
-            .cpu_throttle_manager
-            .has_sql_class_selectors(keyspace_id)
-        {
-            self.known_keyspaces.remove(&keyspace_id);
-        }
+        // Live reads register at ingress and fair admission, including a
+        // resumed request after its previously known quota was removed.
+        self.known_keyspaces.remove(&keyspace_id);
         self.last_quota_us.remove(&keyspace_id);
         self.last_log_at.remove(&keyspace_id);
         self.apply_quota_log_at.remove(&keyspace_id);
@@ -817,34 +800,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sql_class_policy_discovers_quota_before_first_request_and_after_removal() {
-        let mut config = service_limit_config();
-        config.sql_class_cpu_limits = r#"[{"keyspace_id":7,"class_id":1,"name":"batch","max_ratio":0.8,"resource_groups":["batch"]}]"#.into();
-        let manager = Arc::new(CpuThrottleManager::new(
-            config.clone(),
-            100_000,
-            HashMap::new(),
-        ));
-        manager.update_pd_service_limit_enabled(true);
-        let fetcher =
-            ServiceLimitFetcher::new_for_test(Arc::new(NoopPdClient), manager.clone(), config);
-
-        // No ingress registration is needed to discover this tenant's quota.
-        assert!(fetcher.known_keyspaces.contains(&7));
-        assert!(manager.sql_class_cpu_retry_at(7, 1).is_some());
-        let generation = fetcher.config_generation();
-        fetcher.apply_quotas(HashMap::from([(7, 100.0)]), generation);
-        assert!(manager.sql_class_cpu_retry_at(7, 1).is_none());
-
-        fetcher.remove_keyspace(7, generation);
-        assert!(fetcher.known_keyspaces.contains(&7));
-        assert!(manager.sql_class_cpu_retry_at(7, 1).is_some());
-        fetcher.apply_quotas(HashMap::from([(7, 100.0)]), generation);
-        assert!(manager.sql_class_cpu_retry_at(7, 1).is_none());
-    }
-
-    #[test]
-    fn test_auto_sql_read_registration_discovers_quota_without_static_policy() {
+    fn test_auto_sql_read_registration_discovers_and_restores_quota() {
         let mut config = service_limit_config();
         config.enabled = true;
         config.auto_sql_cpu.enabled = true;
@@ -862,11 +818,11 @@ mod tests {
         read_limiter.set_cpu_throttle_manager(manager.clone());
         read_limiter.set_service_limit_fetcher(fetcher.clone());
 
-        // No static selectors or config quotas seed this tenant. Automatic
+        // No config quota seeds this tenant. Automatic
         // accounting cannot enforce a parent until ingress registers discovery.
         assert!(!fetcher.known_keyspaces.contains(&7));
         assert!(manager.keyspace_available(7).is_none());
-        assert!(!manager.consume_query_cpu(7, 0, Some(&[7; 32]), 1));
+        assert!(!manager.consume_query_cpu(7, Some(&[7; 32]), 1));
         read_limiter.register_keyspace_for_service_limit(7);
         read_limiter.register_keyspace_for_service_limit(7);
         assert!(fetcher.known_keyspaces.contains(&7));
@@ -874,23 +830,23 @@ mod tests {
         let generation = fetcher.config_generation();
         fetcher.apply_quotas(HashMap::from([(7, 100.0)]), generation);
         let capacity = manager.keyspace_available(7).unwrap();
-        assert!(manager.consume_query_cpu(7, 0, Some(&[7; 32]), capacity + 10_000_000));
-        assert!(manager.query_cpu_retry_at(7, 0, None).is_some());
+        assert!(manager.consume_query_cpu(7, Some(&[7; 32]), capacity + 10_000_000));
+        assert!(manager.query_cpu_retry_at(7, None).is_some());
 
-        // Removal releases an automatic-only quota. The same limiter can
+        // Removal releases an automatic quota. The same limiter can
         // re-register from a resumed poll, without constructing another
         // requester or relying on a newly spawned request.
         fetcher.remove_keyspace(7, generation);
         assert!(!fetcher.known_keyspaces.contains(&7));
-        assert!(manager.query_cpu_retry_at(7, 0, None).is_none());
+        assert!(manager.query_cpu_retry_at(7, None).is_none());
         read_limiter.register_keyspace_for_service_limit(7);
         read_limiter.register_keyspace_for_service_limit(7);
         assert!(fetcher.known_keyspaces.contains(&7));
         assert_eq!(fetcher.known_keyspaces.len(), 1);
         fetcher.apply_quotas(HashMap::from([(7, 100.0)]), generation);
         let capacity = manager.keyspace_available(7).unwrap();
-        assert!(manager.consume_query_cpu(7, 0, Some(&[7; 32]), capacity + 10_000_000));
-        assert!(manager.query_cpu_retry_at(7, 0, None).is_some());
+        assert!(manager.consume_query_cpu(7, Some(&[7; 32]), capacity + 10_000_000));
+        assert!(manager.query_cpu_retry_at(7, None).is_some());
     }
 
     #[test]

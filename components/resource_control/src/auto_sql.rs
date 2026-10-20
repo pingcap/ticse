@@ -405,10 +405,9 @@ enum Access<T> {
 /// tenant ledger is locked; callers synchronize after mutating their quota map
 /// and must not retain quota-map guards while invoking this type.
 ///
-/// Finite tenants without a static parent fail closed if the registry is full.
-/// Static-policy tenants retain their existing parent but skip discovery at
-/// capacity. Both cases increment bounded event counters, without digest
-/// labels.
+/// Finite tenants fail closed if the registry is full, preserving the shared
+/// parent limit even before discovery selects a digest. Capacity rejection
+/// increments a bounded event counter without digest labels.
 pub struct AutoSqlCpuLimits {
     settings: AutoSqlCpuSettings,
     refill_interval_ms: u64,
@@ -516,27 +515,14 @@ impl AutoSqlCpuLimits {
         Access::Applied(action(&mut state))
     }
 
-    fn saturated(&self, enforce_parent: bool) {
-        event(if enforce_parent {
-            "capacity_parent_blocked"
-        } else {
-            "capacity_detection_skipped"
-        });
-    }
-
     /// Charges one unscaled CPU checkpoint or tail. Unknown digests contribute
-    /// to tenant usage but cannot be selected. Set enforce_parent=false when a
-    /// static policy already charges the tenant parent, and report that
-    /// parent's exhaustion separately to trigger observation without charging
-    /// it twice. Returns whether this ledger requires the task to yield.
-    #[allow(clippy::too_many_arguments)]
+    /// to the shared tenant parent but cannot be selected. Returns whether the
+    /// parent or selected digest requires the task to yield.
     pub fn observe_cpu(
         &self,
         keyspace_id: u32,
         digest: Option<&[u8; 32]>,
         cpu_us: u64,
-        enforce_parent: bool,
-        parent_exhausted: bool,
         quota: impl FnOnce() -> Option<u64>,
         now: Instant,
     ) -> bool {
@@ -563,18 +549,17 @@ impl AutoSqlCpuLimits {
                 }
                 _ => {}
             }
-            let own_parent_exhausted =
-                enforce_parent && state.parent.as_mut().unwrap().charge(cpu_us);
-            if parent_exhausted || own_parent_exhausted {
+            let parent_exhausted = state.parent.as_mut().unwrap().charge(cpu_us);
+            if parent_exhausted {
                 state.note_parent_pressure(now);
             }
-            own_parent_exhausted || child_exhausted
+            parent_exhausted || child_exhausted
         }) {
             Access::Applied(exhausted) => exhausted,
             Access::Unbounded => false,
             Access::AtCapacity => {
-                self.saturated(enforce_parent);
-                enforce_parent
+                event("capacity_parent_blocked");
+                true
             }
         }
     }
@@ -587,8 +572,6 @@ impl AutoSqlCpuLimits {
         &self,
         keyspace_id: u32,
         digest: Option<&[u8; 32]>,
-        enforce_parent: bool,
-        parent_exhausted: bool,
         quota: impl FnOnce() -> Option<u64>,
         now: Instant,
     ) -> Option<Instant> {
@@ -598,10 +581,8 @@ impl AutoSqlCpuLimits {
         match self.with_tenant(keyspace_id, quota, now, |state| {
             let now = now.max(state.accounted_until);
             state.last_activity = now;
-            let parent = enforce_parent
-                .then(|| state.parent.as_ref().unwrap().retry_at(self.interval))
-                .flatten();
-            if parent_exhausted || parent.is_some() {
+            let parent = state.parent.as_ref().unwrap().retry_at(self.interval);
+            if parent.is_some() {
                 state.note_parent_pressure(now);
             }
             if parent.is_some() {
@@ -627,8 +608,8 @@ impl AutoSqlCpuLimits {
             Access::Applied(retry) => retry,
             Access::Unbounded => None,
             Access::AtCapacity => {
-                self.saturated(enforce_parent);
-                enforce_parent.then(|| now + self.interval.min(self.settings.window.0))
+                event("capacity_parent_blocked");
+                Some(now + self.interval.min(self.settings.window.0))
             }
         }
     }
@@ -765,15 +746,14 @@ mod tests {
     }
 
     fn observe(limits: &AutoSqlCpuLimits, digest: Option<&[u8; 32]>, cpu: u64, now: Instant) {
-        limits.observe_cpu(KEYSPACE, digest, cpu, false, false, quota, now);
+        limits.observe_cpu(KEYSPACE, digest, cpu, quota, now);
     }
 
     fn observe_after_parent_exhaustion(limits: &AutoSqlCpuLimits, now: Instant) {
-        assert!(
-            limits
-                .retry_at(KEYSPACE, None, false, true, quota, now)
-                .is_none()
-        );
+        let capacity =
+            refill_rate_to_capacity(QUOTA, limits.refill_interval_ms, limits.burst_window_ms);
+        assert!(limits.observe_cpu(KEYSPACE, None, capacity, quota, now));
+        assert!(limits.retry_at(KEYSPACE, None, quota, now).is_some());
         assert!(matches!(
             limits.existing(KEYSPACE).unwrap().lock().unwrap().mode,
             Mode::Observing(_)
@@ -782,9 +762,12 @@ mod tests {
 
     fn select_a(limits: &AutoSqlCpuLimits, start: Instant) -> Instant {
         observe_after_parent_exhaustion(limits, start);
-        observe(limits, Some(&A), 8_000, at(start, 50));
-        observe(limits, Some(&B), 2_000, at(start, 50));
-        let selected = at(start, 100);
+        // Let the real parent recover, then collect one complete observation
+        // window and allow another half interval of parent refill.
+        limits.maintain(at(start, 100));
+        observe(limits, Some(&A), 8_000, at(start, 150));
+        observe(limits, Some(&B), 2_000, at(start, 150));
+        let selected = at(start, 250);
         limits.maintain(selected);
         assert_eq!(limits.target_digest(KEYSPACE), Some(A));
         selected
@@ -803,9 +786,9 @@ mod tests {
     fn test_disabled_auto_sql_avoids_quota_lookup_and_state() {
         let limits = AutoSqlCpuLimits::new(AutoSqlCpuSettings::default(), 100, 100);
         let now = Instant::now();
-        assert!(!limits.observe_cpu(1, Some(&A), 10, true, true, || panic!("disabled"), now));
+        assert!(!limits.observe_cpu(1, Some(&A), 10, || panic!("disabled"), now));
         assert_eq!(
-            limits.retry_at(1, Some(&A), true, true, || panic!("disabled"), now),
+            limits.retry_at(1, Some(&A), || panic!("disabled"), now),
             None
         );
         limits.synchronize_quota(1, || panic!("disabled"), now);
@@ -817,7 +800,7 @@ mod tests {
     fn test_hot_aggregate_starts_full_observation_before_selecting_digest() {
         let limits = AutoSqlCpuLimits::new(settings(), 100, 1_000);
         let start = Instant::now();
-        limits.retry_at(KEYSPACE, None, true, false, quota, start);
+        limits.retry_at(KEYSPACE, None, quota, start);
         observe(&limits, Some(&A), 9_000, at(start, 50));
         limits.maintain(at(start, 100));
         assert_eq!(limits.target_digest(KEYSPACE), None);
@@ -838,31 +821,20 @@ mod tests {
     }
 
     #[test]
-    fn test_external_parent_exhaustion_starts_observation_without_double_charge() {
+    fn test_parent_exhaustion_starts_observation_and_unknown_cpu_shares_parent() {
         let limits = AutoSqlCpuLimits::new(settings(), 100, 100);
         let start = Instant::now();
-        select_a(&limits, start);
+        observe_after_parent_exhaustion(&limits, start);
         let ledger = limits.existing(KEYSPACE).unwrap();
-        let state = ledger.lock().unwrap();
-        assert_eq!(state.parent.as_ref().unwrap().balance, i128::from(QUOTA));
-        assert_eq!(state.cpu_us, 0);
-        drop(state);
-        // Only the automatic-only path charges the parent; unknown digests
-        // are still real tenant CPU and cannot evade that measured budget.
-        assert!(limits.observe_cpu(
-            KEYSPACE,
-            None,
-            QUOTA + 1,
-            true,
-            false,
-            quota,
-            at(start, 100)
-        ));
+        assert_eq!(ledger.lock().unwrap().parent.as_ref().unwrap().balance, 0);
+        // Unknown digests are real tenant CPU, charged exactly once against
+        // the same parent even though they can never become a child target.
+        assert!(limits.observe_cpu(KEYSPACE, None, 5_001, quota, at(start, 50)));
         assert_eq!(ledger.lock().unwrap().parent.as_ref().unwrap().balance, -1);
-        assert_eq!(child_balance(&limits), 8_000);
+        assert_eq!(limits.target_digest(KEYSPACE), None);
         assert!(
             limits
-                .retry_at(KEYSPACE, Some(&B), true, false, quota, at(start, 100))
+                .retry_at(KEYSPACE, Some(&B), quota, at(start, 50))
                 .is_some()
         );
     }
@@ -928,27 +900,28 @@ mod tests {
         let limits = AutoSqlCpuLimits::new(settings(), 100, 100);
         let start = Instant::now();
         let selected = select_a(&limits, start);
-        assert!(limits.observe_cpu(KEYSPACE, Some(&A), 48_001, false, false, quota, selected));
+        assert!(limits.observe_cpu(KEYSPACE, Some(&A), 48_001, quota, selected));
         assert_eq!(child_balance(&limits), -40_001);
-        assert_eq!(
-            limits.retry_at(KEYSPACE, Some(&B), false, false, quota, selected),
-            None
+        assert!(
+            limits
+                .retry_at(KEYSPACE, Some(&B), quota, selected)
+                .is_some()
         );
-        assert_eq!(
-            limits.retry_at(KEYSPACE, None, false, false, quota, selected),
-            None
-        );
-        // Even though throttling produces five empty CPU windows, outstanding
-        // debt keeps the established target and is never replaced by B.
-        for ms in [200, 300, 400, 500, 600] {
-            observe(&limits, Some(&B), 100, at(start, ms - 1));
-            limits.maintain(at(start, ms));
+        // Both budgets initially have debt. The faster parent recovers first,
+        // allowing other digests while the selected child remains blocked.
+        for ms in [100, 200, 300, 400, 500] {
+            let now = at(selected, ms);
+            limits.maintain(now);
             assert_eq!(limits.target_digest(KEYSPACE), Some(A));
+            if ms >= 400 {
+                assert_eq!(limits.retry_at(KEYSPACE, Some(&B), quota, now), None);
+                assert_eq!(limits.retry_at(KEYSPACE, None, quota, now), None);
+            }
         }
         assert_eq!(child_balance(&limits), -1);
         assert_eq!(
-            limits.retry_at(KEYSPACE, Some(&A), false, false, quota, at(start, 600)),
-            Some(at(start, 600) + Duration::from_micros(25))
+            limits.retry_at(KEYSPACE, Some(&A), quota, at(selected, 500)),
+            Some(at(selected, 500) + Duration::from_micros(25))
         );
     }
 
@@ -956,32 +929,29 @@ mod tests {
     fn test_actual_child_denials_restart_sustained_quiet_cooldown() {
         let limits = AutoSqlCpuLimits::new(settings(), 100, 100);
         let start = Instant::now();
-        select_a(&limits, start);
-        // Exhaust exactly before a boundary: the next window starts with
-        // zero CPU and zero debt, but the next admission is actually denied.
-        observe(
-            &limits,
-            Some(&A),
-            8_000,
-            at(start, 200) - Duration::from_nanos(1),
-        );
-        limits.maintain(at(start, 200));
+        let selected = select_a(&limits, start);
+        let boundary = at(selected, 50);
+        // The new window has zero CPU and zero debt, but an actual child
+        // admission denial must still reset its sustained-quiet counter.
+        observe(&limits, Some(&A), 8_000, boundary - Duration::from_nanos(1));
+        limits.maintain(boundary);
         assert!(
             limits
-                .retry_at(KEYSPACE, Some(&A), false, false, quota, at(start, 200))
+                .retry_at(KEYSPACE, Some(&A), quota, boundary)
                 .is_some()
         );
+        assert_eq!(limits.retry_at(KEYSPACE, Some(&B), quota, boundary), None);
         {
             let ledger = limits.existing(KEYSPACE).unwrap();
             let state = ledger.lock().unwrap();
             assert!(state.child_denied);
-            assert!(!state.child_debt);
+            assert!(!state.child_debt && !state.parent_pressure);
             assert_eq!(state.cpu_us, 0);
         }
-        limits.maintain(at(start, 300));
-        limits.maintain(at(start, 400));
+        limits.maintain(at(boundary, 100));
+        limits.maintain(at(boundary, 200));
         assert_eq!(limits.target_digest(KEYSPACE), Some(A));
-        limits.maintain(at(start, 500));
+        limits.maintain(at(boundary, 300));
         assert_eq!(limits.target_digest(KEYSPACE), None);
         let ledger = limits.existing(KEYSPACE).unwrap();
         assert!(matches!(ledger.lock().unwrap().mode, Mode::Cold));
@@ -991,35 +961,27 @@ mod tests {
     fn test_low_usage_without_denial_releases_after_consecutive_windows() {
         let limits = AutoSqlCpuLimits::new(settings(), 100, 100);
         let start = Instant::now();
-        select_a(&limits, start);
-        limits.maintain(at(start, 200));
+        let selected = select_a(&limits, start);
+        limits.maintain(at(selected, 50));
         assert_eq!(limits.target_digest(KEYSPACE), Some(A));
-        // A busy intervening window resets the count instead of allowing two
-        // nonconsecutive quiet windows to release the cap.
-        observe(&limits, Some(&B), 6_000, at(start, 250));
-        limits.maintain(at(start, 300));
-        limits.maintain(at(start, 400));
+        // A busy intervening window prevents two nonconsecutive quiet
+        // windows from releasing the cap.
+        observe(&limits, Some(&B), 6_000, at(selected, 100));
+        limits.maintain(at(selected, 150));
+        limits.maintain(at(selected, 250));
         assert_eq!(limits.target_digest(KEYSPACE), Some(A));
-        limits.maintain(at(start, 500));
+        limits.maintain(at(selected, 350));
         assert_eq!(limits.target_digest(KEYSPACE), None);
     }
 
     #[test]
     fn test_quota_update_integrates_old_window_rate_and_preserves_debt() {
-        let limits = AutoSqlCpuLimits::new(settings(), 100, 100);
+        let limits = AutoSqlCpuLimits::new(settings(), 100, 1_000);
         let start = Instant::now();
         let rate = AtomicU64::new(QUOTA);
         let quota = || Some(rate.load(Ordering::SeqCst));
-        limits.retry_at(KEYSPACE, None, false, false, quota, start);
-        limits.observe_cpu(
-            KEYSPACE,
-            Some(&A),
-            13_500,
-            false,
-            false,
-            quota,
-            at(start, 25),
-        );
+        limits.retry_at(KEYSPACE, None, quota, start);
+        limits.observe_cpu(KEYSPACE, Some(&A), 13_500, quota, at(start, 25));
         rate.store(QUOTA * 2, Ordering::SeqCst);
         limits.synchronize_quota(KEYSPACE, quota, at(start, 50));
         limits.maintain(at(start, 100));
@@ -1031,23 +993,16 @@ mod tests {
         ));
 
         let limits = AutoSqlCpuLimits::new(settings(), 100, 100);
-        select_a(&limits, start);
-        observe(&limits, Some(&A), 10_000, at(start, 100));
-        limits.synchronize_quota(KEYSPACE, || Some(QUOTA * 2), at(start, 110));
+        let selected = select_a(&limits, start);
+        observe(&limits, Some(&A), 10_000, selected);
+        limits.synchronize_quota(KEYSPACE, || Some(QUOTA * 2), at(selected, 10));
         // Ten old-rate milliseconds repay 800us, then the rate doubles.
         assert_eq!(child_balance(&limits), -1_200);
         assert_eq!(
-            limits.retry_at(
-                KEYSPACE,
-                Some(&A),
-                false,
-                false,
-                || Some(QUOTA * 2),
-                at(start, 110)
-            ),
-            Some(at(start, 110) + Duration::from_nanos(7_506_250))
+            limits.retry_at(KEYSPACE, Some(&A), || Some(QUOTA * 2), at(selected, 10)),
+            Some(at(selected, 10) + Duration::from_nanos(7_506_250))
         );
-        limits.synchronize_quota(KEYSPACE, || Some(QUOTA / 2), at(start, 115));
+        limits.synchronize_quota(KEYSPACE, || Some(QUOTA / 2), at(selected, 15));
         assert_eq!(child_balance(&limits), -400);
     }
 
@@ -1055,11 +1010,10 @@ mod tests {
     fn test_retry_wakes_at_observation_boundary_before_long_refill() {
         let limits = AutoSqlCpuLimits::new(settings(), 10_000, 10_000);
         let start = Instant::now();
-        let selected = select_a(&limits, start);
-        observe(&limits, Some(&A), 16_000, selected);
+        assert!(limits.observe_cpu(KEYSPACE, Some(&A), QUOTA * 2, quota, start));
         assert_eq!(
-            limits.retry_at(KEYSPACE, Some(&A), false, false, quota, selected),
-            Some(at(start, 200))
+            limits.retry_at(KEYSPACE, Some(&A), quota, start),
+            Some(at(start, 100))
         );
     }
 
@@ -1070,11 +1024,8 @@ mod tests {
         let limits = AutoSqlCpuLimits::new(config, 100, 100);
         let start = Instant::now();
         for missing in [None, Some(0), Some(u64::MAX)] {
-            assert_eq!(
-                limits.retry_at(1, Some(&A), true, true, || missing, start),
-                None
-            );
-            assert!(!limits.observe_cpu(1, Some(&A), u64::MAX, true, true, || missing, start));
+            assert_eq!(limits.retry_at(1, Some(&A), || missing, start), None);
+            assert!(!limits.observe_cpu(1, Some(&A), u64::MAX, || missing, start));
             assert!(limits.keyspace_ids().is_empty());
         }
         let selected = select_a(&limits, start);
@@ -1082,31 +1033,23 @@ mod tests {
         limits.synchronize_quota(KEYSPACE, || None, selected);
         assert_eq!(limits.target_digest(KEYSPACE), None);
         assert!(limits.keyspace_ids().is_empty());
-        assert_eq!(limits.retry_at(1, None, true, false, quota, selected), None);
+        assert_eq!(limits.retry_at(1, None, quota, selected), None);
         assert_eq!(limits.keyspace_ids(), vec![1]);
     }
 
     #[test]
-    fn test_capacity_blocks_only_untracked_finite_parent_and_idle_reclaims() {
+    fn test_capacity_blocks_untracked_finite_parent_and_idle_reclaims() {
         let mut config = settings();
         config.max_tenants = 1;
         let limits = AutoSqlCpuLimits::new(config, 100, 100);
         let start = Instant::now();
-        assert_eq!(limits.retry_at(1, None, true, false, quota, start), None);
-        assert_eq!(
-            limits.retry_at(2, None, true, false, quota, start),
-            Some(at(start, 100))
-        );
-        assert!(limits.observe_cpu(2, Some(&A), 1, true, false, quota, start));
-        assert_eq!(limits.retry_at(2, None, false, false, quota, start), None);
-        assert!(!limits.observe_cpu(2, Some(&A), 1, false, false, quota, start));
+        assert_eq!(limits.retry_at(1, None, quota, start), None);
+        assert_eq!(limits.retry_at(2, None, quota, start), Some(at(start, 100)));
+        assert!(limits.observe_cpu(2, Some(&A), 1, quota, start));
         // Unknown quota cannot consume a slot or inherit fail-closed behavior.
-        assert_eq!(limits.retry_at(3, None, true, false, || None, start), None);
+        assert_eq!(limits.retry_at(3, None, || None, start), None);
         assert_eq!(limits.keyspace_ids(), vec![1]);
-        assert_eq!(
-            limits.retry_at(2, None, true, false, quota, at(start, 1_000)),
-            None
-        );
+        assert_eq!(limits.retry_at(2, None, quota, at(start, 1_000)), None);
         assert_eq!(limits.keyspace_ids(), vec![2]);
     }
 
@@ -1114,10 +1057,10 @@ mod tests {
     fn test_idle_cleanup_preserves_debt_and_active_admission() {
         let limits = AutoSqlCpuLimits::new(settings(), 100, 100);
         let start = Instant::now();
-        assert!(limits.observe_cpu(KEYSPACE, None, 1_000_000, true, false, quota, start));
+        assert!(limits.observe_cpu(KEYSPACE, None, 1_000_000, quota, start));
         limits.maintain(at(start, 2_000));
         assert_eq!(limits.keyspace_ids(), vec![KEYSPACE]);
-        limits.retry_at(KEYSPACE, None, true, false, quota, at(start, 9_999));
+        limits.retry_at(KEYSPACE, None, quota, at(start, 9_999));
         limits.maintain(at(start, 10_000));
         assert_eq!(limits.keyspace_ids(), vec![KEYSPACE]);
         limits.maintain(at(start, 11_000));
@@ -1129,19 +1072,16 @@ mod tests {
         let limits = AutoSqlCpuLimits::new(settings(), 100, 100);
         let start = Instant::now();
         let selected = select_a(&limits, start);
-        assert!(limits.observe_cpu(KEYSPACE, Some(&A), 100_000, true, false, quota, selected));
+        assert!(limits.observe_cpu(KEYSPACE, Some(&A), 100_000, quota, selected));
         assert!(
             limits
-                .retry_at(KEYSPACE, Some(&A), true, false, quota, selected)
+                .retry_at(KEYSPACE, Some(&A), quota, selected)
                 .is_some()
         );
         limits.reset_after_dry_run();
         assert_eq!(limits.target_digest(KEYSPACE), Some(A));
         assert_eq!(child_balance(&limits), 8_000);
-        assert_eq!(
-            limits.retry_at(KEYSPACE, Some(&A), true, false, quota, selected),
-            None
-        );
+        assert_eq!(limits.retry_at(KEYSPACE, Some(&A), quota, selected), None);
         let ledger = limits.existing(KEYSPACE).unwrap();
         let state = ledger.lock().unwrap();
         assert_eq!(state.parent.as_ref().unwrap().balance, i128::from(QUOTA));
@@ -1159,7 +1099,7 @@ mod tests {
                 let limits = limits.clone();
                 std::thread::spawn(move || {
                     for _ in 0..100 {
-                        limits.observe_cpu(KEYSPACE, Some(&A), 100, true, false, quota, selected);
+                        limits.observe_cpu(KEYSPACE, Some(&A), 100, quota, selected);
                     }
                 })
             })
@@ -1177,6 +1117,90 @@ mod tests {
     }
 
     #[test]
+    fn test_concurrent_charges_and_quota_updates_preserve_parent_and_child_debt() {
+        let wait = Duration::from_secs(5);
+        let limits = Arc::new(AutoSqlCpuLimits::new(settings(), 100, 100));
+        let selected = select_a(&limits, Instant::now());
+        let current_quota = Arc::new(AtomicU64::new(QUOTA));
+        // Start both budgets in debt so shrinking capacity cannot legitimately
+        // discard spare credit and obscure the exact concurrent CPU sum.
+        assert!(limits.observe_cpu(KEYSPACE, Some(&A), 20_000, quota, selected));
+        let (done, finished) = mpsc::channel();
+        let mut starts = Vec::new();
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let limits = limits.clone();
+            let current_quota = current_quota.clone();
+            let done = done.clone();
+            let (start, started) = mpsc::channel();
+            starts.push(start);
+            threads.push(std::thread::spawn(move || {
+                started.recv_timeout(wait).unwrap();
+                for _ in 0..100 {
+                    limits.observe_cpu(
+                        KEYSPACE,
+                        Some(&A),
+                        100,
+                        || Some(current_quota.load(Ordering::SeqCst)),
+                        selected,
+                    );
+                }
+                done.send(()).unwrap();
+            }));
+        }
+        drop(done);
+        for start in starts {
+            start.send(()).unwrap();
+        }
+        for _ in 0..100 {
+            for quota in [QUOTA / 2, QUOTA * 2] {
+                current_quota.store(quota, Ordering::SeqCst);
+                limits.synchronize_quota(
+                    KEYSPACE,
+                    || Some(current_quota.load(Ordering::SeqCst)),
+                    selected,
+                );
+            }
+        }
+        for _ in 0..8 {
+            finished.recv_timeout(wait).unwrap();
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        current_quota.store(QUOTA, Ordering::SeqCst);
+        limits.synchronize_quota(KEYSPACE, quota, selected);
+        {
+            let ledger = limits.existing(KEYSPACE).unwrap();
+            let state = ledger.lock().unwrap();
+            assert_eq!(state.cpu_us, 100_000);
+            assert_eq!(state.parent.as_ref().unwrap().balance, -90_000);
+        }
+        assert_eq!(child_balance(&limits), -92_000);
+
+        // Repayment uses the final rate. The shared parent recovers before
+        // the child, so only the selected digest remains blocked.
+        let parent_repaid = at(selected, 1_100);
+        limits.maintain(parent_repaid);
+        assert_eq!(child_balance(&limits), -4_000);
+        assert_eq!(
+            limits.retry_at(KEYSPACE, Some(&B), quota, parent_repaid),
+            None
+        );
+        assert!(
+            limits
+                .retry_at(KEYSPACE, Some(&A), quota, parent_repaid)
+                .is_some()
+        );
+        limits.maintain(at(selected, 1_200));
+        assert_eq!(child_balance(&limits), 4_000);
+        assert_eq!(
+            limits.retry_at(KEYSPACE, Some(&A), quota, at(selected, 1_200)),
+            None
+        );
+    }
+
+    #[test]
     fn test_seventy_and_eighty_percent_caps_sustain_rate_after_burst_and_debt() {
         for ratio in [0.7, 0.8] {
             let mut config = settings();
@@ -1188,15 +1212,7 @@ mod tests {
             // A two-interval burst is allowed, but exceeding it creates debt
             // and consumes the next interval instead of minting fresh credit.
             let initial_cpu = child_rate * 3;
-            assert!(limits.observe_cpu(
-                KEYSPACE,
-                Some(&A),
-                initial_cpu,
-                false,
-                false,
-                quota,
-                selected,
-            ));
+            assert!(limits.observe_cpu(KEYSPACE, Some(&A), initial_cpu, quota, selected));
             assert_eq!(child_balance(&limits), -i128::from(child_rate));
             let mut charged = initial_cpu;
             for window in 1..=100 {
@@ -1205,32 +1221,14 @@ mod tests {
                 assert_eq!(limits.target_digest(KEYSPACE), Some(A));
                 if window == 1 {
                     assert_eq!(child_balance(&limits), 0);
-                    assert!(
-                        limits
-                            .retry_at(KEYSPACE, Some(&A), false, false, quota, now)
-                            .is_some()
-                    );
+                    assert!(limits.retry_at(KEYSPACE, Some(&A), quota, now).is_some());
                 } else {
                     assert_eq!(child_balance(&limits), i128::from(child_rate));
-                    assert_eq!(
-                        limits.retry_at(KEYSPACE, Some(&A), false, false, quota, now),
-                        None
-                    );
-                    assert!(limits.observe_cpu(
-                        KEYSPACE,
-                        Some(&A),
-                        child_rate,
-                        false,
-                        false,
-                        quota,
-                        now
-                    ));
+                    assert_eq!(limits.retry_at(KEYSPACE, Some(&A), quota, now), None);
+                    assert!(limits.observe_cpu(KEYSPACE, Some(&A), child_rate, quota, now));
                     charged += child_rate;
                 }
-                assert_eq!(
-                    limits.retry_at(KEYSPACE, Some(&B), false, false, quota, now),
-                    None
-                );
+                assert_eq!(limits.retry_at(KEYSPACE, Some(&B), quota, now), None);
             }
             // Initial capacity + exactly 100 intervals of refill accounts for
             // every charged microsecond, at both configured ratios.
@@ -1243,7 +1241,7 @@ mod tests {
     fn test_below_high_watermark_stays_cold_and_retriggers_after_cooldown() {
         let limits = AutoSqlCpuLimits::new(settings(), 100, 1_000);
         let start = Instant::now();
-        limits.retry_at(KEYSPACE, None, false, false, quota, start);
+        limits.retry_at(KEYSPACE, None, quota, start);
         for window in 0..5 {
             observe(&limits, Some(&A), 8_999, at(start, window * 100 + 50));
             limits.maintain(at(start, (window + 1) * 100));
@@ -1276,23 +1274,15 @@ mod tests {
         config.max_tenants = 1;
         let limits = AutoSqlCpuLimits::new(config, 100, 100);
         let start = Instant::now();
-        limits.retry_at(KEYSPACE, None, true, false, quota, start);
+        limits.retry_at(KEYSPACE, None, quota, start);
         for ms in 1..100 {
-            assert!(
-                limits
-                    .retry_at(7, None, true, false, quota, at(start, ms))
-                    .is_some()
-            );
+            assert!(limits.retry_at(7, None, quota, at(start, ms)).is_some());
             let ledger = limits.existing(KEYSPACE).unwrap();
             // A sweep advances existing ledgers. Only the initial saturation
             // may do so; later denied requests must not scan and lock them.
             assert_eq!(ledger.lock().unwrap().accounted_until, at(start, 1));
         }
-        assert!(
-            limits
-                .retry_at(7, None, true, false, quota, at(start, 101))
-                .is_some()
-        );
+        assert!(limits.retry_at(7, None, quota, at(start, 101)).is_some());
         let ledger = limits.existing(KEYSPACE).unwrap();
         assert_eq!(ledger.lock().unwrap().accounted_until, at(start, 101));
         assert_eq!(limits.keyspace_ids(), vec![KEYSPACE]);
@@ -1318,7 +1308,7 @@ mod tests {
         let wait = Duration::from_secs(5);
         let limits = Arc::new(AutoSqlCpuLimits::new(settings(), 100, 100));
         let start = Instant::now();
-        limits.retry_at(KEYSPACE, None, true, false, quota, start);
+        limits.retry_at(KEYSPACE, None, quota, start);
 
         // Hold the map shard so collection cannot finish. The snapshot must
         // retain creation serialization throughout collection, rather than
@@ -1362,8 +1352,6 @@ mod tests {
                 KEYSPACE,
                 None,
                 QUOTA * 2,
-                true,
-                false,
                 || {
                     let old_quota = creator_quota.load(Ordering::SeqCst);
                     quota_read.send(()).unwrap();
