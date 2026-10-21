@@ -591,10 +591,10 @@ impl S3FsCore {
                 format!("encdict/{:02x}/{:016x}.encdict", idx, file_id)
             }
             FileType::RaftLogSegment => {
-                format!("raft_log/segments/{:016x}.segment", file_id)
+                format!("raft_log/segments/{:02x}/{:016x}.segment", idx, file_id)
             }
             FileType::RaftLogSegmentData => {
-                format!("raft_log/segment_data/{:016x}.data", file_id)
+                format!("raft_log/segment_data/{:02x}/{:016x}.data", idx, file_id)
             }
         }
     }
@@ -632,12 +632,15 @@ impl S3FsCore {
                 )
             }
             FileType::RaftLogSegment => {
-                format!("{}/raft_log/segments/{:016x}.segment", self.prefix, file_id)
+                format!(
+                    "{}/raft_log/segments/{:02x}/{:016x}.segment",
+                    self.prefix, idx, file_id
+                )
             }
             FileType::RaftLogSegmentData => {
                 format!(
-                    "{}/raft_log/segment_data/{:016x}.data",
-                    self.prefix, file_id
+                    "{}/raft_log/segment_data/{:02x}/{:016x}.data",
+                    self.prefix, idx, file_id
                 )
             }
         }
@@ -3776,6 +3779,34 @@ mod tests {
 
     const GCS_ENDPOINT: &str = "https://storage.googleapis.com";
     const AWS_ENDPOINT: &str = "https://s3.us-west-2.amazonaws.com";
+
+    #[test]
+    fn test_segment_file_keys_use_sst_hash_partitions() {
+        let core = core_for(AWS_ENDPOINT, "us-west-2");
+        let dfs = crate::dfs::InMemFs::new();
+        for id in [0, 1, 256, u64::MAX] {
+            let sst_key = core.rel_file_key(id, FileType::Sst);
+            let partition = sst_key.split('/').next().unwrap();
+            for (file_type, directory) in [
+                (FileType::RaftLogSegment, "segments"),
+                (FileType::RaftLogSegmentData, "segment_data"),
+            ] {
+                let relative_key = format!(
+                    "raft_log/{directory}/{partition}/{id:016x}.{}",
+                    file_type.suffix()
+                );
+                assert_eq!(core.rel_file_key(id, file_type), relative_key);
+                assert_eq!(
+                    core.file_key(id, file_type),
+                    format!("{}/{relative_key}", core.prefix)
+                );
+                assert_eq!(
+                    dfs.file_key(id, file_type),
+                    format!("{}/{relative_key}", dfs.get_prefix())
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_copy_object_headers_differ_by_provider() {

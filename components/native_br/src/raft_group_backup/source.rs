@@ -13,6 +13,7 @@ use rfenginepb::{
     RaftEntrySegment, RaftEntrySegmentRegionBlock, RaftGroupBackupMeta, RegionExport,
 };
 use rfstore::store::raft_group_backup::format::{self, RAFT_ENTRY_SEGMENT_OBJECT_PREFIX};
+use tikv_util::stream::try_merge_sorted;
 
 use super::{segment_id_from_object_key, segment_trace::SegmentObjectTrace};
 use crate::{
@@ -129,31 +130,45 @@ impl<'a> BackupStorage<'a> {
             .try_buffer_unordered(concurrency.get())
     }
 
+    /// Streams objects from all hash partitions in ascending segment ID order.
     pub(super) fn list_segment_objects(
         &self,
     ) -> impl Stream<Item = Result<ListObjectContent>> + Send + '_ {
         let suffix = format!(".{}", FileType::RaftLogSegment.suffix());
-        self.list_objects(RAFT_ENTRY_SEGMENT_OBJECT_PREFIX)
-            .try_filter(move |object| futures::future::ready(object.key.ends_with(&suffix)))
+        let partitions = (u8::MIN..=u8::MAX).map(move |partition| {
+            let prefix = format!("{RAFT_ENTRY_SEGMENT_OBJECT_PREFIX}{partition:02x}/");
+            let suffix = suffix.clone();
+            self.list_objects(prefix)
+                .try_filter(move |object| futures::future::ready(object.key.ends_with(&suffix)))
+                .and_then(|object| {
+                    futures::future::ready(
+                        segment_id_from_object_key(&object.key).map(|id| (id, object)),
+                    )
+                })
+        });
+        try_merge_sorted(partitions, |(id, _)| *id).map_ok(|(_, object)| object)
     }
 
     pub(super) fn list_objects<'s>(
         &'s self,
-        prefix: &'s str,
+        prefix: impl Into<String>,
     ) -> impl Stream<Item = Result<ListObjectContent>> + Send + 's {
-        stream::try_unfold(Some(String::new()), move |cursor| async move {
-            let Some(cursor) = cursor else {
-                return Ok::<_, Error>(None);
-            };
-            let (objects, _, next) = self
-                .dfs
-                .list(&cursor, Some(prefix), Some(LIST_PAGE_SIZE))
-                .await?;
-            Ok(Some((
-                stream::iter(objects.into_iter().map(Ok::<_, Error>)),
-                next,
-            )))
-        })
+        stream::try_unfold(
+            (Some(String::new()), prefix.into()),
+            move |(cursor, prefix)| async move {
+                let Some(cursor) = cursor else {
+                    return Ok::<_, Error>(None);
+                };
+                let (objects, _, next) = self
+                    .dfs
+                    .list(&cursor, Some(&prefix), Some(LIST_PAGE_SIZE))
+                    .await?;
+                Ok(Some((
+                    stream::iter(objects.into_iter().map(Ok::<_, Error>)),
+                    (next, prefix),
+                )))
+            },
+        )
         .try_flatten()
     }
 }
@@ -576,7 +591,7 @@ mod tests {
             let dfs = dfs.as_ref();
             let metadata_bytes = put_segment(dfs, segment(1, &[(101, 1, 11..=15)])).await
                 + put_segment(dfs, segment(2, &[(102, 1, 16..=20)])).await;
-            let key = format!("{}/raft_log/segments/ignored.tmp", dfs.get_prefix());
+            let key = format!("{}/raft_log/segments/00/ignored.other", dfs.get_prefix());
             put_object(dfs, key, Bytes::from_static(b"ignored")).await;
 
             let storage = BackupStorage::new(dfs);
@@ -593,6 +608,48 @@ mod tests {
                 metadata_bytes
             );
             assert_eq!(oss.read_bytes_stats_for_path("/raft_log/segment_data/"), 0);
+        });
+    }
+
+    #[test]
+    fn test_segment_listing_merges_partitions_across_pages() {
+        let (path, _oss, config) = prepare_dfs("partitioned-segments");
+        let object_root = path.path().join("oss").join(&config.s3_bucket);
+        let dfs = new_dfs_from_config(config);
+
+        // Fill one partition past a page, with interleaved IDs in other
+        // partitions. Most partitions stay empty.
+        let key = dfs.file_key(0, RaftLogSegment);
+        let partition_prefix = key.rsplit_once('/').unwrap().0;
+        let mut expected = vec![u64::MAX];
+        let mut in_partition = 0;
+        for id in 0.. {
+            let key = dfs.file_key(id, RaftLogSegment);
+            let belongs = key.starts_with(partition_prefix);
+            if belongs || id < 16 {
+                expected.push(id);
+            }
+            in_partition += u32::from(belongs);
+            if in_partition > LIST_PAGE_SIZE {
+                break;
+            }
+        }
+        for id in &expected {
+            let path = object_root.join(dfs.file_key(*id, RaftLogSegment));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, []).unwrap();
+        }
+        expected.sort_unstable();
+
+        dfs.get_runtime().block_on(async {
+            let storage = BackupStorage::new(dfs.as_ref());
+            let actual: Vec<_> = storage
+                .list_segment_objects()
+                .map_ok(|object| segment_id_from_object_key(&object.key).unwrap())
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(actual, expected);
         });
     }
 

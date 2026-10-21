@@ -1589,6 +1589,8 @@ Why:
 ### 24.2 File Naming And Directories
 
 - File ids are allocated by an IdAllocator shared across components.
+- Segment metadata and data objects use the same hash partitions as SSTs to
+  spread object-store traffic. DFS owns their addressing; callers pass file IDs.
 - Local directories can be multiple; files are distributed by hash.
 - Global file lock prevents multiple engines from opening the same dir.
 - rfstore fail-fast tracks local-disk forward progress per registered local dir,

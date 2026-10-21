@@ -147,7 +147,7 @@ pub trait Dfs: Any + Sync + Send {
         Err(Error::Other("raw_copy_object is unsupported".to_string()))
     }
 
-    /// Lists objects in the DFS.
+    /// Lists objects in the DFS in lexicographic key order.
     ///
     /// Returns a tuple containing:
     /// - Vec<ListObjectContent>: List of objects
@@ -327,10 +327,16 @@ pub trait Dfs: Any + Sync + Send {
                 format!("{}/encdict/{:02x}/{:016x}.encdict", prefix, idx, file_id)
             }
             FileType::RaftLogSegment => {
-                format!("{}/raft_log/segments/{:016x}.segment", prefix, file_id)
+                format!(
+                    "{}/raft_log/segments/{:02x}/{:016x}.segment",
+                    prefix, idx, file_id
+                )
             }
             FileType::RaftLogSegmentData => {
-                format!("{}/raft_log/segment_data/{:016x}.data", prefix, file_id)
+                format!(
+                    "{}/raft_log/segment_data/{:02x}/{:016x}.data",
+                    prefix, idx, file_id
+                )
             }
         }
     }
