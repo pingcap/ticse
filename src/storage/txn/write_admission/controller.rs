@@ -2888,7 +2888,8 @@ mod tests {
         config.initial_rate = 100.0 * 1_048_576.0;
         config.guarantee_rate = 20.0 * 1_048_576.0;
         config.guard_cost = 64.0 * 1_024.0;
-        config.burst = Duration::from_millis(20);
+        config.guarantee_burst = Duration::from_millis(20);
+        config.elastic_burst = Duration::from_millis(20);
         config.debt = Duration::from_millis(20);
         config.max_command_cost = 8 * 1_048_576;
         c.set_io_budget(config, now);
@@ -2912,7 +2913,8 @@ mod tests {
         config.initial_rate = 100.0 * 1_048_576.0;
         config.guarantee_rate = 20.0 * 1_048_576.0;
         config.guard_cost = 64.0 * 1_024.0;
-        config.burst = Duration::from_millis(20);
+        config.guarantee_burst = Duration::from_millis(20);
+        config.elastic_burst = Duration::from_millis(20);
         config.debt = Duration::from_millis(20);
         config.max_command_cost = 8 * 1_048_576;
         c.set_io_budget(config, now);
@@ -2933,7 +2935,8 @@ mod tests {
         config.initial_rate = 100.0 * 1_048_576.0;
         config.guarantee_rate = 20.0 * 1_048_576.0;
         config.guard_cost = 64.0 * 1_024.0;
-        config.burst = Duration::from_millis(20);
+        config.guarantee_burst = Duration::from_millis(20);
+        config.elastic_burst = Duration::from_millis(20);
         config.debt = Duration::from_millis(20);
         config.max_command_cost = 8 * 1_048_576;
         c.set_io_budget(config, now);

@@ -1010,7 +1010,13 @@ pub struct DynamicWriteCeilingConfig {
     pub initial_store_admission_cost_per_sec: u64,
     pub tenant_guarantee_cost_per_sec: u64,
     pub guarantee_eligible_command_cost_threshold: u64,
-    pub burst_credit_window: ReadableDuration,
+    /// Credit retained for one tenant's private guarantee. This may be wider
+    /// than the elastic window without allowing an offender to borrow the
+    /// extra private capacity.
+    pub tenant_guarantee_burst_window: ReadableDuration,
+    /// Credit retained for shared elastic work. Keep this short so one tenant
+    /// cannot turn idle Store capacity into a large downstream batch.
+    pub elastic_burst_window: ReadableDuration,
     pub large_command_debt_limit_window: ReadableDuration,
     pub admission_command_cost_limit: u64,
     pub raft_io_persist_latency_pressure_threshold: ReadableDuration,
@@ -1027,7 +1033,8 @@ impl Default for DynamicWriteCeilingConfig {
             initial_store_admission_cost_per_sec: 200 * 1024 * 1024,
             tenant_guarantee_cost_per_sec: 20 * 1024 * 1024,
             guarantee_eligible_command_cost_threshold: 64 * 1024,
-            burst_credit_window: ReadableDuration::millis(20),
+            tenant_guarantee_burst_window: ReadableDuration::millis(50),
+            elastic_burst_window: ReadableDuration::millis(20),
             large_command_debt_limit_window: ReadableDuration::millis(20),
             admission_command_cost_limit: 8 * 1024 * 1024,
             raft_io_persist_latency_pressure_threshold: ReadableDuration::millis(1),
@@ -1046,7 +1053,8 @@ impl DynamicWriteCeilingConfig {
             initial_rate: self.initial_store_admission_cost_per_sec as f64,
             guarantee_rate: self.tenant_guarantee_cost_per_sec as f64,
             guard_cost: self.guarantee_eligible_command_cost_threshold as f64,
-            burst: self.burst_credit_window.0,
+            guarantee_burst: self.tenant_guarantee_burst_window.0,
+            elastic_burst: self.elastic_burst_window.0,
             debt: self.large_command_debt_limit_window.0,
             max_command_cost: self.admission_command_cost_limit,
             persist_pressure: self.raft_io_persist_latency_pressure_threshold.0,
@@ -1067,14 +1075,17 @@ impl DynamicWriteCeilingConfig {
         {
             return Err("dynamic ceiling rates and command costs must be in (0, 2^53], and the guarantee threshold must not exceed the command limit".into());
         }
-        if self.burst_credit_window.0.is_zero()
-            || self.burst_credit_window.0 > std::time::Duration::from_millis(100)
+        if self.tenant_guarantee_burst_window.0.is_zero()
+            || self.tenant_guarantee_burst_window.0 > std::time::Duration::from_millis(100)
+            || self.elastic_burst_window.0.is_zero()
+            || self.elastic_burst_window.0 > std::time::Duration::from_millis(100)
             || self.large_command_debt_limit_window.0 > std::time::Duration::from_millis(100)
         {
-            return Err("dynamic ceiling burst-credit-window must be in (0, 100ms], large-command-debt-limit-window in [0, 100ms]".into());
+            return Err("dynamic ceiling tenant-guarantee-burst-window and elastic-burst-window must be in (0, 100ms], large-command-debt-limit-window in [0, 100ms]".into());
         }
         if self.guarantee_eligible_command_cost_threshold as f64
-            > self.tenant_guarantee_cost_per_sec as f64 * self.burst_credit_window.0.as_secs_f64()
+            > self.tenant_guarantee_cost_per_sec as f64
+                * self.tenant_guarantee_burst_window.0.as_secs_f64()
         {
             return Err("guarantee-eligible-command-cost-threshold must fit the nominal tenant guarantee burst".into());
         }
@@ -1319,7 +1330,8 @@ mod tests {
             initial-store-admission-cost-per-sec = 209715200
             tenant-guarantee-cost-per-sec = 20971520
             guarantee-eligible-command-cost-threshold = 65536
-            burst-credit-window = "20ms"
+            tenant-guarantee-burst-window = "50ms"
+            elastic-burst-window = "20ms"
             large-command-debt-limit-window = "20ms"
             admission-command-cost-limit = 8388608
             raft-io-persist-latency-pressure-threshold = "1ms"
@@ -1341,7 +1353,11 @@ mod tests {
         assert_eq!(runtime.guarantee_rate, 20971520.0);
         assert_eq!(runtime.guard_cost, 65536.0);
         assert_eq!(runtime.max_command_cost, 8388608);
-        assert_eq!(runtime.burst, std::time::Duration::from_millis(20));
+        assert_eq!(
+            runtime.guarantee_burst,
+            std::time::Duration::from_millis(50)
+        );
+        assert_eq!(runtime.elastic_burst, std::time::Duration::from_millis(20));
         assert_eq!(runtime.debt, std::time::Duration::from_millis(20));
         assert_eq!(
             runtime.persist_pressure,
@@ -1356,7 +1372,7 @@ mod tests {
         config.dynamic_ceiling.initial_store_admission_cost_per_sec = 209715200;
         config
             .dynamic_ceiling
-            .guarantee_eligible_command_cost_threshold = 500_000;
+            .guarantee_eligible_command_cost_threshold = 1_100_000;
         assert!(config.validate().is_err());
         config
             .dynamic_ceiling
