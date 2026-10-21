@@ -174,8 +174,11 @@ message RaftEntrySegment {
     uint64 segment_id = 2;
     repeated RaftEntryRecord entries = 3;
     uint32 checksum = 4;
+    // Writer cluster/store IDs are for debugging and future use only.
+    // Readers must not validate these IDs.
     uint64 cluster_id = 5;
     repeated RaftEntrySegmentData segment_data = 6;
+    uint64 store_id = 7;
 }
 
 message RaftGroupBackupMeta {

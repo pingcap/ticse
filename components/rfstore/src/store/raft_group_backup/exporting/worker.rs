@@ -201,6 +201,7 @@ impl Publication {
         let mut segment = RaftEntrySegment::new();
         segment.segment_id = object_ids.segment_id;
         segment.cluster_id = resources.cluster_id;
+        segment.store_id = resources.store_id;
         for (keyspace_id, encoded) in &self.data_files {
             let mut data_file = encoded.metadata.clone();
             data_file.id = object_ids.data_file_ids[keyspace_id];
@@ -276,6 +277,7 @@ struct Resources {
     dfs: Arc<dyn Dfs>,
     pd: Arc<dyn PdClient>,
     cluster_id: u64,
+    store_id: u64,
     compression_type: rfengine::CompressionType,
 }
 
@@ -295,6 +297,7 @@ impl Runner {
         dfs: Arc<dyn Dfs>,
         pd: Arc<dyn PdClient>,
         cluster_id: u64,
+        store_id: u64,
         compression_type: rfengine::CompressionType,
         router: RaftRouter,
     ) -> Self {
@@ -304,6 +307,7 @@ impl Runner {
                 dfs,
                 pd,
                 cluster_id,
+                store_id,
                 compression_type,
             },
             router,
@@ -460,6 +464,7 @@ mod tests {
                 dfs,
                 pd,
                 907,
+                503,
                 rfengine::CompressionType::Lz4Compression,
                 RaftRouter::new(peer_tx, store_tx),
             );
@@ -597,7 +602,10 @@ mod tests {
             let segment =
                 decode_segment(&read_object(dfs, segment_id, FileType::RaftLogSegment).await)
                     .unwrap();
-            assert_eq!((segment.segment_id, segment.cluster_id), (segment_id, 907));
+            assert_eq!(
+                (segment.segment_id, segment.cluster_id, segment.store_id),
+                (segment_id, 907, 503)
+            );
             let mut entries = BTreeMap::new();
             for keyspace in segment.segment_data.into_vec() {
                 for file in keyspace.data_files.into_vec() {

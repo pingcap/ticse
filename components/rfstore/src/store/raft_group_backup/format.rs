@@ -247,6 +247,7 @@ mod tests {
             version: 1,
             segment_id: 601,
             cluster_id: 907,
+            store_id: 503,
             ..Default::default()
         };
         let data = encode_segment(metadata.clone()).unwrap();
@@ -254,6 +255,7 @@ mod tests {
         let decoded = decode_segment(&data).unwrap();
         assert_eq!(decoded.segment_id, metadata.segment_id);
         assert_eq!(decoded.cluster_id, metadata.cluster_id);
+        assert_eq!(decoded.store_id, metadata.store_id);
     }
 
     #[test]
@@ -277,9 +279,10 @@ mod tests {
         assert_eq!(&entries[0].context[..], &[7]);
         decode_region_block(&data[..data.len() - 1], 0).unwrap_err();
         decode_region_block(&data, 99).unwrap_err();
-        // Cluster identity belongs to the archive's storage context.
-        for cluster_id in [0, 908, u64::MAX] {
+        // Writer identity is debug provenance, outside decoder validation.
+        for (cluster_id, store_id) in [(0, 0), (908, 504), (u64::MAX, u64::MAX)] {
             segment.cluster_id = cluster_id;
+            segment.store_id = store_id;
             assert_eq!(
                 decode_region_block(&checked_bytes(segment.clone()), 0).unwrap(),
                 entries

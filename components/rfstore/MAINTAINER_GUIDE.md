@@ -526,7 +526,8 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
   checksums. Future agents must not treat application checksums as a production
   requirement.
   Segment decoding trusts writer-established field relationships after checksum
-  verification. Cluster identity is an archive/storage concern.
+  verification. Segment cluster/store IDs are debug provenance reserved for
+  future use; readers must not validate them.
 - Renew an existing initial snapshot only when the current `exported_index` has
   been truncated or the Region epoch version changes. Snapshot restore and
   Peer destruction proceed independently of export. Cold-fetch memory and

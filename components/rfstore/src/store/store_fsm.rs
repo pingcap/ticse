@@ -263,6 +263,7 @@ impl RaftBatchSystem {
                 engines.kv.get_dfs(),
                 pd_client.clone(),
                 cluster_id,
+                meta.get_id(),
                 self.conf.value().raft_log_export_compression_type,
                 self.router.clone(),
             );
