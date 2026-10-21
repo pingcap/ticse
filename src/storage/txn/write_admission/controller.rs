@@ -1756,6 +1756,9 @@ impl<T> Controller<T> {
 
         let safety_healthy =
             health[1] == Health::Healthy && health[2] == Health::Healthy && !self.memory_pressure;
+        let (elastic_pending, private_pending, _) = self.budget_backlog();
+        let memory_recovery_demand =
+            combined && self.memory.regulated && (elastic_pending || private_pending);
         let exploration_safe = safety_healthy
             && self.dynamic_causes == 0
             && self.memory.exploration_safe(now)
@@ -1765,7 +1768,8 @@ impl<T> Controller<T> {
             self.io_budget.as_mut().unwrap().reset_exploration();
         }
         let fast_probe = exploration_safe
-            && io_decision.exploration_ready
+            && (io_decision.exploration_ready
+                || (memory_recovery_demand && io_decision.partition_exploration_ready))
             && now.saturating_duration_since(self.last_adjust) >= Duration::from_secs(5);
         let lane_paused = io_decision.stalled || self.io_budget.as_ref().unwrap().reopening();
         let io_healthy = health[0] == Health::Healthy && !lane_paused;
@@ -1791,7 +1795,6 @@ impl<T> Controller<T> {
         };
         let eligible_health = !lane_paused
             && safety_healthy
-            && self.memory.recovery_ready(now)
             && (!guarded_recovery || detailed_io)
             && if probing_io && detailed_io {
                 // Tiny physical queue oscillations can hold strict recovery
@@ -1810,9 +1813,6 @@ impl<T> Controller<T> {
         let since = *self.healthy_since.get_or_insert(now);
         let healthy_for = now.saturating_duration_since(since);
         let budget = self.io_budget.as_ref().unwrap();
-        let (elastic_pending, private_pending, _) = self.budget_backlog();
-        let memory_recovery_demand =
-            combined && self.memory.regulated && (elastic_pending || private_pending);
         let binding = (if probing_io && detailed_io {
             io_decision.probe_binding
         } else {
@@ -1862,6 +1862,13 @@ impl<T> Controller<T> {
         let io_recovery = healthy_for >= Duration::from_secs(5) && io_recovery;
         if !safety_recovery && !io_recovery && !fast_probe {
             self.recovery.blocked = super::recovery::Block::Confirming;
+            return;
+        }
+        // Accumulate IO and memory health in parallel, but never let either
+        // ordinary recovery or fast exploration bypass memory validation.
+        // probe() retains its rollback point and restarts the 20–80s gate.
+        if !self.memory.recovery_ready(now) {
+            self.recovery.blocked = super::recovery::Block::MemoryRecovery;
             return;
         }
         let increase = if fast_probe { 0.10 } else { INCREASE };
@@ -2305,6 +2312,193 @@ mod tests {
             }),
             false,
             now + Duration::from_secs(second - 1),
+        );
+    }
+
+    fn memory_recovery_window(
+        c: &mut Controller<u64>,
+        now: Instant,
+        second: u64,
+        bytes: u64,
+        persist_micros: u64,
+    ) {
+        super::super::budget::tests::seed_alternating_partition_demand(
+            c.io_budget.as_mut().unwrap(),
+        );
+        for tick in 1..=10 {
+            let generation = (second - 1) * 10 + tick;
+            let at = now + Duration::from_millis(generation * 100);
+            c.memory.observe(
+                Some(kvengine::limiter::store_guard::MemorySample {
+                    at,
+                    bytes,
+                    soft: 100_000,
+                    hard: 200_000,
+                    enabled: true,
+                }),
+                false,
+                at,
+            );
+            let io = super::super::budget::tests::sample(at, generation, persist_micros);
+            c.update_feedback(pressure(at, generation, Health::Healthy), Some(io), at);
+        }
+    }
+
+    #[test]
+    fn test_memory_recovery_overlaps_io_confirmation_and_reuses_low_water_exploration() {
+        for (bytes, persist_micros, expected) in [
+            (100, 100, 1_848.0),
+            (80_000, 100, 1_764.0),
+            (100, 700, 1_600.0),
+        ] {
+            let now = Instant::now();
+            let mut c = dynamic_controller(now);
+            c.dynamic_causes = LSM_CAUSE;
+            c.state = State::Regulated;
+            c.rate = Some(1_600.0);
+            c.memory.cut(now);
+            c.allocate_io(now);
+            let mut pending = request(2, 800, now);
+            pending.deadline = now + Duration::from_secs(120);
+            c.enqueue(pending, 1, now).unwrap();
+
+            // The memory and physical IO windows advance together. Neither
+            // a low watermark nor demand alone may bypass their gates.
+            for second in 1..=20 {
+                memory_recovery_window(&mut c, now, second, bytes, persist_micros);
+                assert_eq!(c.rate, Some(1_600.0));
+            }
+            memory_recovery_window(&mut c, now, 21, bytes, persist_micros);
+            assert_eq!(
+                c.rate,
+                Some(if persist_micros == 100 {
+                    1_680.0
+                } else {
+                    1_600.0
+                })
+            );
+
+            // A successful memory recovery retains rollback history, but a
+            // low-water Store can accelerate the next validated increase.
+            for second in 22..=41 {
+                memory_recovery_window(&mut c, now, second, bytes, persist_micros);
+                assert_eq!(
+                    c.rate,
+                    Some(if persist_micros == 100 {
+                        1_680.0
+                    } else {
+                        1_600.0
+                    })
+                );
+            }
+            memory_recovery_window(&mut c, now, 42, bytes, persist_micros);
+            assert!(
+                (c.rate.unwrap() - expected).abs() < 1e-9,
+                "rate={:?}, expected={expected}, probes={}, blocked={:?}",
+                c.rate,
+                c.memory.probes,
+                c.recovery.blocked
+            );
+            assert!(c.memory.regulated);
+            assert_eq!(c.memory.probes, if persist_micros == 100 { 2 } else { 0 });
+            assert_eq!(
+                c.reason,
+                if bytes == 100 && persist_micros == 100 {
+                    "healthy_fast_probe"
+                } else if persist_micros == 100 {
+                    "healthy_probe"
+                } else {
+                    "initial_rate"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn test_post_memory_fast_probe_requires_low_water_history_and_pending_work() {
+        for keep_pending in [false, true] {
+            let now = Instant::now();
+            let mut c = dynamic_controller(now);
+            c.dynamic_causes = LSM_CAUSE;
+            c.state = State::Regulated;
+            c.rate = Some(1_600.0);
+            c.memory.cut(now);
+            c.allocate_io(now);
+            let mut pending = request(2, 800, now);
+            pending.deadline = now + Duration::from_secs(120);
+            c.enqueue(pending, 1, now).unwrap();
+            for second in 1..=41 {
+                memory_recovery_window(&mut c, now, second, 80_000, 100);
+            }
+            assert_eq!(c.rate, Some(1_680.0));
+            // Healthy IO recorded near soft cannot fund a fast probe on the
+            // first low-water sample. Ordinary recovery keeps its 5% step.
+            memory_recovery_window(&mut c, now, 42, 74_000, 100);
+            assert!(
+                (c.rate.unwrap() - 1_764.0).abs() < 1e-9,
+                "rate={:?}, probes={}, blocked={:?}",
+                c.rate,
+                c.memory.probes,
+                c.recovery.blocked
+            );
+            if !keep_pending {
+                c.cancel(1);
+            }
+            for second in 43..=63 {
+                memory_recovery_window(&mut c, now, second, 74_000, 100);
+            }
+            let expected = if keep_pending { 1_940.4 } else { 1_764.0 };
+            assert!(
+                (c.rate.unwrap() - expected).abs() < 1e-9,
+                "rate={:?}, expected={expected}, probes={}, blocked={:?}",
+                c.rate,
+                c.memory.probes,
+                c.recovery.blocked
+            );
+        }
+    }
+
+    #[test]
+    fn test_accelerated_memory_recovery_retains_rollback_and_backoff() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        c.dynamic_causes = LSM_CAUSE;
+        c.state = State::Regulated;
+        c.rate = Some(1_600.0);
+        c.memory.cut(now);
+        c.allocate_io(now);
+        let mut pending = request(2, 800, now);
+        pending.deadline = now + Duration::from_secs(120);
+        c.enqueue(pending, 1, now).unwrap();
+        for second in 1..=42 {
+            memory_recovery_window(&mut c, now, second, 74_000, 100);
+        }
+        assert!(
+            (c.rate.unwrap() - 1_848.0).abs() < 1e-9,
+            "rate={:?}, probes={}, blocked={:?}",
+            c.rate,
+            c.memory.probes,
+            c.recovery.blocked
+        );
+
+        // Pressure returns after the accelerated probe. Undo that probe and
+        // retain the existing doubled recovery interval, without an emergency.
+        memory_recovery_window(&mut c, now, 43, 101_000, 100);
+        assert_eq!(c.rate, Some(1_680.0));
+        assert_eq!(c.memory.rollbacks, 1);
+        assert_eq!(c.memory.recovery_delay, Duration::from_secs(40));
+        assert_eq!(c.memory.guard.entries, 0);
+        for second in 44..=83 {
+            memory_recovery_window(&mut c, now, second, 74_000, 100);
+            assert_eq!(c.rate, Some(1_680.0));
+        }
+        memory_recovery_window(&mut c, now, 84, 74_000, 100);
+        assert!(
+            (c.rate.unwrap() - 1_764.0).abs() < 1e-9,
+            "rate={:?}, probes={}, blocked={:?}",
+            c.rate,
+            c.memory.probes,
+            c.recovery.blocked
         );
     }
 

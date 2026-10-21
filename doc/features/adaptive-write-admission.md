@@ -92,7 +92,7 @@ context, latch-hash storage, and retained TxnFile metadata. It does not use C or
 on-disk file size as memory. Shared chunk indexes are conservatively counted in
 full; independently bounded engine/block caches keep their existing controls.
 
-The Store command-count cap is independent of the scheduler's worker count.
+The Store command-count cap scales with the startup scheduler worker count.
 It includes granted work waiting for latches or asynchronous completion, not
 just currently executing polls. The existing estimated in-flight byte cap
 remains half of `scheduler-pending-write-threshold`; increasing the count cap
@@ -254,7 +254,9 @@ another increase. A cut or mode switch interrupts outstanding probe validation;
 Off/DryRun time cannot validate a probe. These uncombined compatibility rules do not add a second cut to combined memory
 regulation. The combined path anchors soft cuts to actual grants, keeps the
 equal-guarantee boundary until capacity pressure requires crossing it, and
-validates small recovery probes for 20 seconds with rollback/backoff. Shared
+validates recovery probes for 20–80 seconds with rollback/backoff. IO and memory
+health accumulate in parallel; the memory gate must pass before every increase.
+Shared
 IO/apply and memory candidates still change only one R per decision.
 
 A bounded upward probe, including recovery from an IO-only cut, recognizes
@@ -431,16 +433,26 @@ online diagnostic or admission mode changes; disabling does not erase live
 ownership. All request-state and permit diagnostics require both detailed mode
 and the existing write-path allowlist; the default-off path allocates no trace.
 
-Fast exploration is available only before any memory-regulation history, with
-fresh projected allocation below `soft - (hard - soft)/4`, healthy apply/LSM,
+Fast exploration requires fresh projected allocation below
+`soft - (hard - soft)/4`, healthy apply/LSM,
 retired old work, and `R >= N*G`. Five disjoint IO windows must contain four
 healthy windows, including the last two, and at least three with executable
 credit-bound demand. One isolated Hold does not erase all evidence. Such a probe
 raises R by 10%, at least five seconds after the previous action. Every action,
 mode reset, unknown source, or safety-domain interruption discards this history;
 old evidence cannot fund consecutive increases. It seeds no tokens and changes
-only elastic allocation. Existing 5% probes, memory recovery/backoff, cuts,
-private guarantees, and emergency/stall gates keep their original rules.
+only elastic allocation. After memory regulation, the first recovery still uses
+5%; later low-water probes may use 10% without discarding regulation or rollback
+history. Partition demand may replace utilization-based demand only when that
+memory-regulated Store actually has waiting private or elastic work. Both demand
+forms use the same bounded low-water IO history; evidence collected near soft
+cannot fund a fast probe after a single low-water sample. Every increase retains the full
+20–80s memory validation interval. Near soft, ordinary 5% recovery applies.
+Cuts, private guarantees, large-command debt, and emergency/stall gates are
+unchanged. `store_memory{kind="recovery_ready"}` and recovery reason
+`confirming_memory` distinguish memory confirmation from IO confirmation;
+`regulated_history` remains set across successful recovery.
 After a confirmed rate cut, fast exploration additionally waits at least 20
-seconds before collecting a new five-window history. The ordinary recovery path
-is unchanged; a short spike alone does not trigger this backoff or a rollback.
+seconds before collecting a new five-window history. Ordinary recovery keeps
+its 5% step and memory validation/backoff; a short spike alone does not trigger
+this backoff or a rollback.

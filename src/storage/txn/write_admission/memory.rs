@@ -151,12 +151,12 @@ impl MemoryPolicy {
         }
     }
 
-    /// Fast exploration is restricted to a fresh low-water source with no
-    /// memory-regulation history. This does not relax the existing 20–80s
-    /// recovery path or estimate unobserved follower/in-flight memory.
+    /// Low-water eligibility for collecting fast exploration evidence. A
+    /// regulated Store may collect IO evidence while its independent 20–80s
+    /// memory gate settles; every upward action still checks recovery_ready.
+    /// This does not estimate unobserved follower/in-flight memory.
     pub fn exploration_safe(&self, now: Instant) -> bool {
         self.active()
-            && !self.regulated
             && !self.guard.blocked(now)
             && self.guard.fresh(now)
             && self.guard.sample.is_some_and(|sample| {

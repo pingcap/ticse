@@ -799,6 +799,8 @@ fn record_with_memory_source<T>(
             "exploration_memory_safe",
             f64::from(memory.exploration_safe(now)),
         ),
+        ("regulated_history", f64::from(memory.regulated)),
+        ("recovery_ready", f64::from(memory.recovery_ready(now))),
         ("projected_bytes", guard.projected(now)),
         (
             "paused",
@@ -864,6 +866,7 @@ fn record_with_memory_source<T>(
         "budget_precision",
         "healthy",
         "healthy_probe",
+        "healthy_fast_probe",
     ] {
         STATE
             .with_label_values(&["reason", reason])

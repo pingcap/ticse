@@ -27,6 +27,7 @@ pub enum Block {
     LsmEpochs,
     MemtableHeadroom,
     Memory,
+    MemoryRecovery,
     Apply,
     Io,
     NoDemand,
@@ -37,7 +38,7 @@ pub enum Block {
 
 impl Block {
     /// Complete bounded set of current recovery-gate metric labels.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Disabled,
         Self::Stale,
         Self::LsmPressure,
@@ -45,6 +46,7 @@ impl Block {
         Self::LsmEpochs,
         Self::MemtableHeadroom,
         Self::Memory,
+        Self::MemoryRecovery,
         Self::Apply,
         Self::Io,
         Self::NoDemand,
@@ -63,6 +65,7 @@ impl Block {
             Self::LsmEpochs => "lsm_epochs",
             Self::MemtableHeadroom => "memtable_headroom",
             Self::Memory => "process_memory",
+            Self::MemoryRecovery => "confirming_memory",
             Self::Apply => "apply",
             Self::Io => "raft_io",
             Self::NoDemand => "no_demand",

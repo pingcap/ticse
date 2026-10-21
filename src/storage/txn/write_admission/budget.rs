@@ -185,6 +185,9 @@ pub struct IoDecision {
     /// A one-shot probe using partition demand and the unchanged IO health
     /// gate.
     pub partition_probe_ready: bool,
+    /// A one-shot fast proposal whose partition demand shares the bounded
+    /// low-water exploration history, rather than ordinary recovery history.
+    pub partition_exploration_ready: bool,
     pub guarantee_overload: bool,
     pub safety_recoverable: bool,
     /// A fresh completed Raft queued-bytes window did not grow. A newer
@@ -207,6 +210,7 @@ impl Default for IoDecision {
             exploration_ready: false,
             partition_binding: false,
             partition_probe_ready: false,
+            partition_exploration_ready: false,
             guarantee_overload: false,
             safety_recoverable: false,
             queue_stable: false,
@@ -1189,6 +1193,7 @@ impl Budget {
             probe_ready: false,
             exploration_ready: false,
             partition_probe_ready: false,
+            partition_exploration_ready: false,
             ..self.last_decision
         }
     }
@@ -1463,6 +1468,7 @@ impl Budget {
             decision.probe_ready = false;
             decision.exploration_ready = false;
             decision.partition_probe_ready = false;
+            decision.partition_exploration_ready = false;
             decision.stalled = self.stalled;
             decision.old_work_retired = old_work_retired;
             decision.safety_recoverable &=
@@ -1793,9 +1799,12 @@ impl Budget {
         {
             self.exploration.clear();
         } else {
-            self.exploration.observe(now, probe_safe, probe_binding);
+            self.exploration
+                .observe(now, probe_safe, probe_binding, partition_binding);
         }
         let exploration_ready = probe_safe && cooled && self.exploration.ready(now);
+        let partition_exploration_ready =
+            probe_safe && cooled && self.exploration.partition_ready(now);
         let probe_ready = probe_health_ready && self.probe_demand_windows >= 3;
         let partition_probe_ready = probe_health_ready && self.partition_demand_windows >= 3;
         self.last_decision = IoDecision {
@@ -1811,6 +1820,7 @@ impl Budget {
             exploration_ready,
             partition_binding,
             partition_probe_ready,
+            partition_exploration_ready,
             guarantee_overload,
             safety_recoverable,
             queue_stable: !growing,
@@ -1840,6 +1850,8 @@ impl Budget {
     /// credit.
     pub fn reset_exploration(&mut self) {
         self.exploration.clear();
+        self.last_decision.exploration_ready = false;
+        self.last_decision.partition_exploration_ready = false;
     }
 
     /// Current control evidence and settings, using the same internal window.
@@ -1855,6 +1867,14 @@ impl Budget {
                 self.exploration.demand() as f64,
             ),
             ("exploration_ready", f64::from(self.exploration.ready(now))),
+            (
+                "exploration_partition_demand_windows",
+                self.exploration.partition_demand() as f64,
+            ),
+            (
+                "exploration_partition_ready",
+                f64::from(self.exploration.partition_ready(now)),
+            ),
             ("store_total_rate", self.total_rate),
             ("store_total_tokens", self.normal_total.tokens),
             ("guarantee_pool_rate", self.guaranteed_rate),
