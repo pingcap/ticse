@@ -4269,7 +4269,9 @@ impl CloudColumnarReader {
                 })?;
             self.prefetched_segments = prefetched_segments;
             COLUMNAR_PREFETCH_HISTOGRAM.observe(start.saturating_elapsed_secs());
-            COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM.observe(prefetch.unwrap_or(1.0) * 100.0);
+            if let Some(prefetch) = prefetch {
+                COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM.observe(prefetch * 100.0);
+            }
         }
         let rt = self.runtime.clone();
         rt.block_on(self.update_range_handle())?;
