@@ -106,6 +106,8 @@ pub struct RequestTrace {
     pub enqueue: QueueSnapshot,
     pub latest: QueueSnapshot,
     pub first_block: Option<QueueState>,
+    /// Preserve the last actual constraint after the final ready checkpoint.
+    pub last_blocked: Option<QueueSnapshot>,
     pub seen: u32,
     pub checks: u64,
     pub inflight_peak: usize,
@@ -119,6 +121,7 @@ impl RequestTrace {
             enqueue: snapshot,
             latest: snapshot,
             first_block: None,
+            last_blocked: None,
             seen: 0,
             checks: 0,
             inflight_peak: 0,
@@ -137,6 +140,9 @@ impl RequestTrace {
             .max(snapshot.credit_wait.unwrap_or_default());
         if snapshot.state.blocked() && self.first_block.is_none() {
             self.first_block = Some(snapshot.state);
+        }
+        if snapshot.state.blocked() {
+            self.last_blocked = Some(snapshot);
         }
     }
 
@@ -218,6 +224,8 @@ mod tests {
         assert!(trace.saw(QueueState::InflightCount));
         assert_eq!(trace.inflight_peak, 256);
         assert_eq!(trace.max_credit_wait, Duration::from_millis(4));
+        assert_eq!(trace.last_blocked.unwrap().state, QueueState::InflightCount);
+        assert_eq!(trace.last_blocked.unwrap().inflight_count, 256);
         assert_eq!(trace.checks, 3);
     }
 }

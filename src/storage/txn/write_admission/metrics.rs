@@ -354,7 +354,8 @@ pub fn record_request_trace(
             "last_inflight_bytes" => trace.latest.inflight_bytes,
             "last_tenant_inflight" => trace.latest.tenant_inflight,
             "max_credit_wait_seconds" => trace.max_credit_wait.as_secs_f64(),
-            "enqueue_snapshot" => ?trace.enqueue, "last_checked_snapshot" => ?trace.latest);
+            "enqueue_snapshot" => ?trace.enqueue, "last_checked_snapshot" => ?trace.latest,
+            "last_blocked_snapshot" => ?trace.last_blocked);
     }
 }
 
