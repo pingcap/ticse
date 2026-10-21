@@ -12,26 +12,49 @@ use crate::{alloc_node_id_vec, i_to_key, i_to_val};
 /// rolled out one store at a time.
 #[test]
 fn test_replicate_with_mixed_raft_grpc_concurrency() {
-    check_replication_with_mixed_raft_grpc_concurrency(false);
+    check_replication_with_mixed_raft_grpc_concurrency(RpcFairness::Disabled);
 }
 
 #[test]
 fn test_replicate_with_mixed_raft_grpc_concurrency_and_rpc_fairness() {
-    check_replication_with_mixed_raft_grpc_concurrency(true);
+    check_replication_with_mixed_raft_grpc_concurrency(RpcFairness::Independent);
 }
 
-fn check_replication_with_mixed_raft_grpc_concurrency(rpc_fairness: bool) {
+#[test]
+fn test_replicate_with_mixed_raft_grpc_concurrency_and_shared_read_pool() {
+    check_replication_with_mixed_raft_grpc_concurrency(RpcFairness::ReadPool);
+}
+
+enum RpcFairness {
+    Disabled,
+    Independent,
+    ReadPool,
+}
+
+fn check_replication_with_mixed_raft_grpc_concurrency(rpc_fairness: RpcFairness) {
     const KEYS_PER_LEADER: usize = 50;
 
     let node_ids = alloc_node_id_vec(3);
     // The first store keeps Raft messages on the shared gRPC threads, and the
     // other two use one and two dedicated threads.
     let raft_grpc_concurrency = |node_id| node_ids.iter().position(|&id| id == node_id).unwrap();
+    let fairness_enabled = !matches!(rpc_fairness, RpcFairness::Disabled);
+    let reuse_read_pool = matches!(rpc_fairness, RpcFairness::ReadPool);
     let mut cluster = ServerCluster::new(node_ids.clone(), |node_id, conf| {
         conf.server.raft_grpc_concurrency = raft_grpc_concurrency(node_id);
-        conf.server.grpc_request_use_fairness_pool = rpc_fairness;
-        conf.server.grpc_response_use_fairness_pool = rpc_fairness;
-        conf.server.grpc_fairness_pool_size = 1;
+        conf.server.grpc_concurrency = if reuse_read_pool { 4 } else { 2 };
+        conf.server.grpc_request_use_fairness_pool = fairness_enabled;
+        conf.server.grpc_response_use_fairness_pool = fairness_enabled;
+        conf.server.grpc_fairness_pool_size = 2;
+        conf.server.grpc_fairness_use_read_pool = reuse_read_pool;
+        if reuse_read_pool {
+            conf.readpool.unified.min_thread_count = 2;
+            conf.readpool.unified.max_thread_count = 2;
+            conf.readpool.unified.auto_adjust_pool_size = false;
+            conf.readpool.unified.use_tokio = false;
+            conf.readpool.unified.keyspace_fairness.enabled = true;
+            conf.storage.use_separated_scheduler_pool = true;
+        }
     });
     let pd_client = cluster.get_pd_client();
     let mut client = cluster.new_client();

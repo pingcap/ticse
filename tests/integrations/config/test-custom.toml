@@ -65,6 +65,7 @@ raft-msg-max-batch-size = 123
 grpc-compression-type = "gzip"
 grpc-concurrency = 123
 raft-grpc-concurrency = 12
+grpc-fairness-large-body-max-concurrency = 2
 grpc-concurrent-stream = 1234
 grpc-memory-pool-quota = 123456
 grpc-raft-conn-num = 123
