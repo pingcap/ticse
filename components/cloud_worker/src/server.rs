@@ -353,15 +353,16 @@ fn pick_segment_fetcher(
         comp_req.compaction_tp,
         CompactionType::L0(_) | CompactionType::L1Plus(_) | CompactionType::Major(_)
     );
-    if streaming_config.read_ahead_segments == 0 || !can_stream {
+    if !streaming_config.enabled || !can_stream {
         return Err(None);
     }
-    // See `min_input_size` for why small requests read whole.
-    if comp_req.input_size < streaming_config.min_input_size.0 {
-        return Err(Some(StreamingDecision::below_min_input_size));
-    }
-    if comp_req.streamed_input_metas().is_empty() {
+    let streamed_metas = comp_req.streamed_input_metas();
+    if streamed_metas.is_empty() {
         return Err(Some(StreamingDecision::no_streamable_input));
+    }
+    // See `min_streamed_input_size` for why small requests read whole.
+    if streamed_metas.size() < streaming_config.min_streamed_input_size.0 {
+        return Err(Some(StreamingDecision::below_min_streamed_input_size));
     }
     Ok(segment_fetcher.clone())
 }
@@ -452,9 +453,8 @@ async fn reserve_memory_and_open_inputs(
     let streamed_inputs = match segment_fetcher {
         Some(fetcher) => {
             let opts = dfs::Options::default().with_shard(comp_req.shard_id, comp_req.shard_ver);
-            let read_ahead_segments = ctx.config.compaction_streaming.read_ahead_segments;
             let segment_size = ctx.config.ia.segment_size as u64;
-            let inputs = open_inputs(&fetcher, segment_size, read_ahead_segments, comp_req, opts)
+            let inputs = open_inputs(&fetcher, segment_size, comp_req, opts)
                 .await
                 .map_err(|e| {
                     error!("failed to open compaction inputs"; "tag" => &tag, "err" => %e);
@@ -1656,8 +1656,8 @@ mod tests {
     fn test_pick_segment_fetcher_names_why_a_request_reads_whole() {
         let fetcher = SegmentFetcher::new(Arc::new(kvengine::dfs::InMemFs::new()), 1);
         let mut config = CompactionStreamingConfig {
-            read_ahead_segments: 2,
-            min_input_size: ReadableSize(0),
+            enabled: true,
+            min_streamed_input_size: ReadableSize(0),
         };
         let l1_plus = CompactionRequest {
             compaction_tp: kvengine::l1_plus_compaction_for_test(vec![1], vec![2], 1),
@@ -1671,13 +1671,41 @@ mod tests {
             Some(Some(StreamingDecision::no_streamable_input))
         );
         assert_eq!(reason(&CompactionRequest::default(), &config), Some(None));
-        config.min_input_size = ReadableSize::mb(1);
-        assert_eq!(
-            reason(&l1_plus, &config),
-            Some(Some(StreamingDecision::below_min_input_size))
-        );
-        config.read_ahead_segments = 0;
+        config.enabled = false;
         assert_eq!(reason(&l1_plus, &config), Some(None));
+    }
+
+    /// Only bytes read by segment count toward `min-streamed-input-size`: an
+    /// input downloaded whole, such as an L0 table, gains nothing from
+    /// streaming however large it is.
+    #[test]
+    fn test_pick_segment_fetcher_counts_only_streamed_bytes() {
+        let fetcher = SegmentFetcher::new(Arc::new(kvengine::dfs::InMemFs::new()), 1);
+        let config = CompactionStreamingConfig::default();
+        let streamed_meta = |size: ReadableSize| kvengine::FileMeta {
+            cf: kvengine::WRITE_CF as i8,
+            level: 2,
+            file_type: kvengine::dfs::FileType::Sst,
+            table_meta_off: size.0 as u32,
+            ..Default::default()
+        };
+        // Id 1 has no `FileMeta`, so it is read whole and counts only in
+        // `input_size`.
+        let mut req = CompactionRequest {
+            compaction_tp: kvengine::l1_plus_compaction_for_test(vec![1], vec![2], 1),
+            input_size: ReadableSize::mb(210).0,
+            ..Default::default()
+        };
+        req.input_files
+            .insert(2, streamed_meta(ReadableSize::mb(10)));
+        assert_eq!(
+            pick_segment_fetcher(&req, &config, &fetcher).err(),
+            Some(Some(StreamingDecision::below_min_streamed_input_size))
+        );
+
+        req.input_files
+            .insert(2, streamed_meta(ReadableSize::mb(200)));
+        assert!(pick_segment_fetcher(&req, &config, &fetcher).is_ok());
     }
 
     #[test]

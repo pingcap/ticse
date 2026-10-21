@@ -1053,34 +1053,22 @@ extern crate serde_derive;
 #[serde(rename_all = "kebab-case")]
 #[serde(deny_unknown_fields)]
 pub struct CompactionStreamingConfig {
-    /// Segments read ahead per input stream beyond the one being read. Default
-    /// 2, the depth the staging saturation runs validated; `0` turns streaming
-    /// off and downloads every input whole.
-    pub read_ahead_segments: usize,
-    /// Requests with less input than this download every input whole. Default
-    /// 128 MiB: below it, the extra GETs and read-ahead waits slow the
-    /// compaction more than streaming saves, since a streaming request also
-    /// reserves ~96 MiB of fixed output terms.
-    pub min_input_size: ReadableSize,
+    /// Default true. `false` downloads every input whole. How far each read
+    /// stream reads ahead is set per stream in `kvengine::open_inputs`.
+    pub enabled: bool,
+    /// Requests whose streamable inputs total less than this download every
+    /// input whole. Default 128 MiB: below it, the extra GETs and read-ahead
+    /// waits slow the compaction more than streaming saves, since a streaming
+    /// request also reserves ~96 MiB of fixed output terms.
+    pub min_streamed_input_size: ReadableSize,
 }
 
 impl Default for CompactionStreamingConfig {
     fn default() -> Self {
         Self {
-            read_ahead_segments: 2,
-            min_input_size: ReadableSize::mb(128),
+            enabled: true,
+            min_streamed_input_size: ReadableSize::mb(128),
         }
-    }
-}
-
-impl CompactionStreamingConfig {
-    pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
-        // Past a few segments, reading further ahead adds memory with no
-        // measurable gain; the cap stops an unreasonably large window.
-        if self.read_ahead_segments > 16 {
-            return Err("compaction-streaming.read-ahead-segments must be at most 16".into());
-        }
-        Ok(())
     }
 }
 
@@ -1338,23 +1326,22 @@ impl Config {
         )?;
         self.coprocessor_limiter.validate()?;
         self.compaction_limiter.validate()?;
-        self.compaction_streaming.validate()?;
         self.write_sst_limiter.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.resource_metering.validate()?;
         // Zero permits means `acquire().await` never returns, so every streaming
         // compaction would hang on its first segment.
-        if self.compaction_streaming.read_ahead_segments > 0 && self.ia.dfs_concurrency == 0 {
-            return Err("ia.dfs-concurrency must be positive when \
-                        compaction-streaming.read-ahead-segments is set"
-                .into());
+        if self.compaction_streaming.enabled && self.ia.dfs_concurrency == 0 {
+            return Err(
+                "ia.dfs-concurrency must be positive when compaction-streaming is enabled".into(),
+            );
         }
         // A non-positive size cuts zero-length segments, which only a
         // `debug_assert` would catch.
-        if self.compaction_streaming.read_ahead_segments > 0 && self.ia.segment_size <= 0 {
-            return Err("ia.segment-size must be positive when \
-                        compaction-streaming.read-ahead-segments is set"
-                .into());
+        if self.compaction_streaming.enabled && self.ia.segment_size <= 0 {
+            return Err(
+                "ia.segment-size must be positive when compaction-streaming is enabled".into(),
+            );
         }
         if self.ia_segment_store == IaSegmentStore::Memory {
             if !self.is_ia_enabled() || self.ia.dynamic_capacity {
@@ -1648,21 +1635,6 @@ report-wru = false
     }
 
     #[test]
-    fn test_validate_bounds_read_ahead_segments() {
-        let mut cfg: Config =
-            toml::from_str("[compaction-streaming]\nread-ahead-segments = 16\n").unwrap();
-        cfg.validate().unwrap();
-        let mut cfg: Config =
-            toml::from_str("[compaction-streaming]\nread-ahead-segments = 17\n").unwrap();
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("read-ahead-segments"),
-            "unexpected error: {}",
-            err
-        );
-    }
-
-    #[test]
     fn test_validate_rejects_zero_dfs_concurrency_with_streaming_on() {
         // Streaming is on by default.
         let mut cfg = Config::default();
@@ -1672,16 +1644,14 @@ report-wru = false
         assert!(err.contains("dfs-concurrency"), "unexpected error: {}", err);
 
         // Streaming off: nothing acquires a permit, so zero is harmless.
-        let mut cfg: Config =
-            toml::from_str("[compaction-streaming]\nread-ahead-segments = 0\n").unwrap();
+        let mut cfg: Config = toml::from_str("[compaction-streaming]\nenabled = false\n").unwrap();
         cfg.ia.dfs_concurrency = 0;
         cfg.validate().unwrap();
     }
 
     #[test]
     fn test_validate_rejects_non_positive_segment_size_with_streaming_on() {
-        let mut cfg: Config =
-            toml::from_str("[compaction-streaming]\nread-ahead-segments = 2\n").unwrap();
+        let mut cfg = Config::default();
         cfg.validate().unwrap();
         cfg.ia.segment_size = 0;
         let err = cfg.validate().unwrap_err().to_string();

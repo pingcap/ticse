@@ -579,8 +579,8 @@ fn prepare_cluster(
                 // Read every compaction the cluster sends by segment, so the read order
                 // is checked on real request shapes such as post-split merges.
                 // OSS chaos fails segment GETs, which is fail-stop by design.
-                streaming_read_ahead_segments: if switches.enable_oss_chaos { 0 } else { 2 },
-                streaming_min_input_size: ReadableSize(0),
+                streaming_enabled: !switches.enable_oss_chaos,
+                streaming_min_streamed_input_size: ReadableSize(0),
                 ..Default::default()
             },
         );

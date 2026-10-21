@@ -124,8 +124,8 @@ fn test_remote_compaction_service_contract() {
     // goes through the segment fetcher.
     let mut opts = TikvWorkerOptions::default();
     opts.disable_ia();
-    opts.streaming_read_ahead_segments = 2;
-    opts.streaming_min_input_size = ReadableSize(0);
+    opts.streaming_enabled = true;
+    opts.streaming_min_streamed_input_size = ReadableSize(0);
     cluster.start_tikv_workers(alloc_node_id_vec(1), opts);
     runtime.block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(10)));
     let url = format!("http://{}/compact", cluster.tikv_worker_endpoints()[0]);
@@ -170,7 +170,7 @@ fn test_remote_compaction_service_contract() {
         );
         // The worker runs in this process, so its prefetch counter says whether
         // the request really read by segment. Without this the case passes just as well
-        // with `read-ahead-segments` set to 0.
+        // with `[compaction-streaming] enabled` set to false.
         assert!(
             kvengine::metrics::ENGINE_COMPACTION_STREAMING_FETCHED_BYTES_TOTAL.get()
                 > fetched_before,

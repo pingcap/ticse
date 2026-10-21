@@ -918,8 +918,8 @@ impl CompactionRequest {
             .saturating_sub(self.streamed_input_metas().size());
         // The most segment bytes all read streams hold at once, computed in
         // `open_inputs` by `max_consecutive_segments_bytes`: each stream's
-        // heaviest `read_ahead_segments + 1` consecutive segments, summed over
-        // the streams.
+        // heaviest run of its read-ahead plus one consecutive segments, summed
+        // over the streams.
         let prefetch_windows = inputs.max_prefetched_bytes;
         // The output SST is in memory twice: the builder's entries, and the
         // uncompressed block `compression_buf` builds from them to compress.
@@ -10013,7 +10013,6 @@ mod tests {
         let inputs = open_inputs(
             &new_segment_fetcher_for_test(fs.clone()),
             TEST_SEGMENT_SIZE,
-            2,
             req,
             dfs::Options::default().with_shard(req.shard_id, req.shard_ver),
         )
@@ -10413,7 +10412,7 @@ mod tests {
                 req: &CompactionRequest,
             ) -> Option<StreamedInputs> {
                 let fetcher = new_segment_fetcher_for_test(fs.clone());
-                open_inputs(&fetcher, TEST_SEGMENT_SIZE, 2, req, dfs::Options::default())
+                open_inputs(&fetcher, TEST_SEGMENT_SIZE, req, dfs::Options::default())
                     .await
                     .unwrap()
             }
@@ -10890,14 +10889,8 @@ mod tests {
             });
 
             let fetcher = new_segment_fetcher_for_test(fs.clone());
-            let result = open_inputs(
-                &fetcher,
-                TEST_SEGMENT_SIZE,
-                2,
-                &req,
-                dfs::Options::default(),
-            )
-            .await;
+            let result =
+                open_inputs(&fetcher, TEST_SEGMENT_SIZE, &req, dfs::Options::default()).await;
             assert!(
                 result.is_err(),
                 "a corrupt blob footer must fail the request"

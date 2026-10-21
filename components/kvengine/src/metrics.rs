@@ -152,7 +152,7 @@ make_static_metric! {
     pub label_enum StreamingDecision {
         streamed,
         streamed_clamped,
-        below_min_input_size,
+        below_min_streamed_input_size,
         no_streamable_input,
         no_old_kv_size,
     }
@@ -906,8 +906,8 @@ lazy_static! {
 
 // Streamed compaction inputs, in their own block because the blocks above are
 // at the macro recursion limit. `wait_seconds` records every read that had to
-// block on a late prefetch: many short waits point at a small
-// `read-ahead-segments`, long waits at slow S3.
+// block on a late prefetch: many short waits point at too little read-ahead,
+// long waits at slow S3.
 lazy_static! {
     pub static ref ENGINE_COMPACTION_STREAMING_WAIT_SECONDS: Histogram = register_histogram!(
         "kv_engine_compaction_streaming_wait_seconds",

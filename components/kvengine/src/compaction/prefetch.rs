@@ -383,7 +383,6 @@ impl StreamedInputs {
 pub async fn open_inputs(
     fetcher: &SegmentFetcher,
     segment_size: u64,
-    read_ahead_segments: usize,
     req: &CompactionRequest,
     opts: dfs::Options,
 ) -> Result<Option<StreamedInputs>> {
@@ -402,6 +401,9 @@ pub async fn open_inputs(
         matches!(&req.compaction_tp, CompactionType::Major(c) if c.bt_config.is_none());
     let mut inputs = StreamedInputs::unmeasured();
     for metas in &streamed_metas.sst_levels {
+        // Safe: `streamed_input_metas` drops empty groups, and one group is
+        // one level.
+        let read_ahead_segments = sst_read_ahead_segments(&req.compaction_tp, metas[0].1.level);
         let sized = open_sst_level(
             fetcher,
             segment_size,
@@ -419,10 +421,17 @@ pub async fn open_inputs(
         }
     }
     if !streamed_metas.blob_tables.is_empty() {
+        // Blob tables stream only in a Major; its deepest streamed level is the
+        // bottom level their key ranges are measured against.
+        let bottom_ssts = streamed_metas
+            .sst_levels
+            .iter()
+            .max_by_key(|metas| metas[0].1.level)
+            .map_or(&[][..], Vec::as_slice);
         open_blob_tables(
             fetcher,
             segment_size,
-            read_ahead_segments,
+            bottom_ssts,
             &streamed_metas.blob_tables,
             opts,
             &mut inputs,
@@ -450,6 +459,39 @@ fn max_consecutive_segments_bytes(
         .map(|window| window.iter().sum())
         .max()
         .unwrap_or_else(|| sizes.iter().sum())
+}
+
+/// Segments one SST level's data region reads ahead. A compaction's deepest
+/// level holds most of its bytes and is read fastest; the levels above it are
+/// read slowly. A Major keys off the level number alone.
+fn sst_read_ahead_segments(compaction_tp: &CompactionType, level: u8) -> usize {
+    match compaction_tp {
+        CompactionType::L1Plus(c) if usize::from(level) == c.level => 1,
+        CompactionType::Major(_) => match level {
+            1 => 1,
+            2 => 2,
+            _ => 4,
+        },
+        // An L0 compaction streams only L1; an L1Plus, its lower level.
+        _ => 2,
+    }
+}
+
+/// Segments a blob table reads ahead. It is read while the merge crosses its
+/// key range, so the fewer bottom-level SSTs that range spans, the faster it is
+/// read. The cut at 10 follows the level size ratio and covers a GET p99 of
+/// about 200 ms; upper levels are not counted, a narrow range overlaps one
+/// file of each.
+fn blob_read_ahead_segments(blob: &FileMeta, bottom_ssts: &[(u64, FileMeta)]) -> usize {
+    let spanned_ssts = bottom_ssts
+        .iter()
+        .filter(|(_, sst)| sst.smallest <= blob.biggest && blob.smallest <= sst.biggest)
+        .count();
+    match spanned_ssts {
+        ..=1 => 3,
+        2..=9 => 2,
+        _ => 1,
+    }
 }
 
 /// All SSTs of one level share two buffers: new regions in one, old in the
@@ -532,11 +574,14 @@ fn sst_level_files(
     old_region: RegionSegments,
     tails: Vec<(u64, u64, Bytes, u64)>,
 ) -> (Vec<Arc<dyn File>>, u64) {
+    // A hot row's old block is one segment as large as the block, so a deeper
+    // old window would hold more of them; old blocks are read slowly anyway.
+    let old_read_ahead_segments = read_ahead_segments.min(2);
     // The shared boundary segment counts in both buffers: each holds its own
     // copy of it.
     let max_prefetched_bytes =
         max_consecutive_segments_bytes(&new_region.segments, read_ahead_segments)
-            + max_consecutive_segments_bytes(&old_region.segments, read_ahead_segments);
+            + max_consecutive_segments_bytes(&old_region.segments, old_read_ahead_segments);
     let new_buffer = Arc::new(Mutex::new(PrefetchBuffer::new(
         new_region.segments,
         new_region.ranges,
@@ -549,7 +594,7 @@ fn sst_level_files(
         Arc::new(Mutex::new(PrefetchBuffer::new(
             old_region.segments,
             old_region.ranges,
-            read_ahead_segments,
+            old_read_ahead_segments,
             FileType::Sst,
             fetcher.clone(),
         )))
@@ -578,7 +623,7 @@ fn sst_level_files(
 async fn open_blob_tables(
     fetcher: &SegmentFetcher,
     segment_size: u64,
-    read_ahead_segments: usize,
+    bottom_ssts: &[(u64, FileMeta)],
     files: &[(u64, FileMeta)],
     opts: dfs::Options,
     inputs: &mut StreamedInputs,
@@ -613,6 +658,9 @@ async fn open_blob_tables(
         let mut segments = vec![];
         let mut ranges = HashMap::new();
         push_segments(*file_id, &layout.offsets, &mut segments, &mut ranges);
+        // Tables times bottom SSTs range checks, once at open: tens of blob
+        // tables against tens to hundreds of SSTs.
+        let read_ahead_segments = blob_read_ahead_segments(file_meta, bottom_ssts);
         inputs.max_prefetched_bytes +=
             max_consecutive_segments_bytes(&segments, read_ahead_segments);
         let size = meta_off + meta.len() as u64;
@@ -1377,7 +1425,7 @@ mod tests {
             let err = open_blob_tables(
                 &fetcher,
                 SEGMENT_SIZE as u64,
-                1,
+                &[],
                 &[(FILE_ID, blob_meta)],
                 dfs::Options::default(),
                 &mut StreamedInputs::unmeasured(),
@@ -1766,6 +1814,111 @@ mod tests {
             layout.max_block_uncompressed < u64::from(BLOB_LEN),
             "estimate {} sizes the refs as the blobs",
             layout.max_block_uncompressed
+        );
+    }
+
+    #[test]
+    fn test_sst_read_ahead_follows_the_level_place_in_the_compaction() {
+        let l0 = CompactionType::L0(crate::L0Compaction::default());
+        let l1_to_l2 = crate::l1_plus_compaction_for_test(vec![], vec![], 1);
+        let l2_to_l3 = crate::l1_plus_compaction_for_test(vec![], vec![], 2);
+        let major = CompactionType::Major(crate::MajorCompaction::default());
+        let cases = [
+            (&l0, 1, 2),
+            (&l1_to_l2, 1, 1),
+            (&l1_to_l2, 2, 2),
+            (&l2_to_l3, 2, 1),
+            (&l2_to_l3, 3, 2),
+            (&major, 1, 1),
+            (&major, 2, 2),
+            (&major, 3, 4),
+        ];
+        for (compaction_tp, level, expected) in cases {
+            assert_eq!(
+                sst_read_ahead_segments(compaction_tp, level),
+                expected,
+                "{compaction_tp:?} L{level}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_old_version_region_reads_at_most_two_ahead() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fetcher = fetcher_over(&runtime, test_data());
+        let mut new_region = RegionSegments::default();
+        new_region.push(FILE_ID, &[0, 16, 32, 48, 64, 80, 96]);
+        let mut old_region = RegionSegments::default();
+        old_region.push(FILE_ID, &[96, 112, 128, 144, 160, 176, 192]);
+
+        let (_, max_prefetched_bytes) =
+            sst_level_files(&fetcher, 4, new_region, old_region, vec![]);
+        // Data: the segment being read and 4 ahead. Old: the segment and 2 ahead.
+        assert_eq!(max_prefetched_bytes, 5 * 16 + 3 * 16);
+    }
+
+    /// Built with the real builders, so the SST and blob key ranges compare as
+    /// they do in a request.
+    #[test]
+    fn test_blob_read_ahead_follows_the_bottom_ssts_its_range_spans() {
+        use crate::table::{
+            NO_COMPRESSION,
+            blobtable::{blobtable::BlobTable, builder::BlobTableBuilder},
+            file::InMemFile,
+        };
+
+        let row_key = |row: usize| format!("t{:08}_r{:08}", 1, row);
+        // Twenty one-row SSTs side by side, as the bottom level.
+        let bottom_ssts: Vec<(u64, FileMeta)> = (0..20)
+            .map(|row| {
+                let mut builder = new_table_builder_for_test(row as u64);
+                let value_buf = Value::encode_buf(0u8, &[0], 1, b"v");
+                builder
+                    .add(
+                        InnerKey::from_inner_buf(row_key(row).as_bytes()),
+                        &Value::decode(value_buf.as_slice()),
+                        None,
+                    )
+                    .unwrap();
+                let mut buf = vec![];
+                let res = builder.finish(0, &mut buf).unwrap();
+                let meta = FileMeta {
+                    smallest: Bytes::copy_from_slice(&res.smallest),
+                    biggest: Bytes::copy_from_slice(&res.biggest),
+                    ..Default::default()
+                };
+                (row as u64, meta)
+            })
+            .collect();
+        // A blob table holding the values of rows `first..=last`.
+        let blob_meta = |first: usize, last: usize| {
+            let mut builder = BlobTableBuilder::new(100, NO_COMPRESSION, 0, 0, 4096, None);
+            for row in first..=last {
+                builder
+                    .add_blob(
+                        InnerKey::from_inner_buf(row_key(row).as_bytes()),
+                        0,
+                        b"blob",
+                        None,
+                    )
+                    .unwrap();
+            }
+            let table = BlobTable::new(Arc::new(InMemFile::new(100, builder.finish()))).unwrap();
+            FileMeta::from_blob_table(&table.to_blob_create())
+        };
+
+        // (first row, last row, read-ahead): spans 1, 2, 9, 10 and 20 SSTs.
+        for (first, last, expected) in [(5, 5, 3), (5, 6, 2), (5, 13, 2), (5, 14, 1), (0, 19, 1)] {
+            assert_eq!(
+                blob_read_ahead_segments(&blob_meta(first, last), &bottom_ssts),
+                expected,
+                "rows {first}..={last}"
+            );
+        }
+        assert_eq!(
+            blob_read_ahead_segments(&blob_meta(5, 5), &[]),
+            3,
+            "no streamed SST level"
         );
     }
 }
