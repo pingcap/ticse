@@ -166,6 +166,7 @@ These are configured to isolate workloads and avoid starvation.
 
 Thread pools used by cloud_server.
 - gRPC worker threads (grpcio env, sized by cpu_cores quota and grpc_concurrency_factor).
+- Optional Raft CQ threads (`server.raft-grpc-concurrency`, startup-only, default 0).
 - Read pools (unified read pool, tokio or yatp based).
 - Scheduler worker pool, which defaults to a dedicated pool and only reuses
   the unified read pool when `storage.use-separated-scheduler-pool` is false.
@@ -1047,6 +1048,18 @@ Why remote coprocessor.
 ### Raft and batch_raft RPCs
 KvService handles both raft and batch_raft streams.
 These are used by RaftClient and other nodes for replication.
+
+`server.raft-grpc-concurrency > 0` creates a non-listening `grpc-raft`
+environment, independently of RPC fairness. RaftClient channels and incoming
+Raft method routing both use it, keeping Raft codecs and stream polls off KV
+CQs. Routing must happen before handler entry; moving only a decoded request
+would leave its completions on the original CQ. The environment has separate
+batching load statistics, preserves allocator/thread-group hooks, and adds
+threads without resizing KV or fairness pools. Port and wire format stay the
+same, so stores may use mixed settings. Incoming Raft calls select the first
+available Raft CQ rather than balancing across them; routed `host()` is empty,
+which the Raft handlers do not use. Core socket polling and machine resources
+can remain shared. See [server wiring](src/server.rs).
 
 Key points.
 - batch_raft accepts BatchRaftMessage and splits them.

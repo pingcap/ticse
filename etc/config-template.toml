@@ -263,6 +263,12 @@
 ## Size of the thread pool for the gRPC server.
 # grpc-concurrency = 5
 
+## Dedicated CQ threads for Raft sending, receiving, encoding and decoding.
+## Independent of RPC fairness; adds threads without resizing the KV or fairness pools.
+## Incoming Raft streams use the first available Raft CQ, without load balancing.
+## 0 keeps Raft on the shared gRPC environment. Requires restart.
+# raft-grpc-concurrency = 0
+
 ## Worker count for the independent RPC fairness pool. 0 inherits grpc-concurrency.
 ## Ignored when grpc-fairness-use-read-pool is enabled. Requires restart.
 # grpc-fairness-pool-size = 0

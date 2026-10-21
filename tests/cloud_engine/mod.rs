@@ -40,6 +40,7 @@ mod major_compaction;
 mod merge;
 mod merged_engine;
 mod native_backup;
+mod raft_grpc;
 mod replica_read;
 mod rfengine;
 mod rfengine_online_config;

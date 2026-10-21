@@ -176,6 +176,11 @@ pub struct Config {
     pub grpc_min_message_size_to_compress: usize,
     #[online_config(skip)]
     pub grpc_concurrency: usize,
+    /// Dedicated Raft completion-queue threads, independent of RPC fairness.
+    /// Zero shares the ordinary gRPC environment. Incoming Raft streams use
+    /// the first available Raft CQ rather than being balanced across threads.
+    #[online_config(skip)]
+    pub raft_grpc_concurrency: usize,
     /// Worker count for the independent RPC fairness pool. Zero inherits
     /// grpc-concurrency. Ignored when the unified read pool is reused.
     #[online_config(skip)]
@@ -343,6 +348,7 @@ impl Default for Config {
             grpc_gzip_compression_level: DEFAULT_GRPC_GZIP_COMPRESSION_LEVEL,
             grpc_min_message_size_to_compress: DEFAULT_GRPC_MIN_MESSAGE_SIZE_TO_COMPRESS,
             grpc_concurrency: *DEFAULT_GRPC_CONCURRENCY,
+            raft_grpc_concurrency: 0,
             grpc_fairness_pool_size: 0,
             grpc_fairness_use_read_pool: false,
             grpc_fairness_large_body_threshold: ReadableSize::mb(1),
