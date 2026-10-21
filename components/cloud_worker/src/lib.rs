@@ -1110,9 +1110,9 @@ pub struct Config {
     pub schema_manager: SchemaManagerConfig,
     pub txn_chunk_manager: TxnChunkManagerConfig,
 
-    /// Enable IA by setting `!data_dir.is_empty()` and a non-zero active
-    /// main-queue target. Disk mode uses `ia.disk-cap`; memory mode uses
-    /// `ia.memory-main-queue-cap`.
+    /// Enable IA with a non-empty data directory and a non-zero active
+    /// main-queue target. Disk mode additionally requires `ia.mem-cap > 0`
+    /// and uses `ia.disk-cap`; memory mode uses `ia.memory-main-queue-cap`.
     pub ia: IaConfig,
 
     pub local_gc: LocalGcConfig,
@@ -1298,6 +1298,7 @@ impl Config {
         self.is_remote_cop_enabled()
             && !self.data_dir.is_empty()
             && !self.active_main_queue_cap().is_zero()
+            && (self.ia_segment_store == IaSegmentStore::Memory || !self.ia.mem_cap.is_zero())
     }
 
     fn active_main_queue_cap(&self) -> AbsoluteOrPercentSize {
