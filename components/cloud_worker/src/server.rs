@@ -1705,7 +1705,7 @@ mod tests {
 
         req.input_files
             .insert(2, streamed_meta(ReadableSize::mb(200)));
-        assert!(pick_segment_fetcher(&req, &config, &fetcher).is_ok());
+        pick_segment_fetcher(&req, &config, &fetcher).unwrap();
     }
 
     #[test]
