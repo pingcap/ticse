@@ -140,7 +140,10 @@ pub struct Config {
     pub guarantee_rate: f64,
     /// Maximum command cost eligible for a tenant's private guarantee.
     pub guard_cost: f64,
-    pub burst: Duration,
+    /// Maximum idle credit retained in each tenant's private guarantee.
+    pub guarantee_burst: Duration,
+    /// Maximum idle credit retained in the shared elastic partition.
+    pub elastic_burst: Duration,
     pub debt: Duration,
     pub max_command_cost: u64,
     pub persist_pressure: Duration,
@@ -668,7 +671,10 @@ impl Budget {
         } else {
             elastic_rate
         };
-        self.normal_total.set_rate(rate, self.config.burst, 0.0);
+        self.normal_total.rate = rate;
+        self.normal_total.capacity = self.guaranteed_rate
+            * self.config.guarantee_burst.as_secs_f64()
+            + elastic_rate * self.config.elastic_burst.as_secs_f64();
         if rate > 0.0 {
             self.normal_total.capacity += self
                 .config
@@ -677,13 +683,13 @@ impl Budget {
         }
         self.normal_total.tokens = self.normal_total.tokens.min(self.normal_total.capacity);
         self.elastic
-            .set_rate(self.effective_rate, self.config.burst, 0.0);
+            .set_rate(self.effective_rate, self.config.elastic_burst, 0.0);
         for tenant in self.tenants.values_mut() {
             let counted = tenant.in_guarantee_partition(now);
             let previous_credit = tenant.guarantee.tokens.max(0.0);
             tenant.guarantee.set_rate(
                 if counted { private_rate } else { 0.0 },
-                self.config.burst,
+                self.config.guarantee_burst,
                 if counted && private_rate > 0.0 {
                     self.config.guard_cost
                 } else {
@@ -706,7 +712,7 @@ impl Budget {
                     0.0
                 },
                 if tenant.active {
-                    self.config.burst
+                    self.config.elastic_burst
                 } else {
                     Duration::ZERO
                 },
@@ -921,7 +927,10 @@ impl Budget {
             .map(|tenant| tenant.guarantee.tokens.max(0.0))
             .sum();
         positive_private
-            .min(self.guaranteed_rate * self.config.burst.as_secs_f64() + self.config.guard_cost)
+            .min(
+                self.guaranteed_rate * self.config.guarantee_burst.as_secs_f64()
+                    + self.config.guard_cost,
+            )
             .min(self.normal_total.capacity)
     }
 
@@ -1947,7 +1956,14 @@ impl Budget {
             ),
             ("old_grants_drained", f64::from(self.old_grants_drained)),
             ("action_io_watermark", self.action_watermark as f64),
-            ("burst_seconds", self.config.burst.as_secs_f64()),
+            (
+                "tenant_guarantee_burst_seconds",
+                self.config.guarantee_burst.as_secs_f64(),
+            ),
+            (
+                "elastic_burst_seconds",
+                self.config.elastic_burst.as_secs_f64(),
+            ),
             ("large_command_debt_seconds", self.config.debt.as_secs_f64()),
             ("max_command_cost", self.config.max_command_cost as f64),
             ("probe_debt_cost", self.probe_debt),
@@ -2125,7 +2141,8 @@ pub(super) mod tests {
             initial_rate: 2_000.0,
             guarantee_rate: 200.0,
             guard_cost: 10.0,
-            burst: Duration::from_millis(100),
+            guarantee_burst: Duration::from_millis(100),
+            elastic_burst: Duration::from_millis(100),
             debt: Duration::from_millis(100),
             max_command_cost: 800,
             persist_pressure: Duration::from_millis(1),
@@ -2491,6 +2508,34 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn test_wider_guarantee_burst_does_not_expand_elastic_credit() {
+        let now = Instant::now();
+        let mut cfg = config();
+        cfg.guard_cost = 1.0;
+        cfg.guarantee_burst = Duration::from_millis(50);
+        cfg.elastic_burst = Duration::from_millis(20);
+        cfg.debt = Duration::ZERO;
+        let mut budget = Budget::new(cfg, now);
+        budget.allocate(2_000.0, now);
+        budget.set_active(1, true, now);
+        budget.set_active(2, true, now);
+
+        assert_eq!(budget.tenants[&1].guarantee.capacity, 10.0);
+        assert_eq!(budget.tenants[&2].guarantee.capacity, 10.0);
+        assert_eq!(budget.elastic.capacity, 32.0);
+        assert_eq!(budget.tenants[&1].elastic.capacity, 32.0);
+        assert_eq!(budget.normal_total.capacity, 53.0);
+
+        budget.refill(now + Duration::from_millis(100));
+        let elastic = budget.charge(1, 32, false).unwrap();
+        assert_eq!(elastic.guarantee, 0.0);
+        assert_eq!(elastic.elastic, 32.0);
+        assert!(budget.charge(1, 2, false).is_none());
+        assert_eq!(budget.protected_credit(), 20.0);
+        assert!(budget.charge(2, 1, true).is_some());
+    }
+
+    #[test]
     fn test_short_idle_preserves_earned_private_credit_without_refilling_elastic() {
         let now = Instant::now();
         let mut budget = Budget::new(config(), now);
@@ -2685,7 +2730,8 @@ pub(super) mod tests {
         cfg.initial_rate = 100.0 * 1_048_576.0;
         cfg.guarantee_rate = 20.0 * 1_048_576.0;
         cfg.guard_cost = 64.0 * 1_024.0;
-        cfg.burst = Duration::from_millis(20);
+        cfg.guarantee_burst = Duration::from_millis(20);
+        cfg.elastic_burst = Duration::from_millis(20);
         cfg.debt = Duration::from_millis(20);
         cfg.max_command_cost = 8 * 1_048_576;
         let mut budget = Budget::new(cfg, now);
@@ -2721,7 +2767,8 @@ pub(super) mod tests {
         cfg.initial_rate = 100.0 * 1_048_576.0;
         cfg.guarantee_rate = 20.0 * 1_048_576.0;
         cfg.guard_cost = 64.0 * 1_024.0;
-        cfg.burst = Duration::from_millis(20);
+        cfg.guarantee_burst = Duration::from_millis(20);
+        cfg.elastic_burst = Duration::from_millis(20);
         cfg.debt = Duration::from_millis(20);
         cfg.max_command_cost = 8 * 1_048_576;
         let mut budget = Budget::new(cfg, now);
@@ -2958,7 +3005,8 @@ pub(super) mod tests {
     fn test_small_busy_queue_reopens_current_rate_without_minting_credit() {
         let now = Instant::now();
         let mut cfg = config();
-        cfg.burst = Duration::from_millis(20);
+        cfg.guarantee_burst = Duration::from_millis(20);
+        cfg.elastic_burst = Duration::from_millis(20);
         let mut budget = Budget::new(cfg, now);
         budget.allocate(1_200.0, now);
         budget.set_active(1, true, now);
@@ -3409,7 +3457,8 @@ pub(super) mod tests {
         cfg.initial_rate = 100.0 * 1_048_576.0;
         cfg.guarantee_rate = 20.0 * 1_048_576.0;
         cfg.guard_cost = 64.0 * 1_024.0;
-        cfg.burst = Duration::from_millis(20);
+        cfg.guarantee_burst = Duration::from_millis(20);
+        cfg.elastic_burst = Duration::from_millis(20);
         cfg.debt = Duration::from_millis(20);
         cfg.max_command_cost = 8 * 1_048_576;
         let mut budget = Budget::new(cfg, now);
@@ -3444,7 +3493,8 @@ pub(super) mod tests {
         cfg.initial_rate = 100.0 * 1_048_576.0;
         cfg.guarantee_rate = 20.0 * 1_048_576.0;
         cfg.guard_cost = 64.0 * 1_024.0;
-        cfg.burst = Duration::from_millis(20);
+        cfg.guarantee_burst = Duration::from_millis(20);
+        cfg.elastic_burst = Duration::from_millis(20);
         cfg.debt = Duration::from_millis(20);
         cfg.max_command_cost = 8 * 1_048_576;
         let mut budget = Budget::new(cfg, now);
@@ -3467,7 +3517,8 @@ pub(super) mod tests {
         cfg.initial_rate = 100.0 * 1_048_576.0;
         cfg.guarantee_rate = 20.0 * 1_048_576.0;
         cfg.guard_cost = 64.0 * 1_024.0;
-        cfg.burst = Duration::from_millis(20);
+        cfg.guarantee_burst = Duration::from_millis(20);
+        cfg.elastic_burst = Duration::from_millis(20);
         cfg.debt = Duration::from_millis(20);
         cfg.max_command_cost = 8 * 1_048_576;
         let mut budget = Budget::new(cfg, now);
