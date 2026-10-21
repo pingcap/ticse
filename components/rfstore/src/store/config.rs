@@ -387,6 +387,13 @@ pub struct Config {
     #[online_config(skip)]
     pub messages_per_tick: usize,
 
+    /// Enable full-range merge semantics only after all stores and replay
+    /// consumers have been upgraded. Older builds also report 26.3.99, so
+    /// the cluster version cannot safely enable this feature. Disabling
+    /// does not permit downgrade.
+    #[online_config(skip)]
+    pub enable_full_range_merge: bool,
+
     /// Max log gap allowed to propose merge.
     #[online_config(hidden)]
     pub merge_max_log_gap: u64,
@@ -832,6 +839,7 @@ impl Default for Config {
             check_leader_lease_interval: ReadableDuration::secs(0),
             notify_capacity: NOTIFY_CAPACITY_DEF,
             messages_per_tick: 4096,
+            enable_full_range_merge: false,
             merge_max_log_gap: 10,
             merge_check_tick_interval: ReadableDuration::secs(2),
             use_delete_range: false,

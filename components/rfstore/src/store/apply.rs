@@ -217,6 +217,10 @@ pub enum ExecResult {
         region: Region,
         source: Region,
     },
+    AbortCommitMerge {
+        region: Region,
+        commit: u64,
+    },
     RollbackMerge {
         region: Region,
         commit: u64,
@@ -1496,7 +1500,8 @@ impl Applier {
                 ExecResult::CommitMerge { region, .. } => {
                     self.region = region.clone();
                 }
-                ExecResult::RollbackMerge { region, .. } => {
+                ExecResult::AbortCommitMerge { region, .. }
+                | ExecResult::RollbackMerge { region, .. } => {
                     self.region = region.clone();
                 }
                 ExecResult::RestoreShard { .. } => unreachable!(),
@@ -1912,6 +1917,23 @@ impl Applier {
     ) -> Result<(AdminResponse, ApplyResult)> {
         let star_time = Instant::now();
         PEER_ADMIN_CMD_COUNTER.commit_merge.all.inc();
+        let commit_merge = request.get_commit_merge();
+        if super::util::is_rejected_commit_merge(commit_merge) {
+            let mut region = self.region.clone();
+            region.mut_region_epoch().version += 1;
+            ctx.engine.reject_commit_merge(
+                self.region_id(),
+                self.region.get_region_epoch().get_version(),
+                ctx.exec_log_index,
+            );
+            return Ok((
+                AdminResponse::default(),
+                ApplyResult::Res(ExecResult::AbortCommitMerge {
+                    region,
+                    commit: commit_merge.get_commit(),
+                }),
+            ));
+        }
         let source_id = request.get_commit_merge().get_source().get_id();
         let source_tables = self
             .commit_merge_source_tables
@@ -5024,6 +5046,280 @@ mod tests {
 
         let snap = engine.get_shard(1).unwrap().new_snap_access();
         assert!(snap.get(LOCK_CF, &key, 0).is_value_empty());
+    }
+
+    #[test]
+    fn test_rejected_commit_merge_recovers_unflushed_target_data_and_locks() {
+        use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
+
+        use crate::store::tests::{new_test_peer_fsm, new_test_raft_ctx};
+
+        set_properties(Some(GroupProperties::default()));
+        for apply_rejection in [false, true] {
+            let (engines, tmp_dir) = new_test_engines();
+            {
+                let region = crate::store::initial_region(1, 1, 1);
+                let mut fsm = new_test_peer_fsm(engines.clone(), &region).unwrap();
+                let mut raft_ctx = new_test_raft_ctx(engines.clone(), None);
+                let mut applier = Applier::new_from_peer(&fsm);
+                let mut ctx = ApplyContext::new(engines.kv.clone(), None, None, None);
+                let shard = engines.kv.get_shard(1).unwrap();
+                // Keep all target data volatile until the simulated crash.
+                engines.kv.set_shard_active(1, false);
+                let lock = txn_types::Lock::new(
+                    LockType::Put,
+                    b"primary".to_vec(),
+                    20.into(),
+                    3000,
+                    Some(b"locked-value".to_vec()),
+                    0.into(),
+                    1,
+                    0.into(),
+                )
+                .to_bytes();
+                let mut builder = rlog::CustomBuilder::new();
+                builder.set_type(rlog::CustomRaftLogType::SharedLockModifies);
+                builder.append_shared_lock_modify_write_put(
+                    b"written",
+                    15,
+                    &Write::new(WriteType::Put, 10.into(), Some(b"value".to_vec()))
+                        .as_ref()
+                        .to_bytes(),
+                );
+                builder.append_shared_lock_modify_lock_put(b"locked", &lock);
+                let custom = builder.build();
+                ctx.exec_log_index = 6;
+                ctx.exec_log_term = RAFT_INIT_LOG_TERM;
+                applier
+                    .exec_custom_log(
+                        &mut ctx,
+                        TraceContext::default(),
+                        &CustomRaftLog::new_from_data(custom.get_data()),
+                        None,
+                    )
+                    .unwrap();
+                engines.kv.write(&mut ctx.wb.borrow_mut(), &[]);
+                let mut write_req = RaftCmdRequest::default();
+                write_req
+                    .mut_header()
+                    .set_region_epoch(region.get_region_epoch().clone());
+                write_req.set_custom_request(custom);
+                let mut write_entry = eraftpb::Entry::default();
+                write_entry.index = 6;
+                write_entry.term = RAFT_INIT_LOG_TERM;
+                write_entry.set_data(write_req.write_to_bytes().unwrap().into());
+                raft_ctx.raft_wb.append_raft_log(1, 1, 0, &write_entry);
+
+                // Persist the rejection and its metadata before live apply, just
+                // as the Ready pipeline does. No source region is needed.
+                let mut reject_req = RaftCmdRequest::default();
+                reject_req
+                    .mut_header()
+                    .set_region_epoch(region.get_region_epoch().clone());
+                reject_req
+                    .mut_admin_request()
+                    .set_cmd_type(AdminCmdType::CommitMerge);
+                reject_req
+                    .mut_admin_request()
+                    .mut_commit_merge()
+                    .mut_source()
+                    .set_id(2);
+                reject_req
+                    .mut_admin_request()
+                    .mut_commit_merge()
+                    .set_commit(10);
+                let mut reject_entry = eraftpb::Entry::default();
+                reject_entry.index = 7;
+                reject_entry.term = RAFT_INIT_LOG_TERM;
+                reject_entry.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
+                reject_entry.set_data(reject_req.write_to_bytes().unwrap().into());
+                raft_ctx.raft_wb.append_raft_log(1, 1, 0, &reject_entry);
+                let mut pre = PreprocessRef::from_peer(&mut fsm.peer);
+                pre.raft_state.last_index = 7;
+                pre.raft_hard_state.set_commit(7);
+                let mut pre_ctx = PreprocessContext::from_raft_context(&mut raft_ctx);
+                assert!(matches!(
+                    pre.preprocess_committed_entry(&mut pre_ctx, &reject_entry),
+                    PreprocessResult::Ok
+                ));
+                // A delayed commit must still be fenced by the new epoch.
+                let mut delayed_entry = reject_entry.clone();
+                delayed_entry.index += 1;
+                assert!(matches!(
+                    pre.preprocess_committed_entry(&mut pre_ctx, &delayed_entry),
+                    PreprocessResult::Rejected {
+                        reason: RejectedReason::EpochNotMatch,
+                        ..
+                    }
+                ));
+                engines
+                    .raft
+                    .write(mem::take(&mut raft_ctx.raft_wb))
+                    .unwrap();
+                if apply_rejection {
+                    ctx.exec_log_index = 7;
+                    let (_, result) = applier
+                        .exec_commit_merge(&mut ctx, reject_req.get_admin_request())
+                        .unwrap();
+                    match result {
+                        ApplyResult::Res(ExecResult::AbortCommitMerge { region, commit }) => {
+                            assert_eq!(region.get_region_epoch().get_version(), 2);
+                            assert_eq!(commit, 10);
+                        }
+                        _ => panic!("unexpected merge result"),
+                    }
+                    let target = engines.kv.get_shard(1).unwrap();
+                    assert!(!target.get_initial_flushed());
+                    assert_eq!(target.parent_id, 1);
+                    assert_eq!(target.get_mem_table_max_version().into_inner(), 7);
+                    assert!(target.get_writable_mem_table().is_empty());
+
+                    // Writes accepted under the new epoch must replay after
+                    // inheriting the old version's data and unresolved locks.
+                    let mut builder = rlog::CustomBuilder::new();
+                    builder.set_type(rlog::CustomRaftLogType::OnePc);
+                    builder.append_one_pc(b"after", b"new-value", false, false, 30, 35);
+                    let custom = builder.build();
+                    applier.region.mut_region_epoch().set_version(2);
+                    let mut ctx = ApplyContext::new(engines.kv.clone(), None, None, None);
+                    ctx.exec_log_index = 8;
+                    ctx.exec_log_term = RAFT_INIT_LOG_TERM;
+                    applier
+                        .exec_custom_log(
+                            &mut ctx,
+                            TraceContext::default(),
+                            &CustomRaftLog::new_from_data(custom.get_data()),
+                            None,
+                        )
+                        .unwrap();
+                    engines.kv.write(&mut ctx.wb.borrow_mut(), &[]);
+                    let mut req = RaftCmdRequest::default();
+                    req.mut_header()
+                        .set_region_epoch(applier.region.get_region_epoch().clone());
+                    req.set_custom_request(custom);
+                    let mut entry = eraftpb::Entry::default();
+                    entry.index = 8;
+                    entry.term = RAFT_INIT_LOG_TERM;
+                    entry.set_data(req.write_to_bytes().unwrap().into());
+                    let mut wb = rfengine::WriteBatch::new();
+                    wb.append_raft_log(1, 1, 0, &entry);
+                    let mut state = fsm.peer.get_store().raft_state;
+                    state.last_index = 8;
+                    state.commit = 8;
+                    state.last_preprocessed_index = 8;
+                    wb.set_state(1, 1, 0, &rfengine::raft_state_key(2), &state.marshal());
+                    engines.raft.write(wb).unwrap();
+                }
+                assert_eq!(
+                    shard
+                        .new_snap_access()
+                        .get(WRITE_CF, b"written", 15)
+                        .get_value(),
+                    b"value"
+                );
+                assert_eq!(
+                    shard
+                        .new_snap_access()
+                        .get(LOCK_CF, b"locked", 0)
+                        .get_value(),
+                    lock
+                );
+            }
+            // Discard every shard/memtable and reopen the durable Raft state.
+            engines.kv.close();
+            engines.raft.stop_worker(true);
+            drop(engines);
+            let mut cfg = rfengine::RfEngineConfig::default();
+            cfg.wal_sync_dir = tmp_dir.path().join("wal").to_str().unwrap().to_owned();
+            let raft = rfengine::RfEngine::open(
+                &tmp_dir.path().join("rfengine"),
+                &cfg,
+                Some(tmp_dir.path()),
+                None,
+            )
+            .unwrap();
+            let meta = load_engine_meta(&raft, 1, 1).unwrap();
+            assert_eq!(meta.ver, 2);
+            assert_eq!(meta.data_sequence, 7);
+            assert_eq!(meta.data_persisted_log_index(), RAFT_INIT_LOG_INDEX);
+            let parent = meta.parent.as_ref().unwrap();
+            assert_eq!(parent.ver, 1);
+            assert!(parent.initial_flushed());
+            let (restarted, apply_tx) = kvengine::test_engine::new_test_engine();
+            restarted.remove_shard(1);
+            restarted
+                .load_shards(HashMap::from([(1, meta)]), RecoverHandler::new(raft), None)
+                .unwrap();
+            let shard = restarted.get_shard(1).unwrap();
+            assert_eq!(shard.ver, 2);
+            let snap = shard.new_snap_access();
+            assert_eq!(snap.get(WRITE_CF, b"written", 15).get_value(), b"value");
+            let lock =
+                txn_types::parse_non_shared_lock(snap.get(LOCK_CF, b"locked", 0).get_value())
+                    .unwrap();
+            assert_eq!(lock.ts, 20.into());
+            assert_eq!(
+                lock.short_value.as_deref(),
+                Some(b"locked-value".as_slice())
+            );
+            if apply_rejection {
+                assert_eq!(snap.get(WRITE_CF, b"after", 35).get_value(), b"new-value");
+                assert_eq!(shard.get_write_sequence(), 8);
+            }
+
+            // Let the test applier catch up to the recovered log boundary before
+            // assigning a sequence to the initial-flush change set.
+            for _ in 3..=shard.get_write_sequence() {
+                let (tx, rx) = tikv_util::mpsc::bounded(1);
+                let mut wb = WriteBatch::default();
+                wb.reset(1);
+                apply_tx
+                    .send(kvengine::test_engine::ApplyTask::new_wb(wb, tx))
+                    .unwrap();
+                rx.recv().unwrap().unwrap();
+            }
+            restarted.set_shard_active(1, true);
+            let start = Instant::now();
+            while !shard.get_initial_flushed() {
+                assert!(start.saturating_elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let flushed = shard.new_snap_access();
+            assert_eq!(flushed.get(WRITE_CF, b"written", 15).get_value(), b"value");
+            assert_eq!(
+                flushed.get(LOCK_CF, b"locked", 0).get_value(),
+                snap.get(LOCK_CF, b"locked", 0).get_value()
+            );
+            if apply_rejection {
+                assert_eq!(
+                    flushed.get(WRITE_CF, b"after", 35).get_value(),
+                    b"new-value"
+                );
+            }
+        }
+        mark_shutdown();
+    }
+
+    #[test]
+    fn test_rejected_commit_merge_preserves_target_encryption() {
+        let (engines, _tmp_dir) = new_test_engines();
+        let engine = engines.kv;
+        let shard = engine.get_shard(1).unwrap();
+        let key = engine.get_master_key().generate_encryption_key();
+        shard.set_property(kvengine::ENCRYPTION_KEY, &key.export());
+        let mut applier = Applier::new_for_test();
+        applier.region = crate::store::initial_region(1, 1, 1);
+        let mut request = AdminRequest::default();
+        request.set_cmd_type(AdminCmdType::CommitMerge);
+        let mut ctx = ApplyContext::new(engine.clone(), None, None, None);
+        ctx.exec_log_index = 6;
+        applier.exec_commit_merge(&mut ctx, &request).unwrap();
+        let rejected = engine.get_shard(1).unwrap();
+        assert_eq!(
+            rejected.get_property(kvengine::ENCRYPTION_KEY).unwrap(),
+            key.export()
+        );
+        assert!(rejected.is_encrypted());
     }
 
     #[test]

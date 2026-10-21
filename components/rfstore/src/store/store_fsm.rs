@@ -3412,6 +3412,9 @@ impl<'a> StoreMsgHandler<'a> {
                     } => {
                         self.on_commit_merge_result(index, region, source);
                     }
+                    ExecResult::AbortCommitMerge { region, commit } => {
+                        self.on_abort_commit_merge(region, commit);
+                    }
                     ExecResult::RollbackMerge { region, commit } => {
                         self.on_rollback_merge(region, commit);
                     }
@@ -3618,6 +3621,20 @@ impl<'a> StoreMsgHandler<'a> {
             }
             self.on_destroy_peer(source.id, Some(region));
         }
+    }
+
+    fn on_abort_commit_merge(&mut self, region: Region, commit: u64) {
+        if let Some(peer) = self.ctx.try_get_peer(region.id) {
+            let is_leader = peer.peer_fsm.lock().unwrap().peer.is_leader();
+            // Unlike a source rollback, a rejected target still needs initial
+            // flush. Re-enable background work for its new shard version.
+            self.ctx
+                .global
+                .engines
+                .kv
+                .set_shard_active(region.id, is_leader);
+        }
+        self.on_rollback_merge(region, commit);
     }
 
     fn on_rollback_merge(&mut self, region: Region, commit: u64) {

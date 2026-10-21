@@ -187,20 +187,35 @@ impl ApiV2 {
         key[KEYSPACE_PREFIX_LEN..].starts_with(prefix)
     }
 
-    /// Check whether two keys are in the same keyspace.
+    /// Check whether both half-open outer-key ranges are in the same keyspace.
     ///
-    /// For keys of ApiV2 (including Raw and Txn), they are in the same keyspace
-    /// only when the keyspace_id are equal.
+    /// Transactional ranges must have the same keyspace prefix and stay within
+    /// it. An exclusive end at the next keyspace prefix is allowed; an
+    /// unbounded end or a range spanning multiple keyspaces is not.
     ///
-    /// For keys of ApiV1 (including Unknown and TiDB), consider they are in the
-    /// same keyspace.
-    pub fn is_belongs_to_same_keyspace(first_key: &[u8], second_key: &[u8]) -> bool {
+    /// Ranges whose start keys have no transaction keyspace prefix retain the
+    /// legacy behavior and are considered to belong to the same keyspace.
+    pub fn is_belongs_to_same_keyspace(
+        first_range: (&[u8], &[u8]),
+        second_range: (&[u8], &[u8]),
+    ) -> bool {
         match (
-            Self::get_keyspace_prefix(first_key),
-            Self::get_keyspace_prefix(second_key),
+            Self::get_keyspace_prefix(first_range.0),
+            Self::get_keyspace_prefix(second_range.0),
         ) {
-            (Some(first_keyspace_prefix), Some(second_keyspace_prefix)) => {
-                first_keyspace_prefix == second_keyspace_prefix
+            (Some(mut first_keyspace_prefix), Some(second_keyspace_prefix)) => {
+                if first_keyspace_prefix != second_keyspace_prefix {
+                    return false;
+                }
+                let keyspace_end = (first_keyspace_prefix.get_u32() + 1).to_be_bytes();
+                let upper = if keyspace_end[0] == first_range.0[0] {
+                    keyspace_end.as_slice()
+                } else {
+                    &keyspace_end[..1]
+                };
+                let range_within_keyspace =
+                    |(start, end): (&[u8], &[u8])| start < end && end <= upper;
+                range_within_keyspace(first_range) && range_within_keyspace(second_range)
             }
             (Some(_), None) | (None, Some(_)) => false,
             (None, None) => true,
@@ -443,26 +458,64 @@ mod tests {
 
     #[test]
     fn test_is_belongs_to_same_keyspace() {
-        let test_cases = vec![
-            (b"x001111".to_vec(), b"x001112".to_vec(), true), // Txn
-            (b"x001".to_vec(), b"x0011".to_vec(), true),
-            (b"x0011".to_vec(), b"x002".to_vec(), false),
-            (b"r0011".to_vec(), b"r0012".to_vec(), true), // Raw
-            (b"r001".to_vec(), b"r0011".to_vec(), true),
-            (b"r0011".to_vec(), b"r0021".to_vec(), true),
-            (b"x0011".to_vec(), b"r0011".to_vec(), false), // Txn vs. Raw
-            (b"x0011".to_vec(), b"00121".to_vec(), false), // Txn/Raw vs. Unknown/TiDB
-            (b"r0011".to_vec(), b"00121".to_vec(), true),
-            (b"01234".to_vec(), b"02345".to_vec(), true), // Unknown/TiDB
-            (b"m1234".to_vec(), b"m2345".to_vec(), true),
-            (b"m1234".to_vec(), b"t2345".to_vec(), true),
-            (b"01234".to_vec(), b"t1234".to_vec(), true),
-            (b"".to_vec(), b"t1234".to_vec(), true),
+        let test_cases: &[((&[u8], &[u8]), (&[u8], &[u8]), bool)] = &[
+            // Partial and whole transaction keyspace ranges, with exclusive ends.
+            ((b"x001", b"x001a"), (b"x001a", b"x001b"), true),
+            ((b"x001", b"x001a"), (b"x001a", b"x002"), true),
+            ((b"x001", b"x002"), (b"x001a", b"x001b"), true),
+            ((b"x001", b"x002"), (b"x002", b"x003"), false),
+            // A shared start prefix does not make a multi-keyspace range local.
+            ((b"x001", b"x001a"), (b"x001a", b"x003"), false),
+            ((b"x001", b"x002a"), (b"x001a", b"x002"), false),
+            ((b"x001", b"x003"), (b"x001a", b"x004"), false),
+            ((b"x001", b"x001a"), (b"x001a", b""), false),
+            ((b"x001", b"x001a"), (b"x001b", b"x001a"), false),
+            ((b"x001", b"x001a"), (b"x001a", b"x001a"), false),
+            // Fixed-width keyspace boundaries carry across bytes.
+            (
+                (b"x\0\0\xff", b"x\0\x01\0"),
+                (b"x\0\0\xffa", b"x\0\x01\0"),
+                true,
+            ),
+            (
+                (b"x\0\0\xff", b"x\0\x01\0a"),
+                (b"x\0\0\xffa", b"x\0\x01\0"),
+                false,
+            ),
+            (
+                (b"x\0\xff\xff", b"x\x01\0\0"),
+                (b"x\0\xff\xffa", b"x\x01\0\0"),
+                true,
+            ),
+            (
+                (b"x\0\0\0", b"x\0\0\x01"),
+                (b"x\0\0\0a", b"x\0\0\x01"),
+                true,
+            ),
+            ((b"x\xff\xff\xff", b"y"), (b"x\xff\xff\xffa", b"y"), true),
+            ((b"x\xff\xff\xff", b"y\0"), (b"x\xff\xff\xffa", b"y"), false),
+            // Legacy raw, TiDB, and unknown prefixes retain their behavior.
+            ((b"r0011", b"r0012"), (b"r0012", b"r0021"), true),
+            ((b"r001", b"r0011"), (b"r0011", b"r002"), true),
+            ((b"x001", b"x002"), (b"r001", b"r002"), false),
+            ((b"x001", b"x002"), (b"00121", b"00122"), false),
+            ((b"r0011", b"r0021"), (b"00121", b"00122"), true),
+            ((b"01234", b"02345"), (b"02345", b"03456"), true),
+            ((b"m1234", b"m2345"), (b"m2345", b"t1234"), true),
+            ((b"m1234", b"m2345"), (b"t1234", b"t2345"), true),
+            ((b"01234", b"02345"), (b"t1234", b"t2345"), true),
+            ((b"", b"t1234"), (b"t1234", b""), true),
         ];
 
-        for (i, (start, end, is_same)) in test_cases.into_iter().enumerate() {
+        for (i, &(first, second, is_same)) in test_cases.iter().enumerate() {
             assert_eq!(
-                ApiV2::is_belongs_to_same_keyspace(&start, &end),
+                ApiV2::is_belongs_to_same_keyspace(first, second),
+                is_same,
+                "case {}",
+                i
+            );
+            assert_eq!(
+                ApiV2::is_belongs_to_same_keyspace(second, first),
                 is_same,
                 "case {}",
                 i

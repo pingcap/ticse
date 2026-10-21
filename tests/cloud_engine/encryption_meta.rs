@@ -1052,3 +1052,178 @@ fn test_sync_latest_encryption_meta_switch_cmek() {
     drop(cluster);
     oss.graceful_shutdown();
 }
+
+#[test]
+fn test_full_range_consecutive_encrypted_merges() {
+    use raftstore::store::LocksStatus;
+    use tikv_util::store::find_peer;
+
+    test_util::init_log_for_test();
+    for reverse in [false, true] {
+        let (_base, mut oss, dfs) = prepare_dfs("tombstone_consecutive_merges");
+        let nodes = alloc_node_id_vec(3);
+        let configure = move |_: u16, cfg: &mut TikvConfig| {
+            cfg.dfs = dfs.clone();
+            cfg.security = new_security_config();
+            cfg.raft_store.enable_full_range_merge = true;
+            cfg.raft_store.raft_election_timeout_ticks = 50;
+        };
+        let mut cluster = ServerClusterBuilder::new(nodes.clone(), configure.clone()).build();
+        cluster.wait_region_replicated(&[], 3);
+        let pd = cluster.get_pd_client();
+        pd.disable_default_operator();
+        pd.set_keyspace_encryption(
+            100,
+            KeyspaceEncryptionConfig {
+                enabled: true,
+                cmek_id: Some("random".into()),
+                vendor: Some("test".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut client = cluster.new_client();
+        client.split_keyspaces(100..102);
+        let start = api_version::ApiV2::get_txn_keyspace_prefix(100);
+        let boundary = api_version::ApiV2::get_txn_keyspace_prefix(101);
+        let end = api_version::ApiV2::get_txn_keyspace_prefix(102);
+        let mut middle = start.clone();
+        middle.extend_from_slice(b"m");
+        client.try_split(&middle, 10).unwrap();
+        cluster.wait_pd_region_count(5);
+        let a = client.get_region_id(&start);
+        let b = client.get_region_id(&middle);
+        assert!(try_wait(
+            || nodes.iter().all(|&node| {
+                [a, b].iter().all(|&id| {
+                    cluster
+                        .get_kvengine(node)
+                        .get_shard(id)
+                        .is_some_and(|shard| {
+                            shard.get_property(kvengine::ENCRYPTION_META_KEY).is_some()
+                        })
+                })
+            }),
+            30
+        ));
+
+        // Destroy real encrypted rows before crossing the deleted keyspaces.
+        client.put_kv(
+            [0, 1],
+            |i| {
+                let mut k = if i == 0 {
+                    start.clone()
+                } else {
+                    middle.clone()
+                };
+                k.extend_from_slice(b"row");
+                k
+            },
+            |_| b"value".to_vec(),
+        );
+        for prefix in [&start, &boundary] {
+            // Followers wait for the leaders to apply deletion. Fan out before
+            // waiting so a follower cannot prevent the leader request arriving.
+            let requests: Vec<_> = cluster
+                .get_stores()
+                .into_iter()
+                .map(|store| {
+                    let kv_client = client.get_kv_client(store);
+                    let req = crate::new_destroy_range_req(prefix);
+                    std::thread::spawn(move || kv_client.unsafe_destroy_range(&req).unwrap())
+                })
+                .collect();
+            for request in requests {
+                let response = request.join().unwrap();
+                assert!(response.get_error().is_empty(), "{:?}", response);
+                assert!(!response.has_region_error(), "{:?}", response);
+            }
+        }
+        let (src, dst) = if reverse {
+            (&boundary, &middle)
+        } else {
+            (&middle, &boundary)
+        };
+        assert!(client.try_merge_and_wait(src, dst, 20));
+        cluster.wait_pd_region_count(4);
+        client.clear_region_cache();
+        let d = client.get_region_id(&middle);
+        assert_ne!(a, d);
+        assert!(try_wait(
+            || nodes
+                .iter()
+                .all(|&node| cluster
+                    .get_kvengine(node)
+                    .get_shard(d)
+                    .is_some_and(|shard| {
+                        shard.outer_start.as_ref() == middle
+                            && shard.outer_end.as_ref() == end
+                            && shard.get_property(kvengine::ENCRYPTION_META_KEY).is_none()
+                    })),
+            30
+        ));
+
+        // Use different leaders for A and D, so target safety cannot depend on
+        // the source leader's local replica of the target.
+        let a_region = futures::executor::block_on(pd.get_region_by_id(a))
+            .unwrap()
+            .unwrap();
+        let d_region = futures::executor::block_on(pd.get_region_by_id(d))
+            .unwrap()
+            .unwrap();
+        cluster.transfer_leader(
+            a,
+            find_peer(&a_region, cluster.get_store_id(nodes[0]))
+                .unwrap()
+                .clone(),
+        );
+        cluster.transfer_leader(
+            d,
+            find_peer(&d_region, cluster.get_store_id(nodes[1]))
+                .unwrap()
+                .clone(),
+        );
+        let (src, dst) = if reverse {
+            (&middle, &start)
+        } else {
+            (&start, &middle)
+        };
+        assert!(client.try_merge_and_wait(src, dst, 30));
+        cluster.wait_pd_region_count(3);
+        client.clear_region_cache();
+        let merged = client.get_region_id(&start);
+        assert!(try_wait(
+            || cluster
+                .get_txn_ext(merged)
+                .is_some_and(|ext| ext.pessimistic_locks.read().status == LocksStatus::Normal),
+            10
+        ));
+        for &node in &nodes {
+            cluster.stop_node(node);
+        }
+        for &node in &nodes {
+            cluster.start_node(node, |id, cfg| {
+                configure(id, cfg);
+                // Replaying marked logs must not depend on the writer switch.
+                cfg.raft_store.enable_full_range_merge = false;
+            });
+        }
+        assert!(try_wait(
+            || nodes.iter().all(
+                |&node| cluster
+                    .get_kvengine(node)
+                    .get_shard(merged)
+                    .is_some_and(|shard| {
+                        shard.outer_start.as_ref() == start
+                            && shard.outer_end.as_ref() == end
+                            && shard.get_property(kvengine::ENCRYPTION_KEY).is_none()
+                            && shard.get_property(kvengine::ENCRYPTION_META_KEY).is_none()
+                            && !cluster.get_snap(node, &start).has_data_in_prefix(&start)
+                    })
+            ),
+            30
+        ));
+        cluster.stop();
+        oss.graceful_shutdown();
+    }
+}

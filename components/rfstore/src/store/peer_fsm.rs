@@ -717,6 +717,12 @@ impl PeerFsm {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MergeProposalDecision {
+    Accept,
+    Abort,
+}
+
 pub(crate) struct PeerMsgHandler<'a> {
     pub(crate) fsm: &'a mut PeerFsm,
     pub(crate) ctx: &'a mut RaftContext,
@@ -1866,11 +1872,27 @@ impl<'a> PeerMsgHandler<'a> {
         &mut self,
         msg: &RaftCmdRequest,
         store_meta: Option<&mut StoreMeta>,
-    ) -> Result<()> {
+    ) -> Result<MergeProposalDecision> {
         if !msg.has_admin_request() {
-            return Ok(());
+            return Ok(MergeProposalDecision::Accept);
         }
         let admin_req = msg.get_admin_request();
+        // New semantics must be chosen by PrepareMerge and carried by its
+        // source snapshot. Never reinterpret an in-flight legacy merge here.
+        let require_empty = admin_req.has_prepare_merge()
+            && self.ctx.cfg.enable_full_range_merge
+            && self.fsm.peer.merge_requires_empty_check(msg);
+        if require_empty {
+            let applied = self.fsm.peer.get_store().applied_index();
+            let last = self.fsm.peer.raft_group.raft.raft_log.last_index();
+            if applied != last {
+                return Err(box_err!(
+                    "full-range merge requires applied data: applied {}, last {}",
+                    applied,
+                    last
+                ));
+            }
+        }
         let region = self.fsm.peer.get_preprocessed_region();
         if admin_req.has_prepare_merge() {
             // Reject starting a merge while an `ENCRYPTION_META_KEY` update is still
@@ -1943,7 +1965,13 @@ impl<'a> PeerMsgHandler<'a> {
             let target_id = target_region.get_id();
             let target_version = target_region.get_region_epoch().get_version();
             let kv = &self.ctx.global.engines.kv;
-            let check_result = kv.check_merge(id, version, target_id, target_version)?;
+            let check_result = kv.check_merge(
+                id,
+                version,
+                target_id,
+                target_version,
+                self.ctx.cfg.enable_full_range_merge,
+            )?;
 
             info!("check_merge_proposal, {:?}", check_result);
             let CheckMergeResult {
@@ -2043,11 +2071,52 @@ impl<'a> PeerMsgHandler<'a> {
             if source_meta_cs.merge_from_bytes(source_meta).is_err() {
                 return Err(box_err!("failed to get merge source change set from meta"));
             }
+            let source_snap = source_meta_cs.get_snapshot();
+            if source_snap.full_range_merge && !self.ctx.cfg.enable_full_range_merge {
+                // A marked merge may have been prepared before a restart disabled this
+                // feature. Reject it through the target Raft log so source replicas can
+                // observe the epoch fence and roll back.
+                return Ok(MergeProposalDecision::Abort);
+            }
+            if source_snap.full_range_merge {
+                if self.fsm.peer.get_store().applied_index()
+                    != self.fsm.peer.raft_group.raft.raft_log.last_index()
+                {
+                    return Err(box_err!("full-range merge target has unapplied data"));
+                }
+                let source_region = admin_req.get_commit_merge().get_source();
+                if !source_meta_cs.has_snapshot()
+                    || source_meta_cs.shard_id != source_region.get_id()
+                    || source_meta_cs.shard_ver != source_region.get_region_epoch().get_version()
+                    || source_snap.get_outer_start() != super::util::raw_start_key(source_region)
+                    || source_snap.get_outer_end() != super::util::raw_end_key(source_region)
+                {
+                    return Err(box_err!(
+                        "full-range merge source snapshot does not match region"
+                    ));
+                }
+                let source = kvengine::ShardMeta::new(self.store_id(), &source_meta_cs);
+                let target = self.ctx.global.engines.kv.get_shard_with_ver(
+                    self.region_id(),
+                    region.get_region_epoch().get_version(),
+                )?;
+                // Reject through the target Raft log so every source replica can
+                // observe the epoch change and agree to roll back the merge.
+                let locks = self.fsm.peer.txn_ext.pessimistic_locks.read();
+                if !locks.is_empty()
+                    || !source.is_empty_for_full_range_merge()
+                    || !target.get_initial_flushed()
+                    || !target.is_empty_for_full_range_merge()
+                    || target.has_over_bound_data()
+                {
+                    return Ok(MergeProposalDecision::Abort);
+                }
+            }
             let source_fts_indexes =
                 tracked_fts_indexes_from_snapshot(source_meta_cs.get_snapshot());
 
             let Some(target_meta) = self.fsm.get_peer().get_store().shard_meta.as_ref() else {
-                return Ok(());
+                return Ok(MergeProposalDecision::Accept);
             };
 
             let target_fts_indexes = tracked_fts_indexes_from_shard_meta(target_meta);
@@ -2063,9 +2132,18 @@ impl<'a> PeerMsgHandler<'a> {
                 InnerKey::from_outer_end_key(target_meta.range.outer_end.as_ref()),
                 true,
             );
+            let same_keyspace = kvengine::is_same_keyspace_merge(
+                (source_snap.get_outer_start(), source_snap.get_outer_end()),
+                (
+                    target_meta.range.outer_start.as_ref(),
+                    target_meta.range.outer_end.as_ref(),
+                ),
+                source_snap.full_range_merge,
+            );
             let (clear_source, clear_target) = kvengine::need_clear_region_data_on_merge(
                 source_snap.get_outer_start(),
                 target_meta.range.outer_start.as_ref(),
+                same_keyspace,
             );
             if !clear_source
                 && !clear_target
@@ -2080,7 +2158,7 @@ impl<'a> PeerMsgHandler<'a> {
             }
         }
 
-        Ok(())
+        Ok(MergeProposalDecision::Accept)
     }
 
     pub(crate) fn pre_propose_raft_command(
@@ -2224,7 +2302,7 @@ impl<'a> PeerMsgHandler<'a> {
 
     pub(crate) fn propose_raft_command(
         &mut self,
-        msg: RaftCmdRequest,
+        mut msg: RaftCmdRequest,
         trace_ctx: TraceContext,
         cb: Callback,
         store_meta: Option<&mut StoreMeta>,
@@ -2289,16 +2367,24 @@ impl<'a> PeerMsgHandler<'a> {
             _ => (),
         }
 
-        if let Err(e) = self.check_merge_proposal(&msg, store_meta) {
-            warn!(
-                "failed to propose merge";
-                "tag" => self.peer.tag(),
-                "peer_id" => self.fsm.peer_id(),
-                "message" => ?msg,
-                "err" => %e,
-            );
-            cb.invoke_with_response(new_error(e));
-            return;
+        match self.check_merge_proposal(&msg, store_meta) {
+            Ok(MergeProposalDecision::Accept) => {}
+            Ok(MergeProposalDecision::Abort) => {
+                let commit = msg.mut_admin_request().mut_commit_merge();
+                commit.clear_source_meta();
+                commit.clear_entries();
+            }
+            Err(e) => {
+                warn!(
+                    "failed to propose merge";
+                    "tag" => self.peer.tag(),
+                    "peer_id" => self.fsm.peer_id(),
+                    "message" => ?msg,
+                    "err" => %e,
+                );
+                cb.invoke_with_response(new_error(e));
+                return;
+            }
         }
         if !msg.get_requests().is_empty() && msg.get_requests()[0].has_ingest_sst() {
             self.propose_ingest_sst(msg, trace_ctx.clone(), cb);

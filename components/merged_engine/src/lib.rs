@@ -2047,7 +2047,9 @@ impl MergedEngine {
                     .append_raft_log(updated_region, updated_region, keyspace_id, &entry);
             if preprocessed_ok {
                 if let Some(admin_req) = admin_req {
-                    if admin_req.has_commit_merge() {
+                    if admin_req.has_commit_merge()
+                        && !rfstore::store::is_rejected_commit_merge(admin_req.get_commit_merge())
+                    {
                         let commit_merge = admin_req.get_commit_merge();
                         let source_region_id = commit_merge.get_source().get_id();
                         ctx.destroyed_regions.insert(source_region_id, keyspace_id);
@@ -2171,6 +2173,9 @@ impl MergedEngine {
     ) -> SyncRegionResult {
         if admin.has_commit_merge() {
             let commit_merge = admin.get_commit_merge();
+            if rfstore::store::is_rejected_commit_merge(commit_merge) {
+                return SyncRegionResult::Finished;
+            }
             let source = commit_merge.get_source();
             let source_ready = if let HashMapEntry::Occupied(e) =
                 pending_merge_states.entry(source.id)
@@ -3143,6 +3148,36 @@ mod regions_raft_progress_tests {
     };
 
     use super::*;
+
+    #[test]
+    fn test_rejected_commit_merge_has_no_source_dependency() {
+        let mut admin = AdminRequest::default();
+        admin.set_cmd_type(kvproto::raft_cmdpb::AdminCmdType::CommitMerge);
+        admin.mut_commit_merge().mut_source().set_id(2);
+        let mut pending = HashMap::default();
+        let tag = PeerTag::new(1, RegionIdVer::new(1, 1));
+        assert!(matches!(
+            MergedEngine::sync_region_admin_req(tag, 1, &admin, 10, &mut pending),
+            SyncRegionResult::Finished
+        ));
+        assert!(pending.is_empty());
+        let mut state = MergeState::default();
+        state.set_commit(9);
+        state.mut_target().set_id(1);
+        pending.insert(2, state.clone());
+        assert!(matches!(
+            MergedEngine::sync_region_admin_req(tag, 1, &admin, 10, &mut pending),
+            SyncRegionResult::Finished
+        ));
+        assert_eq!(pending.get(&2), Some(&state));
+        // A successful historical merge still needs its prepared source.
+        admin.mut_commit_merge().set_source_meta(vec![1]);
+        pending.clear();
+        assert!(matches!(
+            MergedEngine::sync_region_admin_req(tag, 1, &admin, 10, &mut pending),
+            SyncRegionResult::Postponed
+        ));
+    }
 
     fn new_region_state(region_id: u64, region_ver: u64, keyspace_id: u32) -> RegionLocalState {
         let mut region = metapb::Region::default();

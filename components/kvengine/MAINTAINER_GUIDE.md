@@ -1425,7 +1425,11 @@ Why:
 - Both source and target must be initial flushed.
 - No txn file locks in source or target.
 - No unconverted L0s (columnar consistency).
-- Consistent encryption keys if in same keyspace.
+- Encryption keys must match for same-keyspace merges. With full-range
+  semantics enabled, both complete ranges must stay within that keyspace;
+  an exclusive end at the next keyspace prefix is valid. Merges newly classified
+  as cross-keyspace require physical row emptiness or deletion covering a contained keyspace.
+  A spanning range cannot rely on deletion of only its start keyspace.
 - Storage class specs must be compatible.
 
 Why:
@@ -1436,7 +1440,9 @@ Why:
 ### 22.3 Prepare Merge
 
 - `prepare_merge` switches memtables and creates a new shard version.
-- New shard inherits parent id to enable initial flush.
+- New shard inherits parent id to enable initial flush. ShardMeta retains the
+  source's logged merge intent through initial flush and snapshot recovery;
+  rollback and target commit clear that intent.
 - Background tasks are cleared to avoid using stale versions.
 - `new_shard_version` must carry forward cached store-usage summaries when it
   reuses the same persisted files; prepare-merge does not recompute shard stats
@@ -1445,7 +1451,11 @@ Why:
 ### 22.4 Commit Merge
 
 - Merge combines source and target shard data and properties.
-- Data can be cleared for source or target when keyspace boundaries differ.
+- Transactional data and encryption properties are cleared on cross-keyspace
+  merges. `Snapshot.full_range_merge` in the logged source snapshot selects
+  complete-range classification, including inputs spanning keyspaces. Unmarked
+  historical logs must retain start-key classification in metadata and live
+  apply, preserving their files and encryption properties.
 - Range bounds are updated to cover both shards.
 - Base version is advanced to be higher than both source and target.
 
@@ -1459,6 +1469,9 @@ Why:
 
 - If merge is rolled back, a new shard version is created.
 - Shard is marked initial flushed to continue normal operation.
+- A rejected CommitMerge target can have unflushed writes and locks. It retains
+  its old version as a recovery parent and forces a memtable switch; the new
+  version becomes self-contained only after initial flush.
 
 ## 23. Storage Class And Infrequent-Access (IA) Tier
 

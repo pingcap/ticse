@@ -47,6 +47,13 @@ use crate::{
 pub static NORMAL_REQ_CHECK_VER: bool = true;
 pub static NORMAL_REQ_CHECK_CONF_VER: bool = false;
 
+/// A durable target-side rejection fence carries neither source metadata nor
+/// catch-up entries. Historical successful merges always contain source
+/// metadata.
+pub fn is_rejected_commit_merge(request: &kvproto::raft_cmdpb::CommitMergeRequest) -> bool {
+    request.get_source_meta().is_empty() && request.get_entries().is_empty()
+}
+
 pub fn check_region_epoch(
     req: &RaftCmdRequest,
     region: &metapb::Region,

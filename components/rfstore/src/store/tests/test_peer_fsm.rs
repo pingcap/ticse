@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use api_version::ApiV2;
 use kvengine::{
     ShardMeta,
     table::{
@@ -2386,6 +2387,172 @@ fn test_serialize_encryption_meta_proposals() {
     assert!(fsm.peer.pending_encryption_meta_change.is_some());
 
     set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+// Exercise the check on each leader independently: source and target can be
+// hosted on different stores and must fence their own unapplied Raft writes.
+#[test]
+fn test_full_range_merge_fences_unapplied_writes_on_both_leaders() {
+    set_properties(Some(GroupProperties::default()));
+    ::test_util::init_log_for_test();
+    for prepare in [true, false] {
+        let start = ApiV2::get_txn_keyspace_prefix(255);
+        let mut middle = start.clone();
+        middle.extend_from_slice(b"m");
+        let end = ApiV2::get_txn_keyspace_prefix(257);
+        let mut local = initial_region(1, 1, 1);
+        local.set_start_key(encode_bytes(if prepare { &start } else { &middle }));
+        local.set_end_key(encode_bytes(if prepare { &middle } else { &end }));
+        let (mut fsm, mut ctx, _tmp_dir) = build_test_env_with_region_and_role(
+            TestConfig::default(),
+            local,
+            metapb::PeerRole::Voter,
+        );
+        let mut other = fsm.peer.region().clone();
+        other.set_id(2);
+        other.set_start_key(encode_bytes(if prepare { &middle } else { &start }));
+        other.set_end_key(encode_bytes(if prepare { &end } else { &middle }));
+        let mut req = RaftCmdRequest::default();
+        req.mut_header()
+            .set_region_epoch(fsm.peer.region().get_region_epoch().clone());
+        let admin = req.mut_admin_request();
+        if prepare {
+            // Encoded Region bounds must accept the exclusive next-keyspace
+            // prefix, including a carry, but reject a range extending past it.
+            let mut boundary = ApiV2::get_txn_keyspace_prefix(256);
+            other.set_end_key(encode_bytes(&boundary));
+            admin.set_cmd_type(AdminCmdType::PrepareMerge);
+            admin.mut_prepare_merge().set_target(other);
+            assert!(!fsm.peer.merge_requires_empty_check(&req));
+            boundary.push(b'a');
+            req.mut_admin_request()
+                .mut_prepare_merge()
+                .mut_target()
+                .set_end_key(encode_bytes(&boundary));
+        } else {
+            admin.set_cmd_type(AdminCmdType::CommitMerge);
+            let mut source_meta = kvengine::new_change_set(2, 1);
+            source_meta.mut_snapshot().full_range_merge = true;
+            admin.mut_commit_merge().set_source(other);
+            admin
+                .mut_commit_merge()
+                .set_source_meta(source_meta.write_to_bytes().unwrap());
+        }
+        assert!(fsm.peer.merge_requires_empty_check(&req));
+        ctx.cfg.enable_full_range_merge = true;
+        // Append an ordinary entry without applying it. Even committed entries
+        // cannot be inspected through the engine until application catches up.
+        fsm.peer.raft_group.raft.state = Leader;
+        fsm.peer.raft_group.raft.term = fsm.peer.get_store().applied_index_term();
+        fsm.peer
+            .raft_group
+            .propose(vec![], b"pending write".to_vec())
+            .unwrap();
+        let last = fsm.peer.raft_group.raft.raft_log.last_index();
+        fsm.peer.raft_group.raft.raft_log.committed = last;
+        assert!(last > fsm.peer.get_store().applied_index());
+        let err = PeerMsgHandler::new(&mut fsm, &mut ctx)
+            .check_merge_proposal(&req, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("applied data"), "{}", err);
+    }
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_full_range_merge_validates_source_snapshot_bounds_version_and_rows() {
+    set_properties(Some(GroupProperties::default()));
+    let start = ApiV2::get_txn_keyspace_prefix(1);
+    let mut middle = start.clone();
+    middle.extend_from_slice(b"m");
+    let end = ApiV2::get_txn_keyspace_prefix(3);
+    let mut region = initial_region(1, 1, 1);
+    region.set_start_key(encode_bytes(&start));
+    region.set_end_key(encode_bytes(&middle));
+    let (mut fsm, mut ctx, _tmp_dir) =
+        build_test_env_with_region_and_role(TestConfig::default(), region, metapb::PeerRole::Voter);
+    ctx.cfg.enable_full_range_merge = true;
+    let mut source = fsm.peer.region().clone();
+    source.set_id(2);
+    source.set_start_key(encode_bytes(&middle));
+    source.set_end_key(encode_bytes(&end));
+    let mut req = RaftCmdRequest::default();
+    req.mut_admin_request()
+        .set_cmd_type(AdminCmdType::CommitMerge);
+    req.mut_admin_request()
+        .mut_commit_merge()
+        .set_source(source);
+    let mut source_meta = kvengine::new_change_set(2, 1);
+    source_meta.mut_snapshot().set_outer_start(middle.clone());
+    source_meta.mut_snapshot().set_outer_end(end);
+    source_meta.mut_snapshot().set_inner_key_off(4);
+    let check = |fsm: &mut PeerFsm,
+                 ctx: &mut RaftContext,
+                 req: &mut RaftCmdRequest,
+                 source_meta: &kvenginepb::ChangeSet| {
+        req.mut_admin_request()
+            .mut_commit_merge()
+            .set_source_meta(source_meta.write_to_bytes().unwrap());
+        PeerMsgHandler::new(fsm, ctx).check_merge_proposal(req, None)
+    };
+    assert_eq!(
+        check(&mut fsm, &mut ctx, &mut req, &source_meta).unwrap(),
+        MergeProposalDecision::Accept
+    );
+    source_meta.mut_snapshot().full_range_merge = true;
+    ctx.cfg.enable_full_range_merge = false;
+    assert_eq!(
+        check(&mut fsm, &mut ctx, &mut req, &source_meta).unwrap(),
+        MergeProposalDecision::Abort
+    );
+    ctx.cfg.enable_full_range_merge = true;
+
+    source_meta.set_shard_ver(2);
+    assert!(
+        check(&mut fsm, &mut ctx, &mut req, &source_meta)
+            .unwrap_err()
+            .to_string()
+            .contains("snapshot does not match")
+    );
+    source_meta.set_shard_ver(1);
+    source_meta.mut_snapshot().set_outer_start(start);
+    assert!(
+        check(&mut fsm, &mut ctx, &mut req, &source_meta)
+            .unwrap_err()
+            .to_string()
+            .contains("snapshot does not match")
+    );
+    source_meta.mut_snapshot().set_outer_start(middle);
+    source_meta.set_parent(source_meta.clone());
+    assert_eq!(
+        check(&mut fsm, &mut ctx, &mut req, &source_meta).unwrap(),
+        MergeProposalDecision::Abort
+    );
+    source_meta.clear_parent();
+    let mut table = kvenginepb::TableCreate::default();
+    table.set_id(99);
+    table.set_cf(0);
+    table.set_level(1);
+    table.set_smallest(b"row".to_vec());
+    table.set_biggest(b"row".to_vec());
+    source_meta.mut_snapshot().mut_table_creates().push(table);
+    assert_eq!(
+        check(&mut fsm, &mut ctx, &mut req, &source_meta).unwrap(),
+        MergeProposalDecision::Abort
+    );
+    // Enabling the target must not upgrade an in-flight legacy merge. Its
+    // live source rows and encryption must follow the original semantics.
+    source_meta.mut_snapshot().full_range_merge = false;
+    for enabled in [false, true] {
+        ctx.cfg.enable_full_range_merge = enabled;
+        assert_eq!(
+            check(&mut fsm, &mut ctx, &mut req, &source_meta).unwrap(),
+            MergeProposalDecision::Accept
+        );
+    }
     mark_shutdown();
 }
 

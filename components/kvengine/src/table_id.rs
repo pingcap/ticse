@@ -103,8 +103,9 @@ pub(crate) fn is_bound_overlap_with_table_ids(
 
 /// Return true when both keys are table keys and they belong to the same table.
 ///
-/// Should check `ApiV2::is_belongs_to_same_keyspace()` first if the keys can
-/// belong to different keyspace.
+/// Check the containing outer-key ranges with
+/// `ApiV2::is_belongs_to_same_keyspace()` first if the keys can belong to
+/// different keyspaces.
 pub fn keys_belong_to_same_table(k0: InnerKey<'_>, k1: InnerKey<'_>) -> bool {
     k0.len() >= TABLE_PREFIX_KEY_LEN
         && k1.len() >= TABLE_PREFIX_KEY_LEN

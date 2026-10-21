@@ -899,6 +899,29 @@ Conf change flow.
 - Apply updates region peer lists and can mark a peer for removal.
 - Store FSM updates `RegionMap` and may destroy peers if removed.
 
+Full-range merge compatibility.
+- `enable-full-range-merge` is restart-only and defaults to false. Enable it on
+  all Stores only after upgrading all Stores and WAL replay consumers. Old
+  development builds also advertise `26.3.99`, so that version cannot identify
+  support. Once enabled merges have been logged, disabling cannot make an old
+  binary safe to rejoin or replay the logs. Disabled sources retain legacy
+  admission. Enabled sources persist the selected semantics in PrepareMerge's
+  proposal context and source metadata before scheduling CommitMerge. A target
+  refuses marked requests while disabled; it never upgrades an unmarked legacy
+  request based on its current configuration.
+- New full-range merges fence unapplied Raft entries on both proposing leaders,
+  require empty rows or deletion covering a contained keyspace, validate the
+  flushed source snapshot, and freeze memory locks atomically. A target that has gained rows or locks
+  records a rejection fence in its own Raft log: empty source metadata and
+  catch-up entries advance the target epoch, retaining its old version as a
+  recovery parent until initial flush persists its rows and locks. Apply
+  reactivates the target leader's new shard to schedule that flush. The fence
+  invalidates delayed CommitMerge requests and lets source replicas roll back.
+- Source snapshots persist prepared `full_range_merge` intent through initial
+  flush and recovery, and clear it on rollback or target commit. CommitMerge
+  metadata preprocessing and engine apply use the source marker on every replica
+  and replay consumer. Unmarked logs retain the legacy start-key classification.
+
 ## Snapshot creation and restore
 Snapshots are encoded as `kvenginepb::ChangeSet` plus region metadata.
 The snapshot is carried in raft snapshot data.

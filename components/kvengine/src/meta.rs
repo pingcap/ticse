@@ -8,9 +8,8 @@ use std::{
     iter::Iterator,
 };
 
-use api_version::{
-    ApiV2,
-    api_v2::{KEYSPACE_PREFIX_LEN, is_one_or_multi_whole_keyspace_range, is_whole_keyspace_range},
+use api_version::api_v2::{
+    KEYSPACE_PREFIX_LEN, is_one_or_multi_whole_keyspace_range, is_whole_keyspace_range,
 };
 use bytes::{Buf, Bytes};
 use fail::fail_point;
@@ -166,6 +165,9 @@ pub struct ShardMeta {
 
     /// `max_ts` is the max ts in all sst files.
     pub max_ts: u64,
+    /// Merge semantics selected by the source's logged PrepareMerge context.
+    /// Serialized in snapshots so retries and recovery retain that choice.
+    pub full_range_merge: bool,
     pub parent: Option<Box<ShardMeta>>,
     pub schema: SchemaFileMeta,
     pub columnar_table_ids: Vec<i64>,
@@ -248,6 +250,7 @@ impl ShardMeta {
             base_version: snap.base_version,
             data_sequence: snap.data_sequence,
             max_ts: snap.max_ts,
+            full_range_merge: snap.full_range_merge,
             columnar_table_ids: snap.columnar_table_ids.clone(),
             unconverted_l0s: snap.unconverted_l0s.clone(),
             columnar_l2_snap_version: snap.columnar_l2_snap_version.into(),
@@ -1038,6 +1041,8 @@ impl ShardMeta {
         new_meta.range = self.range.clone();
         new_meta.properties.complement_merge(old_props);
         new_meta.txn_file_locks = self.txn_file_locks.clone();
+        // Engine flush snapshots do not carry the source's prepared merge intent.
+        new_meta.full_range_merge = self.full_range_merge;
         // self.data_sequence may be advanced on raft log gc tick.
         new_meta.data_sequence = std::cmp::max(new_meta.data_sequence, self.data_sequence);
         new_meta.max_ts = std::cmp::max(new_meta.max_ts, self.max_ts);
@@ -1675,6 +1680,7 @@ impl ShardMeta {
         snap.set_base_version(self.base_version);
         snap.set_data_sequence(self.data_sequence);
         snap.set_max_ts(self.max_ts);
+        snap.set_full_range_merge(self.full_range_merge);
         snap.set_columnar_table_ids(self.columnar_table_ids.clone());
         snap.set_columnar_l2_snap_version(self.columnar_l2_snap_version.into_inner());
         self.schema.to_snapshot(&mut snap);
@@ -1891,20 +1897,66 @@ impl ShardMeta {
     pub fn rollback_merge(&mut self, sequence: u64) {
         self.ver += 1;
         self.seq = sequence;
+        self.full_range_merge = false;
     }
 
+    /// Fence a rejected target while retaining its unflushed old-version logs
+    /// through a parent until initial flush makes the new version
+    /// self-contained.
+    pub fn reject_commit_merge(&mut self, sequence: u64) {
+        self.prepare_merge(sequence);
+        self.full_range_merge = false;
+    }
+
+    /// Whether a fully flushed source can discard row data. A deletion marker
+    /// covers only its start keyspace, so spanning ranges need physical
+    /// emptiness.
+    pub fn is_empty_for_full_range_merge(&self) -> bool {
+        if !self.initial_flushed() || self.has_txn_file_locks() {
+            return false;
+        }
+        let range = (
+            self.range.outer_start.as_ref(),
+            self.range.outer_end.as_ref(),
+        );
+        if api_version::ApiV2::is_belongs_to_same_keyspace(range, range) {
+            if let Some(prefixes) = self.get_property(DEL_PREFIXES_KEY) {
+                if DeletePrefixes::unmarshal(&prefixes, self.range.keyspace_id).cover_full_keyspace(
+                    api_version::ApiV2::get_keyspace_prefix(range.0).unwrap_or_default(),
+                ) {
+                    return true;
+                }
+            }
+        }
+        self.files.values().all(|file| !file.is_sst_file())
+    }
+
+    /// Apply the merge semantics recorded in the CommitMerge source snapshot.
+    /// Unmarked historical entries use the legacy start-key classification.
     pub fn commit_merge(&mut self, source: &ShardMeta, sequence: u64) {
+        let full_range_merge = source.full_range_merge;
+        self.full_range_merge = false;
         // If the regions are not belong to the same keyspace, reset the encryption_key
         // property.
+        let source_range = (
+            source.range.outer_start.as_ref(),
+            source.range.outer_end.as_ref(),
+        );
+        let target_range = (
+            self.range.outer_start.as_ref(),
+            self.range.outer_end.as_ref(),
+        );
         let belongs_to_same_keyspace =
-            ApiV2::is_belongs_to_same_keyspace(&source.range.outer_start, &self.range.outer_start);
+            crate::is_same_keyspace_merge(source_range, target_range, full_range_merge);
+        let (clear_source, clear_target) = need_clear_region_data_on_merge(
+            source_range.0,
+            target_range.0,
+            belongs_to_same_keyspace,
+        );
         if !belongs_to_same_keyspace {
             self.del_property(ENCRYPTION_KEY);
             self.del_property(ENCRYPTION_META_KEY);
         }
-
-        let (clear_source, clear_target) =
-            need_clear_region_data_on_merge(&source.range.outer_start, &self.range.outer_start);
 
         // Include the max_ts and source files in the parent for future initial flush.
         self.max_ts = std::cmp::max(self.max_ts, source.max_ts);
@@ -1976,6 +2028,12 @@ impl ShardMeta {
             self.range.outer_end = source.range.outer_end.clone();
         } else {
             self.range.outer_start = source.range.outer_start.clone();
+        }
+        if full_range_merge {
+            self.range = ShardRange::from_bytes(
+                self.range.outer_start.clone(),
+                self.range.outer_end.clone(),
+            );
         }
         self.ver = max(self.ver, source.ver) + 1;
         let source_mem_tbl_version = source.base_version + source.seq;
@@ -2645,6 +2703,7 @@ mod tests {
         sync::Arc,
     };
 
+    use api_version::ApiV2;
     use kvenginepb::fts::FullTextIndexFieldDef;
     use tidb_query_datatype::codec::table::encode_row_key;
 
@@ -2723,6 +2782,33 @@ mod tests {
         )
         .unwrap()
         .unwrap()
+    }
+
+    #[test]
+    fn test_prepared_merge_intent_survives_flush_and_snapshot_until_rollback() {
+        let mut cs = new_change_set(1, 1);
+        cs.mut_snapshot()
+            .set_outer_end(GLOBAL_SHARD_END_KEY.to_vec());
+        let mut meta = ShardMeta::new(1, &cs);
+        assert!(!meta.full_range_merge);
+        meta.prepare_merge(10);
+        meta.full_range_merge = true;
+        assert!(!meta.parent.as_ref().unwrap().full_range_merge);
+
+        let persisted = meta.to_change_set();
+        let mut recovered = ShardMeta::new(1, &persisted);
+        assert!(recovered.full_range_merge);
+        let mut flush = new_change_set(1, recovered.ver);
+        flush.sequence = 11;
+        let mut snapshot = persisted.get_snapshot().clone();
+        snapshot.full_range_merge = false;
+        flush.set_initial_flush(snapshot);
+        recovered.apply_initial_flush(&flush);
+        assert!(recovered.initial_flushed());
+        assert!(recovered.to_change_set().get_snapshot().full_range_merge);
+
+        recovered.rollback_merge(12);
+        assert!(!recovered.to_change_set().get_snapshot().full_range_merge);
     }
 
     #[test]

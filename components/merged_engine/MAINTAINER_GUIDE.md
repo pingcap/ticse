@@ -137,6 +137,9 @@
 - `prepare_merge` and `commit_merge` entries are rewritten with single-peer
   region meta.
 - `commit_merge` is postponed until the source region's merge state is ready.
+  Target-side rejection fences (empty source metadata and catch-up entries)
+  advance only the target epoch; they have no source dependency and must not
+  destroy the source or remove its pending merge state.
 - When replaying a parent split, rfstore preprocess may detect that a child
   peer already has newer local metadata. In that case it records the child
   shard ID in `PendingSplit`, and kvengine replay skips materializing that

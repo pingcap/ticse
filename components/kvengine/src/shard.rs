@@ -3470,16 +3470,23 @@ impl Shard {
         self.get_estimated_size() == 0
     }
 
-    /// Whether a range spanning one or more whole transactional keyspaces has
-    /// no row data. Callers must also fence pending Raft application before
-    /// clearing metadata.
-    pub fn is_empty_whole_keyspace_range(&self) -> bool {
-        if !api_version::api_v2::is_one_or_multi_whole_keyspace_range(
-            &self.outer_start,
-            &self.outer_end,
-        ) {
+    /// Whether row data can be discarded by a newly admitted full-range merge.
+    /// Deletion of the start keyspace cannot cover a range spanning keyspaces.
+    pub fn is_empty_for_full_range_merge(&self) -> bool {
+        if self.has_txn_file_locks() {
             return false;
         }
+        let range = (self.outer_start.as_ref(), self.outer_end.as_ref());
+        self.has_no_physical_rows()
+            || (ApiV2::is_belongs_to_same_keyspace(range, range)
+                && self
+                    .get_del_prefixes()
+                    .cover_full_keyspace(ApiV2::get_keyspace_prefix(range.0).unwrap_or_default()))
+    }
+
+    /// Whether all row structures are physically empty. Callers clearing data
+    /// on merge must also fence unapplied writes and in-memory locks.
+    fn has_no_physical_rows(&self) -> bool {
         let data = self.get_data();
         data.mem_tbls.iter().all(|table| table.is_empty())
             && data.l0_tbls.is_empty()
@@ -3489,6 +3496,16 @@ impl Shard {
                 .all(|cf| cf.levels.iter().all(|level| level.tables.is_empty()))
             && data.unloaded_tbls.is_empty()
             && !data.has_txn_file_locks()
+    }
+
+    /// Whether a range spanning one or more whole transactional keyspaces has
+    /// no row data. Callers must also fence pending Raft application before
+    /// clearing metadata.
+    pub fn is_empty_whole_keyspace_range(&self) -> bool {
+        api_version::api_v2::is_one_or_multi_whole_keyspace_range(
+            &self.outer_start,
+            &self.outer_end,
+        ) && self.has_no_physical_rows()
     }
 
     pub(crate) fn clear_finished_txn_file_refs(&self, version: SnapVersion) {
