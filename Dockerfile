@@ -105,7 +105,7 @@ ENV TIKV_BUILD_GIT_BRANCH=${GIT_BRANCH}
 RUN --mount=type=cache,target=/root/.cargo/registry \
   --mount=type=cache,target=/root/.cargo/git \
   --mount=type=cache,target=/tikv/target,sharing=locked \
-  make release \
+  ENABLE_FEATURES="cloud_server/failpoints" FAIL_POINT=1 make release \
   && cp /tikv/target/release/tikv-server /tikv-server \
   && cp /tikv/target/release/cse-ctl /cse-ctl \
   && cp /tikv/target/release/tikv-worker /tikv-worker
