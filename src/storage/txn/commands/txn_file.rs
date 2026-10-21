@@ -511,7 +511,7 @@ impl TxnFileCommand {
                     conflict_commit_ts: conflict_um.commit_ts.into(),
                     key,
                     primary: lock_prefix.primary.clone(),
-                    reason: Default::default(),
+                    reason: WriteConflictReason::Optimistic,
                 }
                 .into());
             }
