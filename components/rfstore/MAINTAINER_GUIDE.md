@@ -290,8 +290,16 @@ Apply batching.
 - `ApplyFuture` uses explicit yielding to avoid a single region monopolizing apply threads.
 
 IO batching.
-- `IoWorker` merges multiple write batches into one persist call.
+- `IoWorker` merges multiple persistence units into one persist call.
 - This reduces fsync frequency and write amplification.
+- With `io_worker_keyspace_fairness`, `persist_states` splits ordinary work
+  into per-peer `PersistUnit`s and the IO worker selects the smallest
+  keyspace virtual time. Selection immediately charges the full estimated
+  encoded byte size, subject to a small minimum cost.
+- Per-keyspace FIFO order is retained. A finite physical batch bounds how much
+  already-selected work can run ahead of a newly arriving keyspace.
+- Split, commit-merge, dependent-removal, and unknown-keyspace work remain
+  barriers. Work before a barrier drains first, and no work after it can pass.
 
 Backpressure points.
 - Peer and store channels are bounded by `channel_capacity` or worker specific limits.
@@ -472,11 +480,21 @@ Persistence is split between the raft loop and the IO worker.
 
 In raft thread persistence.
 - `RaftContext` collects `raft_wb` and `persist_readies` per batch.
-- `persist_states` applies the write batch to rfengine and sends an `IoTask`.
-- `IoTask` contains persisted readies and merged write batches.
+- `persist_states` applies the write batch to rfengine and sends one or more
+  `PersistUnit`s. A unit owns the write batch fragment, persisted readies,
+  trackers, post-persist dependency work, and a shared pressure ticket.
+- Cross-peer atomic state changes remain one barrier unit.
+- Internal IO feedback registers an envelope after preparation, before channel
+  send. Split units share its lifetime through the final completion; reception
+  is deduplicated, selection removes queued bytes, and each physical persist
+  contributes exactly one size/latency sample. This observer never gates
+  committed work and does not depend on diagnostic keyspace labels.
 
 IO worker flow.
-- `IoWorker` receives `IoTask` and merges write batches.
+- `IoWorker` receives persistence units and merges selected write batches.
+- The default path is FIFO. The optional keyspace-fair path uses byte-based
+  virtual time; idle keyspaces rejoin with bounded credit while oversized
+  units retain their full debt.
 - It persists a combined batch via `rfengine::RfEngine::persist`.
 - It sends raft messages after persistence to avoid sending unpersisted logs.
 - It returns `PeerMsg::Persisted` to the raft worker for each ready.
@@ -488,6 +506,22 @@ Why persistence is split.
 - The `Persisted` callback synchronizes raft state transitions.
 
 ## Apply pipeline (applier and apply pool)
+
+Adaptive foreground admission observes, but never gates, committed engine work.
+Each original raft batch owns a `write_pressure.wal` ticket from enqueue until
+all of its persistence units finish. Units share the ticket through clones.
+Immediately before its existing intentional batching sleep, the single IO worker
+records the planned sleep interval in the same tracker. WAL pressure age excludes
+overlap with at most that one interval; older-cycle backlog and oversleep still
+count. Record actual sleeps, not configuration changes, and do not change the
+persist/notification/sleep ordering. Raw ticket lifetimes remain unchanged.
+`MsgApply` owns an apply ticket from the producer until the entire committed batch
+finishes; replication batches are observed too. Splitting clones the ticket,
+and pausing retains/transfers it. Dropping the first completed prefix must not
+hide a stalled suffix. Keep the original timestamp across pauses and splits so
+pressure remains visible without completions. Only the scheduler consumes these
+observations to throttle new foreground writes; apply and WAL must drain.
+
 Apply is the state machine execution path for committed entries.
 It runs on an async apply pool to avoid blocking the raft loop.
 
@@ -1250,6 +1284,16 @@ Why some defaults differ from upstream raftstore.
 
 ## Metrics and slow log signals
 rfstore uses metrics to capture performance and health.
+
+Opt-in foreground write diagnostics retain an independent physical-write
+observer in `TimeTracker`, including after pipelined RPC completion. Preserve the
+observer when cloning IO trackers; collect it before committed entries move
+callbacks from the proposal queue. Collect diagnostic trackers even when legacy
+waterfall metrics are disabled. Main-channel dequeue, peer handling, IO
+queue/persist and apply events are one-shot, so idle forwarding and split apply
+batches do not reset timestamps or duplicate samples. Shared persist latency is
+recorded as each request's experienced delay, not attributed physical IO work.
+See [the metric contract](../../doc/features/write-path-metrics.md).
 
 Key rfstore specific metrics.
 - `tikv_server_is_busy_total{type}` counts busy responses constructed for clients through

@@ -1050,6 +1050,114 @@ Cross-component error signals:
   `tikv_server_is_busy_total{type}`; subsystem counters remain diagnostic
   detail rather than complete response totals.
 
+Opt-in foreground write-path diagnostics:
+- `storage.write-path-metrics-keyspaces` enables a startup allowlist (maximum 16)
+  independently of write admission and legacy waterfall metrics. The tracker
+  module owns per-keyspace/type stage histograms and physical-write lifetimes;
+  scheduler polls record runnable wait and synchronous CPU time separately.
+- cloud_server/rfstore retain diagnostic handles after pipelined RPC completion.
+  Stage visits overlap and have different sample populations; P99s are not
+  additive. See [the metric contract](doc/features/write-path-metrics.md).
+
+Experimental foreground scheduler fairness:
+- `storage.scheduler-keyspace-fairness` is startup-only, disabled by default,
+  and requires the separated YATP scheduler. It reuses the read pool's generic
+  fair queue and poll recorder with an independent ledger and no read CPU gate.
+- Preserve keyspace/priority/task metadata at every spawn. Charge every poll
+  independently of the diagnostic allowlist and RPC lifetime. High-priority
+  internal work must remain accepted; its priority applies within a keyspace.
+- Lock/prewrite/commit batch checkpoints require asynchronous execution even
+  for local snapshots. They run between completed keys, outside short-lived
+  lock guards. A zero write-pool time slice disables the cooperative context
+  for queue-only comparisons; it does not change read-pool slice semantics.
+- See [the execution and rollout contract](doc/features/scheduler-keyspace-fairness.md).
+
+Experimental foreground write-admission calibration:
+- With `dynamic-ceiling`, the controller owns one finite Store cost rate `R`.
+  Raft IO, apply, and Store LSM submit evidence to one action arbiter; the
+  same physical WAL work cannot independently reduce two budgets. Equal
+  active-keyspace guarantees consume `min(N * G, R)` and the remaining rate is
+  shared elastically under virtual service. Debt-only idle keyspaces retain
+  accounting but do not occupy the active partition. A briefly idle keyspace
+  retains earned private credit during the partition's idle grace, protected
+  from elastic spending in the Store bucket too. Reactivation never seeds
+  credit; grace expiry and reduced capacity discard excess positive credit.
+  Idle elastic credit is not retained, and negative balances survive idle.
+- With dynamic admission and Store enforcement enabled, one-second allocation
+  observations regulate the same `R` before the independent Store memory guard
+  closes new grants. Permits record Store ownership: only owned requests bypass
+  the downstream Store byte bucket, including across mode changes. Region control
+  is unchanged; Off/DryRun prepare and retain the legacy curve. Allocation charges
+  include retired reader-held memtables but exclude unapplied work and RSS.
+  Actual-grant anchors apply only to elastic capacity, never unused private
+  guarantees; proportional guarantee cuts require renewed headroom evidence.
+  After fast memory regulation, recovery demand counts the union of runnable
+  private/elastic credit waits: alternating queue heads must not look idle.
+  This alternative demand gate retains all memory and IO health checks.
+  Hysteresis and conservative headroom are not an absolute memory bound.
+- Ordinary grants consume a Store-wide positive-credit bucket as well as their
+  private or elastic ledger. Only elastic ledgers can borrow within the debt
+  window; a legal command beyond the current envelope uses a single-flight
+  Store probe when health and outstanding-work checks permit. A probe never
+  borrows private credit. Mode changes discard positive credit but preserve
+  executed debt, in-flight ownership, and the current `R`.
+- An upward `R` probe with no active cut or an IO-only cut can tolerate bounded
+  small physical queue oscillations after old work retires, but still requires
+  fresh low Raft IO latency and sustained budget-blocked demand. Pressure cuts
+  and LSM/apply or mixed-cause recovery keep the stricter queue-growth check.
+  Reopening a stalled elastic lane restores only the existing `R` partition:
+  retire the stall-entry admission/physical watermarks and confirm a short,
+  bounded-backlog recovery window, then complete one metered restart probe
+  and fresh physical-IO confirmation. Closed-lane observations never earn an
+  upward rate probe; restarting neither seeds credit nor forgives debt.
+- `storage.write-admission.key-cost` and `request-cost` are online configurable
+  **only for calibration tests**, with measured candidate defaults 588 and 26773.
+  One scheduler command costs `bytes + key_cost * keys + request_cost`; these
+  are byte-equivalent weights, not physical IO or throughput limits. Full Auto
+  validation remains pending. Change mode to off/dryrun separately, drain Auto
+  queues/permits, and wait for token debt to settle before updating costs. The
+  drain guard runs under the submission lock before changing any admission
+  setting. A successful change resets old cost history, fairness and budget,
+  with zero tokens; old reservations cannot refund into the new model. Identical
+  values are a no-op. Raw B/K/N and cumulative metrics are not reset: pause test
+  traffic and use new measurement windows rather than rates spanning a change.
+- `storage.write-admission.enable-detailed-diagnostics` is online configurable
+  and defaults to `false`, independently of `mode`. It gates per-keyspace B/K/N,
+  raw source gauges/histograms, sample counts/intervals, and pressure/budget logs.
+  Pressure collection and controller behavior are unchanged; basic mode/state,
+  budget, resource, effective-pressure, outcome and wait metrics remain enabled.
+  The `resources{kind="detailed_diagnostics"}` gauge reports the switch. Detailed
+  series retained after disabling are not fresh observations; counters are not
+  reset. Each request snapshots the switch at submission, so measured queued or
+  in-flight requests finish admission/cancellation accounting after disabling.
+  Wait for this cohort to drain when comparing enabled/disabled runs. Disabled
+  gaps do not enter sample-interval histograms, and old LSM epochs are not counted
+  twice after re-enabling. Calibration explicitly enables diagnostics; release
+  acceptance also verifies the default-off setting and instrumentation overhead.
+- `tikv_storage_write_admission_work_total` records independent bytes, explicit
+  key/mutation operations, and scheduler commands after TxnFile conversion and
+  before latches. Its dryrun, offered, admitted, and canceled-before-start
+  stages are distinct: a grant is not a completed write. Ordinary and TxnFile
+  commands have separate path labels. Off and existing bypass paths are not
+  measured. Labels retain only the first 128 keyspaces in a process lifetime;
+  later keyspaces accumulate in `overflow`, including under tenant churn.
+- The raw WAL/apply source value is the maximum of the oldest outstanding batch
+  age and the completed-batch peak since the previous observation, in seconds.
+  Pending batch counts are separate. LSM uses the collector's occupancy ratio
+  and original generation/time; diagnostics must never sample the fast tracker
+  a second time or refresh old LSM evidence. Unavailable raw values are NaN,
+  not healthy zeros; the effective pressure state accounts for staleness.
+- WAL `source{domain="wal",kind="pressure_peak_seconds"}` and the corresponding
+  log field separately expose age after subtracting overlap with the most recent
+  actual IO batching pause. Raw `value`/histograms and busy ratio keep their
+  original semantics. Only one bounded pause is excluded, so multi-cycle backlog
+  and time beyond its deadline remain pressure; Apply gets no such exclusion.
+- Source histograms count each new epoch once. Sample-interval histograms and
+  pressure/budget transition logs complement slow monitoring scrapes for
+  calibration. The recent cost rate is the actual controller entry baseline,
+  not a configured store capacity. Instrumentation does not establish that the
+  provisional cost coefficients or pressure thresholds have been calibrated.
+
 Key kvengine signals:
 - Flush and compaction queue sizes indicate background IO backpressure.
 - Columnar and vector pipeline metrics indicate analytics pressure.

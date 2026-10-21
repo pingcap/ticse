@@ -347,6 +347,11 @@ impl super::Engine {
     pub fn collect_store_usage_stats(&self) -> StoreUsageStats {
         let mut store_stats = StoreUsageStats::default();
         let max_mem_table_size = self.opts.max_mem_table_size;
+        let mut lsm_ratio = 0.0_f64;
+        let mem_limit = self.opts.flow_control.soft_region_mem_limit;
+        let l0_limit = self.opts.flow_control.soft_region_l0table_size_limit;
+        let store_limit = self.store_limiter.soft_resource_limit();
+        let supported = mem_limit > 0 && l0_limit > 0 && store_limit > 0;
         let region_huge_mem_table_bytes =
             (max_mem_table_size > 0).then(|| ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM.local());
         let region_huge_l0_table_bytes =
@@ -369,6 +374,11 @@ impl super::Engine {
                 .sum::<u64>();
             let cached_stats = shard.store_usage_stats.read().unwrap().clone();
 
+            if supported {
+                lsm_ratio = lsm_ratio
+                    .max(mem_table_memory_usage as f64 / mem_limit as f64)
+                    .max(cached_stats.l0_table_size as f64 / l0_limit as f64);
+            }
             store_stats.mem_tables_size += mem_table_size;
             store_stats.mem_tables_memory_usage += mem_table_memory_usage;
             store_stats.row_size += cached_stats.row_size;
@@ -426,6 +436,15 @@ impl super::Engine {
         if let Some(region_huge_l0_table_bytes) = region_huge_l0_table_bytes {
             region_huge_l0_table_bytes.flush();
         }
+        if supported {
+            lsm_ratio =
+                lsm_ratio.max(store_stats.mem_tables_memory_usage as f64 / store_limit as f64);
+        }
+        self.write_pressure.record_lsm_with_store(
+            supported.then_some(lsm_ratio),
+            (store_limit > 0)
+                .then(|| store_stats.mem_tables_memory_usage as f64 / store_limit as f64),
+        );
         let obsolete = &store_stats.obsolete_file_buckets;
         for (i, &label) in SIZE_BUCKETS.iter().enumerate() {
             ENGINE_FILE_GC_OBSOLETE_SIZE

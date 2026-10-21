@@ -660,7 +660,26 @@ impl<'a> PeerMsgHandler<'a> {
                             })
                         });
                     }
+                    let write_path = cmd
+                        .callback
+                        .write_trackers()
+                        .first()
+                        .and_then(|tracker| tracker.write_path.as_ref());
+                    let propose_timer = if let Some(attempt) = write_path {
+                        attempt.mark(
+                            tracker::write_path::WriteEvent::HandleStarted,
+                            std::time::Instant::now(),
+                        );
+                        tracker::write_path::WritePathMetrics::cpu_timer(
+                            Some(&attempt.metrics),
+                            tracker::write_path::Stage::ProposeWall,
+                            tracker::write_path::Stage::ProposeCpu,
+                        )
+                    } else {
+                        None
+                    };
                     self.propose_raft_command(cmd.request, cmd.callback, None);
+                    drop(propose_timer);
                 }
                 PeerMsg::Tick => self.on_tick(),
                 PeerMsg::ColdRegionTick(sweep_id) => self.on_cold_region_tick(sweep_id),

@@ -17,6 +17,7 @@ mod store;
 mod async_batch_resolve_lock;
 #[cfg(feature = "debug-trace-txn-tasks")]
 pub mod debug;
+pub(super) mod write_admission;
 
 use std::{error::Error as StdError, io::Error as IoError};
 

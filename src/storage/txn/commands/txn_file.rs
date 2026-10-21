@@ -127,6 +127,17 @@ pub struct TxnFileCommand {
 }
 
 impl TxnFileCommand {
+    /// Metadata retained while admission waits. File contents and the shared
+    /// block cache are covered by engine memory controls, not file byte size.
+    pub fn admission_snapshot_memory(&self) -> usize {
+        self.txn_file_snapshot.as_ref().map_or(0, |snapshot| {
+            snapshot
+                .txn_file
+                .retained_metadata_size()
+                .saturating_add((snapshot.txn_file_ref.compute_size() as usize).saturating_mul(3))
+        })
+    }
+
     ///   Return a  `TypedCommand`  that encapsulates the result of executing
     /// this command.
     fn new(
@@ -1858,6 +1869,33 @@ mod tests {
         let missing = TxnFileCommand::build_txn_file_snapshot(&snap, 42);
 
         assert!(missing.is_none());
+    }
+
+    #[test]
+    fn test_write_admission_txn_file_uses_transformed_bytes_and_explicit_keys() {
+        let (engine, _tx) = new_test_engine();
+        let primary = engine.key_builder().i_to_outer_key(10);
+        let prefix = make_test_lock_prefix(primary.clone(), 42, 43);
+        let file = build_test_txn_file(
+            &engine,
+            42,
+            &[(10, 200)],
+            prefix,
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        let file_size = file.size();
+        let metadata_size = file.retained_metadata_size();
+        let mut command = new_test_txn_file_command(file);
+        command.inner_cmd = Some(Box::new(
+            Prewrite::with_defaults(vec![], primary, TimeStamp::new(42)).into(),
+        ));
+        let command = Command::TxnFile(command);
+        let (keys, memory) = command.admission_size().unwrap();
+        assert_eq!(keys, 0); // no fabricated SQL row count or file scan
+        assert!(command.write_bytes() > file_size);
+        assert!(memory > metadata_size);
+        assert!(file_size > 0);
     }
 
     #[test]

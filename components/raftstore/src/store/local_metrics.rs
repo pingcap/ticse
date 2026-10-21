@@ -207,10 +207,12 @@ impl StoreWriteMetrics {
 
 /// Tracker for the durations of a raftstore request.
 /// If a global tracker is not available, it will fallback to an Instant.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct TimeTracker {
     token: TrackerToken,
     start: std::time::Instant,
+    /// Optional diagnostic state shared by the callback and IO copies.
+    pub write_path: Option<Arc<tracker::write_path::WriteAttempt>>,
 }
 
 impl Default for TimeTracker {
@@ -218,7 +220,13 @@ impl Default for TimeTracker {
     fn default() -> Self {
         let token = tracker::get_tls_tracker_token();
         let start = std::time::Instant::now();
-        let tracker = TimeTracker { token, start };
+        let write_path = tracker::write_path::from_tracker(token)
+            .map(|metrics| Arc::new(tracker::write_path::WriteAttempt::new(metrics)));
+        let tracker = TimeTracker {
+            token,
+            start,
+            write_path,
+        };
         if token == INVALID_TRACKER_TOKEN {
             return tracker;
         }

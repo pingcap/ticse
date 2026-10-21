@@ -24,6 +24,7 @@
 //! which is transparent to the scheduler.
 
 use std::{
+    convert::TryFrom,
     future::Future,
     marker::PhantomData,
     mem,
@@ -40,7 +41,7 @@ use concurrency_manager::{ConcurrencyManager, KeyHandleGuard, TrackedBackupTs};
 use crossbeam::{atomic::AtomicCell, utils::CachePadded};
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use futures::{StreamExt, compat::Future01CompatExt};
-use kvengine::ToEncryptionState;
+use kvengine::{ToEncryptionState, metrics::fmt_u32_metric_label};
 use kvproto::{
     deadlock::WaitForEntry,
     kvrpcpb::{self, CommandPri, Context, DiskFullOpt, ExtraOp},
@@ -112,6 +113,11 @@ use crate::{
             region_latch::{GlobalLatches, WakeupTask},
             sched_pool::{SchedPool, tls_collect_query, tls_collect_scan_details},
             txn_status_cache::TxnStatusCache,
+            write_admission::{
+                self, Action as AdmissionAction, Admission, CostModel, Mode as AdmissionMode,
+                Permit, Rejection, Sampler, TenantCeilingPolicy, Work as AdmissionWork,
+                controller::{Limits as AdmissionLimits, SAMPLE_INTERVAL},
+            },
         },
         types::StorageCallback,
     },
@@ -124,6 +130,28 @@ const PER_KEYSPACE_PENDING_WRITE_RATIO_DENOMINATOR: usize = 10;
 // The default limit is set to be very large. Then, requests without
 // `max_exectuion_duration` will not be aborted unexpectedly.
 pub const DEFAULT_EXECUTION_DURATION_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn record_scheduler_write_bytes_by_keyspace(keyspace_id: u32, write_size: usize) {
+    if write_size == 0 {
+        return;
+    }
+    let mut buf = [0u8; 10];
+    let keyspace = fmt_u32_metric_label(keyspace_id, &mut buf);
+    SCHED_WRITE_BYTES_BY_KEYSPACE
+        .with_label_values(&[keyspace])
+        .inc_by(write_size as u64);
+}
+
+fn observe_scheduler_throttle_by_keyspace(keyspace_id: u32, limiter: &'static str, seconds: f64) {
+    if limiter.is_empty() {
+        return;
+    }
+    let mut buf = [0u8; 10];
+    let keyspace = fmt_u32_metric_label(keyspace_id, &mut buf);
+    SCHED_THROTTLE_TIME_BY_KEYSPACE
+        .with_label_values(&[keyspace, limiter])
+        .observe(seconds);
+}
 
 fn per_keyspace_pending_write_threshold(global_threshold: usize) -> usize {
     if global_threshold == 0 {
@@ -158,7 +186,9 @@ impl SchedulerPool {
     {
         match self {
             SchedulerPool::Merged(handle) => handle.spawn(future, priority, keyspace_id, cid),
-            SchedulerPool::Separated(pool) => pool.spawn(future).map_err(ReadPoolError::from),
+            SchedulerPool::Separated(pool) => pool
+                .spawn(future, priority, keyspace_id, cid)
+                .map_err(ReadPoolError::from),
         }
     }
 
@@ -167,7 +197,9 @@ impl SchedulerPool {
             SchedulerPool::Separated(SchedPool::Tokio { handle, .. }) => {
                 handle.scale_pool_size(new_size)
             }
-            SchedulerPool::Separated(SchedPool::Yatp { pool }) => pool.scale_pool_size(new_size),
+            SchedulerPool::Separated(SchedPool::Yatp { pool, .. }) => {
+                pool.scale_pool_size(new_size)
+            }
             SchedulerPool::Merged(_) => {
                 warn!("cannot scale merged scheduler pool size, ignored.");
             }
@@ -179,6 +211,7 @@ impl SchedulerPool {
 pub(super) struct Task {
     pub(super) cid: u64,
     pub(super) tracker: TrackerToken,
+    pub(super) write_path: Option<Arc<tracker::write_path::WritePathMetrics>>,
     pub(super) trace_ctx: TraceContext,
     pub(super) cmd: Command,
     pub(super) extra_op: ExtraOp,
@@ -195,6 +228,7 @@ impl Task {
         Task {
             cid,
             tracker,
+            write_path: tracker::write_path::from_tracker(tracker),
             trace_ctx,
             cmd,
             extra_op: ExtraOp::Noop,
@@ -230,6 +264,7 @@ impl Drop for CmdTimer {
 // It stores context of a task.
 struct TaskContext {
     task: Option<Task>,
+    admission_permit: Option<Permit<PendingCommand>>,
 
     lock: Lock,
     cb: Option<SchedulerTaskCallback>,
@@ -255,8 +290,8 @@ impl TaskContext {
         prepared_latches: Option<Lock>,
     ) -> TaskContext {
         let tag = task.cmd.tag();
-        let keyspace_id = task.cmd.ctx().get_keyspace_id();
         let lock = prepared_latches.unwrap_or_else(|| task.cmd.gen_lock());
+        let keyspace_id = lock.keyspace_id;
         task.cmd.ctx_mut().set_keyspace_id(lock.keyspace_id); // keyspace_id may be fixed in `Lock::new`.
 
         // The initial locks should be either all acquired or all not acquired.
@@ -273,6 +308,7 @@ impl TaskContext {
 
         TaskContext {
             task: Some(task),
+            admission_permit: None,
             lock,
             cb: Some(cb),
             pr: None,
@@ -290,6 +326,12 @@ impl TaskContext {
     }
 
     fn on_schedule(&mut self) {
+        if let Some(metrics) = self.task.as_ref().and_then(|task| task.write_path.as_ref()) {
+            metrics.observe(
+                tracker::write_path::Stage::Latch,
+                self.latch_timer.saturating_elapsed(),
+            );
+        }
         SCHED_LATCH_HISTOGRAM_VEC
             .get(self.tag)
             .observe(self.latch_timer.saturating_elapsed_secs());
@@ -340,6 +382,70 @@ impl SchedulerTaskCallback {
     }
 }
 
+/// A queued request owns no scheduler/latch reservation. Its callback remains
+/// owned here until admission or a terminal rejection, including shutdown.
+struct PendingCommand {
+    task: Option<(Task, SchedulerTaskCallback, Lock)>,
+    queued_at: std::time::Instant,
+}
+
+impl PendingCommand {
+    fn record_admission(
+        &self,
+        outcome: &str,
+        diagnostic: Option<(tracker::write_path::Stage, tracker::write_path::Event)>,
+    ) {
+        let waited = self.queued_at.elapsed();
+        write_admission::outcome(outcome, waited);
+        if let Some((stage, event)) = diagnostic {
+            if let Some(metrics) = self
+                .task
+                .as_ref()
+                .and_then(|(task, ..)| task.write_path.as_ref())
+            {
+                metrics.observe(stage, waited);
+                metrics.event(event);
+            }
+        }
+    }
+
+    fn reject(mut self, reason: Rejection) {
+        let outcome = match reason {
+            Rejection::Deadline => "deadline",
+            Rejection::Memory => "memory",
+            Rejection::ModeChange => "mode_change",
+            Rejection::Closed => "closed",
+            Rejection::Cost => "command_cost",
+        };
+        self.record_admission(
+            outcome,
+            Some((
+                tracker::write_path::Stage::AdmissionRejectWait,
+                tracker::write_path::Event::AdmissionRejected,
+            )),
+        );
+        if let Some((_, callback, _)) = self.task.take() {
+            let err = match reason {
+                Rejection::Deadline => StorageErrorInner::DeadlineExceeded,
+                Rejection::Cost => StorageErrorInner::Other(
+                    "write command exceeds the configured admission cost/burst/debt envelope; split the command or increase the policy bound".into()),
+                _ => StorageErrorInner::SchedTooBusy,
+            };
+            callback.execute(ProcessResult::Failed { err: err.into() });
+        }
+    }
+}
+
+impl Drop for PendingCommand {
+    fn drop(&mut self) {
+        if let Some((_, callback, _)) = self.task.take() {
+            callback.execute(ProcessResult::Failed {
+                err: StorageErrorInner::SchedTooBusy.into(),
+            });
+        }
+    }
+}
+
 enum TooBusyReason {
     Global,
     Keyspace,
@@ -357,6 +463,8 @@ struct SchedulerInner<L: LockManager> {
     latches: GlobalLatches,
 
     engine: Option<kvengine::Engine>,
+    write_admission: Arc<Admission<PendingCommand>>,
+    write_admission_max_wait: Duration,
 
     sched_pending_write_threshold: usize,
     sched_pending_write_threshold_per_keyspace: usize,
@@ -674,6 +782,36 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             task_slots,
             latches: GlobalLatches::new(config.scheduler_concurrency),
             engine: engine.get_kvengine(),
+            write_admission: Admission::new_with_io(
+                AdmissionLimits {
+                    pending_bytes: sched_pending_write_threshold / 2,
+                    tenant_pending_bytes: sched_pending_write_threshold_per_keyspace / 2,
+                    inflight_bytes: sched_pending_write_threshold / 2,
+                    inflight_count: config
+                        .write_admission
+                        .store_inflight_command_limit(config.scheduler_worker_pool_size)
+                        .expect("validated write admission command limit"),
+                },
+                AdmissionMode::try_from(config.write_admission.mode.as_str()).unwrap(),
+                config.write_admission.enable_detailed_diagnostics,
+                CostModel {
+                    key_cost: config.write_admission.key_cost,
+                    request_cost: config.write_admission.request_cost,
+                },
+                &config
+                    .write_admission
+                    .tenant_ceilings
+                    .iter()
+                    .map(|policy| TenantCeilingPolicy {
+                        tenant: policy.keyspace_id,
+                        cost_per_sec: policy.cost_per_sec,
+                        burst: policy.burst.0,
+                    })
+                    .collect::<Vec<_>>(),
+                config.write_admission.dynamic_ceiling.runtime(),
+                &config.write_path_metrics_keyspaces,
+            ),
+            write_admission_max_wait: config.write_admission.max_wait.0,
             running_write_bytes: AtomicUsize::new(0).into(),
             running_write_bytes_by_keyspace: PapayaHashMap::new(),
             sched_pending_write_threshold,
@@ -711,7 +849,14 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             inner,
             _engine: PhantomData,
         };
+        if let Some(engine) = scheduler.inner.engine.as_ref() {
+            scheduler
+                .inner
+                .write_admission
+                .observe_store_memory(engine.store_memory_sample());
+        }
         scheduler.spawn_async_batch_resolve_loop(batch_resolve_worker);
+        scheduler.spawn_write_admission_loop();
         scheduler
     }
 
@@ -912,15 +1057,87 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             self.build_and_schedule_txn_file_cmd(tag, cid, cmd, callback, prepared_latches);
             return;
         }
-        let ts = cmd.ts().into_inner();
+        let mut task = Task::new(cid, tracker, get_tls_trace_ctx(), cmd);
+        // Resumed commands can already own latches. Keep their existing bypass;
+        // newly materialized write phases reach this hook with no owned latches.
+        if prepared_latches.is_none()
+            && task.cmd.need_flow_control()
+            && !self.inner.write_admission.is_off()
+        {
+            if let Some((keys, memory)) = task.cmd.admission_size() {
+                let now = std::time::Instant::now();
+                // Generate hashes only once, without acquiring any latch. This
+                // also gives dryrun the same corrected keyspace ID as Auto.
+                let lock = task.cmd.gen_lock();
+                task.cmd.ctx_mut().set_keyspace_id(lock.keyspace_id);
+                let work = AdmissionWork {
+                    tenant: lock.keyspace_id,
+                    bytes: task.cmd.write_bytes(),
+                    keys,
+                    txn_file: matches!(&task.cmd, Command::TxnFile(_)),
+                    command: tag,
+                };
+                if self.inner.write_admission.detailed_diagnostics_enabled() {
+                    if let Some(metrics) = &task.write_path {
+                        metrics
+                            .observe(tracker::write_path::Stage::AdmissionPrepare, now.elapsed());
+                    }
+                }
+                if self.inner.write_admission.observe_if_unenforced(work) {
+                    self.schedule_task(task, callback, Some(lock), None);
+                    return;
+                }
+                // Cost is checked under the admission lock in submit, using
+                // the same configuration snapshot as the queue insertion.
+                let Ok(remaining) = task.cmd.deadline().check() else {
+                    callback.execute(ProcessResult::Failed {
+                        err: StorageErrorInner::DeadlineExceeded.into(),
+                    });
+                    return;
+                };
+                let memory = memory
+                    .saturating_add(std::mem::size_of::<PendingCommand>())
+                    .saturating_add(
+                        lock.required_hashes
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<u64>()),
+                    );
+                let deadline = now + remaining.min(self.inner.write_admission_max_wait);
+                let payload = PendingCommand {
+                    task: Some((task, callback, lock)),
+                    queued_at: now,
+                };
+                if let Some(action) = self
+                    .inner
+                    .write_admission
+                    .submit(work, memory, deadline, payload)
+                {
+                    self.dispatch_admission(action);
+                }
+                return;
+            }
+        }
+        self.schedule_task(task, callback, prepared_latches, None);
+    }
+
+    fn schedule_task(
+        &self,
+        task: Task,
+        callback: SchedulerTaskCallback,
+        prepared_latches: Option<Lock>,
+        permit: Option<Permit<PendingCommand>>,
+    ) {
+        let cid = task.cid;
+        let tag = task.cmd.tag();
+        let region_id = task.cmd.ctx().get_region_id();
+        let ts = task.cmd.ts().into_inner();
         let mut task_slot = self.inner.get_task_slot(cid);
-        let trace_id = get_tls_trace_ctx();
         let tctx = task_slot.entry(cid).or_insert_with(|| {
-            self.inner.new_task_context(
-                Task::new(cid, tracker, trace_id, cmd),
-                callback,
-                prepared_latches,
-            )
+            let mut tctx = self
+                .inner
+                .new_task_context(task, callback, prepared_latches);
+            tctx.admission_permit = permit;
+            tctx
         });
         tctx.lock.set_region_id_start_ts(region_id, ts);
 
@@ -1114,68 +1331,75 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let keyspace_id = task.cmd.ctx().get_keyspace_id();
         let cid = task.cid;
         let tag = task.cmd.tag();
-        self.try_spawn(TrackedFuture::new(
-            async move {
-                fail_point!("scheduler_start_execute");
-                if sched.check_task_deadline_exceeded(&task) {
-                    return;
-                }
+        let write_path = task.write_path.clone();
+        let future = TrackedFuture::new(async move {
+            fail_point!("scheduler_start_execute");
+            if sched.check_task_deadline_exceeded(&task) {
+                return;
+            }
 
-                SCHED_STAGE_COUNTER_VEC.get(tag).snapshot.inc();
+            SCHED_STAGE_COUNTER_VEC.get(tag).snapshot.inc();
 
-                if !task.cmd.readonly() {
-                    // TiDB may incorrectly set `replica_read` to true when retrying even for
-                    // write commands. So we fix the flags here.
-                    // See https://github.com/tidbcloud/cloud-storage-engine/issues/1211.
-                    let ctx = task.cmd.ctx_mut();
-                    ctx.set_replica_read(false);
-                    ctx.set_stale_read(false);
-                }
+            if !task.cmd.readonly() {
+                // TiDB may incorrectly set `replica_read` to true when retrying even for
+                // write commands. So we fix the flags here.
+                // See https://github.com/tidbcloud/cloud-storage-engine/issues/1211.
+                let ctx = task.cmd.ctx_mut();
+                ctx.set_replica_read(false);
+                ctx.set_stale_read(false);
+            }
 
-                let snap_ctx = SnapContext {
-                    pb_ctx: task.cmd.ctx(),
-                    ..Default::default()
-                };
-                // The program is currently in scheduler worker threads.
-                // Safety: `self.inner.worker_pool` should ensure that a TLS engine exists.
-                match unsafe { with_tls_engine(|engine: &mut E| kv::snapshot(engine, snap_ctx)) }
-                    .await
-                {
-                    Ok(snapshot) => {
-                        SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_ok.inc();
-                        let term = snapshot.ext().get_term();
-                        let extra_op = snapshot.ext().get_txn_extra_op();
-                        if !sched
-                            .inner
-                            .get_task_slot(task.cid)
-                            .get(&task.cid)
-                            .unwrap()
-                            .try_own()
-                        {
-                            sched.finish_with_err(task.cid, StorageErrorInner::DeadlineExceeded);
-                            return;
-                        }
-
-                        if let Some(term) = term {
-                            task.cmd.ctx_mut().set_term(term.get());
-                        }
-                        task.extra_op = extra_op;
-
-                        txn_debug!(
-                            trace_event::types::Category::WriteDetails,
-                            "process cmd with snapshot";
-                            "cid" => task.cid, "term" => ?term, "extra_op" => ?extra_op, "tracker" => ?task.tracker
-                        );
-                        sched.process(snapshot, task).await;
+            let snap_ctx = SnapContext {
+                pb_ctx: task.cmd.ctx(),
+                ..Default::default()
+            };
+            // The program is currently in scheduler worker threads.
+            // Safety: `self.inner.worker_pool` should ensure that a TLS engine exists.
+            let snapshot_timer = tracker::write_path::WritePathMetrics::timer(
+                task.write_path.as_ref(),
+                tracker::write_path::Stage::Snapshot,
+            );
+            let snapshot_result =
+                unsafe { with_tls_engine(|engine: &mut E| kv::snapshot(engine, snap_ctx)) }.await;
+            drop(snapshot_timer);
+            match snapshot_result {
+                Ok(snapshot) => {
+                    SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_ok.inc();
+                    let term = snapshot.ext().get_term();
+                    let extra_op = snapshot.ext().get_txn_extra_op();
+                    if !sched
+                        .inner
+                        .get_task_slot(task.cid)
+                        .get(&task.cid)
+                        .unwrap()
+                        .try_own()
+                    {
+                        sched.finish_with_err(task.cid, StorageErrorInner::DeadlineExceeded);
+                        return;
                     }
-                    Err(err) => {
-                        SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
 
-                        txn_debug!(trace_event::types::Category::WriteDetails, "get snapshot failed"; "cid" => task.cid, "err" => ?err);
-                        sched.finish_with_err(task.cid, Error::from(err));
+                    if let Some(term) = term {
+                        task.cmd.ctx_mut().set_term(term.get());
                     }
+                    task.extra_op = extra_op;
+
+                    txn_debug!(
+                        trace_event::types::Category::WriteDetails,
+                        "process cmd with snapshot";
+                        "cid" => task.cid, "term" => ?term, "extra_op" => ?extra_op, "tracker" => ?task.tracker
+                    );
+                    sched.process(snapshot, task).await;
                 }
-            }),
+                Err(err) => {
+                    SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
+
+                    txn_debug!(trace_event::types::Category::WriteDetails, "get snapshot failed"; "cid" => task.cid, "err" => ?err);
+                    sched.finish_with_err(task.cid, Error::from(err));
+                }
+            }
+        });
+        self.try_spawn(
+            tracker::write_path::ObserveWriteFuture::new(future, write_path),
             pri,
             keyspace_id,
             cid,
@@ -1711,6 +1935,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         fail_point!("txn_before_process_write");
         let snap = snapshot.get_kvengine_snap();
         let region_id = snap.as_ref().map(|snap| snap.get_id()).unwrap_or_default();
+        let snap_keyspace_id = snap.as_ref().map(|snap| snap.get_keyspace_id());
         tikv_util::set_current_region(region_id);
         let quota_limiter = self.inner.quota_limiter.clone();
         let mut quota_sample = quota_limiter
@@ -1729,6 +1954,17 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let region_limiter = snap.as_ref().map(|snap| snap.get_limiter().clone());
 
         let deadline = task.cmd.deadline();
+        let store_admitted = if let Some(permit) = self
+            .inner
+            .get_task_slot(cid)
+            .get_mut(&cid)
+            .and_then(|context| context.admission_permit.as_mut())
+        {
+            permit.mark_started();
+            permit.owns_store_limiter()
+        } else {
+            false
+        };
         let write_result = {
             let context = WriteContext {
                 lock_mgr: &self.inner.lock_mgr,
@@ -1740,8 +1976,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 txn_status_cache: &self.inner.txn_status_cache,
             };
             let begin_instant = Instant::now();
+            let prepare_timer = tracker::write_path::WritePathMetrics::timer(
+                task.write_path.as_ref(),
+                tracker::write_path::Stage::Prepare,
+            );
             let res = command_process_write!(task.cmd, snapshot, context, quota_sample)
                 .map_err(StorageError::from);
+            drop(prepare_timer);
             SCHED_PROCESSING_READ_HISTOGRAM_STATIC
                 .get(tag)
                 .observe(begin_instant.saturating_elapsed_secs());
@@ -1922,16 +2163,20 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             _ => (),
         }
 
+        let keyspace_id = snap_keyspace_id.unwrap_or_else(|| ctx.get_keyspace_id());
         let flow_control = FlowControlHelper::new(
             region_id,
             write_size,
+            keyspace_id,
             self.inner.flow_controller.clone(),
             region_limiter,
-        );
+        )
+        .with_store_admission(store_admitted);
         if flow_control.enabled() {
             if flow_control.is_unlimited() {
                 // no need to delay if unthrottled, just call consume to record write flow
                 let _ = flow_control.consume();
+                record_scheduler_write_bytes_by_keyspace(keyspace_id, write_size);
             } else {
                 let start = Instant::now_coarse();
 
@@ -1939,13 +2184,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 let consume_delay = flow_control.consume();
 
                 let deadline_delay = deadline.inner().saturating_duration_since(start);
-                let deadline_exceeded = consume_delay >= deadline_delay;
+                let deadline_exceeded = consume_delay.duration >= deadline_delay;
                 if deadline_exceeded {
                     flow_control.unconsume();
                 }
 
                 // Always sleep even if it must exceed deadline.
-                let delay = consume_delay.min(deadline_delay);
+                let delay = consume_delay.duration.min(deadline_delay);
                 let after_delay = if delay > Duration::ZERO {
                     GLOBAL_TIMER_HANDLE
                         .delay(std::time::Instant::now() + delay)
@@ -1953,9 +2198,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         .await
                         .unwrap();
                     let after_delay = Instant::now_coarse();
-                    SCHED_THROTTLE_TIME.observe(duration_to_sec(
-                        after_delay.saturating_duration_since(start),
-                    ));
+                    let slept = duration_to_sec(after_delay.saturating_duration_since(start));
+                    SCHED_THROTTLE_TIME.observe(slept);
+                    observe_scheduler_throttle_by_keyspace(
+                        keyspace_id,
+                        consume_delay.limiter,
+                        slept,
+                    );
                     after_delay
                 } else {
                     start
@@ -1968,6 +2217,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     }
                     return;
                 }
+                record_scheduler_write_bytes_by_keyspace(keyspace_id, write_size);
             }
         }
 
@@ -2519,6 +2769,156 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         callback.execute(ProcessResult::Failed { err });
     }
 
+    /// Update admission settings under the submission lock. Cost overrides are
+    /// only for calibration tests: leave Auto and drain before changing them.
+    /// Mode changes preserve live permits and reject, rather than flush,
+    /// queues.
+    pub fn update_write_admission_config(
+        &self,
+        mode: Option<&str>,
+        key_cost: Option<u64>,
+        request_cost: Option<u64>,
+        detailed_diagnostics: Option<bool>,
+    ) -> std::result::Result<(), &'static str> {
+        let mode = mode.map(AdmissionMode::try_from).transpose()?;
+        if mode.is_some() {
+            if let Some(engine) = self.inner.engine.as_ref() {
+                let sample = engine.store_memory_sample();
+                // Prepare the legacy curve before publishing Off/DryRun. Do
+                // not globally disable it: old unowned requests still use it.
+                if mode != Some(AdmissionMode::Auto) {
+                    engine.update_memtables_usage(sample.bytes);
+                }
+                self.inner.write_admission.observe_store_memory(sample);
+            }
+        }
+        self.inner
+            .write_admission
+            .update_config(mode, key_cost, request_cost, detailed_diagnostics)
+    }
+
+    #[cfg(test)]
+    pub fn write_admission_detailed_diagnostics_enabled(&self) -> bool {
+        self.inner.write_admission.detailed_diagnostics_enabled()
+    }
+
+    #[cfg(test)]
+    pub fn write_admission_cost_model(&self) -> CostModel {
+        self.inner.write_admission.cost_model()
+    }
+
+    fn dispatch_admission(&self, action: AdmissionAction<PendingCommand>) {
+        match action {
+            AdmissionAction::Run(mut pending, permit) => {
+                let detailed = self.inner.write_admission.detailed_diagnostics_enabled();
+                let dispatch_started = detailed.then(std::time::Instant::now);
+                let write_path = pending
+                    .task
+                    .as_ref()
+                    .and_then(|(task, ..)| task.write_path.clone());
+                if let (Some(permit), Some(metrics)) = (&permit, &write_path) {
+                    permit.observe_dispatch(metrics);
+                }
+                if permit.is_some() {
+                    pending.record_admission(
+                        "admitted",
+                        Some((
+                            tracker::write_path::Stage::AdmissionWait,
+                            tracker::write_path::Event::AdmissionGranted,
+                        )),
+                    );
+                } else {
+                    pending.record_admission("bypass", None);
+                }
+                let (task, callback, lock) = pending.task.take().unwrap();
+                let previous_tracker = get_tls_tracker_token();
+                let previous_trace = get_tls_trace_ctx();
+                set_tls_tracker_token(task.tracker);
+                set_tls_trace_ctx(task.trace_ctx.clone());
+                self.schedule_task(task, callback, Some(lock), permit);
+                if let Some(started) = dispatch_started {
+                    let elapsed = started.elapsed();
+                    write_admission::diagnostics::record(
+                        write_admission::diagnostics::Phase::Dispatch,
+                        elapsed.as_secs_f64(),
+                    );
+                    if let Some(metrics) = write_path {
+                        metrics.observe(tracker::write_path::Stage::AdmissionSchedule, elapsed);
+                    }
+                }
+                // The caller may have submitted a different tenant's request;
+                // dispatching an older queued head must not replace its TLS.
+                set_tls_tracker_token(previous_tracker);
+                set_tls_trace_ctx(previous_trace);
+            }
+            AdmissionAction::Reject(pending, reason) => pending.reject(reason),
+        }
+    }
+
+    fn spawn_write_admission_loop(&self) {
+        let inner = Arc::downgrade(&self.inner);
+        let admission = self.inner.write_admission.clone();
+        self.inner.background_pool.spawn(async move {
+            let mut sampler = Sampler::new();
+            let mut next_sample = std::time::Instant::now();
+            loop {
+                let Some(inner) = inner.upgrade() else {
+                    admission.close();
+                    while let Some(action) = admission.poll() {
+                        if let AdmissionAction::Reject(pending, reason) = action {
+                            pending.reject(reason);
+                        }
+                    }
+                    break;
+                };
+                let now = std::time::Instant::now();
+                if now >= next_sample {
+                    let sample = {
+                        let _timer = write_admission::diagnostics::Timer::new(
+                            write_admission::diagnostics::Phase::Sample,
+                            admission.detailed_diagnostics_enabled(),
+                        );
+                        sampler.sample(inner.engine.as_ref())
+                    };
+                    admission.update_pressure(sample);
+                    next_sample = now + SAMPLE_INTERVAL;
+                }
+                let scheduler = Scheduler::<E, L> {
+                    inner,
+                    _engine: PhantomData,
+                };
+                let drain_timer = write_admission::diagnostics::Timer::new(
+                    write_admission::diagnostics::Phase::Drain,
+                    admission.detailed_diagnostics_enabled(),
+                );
+                let mut dispatched = 0;
+                while dispatched < 64 {
+                    let Some(action) = admission.poll() else {
+                        break;
+                    };
+                    scheduler.dispatch_admission(action);
+                    dispatched += 1;
+                }
+                drop(drain_timer);
+                drop(scheduler); // never retain the scheduler across a wait
+                if dispatched == 64 {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                let (wakeup, measured_backlog) = admission.next_wakeup();
+                let wakeup = wakeup.min(next_sample);
+                tokio::select! {
+                    _ = admission.notify.notified() => { admission.record_notify_wakeup(); },
+                    _ = tokio::time::sleep_until(wakeup.into()) => {
+                        if measured_backlog {
+                            write_admission::record_timer_wakeup(wakeup.elapsed());
+                        }
+                    },
+                }
+            }
+        });
+    }
+
     fn spawn_async_batch_resolve_loop(&self, worker: BatchAsyncResolveWorker) {
         let inner = Arc::downgrade(&self.inner);
         self.inner
@@ -2672,6 +3072,135 @@ mod tests {
     fn new_read_pool_handle<E: Engine>(engine: E) -> ReadPoolHandle {
         let read_pool_cfg = UnifiedReadPoolConfig::default();
         build_tokio_pool(&read_pool_cfg, DummyReporter, engine.clone()).handle()
+    }
+
+    fn new_admission_test_scheduler(
+        threshold: usize,
+    ) -> (
+        Scheduler<RocksEngine, MockLockManager>,
+        RocksEngine,
+        crate::read_pool::ReadPool,
+    ) {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let config = Config {
+            scheduler_concurrency: 1024,
+            scheduler_worker_pool_size: 1,
+            scheduler_pending_write_threshold: ReadableSize(threshold as u64),
+            enable_async_apply_prewrite: false,
+            ..Default::default()
+        };
+        let read_pool_owner = build_tokio_pool(
+            &UnifiedReadPoolConfig::default(),
+            DummyReporter,
+            engine.clone(),
+        );
+        let read_pool = read_pool_owner.handle();
+        (
+            Scheduler::new(
+                engine.clone(),
+                MockLockManager::new(),
+                ConcurrencyManager::new(1.into()),
+                &config,
+                DynamicConfigs {
+                    pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
+                    in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                    wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+                    in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+                    in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
+                },
+                Arc::new(FlowController::NoLimit),
+                DummyReporter,
+                ResourceTagFactory::new_for_test(),
+                None,
+                latest_feature_gate(),
+                SchedulerPool::Merged(read_pool),
+                None,
+            ),
+            engine,
+            read_pool_owner,
+        )
+    }
+
+    #[test]
+    fn test_write_admission_timeout_owns_no_latches_or_task_slot() {
+        let (scheduler, _engine, _read_pool_owner) =
+            new_admission_test_scheduler(100 * 1024 * 1024);
+        scheduler
+            .update_write_admission_config(Some("auto"), None, None, None)
+            .unwrap();
+        let blocker = Key::from_raw(b"admission-blocker");
+        let mut lock = Lock::new(0, [&blocker], None);
+        let blocker_id = scheduler.inner.gen_id();
+        assert!(scheduler.inner.latches.acquire(&mut lock, blocker_id));
+
+        // The first bootstrap permit waits on an externally held latch. The
+        // second request must remain entirely in admission, without any latch.
+        let first = commands::Pause::new(vec![blocker], 0, Context::default());
+        let (cb, first_done) = paired_future_callback();
+        scheduler.run_cmd(first.cmd, StorageCallback::Boolean(cb));
+        let queued_key = Key::from_raw(b"admission-queued");
+        let mut context = Context::default();
+        context.set_max_execution_duration_ms(100);
+        let second = commands::Pause::new(vec![queued_key.clone()], 0, context);
+        let (cb, second_done) = paired_future_callback();
+        scheduler.run_cmd(second.cmd, StorageCallback::Boolean(cb));
+        assert_eq!(scheduler.inner.write_admission.usage(), (1, 1, 1));
+        let task_count: usize = scheduler
+            .inner
+            .task_slots
+            .iter()
+            .map(|slot| slot.lock().len())
+            .sum();
+        assert_eq!(task_count, 1);
+        let mut probe = Lock::new(0, [&queued_key], None);
+        let probe_id = scheduler.inner.gen_id();
+        assert!(scheduler.inner.latches.acquire(&mut probe, probe_id));
+        scheduler.release_latches(probe, probe_id, None);
+        assert!(matches!(
+            block_on(second_done).unwrap(),
+            Err(StorageError(box StorageErrorInner::DeadlineExceeded))
+        ));
+        assert_eq!(scheduler.inner.write_admission.usage().0, 0);
+        scheduler.release_latches(lock, blocker_id, None);
+        block_on(first_done).unwrap().unwrap();
+    }
+
+    #[test]
+    fn test_write_admission_dryrun_and_shutdown_callback_lifecycle() {
+        let (scheduler, _engine, _read_pool_owner) = new_admission_test_scheduler(1024);
+        scheduler
+            .update_write_admission_config(Some("dryrun"), None, None, None)
+            .unwrap();
+        // The admission metadata cap is much smaller than one entry, but
+        // dryrun still executes normally and retains no shadow requests.
+        let command = commands::Pause::new(vec![Key::from_raw(b"k")], 0, Context::default());
+        let (cb, done) = paired_future_callback();
+        scheduler.run_cmd(command.cmd, StorageCallback::Boolean(cb));
+        block_on(done).unwrap().unwrap();
+        assert_eq!(scheduler.inner.write_admission.usage(), (0, 0, 0));
+
+        let (cb, done) = paired_future_callback();
+        let command = commands::Rollback::new(
+            vec![Key::from_raw(b"shutdown")],
+            11.into(),
+            false,
+            Context::default(),
+        )
+        .cmd;
+        let lock = command.gen_lock();
+        let pending = PendingCommand {
+            task: Some((
+                Task::new(1, get_tls_tracker_token(), get_tls_trace_ctx(), command),
+                SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Boolean(cb)),
+                lock,
+            )),
+            queued_at: std::time::Instant::now(),
+        };
+        drop(pending);
+        assert!(matches!(
+            block_on(done).unwrap(),
+            Err(StorageError(box StorageErrorInner::SchedTooBusy))
+        ));
     }
 
     fn context_with_keyspace_id(keyspace_id: u32) -> Context {

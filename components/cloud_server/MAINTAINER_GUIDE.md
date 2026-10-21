@@ -194,6 +194,13 @@ Read pool selection.
   the keyspace fair queue; gRPC request decoding and response encoding remain
   on the gRPC side.
 
+Write scheduler selection.
+- `storage.scheduler-keyspace-fairness.enabled` requires a separated YATP pool.
+  It is startup-only and default off. The server passes the write fairness
+  policy into `SchedPool::new_yatp`; read CPU gates and read-pool task limits
+  are not attached to this pool. See the
+  [write scheduler contract](../../doc/features/scheduler-keyspace-fairness.md).
+
 Design rationale.
 - Keep admin and debug work off the data plane.
 - Avoid blocking gRPC threads with heavy IO.
@@ -491,9 +498,26 @@ It ties memory usage to write throttling.
 Key design points.
 - The max speed is derived from hard limit and PD heartbeat interval.
 - The min speed is clamped to `CLOUD_MIN_THROTTLE_SPEED`.
-- Flow control is enabled via storage config.
+- Store enforcement requires both `storage.flow-control.enable` and
+  `store-limiter-enabled`; Region limiters still follow the former. The latter
+  is startup-only and preserves the Store limits used by LSM observations.
 
 ### Resource controller
+
+The storage scheduler also owns experimental adaptive foreground write admission
+under `storage.write-admission` (default `off`; `dryrun` and `auto` available).
+It runs after TxnFile conversion and before latches/task slots, with one Store
+budget and equal-cost keyspace service. WAL/apply lifetime observations come from
+rfstore. With dynamic admission and Store enforcement enabled, allocation-lifetime
+memtable observations feed early regulation and an independent emergency guard.
+The permit owns the downstream Store bypass across mode switches; Region control
+and existing cleanup bypasses remain in force. Off/DryRun and unowned requests
+retain the legacy Store curve. Missing/stale observations cannot authorize
+recovery. Permits last through actual completion, including early RPC responses.
+This is separate from physical IO
+isolation and from the read CPU controls below; see
+[adaptive write admission](../../doc/features/adaptive-write-admission.md).
+
 `ResourceController` coordinates resource control subscriptions.
 It registers subscribers for read and transfer leader tasks.
 
@@ -1246,6 +1270,13 @@ Key metric groups.
 - Status server request histograms.
 - Memory usage and load statistics.
 - Shared memory profile auto-dump counter with `component` + `action` labels.
+
+Opt-in write-path metrics use `storage.write-path-metrics-keyspaces` and cover
+lock/prewrite/commit. Capture the diagnostic handle synchronously after the
+storage future is created; TLS must not be queried later from a response task.
+Unary and BatchCommands RPC spans end at response readiness. Batch responses
+carry their own handle through the response queue. RaftKV records synchronous
+modification-to-request encoding. See [the metric contract](../../doc/features/write-path-metrics.md).
 
 Where metrics come from.
 - server.rs records gRPC thread load and memory usage.

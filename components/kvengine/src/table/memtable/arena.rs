@@ -15,7 +15,7 @@ use rand::Rng;
 
 use super::{
     super::table::{VALUE_VERSION_LEN, VALUE_VERSION_OFF, Value},
-    WriteBatchEntry,
+    MemTableMemoryUsage, WriteBatchEntry,
     skl::{MAX_HEIGHT, Node, deref},
 };
 use crate::metrics::{ENGINE_ARENA_GROW_DURATION_HISTOGRAM, elapsed_secs};
@@ -111,13 +111,17 @@ impl Default for Arena {
 #[allow(dead_code)]
 impl Arena {
     pub fn new() -> Self {
+        Self::with_memory_usage(MemTableMemoryUsage::default())
+    }
+
+    pub(super) fn with_memory_usage(memory_usage: MemTableMemoryUsage) -> Self {
         let mut rng = rand::thread_rng();
         let rand_id = rng.gen_range(0..i32::MAX);
         let total_size = Arc::new(AtomicU32::new(0));
 
         Self {
-            nodes: ArenaSegment::new(total_size.clone()),
-            values: ArenaSegment::new(total_size.clone()),
+            nodes: ArenaSegment::new(total_size.clone(), memory_usage.clone()),
+            values: ArenaSegment::new(total_size.clone(), memory_usage),
             total_size,
             rand_id,
         }
@@ -202,18 +206,20 @@ struct ArenaSegment {
     blocks: Vec<AtomicPtr<ArenaBlock>>,
     block_idx: AtomicU32,
     total_size: Arc<AtomicU32>,
+    memory_usage: MemTableMemoryUsage,
 }
 
 impl ArenaSegment {
-    fn new(total_size: Arc<AtomicU32>) -> Self {
+    fn new(total_size: Arc<AtomicU32>, memory_usage: MemTableMemoryUsage) -> Self {
         let mut blocks = Vec::with_capacity(MAX_NUM_BLOCKS);
         blocks.resize_with(MAX_NUM_BLOCKS, || AtomicPtr::<ArenaBlock>::default());
         let s = Self {
             blocks,
             block_idx: Default::default(),
             total_size,
+            memory_usage: memory_usage.clone(),
         };
-        let new_block = Box::into_raw(Box::new(ArenaBlock::new(0)));
+        let new_block = Box::into_raw(Box::new(ArenaBlock::new(0, memory_usage)));
         s.blocks[0].store(new_block, Ordering::Release);
         s
     }
@@ -245,7 +251,10 @@ impl ArenaSegment {
         if new_block_size < min_size {
             new_block_size = (min_size + BLOCK_ALIGN - 1) & ALIGN_MASK;
         }
-        let new_block = Box::into_raw(Box::new(ArenaBlock::new(new_block_size)));
+        let new_block = Box::into_raw(Box::new(ArenaBlock::new(
+            new_block_size,
+            self.memory_usage.clone(),
+        )));
         self.blocks[new_block_idx].store(new_block, Ordering::Release);
         self.block_idx
             .store(new_block_idx as u32, Ordering::Release);
@@ -336,17 +345,20 @@ struct ArenaBlock {
     len: AtomicU32,
     cap: u32,
     ptr: *mut u8,
+    memory_usage: MemTableMemoryUsage,
 }
 
 impl ArenaBlock {
-    fn new(cap: u32) -> Self {
+    fn new(cap: u32, memory_usage: MemTableMemoryUsage) -> Self {
         let mut buf: Vec<u64> = vec![0; (cap + 7) as usize / 8];
         let ptr = buf.as_mut_ptr() as *mut u8;
         mem::forget(buf);
+        memory_usage.add(cap as u64);
         Self {
             len: AtomicU32::new(0),
             cap,
             ptr,
+            memory_usage,
         }
     }
 
@@ -376,6 +388,7 @@ impl Drop for ArenaBlock {
         unsafe {
             Vec::from_raw_parts(self.ptr as *mut u64, 0, self.cap as usize / 8);
         }
+        self.memory_usage.remove(self.cap as u64);
     }
 }
 

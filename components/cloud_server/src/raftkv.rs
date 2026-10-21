@@ -439,7 +439,14 @@ impl Engine for RaftKv {
             })();
         }
 
+        let write_path = tracker.and_then(tracker::write_path::from_tracker);
+        let encode_timer = tracker::write_path::WritePathMetrics::cpu_timer(
+            write_path.as_ref(),
+            tracker::write_path::Stage::EncodeWall,
+            tracker::write_path::Stage::EncodeCpu,
+        );
         let req = modifies_to_requests(ctx, &mut batch);
+        drop(encode_timer);
         let txn_extra = batch.extra;
         let mut header = self.new_request_header(ctx);
         if txn_extra.one_pc {

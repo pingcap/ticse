@@ -100,7 +100,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
         let mut updated_shared_lock_info = None;
         let need_old_value = context.extra_op == ExtraOp::ReadOldValue;
         let mut old_values = OldValues::default();
-        for (k, should_not_exist, is_shared_lock) in keys {
+        for (index, (k, should_not_exist, is_shared_lock)) in keys.into_iter().enumerate() {
             if is_shared_lock && k.is_encoded_from(&self.primary) {
                 return Err(Error::from(ErrorInner::Other(box_err!(
                     "shared pessimistic lock must not be used as transaction primary"
@@ -170,6 +170,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                 }
                 Err(e) => return Err(Error::from(e)),
             }
+            super::check_write_batch_reschedule(index + 1).await;
         }
 
         let new_acquired_locks = txn.take_new_locks();

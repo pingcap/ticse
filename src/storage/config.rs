@@ -46,6 +46,48 @@ const MAX_SCHED_CONCURRENCY: usize = 2 * 1024 * 1024;
 // the minimal thread count of scheduler-worker-pool
 pub const SCHED_MIN_WORKER_POOL_SIZE: usize = 4;
 
+/// Startup policy for fairness in the separated YATP write scheduler.
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct SchedulerKeyspaceFairnessConfig {
+    pub enabled: bool,
+    /// Charge poll wall time instead of thread CPU time, matching the read
+    /// pool.
+    pub use_wall_time: bool,
+    /// Small reservation charged before each poll and reconciled afterward.
+    pub slice_precharge_us: u64,
+    /// Cooperative poll slice. Zero disables checkpoints for queue-only tests.
+    pub max_time_slice_us: u64,
+}
+
+impl Default for SchedulerKeyspaceFairnessConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            use_wall_time: true,
+            slice_precharge_us: 100,
+            max_time_slice_us: tikv_util::task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
+        }
+    }
+}
+
+impl SchedulerKeyspaceFairnessConfig {
+    fn validate(&self) -> Result<(), Box<dyn Error>> {
+        // Keep concurrent reservations small relative to the fair queue's
+        // one-second virtual-time lag. Corrections cannot undo its watermark.
+        if self.slice_precharge_us > 10_000 {
+            return Err(
+                "storage.scheduler-keyspace-fairness.slice-precharge-us must be at most 10000"
+                    .into(),
+            );
+        }
+        if self.max_time_slice_us != 0 && !(100..=100_000).contains(&self.max_time_slice_us) {
+            return Err("storage.scheduler-keyspace-fairness.max-time-slice-us must be 0 or between 100 and 100000".into());
+        }
+        Ok(())
+    }
+}
+
 // According to "Little's law", assuming you can write 100MB per
 // second, and it takes about 100ms to process the write requests
 // on average, in that situation the writing bytes estimated 10MB,
@@ -400,10 +442,20 @@ pub struct Config {
     pub ttl_check_poll_interval: ReadableDuration,
     #[online_config(skip)]
     pub txn_status_cache_capacity: usize,
+    /// Startup-only allowlist for detailed write-path diagnostics (at most 16
+    /// keyspaces).
+    #[online_config(skip)]
+    pub write_path_metrics_keyspaces: Vec<u32>,
+    /// Independent of read-pool fairness, write admission and diagnostic
+    /// metrics.
+    #[online_config(skip)]
+    pub scheduler_keyspace_fairness: SchedulerKeyspaceFairnessConfig,
     // TODO: next-gen's flow-control parameters (for kvengine) does not
     // support online config currently.
     #[online_config(submodule)]
     pub flow_control: FlowControlConfig,
+    #[online_config(submodule)]
+    pub write_admission: WriteAdmissionConfig,
     // TODO: Do not support online config currently.
     #[online_config(submodule)]
     pub block_cache: BlockCacheConfig,
@@ -434,6 +486,7 @@ impl Default for Config {
             // write latency and vice versa. See #3892.
             use_separated_scheduler_pool: true,
             scheduler_use_tokio: true,
+            scheduler_keyspace_fairness: SchedulerKeyspaceFairnessConfig::default(),
             enable_get_in_read_pool: false,
             reserve_space: ReadableSize::gb(DEFAULT_RESERVED_SPACE_GB),
             reserve_raft_space: ReadableSize::gb(DEFAULT_RESERVED_RAFT_SPACE_GB),
@@ -449,6 +502,8 @@ impl Default for Config {
             ttl_check_poll_interval: ReadableDuration::hours(12),
             txn_status_cache_capacity: DEFAULT_TXN_STATUS_CACHE_CAPACITY,
             flow_control: FlowControlConfig::default(),
+            write_admission: WriteAdmissionConfig::default(),
+            write_path_metrics_keyspaces: Vec::new(),
             block_cache: BlockCacheConfig::default(),
             io_rate_limit: IoRateLimitConfig::default(),
             background_error_recovery_window: ReadableDuration::hours(1),
@@ -529,6 +584,20 @@ impl Config {
             self.scheduler_low_priority_worker_pool_size = Some(pool_size);
         }
         self.flow_control.validate()?;
+        self.scheduler_keyspace_fairness.validate()?;
+        if self.scheduler_keyspace_fairness.enabled
+            && (!self.use_separated_scheduler_pool || self.scheduler_use_tokio)
+        {
+            return Err("storage.scheduler-keyspace-fairness requires use-separated-scheduler-pool=true and scheduler-use-tokio=false".into());
+        }
+        self.write_admission.validate()?;
+        self.write_admission
+            .store_inflight_command_limit(self.scheduler_worker_pool_size)?;
+        if self.write_path_metrics_keyspaces.len() > tracker::write_path::MAX_KEYSPACES {
+            return Err(
+                "storage.write-path-metrics-keyspaces supports at most 16 keyspaces".into(),
+            );
+        }
         self.io_rate_limit.validate()?;
 
         if self.scheduler_background_worker_pool_size == 0
@@ -597,6 +666,11 @@ pub struct FlowControlConfig {
     pub l0_files_threshold: u64,
 
     // Store level flow controls:
+    /// Execute the Store memtable limiter when flow control is enabled.
+    /// Disabling this leaves Region limiters and the Store memory thresholds
+    /// used by write-admission feedback and diagnostics unchanged.
+    #[online_config(skip)]
+    pub store_limiter_enabled: bool,
     #[online_config(skip)]
     pub soft_store_mem_limit: Option<ReadableSize>,
     #[online_config(skip)]
@@ -631,6 +705,7 @@ impl Default for FlowControlConfig {
             hard_pending_compaction_bytes_limit: ReadableSize::gb(1024),
             memtables_threshold: 5,
             l0_files_threshold: 20,
+            store_limiter_enabled: true,
             soft_store_mem_limit: None,
             hard_store_mem_limit: None,
             soft_region_mem_limit: ReadableSize::mb(DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB),
@@ -914,9 +989,550 @@ impl MaxTsConfig {
     }
 }
 
+/// An optional startup policy for pacing one keyspace's foreground grants.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub struct TenantWriteCeilingConfig {
+    pub keyspace_id: u32,
+    /// Relative admission cost per second, not physical WAL bytes per second.
+    pub cost_per_sec: u64,
+    /// Maximum accumulated credit while the keyspace is idle.
+    pub burst: ReadableDuration,
+}
+
+/// Experimental Store-local admission feedback. Cost rates use the admission
+/// model, never WAL bytes. Every active keyspace has the same nominal
+/// guarantee.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct DynamicWriteCeilingConfig {
+    pub enabled: bool,
+    pub initial_store_admission_cost_per_sec: u64,
+    pub tenant_guarantee_cost_per_sec: u64,
+    pub guarantee_eligible_command_cost_threshold: u64,
+    /// Credit retained for one tenant's private guarantee. This may be wider
+    /// than the elastic window without allowing an offender to borrow the
+    /// extra private capacity.
+    pub tenant_guarantee_burst_window: ReadableDuration,
+    /// Credit retained for shared elastic work. Keep this short so one tenant
+    /// cannot turn idle Store capacity into a large downstream batch.
+    pub elastic_burst_window: ReadableDuration,
+    pub large_command_debt_limit_window: ReadableDuration,
+    pub admission_command_cost_limit: u64,
+    pub raft_io_persist_latency_pressure_threshold: ReadableDuration,
+    pub raft_io_persist_latency_recovery_threshold: ReadableDuration,
+    pub raft_io_queue_wait_pressure_threshold: ReadableDuration,
+    pub raft_io_queue_wait_recovery_threshold: ReadableDuration,
+    pub raft_io_stall_age_threshold: ReadableDuration,
+}
+
+impl Default for DynamicWriteCeilingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            initial_store_admission_cost_per_sec: 200 * 1024 * 1024,
+            tenant_guarantee_cost_per_sec: 20 * 1024 * 1024,
+            guarantee_eligible_command_cost_threshold: 64 * 1024,
+            tenant_guarantee_burst_window: ReadableDuration::millis(50),
+            elastic_burst_window: ReadableDuration::millis(20),
+            large_command_debt_limit_window: ReadableDuration::millis(20),
+            admission_command_cost_limit: 8 * 1024 * 1024,
+            raft_io_persist_latency_pressure_threshold: ReadableDuration::millis(1),
+            raft_io_persist_latency_recovery_threshold: ReadableDuration::micros(500),
+            raft_io_queue_wait_pressure_threshold: ReadableDuration::millis(1),
+            raft_io_queue_wait_recovery_threshold: ReadableDuration::micros(500),
+            raft_io_stall_age_threshold: ReadableDuration::millis(10),
+        }
+    }
+}
+
+impl DynamicWriteCeilingConfig {
+    pub fn runtime(&self) -> Option<crate::storage::txn::write_admission::IoConfig> {
+        use crate::storage::txn::write_admission::IoConfig as Config;
+        self.enabled.then_some(Config {
+            initial_rate: self.initial_store_admission_cost_per_sec as f64,
+            guarantee_rate: self.tenant_guarantee_cost_per_sec as f64,
+            guard_cost: self.guarantee_eligible_command_cost_threshold as f64,
+            guarantee_burst: self.tenant_guarantee_burst_window.0,
+            elastic_burst: self.elastic_burst_window.0,
+            debt: self.large_command_debt_limit_window.0,
+            max_command_cost: self.admission_command_cost_limit,
+            persist_pressure: self.raft_io_persist_latency_pressure_threshold.0,
+            persist_recovery: self.raft_io_persist_latency_recovery_threshold.0,
+            queue_pressure: self.raft_io_queue_wait_pressure_threshold.0,
+            queue_recovery: self.raft_io_queue_wait_recovery_threshold.0,
+            stall: self.raft_io_stall_age_threshold.0,
+        })
+    }
+
+    fn validate(&self) -> Result<(), Box<dyn Error>> {
+        let finite_cost = |v: u64| v > 0 && v <= (1 << 53);
+        if !finite_cost(self.initial_store_admission_cost_per_sec)
+            || !finite_cost(self.tenant_guarantee_cost_per_sec)
+            || !finite_cost(self.admission_command_cost_limit)
+            || !finite_cost(self.guarantee_eligible_command_cost_threshold)
+            || self.guarantee_eligible_command_cost_threshold > self.admission_command_cost_limit
+        {
+            return Err("dynamic ceiling rates and command costs must be in (0, 2^53], and the guarantee threshold must not exceed the command limit".into());
+        }
+        if self.tenant_guarantee_burst_window.0.is_zero()
+            || self.tenant_guarantee_burst_window.0 > std::time::Duration::from_millis(100)
+            || self.elastic_burst_window.0.is_zero()
+            || self.elastic_burst_window.0 > std::time::Duration::from_millis(100)
+            || self.large_command_debt_limit_window.0 > std::time::Duration::from_millis(100)
+        {
+            return Err("dynamic ceiling tenant-guarantee-burst-window and elastic-burst-window must be in (0, 100ms], large-command-debt-limit-window in [0, 100ms]".into());
+        }
+        if self.guarantee_eligible_command_cost_threshold as f64
+            > self.tenant_guarantee_cost_per_sec as f64
+                * self.tenant_guarantee_burst_window.0.as_secs_f64()
+        {
+            return Err("guarantee-eligible-command-cost-threshold must fit the nominal tenant guarantee burst".into());
+        }
+        for (low, high) in [
+            (
+                self.raft_io_persist_latency_recovery_threshold.0,
+                self.raft_io_persist_latency_pressure_threshold.0,
+            ),
+            (
+                self.raft_io_queue_wait_recovery_threshold.0,
+                self.raft_io_queue_wait_pressure_threshold.0,
+            ),
+        ] {
+            if low.is_zero() || low >= high || high >= self.raft_io_stall_age_threshold.0 {
+                return Err(
+                    "dynamic ceiling Raft IO thresholds require 0 < recovery < pressure < stall-age".into(),
+                );
+            }
+        }
+        if self.raft_io_stall_age_threshold.0 > std::time::Duration::from_secs(1) {
+            return Err("dynamic ceiling raft-io-stall-age-threshold must be <= 1s".into());
+        }
+        Ok(())
+    }
+}
+
+/// Store-local adaptive foreground-write admission. Resource byte caps derive
+/// from scheduler_pending_write_threshold; command count scales with workers.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct WriteAdmissionConfig {
+    /// off (default), dryrun (observations only), or auto (enforce admission).
+    pub mode: String,
+    /// Opt-in calibration metrics and transition logs; independent of mode.
+    pub enable_detailed_diagnostics: bool,
+    /// Granted foreground commands per scheduler worker, including latch and
+    /// asynchronous write waits until true completion. Multiplied by the main
+    /// scheduler worker count to form one Store-wide limit shared by keyspaces;
+    /// this does not reserve capacity on individual workers. Separate in-flight
+    /// byte and memory guards still apply.
+    #[online_config(skip)]
+    pub max_inflight_commands_per_worker: usize,
+    /// Only for calibration tests: byte-equivalent cost per explicit key.
+    /// Online changes require off/dryrun mode and drained Auto reservations.
+    pub key_cost: u64,
+    /// Only for calibration tests: byte-equivalent cost per scheduler command.
+    /// Online changes require off/dryrun mode and drained Auto reservations.
+    pub request_cost: u64,
+    /// Maximum time retained before acquiring any scheduler latch.
+    #[online_config(skip)]
+    pub max_wait: ReadableDuration,
+    #[online_config(skip)]
+    pub dynamic_ceiling: DynamicWriteCeilingConfig,
+    /// Startup-only experimental per-keyspace grant ceilings. Off/DryRun do
+    /// not enforce them; Auto does, including while its Store budget is open.
+    #[online_config(skip)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tenant_ceilings: Vec<TenantWriteCeilingConfig>,
+}
+
+impl Default for WriteAdmissionConfig {
+    fn default() -> Self {
+        let cost_model = crate::storage::txn::write_admission::CostModel::default();
+        Self {
+            mode: "off".to_owned(),
+            enable_detailed_diagnostics: false,
+            max_inflight_commands_per_worker: 4096,
+            key_cost: cost_model.key_cost,
+            request_cost: cost_model.request_cost,
+            max_wait: ReadableDuration::secs(3),
+            tenant_ceilings: vec![],
+            dynamic_ceiling: DynamicWriteCeilingConfig::default(),
+        }
+    }
+}
+
+impl WriteAdmissionConfig {
+    /// Derives the shared Store command limit from the main scheduler pool
+    /// size. Rejects zero or overflowing limits instead of silently
+    /// weakening the cap.
+    pub fn store_inflight_command_limit(
+        &self,
+        scheduler_worker_pool_size: usize,
+    ) -> Result<usize, Box<dyn Error>> {
+        scheduler_worker_pool_size
+            .checked_mul(self.max_inflight_commands_per_worker)
+            .filter(|&limit| limit > 0)
+            .ok_or_else(|| {
+                "storage.write-admission.max-inflight-commands-per-worker times storage.scheduler-worker-pool-size must be positive and fit in usize".into()
+            })
+    }
+
+    fn validate(&self) -> Result<(), Box<dyn Error>> {
+        crate::storage::txn::write_admission::Mode::try_from(self.mode.as_str())?;
+        if self.max_inflight_commands_per_worker == 0 {
+            return Err(
+                "storage.write-admission.max-inflight-commands-per-worker must be positive".into(),
+            );
+        }
+        crate::storage::txn::write_admission::CostModel {
+            key_cost: self.key_cost,
+            request_cost: self.request_cost,
+        }
+        .validate()?;
+        if self.max_wait.0.is_zero() || self.max_wait.0 > std::time::Duration::from_secs(60) {
+            return Err("storage.write-admission.max-wait must be in (0s, 60s]".into());
+        }
+        self.dynamic_ceiling.validate()?;
+        if self.dynamic_ceiling.enabled && !self.tenant_ceilings.is_empty() {
+            return Err("dynamic ceiling and static tenant-ceilings are mutually exclusive".into());
+        }
+        if self.tenant_ceilings.len() > 16 {
+            return Err(
+                "storage.write-admission.tenant-ceilings supports at most 16 keyspaces".into(),
+            );
+        }
+        let mut ids = std::collections::HashSet::new();
+        for ceiling in &self.tenant_ceilings {
+            if !ids.insert(ceiling.keyspace_id) {
+                return Err(
+                    "storage.write-admission.tenant-ceilings has duplicate keyspace IDs".into(),
+                );
+            }
+            if ceiling.cost_per_sec == 0 || ceiling.cost_per_sec > (1 << 53) {
+                return Err(
+                    "storage.write-admission.tenant-ceilings cost-per-sec must be in (0, 2^53]"
+                        .into(),
+                );
+            }
+            if ceiling.burst.0.is_zero() || ceiling.burst.0 > std::time::Duration::from_secs(1) {
+                return Err(
+                    "storage.write-admission.tenant-ceilings burst must be in (0s, 1s]".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_store_limiter_switch_defaults_to_enabled_and_roundtrips() {
+        let legacy: FlowControlConfig = toml::from_str("enable = true").unwrap();
+        assert!(legacy.store_limiter_enabled);
+        assert!(FlowControlConfig::default().store_limiter_enabled);
+
+        let mut config: FlowControlConfig = toml::from_str(
+            r#"
+            enable = true
+            store-limiter-enabled = false
+            soft-store-mem-limit = "512MiB"
+            hard-store-mem-limit = "1GiB"
+            "#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        assert!(config.enable);
+        assert!(!config.store_limiter_enabled);
+        assert_eq!(config.soft_store_mem_limit, Some(ReadableSize::mb(512)));
+        assert_eq!(config.hard_store_mem_limit, Some(ReadableSize::gb(1)));
+        let encoded = toml::to_string(&config).unwrap();
+        assert!(encoded.contains("store-limiter-enabled = false"));
+        assert_eq!(
+            toml::from_str::<FlowControlConfig>(&encoded).unwrap(),
+            config
+        );
+    }
+
+    #[test]
+    fn test_disabled_store_limiter_still_derives_and_validates_memory_limits() {
+        let mut config = FlowControlConfig {
+            store_limiter_enabled: false,
+            ..Default::default()
+        };
+        config.validate().unwrap();
+        let total_mem = SysQuota::memory_limit_in_bytes() as f64;
+        assert_eq!(
+            config.soft_store_mem_limit,
+            Some(ReadableSize((total_mem * SOFT_STORE_MEM_LIMIT_RATE) as u64))
+        );
+        assert_eq!(
+            config.hard_store_mem_limit,
+            Some(ReadableSize((total_mem * HARD_STORE_MEM_LIMIT_RATE) as u64))
+        );
+
+        config.soft_store_mem_limit = Some(ReadableSize::gb(2));
+        config.hard_store_mem_limit = Some(ReadableSize::gb(1));
+        assert!(config.validate().is_err());
+        config.soft_store_mem_limit = Some(ReadableSize::mb(512));
+        config.validate().unwrap();
+        config.soft_region_mem_limit = ReadableSize::gb(2);
+        config.hard_region_mem_limit = ReadableSize::gb(1);
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_write_admission_inflight_limit_config_roundtrip_and_rejects_zero() {
+        let defaults = WriteAdmissionConfig::default();
+        assert_eq!(defaults.max_inflight_commands_per_worker, 4096);
+        let mut config: WriteAdmissionConfig =
+            toml::from_str("mode = 'auto'\nmax-inflight-commands-per-worker = 512").unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.max_inflight_commands_per_worker, 512);
+        assert_eq!(config.store_inflight_command_limit(4).unwrap(), 2048);
+        assert_eq!(
+            toml::from_str::<WriteAdmissionConfig>(&toml::to_string(&config).unwrap()).unwrap(),
+            config
+        );
+        config.max_inflight_commands_per_worker = 0;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_write_admission_store_inflight_limit_scales_with_workers_and_rejects_overflow() {
+        let config = WriteAdmissionConfig::default();
+        for workers in [1, 4, 8] {
+            assert_eq!(
+                config.store_inflight_command_limit(workers).unwrap(),
+                workers * 4096
+            );
+        }
+        config.store_inflight_command_limit(0).unwrap_err();
+        config.store_inflight_command_limit(usize::MAX).unwrap_err();
+
+        let mut storage = Config::default();
+        storage.write_admission.max_inflight_commands_per_worker = usize::MAX;
+        storage.scheduler_worker_pool_size = 4;
+        assert!(storage.validate().is_err());
+    }
+
+    #[test]
+    fn test_write_admission_dynamic_store_config_roundtrip_and_validation() {
+        let mut config: WriteAdmissionConfig = toml::from_str(
+            r#"
+            mode = "auto"
+            [dynamic-ceiling]
+            enabled = true
+            initial-store-admission-cost-per-sec = 209715200
+            tenant-guarantee-cost-per-sec = 20971520
+            guarantee-eligible-command-cost-threshold = 65536
+            tenant-guarantee-burst-window = "50ms"
+            elastic-burst-window = "20ms"
+            large-command-debt-limit-window = "20ms"
+            admission-command-cost-limit = 8388608
+            raft-io-persist-latency-pressure-threshold = "1ms"
+            raft-io-persist-latency-recovery-threshold = "500us"
+            raft-io-queue-wait-pressure-threshold = "1ms"
+            raft-io-queue-wait-recovery-threshold = "500us"
+            raft-io-stall-age-threshold = "10ms"
+        "#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let encoded = toml::to_string(&config).unwrap();
+        assert_eq!(
+            toml::from_str::<WriteAdmissionConfig>(&encoded).unwrap(),
+            config
+        );
+        let runtime = config.dynamic_ceiling.runtime().unwrap();
+        assert_eq!(runtime.initial_rate, 209715200.0);
+        assert_eq!(runtime.guarantee_rate, 20971520.0);
+        assert_eq!(runtime.guard_cost, 65536.0);
+        assert_eq!(runtime.max_command_cost, 8388608);
+        assert_eq!(
+            runtime.guarantee_burst,
+            std::time::Duration::from_millis(50)
+        );
+        assert_eq!(runtime.elastic_burst, std::time::Duration::from_millis(20));
+        assert_eq!(runtime.debt, std::time::Duration::from_millis(20));
+        assert_eq!(
+            runtime.persist_pressure,
+            std::time::Duration::from_millis(1)
+        );
+        assert_eq!(
+            runtime.queue_recovery,
+            std::time::Duration::from_micros(500)
+        );
+        config.dynamic_ceiling.initial_store_admission_cost_per_sec = 0;
+        assert!(config.validate().is_err());
+        config.dynamic_ceiling.initial_store_admission_cost_per_sec = 209715200;
+        config
+            .dynamic_ceiling
+            .guarantee_eligible_command_cost_threshold = 1_100_000;
+        assert!(config.validate().is_err());
+        config
+            .dynamic_ceiling
+            .guarantee_eligible_command_cost_threshold = 65536;
+        config.dynamic_ceiling.admission_command_cost_limit = 65535;
+        assert!(config.validate().is_err());
+        config.dynamic_ceiling.admission_command_cost_limit = 8388608;
+        config.dynamic_ceiling.raft_io_queue_wait_recovery_threshold = ReadableDuration::millis(1);
+        assert!(config.validate().is_err());
+        config.dynamic_ceiling.raft_io_queue_wait_recovery_threshold =
+            ReadableDuration::micros(500);
+        config.validate().unwrap();
+        config.tenant_ceilings.push(TenantWriteCeilingConfig {
+            keyspace_id: 3,
+            cost_per_sec: 1000,
+            burst: ReadableDuration::millis(20),
+        });
+        assert!(config.validate().is_err());
+        toml::from_str::<WriteAdmissionConfig>(
+            "[dynamic-ceiling]\nenabled = true\nmaximum-cost-per-sec = 419430400",
+        )
+        .unwrap_err();
+        toml::from_str::<WriteAdmissionConfig>(
+            "[dynamic-ceiling]\nenabled = true\n[[dynamic-ceiling.tenants]]\nkeyspace-id = 1",
+        )
+        .unwrap_err();
+    }
+
+    #[test]
+    fn test_scheduler_keyspace_fairness_requires_separated_yatp() {
+        assert!(!Config::default().scheduler_keyspace_fairness.enabled);
+        for (separated, tokio, valid) in [
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+            (false, true, false),
+        ] {
+            let mut config = Config::default();
+            config.use_separated_scheduler_pool = separated;
+            config.scheduler_use_tokio = tokio;
+            config.scheduler_keyspace_fairness.enabled = true;
+            assert_eq!(config.validate().is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn test_scheduler_keyspace_fairness_validation_and_roundtrip() {
+        let mut config = Config::default();
+        config.scheduler_use_tokio = false;
+        config.scheduler_keyspace_fairness.enabled = true;
+        for slice in [0, 100, 1_000, 100_000] {
+            config.scheduler_keyspace_fairness.max_time_slice_us = slice;
+            config.validate().unwrap();
+        }
+        for slice in [1, 99, 100_001, u64::MAX] {
+            config.scheduler_keyspace_fairness.max_time_slice_us = slice;
+            assert!(config.validate().is_err());
+        }
+        config.scheduler_keyspace_fairness.max_time_slice_us = 1_000;
+        config.scheduler_keyspace_fairness.slice_precharge_us = 10_001;
+        assert!(config.validate().is_err());
+        config.scheduler_keyspace_fairness.slice_precharge_us = 100;
+        config.scheduler_keyspace_fairness.use_wall_time = false;
+        config.validate().unwrap();
+        let decoded: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            decoded.scheduler_keyspace_fairness,
+            config.scheduler_keyspace_fairness
+        );
+    }
+
+    #[test]
+    fn test_write_path_metrics_allowlist_is_bounded_and_roundtrips() {
+        let mut config = Config::default();
+        assert!(config.write_path_metrics_keyspaces.is_empty());
+        config.write_path_metrics_keyspaces = vec![1, 2];
+        config.validate().unwrap();
+        let decoded: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(decoded.write_path_metrics_keyspaces, vec![1, 2]);
+        config.write_path_metrics_keyspaces =
+            (0..=tracker::write_path::MAX_KEYSPACES as u32).collect();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_write_admission_config_validation() {
+        let mut config = WriteAdmissionConfig::default();
+        assert_eq!(config.mode, "off");
+        assert!(!config.enable_detailed_diagnostics);
+        assert_eq!(config.key_cost, 588);
+        assert_eq!(config.request_cost, 26_773);
+        for mode in ["off", "dryrun", "auto"] {
+            config.mode = mode.to_owned();
+            config.validate().unwrap();
+        }
+        config.mode = "enabled".to_owned();
+        assert!(config.validate().is_err());
+        config.mode = "auto".to_owned();
+        for wait in [0, 61] {
+            config.max_wait = ReadableDuration::secs(wait);
+            assert!(config.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn test_write_admission_diagnostics_default_and_config_roundtrip() {
+        let config: WriteAdmissionConfig = toml::from_str("mode = 'auto'").unwrap();
+        assert!(!config.enable_detailed_diagnostics);
+        let config: WriteAdmissionConfig =
+            toml::from_str("mode = 'dryrun'\nenable-detailed-diagnostics = true").unwrap();
+        assert!(config.enable_detailed_diagnostics);
+        assert_eq!(
+            toml::from_str::<WriteAdmissionConfig>(&toml::to_string(&config).unwrap()).unwrap(),
+            config
+        );
+    }
+
+    #[test]
+    fn test_write_admission_tenant_ceiling_validation_and_roundtrip() {
+        let mut config: WriteAdmissionConfig = toml::from_str(
+            "[[tenant-ceilings]]\nkeyspace-id = 3\ncost-per-sec = 1048576\nburst = '20ms'",
+        )
+        .unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.tenant_ceilings[0].keyspace_id, 3);
+        assert_eq!(
+            toml::from_str::<WriteAdmissionConfig>(&toml::to_string(&config).unwrap()).unwrap(),
+            config
+        );
+        config
+            .tenant_ceilings
+            .push(config.tenant_ceilings[0].clone());
+        assert!(config.validate().is_err());
+        config.tenant_ceilings.pop();
+        config.tenant_ceilings[0].burst = ReadableDuration::millis(0);
+        assert!(config.validate().is_err());
+        config.tenant_ceilings[0].burst = ReadableDuration::secs(2);
+        assert!(config.validate().is_err());
+        config.tenant_ceilings[0].burst = ReadableDuration::millis(20);
+        config.tenant_ceilings[0].cost_per_sec = 0;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_write_admission_calibration_cost_validation_and_roundtrip() {
+        let mut config: WriteAdmissionConfig =
+            toml::from_str("key-cost = 64\nrequest-cost = 256").unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.key_cost, 64);
+        assert_eq!(config.request_cost, 256);
+        assert_eq!(
+            toml::from_str::<WriteAdmissionConfig>(&toml::to_string(&config).unwrap()).unwrap(),
+            config
+        );
+        for (key_cost, request_cost) in [(0, 1), (1, 0), (u64::MAX, 1), (1, 1 << 53)] {
+            config.key_cost = key_cost;
+            config.request_cost = request_cost;
+            assert!(config.validate().is_err());
+        }
+    }
 
     #[test]
     fn test_check_backup_ts_enabled_by_default() {

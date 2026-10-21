@@ -1471,6 +1471,9 @@ impl Applier {
         if let Some(cmd_cb) = cmd_cb {
             let now = std::time::Instant::now();
             for tracker in cmd_cb.write_trackers() {
+                if let Some(attempt) = &tracker.write_path {
+                    attempt.mark(tracker::write_path::WriteEvent::Applied, now);
+                }
                 tracker.observe(now, &ctx.apply_time, |t| &mut t.metrics.apply_time_nanos);
             }
             if ctx.defer_callbacks_for_cdc {
@@ -1991,6 +1994,7 @@ impl Applier {
                 "callbacks must be moved into pending_cmds before entries are executed"
             );
             let paused_apply = MsgApply {
+                pressure_ticket: apply.pressure_ticket.take(),
                 term: apply.term,
                 entries: remaining_entries,
                 new_role: take_new_role_for_paused_suffix(apply, applied_count),
@@ -2746,6 +2750,12 @@ impl Applier {
             ApplyMsg::Apply { start, apply } => {
                 let apply_wait = start.saturating_elapsed();
                 ctx.apply_wait.observe(apply_wait.as_secs_f64());
+                let now = std::time::Instant::now();
+                for tracker in apply.cbs.iter().flat_map(|p| p.cb.write_trackers()) {
+                    if let Some(attempt) = &tracker.write_path {
+                        attempt.mark(tracker::write_path::WriteEvent::ApplyStarted, now);
+                    }
+                }
                 for tracker in apply
                     .cbs
                     .iter()
@@ -4213,6 +4223,7 @@ mod tests {
                 })
                 .collect();
             MsgApply {
+                pressure_ticket: None,
                 term: 0,
                 entries,
                 new_role: None,
@@ -4368,6 +4379,7 @@ mod tests {
     fn test_encryption_pause_new_role_follows_unapplied_suffix() {
         fn new_apply() -> MsgApply {
             MsgApply {
+                pressure_ticket: None,
                 term: 1,
                 entries: vec![
                     Entry {
@@ -4887,6 +4899,7 @@ mod tests {
             }
             MsgApply {
                 term,
+                pressure_ticket: None,
                 entries,
                 new_role: None,
                 cbs,
@@ -5015,6 +5028,7 @@ mod tests {
             .collect();
         MsgApply {
             term: 1,
+            pressure_ticket: None,
             entries,
             new_role: None,
             cbs: vec![],

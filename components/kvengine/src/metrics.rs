@@ -8,6 +8,22 @@ use prometheus_static_metric::*;
 
 use crate::*;
 
+/// Formats `n` as a decimal Prometheus label without allocating.
+pub fn fmt_u32_metric_label(n: u32, buf: &mut [u8; 10]) -> &str {
+    if n == 0 {
+        buf[0] = b'0';
+        return std::str::from_utf8(&buf[..1]).unwrap();
+    }
+    let mut x = n;
+    let mut i = 10;
+    while x > 0 {
+        i -= 1;
+        buf[i] = b'0' + (x % 10) as u8;
+        x /= 10;
+    }
+    std::str::from_utf8(&buf[i..]).unwrap()
+}
+
 pub fn flush_engine_properties(kv_engine: &Engine, _name: &str) {
     let kv_all_shard_stats = kv_engine.get_all_shard_stats();
     Engine::update_region_huge_table_bytes_metrics(
@@ -393,6 +409,13 @@ lazy_static! {
         &["limiter"]
     )
     .unwrap();
+    pub static ref ENGINE_LIMITER_THROTTLE_BY_KEYSPACE_COUNTER: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_limiter_throttle_by_keyspace_counter",
+            "Throttle events attributed to the write's keyspace. Complements kv_engine_limiter_throttle_counter without changing its labels.",
+            &["limiter", "keyspace_id"]
+        )
+        .unwrap();
     pub static ref ENGINE_LIMITER_THROTTLE_ACTION_COUNTER: IntCounterVec = register_int_counter_vec!(
         "kv_engine_limiter_throttle_action_counter",
         "Counter when different throttling actions happen.",

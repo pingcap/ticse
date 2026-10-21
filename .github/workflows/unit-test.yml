@@ -59,3 +59,16 @@ jobs:
         with:
           name: unit-test-junit-attempt-${{ github.run_attempt }}
           path: target/nextest/ci/junit.xml
+      - name: Run write admission and scheduler fairness tests
+        id: write_admission
+        env:
+          CARGO_INCREMENTAL: "0"
+        working-directory: ./
+        run: |
+          cargo nextest run -P ci -p tikv -p kvengine --lib --features testexport -E 'test(write_admission) | test(write_pressure) | test(scheduler_keyspace_fairness) | test(read_pool_task_fairness_recorder) | test(store_guard) | test(store_memory) | test(admission_ownership)'
+      - name: Upload write admission JUnit report
+        if: always() && steps.write_admission.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: write-admission-junit-attempt-${{ github.run_attempt }}
+          path: target/nextest/ci/junit.xml

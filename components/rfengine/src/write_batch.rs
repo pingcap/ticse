@@ -168,6 +168,27 @@ impl WriteBatch {
         self.peers.values().map(|b| b.encoded_len()).sum()
     }
 
+    /// Splits this batch into independently persistable per-peer batches.
+    ///
+    /// The returned vector is sorted by peer ID so callers do not depend on
+    /// `HashMap` iteration order. The keyspace ID may be unknown for legacy or
+    /// incomplete peer metadata; callers must treat such a batch as requiring
+    /// the original persistence ordering.
+    pub fn split_by_peer(self) -> Vec<(u64, Option<u32>, WriteBatch)> {
+        let mut peers = self.into_vector();
+        peers.sort_unstable_by_key(|peer| peer.peer_id);
+        peers
+            .into_iter()
+            .map(|peer| {
+                let peer_id = peer.peer_id;
+                let keyspace_id = peer.get_keyspace_id();
+                let mut batch = WriteBatch::new();
+                batch.peers.insert(peer_id, peer);
+                (peer_id, keyspace_id, batch)
+            })
+            .collect()
+    }
+
     /// Convert `WriteBatch` into a vector of `PeerBatch` to make the iteration
     /// deterministic.
     pub(crate) fn into_vector(self) -> Vec<PeerBatch> {
@@ -410,5 +431,53 @@ mod tests {
 
         // 10 regions * (1KB raft log + 1KB state) ~= around 20KB
         assert!(wb.estimated_size() > 20 * 1024);
+    }
+
+    #[test]
+    fn test_split_write_batch_by_peer_preserves_keyspace_and_contents() {
+        let mut wb = WriteBatch::new();
+        wb.append_raft_log(
+            20,
+            2,
+            8,
+            &new_raft_entry(EntryType::EntryNormal, 1, 1, b"peer-20", 0),
+        );
+        wb.append_raft_log(
+            10,
+            1,
+            7,
+            &new_raft_entry(EntryType::EntryNormal, 1, 1, b"peer-10", 0),
+        );
+
+        let batches = wb.split_by_peer();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].0, 10);
+        assert_eq!(batches[0].1, Some(7));
+        assert_eq!(batches[0].2.len(), 1);
+        assert_eq!(batches[1].0, 20);
+        assert_eq!(batches[1].1, Some(8));
+        assert_eq!(batches[1].2.len(), 1);
+
+        let mut merged = WriteBatch::new();
+        for (_, _, batch) in batches {
+            merged.merge_write_batch(batch);
+        }
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged.estimated_size(), {
+            let mut original = WriteBatch::new();
+            original.append_raft_log(
+                20,
+                2,
+                8,
+                &new_raft_entry(EntryType::EntryNormal, 1, 1, b"peer-20", 0),
+            );
+            original.append_raft_log(
+                10,
+                1,
+                7,
+                &new_raft_entry(EntryType::EntryNormal, 1, 1, b"peer-10", 0),
+            );
+            original.estimated_size()
+        });
     }
 }

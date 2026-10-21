@@ -1484,11 +1484,24 @@ Why:
 
 ### 25.1 Store And Region Limiters
 
-- Store limiter throttles write throughput based on memtable usage.
+- Store limiter retains its byte-rate curve for unowned/Off/DryRun requests.
+  Dynamic foreground admission uses its independent `store_guard` with the same
+  soft/hard limits; a request-lifetime permit bypasses only the old Store bucket.
+  The guard never blocks committed apply or reclamation and does not convert cost
+  to bytes. Region limiters remain independent.
+- Store enforcement can be disabled independently of Region limiters at startup.
+  Keep its configured soft/hard boundaries when disabled: Store LSM observations
+  still use the soft boundary, independently of token-bucket enforcement.
 - Region limiter controls per-shard memtable and L0 growth.
 - Submitted memtable size and estimated live memory usage are separate stats;
   store/region memory limiters and the memtable-memory gauge use live usage.
 - Throttling uses soft and hard limits with a dynamic speed limit.
+- Scheduler `consume` sleeps the write before Raft. The delay is
+  `max(store-memtable, region-memtable, region-l0table)`.
+- Isolation is per RegionLimiter object, not the `region_id` argument.
+  Cross-keyspace interference on a shared store is therefore not charged to
+  the victim keyspace's region limiter; attribute it with keyspace-labeled
+  throttle metrics instead of unlabeled store counters.
 
 Why:
 
@@ -1537,6 +1550,49 @@ Why:
 
 ## 26. Observability And Debug Aids
 
+### Adaptive write-admission observations
+
+- Engine-scoped memtable allocation counters charge Arena block capacity and
+  Crossbeam retained-object estimates until final readers release them. Shared
+  split backing is charged once. Their O(1) snapshots include retired generations,
+  exclude unapplied writes/RSS, and do not replace periodic usage-stat semantics.
+  The foreground scheduler exports a coherent source tuple with an independent
+  process-lifetime epoch/monotonic origin; scrapes age that tuple without sampling
+  again. Derive growth from source elapsed time, never scrape time minus a
+  separately published age gauge.
+- `EngineCore::write_pressure` shares Store-wide WAL/apply batch lifetime
+  observations with the foreground scheduler. It never blocks engine work.
+- Each tracker also measures the union of outstanding-work intervals between
+  samples, not a sum across concurrent batches. Completion retains the raw
+  peak even if pending count becomes zero. One sampler consumes these windows;
+  timestamps are serialized under the tracker lock to prevent double-counting.
+  The WAL admission policy combines this activity with pressure age; it is not
+  an estimate of physical disk utilization. Apply lifetime semantics are unchanged.
+- The single WAL IO worker records the bounded interval of its actual batching
+  sleep. `pressure_peak` excludes only overlap with the most recent interval,
+  never all historical sleeps or a static configuration allowance. Work spanning
+  multiple cycles and oversleep beyond the deadline therefore remain visible.
+  Completed pressure peaks are retained separately from raw peaks; a later sleep
+  must not erase them. Subtracting one fixed interval preserves age order, so
+  sampling still uses only the oldest live ticket, not a scan of pending work.
+  Raw peak/busy accounting is unchanged. Apply does not record batching pauses.
+- The existing `collect_store_usage_stats` pass publishes a separate LSM epoch:
+  max Store/region memtable and region L0 occupancy relative to soft limits.
+  A missing usable limit means Unknown, not Healthy. Reading a snapshot must
+  not refresh its timestamp or epoch; do not add a full shard-stat scan here.
+- `write_pressure::RaftIoFeedback` is an independent, bounded trailing-window
+  observer: one physical sample per persist call, channel reception deduplicated
+  per envelope, and producer-owned outstanding watermarks. Read-only snapshots
+  never refresh producer timestamps. Dynamic admission uses the independent
+  Store memtable ratio; Region pressure retains its existing limiter scope.
+  Latency quantiles expose conservative bucket bounds: use the lower bound to
+  confirm pressure and the upper bound to confirm healthy recovery. Diagnostic
+  upper bounds alone must not turn histogram rounding into confirmed pressure.
+- TxnFile admission memory uses retained metadata/index sizes, independently
+  of command cost and file bytes; it must not load data or refresh cache TTLs.
+- See [adaptive write admission](../../doc/features/adaptive-write-admission.md)
+  for the experimental scheduler policy and its physical-IO boundary.
+
 ### 26.1 Metrics
 
 - Compaction trigger and result counters track scheduler behavior.
@@ -1554,6 +1610,16 @@ Why:
 - Periodic store-usage collection should use the lightweight cached stats path
   (`collect_store_usage_stats`), which reuses summaries refreshed by
   `Shard::refresh_states()` and only reads live memtable state on demand.
+- `kv_engine_limiter_throttle_counter{limiter}` remains store-wide. Do not add
+  labels to it.
+- `kv_engine_limiter_throttle_by_keyspace_counter{limiter,keyspace_id}`
+  increments when a write from that keyspace is delayed by that limiter.
+- `tikv_scheduler_throttle_duration_seconds` remains unlabeled.
+- `tikv_scheduler_throttle_duration_by_keyspace_seconds{keyspace_id,limiter}`
+  observes the actual scheduler sleep, labeled with the limiter that produced
+  the max delay.
+- `tikv_scheduler_write_bytes_by_keyspace{keyspace_id}` counts write bytes that
+  passed scheduler flow control, including unlimited writes.
 
 ### 26.2 Debug Features
 

@@ -519,6 +519,7 @@ impl EngineCore {
             self.cleanup_unapplied_pending_files(&shard, cs.sequence, PendingFileType::ChangeSet)
         }
         if cs.has_flush() {
+            ENGINE_APPLY_CHANGE_SET_COUNTER.flush.inc();
             self.apply_flush(&shard, cs);
         } else if cs.has_compaction()
             || cs.has_destroy_range()
@@ -1191,7 +1192,7 @@ impl EngineCore {
         let range = ShardRange::from_snap(snap);
         // Increase shard version to make change sets generated before restore shard
         // stale.
-        let new_shard = Shard::new(
+        let new_shard = Shard::with_memtable_memory_usage(
             self.get_engine_id(),
             snap.get_properties(),
             cs.shard_ver + 1,
@@ -1200,6 +1201,7 @@ impl EngineCore {
             old_shard.opt.clone(),
             &self.master_key,
             self.encryption_key_manager.clone(),
+            self.memtable_memory_usage.clone(),
         );
         let snap_data = new_shard.get_data();
         let mut builder = ShardDataBuilder::new(snap_data);

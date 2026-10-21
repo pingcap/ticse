@@ -113,6 +113,7 @@ pub struct RaftBatchSystem {
 
 impl RaftBatchSystem {
     pub fn new(engines: &Engines, conf: Arc<VersionTrack<Config>>) -> Self {
+        engines.kv.write_pressure.attach_raftstore();
         let (store_sender, store_receiver) =
             engines.meta_change_channel.lock().unwrap().take().unwrap();
         let (peer_sender, peer_receiver) = tikv_util::mpsc::unbounded();
@@ -392,13 +393,17 @@ impl RaftBatchSystem {
         self.apply_pool = Some(apply_pool);
 
         let (mut io_worker, io_sender) = IoWorker::new(
-            ctx.engines.raft.clone(),
+            ctx.engines.clone(),
             self.router.clone(),
             ctx.trans.clone(),
             ctx.cfg.value().raft_worker_max_batch_size.0 as usize,
             ctx.cfg.value().io_worker_min_write_duration.0,
             ctx.cfg.value().store_io_notify_capacity,
             ctx.cfg.value().waterfall_metrics,
+            ctx.cfg.value().io_worker_keyspace_fairness,
+            ctx.cfg.value().io_worker_fairness_min_cost.0 as usize,
+            ctx.cfg.value().io_worker_fairness_max_vt_lag.0 as usize,
+            &ctx.cfg.value().io_worker_metrics_keyspaces,
         );
         self.io_sender = Some(io_sender.clone());
         let props = tikv_util::thread_group::current_properties();
@@ -1482,6 +1487,7 @@ pub(crate) struct RaftContext {
     pub(crate) raft_wb: rfengine::WriteBatch,
     pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
+    pub(crate) persist_barrier: bool,
     pub(crate) current_time: Option<Timespec>,
     pub(crate) raft_metrics: RaftMetrics,
     pub(crate) cfg: Config,
@@ -1597,6 +1603,7 @@ impl RaftContext {
             raft_wb: rfengine::WriteBatch::new(),
             raft_wb_entry_trackers: vec![],
             remove_dependents: vec![],
+            persist_barrier: false,
             current_time: None,
             raft_metrics: RaftMetrics::new(cfg.waterfall_metrics),
             cfg,

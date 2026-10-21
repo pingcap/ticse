@@ -98,6 +98,52 @@ lazy_static! {
         "The number of cold-region leader probes waiting for their timeout."
     )
     .unwrap();
+    pub static ref IO_FAIR_PENDING_UNITS: IntGauge = register_int_gauge!(
+        "rfstore_io_fair_pending_units",
+        "The number of Raft persistence units pending in the keyspace-fair IO queue."
+    )
+    .unwrap();
+    pub static ref IO_FAIR_ACTIVE_KEYSPACES: IntGauge = register_int_gauge!(
+        "rfstore_io_fair_active_keyspaces",
+        "The number of keyspaces with pending Raft persistence units."
+    )
+    .unwrap();
+    pub static ref IO_FAIR_CHARGED_BYTES: IntCounter = register_int_counter!(
+        "rfstore_io_fair_charged_bytes_total",
+        "Virtual bytes charged by the keyspace-fair Raft IO scheduler."
+    )
+    .unwrap();
+    pub static ref IO_FAIR_BARRIERS: IntCounter = register_int_counter!(
+        "rfstore_io_fair_barriers_total",
+        "The number of ordering barriers selected by the keyspace-fair Raft IO scheduler."
+    )
+    .unwrap();
+    pub static ref IO_UNIT_STAGE_DURATION: HistogramVec = register_histogram_vec!(
+        "rfstore_io_unit_stage_duration_seconds",
+        "Opt-in per-keyspace Raft IO persistence-unit stage duration; persist is shared batch latency, not tenant IO usage.",
+        &["keyspace_id", "stage"],
+        exponential_buckets(0.00001, 2.0, 19).unwrap()
+    )
+    .unwrap();
+    pub static ref IO_UNIT_ESTIMATED_SIZE: HistogramVec = register_histogram_vec!(
+        "rfstore_io_unit_estimated_bytes",
+        "Opt-in estimated bytes of a selected Raft IO persistence unit by keyspace.",
+        &["keyspace_id"],
+        exponential_buckets(256.0, 2.0, 17).unwrap()
+    )
+    .unwrap();
+    pub static ref IO_BATCH_UNIT_COUNT: Histogram = register_histogram!(
+        "rfstore_io_batch_unit_count",
+        "Opt-in number of persistence units merged into one physical Raft WAL batch.",
+        exponential_buckets(1.0, 2.0, 14).unwrap()
+    )
+    .unwrap();
+    pub static ref IO_BATCH_KEYSPACE_COUNT: Histogram = register_histogram!(
+        "rfstore_io_batch_keyspace_count",
+        "Opt-in number of known keyspaces in one physical Raft WAL batch; ordering barriers are not attributed.",
+        exponential_buckets(1.0, 2.0, 8).unwrap()
+    )
+    .unwrap();
     pub static ref COLD_CAMPAIGN_EVENT_COUNTER_VEC: ColdCampaignEventCounterVec =
         register_static_int_counter_vec!(
             ColdCampaignEventCounterVec,

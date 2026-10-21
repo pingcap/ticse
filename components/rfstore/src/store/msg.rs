@@ -207,6 +207,9 @@ impl ApplyMsg {
         if let ApplyMsg::Apply { apply: m, .. } = self {
             for cb in &mut m.cbs {
                 for tracker in cb.cb.write_trackers_mut() {
+                    if let Some(attempt) = &tracker.write_path {
+                        attempt.mark(tracker::write_path::WriteEvent::ApplyEnqueued, now);
+                    }
                     tracker.observe(now, &metrics.store_time, |t| {
                         t.metrics.write_instant = Some(now);
                         &mut t.metrics.store_time_nanos
@@ -324,22 +327,35 @@ impl fmt::Debug for StoreMsg {
 pub struct PersistReady {
     pub(crate) region_id: u64,
     pub(crate) peer_id: u64,
+    pub(crate) keyspace_id: u32,
     pub(crate) ready_number: u64,
     pub(crate) _commit_idx: u64,
     pub(crate) raft_messages: Vec<RaftMessage>,
 }
 
-/// IOTask contains I/O tasks which need to be persisted to raft db.
-pub(crate) struct IoTask {
+/// One independently schedulable unit of Raft persistence work.
+pub(crate) struct PersistUnit {
+    /// `None` marks an ordering barrier that must retain its position relative
+    /// to all surrounding persistence work.
+    pub(crate) keyspace_id: Option<u32>,
+    pub(crate) pressure_ticket: kvengine::write_pressure::WorkTicket,
+    pub(crate) io_ticket: Option<kvengine::write_pressure::RaftIoTicket>,
+    pub(crate) control_receive_time: Option<StdInstant>,
     pub(crate) readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
     pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
     pub(crate) send_time: Instant,
+    /// Set immediately before sending the completed units to the IO channel.
+    pub(crate) channel_send_time: Option<Instant>,
+    /// Set when the IO worker removes this unit's envelope from the channel.
+    pub(crate) receive_time: Option<Instant>,
+    /// Set when the IO worker selects this unit for a physical WAL batch.
+    pub(crate) selected_time: Option<Instant>,
 }
 
 pub(crate) enum IoWorkerTask {
-    IoTask(IoTask),
+    PersistUnits(Vec<PersistUnit>),
     UpdateConfig {
         max_batch_size: Option<usize>,
         min_write_duration: Option<Duration>,
@@ -358,6 +374,17 @@ impl RaftCommand {
     pub fn new(request: RaftCmdRequest, callback: Callback) -> Self {
         let send_time = Instant::now();
         let request_size = request.compute_size() as usize;
+        for tracker in callback.write_trackers() {
+            if let Some(attempt) = &tracker.write_path {
+                attempt
+                    .metrics
+                    .observe_size(tracker::write_path::SizeUnit::RaftBytes, request_size);
+                attempt.mark(
+                    tracker::write_path::WriteEvent::Enqueued,
+                    std::time::Instant::now(),
+                );
+            }
+        }
         Self {
             request,
             callback,
@@ -369,6 +396,8 @@ impl RaftCommand {
 
 #[derive(Debug)]
 pub struct MsgApply {
+    // Shared across split batches and retained through paused apply.
+    pub(crate) pressure_ticket: Option<kvengine::write_pressure::WorkTicket>,
     pub(crate) term: u64,
     pub(crate) entries: Vec<eraftpb::Entry>,
     pub(crate) new_role: Option<raft::StateRole>,
@@ -399,6 +428,7 @@ impl MsgApply {
         std::mem::swap(&mut split_cbs, &mut self.cbs);
 
         Some(MsgApply {
+            pressure_ticket: self.pressure_ticket.clone(),
             term: self.term,
             entries: split_entries,
             new_role: self.new_role,
@@ -419,8 +449,12 @@ impl MsgApply {
         self.entries.last().map(|e| e.get_index())
     }
 
-    pub fn new_for_replication(entries: Vec<eraftpb::Entry>) -> Self {
+    pub fn new_for_replication(
+        entries: Vec<eraftpb::Entry>,
+        pressure_ticket: Option<kvengine::write_pressure::WorkTicket>,
+    ) -> Self {
         Self {
+            pressure_ticket,
             term: 1,
             entries,
             new_role: None,
@@ -794,6 +828,37 @@ mod tests {
     use kvproto::raft_cmdpb::{CmdType, Request};
 
     use super::*;
+
+    #[test]
+    fn test_apply_pressure_retains_original_batch_across_split_and_pause() {
+        let pressure = kvengine::write_pressure::WorkTracker::default();
+        let mut message = MsgApply {
+            pressure_ticket: Some(pressure.start()),
+            term: 1,
+            entries: (1..=3)
+                .map(|index| {
+                    let mut entry = eraftpb::Entry::default();
+                    entry.set_index(index);
+                    entry
+                })
+                .collect(),
+            new_role: None,
+            cbs: vec![],
+            bucket_meta: None,
+        };
+        let prefix = message.split_off(2).unwrap();
+        drop(prefix);
+        let now = std::time::Instant::now();
+        let sample = pressure.sample(now + std::time::Duration::from_secs(1));
+        assert_eq!(sample.pending, 1);
+        assert!(sample.peak >= std::time::Duration::from_secs(1));
+        // Pausing the suffix must not create a new timestamp or lose the ticket.
+        let paused = message.pressure_ticket.take();
+        drop(message);
+        assert_eq!(pressure.sample(now).pending, 1);
+        drop(paused);
+        assert_eq!(pressure.sample(now).pending, 0);
+    }
 
     #[test]
     fn test_raft_command_size_includes_normal_write_value() {

@@ -31,6 +31,9 @@ pub struct GrpcRequestDuration {
     pub label: GrpcTypeKind,
     pub source: String,
     pub sent: Instant,
+    /// Carries tenant diagnostics through response batching after RPC tracker
+    /// removal.
+    pub write_path: Option<std::sync::Arc<tracker::write_path::WritePathMetrics>>,
 }
 impl GrpcRequestDuration {
     pub fn new(begin: Instant, label: GrpcTypeKind, source: String) -> Self {
@@ -43,6 +46,7 @@ impl GrpcRequestDuration {
             label,
             source,
             sent,
+            write_path: None,
         }
     }
 }

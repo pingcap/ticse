@@ -664,6 +664,8 @@ fn test_serde_custom_tikv_config() {
         titan: titan_db_config,
     };
     value.storage = StorageConfig {
+        write_path_metrics_keyspaces: Vec::new(),
+        write_admission: Default::default(),
         data_dir: "/var".to_owned(),
         gc_ratio_threshold: 1.2,
         max_key_size: 4096,
@@ -677,6 +679,7 @@ fn test_serde_custom_tikv_config() {
         scheduler_pending_write_threshold: ReadableSize::kb(123),
         use_separated_scheduler_pool: true,
         scheduler_use_tokio: true,
+        scheduler_keyspace_fairness: Default::default(),
         enable_get_in_read_pool: true,
         reserve_space: ReadableSize::gb(10),
         reserve_raft_space: ReadableSize::gb(2),
@@ -690,6 +693,7 @@ fn test_serde_custom_tikv_config() {
         ttl_check_poll_interval: ReadableDuration::hours(0),
         flow_control: FlowControlConfig {
             enable: false,
+            store_limiter_enabled: true,
             l0_files_threshold: 10,
             memtables_threshold: 10,
             soft_pending_compaction_bytes_limit: ReadableSize(1),

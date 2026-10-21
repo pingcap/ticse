@@ -18,6 +18,7 @@ use fail::fail_point;
 use kvproto::{errorpb, raft_cmdpb::RaftCmdResponse};
 use memory::MEMTRACE_APPLY_INFLIGHT;
 use pin_project::pin_project;
+use prometheus::Histogram;
 use raftstore::store::{
     local_metrics::{RaftMetrics, StoreWriteMetrics, TimeTracker},
     metrics::{
@@ -41,7 +42,9 @@ use super::*;
 use crate::{
     RaftRouter,
     store::metrics::{
-        COLD_LEADER_PROBE_PENDING_COUNT, STORE_PROC_MSGS_DURATION_HISTOGRAM,
+        COLD_LEADER_PROBE_PENDING_COUNT, IO_BATCH_KEYSPACE_COUNT, IO_BATCH_UNIT_COUNT,
+        IO_FAIR_ACTIVE_KEYSPACES, IO_FAIR_BARRIERS, IO_FAIR_CHARGED_BYTES, IO_FAIR_PENDING_UNITS,
+        IO_UNIT_ESTIMATED_SIZE, IO_UNIT_STAGE_DURATION, STORE_PROC_MSGS_DURATION_HISTOGRAM,
         STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM, STORE_RECV_MSGS_COUNT_HISTOGRAM,
         STORE_RECV_MSGS_DURATION_HISTOGRAM, STORE_RECV_MSGS_SIZE_HISTOGRAM,
         STORE_SEND_AUX_TASK_DURATION_HISTOGRAM, STORE_STORE_MSG_DURATION_HISTOGRAM,
@@ -719,6 +722,13 @@ impl RaftWorker {
     }
 
     fn append_msg(&mut self, inboxes: &mut Inboxes, region_id: u64, msg: Box<PeerMsg>) {
+        if let PeerMsg::RaftCommand(cmd) = msg.as_ref() {
+            for tracker in cmd.callback.write_trackers() {
+                if let Some(attempt) = &tracker.write_path {
+                    attempt.mark(tracker::write_path::WriteEvent::Dequeued, StdInstant::now());
+                }
+            }
+        }
         if let Some(inbox) = inboxes.inboxes.get_mut(&region_id) {
             inbox.msgs.push(msg);
             self.batch_msg_count += 1;
@@ -916,17 +926,174 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
     }
     let raft_wb = mem::take(&mut ctx.raft_wb);
     let remove_dependents = mem::take(&mut ctx.remove_dependents);
+    let persist_barrier = mem::take(&mut ctx.persist_barrier);
     ctx.global.engines.raft.apply(&raft_wb);
     let raft_wb_entry_trackers = mem::take(&mut ctx.raft_wb_entry_trackers);
     let readies = mem::take(&mut ctx.persist_readies);
-    let io_task = IoTask {
+    for tracker in raft_wb_entry_trackers.iter().flatten() {
+        if let Some(attempt) = &tracker.write_path {
+            attempt.mark(
+                tracker::write_path::WriteEvent::IoEnqueued,
+                StdInstant::now(),
+            );
+        }
+    }
+    let mut units = build_persist_units(
         raft_wb,
         readies,
         remove_dependents,
         raft_wb_entry_trackers,
-        send_time: Instant::now(),
-    };
-    io_sender.send(Some(IoWorkerTask::IoTask(io_task))).unwrap();
+        ctx.global.engines.kv.write_pressure.wal.start(),
+        Instant::now(),
+        ctx.cfg.io_worker_keyspace_fairness,
+        persist_barrier,
+    );
+    let feedback = &ctx.global.engines.kv.write_pressure.raft_io;
+    let bytes = units.iter().map(|unit| unit.raft_wb.estimated_size()).sum();
+    let ticket = feedback.start(units.len(), bytes);
+    for unit in &mut units {
+        unit.io_ticket = Some(ticket.clone());
+    }
+    drop(ticket);
+    if !ctx.cfg.io_worker_metrics_keyspaces.is_empty() {
+        let channel_send_time = Instant::now();
+        for unit in &mut units {
+            unit.channel_send_time = Some(channel_send_time);
+        }
+    }
+    io_sender
+        .send(Some(IoWorkerTask::PersistUnits(units)))
+        .unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_persist_units(
+    raft_wb: WriteBatch,
+    readies: Vec<PersistReady>,
+    remove_dependents: Vec<(u64, u64)>,
+    raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
+    pressure_ticket: kvengine::write_pressure::WorkTicket,
+    send_time: Instant,
+    fairness_enabled: bool,
+    persist_barrier: bool,
+) -> Vec<PersistUnit> {
+    let requires_barrier = !fairness_enabled
+        || persist_barrier
+        || !remove_dependents.is_empty()
+        || readies.len() != raft_wb_entry_trackers.len();
+    if requires_barrier {
+        return vec![PersistUnit {
+            keyspace_id: None,
+            pressure_ticket,
+            readies,
+            raft_wb,
+            remove_dependents,
+            raft_wb_entry_trackers,
+            send_time,
+            io_ticket: None,
+            control_receive_time: None,
+            channel_send_time: None,
+            receive_time: None,
+            selected_time: None,
+        }];
+    }
+
+    let mut ready_keyspaces = HashMap::new();
+    let mut keyspace_conflict = false;
+    for ready in &readies {
+        if let Some(old) = ready_keyspaces.insert(ready.peer_id, ready.keyspace_id)
+            && old != ready.keyspace_id
+        {
+            keyspace_conflict = true;
+            break;
+        }
+    }
+
+    let peer_batches = raft_wb.split_by_peer();
+    let has_unknown_keyspace = peer_batches.iter().any(|(peer_id, keyspace_id, _)| {
+        let ready_keyspace = ready_keyspaces.get(peer_id).copied();
+        match (*keyspace_id, ready_keyspace) {
+            (Some(batch), Some(ready)) => batch != ready,
+            (None, None) => true,
+            _ => false,
+        }
+    });
+    if keyspace_conflict || has_unknown_keyspace {
+        let mut raft_wb = WriteBatch::new();
+        for (_, _, peer_batch) in peer_batches {
+            raft_wb.merge_write_batch(peer_batch);
+        }
+        return vec![PersistUnit {
+            keyspace_id: None,
+            pressure_ticket,
+            readies,
+            raft_wb,
+            remove_dependents,
+            raft_wb_entry_trackers,
+            send_time,
+            io_ticket: None,
+            control_receive_time: None,
+            channel_send_time: None,
+            receive_time: None,
+            selected_time: None,
+        }];
+    }
+
+    let mut peer_batches: HashMap<_, _> = peer_batches
+        .into_iter()
+        .map(|(peer_id, keyspace_id, batch)| (peer_id, (keyspace_id, batch)))
+        .collect();
+    let mut unit_positions: HashMap<u64, usize> = HashMap::new();
+    let mut units: Vec<PersistUnit> = Vec::new();
+    for (ready, trackers) in readies.into_iter().zip(raft_wb_entry_trackers) {
+        if let Some(&position) = unit_positions.get(&ready.peer_id) {
+            units[position].readies.push(ready);
+            units[position].raft_wb_entry_trackers.push(trackers);
+            continue;
+        }
+
+        let peer_id = ready.peer_id;
+        let keyspace_id = ready.keyspace_id;
+        let raft_wb = peer_batches
+            .remove(&peer_id)
+            .map(|(_, batch)| batch)
+            .unwrap_or_default();
+        unit_positions.insert(peer_id, units.len());
+        units.push(PersistUnit {
+            keyspace_id: Some(keyspace_id),
+            pressure_ticket: pressure_ticket.clone(),
+            readies: vec![ready],
+            raft_wb,
+            remove_dependents: vec![],
+            raft_wb_entry_trackers: vec![trackers],
+            send_time,
+            io_ticket: None,
+            control_receive_time: None,
+            channel_send_time: None,
+            receive_time: None,
+            selected_time: None,
+        });
+    }
+
+    let mut remaining: Vec<_> = peer_batches.into_iter().collect();
+    remaining.sort_unstable_by_key(|(peer_id, _)| *peer_id);
+    for (_, (keyspace_id, raft_wb)) in remaining {
+        units.push(PersistUnit {
+            keyspace_id,
+            pressure_ticket: pressure_ticket.clone(),
+            readies: vec![],
+            raft_wb,
+            remove_dependents: vec![],
+            raft_wb_entry_trackers: vec![],
+            send_time,
+            io_ticket: None,
+            control_receive_time: None,
+            channel_send_time: None,
+            receive_time: None,
+            selected_time: None,
+        });
+    }
+    units
 }
 
 fn for_each_raft_wb_entry_tracker(
@@ -984,8 +1151,247 @@ fn batch_end(ctx: &mut RaftContext, batch_duration: Duration) {
     ctx.global.destroying.clear();
 }
 
+const IO_FAIR_LEDGER_TTL: Duration = Duration::from_secs(300);
+const IO_FAIR_LEDGER_CLEANUP_INTERVAL: u64 = 1024;
+
+struct ScheduledPersist<T> {
+    sequence: u64,
+    cost: u64,
+    value: T,
+}
+
+struct KeyspacePersistQueue<T> {
+    virtual_time: u64,
+    tasks: VecDeque<ScheduledPersist<T>>,
+    last_active: StdInstant,
+}
+
+struct VirtualTimeFairQueue<T> {
+    keyspaces: HashMap<u32, KeyspacePersistQueue<T>>,
+    barriers: VecDeque<ScheduledPersist<T>>,
+    next_sequence: u64,
+    max_virtual_time: u64,
+    min_cost: u64,
+    max_rejoin_lag: u64,
+    len: usize,
+    pushes_since_cleanup: u64,
+}
+
+impl<T> VirtualTimeFairQueue<T> {
+    fn new(min_cost: usize, max_rejoin_lag: usize) -> Self {
+        Self {
+            keyspaces: HashMap::new(),
+            barriers: VecDeque::new(),
+            next_sequence: 0,
+            max_virtual_time: 0,
+            min_cost: min_cost as u64,
+            max_rejoin_lag: max_rejoin_lag as u64,
+            len: 0,
+            pushes_since_cleanup: 0,
+        }
+    }
+
+    fn push(&mut self, keyspace_id: Option<u32>, cost: usize, value: T) {
+        let task = ScheduledPersist {
+            sequence: self.next_sequence,
+            cost: cost as u64,
+            value,
+        };
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        self.len += 1;
+        self.pushes_since_cleanup += 1;
+
+        if let Some(keyspace_id) = keyspace_id {
+            let now = StdInstant::now();
+            let rejoin_virtual_time = self.max_virtual_time.saturating_sub(self.max_rejoin_lag);
+            let queue = self
+                .keyspaces
+                .entry(keyspace_id)
+                .or_insert_with(|| KeyspacePersistQueue {
+                    virtual_time: rejoin_virtual_time,
+                    tasks: VecDeque::new(),
+                    last_active: now,
+                });
+            if queue.tasks.is_empty() {
+                queue.virtual_time = queue.virtual_time.max(rejoin_virtual_time);
+            }
+            queue.last_active = now;
+            queue.tasks.push_back(task);
+        } else {
+            self.barriers.push_back(task);
+        }
+
+        if self.pushes_since_cleanup >= IO_FAIR_LEDGER_CLEANUP_INTERVAL {
+            self.pushes_since_cleanup = 0;
+            self.keyspaces.retain(|_, queue| {
+                !queue.tasks.is_empty() || queue.last_active.elapsed() <= IO_FAIR_LEDGER_TTL
+            });
+        }
+    }
+
+    fn pop(&mut self) -> Option<(T, bool, u64)> {
+        let barrier_sequence = self
+            .barriers
+            .front()
+            .map(|task| task.sequence)
+            .unwrap_or(u64::MAX);
+        let selected_keyspace = self
+            .keyspaces
+            .iter()
+            .filter_map(|(&keyspace_id, queue)| {
+                let task = queue.tasks.front()?;
+                (task.sequence < barrier_sequence).then_some((
+                    queue.virtual_time,
+                    task.sequence,
+                    keyspace_id,
+                ))
+            })
+            .min();
+
+        if let Some((_, _, keyspace_id)) = selected_keyspace {
+            let queue = self.keyspaces.get_mut(&keyspace_id).unwrap();
+            let task = queue.tasks.pop_front().unwrap();
+            let charged_cost = task.cost.max(self.min_cost);
+            // Charge the full selected cost before choosing another unit. An
+            // oversized write therefore retains its complete virtual-time debt.
+            queue.virtual_time = queue.virtual_time.saturating_add(charged_cost);
+            queue.last_active = StdInstant::now();
+            self.max_virtual_time = self.max_virtual_time.max(queue.virtual_time);
+            self.len -= 1;
+            return Some((task.value, false, charged_cost));
+        }
+
+        let task = self.barriers.pop_front()?;
+        self.len -= 1;
+        Some((task.value, true, task.cost.max(self.min_cost)))
+    }
+
+    fn active_keyspaces(&self) -> usize {
+        self.keyspaces
+            .values()
+            .filter(|queue| !queue.tasks.is_empty())
+            .count()
+    }
+}
+
+enum PersistQueue {
+    Fifo(VecDeque<PersistUnit>),
+    Fair(VirtualTimeFairQueue<PersistUnit>),
+}
+
+#[derive(Clone, Copy)]
+enum IoUnitStage {
+    Prepare,
+    Channel,
+    Pending,
+    Batch,
+    Persist,
+}
+
+impl IoUnitStage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Prepare => "prepare",
+            Self::Channel => "channel",
+            Self::Pending => "pending",
+            Self::Batch => "batch",
+            Self::Persist => "persist",
+        }
+    }
+}
+
+struct IoUnitMetrics {
+    stages: [Histogram; 5],
+    size: Histogram,
+}
+
+/// Only configured keyspaces get per-unit histograms; the default path does
+/// not register labels or take a metrics lock for every persistence unit.
+struct IoDiagnostics {
+    units: HashMap<u32, IoUnitMetrics>,
+}
+
+impl IoDiagnostics {
+    fn new(keyspaces: &[u32]) -> Self {
+        let units = keyspaces
+            .iter()
+            .map(|&id| {
+                let label = id.to_string();
+                let stages = [
+                    IoUnitStage::Prepare,
+                    IoUnitStage::Channel,
+                    IoUnitStage::Pending,
+                    IoUnitStage::Batch,
+                    IoUnitStage::Persist,
+                ]
+                .map(|stage| IO_UNIT_STAGE_DURATION.with_label_values(&[&label, stage.label()]));
+                let size = IO_UNIT_ESTIMATED_SIZE.with_label_values(&[&label]);
+                (id, IoUnitMetrics { stages, size })
+            })
+            .collect();
+        Self { units }
+    }
+
+    fn observe(&self, keyspace_id: Option<u32>, stage: IoUnitStage, duration: Duration) {
+        if let Some(metrics) = keyspace_id.and_then(|id| self.units.get(&id)) {
+            metrics.stages[stage as usize].observe(duration.as_secs_f64());
+        }
+    }
+
+    fn observe_size(&self, keyspace_id: Option<u32>, size: usize) {
+        if let Some(metrics) = keyspace_id.and_then(|id| self.units.get(&id)) {
+            metrics.size.observe(size as f64);
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        !self.units.is_empty()
+    }
+}
+
+impl PersistQueue {
+    fn push(&mut self, unit: PersistUnit) {
+        match self {
+            Self::Fifo(queue) => queue.push_back(unit),
+            Self::Fair(queue) => {
+                let cost = unit.raft_wb.estimated_size();
+                queue.push(unit.keyspace_id, cost, unit);
+            }
+        }
+    }
+
+    fn pop(&mut self) -> Option<(PersistUnit, bool, u64, bool)> {
+        match self {
+            Self::Fifo(queue) => queue.pop_front().map(|unit| (unit, false, 0, false)),
+            Self::Fair(queue) => queue
+                .pop()
+                .map(|(unit, barrier, cost)| (unit, barrier, cost, true)),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Fifo(queue) => queue.len(),
+            Self::Fair(queue) => queue.len,
+        }
+    }
+
+    fn active_keyspaces(&self) -> usize {
+        match self {
+            Self::Fifo(_) => 0,
+            Self::Fair(queue) => queue.active_keyspaces(),
+        }
+    }
+
+    fn is_fair(&self) -> bool {
+        matches!(self, Self::Fair(_))
+    }
+}
+
 pub(crate) struct IoWorker {
     engine: rfengine::RfEngine,
+    wal_pressure: kvengine::write_pressure::WorkTracker,
+    io_feedback: kvengine::write_pressure::RaftIoFeedback,
     receiver: Receiver<Option<IoWorkerTask>>,
     router: RaftRouter,
     trans: Box<dyn Transport>,
@@ -994,19 +1400,26 @@ pub(crate) struct IoWorker {
     // min write duration is used to avoid too frequent write to raft db to avoid write
     // amplification.
     min_write_duration: Duration,
+    pending: PersistQueue,
+    pending_limit: usize,
+    diagnostics: IoDiagnostics,
 
     metrics: StoreWriteMetrics,
 }
 
 impl IoWorker {
     pub(crate) fn new(
-        engine: rfengine::RfEngine,
+        engines: Engines,
         router: RaftRouter,
         trans: Box<dyn Transport>,
         max_batch_size: usize,
         min_write_duration: Duration,
         io_notify_capacity: usize,
         waterfall_metrics: bool,
+        keyspace_fairness: bool,
+        fairness_min_cost: usize,
+        fairness_max_vt_lag: usize,
+        metrics_keyspaces: &[u32],
     ) -> (Self, Sender<Option<IoWorkerTask>>) {
         let (sender, receiver) = if io_notify_capacity == 0 {
             // Represents that there is no limit for io notification channel.
@@ -1016,68 +1429,249 @@ impl IoWorker {
         };
         (
             Self {
-                engine,
+                engine: engines.raft,
+                wal_pressure: engines.kv.write_pressure.wal.clone(),
+                io_feedback: engines.kv.write_pressure.raft_io.clone(),
                 receiver,
                 router,
                 trans,
                 wb: Default::default(),
                 max_batch_size,
                 min_write_duration,
+                pending: if keyspace_fairness {
+                    PersistQueue::Fair(VirtualTimeFairQueue::new(
+                        fairness_min_cost,
+                        fairness_max_vt_lag,
+                    ))
+                } else {
+                    PersistQueue::Fifo(VecDeque::new())
+                },
+                pending_limit: if io_notify_capacity == 0 {
+                    usize::MAX
+                } else {
+                    io_notify_capacity
+                },
+                diagnostics: IoDiagnostics::new(metrics_keyspaces),
                 metrics: StoreWriteMetrics::new(waterfall_metrics),
             },
             sender,
         )
     }
 
-    fn handle_io_task(&self, io_task: IoTask, tasks: &mut Vec<IoTask>) -> usize {
+    fn handle_io_task(&self, mut io_task: PersistUnit, tasks: &mut Vec<PersistUnit>) -> usize {
+        let now = StdInstant::now();
+        if let Some(received) = io_task
+            .control_receive_time
+            .filter(|_| io_task.io_ticket.is_some())
+        {
+            self.io_feedback
+                .select(received, io_task.raft_wb.estimated_size());
+        }
+        if self.diagnostics.enabled() {
+            let diagnostic_now = Instant::now();
+            let receive_time = io_task
+                .receive_time
+                .expect("IO task must be received before selection");
+            let channel_send_time = io_task
+                .channel_send_time
+                .expect("diagnostic IO task must have a channel send time");
+            io_task.selected_time = Some(diagnostic_now);
+            self.diagnostics.observe(
+                io_task.keyspace_id,
+                IoUnitStage::Prepare,
+                channel_send_time.saturating_duration_since(io_task.send_time),
+            );
+            self.diagnostics.observe(
+                io_task.keyspace_id,
+                IoUnitStage::Channel,
+                receive_time.saturating_duration_since(channel_send_time),
+            );
+            self.diagnostics.observe(
+                io_task.keyspace_id,
+                IoUnitStage::Pending,
+                diagnostic_now.saturating_duration_since(receive_time),
+            );
+        }
+        for tracker in io_task.raft_wb_entry_trackers.iter().flatten() {
+            if let Some(attempt) = &tracker.write_path {
+                attempt.mark(tracker::write_path::WriteEvent::IoDequeued, now);
+            }
+        }
         self.metrics
             .task_wait
             .observe(duration_to_sec(io_task.send_time.saturating_elapsed()));
 
         let size = io_task.raft_wb.estimated_size();
+        if self.diagnostics.enabled() {
+            self.diagnostics.observe_size(io_task.keyspace_id, size);
+        }
         tasks.push(io_task);
         size
     }
 
     pub(crate) fn run(&mut self) {
-        while let Ok(Some(t)) = self.receiver.recv() {
-            match t {
-                IoWorkerTask::IoTask(io_task) => {
-                    let len = self.receiver.len();
-                    let mut tasks = Vec::with_capacity(len + 1);
+        if self.pending.is_fair() {
+            self.run_fair();
+        } else {
+            self.run_fifo();
+        }
+        IO_FAIR_PENDING_UNITS.set(0);
+        IO_FAIR_ACTIVE_KEYSPACES.set(0);
+    }
 
-                    let mut total_estimated_size = self.handle_io_task(io_task, &mut tasks);
-                    for _ in 0..len {
-                        if total_estimated_size >= self.max_batch_size {
-                            break;
-                        }
-
-                        let task = self.receiver.recv().unwrap();
-                        if task.is_none() {
-                            return;
-                        }
-                        match task.unwrap() {
-                            IoWorkerTask::IoTask(io_task) => {
-                                total_estimated_size += self.handle_io_task(io_task, &mut tasks);
-                            }
-                            IoWorkerTask::UpdateConfig {
-                                max_batch_size,
-                                min_write_duration,
-                            } => {
-                                self.update_config(max_batch_size, min_write_duration);
-                            }
-                        }
-                    }
-
-                    self.handle_tasks(tasks);
-                }
-                IoWorkerTask::UpdateConfig {
+    fn run_fifo(&mut self) {
+        while let Ok(Some(task)) = self.receiver.recv() {
+            let IoWorkerTask::PersistUnits(units) = task else {
+                if let IoWorkerTask::UpdateConfig {
                     max_batch_size,
                     min_write_duration,
-                } => {
+                } = task
+                {
                     self.update_config(max_batch_size, min_write_duration);
                 }
+                continue;
+            };
+
+            let mut tasks = Vec::new();
+            let mut total_estimated_size = 0;
+            self.append_fifo_units(units, Instant::now(), &mut tasks, &mut total_estimated_size);
+            let available = self.receiver.len();
+            for _ in 0..available {
+                if total_estimated_size >= self.max_batch_size {
+                    break;
+                }
+                match self.receiver.recv() {
+                    Ok(Some(IoWorkerTask::PersistUnits(units))) => {
+                        self.append_fifo_units(
+                            units,
+                            Instant::now(),
+                            &mut tasks,
+                            &mut total_estimated_size,
+                        );
+                    }
+                    Ok(Some(IoWorkerTask::UpdateConfig {
+                        max_batch_size,
+                        min_write_duration,
+                    })) => self.update_config(max_batch_size, min_write_duration),
+                    Ok(None) | Err(_) => {
+                        if !tasks.is_empty() {
+                            self.handle_tasks(tasks);
+                        }
+                        return;
+                    }
+                }
             }
+            if !tasks.is_empty() {
+                self.handle_tasks(tasks);
+            }
+        }
+    }
+
+    fn append_fifo_units(
+        &mut self,
+        mut units: Vec<PersistUnit>,
+        receive_time: Instant,
+        tasks: &mut Vec<PersistUnit>,
+        total_estimated_size: &mut usize,
+    ) {
+        let control_now = StdInstant::now();
+        for unit in &mut units {
+            if let Some(ticket) = &unit.io_ticket {
+                ticket.receive(control_now);
+            }
+            unit.control_receive_time = Some(control_now);
+        }
+        for mut unit in units {
+            if *total_estimated_size >= self.max_batch_size && !tasks.is_empty() {
+                self.handle_tasks(mem::take(tasks));
+                *total_estimated_size = 0;
+            }
+            if self.diagnostics.enabled() {
+                unit.receive_time = Some(receive_time);
+            }
+            *total_estimated_size += self.handle_io_task(unit, tasks);
+        }
+    }
+
+    fn run_fair(&mut self) {
+        let mut stopping = false;
+        loop {
+            if self.pending.len() == 0 && !stopping {
+                match self.receiver.recv() {
+                    Ok(Some(task)) => self.enqueue(task),
+                    Ok(None) | Err(_) => stopping = true,
+                }
+            }
+
+            let available = self
+                .receiver
+                .len()
+                .min(self.pending_limit.saturating_sub(self.pending.len()));
+            for _ in 0..available {
+                match self.receiver.recv() {
+                    Ok(Some(task)) => self.enqueue(task),
+                    Ok(None) | Err(_) => {
+                        stopping = true;
+                        break;
+                    }
+                }
+            }
+
+            if self.pending.len() == 0 {
+                if stopping {
+                    break;
+                }
+                continue;
+            }
+
+            let mut tasks = Vec::new();
+            let mut total_estimated_size = 0;
+            while total_estimated_size < self.max_batch_size || tasks.is_empty() {
+                let Some((unit, barrier, charged_cost, fair)) = self.pending.pop() else {
+                    break;
+                };
+                if fair {
+                    IO_FAIR_CHARGED_BYTES.inc_by(charged_cost);
+                    if barrier {
+                        IO_FAIR_BARRIERS.inc();
+                    }
+                }
+                total_estimated_size += self.handle_io_task(unit, &mut tasks);
+                if barrier {
+                    break;
+                }
+            }
+            self.refresh_fair_queue_metrics();
+            self.handle_tasks(tasks);
+        }
+    }
+
+    fn enqueue(&mut self, task: IoWorkerTask) {
+        match task {
+            IoWorkerTask::PersistUnits(units) => {
+                let receive_time = self.diagnostics.enabled().then(Instant::now);
+                let control_now = StdInstant::now();
+                for mut unit in units {
+                    if let Some(ticket) = &unit.io_ticket {
+                        ticket.receive(control_now);
+                    }
+                    unit.control_receive_time = Some(control_now);
+                    unit.receive_time = receive_time;
+                    self.pending.push(unit);
+                }
+                self.refresh_fair_queue_metrics();
+            }
+            IoWorkerTask::UpdateConfig {
+                max_batch_size,
+                min_write_duration,
+            } => self.update_config(max_batch_size, min_write_duration),
+        }
+    }
+
+    fn refresh_fair_queue_metrics(&self) {
+        if self.pending.is_fair() {
+            IO_FAIR_PENDING_UNITS.set(self.pending.len() as i64);
+            IO_FAIR_ACTIVE_KEYSPACES.set(self.pending.active_keyspaces() as i64);
         }
     }
 
@@ -1095,7 +1689,7 @@ impl IoWorker {
         }
     }
 
-    fn handle_tasks(&mut self, mut tasks: Vec<IoTask>) {
+    fn handle_tasks(&mut self, mut tasks: Vec<PersistUnit>) {
         let now = StdInstant::now();
         for task in &mut tasks {
             if !task.raft_wb.is_empty() {
@@ -1107,17 +1701,28 @@ impl IoWorker {
         }
 
         let timer = StdInstant::now();
+        let batch_start = self.diagnostics.enabled().then(Instant::now);
         let mut after_write = timer;
-        if !self.wb.is_empty() {
+        let persisted = !self.wb.is_empty();
+        if persisted {
+            if self.diagnostics.enabled() {
+                IO_BATCH_UNIT_COUNT.observe(tasks.len() as f64);
+                let keyspaces: HashSet<_> =
+                    tasks.iter().filter_map(|unit| unit.keyspace_id).collect();
+                IO_BATCH_KEYSPACE_COUNT.observe(keyspaces.len() as f64);
+            }
             let wb = mem::take(&mut self.wb);
             fail_point!(
                 "rfstore_before_save_on_store_1",
                 self.engine.get_engine_id() == 1,
                 |_| {}
             );
+            self.io_feedback.begin_persist();
             let write_size = self.engine.persist(wb).unwrap();
             after_write = StdInstant::now();
             let write_raft_db_dur = after_write.saturating_duration_since(timer);
+            self.io_feedback
+                .finish_persist(write_raft_db_dur, write_size);
             if write_raft_db_dur > Duration::from_millis(40) {
                 info!(
                     "io worker write raft db takes too long {:?}， size {}",
@@ -1131,6 +1736,36 @@ impl IoWorker {
         // Waterfall metrics: record the timestamp when raft entries are persisted.
         let now = StdInstant::now();
         for mut task in tasks {
+            if self.diagnostics.enabled() {
+                let selected_time = task
+                    .selected_time
+                    .expect("IO task must be selected before persistence");
+                self.diagnostics.observe(
+                    task.keyspace_id,
+                    IoUnitStage::Batch,
+                    batch_start
+                        .expect("diagnostic batch start must be recorded")
+                        .saturating_duration_since(selected_time),
+                );
+                if persisted {
+                    self.diagnostics.observe(
+                        task.keyspace_id,
+                        IoUnitStage::Persist,
+                        after_write.saturating_duration_since(timer),
+                    );
+                }
+            }
+            for tracker in task.raft_wb_entry_trackers.iter().flatten() {
+                if let Some(attempt) = &tracker.write_path {
+                    if !persisted {
+                        continue;
+                    }
+                    attempt.mark(tracker::write_path::WriteEvent::PersistStarted, timer);
+                    attempt.mark(tracker::write_path::WriteEvent::Persisted, after_write);
+                }
+            }
+            drop(task.pressure_ticket);
+            drop(task.io_ticket);
             observe_write_end(&mut task.raft_wb_entry_trackers, &self.metrics, now);
 
             for mut ready in task.readies {
@@ -1162,6 +1797,8 @@ impl IoWorker {
         let handle_time = end_time.saturating_duration_since(timer);
         if self.min_write_duration > handle_time {
             let duration = self.min_write_duration - handle_time;
+            self.wal_pressure.record_batching_pause(duration);
+            self.io_feedback.record_batching_pause(duration);
             std::thread::sleep(duration);
             STORE_WRITE_MIN_WRITE_PAUSE_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
         }
@@ -1492,6 +2129,140 @@ mod tests {
         let second = take_expired_cold_deadlines(&mut deadlines, &mut heap, now, 2);
         assert_eq!(second.len(), 1);
         assert!(deadlines.is_empty());
+    }
+
+    #[test]
+    fn test_virtual_time_queue_charges_size_before_next_selection() {
+        let mut queue = VirtualTimeFairQueue::new(1, 100);
+        queue.push(Some(1), 100, "large");
+        queue.push(Some(1), 1, "offender-next");
+        queue.push(Some(2), 1, "victim-1");
+        queue.push(Some(2), 1, "victim-2");
+
+        assert_eq!(queue.pop().unwrap().0, "large");
+        assert_eq!(queue.pop().unwrap().0, "victim-1");
+        assert_eq!(queue.pop().unwrap().0, "victim-2");
+        assert_eq!(queue.pop().unwrap().0, "offender-next");
+    }
+
+    #[test]
+    fn test_virtual_time_queue_preserves_barrier_order() {
+        let mut queue = VirtualTimeFairQueue::new(1, 100);
+        queue.push(Some(1), 10, "before");
+        queue.push(None, 0, "barrier");
+        queue.push(Some(2), 1, "after");
+
+        assert_eq!(queue.pop().unwrap(), ("before", false, 10));
+        assert_eq!(queue.pop().unwrap(), ("barrier", true, 1));
+        assert_eq!(queue.pop().unwrap(), ("after", false, 1));
+    }
+
+    #[test]
+    fn test_virtual_time_queue_bounds_idle_credit_and_keeps_oversize_debt() {
+        let mut queue = VirtualTimeFairQueue::new(1, 10);
+        queue.push(Some(1), 100, "large");
+        assert_eq!(queue.pop().unwrap().0, "large");
+
+        queue.push(Some(1), 1, "same-keyspace");
+        queue.push(Some(2), 1, "new-keyspace");
+        assert_eq!(queue.keyspaces[&1].virtual_time, 100);
+        assert_eq!(queue.keyspaces[&2].virtual_time, 90);
+        assert_eq!(queue.pop().unwrap().0, "new-keyspace");
+    }
+
+    #[test]
+    fn test_build_persist_units_splits_by_ready_keyspace() {
+        let mut raft_wb = WriteBatch::new();
+        for (peer_id, region_id, keyspace_id) in [(20, 2, 2), (10, 1, 1)] {
+            raft_wb.append_raft_log(
+                peer_id,
+                region_id,
+                keyspace_id,
+                &raft_proto::eraftpb::Entry {
+                    index: 1,
+                    term: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        let readies = vec![
+            PersistReady {
+                region_id: 2,
+                peer_id: 20,
+                keyspace_id: 2,
+                ready_number: 1,
+                _commit_idx: 1,
+                raft_messages: vec![],
+            },
+            PersistReady {
+                region_id: 1,
+                peer_id: 10,
+                keyspace_id: 1,
+                ready_number: 1,
+                _commit_idx: 1,
+                raft_messages: vec![],
+            },
+        ];
+        let pressure = kvengine::write_pressure::WorkTracker::default();
+
+        let units = build_persist_units(
+            raft_wb,
+            readies,
+            vec![],
+            vec![vec![], vec![]],
+            pressure.start(),
+            Instant::now(),
+            true,
+            false,
+        );
+
+        assert_eq!(units.len(), 2);
+        assert_eq!(units[0].keyspace_id, Some(2));
+        assert_eq!(units[0].raft_wb.len(), 1);
+        assert_eq!(units[1].keyspace_id, Some(1));
+        assert_eq!(units[1].raft_wb.len(), 1);
+    }
+
+    #[test]
+    fn test_build_persist_units_keeps_cross_peer_barrier_atomic() {
+        let mut raft_wb = WriteBatch::new();
+        raft_wb.append_raft_log(
+            10,
+            1,
+            1,
+            &raft_proto::eraftpb::Entry {
+                index: 1,
+                term: 1,
+                ..Default::default()
+            },
+        );
+        raft_wb.append_raft_log(
+            20,
+            2,
+            2,
+            &raft_proto::eraftpb::Entry {
+                index: 1,
+                term: 1,
+                ..Default::default()
+            },
+        );
+        let pressure = kvengine::write_pressure::WorkTracker::default();
+
+        let units = build_persist_units(
+            raft_wb,
+            vec![],
+            vec![(10, 20)],
+            vec![],
+            pressure.start(),
+            Instant::now(),
+            true,
+            true,
+        );
+
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].keyspace_id, None);
+        assert_eq!(units[0].raft_wb.len(), 2);
+        assert_eq!(units[0].remove_dependents, vec![(10, 20)]);
     }
 }
 

@@ -1,5 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
+pub mod store_guard;
+
 use std::{
     marker::PhantomData,
     sync::{
@@ -21,9 +23,39 @@ use crate::{
     KvEngineConfig, Options, ShardTag,
     metrics::{
         ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION, ENGINE_DFS_LOAD_MEMORY_WAITING_REQUIRED_LOADS,
-        ENGINE_LIMITER_THROTTLE_ACTION_COUNTER, ENGINE_LIMITER_THROTTLE_COUNTER,
+        ENGINE_LIMITER_THROTTLE_ACTION_COUNTER, ENGINE_LIMITER_THROTTLE_BY_KEYSPACE_COUNTER,
+        ENGINE_LIMITER_THROTTLE_COUNTER, fmt_u32_metric_label,
     },
 };
+
+/// Delay produced by a write-rate limiter, plus the limiter that produced it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThrottleDelay {
+    pub duration: Duration,
+    /// `store-memtable`, `region-memtable`, `region-l0table`, or empty when
+    /// the limiter did not delay the write.
+    pub limiter: &'static str,
+}
+
+impl ThrottleDelay {
+    pub const UNLIMITED: Self = Self {
+        duration: Duration::ZERO,
+        limiter: "",
+    };
+
+    pub fn is_zero(&self) -> bool {
+        self.duration.is_zero()
+    }
+
+    /// Keep the longer delay. On a tie, prefer `self`.
+    pub fn max(self, other: Self) -> Self {
+        if other.duration > self.duration {
+            other
+        } else {
+            self
+        }
+    }
+}
 
 /// Default ratio applied to `hard_limit` to define the bursting threshold
 /// (i.e. `hard_limit * (1.0 + DEFAULT_BURST_RATIO)`).
@@ -112,16 +144,35 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
         self.options.enable
     }
 
-    pub fn consume(&self, _region_id: u64, bytes: usize) -> Duration {
-        let dur = self.limiter.consume_duration(bytes);
-        if !dur.is_zero() {
-            self.throttle_metric.inc();
+    pub fn consume(&self, region_id: u64, bytes: usize, keyspace_id: u32) -> Duration {
+        self.consume_delay(region_id, bytes, keyspace_id).duration
+    }
+
+    /// Charges `bytes` and returns the delay together with this limiter's tag.
+    pub fn consume_delay(&self, _region_id: u64, bytes: usize, keyspace_id: u32) -> ThrottleDelay {
+        if !self.enabled() {
+            return ThrottleDelay::UNLIMITED;
         }
-        dur
+        let duration = self.limiter.consume_duration(bytes);
+        if duration.is_zero() {
+            return ThrottleDelay::UNLIMITED;
+        }
+        self.throttle_metric.inc();
+        let mut buf = [0u8; 10];
+        let keyspace = fmt_u32_metric_label(keyspace_id, &mut buf);
+        ENGINE_LIMITER_THROTTLE_BY_KEYSPACE_COUNTER
+            .with_label_values(&[Ty::TAG, keyspace])
+            .inc();
+        ThrottleDelay {
+            duration,
+            limiter: Ty::TAG,
+        }
     }
 
     pub fn unconsume(&self, _region_id: u64, bytes: usize) {
-        self.limiter.unconsume(bytes);
+        if self.enabled() {
+            self.limiter.unconsume(bytes);
+        }
     }
 
     pub fn is_unlimited(&self, _region_id: u64) -> bool {
@@ -143,12 +194,25 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
         }
     }
 
+    /// Configured memory boundary, also available when legacy throttling is
+    /// off.
+    pub fn soft_resource_limit(&self) -> u64 {
+        self.options.soft_limit
+    }
+
+    /// Configured hard boundary, independently of legacy token enforcement.
+    pub fn hard_resource_limit(&self) -> u64 {
+        self.options.hard_limit
+    }
+
     pub fn speed_limit(&self) -> f64 {
         self.limiter.speed_limit()
     }
 
     pub fn set_speed_limit(&self, _region_id: u64, speed_limit: f64) {
-        self.limiter.set_speed_limit(speed_limit);
+        if self.enabled() {
+            self.limiter.set_speed_limit(speed_limit);
+        }
     }
 }
 
@@ -437,11 +501,21 @@ impl RegionLimiter {
         self.memtable.options.enable || self.l0table.options.enable
     }
 
-    pub fn consume(&self, region_id: u64, bytes: usize) -> Duration {
-        std::cmp::max(
-            self.memtable.consume(region_id, bytes),
-            self.l0table.consume(region_id, bytes),
-        )
+    pub fn consume(&self, region_id: u64, bytes: usize, keyspace_id: u32) -> Duration {
+        self.consume_delay(region_id, bytes, keyspace_id).duration
+    }
+
+    /// Charges both region buckets and returns the longer delay.
+    pub fn consume_delay(&self, region_id: u64, bytes: usize, keyspace_id: u32) -> ThrottleDelay {
+        let mem = self.memtable.consume_delay(region_id, bytes, keyspace_id);
+        let l0 = self.l0table.consume_delay(region_id, bytes, keyspace_id);
+        mem.max(l0)
+    }
+
+    /// Sets token-bucket speeds. Tests use this to force a known delay.
+    pub fn set_speed_limits(&self, memtable: f64, l0table: f64) {
+        self.memtable.set_speed_limit(0, memtable);
+        self.l0table.set_speed_limit(0, l0table);
     }
 
     pub fn unconsume(&self, region_id: u64, bytes: usize) {
@@ -1207,5 +1281,96 @@ mod tests {
 
         set_memory_usage_for_test(previous_usage);
         register_memory_usage_throttling_level(previous_throttling_level);
+    }
+
+    #[test]
+    fn test_fmt_u32_metric_label() {
+        let mut buf = [0u8; 10];
+        assert_eq!(fmt_u32_metric_label(0, &mut buf), "0");
+        assert_eq!(fmt_u32_metric_label(42, &mut buf), "42");
+        assert_eq!(fmt_u32_metric_label(u32::MAX, &mut buf), "4294967295");
+    }
+
+    #[test]
+    fn test_disabled_store_limiter_keeps_pressure_limit_without_throttling() {
+        let limiter = StoreLimiter::new(LimiterOptions {
+            enable: false,
+            soft_limit: 1024,
+            hard_limit: 2048,
+            max_speed_limit: 4096,
+            min_speed_limit: 1024,
+        });
+        let labeled = ENGINE_LIMITER_THROTTLE_BY_KEYSPACE_COUNTER
+            .with_label_values(&[StoreMemTable::TAG, "910014"]);
+        let before = labeled.get();
+
+        limiter.set_speed_limit(0, 1.0);
+        limiter.update_usage(&ShardTag::default(), 4096, || {
+            panic!("disabled enforcement must not evaluate process-memory throttling")
+        });
+        assert!(!limiter.enabled());
+        assert!(limiter.is_unlimited(0));
+        assert_eq!(limiter.soft_resource_limit(), 1024);
+        assert_eq!(limiter.hard_resource_limit(), 2048);
+        // The existing quota metric describes enforcement, not the configured
+        // LSM reference boundary retained above.
+        assert_eq!(limiter.resource_max_limit(), 0);
+        assert_eq!(
+            limiter.consume_delay(1, 4096, 910_014),
+            ThrottleDelay::UNLIMITED
+        );
+        assert_eq!(limiter.total_bytes_consumed(0), 0);
+        limiter.unconsume(1, 4096);
+        assert_eq!(limiter.total_bytes_consumed(0), 0);
+        assert_eq!(labeled.get(), before);
+    }
+
+    #[test]
+    fn test_consume_records_throttle_by_keyspace() {
+        let limiter = WriteRateLimiter::<RegionMemTable>::new(LimiterOptions {
+            enable: true,
+            ..Default::default()
+        });
+        const KEYSPACE_ID: u32 = 910_001;
+        let labeled = ENGINE_LIMITER_THROTTLE_BY_KEYSPACE_COUNTER
+            .with_label_values(&[RegionMemTable::TAG, "910001"]);
+        let unlabeled = ENGINE_LIMITER_THROTTLE_COUNTER.with_label_values(&[RegionMemTable::TAG]);
+
+        limiter.set_speed_limit(0, f64::INFINITY);
+        let unlimited = limiter.consume_delay(1, 4096, KEYSPACE_ID);
+        assert!(unlimited.is_zero());
+        assert_eq!(unlimited.limiter, "");
+        let labeled_before = labeled.get();
+        let unlabeled_before = unlabeled.get();
+
+        limiter.set_speed_limit(0, 1.0);
+        let delayed = limiter.consume_delay(1, 4096, KEYSPACE_ID);
+        assert!(!delayed.is_zero());
+        assert_eq!(delayed.limiter, RegionMemTable::TAG);
+        assert_eq!(labeled.get(), labeled_before + 1);
+        assert_eq!(unlabeled.get(), unlabeled_before + 1);
+    }
+
+    #[test]
+    fn test_region_limiter_consume_delay_picks_slower_bucket() {
+        let limiter = RegionLimiter::new(
+            LimiterOptions {
+                enable: true,
+                ..Default::default()
+            },
+            LimiterOptions {
+                enable: true,
+                ..Default::default()
+            },
+        );
+        limiter.set_speed_limits(1.0, f64::INFINITY);
+        let mem_wins = limiter.consume_delay(1, 4096, 910_002);
+        assert!(!mem_wins.is_zero());
+        assert_eq!(mem_wins.limiter, RegionMemTable::TAG);
+
+        limiter.set_speed_limits(f64::INFINITY, 1.0);
+        let l0_wins = limiter.consume_delay(1, 4096, 910_003);
+        assert!(!l0_wins.is_zero());
+        assert_eq!(l0_wins.limiter, RegionL0Table::TAG);
     }
 }
