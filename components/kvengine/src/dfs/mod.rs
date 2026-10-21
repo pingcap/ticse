@@ -32,6 +32,10 @@ pub use config::{
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage};
 use farmhash::fingerprint64;
 use file_system;
+use futures::{
+    Stream, StreamExt, TryStreamExt, future,
+    stream::{self, BoxStream},
+};
 pub use gcs_oauth::GcsOAuthDispatcher;
 pub use metrics::*;
 pub use multipart_upload::*;
@@ -43,6 +47,7 @@ pub use s3_overlay::OverlaidFs;
 use thiserror::Error;
 use tikv_util::{
     memory::{MemoryQuota, OwnedAllocated},
+    stream::try_merge_sorted,
     sys::thread::ThreadBuildWrapper,
     time::{Instant, Limiter},
 };
@@ -63,6 +68,7 @@ use crate::{
 
 /// The largest interval between DFS retry attempts.
 pub(crate) const MAX_RETRY_BACKOFF_DURATION: Duration = Duration::from_secs(600);
+const LIST_PAGE_SIZE: u32 = 1_000;
 
 pub(crate) fn retry_sleep_duration(retry_count: u32, interval: Duration) -> Duration {
     let multiplier = 1u32.checked_shl(retry_count).unwrap_or(u32::MAX);
@@ -160,6 +166,33 @@ pub trait Dfs: Any + Sync + Send {
         _max_keys: Option<u32>,
     ) -> Result<(Vec<ListObjectContent>, bool, Option<String>)> {
         Err(Error::Other("list is unsupported".to_string()))
+    }
+
+    /// Lazily enumerates saved files of this type in ascending, unique ID
+    /// order. Listing consistency follows the backend; the first error ends
+    /// the stream. The default implementation merges object-store hash
+    /// partitions.
+    fn enumerate(&self, file_type: FileType) -> BoxStream<'_, Result<u64>> {
+        let partitions = (u8::MIN..=u8::MAX).map(move |partition| {
+            let prefix = format!("{}{partition:02x}/", file_type.prefix());
+            stream::try_unfold(
+                (Some(String::new()), prefix),
+                move |(cursor, prefix)| async move {
+                    let Some(cursor) = cursor else {
+                        return Ok::<_, Error>(None);
+                    };
+                    let (objects, _, next) = self
+                        .list(&cursor, Some(&prefix), Some(LIST_PAGE_SIZE))
+                        .await?;
+                    let ids = objects.into_iter().filter_map(move |object| {
+                        file_type.file_id_from_key(&object.key).transpose()
+                    });
+                    Ok(Some((stream::iter(ids), (next, prefix))))
+                },
+            )
+            .try_flatten()
+        });
+        dedup_ids(try_merge_sorted(partitions, |id| *id)).boxed()
     }
 
     async fn get_object(
@@ -295,51 +328,16 @@ pub trait Dfs: Any + Sync + Send {
         Err(format!("multipart upload is not supported for {}", key))
     }
 
+    /// Returns the backend key used to address this file.
     fn file_key(&self, file_id: u64, file_type: FileType) -> String {
-        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
-        let prefix = self.get_prefix();
-        match file_type {
-            FileType::Sst => {
-                format!("{}/{:02x}/{:016x}.sst", prefix, idx, file_id)
-            }
-            FileType::Blob => {
-                format!("{}/blob/{:02x}/{:016x}.blob", prefix, idx, file_id)
-            }
-            FileType::TxnChunk => {
-                format!("{}/txn/{:02x}/{:016x}.txn", prefix, idx, file_id)
-            }
-            FileType::Schema => {
-                format!("{}/schema/{:02x}/{:016x}.schema", prefix, idx, file_id)
-            }
-            FileType::Columnar => {
-                format!("{}/col/{:02x}/{:016x}.col", prefix, idx, file_id)
-            }
-            FileType::VectorIndex => {
-                format!("{}/vec/{:02x}/{:016x}.vec", prefix, idx, file_id)
-            }
-            FileType::FtsPackedFile => {
-                format!("{}/fts/{:02x}/{:016x}.ftspack", prefix, idx, file_id)
-            }
-            FileType::FtsDedicatedFile => {
-                format!("{}/fts/{:02x}/{:016x}.ftsded", prefix, idx, file_id)
-            }
-            FileType::EncryptionDict => {
-                format!("{}/encdict/{:02x}/{:016x}.encdict", prefix, idx, file_id)
-            }
-            FileType::RaftLogSegment => {
-                format!(
-                    "{}/raft_log/segments/{:02x}/{:016x}.segment",
-                    prefix, idx, file_id
-                )
-            }
-            FileType::RaftLogSegmentData => {
-                format!(
-                    "{}/raft_log/segment_data/{:02x}/{:016x}.data",
-                    prefix, idx, file_id
-                )
-            }
-        }
+        file_type.file_key(&self.get_prefix(), file_id)
     }
+}
+
+// Each input is sorted, so adjacent equality is enough for deduplication.
+fn dedup_ids(ids: impl Stream<Item = Result<u64>>) -> impl Stream<Item = Result<u64>> {
+    let mut previous = None;
+    ids.try_filter(move |&id| future::ready(previous.replace(id) != Some(id)))
 }
 
 /// `Bytes` paired with the strict-file-memory-quota guard that reserved them.
@@ -431,9 +429,8 @@ pub fn new_object_storage_from_config(conf: DFSConfig) -> Box<dyn ObjectStorage>
 const REMOVE_DELAY: Duration = Duration::from_secs(90);
 
 pub struct InMemFs {
-    files: dashmap::DashMap<u64, Bytes>,
     objects: dashmap::DashMap<String, Bytes>,
-    pending_remove: dashmap::DashMap<u64, Instant>,
+    pending_remove: dashmap::DashMap<String, Instant>,
     runtime: tokio::runtime::Runtime,
 }
 
@@ -446,7 +443,6 @@ impl Default for InMemFs {
 impl InMemFs {
     pub fn new() -> Self {
         Self {
-            files: Default::default(),
             objects: Default::default(),
             pending_remove: Default::default(),
             runtime: tokio::runtime::Builder::new_multi_thread()
@@ -467,12 +463,31 @@ impl InMemFs {
 
 #[async_trait]
 impl Dfs for InMemFs {
-    async fn exists(&self, file_id: u64, _opts: Options) -> Result<bool> {
-        Ok(self.files.contains_key(&file_id) && !self.pending_remove.contains_key(&file_id))
+    fn enumerate(&self, file_type: FileType) -> BoxStream<'_, Result<u64>> {
+        stream::once(async move {
+            let prefix = format!("{}/{}", self.get_prefix(), file_type.prefix());
+            let mut ids = self
+                .objects
+                .iter()
+                .filter(|object| object.key().starts_with(&prefix))
+                .filter_map(|object| file_type.file_id_from_key(object.key()).transpose())
+                .collect::<Result<Vec<_>>>()?;
+            ids.sort_unstable();
+            ids.dedup();
+            Ok::<_, Error>(stream::iter(ids.into_iter().map(Ok)))
+        })
+        .try_flatten()
+        .boxed()
+    }
+
+    async fn exists(&self, file_id: u64, opts: Options) -> Result<bool> {
+        let key = self.file_key(file_id, opts.file_type);
+        Ok(self.objects.contains_key(&key) && !self.pending_remove.contains_key(&key))
     }
 
     async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes> {
-        if let Some(file) = self.files.get(&file_id).as_deref() {
+        let key = self.file_key(file_id, opts.file_type);
+        if let Some(file) = self.objects.get(&key).as_deref() {
             if let Some(end_off) = opts.end_off {
                 return Ok(file.slice(opts.start_off as usize..end_off as usize));
             } else {
@@ -482,27 +497,30 @@ impl Dfs for InMemFs {
         Err(Error::NotExists(file_id))
     }
 
-    async fn size(&self, file_id: u64, _opts: Options) -> Result<u64> {
-        if let Some(file) = self.files.get(&file_id).as_deref() {
+    async fn size(&self, file_id: u64, opts: Options) -> Result<u64> {
+        let key = self.file_key(file_id, opts.file_type);
+        if let Some(file) = self.objects.get(&key).as_deref() {
             return Ok(file.len() as u64);
         }
         Err(Error::NotExists(file_id))
     }
 
-    async fn create(&self, file_id: u64, data: Bytes, _opts: Options) -> Result<()> {
-        self.files.insert(file_id, data);
+    async fn create(&self, file_id: u64, data: Bytes, opts: Options) -> Result<()> {
+        self.objects
+            .insert(self.file_key(file_id, opts.file_type), data);
         Ok(())
     }
 
-    async fn remove(&self, file_id: u64, _file_len: Option<u64>, _opts: Options) {
-        if self.pending_remove.contains_key(&file_id) {
+    async fn remove(&self, file_id: u64, _file_len: Option<u64>, opts: Options) {
+        let key = self.file_key(file_id, opts.file_type);
+        if self.pending_remove.contains_key(&key) {
             return;
         }
         let now = Instant::now_coarse();
-        self.pending_remove.insert(file_id, now);
-        self.pending_remove.retain(|id, &mut remove_time| {
+        self.pending_remove.insert(key, now);
+        self.pending_remove.retain(|key, &mut remove_time| {
             if now.saturating_duration_since(remove_time) > REMOVE_DELAY {
-                self.files.remove(id);
+                self.objects.remove(key);
                 false
             } else {
                 true
@@ -510,8 +528,8 @@ impl Dfs for InMemFs {
         });
     }
 
-    async fn permanently_remove(&self, file_id: u64, _opts: Options) -> Result<()> {
-        self.files.remove(&file_id);
+    async fn permanently_remove(&self, file_id: u64, opts: Options) -> Result<()> {
+        self.objects.remove(&self.file_key(file_id, opts.file_type));
         Ok(())
     }
 
@@ -574,6 +592,65 @@ pub enum FileType {
 }
 
 impl FileType {
+    /// Returns this type's object prefix relative to the DFS namespace.
+    /// Nonempty prefixes include the trailing slash; SSTs use the namespace
+    /// root.
+    fn prefix(self) -> &'static str {
+        match self {
+            FileType::Sst => "",
+            FileType::TxnChunk => "txn/",
+            FileType::Schema => "schema/",
+            FileType::Columnar => "col/",
+            FileType::Blob => "blob/",
+            FileType::VectorIndex => "vec/",
+            FileType::FtsPackedFile | FileType::FtsDedicatedFile => "fts/",
+            FileType::EncryptionDict => "encdict/",
+            FileType::RaftLogSegment => "raft_log/segments/",
+            FileType::RaftLogSegmentData => "raft_log/segment_data/",
+        }
+    }
+
+    /// Builds an object key relative to the DFS namespace.
+    fn rel_file_key(self, file_id: u64) -> String {
+        let partition = fingerprint64(&file_id.to_le_bytes()) as u8;
+        format!(
+            "{}{partition:02x}/{file_id:016x}.{}",
+            self.prefix(),
+            self.suffix()
+        )
+    }
+
+    /// Builds an object key within the given DFS namespace.
+    fn file_key(self, namespace: &str, file_id: u64) -> String {
+        let partition = fingerprint64(&file_id.to_le_bytes()) as u8;
+        format!(
+            "{namespace}/{}{partition:02x}/{file_id:016x}.{}",
+            self.prefix(),
+            self.suffix()
+        )
+    }
+
+    /// Parses the file ID from this type's filename in a backend key.
+    fn file_id_from_key(self, key: &str) -> Result<Option<u64>> {
+        let Some((id, suffix)) = key.rsplit('/').next().unwrap().rsplit_once('.') else {
+            return Ok(None);
+        };
+        if suffix != self.suffix() {
+            return Ok(None);
+        }
+        // Lexicographic listing orders IDs only for the canonical filename.
+        if id.len() != 16
+            || id
+                .bytes()
+                .any(|byte| !byte.is_ascii_hexdigit() || byte.is_ascii_uppercase())
+        {
+            return Err(Error::Other(format!("invalid {self} file key {key}")));
+        }
+        u64::from_str_radix(id, 16)
+            .map(Some)
+            .map_err(|_| Error::Other(format!("invalid {self} file key {key}")))
+    }
+
     pub fn from_u8(t: u8) -> Option<FileType> {
         match t {
             0 => Some(FileType::Sst),
@@ -794,6 +871,49 @@ impl LocalFsCore {
 
 #[async_trait]
 impl Dfs for LocalFs {
+    fn enumerate(&self, file_type: FileType) -> BoxStream<'_, Result<u64>> {
+        let dir = self
+            .local_file_path(0, file_type)
+            .parent()
+            .unwrap()
+            .to_owned();
+        stream::once(async move {
+            let ids = self
+                .get_runtime()
+                .spawn_blocking(move || {
+                    let entries = match std::fs::read_dir(dir) {
+                        Ok(entries) => entries,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            return Ok(Vec::new());
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                    let mut ids = Vec::new();
+                    for entry in entries {
+                        let entry = entry?;
+                        if !entry.file_type()?.is_file() {
+                            continue;
+                        }
+                        let name = entry.file_name();
+                        let Some(name) = name.to_str() else {
+                            continue;
+                        };
+                        if let Some(id) = file_type.file_id_from_key(name)? {
+                            ids.push(id);
+                        }
+                    }
+                    ids.sort_unstable();
+                    ids.dedup();
+                    Ok::<_, Error>(ids)
+                })
+                .await
+                .map_err(|error| Error::Other(format!("enumerating local files: {error}")))??;
+            Ok::<_, Error>(stream::iter(ids.into_iter().map(Ok)))
+        })
+        .try_flatten()
+        .boxed()
+    }
+
     async fn exists(&self, file_id: u64, opts: Options) -> Result<bool> {
         let local_file_name = self.local_file_path(file_id, opts.file_type);
         Ok(local_file_name.exists())
@@ -801,7 +921,14 @@ impl Dfs for LocalFs {
 
     async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes> {
         let local_file_name = self.local_file_path(file_id, opts.file_type);
-        let mut fd = std::fs::File::open(local_file_name).dfs_ctx(file_id, "open")?;
+        let file = std::fs::File::open(local_file_name);
+        if file
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            return Err(Error::NotExists(file_id));
+        }
+        let mut fd = file.dfs_ctx(file_id, "open")?;
         let buf = if let Some(end_off) = opts.end_off {
             let mut buf = vec![0; (end_off - opts.start_off) as usize];
             fd.read_exact_at(&mut buf, opts.start_off)
@@ -866,7 +993,14 @@ impl Dfs for LocalFs {
 
     async fn size(&self, file_id: u64, opts: Options) -> Result<u64> {
         let local_file_name = self.local_file_path(file_id, opts.file_type);
-        let meta = std::fs::metadata(local_file_name)?;
+        let meta = std::fs::metadata(local_file_name);
+        if meta
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            return Err(Error::NotExists(file_id));
+        }
+        let meta = meta?;
         Ok(meta.len())
     }
 
@@ -1116,6 +1250,123 @@ mod tests {
                 },
             ))
             .unwrap_err();
+    }
+
+    #[test]
+    fn test_in_memory_file_and_object_access_share_keys() {
+        let fs = InMemFs::new();
+        fs.get_runtime().block_on(async {
+            let id = 7;
+            let sst_opts = Options::default();
+            let data_opts = Options::default().with_type(FileType::RaftLogSegmentData);
+            let sst = Bytes::from_static(b"sst");
+            let data = Bytes::from_static(b"segment data");
+            fs.create(id, sst.clone(), sst_opts).await.unwrap();
+            let sst_key = fs.file_key(id, FileType::Sst);
+            assert_eq!(
+                fs.get_object(
+                    sst_key.clone(),
+                    sst_key.clone(),
+                    GetObjectOptions::default()
+                )
+                .await
+                .unwrap(),
+                sst
+            );
+
+            let data_key = fs.file_key(id, data_opts.file_type);
+            fs.put_object(data_key.clone(), data.clone(), data_key)
+                .await
+                .unwrap();
+            assert_eq!(fs.read_file(id, data_opts).await.unwrap(), data);
+            assert_eq!(fs.size(id, data_opts).await.unwrap(), data.len() as u64);
+            assert!(fs.exists(id, data_opts).await.unwrap());
+
+            fs.remove(id, None, data_opts).await;
+            assert!(!fs.exists(id, data_opts).await.unwrap());
+            assert!(fs.exists(id, sst_opts).await.unwrap());
+            fs.permanently_remove(id, sst_opts).await.unwrap();
+            fs.get_object(sst_key.clone(), sst_key, GetObjectOptions::default())
+                .await
+                .unwrap_err();
+        });
+    }
+
+    fn check_enumeration(fs: &dyn Dfs) {
+        fs.get_runtime().block_on(async {
+            assert!(
+                fs.enumerate(FileType::RaftLogSegment)
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let segments = fs.enumerate(FileType::RaftLogSegment);
+            let expected = vec![0, 3, 9, u64::MAX];
+            for value in 0..=FileType::RaftLogSegmentData as u8 {
+                let file_type = FileType::from_u8(value).unwrap();
+                for &id in expected.iter().rev() {
+                    fs.create(
+                        id,
+                        Bytes::copy_from_slice(&[value]),
+                        Options::default().with_type(file_type),
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+            // Enumeration observes files created before its first poll.
+            assert_eq!(segments.try_collect::<Vec<_>>().await.unwrap(), expected);
+            for value in 0..=FileType::RaftLogSegmentData as u8 {
+                let file_type = FileType::from_u8(value).unwrap();
+                let ids = fs
+                    .enumerate(file_type)
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap();
+                assert_eq!(ids, expected, "{file_type}");
+                for id in ids {
+                    assert_eq!(
+                        fs.read_file(id, Options::default().with_type(file_type))
+                            .await
+                            .unwrap()
+                            .as_ref(),
+                        &[value]
+                    );
+                }
+            }
+            fs.permanently_remove(3, Options::default()).await.unwrap();
+            assert_eq!(
+                fs.enumerate(FileType::Sst)
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap(),
+                vec![0, 9, u64::MAX]
+            );
+            assert_eq!(
+                fs.enumerate(FileType::Blob)
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap(),
+                expected
+            );
+        });
+    }
+
+    #[test]
+    fn test_in_memory_enumeration_is_lazy_sorted_and_filters_file_types() {
+        let fs = InMemFs::new();
+        check_enumeration(&fs);
+    }
+
+    #[test]
+    fn test_local_enumeration_is_lazy_sorted_and_filters_file_types() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("txn")).unwrap();
+        std::fs::create_dir(dir.path().join("schema")).unwrap();
+        std::fs::write(dir.path().join("ignored.tmp"), []).unwrap();
+        let fs = LocalFs::new(dir.path());
+        check_enumeration(&fs);
     }
 
     #[test]

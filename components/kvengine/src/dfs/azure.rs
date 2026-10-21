@@ -1242,6 +1242,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_azure_file_keys_share_the_s3_layout() {
+        let cfg = azurite_config();
+        let retries = AzureFsCore::retry_options(&cfg.conn_options);
+        // Build only the client so this path test runs offline.
+        let dfs = super::AzureFs {
+            core: Arc::new(AzureFsCore {
+                container_client: AzureFsCore::build_container_client(&cfg.azure, &retries)
+                    .unwrap(),
+                prefix: cfg.prefix.clone(),
+                runtime: None,
+                read_only: false,
+                opts: cfg.conn_options,
+                exotic_endpoint: String::new(),
+                exotic_token_credential: None,
+            }),
+        };
+        let s3 = crate::dfs::test_util::new_test_s3fs(b"");
+        for value in 0..=FileType::RaftLogSegmentData as u8 {
+            let file_type = FileType::from_u8(value).unwrap();
+            for id in [0, 1, u64::MAX] {
+                assert_eq!(
+                    crate::dfs::Dfs::file_key(&dfs, id, file_type),
+                    format!("{}/{}", cfg.prefix, s3.rel_file_key(id, file_type))
+                );
+            }
+        }
+    }
+
     fn create_azurite_container(cfg: &Config) {
         let retry_options = AzureFsCore::retry_options(&cfg.conn_options);
         let container_client = AzureFsCore::build_container_client(&cfg.azure, &retry_options)

@@ -48,7 +48,7 @@ use crate::dfs::{
     KVENGINE_DFS_THROTTLED, KVENGINE_DFS_THROUGHPUT, MetricsFileType, MultipartUploadPart, Options,
     ReservableWriter, S3ErrorClass,
     config::{Config, ConnOptions},
-    fingerprint64, get_file_type_from_key, retry_sleep_duration,
+    get_file_type_from_key, retry_sleep_duration,
 };
 
 pub const STORAGE_CLASS_DEFAULT: &str = STORAGE_CLASS_INTELLIGENT_TIERING;
@@ -561,89 +561,11 @@ impl S3FsCore {
     }
 
     pub fn rel_file_key(&self, file_id: u64, file_type: FileType) -> String {
-        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
-        match file_type {
-            FileType::Sst => {
-                format!("{:02x}/{:016x}.sst", idx, file_id)
-            }
-            FileType::Blob => {
-                format!("blob/{:02x}/{:016x}.blob", idx, file_id)
-            }
-            FileType::TxnChunk => {
-                format!("txn/{:02x}/{:016x}.txn", idx, file_id)
-            }
-            FileType::Schema => {
-                format!("schema/{:02x}/{:016x}.schema", idx, file_id)
-            }
-            FileType::Columnar => {
-                format!("col/{:02x}/{:016x}.col", idx, file_id)
-            }
-            FileType::VectorIndex => {
-                format!("vec/{:02x}/{:016x}.vec", idx, file_id)
-            }
-            FileType::FtsPackedFile => {
-                format!("fts/{:02x}/{:016x}.ftspack", idx, file_id)
-            }
-            FileType::FtsDedicatedFile => {
-                format!("fts/{:02x}/{:016x}.ftsded", idx, file_id)
-            }
-            FileType::EncryptionDict => {
-                format!("encdict/{:02x}/{:016x}.encdict", idx, file_id)
-            }
-            FileType::RaftLogSegment => {
-                format!("raft_log/segments/{:02x}/{:016x}.segment", idx, file_id)
-            }
-            FileType::RaftLogSegmentData => {
-                format!("raft_log/segment_data/{:02x}/{:016x}.data", idx, file_id)
-            }
-        }
+        file_type.rel_file_key(file_id)
     }
+
     pub fn file_key(&self, file_id: u64, file_type: FileType) -> String {
-        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
-        match file_type {
-            FileType::Sst => {
-                format!("{}/{:02x}/{:016x}.sst", self.prefix, idx, file_id)
-            }
-            FileType::Blob => {
-                format!("{}/blob/{:02x}/{:016x}.blob", self.prefix, idx, file_id)
-            }
-            FileType::TxnChunk => {
-                format!("{}/txn/{:02x}/{:016x}.txn", self.prefix, idx, file_id)
-            }
-            FileType::Schema => {
-                format!("{}/schema/{:02x}/{:016x}.schema", self.prefix, idx, file_id)
-            }
-            FileType::Columnar => {
-                format!("{}/col/{:02x}/{:016x}.col", self.prefix, idx, file_id)
-            }
-            FileType::VectorIndex => {
-                format!("{}/vec/{:02x}/{:016x}.vec", self.prefix, idx, file_id)
-            }
-            FileType::FtsPackedFile => {
-                format!("{}/fts/{:02x}/{:016x}.ftspack", self.prefix, idx, file_id)
-            }
-            FileType::FtsDedicatedFile => {
-                format!("{}/fts/{:02x}/{:016x}.ftsded", self.prefix, idx, file_id)
-            }
-            FileType::EncryptionDict => {
-                format!(
-                    "{}/encdict/{:02x}/{:016x}.encdict",
-                    self.prefix, idx, file_id
-                )
-            }
-            FileType::RaftLogSegment => {
-                format!(
-                    "{}/raft_log/segments/{:02x}/{:016x}.segment",
-                    self.prefix, idx, file_id
-                )
-            }
-            FileType::RaftLogSegmentData => {
-                format!(
-                    "{}/raft_log/segment_data/{:02x}/{:016x}.data",
-                    self.prefix, idx, file_id
-                )
-            }
-        }
+        file_type.file_key(&self.prefix, file_id)
     }
 
     pub fn get_prefix(&self) -> String {
@@ -3781,29 +3703,73 @@ mod tests {
     const AWS_ENDPOINT: &str = "https://s3.us-west-2.amazonaws.com";
 
     #[test]
-    fn test_segment_file_keys_use_sst_hash_partitions() {
-        let core = core_for(AWS_ENDPOINT, "us-west-2");
+    fn test_enumeration_ends_on_listing_error() {
+        let mut core = core_for(AWS_ENDPOINT, "us-west-2");
+        core.s3c = rusoto_core::Client::new_with(
+            MockCredentialsProvider,
+            MockRequestDispatcher::with_status(403),
+        );
+        core.opts.max_retry_count = 0;
+        let fs = S3Fs {
+            core: Arc::new(core),
+        };
+        fs.get_runtime().block_on(async {
+            let mut ids = fs.enumerate(FileType::Sst);
+            ids.next().await.unwrap().unwrap_err();
+            assert!(ids.next().await.is_none());
+        });
+    }
+
+    #[test]
+    fn test_file_keys_preserve_layout_for_all_file_types() {
+        let mut core = core_for(AWS_ENDPOINT, "us-west-2");
         let dfs = crate::dfs::InMemFs::new();
-        for id in [0, 1, 256, u64::MAX] {
-            let sst_key = core.rel_file_key(id, FileType::Sst);
-            let partition = sst_key.split('/').next().unwrap();
-            for (file_type, directory) in [
-                (FileType::RaftLogSegment, "segments"),
-                (FileType::RaftLogSegmentData, "segment_data"),
-            ] {
-                let relative_key = format!(
-                    "raft_log/{directory}/{partition}/{id:016x}.{}",
-                    file_type.suffix()
-                );
-                assert_eq!(core.rel_file_key(id, file_type), relative_key);
-                assert_eq!(
-                    core.file_key(id, file_type),
-                    format!("{}/{relative_key}", core.prefix)
-                );
-                assert_eq!(
-                    dfs.file_key(id, file_type),
-                    format!("{}/{relative_key}", dfs.get_prefix())
-                );
+        for namespace in ["prefix", "", "nested/prefix/"] {
+            core.prefix = namespace.to_owned();
+            for id in [0, 1, 256, u64::MAX] {
+                let sst_key = core.rel_file_key(id, FileType::Sst);
+                let partition = sst_key.split('/').next().unwrap();
+                for (file_type, directory, suffix) in [
+                    (FileType::Sst, "", "sst"),
+                    (FileType::Blob, "blob/", "blob"),
+                    (FileType::TxnChunk, "txn/", "txn"),
+                    (FileType::Schema, "schema/", "schema"),
+                    (FileType::Columnar, "col/", "col"),
+                    (FileType::VectorIndex, "vec/", "vec"),
+                    (FileType::FtsPackedFile, "fts/", "ftspack"),
+                    (FileType::FtsDedicatedFile, "fts/", "ftsded"),
+                    (FileType::EncryptionDict, "encdict/", "encdict"),
+                    (FileType::RaftLogSegment, "raft_log/segments/", "segment"),
+                    (
+                        FileType::RaftLogSegmentData,
+                        "raft_log/segment_data/",
+                        "data",
+                    ),
+                ] {
+                    let relative_key = format!("{directory}{partition}/{id:016x}.{suffix}");
+                    assert_eq!(core.rel_file_key(id, file_type), relative_key);
+                    assert_eq!(
+                        core.file_key(id, file_type),
+                        format!("{namespace}/{relative_key}")
+                    );
+                    assert_eq!(file_type.file_id_from_key(&relative_key).unwrap(), Some(id));
+                    assert_eq!(
+                        file_type
+                            .file_id_from_key(&format!("{namespace}/{relative_key}"))
+                            .unwrap(),
+                        Some(id)
+                    );
+                    assert_eq!(file_type.file_id_from_key("not-a-file").unwrap(), None);
+                    for invalid in ["invalid", "1", "000000000000000A", "+000000000000001"] {
+                        file_type
+                            .file_id_from_key(&format!("{invalid}.{suffix}"))
+                            .unwrap_err();
+                    }
+                    assert_eq!(
+                        Dfs::file_key(&dfs, id, file_type),
+                        format!("{}/{relative_key}", dfs.get_prefix())
+                    );
+                }
             }
         }
     }

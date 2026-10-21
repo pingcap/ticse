@@ -12,10 +12,9 @@ use raft::eraftpb::Entry;
 use rfenginepb::{
     RaftEntrySegment, RaftEntrySegmentRegionBlock, RaftGroupBackupMeta, RegionExport,
 };
-use rfstore::store::raft_group_backup::format::{self, RAFT_ENTRY_SEGMENT_OBJECT_PREFIX};
-use tikv_util::stream::try_merge_sorted;
+use rfstore::store::raft_group_backup::format;
 
-use super::{segment_id_from_object_key, segment_trace::SegmentObjectTrace};
+use super::segment_trace::SegmentObjectTrace;
 use crate::{
     error::{Error, RaftGroupBackupError, Result},
     restore_keyspace::ReportRestoreStepTrait,
@@ -108,10 +107,10 @@ impl<'a> BackupStorage<'a> {
         &self,
         concurrency: NonZeroUsize,
     ) -> impl Stream<Item = Result<(RaftEntrySegment, u64)>> + Send + '_ {
-        self.list_segment_objects()
-            .map_ok(move |object| async move {
-                let segment_id = segment_id_from_object_key(&object.key)?;
-                let size = object.size;
+        self.dfs
+            .enumerate(FileType::RaftLogSegment)
+            .err_into::<Error>()
+            .map_ok(move |segment_id| async move {
                 let data = self
                     .dfs
                     .read_file(
@@ -119,6 +118,7 @@ impl<'a> BackupStorage<'a> {
                         Options::default().with_type(FileType::RaftLogSegment),
                     )
                     .await?;
+                let size = data.len() as u64;
                 let segment = format::decode_segment(&data).map_err(|source| {
                     RaftGroupBackupError::Decode {
                         context: format!("segment {segment_id}"),
@@ -128,25 +128,6 @@ impl<'a> BackupStorage<'a> {
                 Ok((segment, size))
             })
             .try_buffer_unordered(concurrency.get())
-    }
-
-    /// Streams objects from all hash partitions in ascending segment ID order.
-    pub(super) fn list_segment_objects(
-        &self,
-    ) -> impl Stream<Item = Result<ListObjectContent>> + Send + '_ {
-        let suffix = format!(".{}", FileType::RaftLogSegment.suffix());
-        let partitions = (u8::MIN..=u8::MAX).map(move |partition| {
-            let prefix = format!("{RAFT_ENTRY_SEGMENT_OBJECT_PREFIX}{partition:02x}/");
-            let suffix = suffix.clone();
-            self.list_objects(prefix)
-                .try_filter(move |object| futures::future::ready(object.key.ends_with(&suffix)))
-                .and_then(|object| {
-                    futures::future::ready(
-                        segment_id_from_object_key(&object.key).map(|id| (id, object)),
-                    )
-                })
-        });
-        try_merge_sorted(partitions, |(id, _)| *id).map_ok(|(_, object)| object)
     }
 
     pub(super) fn list_objects<'s>(
@@ -268,10 +249,9 @@ impl SegmentDownloader {
         if self.region_logs.0.is_empty() {
             return Ok(Vec::new());
         }
-        let storage = BackupStorage::new(self.dfs.as_ref());
-        storage
-            .list_segment_objects()
-            .and_then(|object| futures::future::ready(segment_id_from_object_key(&object.key)))
+        self.dfs
+            .enumerate(FileType::RaftLogSegment)
+            .err_into::<Error>()
             .try_collect()
             .await
     }
@@ -591,7 +571,8 @@ mod tests {
             let dfs = dfs.as_ref();
             let metadata_bytes = put_segment(dfs, segment(1, &[(101, 1, 11..=15)])).await
                 + put_segment(dfs, segment(2, &[(102, 1, 16..=20)])).await;
-            let key = format!("{}/raft_log/segments/00/ignored.other", dfs.get_prefix());
+            let key = dfs.file_key(0, RaftLogSegment);
+            let key = format!("{}.other", key.rsplit_once('.').unwrap().0);
             put_object(dfs, key, Bytes::from_static(b"ignored")).await;
 
             let storage = BackupStorage::new(dfs);
@@ -604,10 +585,21 @@ mod tests {
 
             assert_eq!(segment_ids, HashSet::from([1, 2]));
             assert_eq!(
-                oss.read_bytes_stats_for_path("/raft_log/segments/") as u64,
+                [1, 2]
+                    .into_iter()
+                    .map(
+                        |id| oss.read_bytes_stats_for_path(&dfs.file_key(id, RaftLogSegment))
+                            as u64
+                    )
+                    .sum::<u64>(),
                 metadata_bytes
             );
-            assert_eq!(oss.read_bytes_stats_for_path("/raft_log/segment_data/"), 0);
+            for id in [101, 102] {
+                assert_eq!(
+                    oss.read_bytes_stats_for_path(&dfs.file_key(id, FileType::RaftLogSegmentData)),
+                    0
+                );
+            }
         });
     }
 
@@ -630,7 +622,7 @@ mod tests {
                 expected.push(id);
             }
             in_partition += u32::from(belongs);
-            if in_partition > LIST_PAGE_SIZE {
+            if in_partition >= 1_001 {
                 break;
             }
         }
@@ -642,14 +634,27 @@ mod tests {
         expected.sort_unstable();
 
         dfs.get_runtime().block_on(async {
-            let storage = BackupStorage::new(dfs.as_ref());
-            let actual: Vec<_> = storage
-                .list_segment_objects()
-                .map_ok(|object| segment_id_from_object_key(&object.key).unwrap())
-                .try_collect()
-                .await
-                .unwrap();
+            let actual: Vec<_> = dfs.enumerate(RaftLogSegment).try_collect().await.unwrap();
             assert_eq!(actual, expected);
+        });
+    }
+
+    #[test]
+    fn test_enumeration_ends_on_malformed_segment_key() {
+        let (_path, _oss, config) = prepare_dfs("invalid-segment-key");
+        let dfs = new_dfs_from_config(config);
+        dfs.get_runtime().block_on(async {
+            let key = dfs.file_key(1, RaftLogSegment);
+            let key = format!(
+                "{}/invalid.{}",
+                key.rsplit_once('/').unwrap().0,
+                RaftLogSegment.suffix()
+            );
+            put_object(dfs.as_ref(), key, Bytes::new()).await;
+            let mut ids = dfs.enumerate(RaftLogSegment);
+            let error = ids.next().await.unwrap().unwrap_err();
+            assert!(error.to_string().contains("invalid.segment"), "{error}");
+            assert!(ids.next().await.is_none());
         });
     }
 

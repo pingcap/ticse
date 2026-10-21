@@ -577,9 +577,9 @@ loads the materialized snapshots into the keyspace pipeline
   downloaded bytes until worker-side decoding; batches retain source traces
   through apply and flush. Complete snapshots require no archive reads. Apply
   resolves table and transaction-file references.
-- Segment enumeration merges sorted partition streams by segment ID. Comparing
-  complete object keys would order by hash partition instead. Pagination remains
-  per partition, and listing errors terminate the merged stream.
+- Segment discovery uses DFS's ordered ID enumeration. Metadata byte statistics
+  come from bytes already downloaded, keeping storage inventory out of the
+  discovery interface.
 - [Reference collection](src/raft_group_backup/stats.rs) keeps one inclusive replay
   envelope per Region across the backup set. It conservatively retains exports
   between disjoint intervals; rare holes justify this precision tradeoff and

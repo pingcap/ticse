@@ -90,7 +90,10 @@ pub async fn collect_storage_stats(
     let ranges = ReplayRanges::new(intervals);
     let mut data_file_ids = HashSet::new();
     if ranges.is_empty() {
-        stats.generated_segment_count = count_segments(&storage).await?;
+        stats.generated_segment_count = dfs
+            .enumerate(FileType::RaftLogSegment)
+            .try_fold(0, |total, _| future::ok(total + 1))
+            .await?;
     } else {
         stats = storage
             .read_segment_metadata_with_size(concurrency)
@@ -226,13 +229,6 @@ fn snapshot_files(meta: &ShardMeta) -> impl Iterator<Item = (FileType, u64)> + '
                     .map(|file| (FileType::FtsDedicatedFile, file.id)),
             )
     })
-}
-
-async fn count_segments(storage: &BackupStorage<'_>) -> Result<u64> {
-    storage
-        .list_segment_objects()
-        .try_fold(0, |total, _| future::ok(total + 1))
-        .await
 }
 
 #[cfg(test)]

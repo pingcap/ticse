@@ -4,10 +4,6 @@
 //! Backup orchestration and restoration from Raft-group snapshots and committed
 //! logs.
 
-use kvengine::dfs::FileType;
-
-use crate::error::{RaftGroupBackupError, Result};
-
 mod client;
 mod manifest;
 mod replay;
@@ -37,15 +33,4 @@ fn decode_error_source(error: rfstore::Error) -> Box<dyn std::error::Error + Sen
         rfstore::Error::Other(source) => source,
         _ => unreachable!("archive decoders only return protobuf and format errors: {error}"),
     }
-}
-
-fn segment_id_from_object_key(key: &str) -> Result<u64> {
-    let invalid_key =
-        || RaftGroupBackupError::InvalidArchive(format!("invalid segment object key {key}"));
-    let name = key
-        .rsplit('/')
-        .next()
-        .and_then(|name| name.strip_suffix(&format!(".{}", FileType::RaftLogSegment.suffix())))
-        .ok_or_else(invalid_key)?;
-    Ok(u64::from_str_radix(name, 16).map_err(|_| invalid_key())?)
 }
