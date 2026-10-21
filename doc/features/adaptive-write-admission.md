@@ -451,7 +451,12 @@ cannot fund a fast probe after a single low-water sample. Every increase retains
 Cuts, private guarantees, large-command debt, and emergency/stall gates are
 unchanged. `store_memory{kind="recovery_ready"}` and recovery reason
 `confirming_memory` distinguish memory confirmation from IO confirmation;
-`regulated_history` remains set across successful recovery.
+`regulated_history` remains set across successful recovery. `recovery_ready`
+reports only the memory gate (and is true when that gate is inactive), not the
+arbiter's final permission to raise R. IO feedback gauges
+`exploration_partition_demand_windows` and `exploration_partition_ready` expose
+partition demand in the same five-window history; their readiness does not
+bypass current pending demand, memory validation, or old-work retirement.
 After a confirmed rate cut, fast exploration additionally waits at least 20
 seconds before collecting a new five-window history. Ordinary recovery keeps
 its 5% step and memory validation/backoff; a short spike alone does not trigger
