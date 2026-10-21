@@ -11,6 +11,7 @@ Admission does not coordinate remote voting followers or isolate physical disk I
 mode = "off" # off | dryrun | auto; online configurable
 max-wait = "3s" # startup only; must be in (0s, 60s]
 enable-detailed-diagnostics = false # online; only for calibration tests
+max-store-inflight-commands = 2048 # startup only; shared across keyspaces, independent of worker count
 key-cost = 588 # online calibration override; requires Off/DryRun and drained accounting
 request-cost = 26773 # same restriction; change mode and drain before changing costs
 
@@ -91,6 +92,13 @@ context, latch-hash storage, and retained TxnFile metadata. It does not use C or
 on-disk file size as memory. Shared chunk indexes are conservatively counted in
 full; independently bounded engine/block caches keep their existing controls.
 
+The Store command-count cap is independent of the scheduler's worker count.
+It includes granted work waiting for latches or asynchronous completion, not
+just currently executing polls. The existing estimated in-flight byte cap
+remains half of `scheduler-pending-write-threshold`; increasing the count cap
+does not increase this byte cap, R, burst credit, or private guarantees. A permit
+stays owned through pipelined early responses until true command completion.
+
 ## Budget and fairness
 
 | State | Behavior |
@@ -154,7 +162,7 @@ mode. It does not participate in the common guarantee design.
 
 The existing scheduler pending-write threshold is divided equally between pending
 and admitted command memory. A tenant may use 30% of the pending half. In-flight
-count is bounded by 64 times the configured scheduler worker count; at most 8192
+count is bounded by `max-store-inflight-commands` (default 2048); at most 8192
 tenant records exist. These are resource bounds, not throughput settings. Existing
 global process-memory pressure blocks new grants while deadlines still expire.
 Waiting callbacks are dispatched outside the controller lock, at most 64 per
@@ -386,6 +394,38 @@ notify branch resumes, including work before the loop awaits; it is not a
 per-request runnable delay. The existing timer lateness remains a different
 boundary. Detailed tenant block gauges distinguish memory and in-flight resource
 gates, but periodic gauges cannot establish historical blocking durations.
+
+Detailed producer windows retain in-flight/pending command and estimated-byte
+peaks at every enqueue/grant. The `resource_window_max_commands` and
+`resource_window_max_bytes` histograms preserve every completed window, normally
+about 100 ms, even with slower scrapes; `resource_window_duration_seconds`
+records actual window length. The ordinary resource gauges also expose limits.
+The last-window and process-lifetime peak gauges retain exact maxima;
+`resource_saturated_windows_total` counts windows that reached a hard resource
+limit. It does not count blocked requests or imply a full window of saturation.
+
+Requests in the startup write-path allowlist retain enqueue balances and
+eligibility checkpoints for their tenant's FIFO head. Collection is bounded by
+that allowlist (at most 16), not the entire pending queue. Diagnostic heap bytes
+are included in request memory accounting. `request_queue_seconds` records one
+whole queue duration grouped by its first observed constraint;
+`request_observed_states_total` counts each state at most once per terminal
+request. These states may overlap and do not partition time. Credit reasons
+separate the Store total ledger, protected private reserve, tenant elastic
+ledger, Store elastic ledger and closed/reopening IO lanes. Enqueue raw balances
+precede the next policy refill; only head checks after refill identify credit
+constraints. The observations never refill or charge ledgers themselves.
+
+`request_max_credit_wait_seconds` is the largest existing timer estimate checked
+for that request, not actual blocked time. Slow requests (queue >= 1 ms) log
+their numeric checkpoints at most once per keyspace/command/second, with logged
+and limited counters. IDs appear only in logs, never metric labels; no SQL or
+key/value payload is logged. `permit_hold_seconds` measures grant through true
+completion, including latch/async waits after an early response, and is published
+after resource release. Requests keep their submission diagnostic cohort across
+online diagnostic or admission mode changes; disabling does not erase live
+ownership. All request-state and permit diagnostics require both detailed mode
+and the existing write-path allowlist; the default-off path allocates no trace.
 
 Fast exploration is available only before any memory-regulation history, with
 fresh projected allocation below `soft - (hard - soft)/4`, healthy apply/LSM,

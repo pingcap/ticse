@@ -9,7 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::budget::{Budget, Charge, Config as IoConfig};
+use super::{
+    budget::{Budget, Charge, Config as IoConfig},
+    queue_diagnostics::{QueueSnapshot, QueueState, RequestTrace, ResourceWindow},
+};
 
 pub const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 const BURST: Duration = Duration::from_millis(100);
@@ -246,6 +249,8 @@ pub struct Reservation {
     service_cost: u128,
     grant_id: u64,
     protected: bool,
+    /// Observations follow the submission cohort; never used for charging.
+    pub trace: Option<Box<RequestTrace>>,
 }
 
 impl Reservation {
@@ -259,13 +264,14 @@ impl Reservation {
 
 pub enum Action<T> {
     Run(T, Reservation),
-    Reject(T, Rejection),
+    Reject(T, Rejection, Option<Box<RequestTrace>>),
 }
 
 struct Pending<T> {
     request: Request,
     payload: T,
     protected: bool,
+    trace: Option<Box<RequestTrace>>,
 }
 
 #[derive(Default)]
@@ -338,6 +344,11 @@ pub struct TenantResources {
 }
 
 pub struct Controller<T> {
+    /// Controls new diagnostic cohorts, never existing request ownership.
+    pub detailed_diagnostics: bool,
+    trace_keyspaces: BTreeSet<u32>,
+    traced_pending_count: usize,
+    resource_window: Option<ResourceWindow>,
     pub memory: super::memory::MemoryPolicy,
     pub cost_model: CostModel,
     pub mode: Mode,
@@ -392,6 +403,10 @@ pub struct Controller<T> {
 impl<T> Controller<T> {
     pub fn new(limits: Limits, now: Instant) -> Self {
         Self {
+            detailed_diagnostics: false,
+            trace_keyspaces: BTreeSet::new(),
+            traced_pending_count: 0,
+            resource_window: None,
             memory: super::memory::MemoryPolicy::new(now),
             cost_model: CostModel::default(),
             mode: Mode::Off,
@@ -442,6 +457,121 @@ impl<T> Controller<T> {
         }
     }
 
+    /// Use the existing startup write-path allowlist to bound request traces.
+    pub fn set_trace_keyspaces(&mut self, keyspaces: &[u32]) {
+        assert!(keyspaces.len() <= tracker::write_path::MAX_KEYSPACES);
+        debug_assert!(self.requests.is_empty() && self.inflight_count == 0);
+        self.trace_keyspaces = keyspaces.iter().copied().collect();
+    }
+
+    /// Change diagnostic collection without resetting live admission state.
+    pub fn set_detailed_diagnostics(&mut self, enabled: bool, now: Instant) {
+        self.detailed_diagnostics = enabled;
+        self.resource_window = enabled.then(|| ResourceWindow::new(now));
+        self.observe_resources();
+    }
+
+    /// Configured resource limits, independent of the diagnostic switch.
+    pub fn resource_limits(&self) -> Limits {
+        self.limits
+    }
+
+    fn observe_resources(&mut self) {
+        if let Some(window) = &mut self.resource_window {
+            window.observe(
+                self.inflight_count,
+                self.inflight_bytes,
+                self.requests.len(),
+                self.pending_bytes,
+            );
+        }
+    }
+
+    /// Complete the producer window and seed the next one with live work.
+    pub fn take_resource_window(&mut self, now: Instant) -> Option<ResourceWindow> {
+        let previous = self.resource_window.as_mut()?;
+        let result = *previous;
+        *previous = ResourceWindow::new(now);
+        self.observe_resources();
+        Some(result)
+    }
+
+    fn queue_snapshot(&self, id: u64, now: Instant) -> QueueSnapshot {
+        let pending = &self.requests[&id];
+        let r = pending.request;
+        let tenant = &self.tenants[&r.tenant];
+        let mut snapshot = QueueSnapshot {
+            state: QueueState::Ready,
+            inflight_count: self.inflight_count,
+            inflight_bytes: self.inflight_bytes,
+            tenant_inflight: tenant.inflight,
+            guarantee_tokens: f64::NAN,
+            tenant_elastic_tokens: f64::NAN,
+            store_tokens: self.tokens,
+            store_elastic_tokens: f64::NAN,
+            credit_wait: None,
+        };
+        if let Some(budget) = &self.io_budget {
+            budget.observe_queue_credit(r.tenant, r.cost, &mut snapshot);
+        }
+        let (bytes, slots) = self.inflight_reserve(r);
+        snapshot.state = if tenant.pending.first() != Some(&id) {
+            QueueState::TenantFifo
+        } else if self.memory_pressure {
+            QueueState::ProcessMemory
+        } else if self.io_budget.is_some() && self.memory.guard.blocked(now) {
+            QueueState::StoreMemory
+        } else if self.inflight_count >= self.limits.inflight_count.saturating_sub(slots) {
+            QueueState::InflightCount
+        } else if r.memory
+            > self
+                .limits
+                .inflight_bytes
+                .saturating_sub(self.inflight_bytes)
+                .saturating_sub(bytes)
+        {
+            QueueState::InflightBytes
+        } else if self.io_budget.is_none()
+            && self.state == State::Bootstrap
+            && (now < self.next_probe || self.inflight_count != 0 || self.tokens < 0.0)
+        {
+            QueueState::Bootstrap
+        } else if self
+            .ceilings
+            .get(&r.tenant)
+            .is_some_and(|c| !c.can_grant(r.cost))
+        {
+            QueueState::TenantCeiling
+        } else {
+            snapshot.state
+        };
+        snapshot
+    }
+
+    fn observe_pending_heads(&mut self, now: Instant) {
+        if self.traced_pending_count == 0 {
+            return;
+        }
+        // The immutable diagnostic allowlist has at most 16 keyspaces. Visit
+        // only their heads, never scan the potentially much larger backlog.
+        let observations: smallvec::SmallVec<[(u64, QueueSnapshot); 4]> = self
+            .trace_keyspaces
+            .iter()
+            .filter_map(|tenant| self.tenants.get(tenant)?.pending.first().copied())
+            .filter(|id| self.requests[id].trace.is_some())
+            .map(|id| (id, self.queue_snapshot(id, now)))
+            .collect();
+        for (id, snapshot) in observations {
+            self.requests
+                .get_mut(&id)
+                .unwrap()
+                .trace
+                .as_mut()
+                .unwrap()
+                .observe(snapshot);
+        }
+    }
+
     /// Only for calibration tests. Switch out of Auto in a separate update and
     /// drain its reservations before changing the cost unit. A no-op is allowed
     /// in any mode. Failed updates retain the old model and accounting.
@@ -471,6 +601,8 @@ impl<T> Controller<T> {
             .map(|ceiling| ceiling.policy)
             .collect();
         let mut reset = Self::new(self.limits, now);
+        reset.trace_keyspaces.clone_from(&self.trace_keyspaces);
+        reset.set_detailed_diagnostics(self.detailed_diagnostics, now);
         reset.cost_model = model;
         reset.set_tenant_ceilings(&policies, now);
         if let Some(budget) = &self.io_budget {
@@ -755,7 +887,14 @@ impl<T> Controller<T> {
         if now >= request.deadline {
             return Err((payload, Rejection::Deadline));
         }
-        request.memory = match request.memory.checked_add(ENTRY_OVERHEAD) {
+        let traced = self.detailed_diagnostics && self.trace_keyspaces.contains(&request.tenant);
+        let overhead = ENTRY_OVERHEAD
+            + if traced {
+                std::mem::size_of::<RequestTrace>()
+            } else {
+                0
+            };
+        request.memory = match request.memory.checked_add(overhead) {
             Some(memory) => memory,
             None => return Err((payload, Rejection::Memory)),
         };
@@ -840,8 +979,19 @@ impl<T> Controller<T> {
                 request,
                 payload,
                 protected,
+                trace: None,
             },
         );
+        if traced {
+            let snapshot = self.queue_snapshot(id, now);
+            let mut trace = Box::new(RequestTrace::new(snapshot));
+            if snapshot.state == QueueState::TenantFifo {
+                trace.observe(snapshot);
+            }
+            self.requests.get_mut(&id).unwrap().trace = Some(trace);
+            self.traced_pending_count += 1;
+        }
+        self.observe_resources();
         Ok(())
     }
 
@@ -858,6 +1008,9 @@ impl<T> Controller<T> {
 
     fn remove(&mut self, id: u64) -> Pending<T> {
         let pending = self.requests.remove(&id).unwrap();
+        if pending.trace.is_some() {
+            self.traced_pending_count -= 1;
+        }
         let r = pending.request;
         self.deadlines.remove(&(r.deadline, id));
         let protected = pending.protected;
@@ -1046,6 +1199,7 @@ impl<T> Controller<T> {
 
     pub fn poll(&mut self, now: Instant) -> Option<Action<T>> {
         self.refill(now);
+        self.observe_pending_heads(now);
         if let Some(&(deadline, id)) = self.deadlines.first() {
             if self.closed || self.mode != Mode::Auto || deadline <= now {
                 let pending = self.remove(id);
@@ -1057,7 +1211,7 @@ impl<T> Controller<T> {
                 } else {
                     Rejection::ModeChange
                 };
-                return Some(Action::Reject(pending.payload, reason));
+                return Some(Action::Reject(pending.payload, reason, pending.trace));
             }
         }
         if self.mode != Mode::Auto
@@ -1285,6 +1439,7 @@ impl<T> Controller<T> {
         };
         self.inflight_count += 1;
         self.inflight_bytes += request.memory;
+        self.observe_resources();
         let charged = self.state == State::Regulated && self.io_budget.is_none();
         let ceiling_charged = if self.io_budget.is_some() {
             false
@@ -1316,6 +1471,7 @@ impl<T> Controller<T> {
                 service_cost,
                 grant_id,
                 protected,
+                trace: pending.trace,
             },
         ))
     }
@@ -2505,7 +2661,7 @@ mod tests {
         c.set_mode(Mode::Off, at);
         assert!(matches!(
             c.poll(at),
-            Some(Action::Reject(4, Rejection::ModeChange))
+            Some(Action::Reject(4, Rejection::ModeChange, _))
         ));
         c.set_mode(Mode::Auto, at);
         assert_eq!(c.rate, Some(1_600.0));
@@ -2682,7 +2838,7 @@ mod tests {
         c.set_mode(Mode::Off, at + Duration::from_millis(200));
         assert!(matches!(
             c.poll(at + Duration::from_millis(200)),
-            Some(Action::Reject(_, Rejection::ModeChange))
+            Some(Action::Reject(_, Rejection::ModeChange, _))
         ));
         assert!(c.memory.guard.paused);
     }
@@ -2956,7 +3112,7 @@ mod tests {
     fn run(c: &mut Controller<u64>, now: Instant) -> (u64, Reservation) {
         match c.poll(now).expect("expected admission") {
             Action::Run(payload, permit) => (payload, permit),
-            Action::Reject(_, reason) => panic!("unexpected rejection {:?}", reason),
+            Action::Reject(_, reason, _) => panic!("unexpected rejection {:?}", reason),
         }
     }
 
@@ -3077,7 +3233,7 @@ mod tests {
         assert!(c.poll(now).is_none());
         assert!(matches!(
             c.poll(now + Duration::from_secs(10)),
-            Some(Action::Reject(1, Rejection::Deadline))
+            Some(Action::Reject(1, Rejection::Deadline, _))
         ));
         assert_eq!(c.pending_bytes, 0);
         assert_eq!(c.active_tenants(), 0);
@@ -3178,7 +3334,7 @@ mod tests {
         assert_eq!(c.tokens, -100.0);
         assert!(matches!(
             c.poll(now),
-            Some(Action::Reject(2, Rejection::ModeChange))
+            Some(Action::Reject(2, Rejection::ModeChange, _))
         ));
         c.set_mode(Mode::Auto, now);
         c.complete(p, false, now);
@@ -3188,7 +3344,7 @@ mod tests {
         c.close();
         assert!(matches!(
             c.poll(now),
-            Some(Action::Reject(3, Rejection::Closed))
+            Some(Action::Reject(3, Rejection::Closed, _))
         ));
         assert_eq!(c.pending_count(), 0);
     }
@@ -3224,7 +3380,7 @@ mod tests {
         assert!(c.set_cost_model(model, now).is_err());
         assert!(matches!(
             c.poll(now),
-            Some(Action::Reject(2, Rejection::ModeChange))
+            Some(Action::Reject(2, Rejection::ModeChange, _))
         ));
         assert!(c.set_cost_model(model, now).is_err());
         assert_eq!(c.cost_model, old);
@@ -3366,6 +3522,109 @@ mod tests {
         c.limits.inflight_bytes = 50_000;
         c.complete(permit, true, at);
         assert_eq!(block(&c), TenantBlock::Ready);
+    }
+
+    #[test]
+    fn test_resource_window_keeps_peaks_after_work_finishes_between_ticks() {
+        let now = Instant::now();
+        let mut c = controller(now);
+        c.state = State::Open;
+        c.limits.inflight_count = 2048;
+        c.set_detailed_diagnostics(true, now);
+        for id in 0..4 {
+            c.enqueue(request(3, 10, now), id, now).unwrap();
+        }
+        let permits: Vec<_> = (0..4).map(|_| run(&mut c, now).1).collect();
+        for permit in permits {
+            c.complete(permit, true, now);
+        }
+        assert_eq!((c.pending_count(), c.inflight_count), (0, 0));
+        let at = now + SAMPLE_INTERVAL;
+        let peak = c.take_resource_window(at).unwrap();
+        assert_eq!(peak.inflight_count, 4);
+        assert_eq!(peak.pending_count, 4);
+        assert!(peak.inflight_bytes > 0 && peak.pending_bytes > 0);
+        let next = c.take_resource_window(at + SAMPLE_INTERVAL).unwrap();
+        assert_eq!((next.inflight_count, next.pending_count), (0, 0));
+        c.set_detailed_diagnostics(false, at + SAMPLE_INTERVAL);
+        assert!(c.take_resource_window(at + SAMPLE_INTERVAL * 2).is_none());
+    }
+
+    #[test]
+    fn test_request_trace_keeps_full_credit_count_gate_across_diagnostic_toggle() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        c.limits.inflight_count = 1;
+        c.set_trace_keyspaces(&[3]);
+        c.set_detailed_diagnostics(true, now);
+        c.enqueue(request(3, 10, now), 1, now).unwrap();
+        let at = now + SAMPLE_INTERVAL;
+        let (_, first) = run(&mut c, at);
+        c.enqueue(request(3, 10, now), 2, at).unwrap();
+        assert!(c.poll(at + SAMPLE_INTERVAL).is_none());
+        c.set_detailed_diagnostics(false, at + SAMPLE_INTERVAL);
+        c.complete(first, true, at + SAMPLE_INTERVAL);
+        let (_, second) = run(&mut c, at + SAMPLE_INTERVAL);
+        let trace = second.trace.as_ref().unwrap();
+        assert_eq!(trace.first_block, Some(QueueState::InflightCount));
+        assert!(trace.saw(QueueState::InflightCount));
+        assert!(trace.saw(QueueState::ReadyGuarantee));
+        assert_eq!(trace.inflight_peak, 1);
+        assert!(trace.latest.guarantee_tokens >= 10.0);
+        assert_eq!(c.traced_pending_count, 0);
+        c.complete(second, true, at + SAMPLE_INTERVAL);
+        c.enqueue(request(3, 10, now), 3, at + SAMPLE_INTERVAL)
+            .unwrap();
+        let (_, unmeasured) = run(&mut c, at + SAMPLE_INTERVAL);
+        assert!(unmeasured.trace.is_none());
+    }
+
+    #[test]
+    fn test_larger_count_limit_does_not_bypass_inflight_byte_guard() {
+        let now = Instant::now();
+        let mut c = controller(now);
+        c.state = State::Open;
+        c.limits.inflight_count = 2048;
+        c.limits.inflight_bytes = 2 * (10 + ENTRY_OVERHEAD);
+        for id in 0..3 {
+            c.enqueue(request(3, 10, now), id, now).unwrap();
+        }
+        let (_, first) = run(&mut c, now);
+        let (_, second) = run(&mut c, now);
+        assert!(c.poll(now).is_none());
+        assert_eq!(c.inflight_count, 2);
+        assert_eq!(c.inflight_bytes, c.limits.inflight_bytes);
+        c.complete(first, true, now);
+        let (_, third) = run(&mut c, now);
+        c.complete(second, true, now);
+        c.complete(third, true, now);
+        assert_eq!(c.inflight_bytes, 0);
+    }
+
+    #[test]
+    fn test_tracing_respects_allowlist_and_keeps_fifo_separate_from_credit() {
+        let now = Instant::now();
+        let mut c = controller(now);
+        c.state = State::Open;
+        c.set_trace_keyspaces(&[3]);
+        c.set_detailed_diagnostics(true, now);
+        c.enqueue(request(2, 10, now), 1, now).unwrap();
+        c.enqueue(request(3, 10, now), 2, now).unwrap();
+        c.enqueue(request(3, 10, now), 3, now).unwrap();
+        assert_eq!(c.traced_pending_count, 2);
+        let mut traces = Vec::new();
+        for _ in 0..3 {
+            let (id, permit) = run(&mut c, now);
+            if id == 1 {
+                assert!(permit.trace.is_none());
+            }
+            if let Some(trace) = &permit.trace {
+                traces.push((id, trace.first_block));
+            }
+            c.complete(permit, true, now);
+        }
+        assert_eq!(traces, vec![(2, None), (3, Some(QueueState::TenantFifo))]);
+        assert_eq!(c.traced_pending_count, 0);
     }
 
     #[test]

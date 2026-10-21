@@ -21,9 +21,10 @@ use prometheus::{
 use super::{
     Observation, Work,
     controller::{
-        Controller, Health, LSM_MAX_AGE, Mode, Pressure, SAMPLE_INTERVAL, Sample, State,
+        Controller, Health, LSM_MAX_AGE, Limits, Mode, Pressure, SAMPLE_INTERVAL, Sample, State,
         TenantBlock,
     },
+    queue_diagnostics::{QueueState, RequestTrace, ResourceWindow},
 };
 
 // A lifetime bound, not an active-keyspace bound: tenant churn must not grow
@@ -283,6 +284,139 @@ pub fn record_timer_wakeup(lateness: Duration) {
     TIMER_WAKEUP_LATENESS.observe(lateness.as_secs_f64());
 }
 
+fn command_label(work: Work) -> &'static str {
+    use crate::storage::metrics::CommandKind;
+    match work.command {
+        CommandKind::acquire_pessimistic_lock => "pessimistic_lock",
+        CommandKind::prewrite => "prewrite",
+        CommandKind::commit => "commit",
+        _ => "other",
+    }
+}
+
+/// One terminal observation for each allowlisted measured request. Seen-state
+/// counters may overlap; first-state queue duration is not pure blocked time.
+pub fn record_request_trace(
+    work: Work,
+    request_id: u64,
+    trace: &RequestTrace,
+    queue_duration: Duration,
+    now: Instant,
+    outcome: &'static str,
+) {
+    let tenant = work.tenant.to_string();
+    let kind = command_label(work);
+    let first = trace.first_block.map_or("none", QueueState::label);
+    let seconds = queue_duration.as_secs_f64();
+    REQUEST_QUEUE
+        .with_label_values(&[&tenant, kind, first, outcome])
+        .observe(seconds);
+    REQUEST_CREDIT_WAIT
+        .with_label_values(&[&tenant, kind, first, outcome])
+        .observe(trace.max_credit_wait.as_secs_f64());
+    for state in QueueState::ALL {
+        if trace.saw(state) {
+            REQUEST_STATES
+                .with_label_values(&[&tenant, kind, state.label(), outcome])
+                .inc();
+        }
+    }
+    if seconds < 0.001 {
+        return;
+    }
+    let allowed = {
+        let mut windows = REQUEST_LOG_WINDOWS.lock();
+        let key = (work.tenant, kind);
+        if !windows.contains_key(&key) && windows.len() >= tracker::write_path::MAX_KEYSPACES * 4 {
+            false
+        } else {
+            let previous = windows.entry(key).or_insert(None);
+            if previous
+                .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(1))
+            {
+                *previous = Some(now);
+                true
+            } else {
+                false
+            }
+        }
+    };
+    REQUEST_LOGS
+        .with_label_values(&[&tenant, kind, if allowed { "logged" } else { "limited" }])
+        .inc();
+    if allowed {
+        info!("write admission queued request observation";
+            "keyspace_id" => work.tenant, "command" => kind,
+            "admission_request_id" => request_id, "outcome" => outcome,
+            "queue_seconds" => seconds, "first_block" => first,
+            "observed_states" => trace.seen, "checks" => trace.checks,
+            "inflight_peak_at_checks" => trace.inflight_peak,
+            "last_inflight_bytes" => trace.latest.inflight_bytes,
+            "last_tenant_inflight" => trace.latest.tenant_inflight,
+            "max_credit_wait_seconds" => trace.max_credit_wait.as_secs_f64(),
+            "enqueue_snapshot" => ?trace.enqueue, "last_checked_snapshot" => ?trace.latest);
+    }
+}
+
+/// Grant-to-true-completion wall time, published after releasing resources.
+pub fn record_permit_hold(work: Work, hold: Duration, started: bool) {
+    PERMIT_HOLD
+        .with_label_values(&[
+            &work.tenant.to_string(),
+            command_label(work),
+            if started { "started" } else { "unstarted" },
+        ])
+        .observe(hold.as_secs_f64());
+}
+
+#[cfg(test)]
+/// Inspect one permit cohort without collecting unrelated process metrics.
+pub fn permit_hold_samples(work: Work, started: bool) -> u64 {
+    PERMIT_HOLD
+        .with_label_values(&[
+            &work.tenant.to_string(),
+            command_label(work),
+            if started { "started" } else { "unstarted" },
+        ])
+        .get_sample_count()
+}
+
+/// Preserve every producer window in histograms even when scrapes are slower.
+pub fn record_resource_window(window: ResourceWindow, limits: Limits, now: Instant) {
+    RESOURCE_WINDOW_DURATION.observe(
+        now.saturating_duration_since(window.started_at)
+            .as_secs_f64(),
+    );
+    for (resource, count, bytes) in [
+        ("inflight", window.inflight_count, window.inflight_bytes),
+        ("pending", window.pending_count, window.pending_bytes),
+    ] {
+        RESOURCE_WINDOW_COMMANDS
+            .with_label_values(&[resource])
+            .observe(count as f64);
+        RESOURCE_WINDOW_BYTES
+            .with_label_values(&[resource])
+            .observe(bytes as f64);
+        for (quantity, value) in [("commands", count), ("bytes", bytes)] {
+            RESOURCE_WINDOW_PEAK
+                .with_label_values(&[resource, quantity])
+                .set(value as f64);
+            let lifetime = RESOURCE_LIFETIME_PEAK.with_label_values(&[resource, quantity]);
+            lifetime.set(lifetime.get().max(value as f64));
+        }
+    }
+    if window.inflight_count >= limits.inflight_count {
+        RESOURCE_SATURATED_WINDOWS
+            .with_label_values(&["inflight_count"])
+            .inc();
+    }
+    if window.inflight_bytes >= limits.inflight_bytes {
+        RESOURCE_SATURATED_WINDOWS
+            .with_label_values(&["inflight_bytes"])
+            .inc();
+    }
+}
+
 type LaneCounters = [[Counter; 3]; 2];
 
 // Gauge families must have the same lifetime cardinality bound as the
@@ -462,6 +596,66 @@ lazy_static! {
         "tikv_storage_write_admission_timer_wakeup_lateness_seconds",
         "Background timer resumption after its chosen deadline, only with detailed diagnostics and pending work; excludes the requested wait",
         vec![0.0, 0.00001, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.002, 0.004, 0.008, 0.016, 0.032, 0.1]
+    ).unwrap();
+    static ref REQUEST_QUEUE: HistogramVec = register_histogram_vec!(
+        "tikv_storage_write_admission_request_queue_seconds",
+        "Whole request queue residence by first observed blocked checkpoint; not pure time in that cause; write-path allowlist and detailed diagnostics only",
+        &["keyspace_id", "type", "first_block", "outcome"],
+        vec![0.00001,0.00005,0.0001,0.00025,0.0005,0.001,0.002,0.004,0.006,0.008,0.01,0.02,0.05,0.1,0.5,1.0,5.0]
+    ).unwrap();
+    static ref REQUEST_CREDIT_WAIT: HistogramVec = register_histogram_vec!(
+        "tikv_storage_write_admission_request_max_credit_wait_seconds",
+        "Largest existing credit-timer estimate seen by each terminal request; not its actual wait or a new policy; write-path allowlist only",
+        &["keyspace_id", "type", "first_block", "outcome"],
+        vec![0.0,0.00001,0.00005,0.0001,0.00025,0.0005,0.001,0.002,0.004,0.006,0.008,0.01,0.02,0.05,0.1,1.0]
+    ).unwrap();
+    static ref REQUEST_STATES: IntCounterVec = register_int_counter_vec!(
+        "tikv_storage_write_admission_request_observed_states_total",
+        "Terminal requests checked in each state at least once; states overlap, not polling visits or blocked durations; write-path allowlist only",
+        &["keyspace_id", "type", "state", "outcome"]
+    ).unwrap();
+    static ref PERMIT_HOLD: HistogramVec = register_histogram_vec!(
+        "tikv_storage_write_admission_permit_hold_seconds",
+        "Grant to true completion including latches and async waits, after pipelined early responses; write-path allowlist only",
+        &["keyspace_id", "type", "execution"],
+        vec![0.00005,0.0001,0.00025,0.0005,0.001,0.002,0.004,0.006,0.008,0.01,0.02,0.05,0.1,0.5,1.0,5.0,30.0]
+    ).unwrap();
+    static ref REQUEST_LOGS: IntCounterVec = register_int_counter_vec!(
+        "tikv_storage_write_admission_request_logs_total",
+        "Slow request checkpoint logs sampled at most once per keyspace/type/second, with explicit limited count",
+        &["keyspace_id", "type", "result"]
+    ).unwrap();
+    static ref REQUEST_LOG_WINDOWS: Mutex<BTreeMap<(u32, &'static str), Option<Instant>>> = Mutex::new(BTreeMap::new());
+    static ref RESOURCE_WINDOW_COMMANDS: HistogramVec = register_histogram_vec!(
+        "tikv_storage_write_admission_resource_window_max_commands",
+        "Producer-tracked peak commands in every diagnostic sampler window; scrapes retain all completed windows",
+        &["resource"],
+        vec![0.0,1.0,2.0,4.0,8.0,16.0,32.0,64.0,128.0,256.0,512.0,1024.0,2048.0,4096.0,8192.0,16384.0]
+    ).unwrap();
+    static ref RESOURCE_WINDOW_BYTES: HistogramVec = register_histogram_vec!(
+        "tikv_storage_write_admission_resource_window_max_bytes",
+        "Producer-tracked peak estimated command bytes in every diagnostic sampler window; not memtable or RSS",
+        &["resource"], exponential_buckets(1024.0,2.0,22).unwrap()
+    ).unwrap();
+    static ref RESOURCE_WINDOW_DURATION: Histogram = register_histogram!(
+        "tikv_storage_write_admission_resource_window_duration_seconds",
+        "Actual completed diagnostic peak window duration; normally about 100ms, not refreshed by scrapes",
+        vec![0.01,0.05,0.1,0.125,0.25,0.5,1.0,5.0]
+    ).unwrap();
+    static ref RESOURCE_WINDOW_PEAK: GaugeVec = register_gauge_vec!(
+        "tikv_storage_write_admission_resource_window_peak",
+        "Exact last completed diagnostic window peak; slower scrapes can skip windows, use window histograms too",
+        &["resource", "quantity"]
+    ).unwrap();
+    static ref RESOURCE_LIFETIME_PEAK: GaugeVec = register_gauge_vec!(
+        "tikv_storage_write_admission_resource_lifetime_peak",
+        "Exact maximum over completed measured windows in this process; disabling diagnostics does not clear it",
+        &["resource", "quantity"]
+    ).unwrap();
+    static ref RESOURCE_SATURATED_WINDOWS: IntCounterVec = register_int_counter_vec!(
+        "tikv_storage_write_admission_resource_saturated_windows_total",
+        "Completed diagnostic windows whose producer high watermark reached the configured hard resource limit; not blocked requests or duration",
+        &["resource"]
     ).unwrap();
     static ref SOURCE: GaugeVec = register_gauge_vec!(
         "tikv_storage_write_admission_source",
@@ -674,8 +868,18 @@ fn record_with_memory_source<T>(
             .with_label_values(&["reason", reason])
             .set(if c.reason == reason { 1.0 } else { 0.0 });
     }
+    let resource_limits = c.resource_limits();
     for (name, value) in [
         ("rate", c.rate.unwrap_or(0.0)),
+        (
+            "inflight_count_limit",
+            resource_limits.inflight_count as f64,
+        ),
+        (
+            "inflight_bytes_limit",
+            resource_limits.inflight_bytes as f64,
+        ),
+        ("pending_bytes_limit", resource_limits.pending_bytes as f64),
         ("recent_cost_rate", c.recent_rate().unwrap_or(f64::NAN)),
         ("detailed_diagnostics", if detailed { 1.0 } else { 0.0 }),
         ("tokens", c.tokens),
@@ -1430,12 +1634,14 @@ mod tests {
             bytes: 1234,
             keys: 9,
             txn_file: false,
+            command: crate::storage::metrics::CommandKind::prewrite,
         };
         let file = Work {
             tenant: 7,
             bytes: 65536,
             keys: 0,
             txn_file: true,
+            command: crate::storage::metrics::CommandKind::prewrite,
         };
         for work in [normal, file] {
             for stage in [WorkStage::Offered, WorkStage::Admitted, WorkStage::Canceled] {
@@ -1468,6 +1674,7 @@ mod tests {
                     bytes: 100,
                     keys: 2,
                     txn_file: false,
+                    command: crate::storage::metrics::CommandKind::prewrite,
                 },
                 WorkStage::DryRun,
             );

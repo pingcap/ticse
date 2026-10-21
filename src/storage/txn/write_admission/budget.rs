@@ -10,7 +10,10 @@ use std::{
 
 use kvengine::write_pressure::RaftIoSample;
 
-use super::controller::Health;
+use super::{
+    controller::Health,
+    queue_diagnostics::{QueueSnapshot, QueueState},
+};
 
 const WINDOW: Duration = Duration::from_secs(1);
 // A short background-IO burst can straddle two decision windows. Require a
@@ -939,6 +942,54 @@ impl Budget {
             && tenant.balance(&tenant.guarantee, self.last_refill) >= cost as f64
             && self.total_can_grant(cost as f64, true))
         .then_some(tenant.guarantee_service)
+    }
+
+    /// Read the separate credit ledgers without refilling, charging, or
+    /// changing eligibility. Resource/FIFO checks remain controller-owned.
+    pub fn observe_queue_credit(&self, id: u32, cost: u64, snapshot: &mut QueueSnapshot) {
+        let Some(tenant) = self.tenants.get(&id) else {
+            return;
+        };
+        snapshot.guarantee_tokens = tenant.balance(&tenant.guarantee, self.last_refill);
+        snapshot.tenant_elastic_tokens = tenant.balance(&tenant.elastic, self.last_refill);
+        snapshot.store_tokens = self.normal_total.tokens;
+        snapshot.store_elastic_tokens = self.elastic.tokens;
+        snapshot.credit_wait = self.wait(id, cost);
+        snapshot.state = if self.guarantee_candidate(id, cost).is_some() {
+            QueueState::ReadyGuarantee
+        } else if self.reopening {
+            QueueState::IoReopening
+        } else if self.stalled {
+            QueueState::ElasticClosed
+        } else if !self.normal_envelope_fits(id, cost) {
+            QueueState::LargeCommand
+        } else if self.normal_total.tokens < cost as f64 {
+            QueueState::StoreTotalCredit
+        } else if !self.total_can_grant(cost as f64, false) {
+            QueueState::PrivateReserve
+        } else {
+            let private = if cost as f64 <= self.config.guard_cost {
+                snapshot.guarantee_tokens.max(0.0).min(cost as f64)
+            } else {
+                0.0
+            };
+            let elastic = cost as f64 - private;
+            if !tenant
+                .elastic
+                .required(elastic, self.config.debt)
+                .is_some_and(|n| snapshot.tenant_elastic_tokens >= n)
+            {
+                QueueState::TenantElasticCredit
+            } else if !self
+                .elastic
+                .required(elastic, self.config.debt)
+                .is_some_and(|n| self.elastic.tokens >= n)
+            {
+                QueueState::StoreElasticCredit
+            } else {
+                QueueState::ReadyElastic
+            }
+        };
     }
 
     /// Eligibility of this tenant's head; does not reserve any partial credit.
@@ -2070,12 +2121,17 @@ pub(super) mod tests {
         for _ in 0..200 {
             source.finish_persist(Duration::from_micros(micros), 512 * 1024);
         }
-        let ticket = source.start(1, 100);
-        let now = Instant::now();
-        ticket.receive(now);
-        source.select(now, 100);
-        drop(ticket);
-        let mut sample = source.sample(now + Duration::from_millis(101));
+        let mut sample = source.sample(Instant::now() + Duration::from_millis(101));
+        // Policy tests use caller-supplied clocks. Real ticket scheduling can
+        // cross a latency threshold when another parallel test is descheduled.
+        // Build the one healthy queue visit from an explicit duration instead.
+        let quiet = kvengine::write_pressure::RaftIoFeedback::default();
+        quiet.finish_persist(Duration::from_micros(100), 1);
+        let healthy_queue = quiet
+            .sample(Instant::now() + Duration::from_millis(101))
+            .persist;
+        sample.channel = healthy_queue;
+        sample.pending = healthy_queue;
         sample.generation = generation;
         sample.observed_at = at;
         sample.elapsed = Duration::from_secs(2);
@@ -2343,6 +2399,45 @@ pub(super) mod tests {
         assert!(!decision.probe_ready);
         assert_eq!(budget.probe_demand_windows, 0);
         assert!(budget.probe_healthy_since.is_none());
+    }
+
+    #[test]
+    fn test_credit_observation_separates_tenant_cold_start_from_store_credit() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(3, true, now);
+        budget.refill(now + Duration::from_millis(100));
+        let mut snapshot = QueueSnapshot {
+            state: QueueState::Ready,
+            inflight_count: 0,
+            inflight_bytes: 0,
+            tenant_inflight: 0,
+            guarantee_tokens: f64::NAN,
+            tenant_elastic_tokens: f64::NAN,
+            store_tokens: f64::NAN,
+            store_elastic_tokens: f64::NAN,
+            credit_wait: None,
+        };
+        budget.observe_queue_credit(3, 10, &mut snapshot);
+        assert_eq!(snapshot.state, QueueState::ReadyGuarantee);
+        let tenant = budget.tenants.get_mut(&3).unwrap();
+        tenant.guarantee.tokens = 0.0;
+        tenant.elastic.tokens = 0.0;
+        let store_credit = budget.normal_total.tokens;
+        let elastic_credit = budget.elastic.tokens;
+        budget.observe_queue_credit(3, 10, &mut snapshot);
+        assert_eq!(snapshot.state, QueueState::TenantElasticCredit);
+        assert!(snapshot.store_tokens >= 10.0 && snapshot.store_elastic_tokens >= 10.0);
+        assert_eq!(budget.normal_total.tokens, store_credit);
+        assert_eq!(budget.elastic.tokens, elastic_credit);
+        assert_eq!(budget.tenants[&3].elastic.tokens, 0.0);
+        budget.tenants.get_mut(&3).unwrap().elastic.tokens = 20.0;
+        budget.elastic.tokens = 0.0;
+        budget.observe_queue_credit(3, 10, &mut snapshot);
+        assert_eq!(snapshot.state, QueueState::StoreElasticCredit);
+        budget.normal_total.tokens = 0.0;
+        budget.observe_queue_credit(3, 10, &mut snapshot);
+        assert_eq!(snapshot.state, QueueState::StoreTotalCredit);
     }
 
     #[test]

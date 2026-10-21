@@ -9,6 +9,7 @@ pub mod diagnostics;
 mod memory;
 mod metrics;
 mod probe;
+mod queue_diagnostics;
 mod recovery;
 
 use std::{
@@ -44,6 +45,8 @@ pub struct Work {
     pub bytes: usize,
     pub keys: usize,
     pub txn_file: bool,
+    /// Fixed scheduler command kind; request diagnostics group other commands.
+    pub command: crate::storage::metrics::CommandKind,
 }
 
 impl Work {
@@ -101,6 +104,7 @@ impl<T> Admission<T> {
             cost_model,
             tenant_ceilings,
             None,
+            &[],
         )
     }
 
@@ -111,8 +115,11 @@ impl<T> Admission<T> {
         cost_model: CostModel,
         tenant_ceilings: &[TenantCeilingPolicy],
         io_config: Option<budget::Config>,
+        trace_keyspaces: &[u32],
     ) -> Arc<Self> {
         let mut controller = Controller::new(limits, Instant::now());
+        controller.set_trace_keyspaces(trace_keyspaces);
+        controller.set_detailed_diagnostics(detailed_diagnostics, Instant::now());
         controller
             .set_cost_model(cost_model, Instant::now())
             .unwrap();
@@ -206,6 +213,7 @@ impl<T> Admission<T> {
         }
         if let Some(enabled) = detailed_diagnostics {
             if self.detailed_diagnostics.swap(enabled, Ordering::Relaxed) != enabled {
+                controller.set_detailed_diagnostics(enabled, Instant::now());
                 self.diagnostics.lock().pause();
             }
         }
@@ -255,6 +263,8 @@ impl<T> Admission<T> {
             .detailed_diagnostics
             .load(Ordering::Relaxed)
             .then_some(work);
+        let mut decision = None;
+        let mut submission = None;
         let action = match controller.mode {
             Mode::Off => Some(Action::Run(payload, None)),
             Mode::DryRun => {
@@ -295,16 +305,18 @@ impl<T> Admission<T> {
                     submission: diagnostic_work
                         .map_or(0, |_| self.next_submission.fetch_add(1, Ordering::Relaxed)),
                 };
-                let submission = diagnostic_work.map(|_| measured.submission);
+                submission = diagnostic_work.map(|_| measured.submission);
                 match controller.enqueue(request, measured, now) {
-                    Ok(()) => controller
-                        .poll(now)
-                        .map(|decision| self.wrap(decision, submission)),
+                    Ok(()) => {
+                        decision = controller.poll(now);
+                        None
+                    }
                     Err((measured, reason)) => Some(Action::Reject(measured.payload, reason)),
                 }
             }
         };
         drop(controller);
+        let action = action.or_else(|| decision.map(|decision| self.wrap(decision, submission)));
         self.wake();
         action
     }
@@ -324,6 +336,18 @@ impl<T> Admission<T> {
                 if let Some(work) = measured.diagnostic_work {
                     metrics::record_work(work, metrics::WorkStage::Admitted);
                     metrics::record_dispatch(work.tenant, submission == Some(measured.submission));
+                    if let Some(trace) = &reservation.trace {
+                        metrics::record_request_trace(
+                            work,
+                            measured.submission,
+                            trace,
+                            granted_at
+                                .unwrap()
+                                .duration_since(measured.enqueued_at.unwrap()),
+                            granted_at.unwrap(),
+                            "granted",
+                        );
+                    }
                 }
                 Action::Run(
                     measured.payload,
@@ -340,7 +364,19 @@ impl<T> Admission<T> {
                     }),
                 )
             }
-            Decision::Reject(measured, reason) => Action::Reject(measured.payload, reason),
+            Decision::Reject(measured, reason, trace) => {
+                if let (Some(work), Some(trace)) = (measured.diagnostic_work, trace) {
+                    metrics::record_request_trace(
+                        work,
+                        measured.submission,
+                        &trace,
+                        measured.enqueued_at.unwrap().elapsed(),
+                        Instant::now(),
+                        "rejected",
+                    );
+                }
+                Action::Reject(measured.payload, reason)
+            }
         }
     }
 
@@ -412,7 +448,12 @@ impl<T> Admission<T> {
             );
         }
         let metrics_elapsed = metrics_started.map(|started| started.elapsed());
+        let resource_window = controller.take_resource_window(now);
+        let resource_limits = controller.resource_limits();
         drop(controller);
+        if let Some(window) = resource_window {
+            metrics::record_resource_window(window, resource_limits, now);
+        }
         if let (Some(feedback), Some(metrics)) = (feedback_elapsed, metrics_elapsed) {
             diagnostics::record(diagnostics::Phase::Feedback, feedback.as_secs_f64());
             diagnostics::record(diagnostics::Phase::Metrics, metrics.as_secs_f64());
@@ -485,6 +526,7 @@ impl<T> Drop for Permit<T> {
             }
         }
         let reservation = self.reservation.as_ref().unwrap();
+        let measured_hold = reservation.trace.is_some();
         if !self.started {
             if let Some(charge) = reservation.io_charge() {
                 metrics::record_lane_cost(reservation.tenant(), charge, true);
@@ -497,6 +539,13 @@ impl<T> Drop for Permit<T> {
                 self.started,
                 Instant::now(),
             );
+        if measured_hold {
+            metrics::record_permit_hold(
+                self.diagnostic_work.unwrap(),
+                self.granted_at.unwrap().elapsed(),
+                self.started,
+            );
+        }
         self.admission.wake();
     }
 }
@@ -639,6 +688,7 @@ mod tests {
             bytes: 100,
             keys: 2,
             txn_file: false,
+            command: crate::storage::metrics::CommandKind::prewrite,
         }
     }
 
@@ -649,6 +699,39 @@ mod tests {
             Instant::now() + Duration::from_secs(5),
             payload,
         )
+    }
+
+    #[test]
+    fn test_allowlisted_permit_hold_is_published_only_after_true_completion() {
+        let admission = Admission::new_with_io(
+            limits(),
+            Mode::Auto,
+            true,
+            CostModel::default(),
+            &[],
+            None,
+            &[101],
+        );
+        let work = Work {
+            tenant: 101,
+            ..work()
+        };
+        let Some(Action::Run(1, Some(mut permit))) =
+            admission.submit(work, 100, Instant::now() + Duration::from_secs(1), 1)
+        else {
+            panic!("bootstrap grant");
+        };
+        let samples = || metrics::permit_hold_samples(work, true);
+        let before = samples();
+        permit.mark_started();
+        admission
+            .update_config(Some(Mode::Off), None, None, Some(false))
+            .unwrap();
+        assert_eq!(admission.usage().1, 1);
+        assert_eq!(samples(), before);
+        drop(permit);
+        assert_eq!(admission.usage().1, 0);
+        assert_eq!(samples(), before + 1);
     }
 
     #[test]
@@ -905,6 +988,7 @@ mod tests {
             bytes: 4096,
             keys: 0,
             txn_file: true,
+            command: crate::storage::metrics::CommandKind::prewrite,
         };
         let Some(Action::Run(1, Some(permit))) =
             admission.submit(work, 100, Instant::now() + Duration::from_secs(1), 1)

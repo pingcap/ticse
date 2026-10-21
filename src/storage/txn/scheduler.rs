@@ -787,7 +787,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     pending_bytes: sched_pending_write_threshold / 2,
                     tenant_pending_bytes: sched_pending_write_threshold_per_keyspace / 2,
                     inflight_bytes: sched_pending_write_threshold / 2,
-                    inflight_count: config.scheduler_worker_pool_size.saturating_mul(64).max(1),
+                    inflight_count: config.write_admission.max_store_inflight_commands,
                 },
                 AdmissionMode::try_from(config.write_admission.mode.as_str()).unwrap(),
                 config.write_admission.enable_detailed_diagnostics,
@@ -806,6 +806,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     })
                     .collect::<Vec<_>>(),
                 config.write_admission.dynamic_ceiling.runtime(),
+                &config.write_path_metrics_keyspaces,
             ),
             write_admission_max_wait: config.write_admission.max_wait.0,
             running_write_bytes: AtomicUsize::new(0).into(),
@@ -1071,6 +1072,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     bytes: task.cmd.write_bytes(),
                     keys,
                     txn_file: matches!(&task.cmd, Command::TxnFile(_)),
+                    command: tag,
                 };
                 if self.inner.write_admission.detailed_diagnostics_enabled() {
                     if let Some(metrics) = &task.write_path {

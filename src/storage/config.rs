@@ -1099,8 +1099,8 @@ impl DynamicWriteCeilingConfig {
     }
 }
 
-/// Store-local adaptive foreground-write admission. Resource caps derive from
-/// scheduler_pending_write_threshold.
+/// Store-local adaptive foreground-write admission. Resource byte caps derive
+/// from scheduler_pending_write_threshold; command count is independent.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -1109,6 +1109,11 @@ pub struct WriteAdmissionConfig {
     pub mode: String,
     /// Opt-in calibration metrics and transition logs; independent of mode.
     pub enable_detailed_diagnostics: bool,
+    /// Store-wide granted foreground commands awaiting true completion,
+    /// including latch and asynchronous write waits. Independent of worker
+    /// count; the separate in-flight byte and memory guards still apply.
+    #[online_config(skip)]
+    pub max_store_inflight_commands: usize,
     /// Only for calibration tests: byte-equivalent cost per explicit key.
     /// Online changes require off/dryrun mode and drained Auto reservations.
     pub key_cost: u64,
@@ -1133,6 +1138,7 @@ impl Default for WriteAdmissionConfig {
         Self {
             mode: "off".to_owned(),
             enable_detailed_diagnostics: false,
+            max_store_inflight_commands: 2048,
             key_cost: cost_model.key_cost,
             request_cost: cost_model.request_cost,
             max_wait: ReadableDuration::secs(3),
@@ -1145,6 +1151,11 @@ impl Default for WriteAdmissionConfig {
 impl WriteAdmissionConfig {
     fn validate(&self) -> Result<(), Box<dyn Error>> {
         crate::storage::txn::write_admission::Mode::try_from(self.mode.as_str())?;
+        if self.max_store_inflight_commands == 0 {
+            return Err(
+                "storage.write-admission.max-store-inflight-commands must be positive".into(),
+            );
+        }
         crate::storage::txn::write_admission::CostModel {
             key_cost: self.key_cost,
             request_cost: self.request_cost,
@@ -1241,6 +1252,22 @@ mod tests {
         config.validate().unwrap();
         config.soft_region_mem_limit = ReadableSize::gb(2);
         config.hard_region_mem_limit = ReadableSize::gb(1);
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_write_admission_inflight_limit_is_independent_and_rejects_zero() {
+        let defaults = WriteAdmissionConfig::default();
+        assert_eq!(defaults.max_store_inflight_commands, 2048);
+        let mut config: WriteAdmissionConfig =
+            toml::from_str("mode = 'auto'\nmax-store-inflight-commands = 256").unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.max_store_inflight_commands, 256);
+        assert_eq!(
+            toml::from_str::<WriteAdmissionConfig>(&toml::to_string(&config).unwrap()).unwrap(),
+            config
+        );
+        config.max_store_inflight_commands = 0;
         assert!(config.validate().is_err());
     }
 
