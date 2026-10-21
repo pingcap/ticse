@@ -275,6 +275,12 @@ impl SkipList {
         }
     }
 
+    /// Checks for a physical key, including tombstones, in `[start, end)`.
+    pub fn has_key_in_range(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
+        let (node, _) = self.find_near(start.deref(), false, true);
+        !node.is_null() && self.arena.get_key(deref(self.arena.get_node(node))) < end.deref()
+    }
+
     pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
         let mut iter = self.new_iterator(false);
         iter.rewind();
