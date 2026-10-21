@@ -16,7 +16,6 @@ use arrow_buffer::i256;
 use async_trait::async_trait;
 use bytes::Buf;
 use cloud_encryption::EncryptionKey;
-use futures::future::try_join_all;
 use tidb_query_datatype::{
     FieldTypeFlag, FieldTypeTp,
     codec::{
@@ -1484,7 +1483,7 @@ async fn prefetch_ia_remote_segments_by_idents(
     };
     let mut reservations = reservations.into_iter();
     let _enter = ia_mgr.enter_runtime();
-    let mut tasks = vec![];
+    let mut tasks = tokio::task::JoinSet::new();
     let prefetch_segments = segments.len();
     for (ident, ftype) in segments {
         let mgr = ia_mgr.clone();
@@ -1493,21 +1492,24 @@ async fn prefetch_ia_remote_segments_by_idents(
             mgr.prefetch_segment(ident, ftype, keyspace_id, deadline, None, true, reservation)
                 .await
         };
-        tasks.push(tokio::spawn(task));
+        tasks.spawn(task);
     }
     drop(_enter);
 
-    match timeout_at(deadline, try_join_all(tasks)).await {
-        Ok(res) => {
-            let res = res.map_err(|err| -> crate::table::Error {
-                crate::table::Error::Other(format!("{} prefetch segment failed: {:?}", tag, err))
+    let collect = async move {
+        let mut results = Vec::with_capacity(tasks.len());
+        while let Some(result) = tasks.join_next().await {
+            let result = result.map_err(|err| {
+                crate::table::Error::Other(format!("prefetch task failed: {err:?}"))
             })?;
-            let retained = res
-                .into_iter()
-                .collect::<crate::table::Result<Vec<_>>>()?
-                .into_iter()
-                .flatten()
-                .collect();
+            results.push(result?);
+        }
+        Ok::<_, crate::table::Error>(results)
+    };
+
+    match timeout_at(deadline, collect).await {
+        Ok(res) => {
+            let retained = res?.into_iter().flatten().collect();
             let cache_hit =
                 total_segments.saturating_sub(prefetch_segments) as f64 / total_segments as f64;
             info!("{} prefetch ia remote segments", tag;

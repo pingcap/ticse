@@ -538,7 +538,9 @@ async fn read_coprocessor_body(
     let data = tokio::time::timeout(timeout, collect_coprocessor_body(body, length))
         .await
         .map_err(|_| {
-            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.body_read_timeout.inc();
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
+                .body_read_timeout
+                .inc();
             crate::common::make_response(StatusCode::SERVICE_UNAVAILABLE, "body read timeout")
         })??;
     Ok(Bytes::from_owner(CoprocessorBody {
@@ -573,7 +575,9 @@ async fn collect_coprocessor_body(mut body: Body, length: u64) -> Result<Bytes, 
             let mut joined = Vec::new();
             let capacity = usize::try_from(length).unwrap_or(usize::MAX);
             joined.try_reserve_exact(capacity).map_err(|_| {
-                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.body_allocation_failure.inc();
+                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
+                    .body_allocation_failure
+                    .inc();
                 crate::common::make_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "failed to allocate request body",
@@ -1274,7 +1278,7 @@ async fn handle_remote_coprocessor_internal(
                     control.check()?;
                 }
                 outcome.record_success();
-                make_coprocessor_response(response_data.into())
+                Ok(make_coprocessor_response(response_data.into()))
             }
             Err(err) => {
                 error!("{} serialize response failed, error {:?}", tag, err);
