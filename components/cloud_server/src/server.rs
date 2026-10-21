@@ -618,7 +618,10 @@ mod tests {
             };
             assert!(
                 name.starts_with(expected),
-                "{stage}: {name}, expected {expected}"
+                "{}: {}, expected {}",
+                stage,
+                name,
+                expected
             );
         }
         block_on(server.shutdown()).unwrap();
