@@ -591,6 +591,8 @@ impl Config {
             return Err("storage.scheduler-keyspace-fairness requires use-separated-scheduler-pool=true and scheduler-use-tokio=false".into());
         }
         self.write_admission.validate()?;
+        self.write_admission
+            .store_inflight_command_limit(self.scheduler_worker_pool_size)?;
         if self.write_path_metrics_keyspaces.len() > tracker::write_path::MAX_KEYSPACES {
             return Err(
                 "storage.write-path-metrics-keyspaces supports at most 16 keyspaces".into(),
@@ -1100,7 +1102,7 @@ impl DynamicWriteCeilingConfig {
 }
 
 /// Store-local adaptive foreground-write admission. Resource byte caps derive
-/// from scheduler_pending_write_threshold; command count is independent.
+/// from scheduler_pending_write_threshold; command count scales with workers.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -1109,11 +1111,13 @@ pub struct WriteAdmissionConfig {
     pub mode: String,
     /// Opt-in calibration metrics and transition logs; independent of mode.
     pub enable_detailed_diagnostics: bool,
-    /// Store-wide granted foreground commands awaiting true completion,
-    /// including latch and asynchronous write waits. Independent of worker
-    /// count; the separate in-flight byte and memory guards still apply.
+    /// Granted foreground commands per scheduler worker, including latch and
+    /// asynchronous write waits until true completion. Multiplied by the main
+    /// scheduler worker count to form one Store-wide limit shared by keyspaces;
+    /// this does not reserve capacity on individual workers. Separate in-flight
+    /// byte and memory guards still apply.
     #[online_config(skip)]
-    pub max_store_inflight_commands: usize,
+    pub max_inflight_commands_per_worker: usize,
     /// Only for calibration tests: byte-equivalent cost per explicit key.
     /// Online changes require off/dryrun mode and drained Auto reservations.
     pub key_cost: u64,
@@ -1138,7 +1142,7 @@ impl Default for WriteAdmissionConfig {
         Self {
             mode: "off".to_owned(),
             enable_detailed_diagnostics: false,
-            max_store_inflight_commands: 2048,
+            max_inflight_commands_per_worker: 4096,
             key_cost: cost_model.key_cost,
             request_cost: cost_model.request_cost,
             max_wait: ReadableDuration::secs(3),
@@ -1149,11 +1153,26 @@ impl Default for WriteAdmissionConfig {
 }
 
 impl WriteAdmissionConfig {
+    /// Derives the shared Store command limit from the main scheduler pool
+    /// size. Rejects zero or overflowing limits instead of silently
+    /// weakening the cap.
+    pub fn store_inflight_command_limit(
+        &self,
+        scheduler_worker_pool_size: usize,
+    ) -> Result<usize, Box<dyn Error>> {
+        scheduler_worker_pool_size
+            .checked_mul(self.max_inflight_commands_per_worker)
+            .filter(|&limit| limit > 0)
+            .ok_or_else(|| {
+                "storage.write-admission.max-inflight-commands-per-worker times storage.scheduler-worker-pool-size must be positive and fit in usize".into()
+            })
+    }
+
     fn validate(&self) -> Result<(), Box<dyn Error>> {
         crate::storage::txn::write_admission::Mode::try_from(self.mode.as_str())?;
-        if self.max_store_inflight_commands == 0 {
+        if self.max_inflight_commands_per_worker == 0 {
             return Err(
-                "storage.write-admission.max-store-inflight-commands must be positive".into(),
+                "storage.write-admission.max-inflight-commands-per-worker must be positive".into(),
             );
         }
         crate::storage::txn::write_admission::CostModel {
@@ -1256,19 +1275,38 @@ mod tests {
     }
 
     #[test]
-    fn test_write_admission_inflight_limit_is_independent_and_rejects_zero() {
+    fn test_write_admission_inflight_limit_config_roundtrip_and_rejects_zero() {
         let defaults = WriteAdmissionConfig::default();
-        assert_eq!(defaults.max_store_inflight_commands, 2048);
+        assert_eq!(defaults.max_inflight_commands_per_worker, 4096);
         let mut config: WriteAdmissionConfig =
-            toml::from_str("mode = 'auto'\nmax-store-inflight-commands = 256").unwrap();
+            toml::from_str("mode = 'auto'\nmax-inflight-commands-per-worker = 512").unwrap();
         config.validate().unwrap();
-        assert_eq!(config.max_store_inflight_commands, 256);
+        assert_eq!(config.max_inflight_commands_per_worker, 512);
+        assert_eq!(config.store_inflight_command_limit(4).unwrap(), 2048);
         assert_eq!(
             toml::from_str::<WriteAdmissionConfig>(&toml::to_string(&config).unwrap()).unwrap(),
             config
         );
-        config.max_store_inflight_commands = 0;
+        config.max_inflight_commands_per_worker = 0;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_write_admission_store_inflight_limit_scales_with_workers_and_rejects_overflow() {
+        let config = WriteAdmissionConfig::default();
+        for workers in [1, 4, 8] {
+            assert_eq!(
+                config.store_inflight_command_limit(workers).unwrap(),
+                workers * 4096
+            );
+        }
+        config.store_inflight_command_limit(0).unwrap_err();
+        config.store_inflight_command_limit(usize::MAX).unwrap_err();
+
+        let mut storage = Config::default();
+        storage.write_admission.max_inflight_commands_per_worker = usize::MAX;
+        storage.scheduler_worker_pool_size = 4;
+        assert!(storage.validate().is_err());
     }
 
     #[test]

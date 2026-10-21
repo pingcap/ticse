@@ -11,7 +11,7 @@ Admission does not coordinate remote voting followers or isolate physical disk I
 mode = "off" # off | dryrun | auto; online configurable
 max-wait = "3s" # startup only; must be in (0s, 60s]
 enable-detailed-diagnostics = false # online; only for calibration tests
-max-store-inflight-commands = 2048 # startup only; shared across keyspaces, independent of worker count
+max-inflight-commands-per-worker = 4096 # startup only; multiplied by scheduler-worker-pool-size
 key-cost = 588 # online calibration override; requires Off/DryRun and drained accounting
 request-cost = 26773 # same restriction; change mode and drain before changing costs
 
@@ -162,9 +162,13 @@ mode. It does not participate in the common guarantee design.
 
 The existing scheduler pending-write threshold is divided equally between pending
 and admitted command memory. A tenant may use 30% of the pending half. In-flight
-count is bounded by `max-store-inflight-commands` (default 2048); at most 8192
-tenant records exist. These are resource bounds, not throughput settings. Existing
-global process-memory pressure blocks new grants while deadlines still expire.
+count is bounded by `max-inflight-commands-per-worker` (default 4096) multiplied
+by `storage.scheduler-worker-pool-size`: four workers allow 16384 commands across
+all keyspaces. This is one Store-wide limit, not an individual worker queue cap
+or a per-tenant allowance. Zero and overflowing limits are rejected at startup.
+At most 8192 tenant records exist. These are resource bounds, not throughput
+settings. Existing global process-memory pressure blocks new grants while
+deadlines still expire.
 Waiting callbacks are dispatched outside the controller lock, at most 64 per
 worker turn. The effective admission deadline is the earlier of the command
 deadline and `max-wait`.

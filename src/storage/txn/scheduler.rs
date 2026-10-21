@@ -787,7 +787,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     pending_bytes: sched_pending_write_threshold / 2,
                     tenant_pending_bytes: sched_pending_write_threshold_per_keyspace / 2,
                     inflight_bytes: sched_pending_write_threshold / 2,
-                    inflight_count: config.write_admission.max_store_inflight_commands,
+                    inflight_count: config
+                        .write_admission
+                        .store_inflight_command_limit(config.scheduler_worker_pool_size)
+                        .expect("validated write admission command limit"),
                 },
                 AdmissionMode::try_from(config.write_admission.mode.as_str()).unwrap(),
                 config.write_admission.enable_detailed_diagnostics,
