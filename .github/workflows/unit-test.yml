@@ -23,17 +23,10 @@ jobs:
       CARGO_UNSTABLE_SPARSE_REGISTRY: true
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          token: ${{ secrets.GIT_ACTION_BOT }}
       - name: Check cmake & protoc # use local to work around github rate limit
         run: |
           cmake --version
           protoc --version
-      - name: Configure git for private modules
-        env:
-          TOKEN: ${{ secrets.GIT_ACTION_BOT }}
-        run: git config --global url."https://${TOKEN}@github.com/".insteadOf "https://github.com/"
       - name: Install `rust` toolchain
         uses: dtolnay/rust-toolchain@master
         with:
