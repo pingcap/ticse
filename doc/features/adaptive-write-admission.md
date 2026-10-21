@@ -139,10 +139,15 @@ ordinary elastic work cannot spend another tenant's unused private credit. A
 private-eligible head can bypass an elastic reserved head. Each tenant keeps FIFO
 order and elastic virtual service increases by `cost/weight` after a grant.
 
-Normal positive credit is bounded by each lane's effective rate times
-`burst-credit-window`; an eligible large command may borrow at most its
-corresponding elastic rate times `large-command-debt-limit-window`. The latter
-defines a debt limit, not a repayment deadline. A command above
+Normal private credit is bounded by its effective guarantee rate times
+`tenant-guarantee-burst-window`. Shared and per-tenant elastic credit use the
+shorter `elastic-burst-window`, so a wider private burst does not let an
+offender borrow a larger shared batch. The Store total bucket is bounded by
+`aggregate guarantee rate * tenant guarantee window + elastic rate * elastic
+window + one protected-command guard`. An eligible large command may borrow at
+most its corresponding elastic rate times
+`large-command-debt-limit-window`. The latter defines a debt limit, not a
+repayment deadline. A command above
 `guarantee-eligible-command-cost-threshold` uses elastic or a bounded probe.
 Only a cost above `admission-command-cost-limit` is a permanent admission size
 error. A legal command too large for the current ordinary envelope waits until
@@ -333,7 +338,8 @@ enabled = true
 initial-store-admission-cost-per-sec = 209715200
 tenant-guarantee-cost-per-sec = 20971520
 guarantee-eligible-command-cost-threshold = 65536
-burst-credit-window = "20ms"
+tenant-guarantee-burst-window = "50ms"
+elastic-burst-window = "20ms"
 large-command-debt-limit-window = "20ms"
 admission-command-cost-limit = 8388608
 raft-io-persist-latency-pressure-threshold = "1ms"
@@ -352,7 +358,10 @@ eligibility; it does not reject larger requests. The command limit is the
 permanent Auto cost limit for one post-TxnFile TiKV command, not a SQL statement
 or a physical Raft batch.
 
-`burst-credit-window` limits accumulated positive ordinary credit. An elastic
+`tenant-guarantee-burst-window` allows each tenant to absorb a bounded short
+request burst from its own guarantee. `elastic-burst-window` separately keeps
+shared borrowing smooth. The Store aggregate bucket combines those two rate
+partitions, so private capacity cannot be spent as elastic credit. An elastic
 lane may overdraw by at most its own effective refill rate times
 `large-command-debt-limit-window`; both the tenant and Store elastic ledgers
 must admit the full charge. The window is a debt-size limit, not a time-based
