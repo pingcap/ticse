@@ -7,7 +7,7 @@ use slog_global::info;
 use tikv_util::time::Instant;
 
 use crate::{
-    metrics::NATIVE_BR_COMMITTED_LOG_SEGMENT_PHYSICAL_BYTES,
+    metrics::NATIVE_BR_RAFT_GROUP_BACKUP_SEGMENT_PHYSICAL_BYTES,
     restore_keyspace::ReportRestoreStepTrait,
 };
 
@@ -29,7 +29,7 @@ impl SegmentObjectTrace {
         reporter: Arc<dyn ReportRestoreStepTrait>,
     ) -> Self {
         let span_id = rand::random::<u64>();
-        info!("committed-log segment download started";
+        info!("raft-group backup segment download started";
             "span_id" => format_args!("s{span_id:016x}"),
             "cluster_id" => cluster_id,
             "segment_id" => segment_id);
@@ -44,7 +44,7 @@ impl SegmentObjectTrace {
 
     /// Starts a data-file download in the segment's span namespace.
     pub fn data_file(segment: &Self, file_id: u64, block: &RaftEntrySegmentRegionBlock) -> Self {
-        info!("committed-log data file download started";
+        info!("raft-group backup data file download started";
             "span_id" => format_args!("s{:016x}", segment.span_id),
             "segment_id" => segment.segment_id,
             "data_file_id" => file_id,
@@ -60,8 +60,8 @@ impl SegmentObjectTrace {
 
     /// Records download completion before decoding or replay.
     pub fn download_finished(&self, bytes: usize) {
-        NATIVE_BR_COMMITTED_LOG_SEGMENT_PHYSICAL_BYTES.observe(bytes as f64);
-        info!("committed-log object download finished";
+        NATIVE_BR_RAFT_GROUP_BACKUP_SEGMENT_PHYSICAL_BYTES.observe(bytes as f64);
+        info!("raft-group backup object download finished";
             "span_id" => format_args!("s{:016x}", self.span_id),
             "segment_id" => self.segment_id,
             "data_file_id" => self.file_id,
@@ -72,7 +72,7 @@ impl SegmentObjectTrace {
 
 impl Drop for SegmentObjectTrace {
     fn drop(&mut self) {
-        info!("committed-log object released";
+        info!("raft-group backup object released";
             "span_id" => format_args!("s{:016x}", self.span_id),
             "segment_id" => self.segment_id,
             "data_file_id" => self.file_id,

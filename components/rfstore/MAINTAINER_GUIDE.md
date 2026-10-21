@@ -502,7 +502,7 @@ Why persistence is split.
 - IO batching improves throughput and reduces sync overhead.
 - The `Persisted` callback synchronizes raft state transitions.
 
-Per-Region committed-log export ([implementation](src/store/raft_group_backup/mod.rs)).
+Per-Region Raft-group backup export ([implementation](src/store/raft_group_backup/mod.rs)).
 - Export must affect the normal Raft protocol only through its log-GC fence.
   Ready, persistence, apply, replication, elections, snapshots, and leader
   transfer must not depend on completion of export reads, batching, publication,

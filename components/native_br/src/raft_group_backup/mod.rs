@@ -19,14 +19,14 @@ mod stats;
 pub(crate) use client::backup;
 pub use client::set_export_enabled;
 pub(crate) use manifest::backup_name;
-pub use manifest::load_committed_log_backup_meta;
+pub use manifest::load_backup_meta;
 pub use replay::{BatchId, RegionProgress, ReplaySession};
-pub use restore::{RestoreContext, restore_keyspace_from_committed_log};
+pub use restore::{RestoreContext, restore_keyspace};
 pub use source::{BackupStorage, ReplayBatch, SegmentDownloader};
-pub use stats::{StorageStats, collect_backup_references, collect_committed_log_storage_stats};
+pub use stats::{StorageStats, collect_backup_references, collect_storage_stats};
 
-pub(crate) const COMMITTED_LOG_BACKUP_DIR: &str = "committed_log_backup";
-pub(super) const COMMITTED_LOG_SHARD_META_ENGINE_ID: u64 = 0;
+pub(crate) const BACKUP_DIR: &str = "raft_group_backup";
+pub(super) const SHARD_META_ENGINE_ID: u64 = 0;
 
 /// Extracts the errors produced by archive decoders. The full rfstore error
 /// includes peer messages that are not Sync, while these sources are safe to

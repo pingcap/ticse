@@ -4,7 +4,7 @@ use std::{num::NonZeroUsize, path::PathBuf};
 
 use clap::Args;
 use kvengine::dfs::new_dfs_from_config;
-use native_br::raft_group_backup::collect_committed_log_storage_stats;
+use native_br::raft_group_backup::collect_storage_stats;
 
 use crate::common::CommonConfig;
 
@@ -19,15 +19,12 @@ pub struct RaftGroupBackupStatsArgs {
     pub concurrency: NonZeroUsize,
 }
 
-pub fn execute_committed_log_stats(args: RaftGroupBackupStatsArgs) {
+pub fn execute_raft_group_backup_stats(args: RaftGroupBackupStatsArgs) {
     let config = CommonConfig::from_args(&args.config, "");
     let dfs = new_dfs_from_config(config.dfs);
     let stats = dfs
         .get_runtime()
-        .block_on(collect_committed_log_storage_stats(
-            dfs.as_ref(),
-            args.concurrency,
-        ))
-        .expect("failed to collect committed-log stats");
+        .block_on(collect_storage_stats(dfs.as_ref(), args.concurrency))
+        .expect("failed to collect raft-group backup stats");
     println!("{}", serde_json::to_string_pretty(&stats).unwrap());
 }

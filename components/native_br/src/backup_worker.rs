@@ -51,21 +51,21 @@ pub struct RaftGroupBackupResult {
 #[derive(Clone)]
 enum BackupOutput {
     Normal(Arc<InstantBackupResult>),
-    CommittedLog(Arc<RaftGroupBackupResult>),
+    RaftGroup(Arc<RaftGroupBackupResult>),
 }
 
 impl BackupOutput {
     fn into_normal(self) -> Arc<InstantBackupResult> {
         match self {
             Self::Normal(result) => result,
-            Self::CommittedLog(_) => unreachable!("committed-log result for normal backup"),
+            Self::RaftGroup(_) => unreachable!("raft-group backup result for normal backup"),
         }
     }
 
-    fn into_committed_log(self) -> Arc<RaftGroupBackupResult> {
+    fn into_raft_group(self) -> Arc<RaftGroupBackupResult> {
         match self {
-            Self::CommittedLog(result) => result,
-            Self::Normal(_) => unreachable!("normal result for committed-log backup"),
+            Self::RaftGroup(result) => result,
+            Self::Normal(_) => unreachable!("normal result for raft-group backup"),
         }
     }
 }
@@ -75,7 +75,7 @@ type BackupCallback = Box<dyn FnOnce(SharedResult<BackupOutput>) + Send>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum InstantBackupType {
     Normal,
-    CommittedLog { keyspace_id: u32 },
+    RaftGroup { keyspace_id: u32 },
 }
 
 /// Configures the backup requests generated automatically by a
@@ -84,8 +84,8 @@ enum InstantBackupType {
 pub enum PeriodicBackup {
     /// Periodically creates a lightweight cluster backup.
     Lightweight { interval: Duration },
-    /// Periodically creates a committed-log backup for one keyspace.
-    CommittedLog {
+    /// Periodically creates a raft-group backup for one keyspace.
+    RaftGroup {
         keyspace_id: u32,
         interval: Duration,
     },
@@ -94,16 +94,14 @@ pub enum PeriodicBackup {
 impl PeriodicBackup {
     fn interval(self) -> Duration {
         match self {
-            Self::Lightweight { interval } | Self::CommittedLog { interval, .. } => interval,
+            Self::Lightweight { interval } | Self::RaftGroup { interval, .. } => interval,
         }
     }
 
     fn backup_type(self) -> InstantBackupType {
         match self {
             Self::Lightweight { .. } => InstantBackupType::Normal,
-            Self::CommittedLog { keyspace_id, .. } => {
-                InstantBackupType::CommittedLog { keyspace_id }
-            }
+            Self::RaftGroup { keyspace_id, .. } => InstantBackupType::RaftGroup { keyspace_id },
         }
     }
 }
@@ -193,14 +191,14 @@ impl BackupWorker {
             .map(BackupOutput::into_normal)
     }
 
-    /// Creates one self-contained committed-log backup for `keyspace_id`.
-    pub async fn instant_committed_log_backup(
+    /// Creates one self-contained raft-group backup for `keyspace_id`.
+    pub async fn instant_raft_group_backup(
         &self,
         keyspace_id: u32,
     ) -> Result<Arc<RaftGroupBackupResult>> {
-        self.request_backup(InstantBackupType::CommittedLog { keyspace_id })
+        self.request_backup(InstantBackupType::RaftGroup { keyspace_id })
             .await
-            .map(BackupOutput::into_committed_log)
+            .map(BackupOutput::into_raft_group)
     }
 
     async fn request_backup(&self, backup_type: InstantBackupType) -> Result<BackupOutput> {
@@ -231,15 +229,15 @@ impl BackupWorker {
             .map(BackupOutput::into_normal)
     }
 
-    /// Retries a committed-log backup until it succeeds or `timeout` expires.
-    pub async fn instant_committed_log_backup_with_retry(
+    /// Retries a raft-group backup until it succeeds or `timeout` expires.
+    pub async fn instant_raft_group_backup_with_retry(
         &self,
         keyspace_id: u32,
         timeout: Duration,
     ) -> Result<Arc<RaftGroupBackupResult>> {
-        self.backup_with_retry(InstantBackupType::CommittedLog { keyspace_id }, timeout)
+        self.backup_with_retry(InstantBackupType::RaftGroup { keyspace_id }, timeout)
             .await
-            .map(BackupOutput::into_committed_log)
+            .map(BackupOutput::into_raft_group)
     }
 
     async fn backup_with_retry(
@@ -312,7 +310,7 @@ struct BackupRunner {
 
     last_backup_time: Instant, // The `backup_time` of last batch.
     last_backup_ts: u64,       // The `backup_ts` of last successful lightweight backup.
-    last_committed_log_backup_ts: u64,
+    last_raft_group_backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
     pd_meta_provider: Option<Arc<dyn PdMetaProvider>>,
 
@@ -351,7 +349,7 @@ impl BackupRunner {
             batch_interval,
             last_backup_time: Instant::now() - MIN_BACKUP_INTERVAL,
             last_backup_ts: 0,
-            last_committed_log_backup_ts: 0,
+            last_raft_group_backup_ts: 0,
             last_backup_meta: None,
             pd_meta_provider,
             pending_reqs: vec![],
@@ -488,7 +486,7 @@ impl BackupRunner {
         let backup_ts = batch.backup_ts;
         let last_backup_ts = match batch.backup_type {
             InstantBackupType::Normal => self.last_backup_ts,
-            InstantBackupType::CommittedLog { .. } => self.last_committed_log_backup_ts,
+            InstantBackupType::RaftGroup { .. } => self.last_raft_group_backup_ts,
         };
         if last_backup_ts > 0
             && IncrementalBackupFile::from_backup_ts(last_backup_ts).name()
@@ -514,14 +512,14 @@ impl BackupRunner {
                 self.pd_meta_provider.as_deref(),
             )
             .map(|(path, meta)| CompletedBackup::Normal { path, meta }),
-            InstantBackupType::CommittedLog { keyspace_id } => raft_group_backup::backup(
+            InstantBackupType::RaftGroup { keyspace_id } => raft_group_backup::backup(
                 self.config.dfs.clone(),
                 self.config.timeout.0,
                 keyspace_id,
                 self.pd_client.as_ref(),
                 backup_ts,
             )
-            .map(|path| CompletedBackup::CommittedLog { path, keyspace_id }),
+            .map(|path| CompletedBackup::RaftGroup { path, keyspace_id }),
         };
         self.handle_backup_result(backup_ts, res, batch);
     }
@@ -548,10 +546,10 @@ impl BackupRunner {
                             backup_ts,
                         }))
                     }
-                    CompletedBackup::CommittedLog { path, keyspace_id } => {
-                        info!("committed-log backup succeeded"; "path" => ?path);
-                        self.last_committed_log_backup_ts = backup_ts;
-                        BackupOutput::CommittedLog(Arc::new(RaftGroupBackupResult {
+                    CompletedBackup::RaftGroup { path, keyspace_id } => {
+                        info!("raft-group backup succeeded"; "path" => ?path);
+                        self.last_raft_group_backup_ts = backup_ts;
+                        BackupOutput::RaftGroup(Arc::new(RaftGroupBackupResult {
                             backup_name: raft_group_backup::backup_name(backup_ts, keyspace_id),
                         }))
                     }
@@ -704,7 +702,7 @@ enum CompletedBackup {
         path: String,
         meta: ClusterBackupMeta,
     },
-    CommittedLog {
+    RaftGroup {
         path: String,
         keyspace_id: u32,
     },

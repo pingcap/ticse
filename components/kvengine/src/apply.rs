@@ -517,7 +517,7 @@ impl Engine {
             cs.change_set.set_sequence(meta.seq);
             self.apply_flush(shard, &cs);
             meta.apply_change_set(&cs);
-            fail::fail_point!("committed_log_replay_memtable_flushed");
+            fail::fail_point!("raft_group_backup_replay_memtable_flushed");
         }
         self.refresh_shard_states(shard);
         Ok(())

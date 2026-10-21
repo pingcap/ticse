@@ -1,7 +1,8 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-//! Immutable committed-log metadata and independently compressed Region blocks.
+//! Immutable raft-group backup metadata and independently compressed Region
+//! blocks.
 
 use std::{borrow::Cow, convert::TryFrom, io};
 

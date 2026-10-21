@@ -33,7 +33,7 @@ use crate::{
 
 pub(crate) const RAFT_LOG_EXPORT_STATE_PREFIX: &[u8] = b"RLES\x01";
 
-/// Captures an initial-flushed Region snapshot for committed-log replay.
+/// Captures an initial-flushed Region snapshot for raft-group backup replay.
 pub fn new_initial_snapshot(region: &Region, meta: &ShardMeta) -> InitialSnapshot {
     let mut snapshot = InitialSnapshot::new();
     snapshot.index = meta.data_sequence;

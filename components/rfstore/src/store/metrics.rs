@@ -109,33 +109,33 @@ lazy_static! {
             exponential_buckets(0.00005, 1.8, 26).unwrap()
         )
         .unwrap();
-    pub static ref NATIVE_BR_COMMITTED_LOG_REGION_REPLAY_DURATION_SECONDS: Histogram =
+    pub static ref NATIVE_BR_RAFT_GROUP_BACKUP_REGION_REPLAY_DURATION_SECONDS: Histogram =
         register_histogram!(
-            "native_br_restore_committed_log_region_replay_duration_seconds",
+            "native_br_restore_raft_group_backup_region_replay_duration_seconds",
             "Duration of replaying committed Raft logs for one Region in seconds",
             exponential_buckets(0.001, 2.0, 20).unwrap()
         )
         .unwrap();
-    pub static ref NATIVE_BR_COMMITTED_LOG_REGION_ENTRY_COUNT: Histogram = register_histogram!(
-        "native_br_restore_committed_log_region_entry_count",
+    pub static ref NATIVE_BR_RAFT_GROUP_BACKUP_REGION_ENTRY_COUNT: Histogram = register_histogram!(
+        "native_br_restore_raft_group_backup_region_entry_count",
         "Number of committed Raft log entries loaded for one Region replay",
         exponential_buckets(1.0, 2.0, 20).unwrap()
     )
     .unwrap();
-    pub static ref NATIVE_BR_COMMITTED_LOG_REGION_KV_BYTES: Histogram = register_histogram!(
-        "native_br_restore_committed_log_region_kv_bytes",
+    pub static ref NATIVE_BR_RAFT_GROUP_BACKUP_REGION_KV_BYTES: Histogram = register_histogram!(
+        "native_br_restore_raft_group_backup_region_kv_bytes",
         "KV bytes produced by committed Raft log replay for one Region",
         exponential_buckets(1024.0, 2.0, 30).unwrap()
     )
     .unwrap();
-    pub static ref NATIVE_BR_COMMITTED_LOG_REGION_KV_COUNT: Histogram = register_histogram!(
-        "native_br_restore_committed_log_region_kv_count",
+    pub static ref NATIVE_BR_RAFT_GROUP_BACKUP_REGION_KV_COUNT: Histogram = register_histogram!(
+        "native_br_restore_raft_group_backup_region_kv_count",
         "Number of KVs produced by committed Raft log replay for one Region",
         exponential_buckets(1.0, 2.0, 20).unwrap()
     )
     .unwrap();
-    pub static ref NATIVE_BR_COMMITTED_LOG_REGION_RAFT_BYTES: Histogram = register_histogram!(
-        "native_br_restore_committed_log_region_raft_bytes",
+    pub static ref NATIVE_BR_RAFT_GROUP_BACKUP_REGION_RAFT_BYTES: Histogram = register_histogram!(
+        "native_br_restore_raft_group_backup_region_raft_bytes",
         "Serialized bytes of committed Raft log entries loaded for one Region replay",
         exponential_buckets(1024.0, 2.0, 30).unwrap()
     )

@@ -1,7 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-//! Committed-log backup, export-control, and restore API execution.
+//! Raft-group backup, export-control, and restore API execution.
 
 use std::sync::Arc;
 
@@ -11,13 +11,16 @@ use tikv_util::HandyRwLock;
 use tokio::task::spawn_blocking;
 
 use super::{
-    ApiV1xReporter, CreateCommittedLogBackupRequest, CreateCommittedLogBackupResponse,
-    CreateRestoreCommittedLogRequest, HttpRequestContext, HttpResult, RestoredCommittedLogView,
-    Result, Task, TaskRequest, ts_to_datetime,
+    ApiV1xReporter, CreateRaftGroupBackupRequest, CreateRaftGroupBackupResponse,
+    CreateRestoreRaftGroupBackupRequest, HttpRequestContext, HttpResult,
+    RestoredRaftGroupBackupView, Result, Task, TaskRequest, ts_to_datetime,
 };
 use crate::{error::Error, native_br::NativeBrManager};
 
-pub(super) async fn run_restore(br: Arc<NativeBrManager>, req: CreateRestoreCommittedLogRequest) {
+pub(super) async fn run_restore(
+    br: Arc<NativeBrManager>,
+    req: CreateRestoreRaftGroupBackupRequest,
+) {
     let cfg = br.config.rl().clone();
     let br_cx = &br.context;
     let dfs = br.overridden_storage(None);
@@ -53,7 +56,7 @@ pub(super) async fn run_restore(br: Arc<NativeBrManager>, req: CreateRestoreComm
         let dfs = Arc::clone(&*dfs);
         let backup_name = req.backup_name.clone();
         let restored = spawn_blocking(move || {
-            archive::restore_keyspace_from_committed_log(
+            archive::restore_keyspace(
                 source_keyspace_id,
                 target_keyspace_id,
                 &backup_name,
@@ -73,7 +76,7 @@ pub(super) async fn run_restore(br: Arc<NativeBrManager>, req: CreateRestoreComm
         .await
         .unwrap()?;
 
-        Result::Ok(RestoredCommittedLogView {
+        Result::Ok(RestoredRaftGroupBackupView {
             source_keyspace_id: restored.keyspace_id,
             target_cluster_id,
             target_keyspace_id: restored.target_keyspace_id,
@@ -87,8 +90,8 @@ pub(super) async fn run_restore(br: Arc<NativeBrManager>, req: CreateRestoreComm
     br_cx.finish_task(req.id, exec.await);
 }
 
-pub(super) async fn handle_restore_committed_log(ctx: HttpRequestContext) -> HttpResult<Task> {
-    let req: CreateRestoreCommittedLogRequest = ctx.query_params()?;
+pub(super) async fn handle_restore(ctx: HttpRequestContext) -> HttpResult<Task> {
+    let req: CreateRestoreRaftGroupBackupRequest = ctx.query_params()?;
     if req.cluster_id != ctx.br.get_cluster_id()? {
         Err(Error::CheckError(format!(
             "our cluster is {} but you want to restore {}",
@@ -99,31 +102,31 @@ pub(super) async fn handle_restore_committed_log(ctx: HttpRequestContext) -> Htt
 
     let task = ctx
         .br
-        .spawn_task(TaskRequest::RestoreCommittedLog(req.clone()))?;
+        .spawn_task(TaskRequest::RestoreRaftGroupBackup(req.clone()))?;
     Ok(task)
 }
 
-pub(super) async fn handle_create_committed_log_backup(
+pub(super) async fn handle_create_backup(
     cx: HttpRequestContext,
-) -> HttpResult<CreateCommittedLogBackupResponse> {
-    let req: CreateCommittedLogBackupRequest = cx.query_params()?;
+) -> HttpResult<CreateRaftGroupBackupResponse> {
+    let req: CreateRaftGroupBackupRequest = cx.query_params()?;
     let timeout = cx.br.config.rl().native_br.instant_backup_timeout.0;
     let backup = cx
         .br
         .context
         .backup_worker
-        .instant_committed_log_backup_with_retry(req.keyspace_id, timeout)
+        .instant_raft_group_backup_with_retry(req.keyspace_id, timeout)
         .await?;
-    Ok(CreateCommittedLogBackupResponse {
+    Ok(CreateRaftGroupBackupResponse {
         backup_name: backup.backup_name.clone(),
     })
 }
 
-pub(super) async fn handle_set_committed_log_export(
+pub(super) async fn handle_set_export_enabled(
     cx: HttpRequestContext,
     enabled: bool,
 ) -> HttpResult<Vec<u64>> {
-    let req: CreateCommittedLogBackupRequest = cx.query_params()?;
+    let req: CreateRaftGroupBackupRequest = cx.query_params()?;
     let timeout = cx.br.config.rl().native_br.instant_backup_timeout.0;
     Ok(archive::set_export_enabled(
         cx.br.context.pd_client.as_ref(),

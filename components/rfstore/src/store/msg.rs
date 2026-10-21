@@ -765,7 +765,7 @@ pub enum CasualMessage {
         current_size: u64,
         callback: Callback,
     },
-    ExportCommittedLogs {
+    ExportRaftGroupBackup {
         requested: exporting::BackupRegion,
         callback: tikv_util::callback::Callback<crate::Result<rfenginepb::RegionExport>>,
     },
@@ -846,7 +846,7 @@ impl fmt::Debug for CasualMessage {
             CasualMessage::ForceSwitchMemTable { .. } => {
                 write!(fmt, "manual flush")
             }
-            CasualMessage::ExportCommittedLogs { requested, .. } => {
+            CasualMessage::ExportRaftGroupBackup { requested, .. } => {
                 write!(fmt, "export committed logs for {}", requested.region_id)
             }
             CasualMessage::RaftLogExportState { peer_id, .. } => {

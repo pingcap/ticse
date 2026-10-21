@@ -16,7 +16,7 @@ use rfstore::store::{
 };
 
 use super::{
-    COMMITTED_LOG_SHARD_META_ENGINE_ID, decode_error_source,
+    SHARD_META_ENGINE_ID, decode_error_source,
     manifest::region_export_matches_region,
     source::{ReplayBatch, ReplayInput},
 };
@@ -376,7 +376,7 @@ fn validate_export(export: &RegionExport) -> Result<(metapb::Region, ShardMeta)>
                 source: decode_error_source(source),
             }
         })?;
-    let mut meta = ShardMeta::new(COMMITTED_LOG_SHARD_META_ENGINE_ID, &change_set);
+    let mut meta = ShardMeta::new(SHARD_META_ENGINE_ID, &change_set);
     if meta.data_sequence > initial_snapshot.index {
         return Err(RaftGroupBackupError::InvalidArchive(format!(
             "region {region_id} snapshot index {} precedes data sequence {}",

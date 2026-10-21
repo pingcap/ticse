@@ -902,7 +902,7 @@ impl<'a> PeerMsgHandler<'a> {
                 current_size,
                 callback,
             } => self.on_force_switch_mem_table(current_size, callback),
-            CasualMessage::ExportCommittedLogs {
+            CasualMessage::ExportRaftGroupBackup {
                 requested,
                 callback,
             } => {

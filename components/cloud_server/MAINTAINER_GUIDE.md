@@ -1159,15 +1159,11 @@ Storage engine operations.
 Backup and WAL tracking notes.
 - rfengine backup validates cluster id from StoreIdent.
 - Optional backup_ts waits are coordinated via ConcurrencyManager.
-- After request validation, the server delegates backup creation to rfstore.
-  Ordinary backup does not request committed-log export or attach export
-  positions. An explicit committed-log backup supplies Region IDs and range
-  versions;
-  rfstore exports each matching Region through its current Raft commit index,
-  publishes the staged segment, then returns one success or failure reason per
-  requested Region. Successful positions match the request and cover its captured
-  commit index. The response pairs current Region identity and range metadata
-  with the group-scoped export state; the state itself does not carry Region identity.
+- [Raft-group backup](../rfstore/src/store/raft_group_backup/mod.rs) is independent
+  of ordinary lightweight backup. A successful response must match the requested
+  Region range version and cover its captured Raft commit index. Normal commit
+  progress after capture must not delay completion. Region identity accompanies
+  the group-scoped export state rather than becoming part of that state.
 - WAL progress is returned asynchronously via rfengine callbacks.
 
 Recovery and blacklist.

@@ -809,12 +809,8 @@ It runs inside the worker process and handles:
 - Tracking restore progress and state.
 - Enforcing concurrency and task conflict rules.
 
-Lightweight periodic backup uses `backup_interval`. Setting
-`backup_committed_log_keyspace_id` selects committed-log periodic backup for
-that keyspace, whose independent schedule is controlled by the optional
-`backup_committed_log_interval`. Its default `None` disables periodic
-committed-log backup. Explicit instant lightweight backups remain available
-for restore protection and API requests.
+Raft-group periodic backups have an independent schedule. Explicit instant
+lightweight backups remain available for restore protection and API requests.
 
 Cluster backup ownership is an exception to the general multi-worker deployment
 model: cluster backup requests are routed to one designated cloud worker. Its

@@ -119,7 +119,7 @@ fn flush_raft_log_exports(
         skip_keyspace_meta: true,
         ..Default::default()
     };
-    create_periodic_committed_log_backups(
+    create_periodic_raft_group_backups(
         runtime,
         backup_config,
         cluster.get_pd_client(),
@@ -147,23 +147,23 @@ fn test_random_all_impl(options: RandomTestOptions) {
     } = options;
     init_logger();
     // Exercise intermediate replay flushes with the random test's small Regions.
-    let replay_flush_bytes = env_param("COMMITTED_LOG_REPLAY_FLUSH_BYTES", 16 * 1024_u64);
+    let replay_flush_bytes = env_param("RAFT_GROUP_BACKUP_REPLAY_FLUSH_BYTES", 16 * 1024_u64);
     assert!(replay_flush_bytes > 0);
     fail::cfg(
-        "committed_log_replay_flush_bytes",
+        "raft_group_backup_replay_flush_bytes",
         &format!("return({replay_flush_bytes})"),
     )
     .unwrap();
-    tikv_util::defer!(fail::remove("committed_log_replay_flush_bytes"));
+    tikv_util::defer!(fail::remove("raft_group_backup_replay_flush_bytes"));
     let replay_flushes = Arc::new(AtomicUsize::new(0));
     let replay_commands = Arc::new(AtomicUsize::new(0));
     for (name, count) in [
         (
-            "committed_log_replay_memtable_flushed",
+            "raft_group_backup_replay_memtable_flushed",
             replay_flushes.clone(),
         ),
         (
-            "committed_log_replay_command_applied",
+            "raft_group_backup_replay_command_applied",
             replay_commands.clone(),
         ),
     ] {
@@ -173,8 +173,8 @@ fn test_random_all_impl(options: RandomTestOptions) {
         .unwrap();
     }
     tikv_util::defer!({
-        fail::remove("committed_log_replay_memtable_flushed");
-        fail::remove("committed_log_replay_command_applied");
+        fail::remove("raft_group_backup_replay_memtable_flushed");
+        fail::remove("raft_group_backup_replay_command_applied");
     });
     let prepare_time = Instant::now_coarse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -304,8 +304,8 @@ fn test_random_all_impl(options: RandomTestOptions) {
             ));
         }
         if enable_raft_log_export {
-            for _ in 0..env_param("COMMITTED_LOG_RESTORE_CONCURRENCY", 3) {
-                handles.push(spawn_committed_log_restore(
+            for _ in 0..env_param("RAFT_GROUP_BACKUP_RESTORE_CONCURRENCY", 3) {
+                handles.push(spawn_raft_group_backup_restore(
                     cluster.get_pd_client(),
                     runtime.block_on(cluster.new_keyspace_client()),
                     cloud_worker::native_br::test_utils::NativeBrSvcClient::new(
@@ -462,7 +462,7 @@ fn test_random_all_impl(options: RandomTestOptions) {
     cluster.wait_for_destroy_range(Duration::from_secs(30));
 
     if enable_raft_log_export {
-        check_committed_log_restore();
+        check_raft_group_backup_restore();
         // Stabilize every shard before publishing the last partial export
         // segment. Export-state delivery then releases any GC fence that the
         // common cluster-stat verification is about to inspect.
@@ -979,8 +979,8 @@ struct WorkloadStats {
     backup_count: usize,
     on_demand_backup_count: usize,
     backup_tolerated_err_count: usize,
-    committed_log_backup_count: usize,
-    committed_log_restore_count: usize,
+    raft_group_backup_count: usize,
+    raft_group_backup_restore_count: usize,
     restore_count: usize,
     online_snapshot_restore_count: usize,
     restore_tolerated_err_count: usize,
@@ -1006,8 +1006,9 @@ impl WorkloadStats {
         let backup_count = BACKUP_COUNTER.load(Ordering::SeqCst);
         let on_demand_backup_count = ON_DEMAND_BACKUP_COUNTER.load(Ordering::SeqCst);
         let backup_tolerated_err_count = BACKUP_TOLERATED_ERR_COUNTER.load(Ordering::SeqCst);
-        let committed_log_backup_count = COMMITTED_LOG_BACKUP_COUNTER.load(Ordering::SeqCst);
-        let committed_log_restore_count = COMMITTED_LOG_RESTORE_COUNTER.load(Ordering::SeqCst);
+        let raft_group_backup_count = RAFT_GROUP_BACKUP_COUNTER.load(Ordering::SeqCst);
+        let raft_group_backup_restore_count =
+            RAFT_GROUP_BACKUP_RESTORE_COUNTER.load(Ordering::SeqCst);
         let restore_count = RESTORE_COUNTER.load(Ordering::SeqCst);
         let online_snapshot_restore_count = ONLINE_SNAPSHOT_RESTORE_COUNTER.load(Ordering::SeqCst);
         let restore_tolerated_err_count = RESTORE_TOLERATED_ERR_COUNTER.load(Ordering::SeqCst);
@@ -1032,8 +1033,8 @@ impl WorkloadStats {
             backup_count,
             on_demand_backup_count,
             backup_tolerated_err_count,
-            committed_log_backup_count,
-            committed_log_restore_count,
+            raft_group_backup_count,
+            raft_group_backup_restore_count,
             restore_count,
             online_snapshot_restore_count,
             restore_tolerated_err_count,

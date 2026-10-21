@@ -86,7 +86,8 @@ impl SnapshotTestEnv {
     }
 
     /// Builds durable snapshots through direct engine writes, independently of
-    /// the committed-log encoder and replayer. The producing engine is closed.
+    /// the raft-group backup encoder and replayer. The producing engine is
+    /// closed.
     pub fn materialize(&self, data: &SnapshotTestData) -> Vec<ChangeSet> {
         let snapshots = empty_snapshots();
         let mut iter = MetaIterator::new(

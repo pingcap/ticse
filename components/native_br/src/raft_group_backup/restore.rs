@@ -1,7 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-//! Initializes committed-log replay and joins the shared restore pipeline.
+//! Initializes raft-group backup replay and joins the shared restore pipeline.
 
 use std::{fs, future::Future, path::PathBuf, sync::Arc};
 
@@ -22,8 +22,8 @@ use tikv_util::defer;
 use tokio::runtime::Runtime;
 
 use super::{
-    COMMITTED_LOG_SHARD_META_ENGINE_ID,
-    manifest::load_committed_log_backup_meta,
+    SHARD_META_ENGINE_ID,
+    manifest::load_backup_meta,
     replay::ReplaySession,
     source::{ReplayBatch, SegmentDownloader},
 };
@@ -39,7 +39,7 @@ use crate::{
     },
 };
 
-/// Shared infrastructure required to restore a committed-log backup.
+/// Shared infrastructure required to restore a raft-group backup.
 pub struct RestoreContext {
     pub dfs: Arc<dyn Dfs>,
     pub config: RestoreConfig,
@@ -49,12 +49,12 @@ pub struct RestoreContext {
     pub limiter: Option<Arc<ThroughputLimiter>>,
 }
 
-/// Restores one keyspace from a self-contained committed-log backup meta.
+/// Restores one keyspace from a self-contained raft-group backup meta.
 ///
 /// Segment replay produces durable snapshots in its own KVEngine. The remaining
 /// lock resolution, flush, region alignment, snapshot delivery, and file
 /// retention stages are shared with normal native BR restoration.
-pub fn restore_keyspace_from_committed_log(
+pub fn restore_keyspace(
     keyspace_id: u32,
     target_keyspace_id: u32,
     backup_name: &str,
@@ -77,7 +77,7 @@ pub fn restore_keyspace_from_committed_log(
         }
         None => {
             let temp_dir = TempDirBuilder::new()
-                .prefix("committed-log-restore")
+                .prefix("raft-group-backup-restore")
                 .tempdir()
                 .map_err(|err| Error::Other(Box::new(err)))?;
             (temp_dir.path().to_path_buf(), Some(temp_dir))
@@ -85,7 +85,7 @@ pub fn restore_keyspace_from_committed_log(
     };
 
     reporter.report_step(RestoreStep::LoadBackupMeta);
-    let mut backup_meta = load_committed_log_backup_meta(context.dfs.as_ref(), backup_name)?;
+    let mut backup_meta = load_backup_meta(context.dfs.as_ref(), backup_name)?;
     let (start, end) = keyspace_region_range(keyspace_id);
     let regions = backup_meta
         .take_regions()
@@ -103,7 +103,7 @@ pub fn restore_keyspace_from_committed_log(
     let source_cluster_id = backup_meta.cluster_id;
     let master_key =
         resolve_master_key(&context.dfs, &context.config.security, context.master_key)?;
-    reporter.report_step(RestoreStep::ReplayCommittedLog);
+    reporter.report_step(RestoreStep::ReplayRaftGroupBackup);
     let replay_config =
         replay_engine_config(&working_path.join("replay"), &context.config.security);
     let backup_meta = replay_backup(
@@ -112,7 +112,7 @@ pub fn restore_keyspace_from_committed_log(
         context.pd_client.clone(),
         context.dfs.clone(),
         master_key.clone(),
-        context.config.committed_log_prefetch,
+        context.config.raft_group_backup_prefetch,
         reporter.clone(),
     )?;
     let snapshots = backup_meta
@@ -167,11 +167,7 @@ fn replay_backup(
     file_concurrency: usize,
     reporter: Arc<dyn ReportRestoreStepTrait>,
 ) -> Result<RaftGroupBackupMeta> {
-    let mut meta_iter = MetaIterator::new(
-        COMMITTED_LOG_SHARD_META_ENGINE_ID,
-        Vec::new(),
-        Default::default(),
-    );
+    let mut meta_iter = MetaIterator::new(SHARD_META_ENGINE_ID, Vec::new(), Default::default());
     let rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
     rate_limiter.set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
     let security_mgr = pd_client.get_security_mgr();
@@ -339,7 +335,7 @@ mod tests {
                     (id + 1).to_be_bytes().to_vec()
                 };
                 cs.mut_snapshot().mut_properties().set_shard_id(id);
-                let mut meta = ShardMeta::new(COMMITTED_LOG_SHARD_META_ENGINE_ID, &cs);
+                let mut meta = ShardMeta::new(SHARD_META_ENGINE_ID, &cs);
                 meta.set_property(TERM_KEY, &1_u64.to_le_bytes());
                 snapshot_export(&meta.to_change_set(), 0, *count)
             })

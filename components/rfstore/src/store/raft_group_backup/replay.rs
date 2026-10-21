@@ -20,9 +20,10 @@ use crate::store::{
     Applier as RfApplier, ApplyContext, ApplyLogError, RaftApplyState, TERM_KEY,
     is_change_set_affect_mem_table, is_property_change_set,
     metrics::{
-        NATIVE_BR_COMMITTED_LOG_REGION_ENTRY_COUNT, NATIVE_BR_COMMITTED_LOG_REGION_KV_BYTES,
-        NATIVE_BR_COMMITTED_LOG_REGION_KV_COUNT, NATIVE_BR_COMMITTED_LOG_REGION_RAFT_BYTES,
-        NATIVE_BR_COMMITTED_LOG_REGION_REPLAY_DURATION_SECONDS,
+        NATIVE_BR_RAFT_GROUP_BACKUP_REGION_ENTRY_COUNT,
+        NATIVE_BR_RAFT_GROUP_BACKUP_REGION_KV_BYTES, NATIVE_BR_RAFT_GROUP_BACKUP_REGION_KV_COUNT,
+        NATIVE_BR_RAFT_GROUP_BACKUP_REGION_RAFT_BYTES,
+        NATIVE_BR_RAFT_GROUP_BACKUP_REGION_REPLAY_DURATION_SECONDS,
     },
     peer_storage::encode_snap_data,
     raft_group_backup::exporting,
@@ -33,11 +34,11 @@ use crate::store::{
 const REPLAY_FLUSH_BYTES: u64 = 256 * 1024 * 1024;
 
 thread_local! {
-    static COMMITTED_LOG_REPLAY_CONTEXT: RefCell<Option<ApplyContext>> = const { RefCell::new(None) };
+    static REPLAY_CONTEXT: RefCell<Option<ApplyContext>> = const { RefCell::new(None) };
 }
 
 fn replay_flush_bytes() -> u64 {
-    fail::fail_point!("committed_log_replay_flush_bytes", |value| {
+    fail::fail_point!("raft_group_backup_replay_flush_bytes", |value| {
         value.unwrap().parse().unwrap()
     });
     REPLAY_FLUSH_BYTES
@@ -57,7 +58,7 @@ pub struct Replayer {
 
 impl Replayer {
     /// Creates a direct replayer for a shard that has already loaded its
-    /// committed-log initial_snapshot.
+    /// raft-group backup initial_snapshot.
     pub fn new(
         engine: &Engine,
         mut region: metapb::Region,
@@ -73,7 +74,7 @@ impl Replayer {
             || meta.ver != shard.ver
         {
             return Err(kvengine::Error::ErrOpen(format!(
-                "committed-log replay target does not match shard {}:{}",
+                "raft-group backup replay target does not match shard {}:{}",
                 region_id, shard.ver
             )));
         }
@@ -120,7 +121,7 @@ impl Replayer {
         self.region.shard.id
     }
 
-    /// Applies one finite batch on a committed-log replay pool worker.
+    /// Applies one finite batch on a raft-group backup replay pool worker.
     /// Includes the existing synchronous flushes and retains ownership on
     /// error.
     pub fn replay_entries(&mut self, entries: Vec<eraftpb::Entry>) -> kvengine::Result<()> {
@@ -171,28 +172,28 @@ impl Replayer {
 }
 
 fn with_replay_context<T>(f: impl FnOnce(&mut ApplyContext) -> T) -> T {
-    COMMITTED_LOG_REPLAY_CONTEXT.with_borrow_mut(|ctx| {
+    REPLAY_CONTEXT.with_borrow_mut(|ctx| {
         f(ctx
             .as_mut()
-            .expect("committed-log replay task must run on its replay pool"))
+            .expect("raft-group backup replay task must run on its replay pool"))
     })
 }
 
 fn init_replay_context(engine: Engine) {
-    COMMITTED_LOG_REPLAY_CONTEXT.with_borrow_mut(|ctx| {
+    REPLAY_CONTEXT.with_borrow_mut(|ctx| {
         assert!(
             ctx.is_none(),
-            "committed-log replay context already initialized"
+            "raft-group backup replay context already initialized"
         );
         *ctx = Some(ApplyContext::new(engine, None, None, None));
     });
 }
 
 fn destroy_replay_context() {
-    COMMITTED_LOG_REPLAY_CONTEXT.with_borrow_mut(|ctx| {
+    REPLAY_CONTEXT.with_borrow_mut(|ctx| {
         assert!(
             ctx.take().is_some(),
-            "committed-log replay context is not initialized"
+            "raft-group backup replay context is not initialized"
         );
     });
 }
@@ -208,7 +209,7 @@ impl Pool {
     pub fn new(engine: Engine, concurrency: usize) -> Self {
         let concurrency = concurrency.max(1);
         let pool = YatpPoolBuilder::new(DefaultTicker)
-            .name_prefix("committed-log-replay")
+            .name_prefix("raft-group-backup-replay")
             .stack_size(10 << 20)
             .thread_count(1, concurrency, concurrency)
             .after_start(move || init_replay_context(engine.clone()))
@@ -361,7 +362,7 @@ impl Applier {
         {
             applier
                 .exec_custom_log_may_pause(ctx, TraceContext::default(), &custom, change_set)
-                .map_err(committed_log_apply_error)?;
+                .map_err(map_apply_error)?;
         }
         if let Some(mut change_set) = replayed_change_set {
             if change_set.property_key == exporting::EXPORT_CONTROL_KEY {
@@ -373,19 +374,19 @@ impl Applier {
                 self.meta.apply_change_set(&change_set);
             }
         }
-        fail::fail_point!("committed_log_replay_command_applied");
+        fail::fail_point!("raft_group_backup_replay_command_applied");
         Ok(())
     }
 
     fn flush(&mut self, ctx: &mut ApplyContext) -> kvengine::Result<()> {
         let span_id = self.stats.as_ref().unwrap().span_id;
         let start = Instant::now();
-        info!("committed-log region flush started";
+        info!("raft-group backup region flush started";
             "span_id" => format_args!("r{span_id:016x}"),
             "index" => self.sequence.consumed_index,
             "final" => self.sequence.is_complete());
         let result = self.flush_inner(ctx);
-        info!("committed-log region flush finished";
+        info!("raft-group backup region flush finished";
             "span_id" => format_args!("r{span_id:016x}"),
             "duration_seconds" => start.saturating_elapsed_secs(),
             "error" => ?result.as_ref().err());
@@ -449,7 +450,7 @@ impl Progress {
         }
         if index > self.consumed_index + 1 {
             return Err(kvengine::Error::ErrOpen(format!(
-                "committed-log Region {} has an index hole: expected {}, got {}",
+                "raft-group backup Region {} has an index hole: expected {}, got {}",
                 region_id,
                 self.consumed_index + 1,
                 index
@@ -467,7 +468,7 @@ impl Progress {
     }
 }
 
-fn committed_log_apply_error(error: ApplyLogError) -> kvengine::Error {
+fn map_apply_error(error: ApplyLogError) -> kvengine::Error {
     match error {
         ApplyLogError::EncryptionPause(pause) => {
             kvengine::Error::EncryptionKeyUnavailable(format!("{:?}", pause))
@@ -491,7 +492,7 @@ fn should_replay_logical_change_set(change_set: &ChangeSet) -> kvengine::Result<
         || change_set.has_restore_shard()
     {
         return Err(kvengine::Error::ErrOpen(format!(
-            "committed-log replay contains a topology change set: {:?}",
+            "raft-group backup replay contains a topology change set: {:?}",
             change_set
         )));
     }
@@ -515,7 +516,7 @@ impl ReplayStats {
         exported_index: u64,
     ) -> Self {
         let span_id = rand::random::<u64>();
-        info!("committed-log region replay started";
+        info!("raft-group backup region replay started";
             "span_id" => format_args!("r{span_id:016x}"),
             "region" => ?region,
             "store_id" => store_id,
@@ -537,14 +538,14 @@ impl ReplayStats {
     }
 
     fn observe(mut self, kv_bytes: u64, kv_count: u64) {
-        NATIVE_BR_COMMITTED_LOG_REGION_REPLAY_DURATION_SECONDS
+        NATIVE_BR_RAFT_GROUP_BACKUP_REGION_REPLAY_DURATION_SECONDS
             .observe(self.start.saturating_elapsed_secs());
-        NATIVE_BR_COMMITTED_LOG_REGION_ENTRY_COUNT.observe(self.entry_count as f64);
-        NATIVE_BR_COMMITTED_LOG_REGION_KV_BYTES.observe(kv_bytes as f64);
-        NATIVE_BR_COMMITTED_LOG_REGION_KV_COUNT.observe(kv_count as f64);
-        NATIVE_BR_COMMITTED_LOG_REGION_RAFT_BYTES.observe(self.raft_bytes as f64);
+        NATIVE_BR_RAFT_GROUP_BACKUP_REGION_ENTRY_COUNT.observe(self.entry_count as f64);
+        NATIVE_BR_RAFT_GROUP_BACKUP_REGION_KV_BYTES.observe(kv_bytes as f64);
+        NATIVE_BR_RAFT_GROUP_BACKUP_REGION_KV_COUNT.observe(kv_count as f64);
+        NATIVE_BR_RAFT_GROUP_BACKUP_REGION_RAFT_BYTES.observe(self.raft_bytes as f64);
         self.completed = true;
-        info!("committed-log region replay finished";
+        info!("raft-group backup region replay finished";
             "span_id" => format_args!("r{:016x}", self.span_id),
             "duration_seconds" => self.start.saturating_elapsed_secs(),
             "entry_count" => self.entry_count,
@@ -559,7 +560,7 @@ impl Drop for ReplayStats {
         if self.completed {
             return;
         }
-        info!("committed-log region replay aborted";
+        info!("raft-group backup region replay aborted";
             "span_id" => format_args!("r{:016x}", self.span_id),
             "duration_seconds" => self.start.saturating_elapsed_secs(),
             "entry_count" => self.entry_count,

@@ -21,13 +21,13 @@ use rfstore::store::raft_group_backup::exporting;
 use slog_global::{info, warn};
 use tikv_util::{http::HeaderExt, time::Instant};
 
-use super::manifest::{publish_committed_log_backup_meta, region_export_matches_region};
+use super::manifest::{publish_backup_meta, region_export_matches_region};
 use crate::{
     error::{Error, Result},
     range_request::{RangeOperation, RequestContext, request_keyspace},
 };
 
-/// Collects one committed-log checkpoint and publishes its manifest.
+/// Collects one raft-group backup checkpoint and publishes its manifest.
 pub(crate) fn backup(
     dfs_config: DFSConfig,
     timeout: Duration,
@@ -37,7 +37,7 @@ pub(crate) fn backup(
 ) -> Result<String> {
     let begin = Instant::now();
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .thread_name("committed-log-backup")
+        .thread_name("raft-group-backup")
         .worker_threads(2)
         .enable_all()
         .build()
@@ -54,7 +54,7 @@ pub(crate) fn backup(
         .into_iter()
         .map(|(_, export)| export)
         .collect();
-    let backup_key = runtime.block_on(publish_committed_log_backup_meta(
+    let backup_key = runtime.block_on(publish_backup_meta(
         dfs.as_ref(),
         cluster_id,
         backup_ts,
@@ -62,10 +62,10 @@ pub(crate) fn backup(
         keyspace_id,
     ))?;
     info!(
-        "committed-log backup cluster_id:{}, keyspace_id:{}, backup_ts:{}, path:{}",
+        "raft-group backup cluster_id:{}, keyspace_id:{}, backup_ts:{}, path:{}",
         cluster_id, keyspace_id, backup_ts, backup_key,
     );
-    info!("committed-log backup done"; "takes" => ?begin.saturating_elapsed());
+    info!("raft-group backup done"; "takes" => ?begin.saturating_elapsed());
     Ok(backup_key)
 }
 
@@ -84,7 +84,7 @@ impl RangeOperation for BackupOperation {
             let body = request_store(
                 context,
                 store,
-                "/committed-log/backup",
+                "/raft-group-backup/backup",
                 &backup_request(context, regions),
             )
             .await?;
@@ -141,9 +141,9 @@ impl RangeOperation for ControlOperation {
     ) -> Result<Vec<(u64, ())>> {
         let operation = if self.enabled { "enable" } else { "disable" };
         let path = if self.enabled {
-            "/committed-log/enable"
+            "/raft-group-backup/enable"
         } else {
-            "/committed-log/disable"
+            "/raft-group-backup/disable"
         };
         let response = async {
             let body =
@@ -179,7 +179,7 @@ fn successful_regions<T>(
     let response = match response {
         Ok(response) => response,
         Err(err) => {
-            warn!("committed-log request failed";
+            warn!("raft-group backup request failed";
                 "operation" => operation, "store_id" => store_id,
                 "region_id" => 0, "error" => ?err);
             return Err(err);
@@ -190,7 +190,7 @@ fn successful_regions<T>(
         match result {
             Ok(output) => successes.push((region_id, output)),
             Err(err) => {
-                warn!("committed-log request failed";
+                warn!("raft-group backup request failed";
                     "operation" => operation, "store_id" => store_id,
                     "region_id" => region_id, "error" => ?err);
                 if !retryable_region_error(&err) {
@@ -274,7 +274,7 @@ async fn request_store(
                 String::from_utf8_lossy(response.body()).into_owned(),
             )
         };
-        warn!("committed-log HTTP response failed";
+        warn!("raft-group backup HTTP response failed";
             "store_id" => store.id, "path" => path, "error" => ?error);
         if !retryable_http_error(&error)
             || context.timeout.saturating_sub(start.saturating_elapsed()) <= retry_delay

@@ -36,7 +36,7 @@ object storage via HTTP and gRPC entrypoints.
             +----+-------------------------------+
             | S3-compatible object storage       |
             | - backup/*.meta                    |
-            | - committed_log_backup/*.meta      |
+            | - Raft-group backup manifests      |
             | - store_backup/... (rlog/WAL data) |
             | - archive/* (packaged cold data)   |
             +----+-------------------------------+
@@ -331,8 +331,8 @@ enablement uses this same queue.
 If you see repeated "backup_ts conflict" logs, the batching logic is working
 as intended and intentionally requeues those requests.
 
-Committed-log manifest names include a 16-digit uppercase hexadecimal keyspace
-suffix before `.meta`, isolating concurrent backups of different keyspaces.
+Raft-group manifest names isolate keyspaces to prevent concurrent backups from
+colliding at the same timestamp.
 
 ### Backup worker batching and delay
 
@@ -340,10 +340,6 @@ The worker coordinates instant and periodic requests:
 - **batch_interval** controls when a batch is collected.
 - **backup_delay** defers instant and periodic batch execution to allow WAL
   flush to complete.
-- **PeriodicBackup** injects either lightweight requests or committed-log
-  requests for one keyspace into the same queue at its configured interval.
-  Explicit instant requests retain their own type and share the existing
-  batching and execution paths.
 
 Why introduce a delay at all?
 - The backup RPC captures a boundary, but the latest WAL chunks
@@ -508,10 +504,13 @@ Important invariants:
 
 ### Raft-group backup and restore
 
-Raft-group backup tracks each Region's snapshot and committed-log position
+Raft-group backup tracks each Region's snapshot and committed Raft-log position
 independently of source Store layout. Stores batch publication. Architectural
 requirements for the replay/restore boundary:
 
+- Use the `raft_group_backup` namespace consistently across Rust APIs, HTTP
+  routes, configuration, metrics, failpoints, and manifest paths. Keep producers
+  and consumers aligned when changing these external names.
 - Backup and replay must support arbitrary Region sets across keyspaces. The
   current single-keyspace backup scope is a collection policy, never a restore
   restriction. Keyspace selection and coverage checks belong to the requested
@@ -535,9 +534,9 @@ requirements for the replay/restore boundary:
 Restore finishes replay in an independently owned temporary KVEngine, then
 loads the materialized snapshots into the keyspace pipeline
 ([implementation](src/raft_group_backup/restore.rs)):
-- Committed-log backup is an explicit backup type. Ordinary backup requests do
-  not request committed-log export or return export positions.
-- A committed-log backup scans one exact Region tree from PD, groups Regions by
+- Raft-group backup is an explicit backup type. Ordinary backup requests do
+  not request Raft-group export or return export positions.
+- A Raft-group backup scans one exact Region tree from PD, groups Regions by
   their reported leader Store, and requests each Region with its ID and range
   version. A Store captures one Raft commit index after the coordinator obtained
   `backup_ts`, exports through that index, and publishes the partial segment.
@@ -557,7 +556,7 @@ loads the materialized snapshots into the keyspace pipeline
   states that overlap its range, so later retries remain limited to uncovered
   ranges. The manifest is published only after the collected states select one
   exact, gap-free Region tree.
-- Restore reads only that committed-log meta. Each `RegionExport` stores Region
+- Restore reads only that Raft-group backup meta. Each `RegionExport` stores Region
   ID, range version, and range beside its selected `RegionExportState`; Region
   identity is not a field of the export state or initial_snapshot envelope.
   The snapshot payload remains opaque to the state join. A backup position must
@@ -611,7 +610,7 @@ loads the materialized snapshots into the keyspace pipeline
   must survive engine replacement, including consumed empty-entry progress and
   lock-only transaction-file references. The replay engine closes before cluster
   construction. Intermediate flushes limit memtable growth and publish no checkpoint.
-- The committed-log backup timestamp is the MVCC cutoff; each region's exported
+- The Raft-group backup timestamp is the MVCC cutoff; each region's exported
   index is the Raft replay ceiling. Lock resolution, flush, region alignment,
   snapshot delivery, and retained-file handling remain shared with native BR.
 
@@ -1140,9 +1139,6 @@ Restore:
 - `native_br_restore_error{type=...}`: categorized restore failures.
 - `native_br_restore_pending_data_size`: throttler queue size.
 - `native_br_restored_data_size`, `native_br_restored_kv_size`.
-- Committed-log restore histograms record each loaded segment's physical bytes
-  and, per Region, replay duration, entry count, serialized Raft bytes, KV
-  bytes, and KV count.
 
 WAL:
 - `native_br_restore_rfengine_wal_epoch_overwritten_error`.
@@ -1244,21 +1240,6 @@ Suggested workflows:
 
 When changing restore logic, also consider running:
 - Targeted nextest runs for keyspace restore tests.
-
-## Appendix: data layout in object storage
-
-This is a conceptual layout.
-Do not treat it as a contract for external tools.
-
-```
-<dfs-prefix>/backup/<YYYYmmdd>/<HHMMSS>.meta
-<dfs-prefix>/committed_log_backup/<YYYYmmdd>/<HHMMSS>_<keyspace_id:016X>.meta
-<dfs-prefix>/store_backup/<store_id>/...   (rfengine data)
-<dfs-prefix>/archive/index/<YYYYmmdd>.idx
-<dfs-prefix>/archive/package/<YYYYmmdd>/<pkg>.pack
-```
-
-Paths are constructed by `S3Fs` and helpers in `backup.rs` and `archive.rs`.
 
 ## Appendix: error taxonomy (what to expect)
 

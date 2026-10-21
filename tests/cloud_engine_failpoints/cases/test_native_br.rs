@@ -16,7 +16,7 @@ use cloud_worker::native_br::{
     BackupItem, RestoreState,
     test_utils::NativeBrSvcClient,
     v1x::{
-        Backup, BackupStatusResponse, PackedBackupView, RestoredCommittedLogView, S3Override,
+        Backup, BackupStatusResponse, PackedBackupView, RestoredRaftGroupBackupView, S3Override,
         TaskState,
     },
 };
@@ -1114,7 +1114,7 @@ fn test_native_br_service_x(
 }
 
 #[test]
-fn test_api_v1_x_committed_log_backup_and_restore() {
+fn test_api_v1_x_raft_group_backup_and_restore() {
     native_br::common::step_to_stdout();
 
     const SOURCE_KEYSPACE_ID: u32 = 1;
@@ -1178,59 +1178,51 @@ fn test_api_v1_x_committed_log_backup_and_restore() {
     .unwrap();
     // New Regions start stopped. Repeated controls acknowledge the same Regions.
     br_cli
-        .create_committed_log_backup(SOURCE_KEYSPACE_ID)
+        .create_raft_group_backup(SOURCE_KEYSPACE_ID)
         .unwrap_err();
     let enabled = br_cli
-        .set_committed_log_export_enabled(SOURCE_KEYSPACE_ID, true)
+        .set_raft_group_backup_export_enabled(SOURCE_KEYSPACE_ID, true)
         .unwrap();
     assert_eq!(enabled.len(), 2);
     assert_eq!(
         br_cli
-            .set_committed_log_export_enabled(SOURCE_KEYSPACE_ID, true)
+            .set_raft_group_backup_export_enabled(SOURCE_KEYSPACE_ID, true)
             .unwrap(),
         enabled
     );
     // Establish initial snapshots, then back up both Regions' subsequent writes.
-    br_cli
-        .create_committed_log_backup(SOURCE_KEYSPACE_ID)
-        .unwrap();
+    br_cli.create_raft_group_backup(SOURCE_KEYSPACE_ID).unwrap();
     client.put_kv(0..DATA_LEN / 2, &source_key, random_value::<VALUE_SIZE>);
-    br_cli
-        .create_committed_log_backup(SOURCE_KEYSPACE_ID)
-        .unwrap();
+    br_cli.create_raft_group_backup(SOURCE_KEYSPACE_ID).unwrap();
     client.put_kv(
         DATA_LEN / 2..DATA_LEN,
         &source_key,
         random_value::<VALUE_SIZE>,
     );
-    let backup = br_cli
-        .create_committed_log_backup(SOURCE_KEYSPACE_ID)
-        .unwrap();
+    let backup = br_cli.create_raft_group_backup(SOURCE_KEYSPACE_ID).unwrap();
     let mut expected = client.dump_ref_store();
     expected.rewrite_keyspace_prefix(TARGET_KEYSPACE_ID);
     let disabled = br_cli
-        .set_committed_log_export_enabled(SOURCE_KEYSPACE_ID, false)
+        .set_raft_group_backup_export_enabled(SOURCE_KEYSPACE_ID, false)
         .unwrap();
     assert_eq!(disabled, enabled);
     assert_eq!(
         br_cli
-            .set_committed_log_export_enabled(SOURCE_KEYSPACE_ID, false)
+            .set_raft_group_backup_export_enabled(SOURCE_KEYSPACE_ID, false)
             .unwrap(),
         disabled
     );
     br_cli
-        .create_committed_log_backup(SOURCE_KEYSPACE_ID)
+        .create_raft_group_backup(SOURCE_KEYSPACE_ID)
         .unwrap_err();
     let reenabled = br_cli
-        .set_committed_log_export_enabled(SOURCE_KEYSPACE_ID, true)
+        .set_raft_group_backup_export_enabled(SOURCE_KEYSPACE_ID, true)
         .unwrap();
     assert_eq!(reenabled, enabled);
-    br_cli
-        .create_committed_log_backup(SOURCE_KEYSPACE_ID)
-        .unwrap();
+    br_cli.create_raft_group_backup(SOURCE_KEYSPACE_ID).unwrap();
     assert!(backup.backup_name.ends_with("_0000000000000001.meta"));
 
-    block_on(br_cli.restore_committed_log_backup(
+    block_on(br_cli.restore_raft_group_backup(
         1,
         &backup.backup_name,
         SOURCE_KEYSPACE_ID,
@@ -1244,19 +1236,19 @@ fn test_api_v1_x_committed_log_backup_and_restore() {
             match task.state() {
                 TaskState::Done { .. } => true,
                 TaskState::Error { error } => {
-                    panic!("committed-log restore failed: {}", error)
+                    panic!("raft-group backup restore failed: {}", error)
                 }
                 _ => false,
             }
         },
-        || "committed-log restore task did not finish".to_owned(),
+        || "raft-group backup restore task did not finish".to_owned(),
     );
 
     let task = block_on(br_cli.get_task_status(1)).unwrap();
     let TaskState::Done { info } = task.state() else {
         unreachable!();
     };
-    let restored = serde_json::from_value::<RestoredCommittedLogView>(info.clone()).unwrap();
+    let restored = serde_json::from_value::<RestoredRaftGroupBackupView>(info.clone()).unwrap();
     assert_eq!(restored.source_keyspace_id, SOURCE_KEYSPACE_ID);
     assert_eq!(restored.target_cluster_id, cluster_id);
     assert_eq!(restored.target_keyspace_id, TARGET_KEYSPACE_ID);

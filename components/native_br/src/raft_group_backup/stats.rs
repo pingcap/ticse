@@ -12,19 +12,20 @@ use rfenginepb::{RaftEntrySegment, RaftGroupBackupMeta, RegionExport};
 use rfstore::store::peer_storage::decode_snap_data;
 
 use super::{
-    COMMITTED_LOG_BACKUP_DIR, COMMITTED_LOG_SHARD_META_ENGINE_ID, decode_error_source,
-    manifest::decode_committed_log_backup_meta,
+    BACKUP_DIR, SHARD_META_ENGINE_ID, decode_error_source,
+    manifest::decode_backup_meta,
     source::{BackupStorage, ReplayRanges, replay_interval},
 };
 use crate::error::{RaftGroupBackupError, Result};
 
-/// Storage inventory derived from committed-log manifests and export segments.
+/// Storage inventory derived from raft-group backup manifests and export
+/// segments.
 #[derive(Debug, Default, Eq, PartialEq, Serialize)]
 pub struct StorageStats {
     /// Number of immutable export segment objects currently present.
     pub generated_segment_count: u64,
-    /// Number of committed-log backup manifest objects currently present.
-    pub committed_log_backup_manifest_count: u64,
+    /// Number of raft-group backup manifest objects currently present.
+    pub backup_manifest_count: u64,
     /// Number of distinct initial_snapshots selected by all manifests.
     pub referenced_initial_snapshot_count: u64,
     /// Physical bytes of distinct SST objects selected initial_snapshots refer
@@ -44,14 +45,14 @@ struct InitialSnapshotIdentity {
     index: u64,
 }
 
-/// Collects committed-log storage statistics with paginated listing and
+/// Collects raft-group backup storage statistics with paginated listing and
 /// bounded concurrent object reads.
-pub async fn collect_committed_log_storage_stats(
+pub async fn collect_storage_stats(
     dfs: &dyn Dfs,
     concurrency: NonZeroUsize,
 ) -> Result<StorageStats> {
     let storage = BackupStorage::new(dfs);
-    let manifest_prefix = format!("{COMMITTED_LOG_BACKUP_DIR}/");
+    let manifest_prefix = format!("{BACKUP_DIR}/");
     let manifests = storage
         .list_objects(&manifest_prefix)
         .try_filter(|object| future::ready(object.key.ends_with(".meta")))
@@ -59,7 +60,7 @@ pub async fn collect_committed_log_storage_stats(
             let data = dfs
                 .get_object(object.key.clone(), object.key, GetObjectOptions::default())
                 .await?;
-            decode_committed_log_backup_meta(&data)
+            decode_backup_meta(&data)
         })
         .try_buffer_unordered(concurrency.get());
     futures::pin_mut!(manifests);
@@ -69,7 +70,7 @@ pub async fn collect_committed_log_storage_stats(
     let mut sst_ids = HashSet::new();
     let mut intervals = Vec::new();
     while let Some(backup) = manifests.try_next().await? {
-        stats.committed_log_backup_manifest_count += 1;
+        stats.backup_manifest_count += 1;
         for region in &backup.regions {
             region_epochs.insert((region.region_id, region.epoch_version));
             initial_snapshots.insert(InitialSnapshotIdentity {
@@ -193,10 +194,7 @@ fn decode_initial_snapshot(region: &RegionExport) -> Result<ShardMeta> {
                 source: decode_error_source(source),
             }
         })?;
-    Ok(ShardMeta::new(
-        COMMITTED_LOG_SHARD_META_ENGINE_ID,
-        &change_set,
-    ))
+    Ok(ShardMeta::new(SHARD_META_ENGINE_ID, &change_set))
 }
 
 /// Enumerates each physical snapshot layout, including its parent chain.
@@ -466,14 +464,14 @@ mod tests {
             // One snapshot identity names different SSTs in the two manifests.
             for (id, sst_id) in [(1, 900), (2, 901)] {
                 let meta = backup(vec![export(1, 10, 20, &[sst_id])]);
-                let key = format!("{}/{COMMITTED_LOG_BACKUP_DIR}/{id}.meta", dfs.get_prefix());
+                let key = format!("{}/{BACKUP_DIR}/{id}.meta", dfs.get_prefix());
                 put_object(dfs, key, meta.write_to_bytes().unwrap().into()).await;
                 dfs.create(sst_id, Bytes::from_static(b"sst"), Options::default())
                     .await
                     .unwrap();
             }
 
-            let stats = collect_committed_log_storage_stats(dfs, NonZeroUsize::new(2).unwrap())
+            let stats = collect_storage_stats(dfs, NonZeroUsize::new(2).unwrap())
                 .await
                 .unwrap();
 
@@ -481,7 +479,7 @@ mod tests {
                 stats,
                 StorageStats {
                     generated_segment_count: 3,
-                    committed_log_backup_manifest_count: 2,
+                    backup_manifest_count: 2,
                     distinct_region_epoch_count: 1,
                     referenced_initial_snapshot_count: 1,
                     referenced_initial_snapshot_sst_bytes: 6,
@@ -566,7 +564,7 @@ mod tests {
     fn test_stats_json_schema() {
         let stats = StorageStats {
             generated_segment_count: 1,
-            committed_log_backup_manifest_count: 2,
+            backup_manifest_count: 2,
             referenced_initial_snapshot_count: 3,
             referenced_initial_snapshot_sst_bytes: 4,
             distinct_region_epoch_count: 5,
@@ -577,7 +575,7 @@ mod tests {
             serde_json::to_value(stats).unwrap(),
             serde_json::json!({
                 "generated_segment_count": 1,
-                "committed_log_backup_manifest_count": 2,
+                "backup_manifest_count": 2,
                 "referenced_initial_snapshot_count": 3,
                 "referenced_initial_snapshot_sst_bytes": 4,
                 "distinct_region_epoch_count": 5,

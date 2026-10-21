@@ -8,7 +8,6 @@ mod backup;
 mod check_columnar;
 mod check_table;
 mod columnar;
-mod committed_log_stats;
 mod common;
 mod dfsgc;
 mod encryption;
@@ -18,6 +17,7 @@ mod materialize_config;
 mod mvcc;
 mod pack_backup;
 mod packed_backup_dumper;
+mod raft_group_backup_stats;
 mod recovery;
 mod region;
 mod resolve_lock;
@@ -48,13 +48,13 @@ use crate::{
     check_columnar::{CheckColumnarArgs, execute_check_columnar},
     check_table::{CheckTableArgs, execute_check_table},
     columnar::{ShowColumnarArgs, execute_show_columnar},
-    committed_log_stats::{RaftGroupBackupStatsArgs, execute_committed_log_stats},
     dfsgc::{DfsGcArgs, execute_dfsgc},
     fts::{ShowFtsArgs, execute_show_fts},
     http::HttpArgs,
     materialize_config::{MaterializeConfigArgs, execute_materialize_config},
     mvcc::{MvccArgs, execute_mvcc},
     pack_backup::{PackBackupArgs, execute_pack_backup},
+    raft_group_backup_stats::{RaftGroupBackupStatsArgs, execute_raft_group_backup_stats},
     recovery::{RecoveryArgs, execute_recovery},
     resolve_lock::{ResolveLockArgs, execute_resolve_lock},
     restore::{RestoreCommand, execute_restore_command},
@@ -108,8 +108,8 @@ fn main() {
         Stats(stats_arg) => {
             execute_stats(stats_arg);
         }
-        CommittedLogStats(args) => {
-            execute_committed_log_stats(args);
+        RaftGroupBackupStats(args) => {
+            execute_raft_group_backup_stats(args);
         }
         ResolveLock(arg) => {
             execute_resolve_lock(arg);
@@ -254,8 +254,8 @@ pub enum Commands {
     UnpackBackup(UnpackBackupArgs),
     /// Stats s3 objects.
     Stats(StatsArgs),
-    /// Report committed-log backup and export segment storage statistics.
-    CommittedLogStats(RaftGroupBackupStatsArgs),
+    /// Report raft-group backup and export segment storage statistics.
+    RaftGroupBackupStats(RaftGroupBackupStatsArgs),
     /// Resolve lock
     ResolveLock(ResolveLockArgs),
     /// CheckTable check data consistency on each table.
@@ -383,10 +383,10 @@ mod tests {
     }
 
     #[test]
-    fn test_cli_parses_committed_log_stats() {
-        let cli = Cli::parse_from(["cse-ctl", "committed-log-stats", "--concurrency", "2"]);
+    fn test_cli_parses_raft_group_backup_stats() {
+        let cli = Cli::parse_from(["cse-ctl", "raft-group-backup-stats", "--concurrency", "2"]);
 
-        assert!(matches!(cli.command, Commands::CommittedLogStats(_)));
+        assert!(matches!(cli.command, Commands::RaftGroupBackupStats(_)));
     }
 
     #[test]

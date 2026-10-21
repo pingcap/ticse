@@ -743,7 +743,7 @@ impl RestoreProgressReporter {
             RestoreStep::CaptureOnlineSnapshot => (10, "capture online snapshot"),
             RestoreStep::RemoveTiFlashReplicas => (30, "remove tiflash replicas"),
             RestoreStep::LoadBackupMeta => (35, "load backup meta"),
-            RestoreStep::ReplayCommittedLog => (35, "replay committed log"),
+            RestoreStep::ReplayRaftGroupBackup => (35, "replay Raft-group backup"),
             RestoreStep::ExtractBackupShards => (40, "extract backup shards"),
             RestoreStep::ResolveLocks => (48, "resolve locks"),
             RestoreStep::FlushShards => (50, "flush shards"),
@@ -1286,8 +1286,8 @@ pub struct NativeBrConfig {
     /// The timeout for the requests of restoring snapshots to TiKV servers.
     pub restore_timeout_restore_snapshot: ReadableDuration,
     pub restore_snapshot_concurrency: usize,
-    /// See `RestoreConfig::committed_log_prefetch`.
-    pub restore_committed_log_prefetch: usize,
+    /// See `RestoreConfig::raft_group_backup_prefetch`.
+    pub restore_raft_group_backup_prefetch: usize,
     /// The timeout for fetching the latest wal chunk from store.
     pub restore_timeout_fetch_wal: ReadableDuration,
     pub restore_timeout_pd_control: ReadableDuration,
@@ -1309,11 +1309,11 @@ pub struct NativeBrConfig {
     /// Interval for periodic backup. `0s` to disable periodic backup.
     pub backup_interval: ReadableDuration,
     /// Temporary configuration that must be removed before production rollout.
-    pub backup_committed_log_keyspace_id: Option<u32>,
-    /// Interval for periodic committed-log backup. `None` disables it.
+    pub raft_group_backup_keyspace_id: Option<u32>,
+    /// Interval for periodic raft-group backup. `None` disables it.
     ///
-    /// This takes effect only when `backup_committed_log_keyspace_id` is set.
-    pub backup_committed_log_interval: Option<ReadableDuration>,
+    /// This takes effect only when `raft_group_backup_keyspace_id` is set.
+    pub raft_group_backup_interval: Option<ReadableDuration>,
     /// Interval for gathering backup requests as a batch.
     pub backup_batch_interval: ReadableDuration,
     /// Delay before perform backup. Also used as the switch for passing
@@ -1361,7 +1361,7 @@ impl Default for NativeBrConfig {
             restore_timeout_wait_flush: restore::DEFAULT_TIMEOUT_WAIT_FLUSH,
             restore_timeout_restore_snapshot: restore::DEFAULT_TIMEOUT_RESTORE_SNAPSHOT,
             restore_snapshot_concurrency: restore::DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY,
-            restore_committed_log_prefetch: restore::DEFAULT_COMMITTED_LOG_PREFETCH,
+            restore_raft_group_backup_prefetch: restore::DEFAULT_RAFT_GROUP_BACKUP_PREFETCH,
             restore_timeout_fetch_wal: restore::DEFAULT_TIMEOUT_FETCH_WAL,
             restore_timeout_pd_control: restore::DEFAULT_TIMEOUT_PD_CONTROL,
             restore_max_retry: restore::DEFAULT_RESTORE_MAX_RETRY,
@@ -1375,8 +1375,8 @@ impl Default for NativeBrConfig {
                 restore::DEFAULT_ONLINE_SNAPSHOT_PLACEMENT_CONCURRENCY,
             instant_backup_timeout: backup_worker::DEFAULT_TIMEOUT_INSTANT_BACKUP,
             backup_interval: ReadableDuration::ZERO,
-            backup_committed_log_keyspace_id: None,
-            backup_committed_log_interval: None,
+            raft_group_backup_keyspace_id: None,
+            raft_group_backup_interval: None,
             backup_batch_interval: ReadableDuration::secs(15),
             backup_delay: ReadableDuration::ZERO,
             backup_ts_wait_timeout: backup::BACKUP_TS_WAIT_TIMEOUT_DEFAULT,
@@ -1401,11 +1401,11 @@ impl Default for NativeBrConfig {
 
 impl NativeBrConfig {
     fn periodic_backup(&self) -> PeriodicBackup {
-        match self.backup_committed_log_keyspace_id {
-            Some(keyspace_id) => PeriodicBackup::CommittedLog {
+        match self.raft_group_backup_keyspace_id {
+            Some(keyspace_id) => PeriodicBackup::RaftGroup {
                 keyspace_id,
                 interval: self
-                    .backup_committed_log_interval
+                    .raft_group_backup_interval
                     .map_or(Duration::ZERO, |interval| interval.0),
             },
             None => PeriodicBackup::Lightweight {
@@ -2053,7 +2053,7 @@ pub mod v1x {
     }
 
     #[derive(Debug, Serialize, Deserialize)]
-    pub struct CreateCommittedLogBackupResponse {
+    pub struct CreateRaftGroupBackupResponse {
         pub backup_name: String,
     }
 
@@ -2147,7 +2147,7 @@ pub mod v1x {
             else {
                 return;
             };
-            if step != "ReplayCommittedLog" {
+            if step != "ReplayRaftGroupBackup" {
                 return;
             }
             let Some(finished) = info.get("finished").and_then(serde_json::Value::as_u64) else {
@@ -2183,7 +2183,7 @@ pub mod v1x {
     pub enum TaskRequest {
         PackBackup(CreatePackBackupRequest),
         RestorePacked(CreateRestorePackedBackupRequest),
-        RestoreCommittedLog(CreateRestoreCommittedLogRequest),
+        RestoreRaftGroupBackup(CreateRestoreRaftGroupBackupRequest),
         CopyPacked(CreateCopyBackupRequest),
     }
 
@@ -2192,7 +2192,7 @@ pub mod v1x {
             match self {
                 TaskRequest::PackBackup(r) => r.id,
                 TaskRequest::RestorePacked(r) => r.id,
-                TaskRequest::RestoreCommittedLog(r) => r.id,
+                TaskRequest::RestoreRaftGroupBackup(r) => r.id,
                 TaskRequest::CopyPacked(r) => r.id,
             }
         }
@@ -2201,7 +2201,7 @@ pub mod v1x {
             match self {
                 TaskRequest::PackBackup(_) => "pack_backup",
                 TaskRequest::RestorePacked(_) => "restore_packed",
-                TaskRequest::RestoreCommittedLog(_) => "restore_committed_log",
+                TaskRequest::RestoreRaftGroupBackup(_) => "restore_raft_group_backup",
                 TaskRequest::CopyPacked(_) => "copy_packed",
             }
         }
@@ -2213,7 +2213,7 @@ pub mod v1x {
             match self {
                 TaskRequest::PackBackup(req) => Self::run_create_pack_backup(br_mgr, req).await,
                 TaskRequest::RestorePacked(req) => Self::run_restore_packed(br_mgr, req).await,
-                TaskRequest::RestoreCommittedLog(req) => {
+                TaskRequest::RestoreRaftGroupBackup(req) => {
                     raft_group_backup::run_restore(br_mgr, req).await
                 }
                 TaskRequest::CopyPacked(req) => Self::run_copy_packed(br_mgr, req).await,
@@ -2509,7 +2509,7 @@ pub mod v1x {
     }
 
     #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-    pub struct CreateRestoreCommittedLogRequest {
+    pub struct CreateRestoreRaftGroupBackupRequest {
         #[serde(with = "serde_with::rust::display_fromstr")]
         id: u64,
         #[serde(with = "serde_with::rust::display_fromstr")]
@@ -2588,7 +2588,7 @@ pub mod v1x {
     }
 
     #[derive(Serialize, Debug, Deserialize)]
-    pub struct RestoredCommittedLogView {
+    pub struct RestoredRaftGroupBackupView {
         pub source_keyspace_id: u32,
         pub target_cluster_id: u64,
         pub target_keyspace_id: u32,
@@ -2849,7 +2849,7 @@ pub mod v1x {
             self.cx.with_task(self.id, |task| {
                 task.with_mut_state(|s| {
                     s.running_info(
-                        format!("{:?}", RestoreStep::ReplayCommittedLog),
+                        format!("{:?}", RestoreStep::ReplayRaftGroupBackup),
                         json!({ "total": total, "finished": 0 }),
                     )
                 })
@@ -3015,14 +3015,14 @@ pub mod v1x {
                     _ => method_not_allowed(&ctx),
                 }
             }
-            [.., "task", "restore_committed_log", id] => {
+            [.., "task", "restore_raft_group_backup", id] => {
                 ctx.request_params.insert("id".to_string(), id.to_string());
                 match method {
                     Method::PUT => {
-                        let res = raft_group_backup::handle_restore_committed_log(ctx)
+                        let res = raft_group_backup::handle_restore(ctx)
                             .await
                             .json_with_status(StatusCode::CREATED);
-                        (res, "x_restore_committed_log_backup")
+                        (res, "x_restore_raft_group_backup")
                     }
                     _ => method_not_allowed(&ctx),
                 }
@@ -3095,26 +3095,26 @@ pub mod v1x {
                 ),
                 _ => method_not_allowed(&ctx),
             },
-            [.., "cluster", "committed_log_backup"] => match method {
+            [.., "cluster", "raft_group_backup"] => match method {
                 Method::POST => (
-                    raft_group_backup::handle_create_committed_log_backup(ctx)
+                    raft_group_backup::handle_create_backup(ctx)
                         .await
                         .json_with_status(StatusCode::OK),
-                    "x_create_committed_log_backup",
+                    "x_create_raft_group_backup",
                 ),
                 _ => method_not_allowed(&ctx),
             },
             [
                 ..,
                 "cluster",
-                "committed_log_export",
+                "raft_group_backup_export",
                 action @ ("enable" | "disable"),
             ] => match method {
                 Method::POST => (
-                    raft_group_backup::handle_set_committed_log_export(ctx, *action == "enable")
+                    raft_group_backup::handle_set_export_enabled(ctx, *action == "enable")
                         .await
                         .json_with_status(StatusCode::OK),
-                    "x_set_committed_log_export",
+                    "x_set_raft_group_backup_export",
                 ),
                 _ => method_not_allowed(&ctx),
             },
@@ -3543,7 +3543,7 @@ pub mod v1x {
     }
 
     #[derive(Deserialize)]
-    struct CreateCommittedLogBackupRequest {
+    struct CreateRaftGroupBackupRequest {
         #[serde(with = "serde_with::rust::display_fromstr")]
         keyspace_id: u32,
     }
@@ -3757,19 +3757,20 @@ pub mod v1x {
                 )
             );
 
-            let restore_committed_log_req: CreateRestoreCommittedLogRequest = parse_query(
+            let restore_raft_group_backup_req: CreateRestoreRaftGroupBackupRequest = parse_query(
                 "id=44&cluster_id=9527&source_keyspace_id=42\
                 &backup_name=20260828.meta&keyspace=ks-restore",
             )?;
-            assert_eq!(restore_committed_log_req.id, 44);
-            assert_eq!(restore_committed_log_req.cluster_id, 9527);
-            assert_eq!(restore_committed_log_req.source_keyspace_id, 42);
-            assert_eq!(restore_committed_log_req.backup_name, "20260828.meta");
-            assert_eq!(restore_committed_log_req.keyspace, "ks-restore");
-            let request =
-                serde_json::to_value(TaskRequest::RestoreCommittedLog(restore_committed_log_req))
-                    .unwrap();
-            assert_eq!(request["type"], "RestoreCommittedLog");
+            assert_eq!(restore_raft_group_backup_req.id, 44);
+            assert_eq!(restore_raft_group_backup_req.cluster_id, 9527);
+            assert_eq!(restore_raft_group_backup_req.source_keyspace_id, 42);
+            assert_eq!(restore_raft_group_backup_req.backup_name, "20260828.meta");
+            assert_eq!(restore_raft_group_backup_req.keyspace, "ks-restore");
+            let request = serde_json::to_value(TaskRequest::RestoreRaftGroupBackup(
+                restore_raft_group_backup_req,
+            ))
+            .unwrap();
+            assert_eq!(request["type"], "RestoreRaftGroupBackup");
             assert_eq!(request["source_keyspace_id"], "42");
             assert_eq!(request["backup_name"], "20260828.meta");
 
@@ -3790,14 +3791,14 @@ pub mod v1x {
         fn test_restore_segment_progress_uses_v1x_running_info() {
             let mut state = TaskState::Pending;
             state.running_info(
-                format!("{:?}", RestoreStep::ReplayCommittedLog),
+                format!("{:?}", RestoreStep::ReplayRaftGroupBackup),
                 json!({ "total": 120, "finished": 35 }),
             );
             state.finish_replay_segment();
 
             let state = serde_json::to_value(state).unwrap();
             assert_eq!(state["state"], "Running");
-            assert_eq!(state["step"], "ReplayCommittedLog");
+            assert_eq!(state["step"], "ReplayRaftGroupBackup");
             assert_eq!(
                 state["info"],
                 json!({
@@ -4064,7 +4065,7 @@ pub mod test_utils {
 
     use crate::native_br::{
         BackupItem, JSON_TIME_FORMAT, ListBackupResponse, RestoreProgressResponse,
-        v1x::{CreateCommittedLogBackupResponse, CreateLightweightBackupResponse, FlushResult},
+        v1x::{CreateLightweightBackupResponse, CreateRaftGroupBackupResponse, FlushResult},
     };
 
     #[derive(Default, Serialize, Deserialize, Debug)]
@@ -4257,7 +4258,7 @@ pub mod test_utils {
             ))
         }
 
-        pub async fn restore_committed_log_backup(
+        pub async fn restore_raft_group_backup(
             &self,
             id: u64,
             backup_name: &str,
@@ -4273,7 +4274,7 @@ pub mod test_utils {
             Ok(box_try!(
                 self.inner
                     .put(
-                        format!("api/v1/x/task/restore_committed_log/{id}?{query}"),
+                        format!("api/v1/x/task/restore_raft_group_backup/{id}?{query}"),
                         &DummyRequest {}
                     )
                     .await
@@ -4480,23 +4481,23 @@ pub mod test_utils {
 
         /// Changes export control for every Region in the keyspace and waits
         /// for apply. Returns the successfully requested Region IDs.
-        pub fn set_committed_log_export_enabled(
+        pub fn set_raft_group_backup_export_enabled(
             &self,
             keyspace_id: u32,
             enabled: bool,
         ) -> HttpResult<Vec<u64>> {
             futures::executor::block_on(async {
                 Ok(box_try!(self.inner.post(
-                    format!("api/v1/x/cluster/committed_log_export/{}?keyspace_id={keyspace_id}", if enabled { "enable" } else { "disable" }),
+                    format!("api/v1/x/cluster/raft_group_backup_export/{}?keyspace_id={keyspace_id}", if enabled { "enable" } else { "disable" }),
                     &DummyRequest {},
                 ).await))
             })
         }
 
-        pub fn create_committed_log_backup(
+        pub fn create_raft_group_backup(
             &self,
             keyspace_id: u32,
-        ) -> HttpResult<CreateCommittedLogBackupResponse> {
+        ) -> HttpResult<CreateRaftGroupBackupResponse> {
             let query = url::form_urlencoded::Serializer::new(String::new())
                 .append_pair("keyspace_id", &keyspace_id.to_string())
                 .finish();
@@ -4504,7 +4505,7 @@ pub mod test_utils {
                 Ok(box_try!(
                     self.inner
                         .post(
-                            format!("api/v1/x/cluster/committed_log_backup?{query}"),
+                            format!("api/v1/x/cluster/raft_group_backup?{query}"),
                             &DummyRequest {}
                         )
                         .await
@@ -4539,11 +4540,8 @@ mod tests {
     use crate::native_br::RestoreState::{Init, Running, Succeed};
 
     #[test]
-    fn test_periodic_backup_config() {
-        assert_eq!(
-            NativeBrConfig::default().backup_committed_log_interval,
-            None
-        );
+    fn test_periodic_raft_group_backup_config() {
+        assert_eq!(NativeBrConfig::default().raft_group_backup_interval, None);
         let config = NativeBrConfig {
             backup_interval: ReadableDuration::secs(10),
             ..Default::default()
@@ -4555,26 +4553,28 @@ mod tests {
             }
         );
 
-        let config = NativeBrConfig {
-            backup_committed_log_keyspace_id: Some(42),
-            backup_committed_log_interval: Some(ReadableDuration::secs(20)),
-            ..config
-        };
+        let config: NativeBrConfig = toml::from_str(
+            r#"
+            raft-group-backup-keyspace-id = 42
+            raft-group-backup-interval = "20s"
+            "#,
+        )
+        .unwrap();
         assert_eq!(
             config.periodic_backup(),
-            PeriodicBackup::CommittedLog {
+            PeriodicBackup::RaftGroup {
                 keyspace_id: 42,
                 interval: Duration::from_secs(20)
             }
         );
 
         let config = NativeBrConfig {
-            backup_committed_log_interval: None,
+            raft_group_backup_interval: None,
             ..config
         };
         assert_eq!(
             config.periodic_backup(),
-            PeriodicBackup::CommittedLog {
+            PeriodicBackup::RaftGroup {
                 keyspace_id: 42,
                 interval: Duration::ZERO
             }

@@ -10,7 +10,7 @@ use crate::{
     store::{Callback, CasualMessage, StoreMsg, peer_storage::load_last_peer_state},
 };
 
-/// One Region and range version requested by a committed-log backup
+/// One Region and range version requested by a raft-group backup
 /// coordinator.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BackupRegion {
@@ -37,7 +37,7 @@ impl BackupRegion {
     }
 }
 
-/// Request for the durable committed-log positions of specific Regions.
+/// Request for the durable raft-group backup positions of specific Regions.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct BackupRequest {
     /// PD cluster ID expected by the Store.
@@ -46,12 +46,12 @@ pub struct BackupRequest {
     pub regions: Vec<BackupRegion>,
 }
 
-/// Request to change committed-log export for specific Regions.
+/// Request to change raft-group backup export for specific Regions.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ControlRequest {
     /// PD cluster ID expected by the Store.
     pub cluster_id: u64,
-    /// Regions whose committed-log export mode must change.
+    /// Regions whose raft-group backup export mode must change.
     pub regions: Vec<BackupRegion>,
 }
 
@@ -90,7 +90,7 @@ pub(super) fn matching_peer(
 
 /// Requests export on each local Peer. Scheduling and result collection belong
 /// to rfstore; the export worker has no backup request state.
-pub async fn collect_committed_log_export_states(
+pub async fn collect_export_states(
     router: RaftRouter,
     requested_regions: Vec<BackupRegion>,
 ) -> Result<BackupResults> {
@@ -102,7 +102,7 @@ pub async fn collect_committed_log_export_states(
                 let (callback, future) = paired_future_callback();
                 router.send_casual_msg(
                     region_id,
-                    CasualMessage::ExportCommittedLogs {
+                    CasualMessage::ExportRaftGroupBackup {
                         requested,
                         callback,
                     },

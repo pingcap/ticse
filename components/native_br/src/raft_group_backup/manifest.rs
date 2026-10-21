@@ -1,7 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-//! Committed-log backup manifests and their Region identities.
+//! Raft-group backup manifests and their Region identities.
 
 use std::collections::HashSet;
 
@@ -13,7 +13,7 @@ use protobuf::Message;
 use rfenginepb::{RaftGroupBackupMeta, RegionExport};
 use slog_global::info;
 
-use super::COMMITTED_LOG_BACKUP_DIR;
+use super::BACKUP_DIR;
 use crate::{
     backup::{IncrementalBackupFile, backup_file_full_path_in},
     error::{RaftGroupBackupError, Result},
@@ -27,8 +27,8 @@ pub(crate) fn backup_name(backup_ts: u64, keyspace_id: u32) -> String {
     format!("{name}_{keyspace_id:016X}.meta")
 }
 
-fn committed_log_backup_file_full_path(prefix: String, name: String) -> String {
-    backup_file_full_path_in(prefix, COMMITTED_LOG_BACKUP_DIR, name, None)
+fn backup_file_full_path(prefix: String, name: String) -> String {
+    backup_file_full_path_in(prefix, BACKUP_DIR, name, None)
 }
 
 /// Matches the archived identity and range against current Region metadata.
@@ -94,13 +94,13 @@ fn select_region_tree(
     None
 }
 
-/// Builds a self-contained committed-log backup meta from the durable
+/// Builds a self-contained raft-group backup meta from the durable
 /// candidates returned by store backup RPCs.
 ///
 /// The selected regions form one exact, gap-free path across the keyspace. A
 /// transiently incomplete split or merge therefore fails the build and can be
 /// retried without publishing partial metadata.
-pub(crate) fn build_committed_log_backup_meta(
+pub(crate) fn build_backup_meta(
     candidates: Vec<RegionExport>,
     cluster_id: u64,
     backup_ts: u64,
@@ -123,15 +123,15 @@ pub(crate) fn build_committed_log_backup_meta(
     Ok(meta)
 }
 
-/// Builds and publishes one self-contained committed-log backup meta.
-pub(crate) async fn publish_committed_log_backup_meta(
+/// Builds and publishes one self-contained raft-group backup meta.
+pub(crate) async fn publish_backup_meta(
     dfs: &dyn Dfs,
     cluster_id: u64,
     backup_ts: u64,
     candidates: Vec<RegionExport>,
     keyspace_id: u32,
 ) -> Result<String> {
-    let meta = build_committed_log_backup_meta(candidates, cluster_id, backup_ts, keyspace_id)?;
+    let meta = build_backup_meta(candidates, cluster_id, backup_ts, keyspace_id)?;
     let first_region = &meta.regions[0];
     let first_state = first_region.get_state();
     let mut min_exported_index = first_state.exported_index;
@@ -141,12 +141,11 @@ pub(crate) async fn publish_committed_log_backup_meta(
         min_exported_index = min_exported_index.min(state.exported_index);
         max_exported_index = max_exported_index.max(state.exported_index);
     }
-    let key =
-        committed_log_backup_file_full_path(dfs.get_prefix(), backup_name(backup_ts, keyspace_id));
+    let key = backup_file_full_path(dfs.get_prefix(), backup_name(backup_ts, keyspace_id));
     let data = Bytes::from(meta.write_to_bytes().unwrap());
     let manifest_size = data.len();
     dfs.put_object(key.clone(), data, key.clone()).await?;
-    info!("published committed-log backup meta";
+    info!("published raft-group backup meta";
         "path" => &key,
         "keyspace_id" => keyspace_id,
         "backup_ts" => backup_ts,
@@ -157,22 +156,19 @@ pub(crate) async fn publish_committed_log_backup_meta(
     Ok(key)
 }
 
-/// Loads one self-contained committed-log backup meta.
-pub fn load_committed_log_backup_meta(
-    dfs: &dyn Dfs,
-    backup_name: &str,
-) -> Result<RaftGroupBackupMeta> {
-    let key = committed_log_backup_file_full_path(dfs.get_prefix(), backup_name.to_owned());
+/// Loads one self-contained raft-group backup meta.
+pub fn load_backup_meta(dfs: &dyn Dfs, backup_name: &str) -> Result<RaftGroupBackupMeta> {
+    let key = backup_file_full_path(dfs.get_prefix(), backup_name.to_owned());
     let data = dfs.get_runtime().block_on(dfs.get_object(
         key.clone(),
         key,
         GetObjectOptions::default(),
     ))?;
-    decode_committed_log_backup_meta(&data)
+    decode_backup_meta(&data)
 }
 
 /// Decodes the manifest shared by restore and storage inventory.
-pub(super) fn decode_committed_log_backup_meta(data: &[u8]) -> Result<RaftGroupBackupMeta> {
+pub(super) fn decode_backup_meta(data: &[u8]) -> Result<RaftGroupBackupMeta> {
     let mut meta = RaftGroupBackupMeta::new();
     meta.merge_from_bytes(data)
         .map_err(|source| RaftGroupBackupError::Decode {

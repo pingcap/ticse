@@ -44,10 +44,9 @@ use tokio::runtime::Runtime;
 use txn_types::Key;
 
 use crate::{
-    BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, BROKEN_BACKUP_COUNTER,
-    COMMITTED_LOG_BACKUP_COUNTER, COMMITTED_LOG_RESTORE_COUNTER, ON_DEMAND_BACKUP_COUNTER,
-    ONLINE_SNAPSHOT_RESTORE_COUNTER, RESTORE_COUNTER, RESTORE_TOLERATED_ERR_COUNTER,
-    create_new_keyspace, remaining_timeout,
+    BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, BROKEN_BACKUP_COUNTER, ON_DEMAND_BACKUP_COUNTER,
+    ONLINE_SNAPSHOT_RESTORE_COUNTER, RAFT_GROUP_BACKUP_COUNTER, RAFT_GROUP_BACKUP_RESTORE_COUNTER,
+    RESTORE_COUNTER, RESTORE_TOLERATED_ERR_COUNTER, create_new_keyspace, remaining_timeout,
 };
 
 const FETCH_WAL_TIMEOUT: ReadableDuration = ReadableDuration::secs(30);
@@ -59,15 +58,15 @@ const DFS_WORKER_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const ON_DEMAND_BACKUP_RETRY_TIMES: usize = 2;
 const ONLINE_SNAPSHOT_CAPTURE_STEP: &str = "capture online snapshot";
 const ONLINE_SNAPSHOT_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(100);
-const MIN_COMMITTED_LOG_BACKUPS: usize = 2;
-const MAX_COMMITTED_LOG_BACKUPS: usize = 5;
-const COMMITTED_LOG_BACKUP_TIMEOUT: Duration = Duration::from_secs(90);
-const COMMITTED_LOG_BACKUP_INTERVAL: Duration = Duration::from_secs(2);
-const COMMITTED_LOG_BACKUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const MIN_RAFT_GROUP_BACKUPS: usize = 2;
+const MAX_RAFT_GROUP_BACKUPS: usize = 5;
+const RAFT_GROUP_BACKUP_TIMEOUT: Duration = Duration::from_secs(90);
+const RAFT_GROUP_BACKUP_INTERVAL: Duration = Duration::from_secs(2);
+const RAFT_GROUP_BACKUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 static ONLINE_SNAPSHOT_RESTORE_TASK_ID: AtomicU64 = AtomicU64::new(1);
 
-async fn list_committed_log_backup_names(dfs: &dyn Dfs) -> dfs::Result<HashSet<String>> {
-    let prefix = "committed_log_backup/";
+async fn list_raft_group_backup_names(dfs: &dyn Dfs) -> dfs::Result<HashSet<String>> {
+    let prefix = "raft_group_backup/";
     let mut start_after = String::new();
     let mut names = HashSet::new();
     loop {
@@ -87,7 +86,7 @@ async fn list_committed_log_backup_names(dfs: &dyn Dfs) -> dfs::Result<HashSet<S
     Ok(names)
 }
 
-pub(crate) fn create_periodic_committed_log_backups(
+pub(crate) fn create_periodic_raft_group_backups(
     runtime: &Runtime,
     backup_config: BackupConfig,
     pd_client: Arc<dyn PdClient>,
@@ -102,16 +101,16 @@ pub(crate) fn create_periodic_committed_log_backups(
         .map(Key::into_encoded)
         .unwrap_or_default();
     let existing = loop {
-        match runtime.block_on(list_committed_log_backup_names(dfs)) {
+        match runtime.block_on(list_raft_group_backup_names(dfs)) {
             Ok(names) => break names,
             Err(err) => {
                 assert!(
                     start.saturating_elapsed() < timeout,
-                    "failed to list existing committed-log backups within {:?}: {:?}",
+                    "failed to list existing raft-group backups within {:?}: {:?}",
                     timeout,
                     err,
                 );
-                sleep(COMMITTED_LOG_BACKUP_POLL_INTERVAL);
+                sleep(RAFT_GROUP_BACKUP_POLL_INTERVAL);
             }
         }
     };
@@ -130,12 +129,12 @@ pub(crate) fn create_periodic_committed_log_backups(
                     || message.contains("raft: proposal dropped"))
                     && start.saturating_elapsed() < timeout =>
             {
-                warn!("retry committed-log export enable after transient Raft failure";
+                warn!("retry raft-group backup export enable after transient Raft failure";
                     "keyspace_id" => keyspace_id, "error" => message);
-                sleep(COMMITTED_LOG_BACKUP_POLL_INTERVAL);
+                sleep(RAFT_GROUP_BACKUP_POLL_INTERVAL);
             }
             Err(err) => panic!(
-                "failed to enable committed-log export for keyspace {} within {:?}: {:?}",
+                "failed to enable raft-group backup export for keyspace {} within {:?}: {:?}",
                 keyspace_id, timeout, err,
             ),
         }
@@ -143,20 +142,20 @@ pub(crate) fn create_periodic_committed_log_backups(
     let mut backup_worker = backup_worker::BackupWorker::new_with_periodic_backup(
         backup_config,
         pd_client,
-        backup_worker::PeriodicBackup::CommittedLog {
+        backup_worker::PeriodicBackup::RaftGroup {
             keyspace_id,
-            interval: COMMITTED_LOG_BACKUP_INTERVAL,
+            interval: RAFT_GROUP_BACKUP_INTERVAL,
         },
         Duration::from_secs(1),
     );
     let mut backups = HashMap::new();
     loop {
-        if let Ok(names) = runtime.block_on(list_committed_log_backup_names(dfs)) {
+        if let Ok(names) = runtime.block_on(list_raft_group_backup_names(dfs)) {
             for name in names.difference(&existing) {
                 if backups.contains_key(name) {
                     continue;
                 }
-                if let Ok(meta) = raft_group_backup::load_committed_log_backup_meta(dfs, name) {
+                if let Ok(meta) = raft_group_backup::load_backup_meta(dfs, name) {
                     // Other workloads publish backups into the same directory.
                     if meta
                         .regions
@@ -183,18 +182,18 @@ pub(crate) fn create_periodic_committed_log_backups(
         if start.saturating_elapsed() >= timeout {
             backup_worker.stop();
             panic!(
-                "periodic committed-log backup for keyspace {} produced {} manifests within {:?}, expected at least {}",
+                "periodic raft-group backup for keyspace {} produced {} manifests within {:?}, expected at least {}",
                 keyspace_id,
                 backups.len(),
                 timeout,
                 min_backup_count,
             );
         }
-        sleep(COMMITTED_LOG_BACKUP_POLL_INTERVAL);
+        sleep(RAFT_GROUP_BACKUP_POLL_INTERVAL);
     }
 }
 
-pub(crate) fn spawn_committed_log_restore(
+pub(crate) fn spawn_raft_group_backup_restore(
     pd_client: Arc<TestPdClient>,
     mut client: ClusterKeyspaceClient,
     br_client: NativeBrSvcClient,
@@ -208,7 +207,7 @@ pub(crate) fn spawn_committed_log_restore(
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
-            .thread_name("committed-log-restore")
+            .thread_name("raft-group-backup-restore")
             .build()
             .unwrap();
         let _runtime_guard = runtime.enter();
@@ -259,7 +258,7 @@ pub(crate) fn spawn_committed_log_restore(
             if source_records == 0 {
                 continue;
             }
-            info!("committed-log restore workload start"; "keyspace_id" => keyspace_id);
+            info!("raft-group backup restore workload start"; "keyspace_id" => keyspace_id);
             let source_key_bytes = source_ref_store
                 .iter()
                 .filter(|(_, value)| value.is_some())
@@ -271,41 +270,38 @@ pub(crate) fn spawn_committed_log_restore(
                 .map(Vec::len)
                 .sum::<usize>();
 
-            let min_backup_count =
-                rng.gen_range(MIN_COMMITTED_LOG_BACKUPS..=MAX_COMMITTED_LOG_BACKUPS);
+            let min_backup_count = rng.gen_range(MIN_RAFT_GROUP_BACKUPS..=MAX_RAFT_GROUP_BACKUPS);
             // Exercise control changes while topology changes and restarts continue.
             // The keyspace lock keeps other backup callers out of the stopped window.
-            if crate::env_switch_opt("COMMITTED_LOG_EXPORT_TOGGLE", 0) {
+            if crate::env_switch_opt("RAFT_GROUP_BACKUP_EXPORT_TOGGLE", 0) {
                 for enabled in [true, false, true] {
                     sleep(Duration::from_millis(rng.gen_range(0..=500)));
                     let region_ids = br_client
-                        .set_committed_log_export_enabled(keyspace_id, enabled)
+                        .set_raft_group_backup_export_enabled(keyspace_id, enabled)
                         .unwrap();
                     assert!(!region_ids.is_empty());
-                    info!("random committed-log export control applied";
+                    info!("random raft-group backup export control applied";
                         "keyspace_id" => keyspace_id, "enabled" => enabled,
                         "region_ids" => ?region_ids);
                     if !enabled {
-                        let err = br_client
-                            .create_committed_log_backup(keyspace_id)
-                            .unwrap_err();
+                        let err = br_client.create_raft_group_backup(keyspace_id).unwrap_err();
                         assert!(err.to_string().contains("409 Conflict"), "{:?}", err);
                         assert!(err.to_string().contains("Stopped"), "{:?}", err);
-                        info!("random stopped committed-log backup rejected";
+                        info!("random stopped raft-group backup rejected";
                             "keyspace_id" => keyspace_id, "error" => ?err);
                     }
                 }
             }
-            let backups = create_periodic_committed_log_backups(
+            let backups = create_periodic_raft_group_backups(
                 &runtime,
                 backup_config.clone(),
                 pd_client.clone(),
                 dfs.as_ref(),
                 keyspace_id,
                 min_backup_count,
-                COMMITTED_LOG_BACKUP_TIMEOUT,
+                RAFT_GROUP_BACKUP_TIMEOUT,
             );
-            COMMITTED_LOG_BACKUP_COUNTER.fetch_add(backups.len(), Ordering::Relaxed);
+            RAFT_GROUP_BACKUP_COUNTER.fetch_add(backups.len(), Ordering::Relaxed);
             let (backup_name, last_backup) = backups.last().unwrap();
             let backup_name = backup_name.clone();
             let mut expected = keyspace_manager.backup_keyspace(keyspace_id, last_backup.backup_ts);
@@ -322,7 +318,7 @@ pub(crate) fn spawn_committed_log_restore(
             let _target_lock_guard = target_lock_guard.unwrap();
             assert_ne!(target_keyspace_id, keyspace_id);
 
-            let restored = raft_group_backup::restore_keyspace_from_committed_log(
+            let restored = raft_group_backup::restore_keyspace(
                 keyspace_id,
                 target_keyspace_id,
                 &backup_name,
@@ -342,7 +338,8 @@ pub(crate) fn spawn_committed_log_restore(
             assert_eq!(restored.keyspace_id, keyspace_id);
             assert_eq!(restored.target_keyspace_id, target_keyspace_id);
 
-            let tag = format!("committed-log[{keyspace_id}->{target_keyspace_id}][{backup_name}]");
+            let tag =
+                format!("raft-group backup[{keyspace_id}->{target_keyspace_id}][{backup_name}]");
             keyspace_manager.restore_keyspace(&tag, expected, target_keyspace_id);
             // TiDB skips dropped ranges; scanning them causes false positives.
             let verify_res = try_wait_result(
@@ -370,9 +367,9 @@ pub(crate) fn spawn_committed_log_restore(
             assert_eq!(verified_records, source_records);
             restored_keyspaces.insert(keyspace_id);
             restored_keyspaces.insert(target_keyspace_id);
-            COMMITTED_LOG_RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            RAFT_GROUP_BACKUP_RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);
             info!(
-                "committed-log restore success";
+                "raft-group backup restore success";
                 "source_keyspace" => keyspace_id,
                 "target_keyspace" => target_keyspace_id,
                 "backup_count" => backups.len(),
@@ -385,7 +382,7 @@ pub(crate) fn spawn_committed_log_restore(
         }
 
         info!(
-            "committed-log restore thread exit";
+            "raft-group backup restore thread exit";
             "restored_keyspaces" => ?restored_keyspaces,
         );
     })
@@ -946,17 +943,17 @@ pub(crate) fn check_br(online_snapshot_restore_ratio: f64) {
     }
 }
 
-pub(crate) fn check_committed_log_restore() {
-    let backup_count = COMMITTED_LOG_BACKUP_COUNTER.load(Ordering::SeqCst);
-    let restore_count = COMMITTED_LOG_RESTORE_COUNTER.load(Ordering::SeqCst);
+pub(crate) fn check_raft_group_backup_restore() {
+    let backup_count = RAFT_GROUP_BACKUP_COUNTER.load(Ordering::SeqCst);
+    let restore_count = RAFT_GROUP_BACKUP_RESTORE_COUNTER.load(Ordering::SeqCst);
     assert!(
         restore_count > 1,
-        "committed-log restore count too small: {}",
+        "raft-group backup restore count too small: {}",
         restore_count
     );
     assert!(
-        backup_count >= restore_count * MIN_COMMITTED_LOG_BACKUPS,
-        "committed-log backup count {} is too small for {} restores",
+        backup_count >= restore_count * MIN_RAFT_GROUP_BACKUPS,
+        "raft-group backup count {} is too small for {} restores",
         backup_count,
         restore_count
     );

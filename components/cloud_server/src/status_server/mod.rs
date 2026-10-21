@@ -3443,7 +3443,7 @@ impl StatusServer {
         ))
     }
 
-    async fn backup_committed_log(
+    async fn create_raft_group_backup(
         req: Request<Body>,
         ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
@@ -3458,11 +3458,7 @@ impl StatusServer {
                 Err(response) => return Ok(response),
             };
         Ok(
-            match exporting::collect_committed_log_export_states(
-                ctx.router.clone(),
-                backup_request.regions,
-            )
-            .await
+            match exporting::collect_export_states(ctx.router.clone(), backup_request.regions).await
             {
                 Ok(results) => {
                     let mut response = RaftGroupBackupResponse::new();
@@ -3479,14 +3475,14 @@ impl StatusServer {
                         });
                         response.results.push(region_result);
                     }
-                    info!("{}: committed-log backup finished", store_id;
+                    info!("{}: raft-group backup finished", store_id;
                     "region_count" => response.results.len());
                     Response::builder()
                         .body(Body::from(response.write_to_bytes().unwrap()))
                         .unwrap()
                 }
                 Err(err) => {
-                    error!("{}: committed-log backup failed {:?}", store_id, &err);
+                    error!("{}: raft-group backup failed {:?}", store_id, &err);
                     make_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("Internal Server Error {err}"),
@@ -3496,7 +3492,7 @@ impl StatusServer {
         )
     }
 
-    async fn set_committed_log_export(
+    async fn set_raft_group_backup_export_enabled(
         req: Request<Body>,
         ctx: StatusContext,
         enabled: bool,
@@ -4680,14 +4676,14 @@ impl StatusServer {
                             (Method::POST, path) if path.starts_with("/rfengine/backup") => {
                                 Self::backup_rfengine(req, ctx).await
                             }
-                            (Method::POST, "/committed-log/backup") => {
-                                Self::backup_committed_log(req, ctx).await
+                            (Method::POST, "/raft-group-backup/backup") => {
+                                Self::create_raft_group_backup(req, ctx).await
                             }
-                            (Method::POST, "/committed-log/enable") => {
-                                Self::set_committed_log_export(req, ctx, true).await
+                            (Method::POST, "/raft-group-backup/enable") => {
+                                Self::set_raft_group_backup_export_enabled(req, ctx, true).await
                             }
-                            (Method::POST, "/committed-log/disable") => {
-                                Self::set_committed_log_export(req, ctx, false).await
+                            (Method::POST, "/raft-group-backup/disable") => {
+                                Self::set_raft_group_backup_export_enabled(req, ctx, false).await
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/track_wal_progress") => {
                                 Self::rfengine_track_wal_progress(req, &ctx.rfengine).await

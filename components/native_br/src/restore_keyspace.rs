@@ -224,7 +224,7 @@ pub enum RestoreStep {
     CaptureOnlineSnapshot,
     RemoveTiFlashReplicas,
     LoadBackupMeta,
-    ReplayCommittedLog,
+    ReplayRaftGroupBackup,
     ExtractBackupShards,
     ResolveLocks,
     FlushShards,
@@ -240,7 +240,8 @@ pub enum RestoreStep {
 pub trait ReportRestoreStepTrait: Send + Sync {
     fn report_step(&self, step: RestoreStep);
 
-    /// Initializes committed-log replay progress before reading any segments.
+    /// Initializes raft-group backup replay progress before reading any
+    /// segments.
     fn start_replay_segments(&self, _total: u64) {}
 
     /// Records one segment when its last trace reference is released.
@@ -2384,7 +2385,7 @@ pub fn resolve_master_key(
     ))
 }
 
-/// Builds the temporary engine configuration for committed-log replay.
+/// Builds the temporary engine configuration for raft-group backup replay.
 /// The path belongs to one engine instance.
 /// Initialization also persists the configuration and sets process-wide panic
 /// and memory settings through `TikvServer::init_config`.

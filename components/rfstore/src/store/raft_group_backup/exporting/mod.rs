@@ -10,8 +10,8 @@ pub(crate) mod worker;
 
 pub use control::{Control, EXPORT_CONTROL_KEY, Mode, prepare_export_control};
 pub use requests::{
-    BackupRegion, BackupRequest, BackupResults, ControlRequest,
-    collect_committed_log_export_states, set_export_enabled,
+    BackupRegion, BackupRequest, BackupResults, ControlRequest, collect_export_states,
+    set_export_enabled,
 };
 pub use state::{Batch, Published, load_ready_export_state, new_initial_snapshot};
 pub(crate) use state::{
