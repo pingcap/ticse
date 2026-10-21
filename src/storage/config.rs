@@ -1372,7 +1372,7 @@ mod tests {
         config.dynamic_ceiling.initial_store_admission_cost_per_sec = 209715200;
         config
             .dynamic_ceiling
-            .guarantee_eligible_command_cost_threshold = 500_000;
+            .guarantee_eligible_command_cost_threshold = 1_100_000;
         assert!(config.validate().is_err());
         config
             .dynamic_ceiling
