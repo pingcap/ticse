@@ -231,9 +231,9 @@ sysinfo = { git = "https://github.com/tikv/sysinfo", branch = "0.26-fix-cpu" }
 lindera = { git = "https://github.com/breezewish/lindera", branch = "v0.43.1-tokio-1.24" }
 tantivy = { git = "https://github.com/pingcap/tantivy.git", branch = "cse-0.22.1" }
 
-# Build-only diagnostic recorder; Raft and KV still share one environment.
-grpcio = { git = "https://github.com/hujiatao0/grpc-rs.git", rev = "9f6a53cd123a9224c46d2a82cd0db6b62a1beddb" }
-grpcio-sys = { git = "https://github.com/hujiatao0/grpc-rs.git", rev = "9f6a53cd123a9224c46d2a82cd0db6b62a1beddb" }
+# Diagnostic recorder includes the optional Raft method-routing APIs from grpc-rs #679.
+grpcio = { git = "https://github.com/hujiatao0/grpc-rs.git", rev = "9abae770971337528bb3379c100330863a19c1c6" }
+grpcio-sys = { git = "https://github.com/hujiatao0/grpc-rs.git", rev = "9abae770971337528bb3379c100330863a19c1c6" }
 # Preserve nom 2.2.1 behavior while fixing future-incompatible macro semicolons.
 nom = { git = "https://github.com/hujiatao0/nom.git", rev = "da678b928780f8e520f7816703f42317e5682286" }
 
