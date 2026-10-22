@@ -120,6 +120,33 @@ impl PeerMsg {
         }
     }
 
+    pub(crate) fn work_kind(&self) -> &'static str {
+        match self {
+            Self::RaftMessage(_) => "raft_message",
+            Self::RaftCommand(_) => "raft_command",
+            Self::GenerateEngineChangeSet(cs, _) => {
+                match super::peer_worker_metrics::change_set_kind(cs) {
+                    "flush" => "generate_flush",
+                    "compaction" => "generate_compaction",
+                    _ => "generate_other",
+                }
+            }
+            Self::PrepareChangeSetResult(Ok(cs), _) => {
+                match super::peer_worker_metrics::change_set_kind(cs) {
+                    "flush" => "prepared_flush",
+                    "compaction" => "prepared_compaction",
+                    _ => "prepared_other",
+                }
+            }
+            Self::PrepareChangeSetResult(Err(_), _) => "prepare_error",
+            Self::ApplyResult(_) => "apply_result",
+            Self::Persisted(_) => "persisted",
+            Self::Tick | Self::ColdRegionTick(_) => "tick",
+            Self::RaftlogFetched(_) => "raftlog_fetched",
+            _ => "other",
+        }
+    }
+
     pub(crate) fn type_code(&self) -> u8 {
         match self {
             PeerMsg::RaftMessage(_) => 1,
@@ -314,6 +341,21 @@ pub struct ColdPeerStateSnapshot {
     pub temp_regular_count: usize,
     /// Details for Regular and TempRegular peers.
     pub non_cold_peers: Vec<NonColdPeerState>,
+}
+
+impl StoreMsg {
+    pub(crate) fn work_kind(&self) -> &'static str {
+        match self {
+            Self::GenerateEngineChangeSet(cs, _) | Self::ProposeEngineChangeSet { cs, .. } => {
+                super::peer_worker_metrics::change_set_kind(cs)
+            }
+            Self::ApplyResult { .. } => "apply_result",
+            Self::RaftMessage(_) => "raft_message",
+            Self::Tick => "tick",
+            Self::GetRegionsInRange { .. } | Self::GetRegionById { .. } => "region_query",
+            _ => "other",
+        }
+    }
 }
 
 impl fmt::Debug for StoreMsg {

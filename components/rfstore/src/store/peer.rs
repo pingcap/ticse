@@ -2748,6 +2748,11 @@ impl PreprocessRef<'_> {
     ) -> PreprocessResult {
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         let mut cs = custom_log.get_change_set().unwrap();
+        let _timer = super::peer_worker_metrics::WorkTimer::start(
+            !ctx.cfg.io_worker_metrics_keyspaces.is_empty(),
+            "preprocess_change_set",
+            super::peer_worker_metrics::change_set_kind(&cs),
+        );
         cs.set_sequence(entry.get_index());
         let peer_id = self.peer_id();
         let region_id = self.region_id();

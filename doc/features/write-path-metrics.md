@@ -201,3 +201,32 @@ three types and all 22 duration stages observed, duration histograms alone can
 produce 26,400 series (22 finite buckets, +Inf, sum, count), plus size and event
 series. Series remain for the process lifetime. This change includes correctness
 checks, not production overhead or noisy-neighbor benchmark results.
+
+## Shared Peer Worker diagnostics
+
+A nonempty `raftstore.io-worker-metrics-keyspaces` also enables
+`rfstore_peer_worker_work_duration_seconds{worker,stage,kind,clock}`. This is a
+Store-wide observer of **all** work on the shared main/aux workers, not an
+attribution of CPU to the allowlisted tenants. Labels are bounded; no Region,
+file or tenant identifier is exported. Empty configuration skips clocks and
+metric-handle creation. Observations do not affect admission or scheduling.
+
+`clock` is `wall`, `cpu` (current OS thread CPU), or `gap` (the nonnegative
+wall-minus-CPU duration for the same visit). Loop scopes distinguish store
+messages, auxiliary synchronization, idle receive, batch reception/ticks,
+dispatch, peer inbox processing, transport flush, persistence preparation and
+batch cleanup. `receive_idle` includes the intentional 10 ms receive timeout;
+it is not evidence of a busy worker. Inner scopes distinguish inbox locking,
+individual peer/store message kinds, shared Ready work, apply enqueue and
+flush/compaction change-set preprocessing. Preprocessing starts after the
+existing change-set decode; Ready includes that decode. Change-set generation
+and preparation-result delivery are separately classified from ordinary client
+commands, replication, persisted notifications and apply results.
+
+Scopes are nested: do not sum parent and child CPU/wall totals or add/subtract
+stage quantiles. A gap can include locks, blocking channels and OS descheduling.
+Use matching Linux thread `schedstat` runnable wait and cgroup `cpu.stat`
+throttling evidence to distinguish those causes. A high message count alone
+does not establish expensive flush/compaction completion processing. Compare
+visit counts, CPU/wall tails and sums in the same short window, with shared
+Ready and loop tails, before attributing foreground channel delay.

@@ -21,6 +21,7 @@ bytes = { workspace = true }
 cloud_encryption = { workspace = true }
 collections = { workspace = true }
 concurrency_manager = { workspace = true }
+cpu-time = { workspace = true }
 crc32c = { workspace = true }
 crossbeam = { workspace = true }
 crossbeam-skiplist = { workspace = true }

@@ -38,7 +38,10 @@ use tikv_util::{
     yatp_pool::FuturePool,
 };
 
-use super::*;
+use super::{
+    peer_worker_metrics::{WorkTimer, mark_aux_worker},
+    *,
+};
 use crate::{
     RaftRouter,
     store::metrics::{
@@ -149,7 +152,10 @@ impl PeerInbox {
         if self.msgs.is_empty() {
             return;
         }
+        let enabled = !ctx.cfg.io_worker_metrics_keyspaces.is_empty();
+        let lock_timer = WorkTimer::start(enabled, "inbox_lock", "all");
         let mut peer_fsm = self.peer.peer_fsm.lock().unwrap();
+        drop(lock_timer);
         if peer_fsm.stopped {
             return;
         }
@@ -165,7 +171,9 @@ impl PeerInbox {
         peer_fsm.ticker.tick_flag = 0;
         let handle_ready_start = tikv_util::time::Instant::now_coarse();
         let handle_msgs_duration = handle_ready_start.saturating_duration_since(start);
+        let ready_timer = WorkTimer::start(enabled, "ready", "all");
         peer_fsm.peer.handle_raft_ready(ctx, None);
+        drop(ready_timer);
         if peer_fsm.peer.is_cold() || was_leader != peer_fsm.peer.is_leader() {
             peer_fsm.refresh_cold_state(ctx);
         }
@@ -181,6 +189,7 @@ impl PeerInbox {
         }
         peer_fsm.maybe_report_startup_connected(ctx);
         let handle_ready_duration = handle_ready_start.saturating_elapsed();
+        let apply_timer = WorkTimer::start(enabled, "apply_enqueue", "all");
         if !ctx.apply_msgs.msgs.is_empty() {
             // Update the statistics of applied unpersisted logs.
             let apply_ahead_delta = peer_fsm
@@ -197,6 +206,7 @@ impl PeerInbox {
                 &ctx.raft_metrics,
             );
         }
+        drop(apply_timer);
         // Filter out the elapsed time longer than recorded and replace the minimum one
         // if any.
         let elapsed = start.saturating_elapsed();
@@ -355,7 +365,10 @@ impl RaftWorker {
             let loop_start = Instant::now_coarse();
 
             self.maybe_update_cfg();
+            let enabled = !self.ctx.cfg.io_worker_metrics_keyspaces.is_empty();
+            let timer = WorkTimer::start(enabled, "loop", "store_messages");
             self.handle_store_msg();
+            drop(timer);
             // Using global histograms is OK since this loop is single-threaded.
             // Consider switching to local histograms if parallelized.
             STORE_STORE_MSG_DURATION_HISTOGRAM
@@ -370,20 +383,26 @@ impl RaftWorker {
                 return; // channel closed, exit loop
             }
             // If store msg is empty, we can sync aux_worker after receive latest messages.
+            let timer = WorkTimer::start(enabled, "loop", "aux_wait");
             self.sync_aux_worker();
+            drop(timer);
 
             let send_start = Instant::now_coarse();
+            let timer = WorkTimer::start(enabled, "loop", "dispatch");
             let mut inboxes_vec: Vec<PeerInbox> =
                 inboxes.inboxes.drain().map(|(_, inbox)| inbox).collect();
             self.try_send_aux_task(&mut inboxes_vec);
+            drop(timer);
             STORE_SEND_AUX_TASK_DURATION_HISTOGRAM
                 .observe(duration_to_sec(send_start.saturating_elapsed()));
 
             let process_start = Instant::now_coarse();
+            let timer = WorkTimer::start(enabled, "loop", "peer_inboxes");
             inboxes_vec.into_iter().for_each(|mut inbox| {
                 inbox.process(&mut self.ctx, &self.apply_pool, &mut inbox_peer_stats);
             });
             self.apply_peer_tick_schedule_updates();
+            drop(timer);
             let process_inbox_duration = process_start.saturating_elapsed();
             STORE_PROC_MSGS_DURATION_HISTOGRAM.observe(duration_to_sec(process_inbox_duration));
             if process_inbox_duration > SLOW_LOG_DURATION {
@@ -394,12 +413,18 @@ impl RaftWorker {
                 );
             }
             inbox_peer_stats.fill(InboxPeerStat::default());
+            let timer = WorkTimer::start(enabled, "loop", "transport_flush");
             if self.ctx.global.trans.need_flush() {
                 self.ctx.global.trans.flush();
             }
+            drop(timer);
+            let timer = WorkTimer::start(enabled, "loop", "persist_prepare");
             persist_states(&mut self.ctx, &self.io_sender);
+            drop(timer);
+            let timer = WorkTimer::start(enabled, "loop", "batch_end");
             batch_end(&mut self.ctx, loop_start.saturating_elapsed());
             self.update_active_aux_count();
+            drop(timer);
         }
     }
 
@@ -541,7 +566,10 @@ impl RaftWorker {
 
     fn handle_store_msg(&mut self) {
         while let Ok(msg) = self.store_fsm.receiver.try_recv() {
+            let enabled = !self.ctx.cfg.io_worker_metrics_keyspaces.is_empty();
+            let timer = WorkTimer::start(enabled, "loop", "store_aux_wait");
             self.sync_aux_worker();
+            drop(timer);
             let mut store_handler = StoreMsgHandler::new(&mut self.store_fsm, &mut self.ctx);
             if let Some(apply_region) = store_handler.handle_msg(msg) {
                 if !self.ctx.apply_msgs.msgs.is_empty() {
@@ -569,7 +597,11 @@ impl RaftWorker {
     /// return true means channel is disconnected, return outer loop.
     fn receive_msgs(&mut self, inboxes: &mut Inboxes) -> std::result::Result<(), RecvTimeoutError> {
         self.batch_msg_count = 0;
+        let enabled = !self.ctx.cfg.io_worker_metrics_keyspaces.is_empty();
+        let timer = WorkTimer::start(enabled, "loop", "receive_idle");
         let res = self.receiver.recv_timeout(Duration::from_millis(10));
+        drop(timer);
+        let _timer = WorkTimer::start(enabled, "loop", "receive_batch");
         let receive_time = Instant::now_coarse();
         match res {
             Ok((region_id, msg)) => {
@@ -888,6 +920,7 @@ impl RaftAuxWorker {
     }
 
     fn run(&mut self) {
+        mark_aux_worker();
         let store_id = self.ctx.store_id();
         let mut inbox_peer_stats = vec![InboxPeerStat::default(); PEER_INBOX_STATISTIC_COUNT];
         while let Ok(inboxes) = self.task_rx.recv() {

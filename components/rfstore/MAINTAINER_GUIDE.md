@@ -1293,6 +1293,12 @@ batches do not reset timestamps or duplicate samples. Shared persist latency is
 recorded as each request's experienced delay, not attributed physical IO work.
 See [the metric contract](../../doc/features/write-path-metrics.md).
 
+With IO diagnostic keyspaces configured, `peer_worker_metrics` observes bounded
+main/aux loop, message-kind and Ready wall/CPU scopes without participating in
+scheduling. Scopes nest; their wall-minus-CPU gaps include synchronous blocking
+as well as descheduling. Correlate thread runnable wait/cgroup throttle before
+attributing channel delay to OS scheduling. See the metric contract above.
+
 Key rfstore specific metrics.
 - `tikv_server_is_busy_total{type}` counts busy responses constructed for clients through
   the shared `tikv_util` response-construction metric.

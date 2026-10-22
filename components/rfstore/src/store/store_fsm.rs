@@ -1723,6 +1723,11 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     pub(crate) fn handle_msg(&mut self, msg: StoreMsg) -> Option<u64> {
+        let _timer = super::peer_worker_metrics::WorkTimer::start(
+            !self.ctx.cfg.io_worker_metrics_keyspaces.is_empty(),
+            "store_message",
+            msg.work_kind(),
+        );
         let mut apply_region = None;
         match msg {
             StoreMsg::Tick => self.on_tick(),

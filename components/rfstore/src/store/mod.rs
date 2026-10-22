@@ -16,6 +16,7 @@ pub mod peer;
 pub mod peer_fsm;
 pub mod peer_storage;
 pub mod peer_worker;
+mod peer_worker_metrics;
 pub mod preprocess;
 pub mod read;
 pub mod read_queue;

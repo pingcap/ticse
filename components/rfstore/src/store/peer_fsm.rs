@@ -630,6 +630,11 @@ impl<'a> PeerMsgHandler<'a> {
     #[allow(clippy::vec_box)]
     pub fn handle_msgs(&mut self, msgs: &mut Vec<Box<PeerMsg>>) {
         for m in msgs.drain(..) {
+            let _timer = super::peer_worker_metrics::WorkTimer::start(
+                !self.ctx.cfg.io_worker_metrics_keyspaces.is_empty(),
+                "peer_message",
+                m.work_kind(),
+            );
             match *m {
                 PeerMsg::RaftMessage(msg) => {
                     let msg_type = msg.get_message().get_msg_type();
