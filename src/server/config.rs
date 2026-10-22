@@ -214,6 +214,13 @@ pub struct Config {
     pub grpc_min_message_size_to_compress: usize,
     #[online_config(skip)]
     pub grpc_concurrency: usize,
+    /// Number of gRPC threads dedicated to Raft messages, so that large KV
+    /// requests and responses on the `grpc-concurrency` threads cannot delay
+    /// them. These threads send Raft messages to other stores and serve the
+    /// Raft streams from them, but incoming streams are not balanced across
+    /// them. 0 disables the dedicated threads.
+    #[online_config(skip)]
+    pub raft_grpc_concurrency: usize,
     #[online_config(skip)]
     pub grpc_concurrent_stream: i32,
     #[online_config(skip)]
@@ -358,6 +365,7 @@ impl Default for Config {
             grpc_gzip_compression_level: DEFAULT_GRPC_GZIP_COMPRESSION_LEVEL,
             grpc_min_message_size_to_compress: DEFAULT_GRPC_MIN_MESSAGE_SIZE_TO_COMPRESS,
             grpc_concurrency: *DEFAULT_GRPC_CONCURRENCY,
+            raft_grpc_concurrency: 0,
             grpc_concurrent_stream: DEFAULT_GRPC_CONCURRENT_STREAM,
             grpc_raft_conn_num: *DEFAULT_GRPC_RAFT_CONN_NUM,
             grpc_stream_initial_window_size: ReadableSize(DEFAULT_GRPC_STREAM_INITIAL_WINDOW_SIZE),
