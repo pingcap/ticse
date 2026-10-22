@@ -393,13 +393,39 @@ pub async fn open_inputs(
         warn!("compaction level ids have no input file meta, reading them whole";
             "ids" => ?streamed_metas.ids_without_meta);
     }
-    // Only a Major without blob output reads the blobs back inline, see
-    // `compact_for_cf`; every other compaction keeps an old blob ref a ref.
-    // After `min_blob_size` is raised, a Major with blob output also inlines
-    // the blobs below it, each under `min_blob_size`; those stay uncounted.
-    let blobs_inlined =
-        matches!(&req.compaction_tp, CompactionType::Major(c) if c.bt_config.is_none());
+    // A Major without blob output reads old blobs inline. With blob output,
+    // only a raised threshold can inline old blob values that were stored
+    // under a lower input threshold.
+    let (blobs_inlined, output_blob_min_size) = match &req.compaction_tp {
+        CompactionType::Major(c) => (
+            c.bt_config.is_none(),
+            c.bt_config.as_ref().map(|config| config.min_blob_size),
+        ),
+        _ => (false, None),
+    };
     let mut inputs = StreamedInputs::unmeasured();
+    let bottom_ssts = streamed_metas
+        .sst_levels
+        .iter()
+        .max_by_key(|metas| metas[0].1.level)
+        .map_or(&[][..], Vec::as_slice);
+    let input_blobs_below_output_threshold = if streamed_metas.blob_tables.is_empty() {
+        false
+    } else {
+        // Read blob footers first: their source thresholds determine whether
+        // old blob payloads can join an SST block in this compaction.
+        open_blob_tables(
+            fetcher,
+            segment_size,
+            bottom_ssts,
+            &streamed_metas.blob_tables,
+            output_blob_min_size,
+            opts,
+            &mut inputs,
+        )
+        .await?
+    };
+    let inline_blob_threshold = output_blob_min_size.filter(|_| input_blobs_below_output_threshold);
     for metas in &streamed_metas.sst_levels {
         // Safe: `streamed_input_metas` drops empty groups, and one group is
         // one level.
@@ -410,6 +436,7 @@ pub async fn open_inputs(
             read_ahead_segments,
             metas,
             blobs_inlined,
+            inline_blob_threshold,
             opts,
             &mut inputs,
         )
@@ -419,24 +446,6 @@ pub async fn open_inputs(
                 "tag" => req.get_tag());
             return Ok(None);
         }
-    }
-    if !streamed_metas.blob_tables.is_empty() {
-        // Blob tables stream only in a Major; its deepest streamed level is the
-        // bottom level their key ranges are measured against.
-        let bottom_ssts = streamed_metas
-            .sst_levels
-            .iter()
-            .max_by_key(|metas| metas[0].1.level)
-            .map_or(&[][..], Vec::as_slice);
-        open_blob_tables(
-            fetcher,
-            segment_size,
-            bottom_ssts,
-            &streamed_metas.blob_tables,
-            opts,
-            &mut inputs,
-        )
-        .await?;
     }
     Ok(Some(inputs))
 }
@@ -503,6 +512,7 @@ async fn open_sst_level(
     read_ahead_segments: usize,
     files: &[(u64, FileMeta)],
     blobs_inlined: bool,
+    inline_blob_threshold: Option<u32>,
     opts: dfs::Options,
     inputs: &mut StreamedInputs,
 ) -> Result<bool> {
@@ -516,7 +526,14 @@ async fn open_sst_level(
     let mut max_block = 0;
     for ((file_id, file_meta), meta) in files.iter().zip(metas) {
         let meta_off = file_meta.table_meta_off as u64;
-        let Some(layout) = sst_layout(*file_id, &meta, meta_off, segment_size, blobs_inlined)?
+        let Some(layout) = sst_layout(
+            *file_id,
+            &meta,
+            meta_off,
+            segment_size,
+            blobs_inlined,
+            inline_blob_threshold,
+        )?
         else {
             return Ok(false);
         };
@@ -625,10 +642,12 @@ async fn open_blob_tables(
     segment_size: u64,
     bottom_ssts: &[(u64, FileMeta)],
     files: &[(u64, FileMeta)],
+    output_blob_min_size: Option<u32>,
     opts: dfs::Options,
     inputs: &mut StreamedInputs,
-) -> Result<()> {
+) -> Result<bool> {
     let metas = download_metas(files, FileType::Blob, opts, fetcher.dfs.as_ref()).await?;
+    let mut input_blobs_below_output_threshold = false;
 
     for ((file_id, file_meta), meta) in files.iter().zip(metas) {
         let meta_off = file_meta.table_meta_off as u64;
@@ -651,6 +670,10 @@ async fn open_blob_tables(
         // `index_len` is an unchecked subtraction, so a corrupt footer would
         // slice past the meta tail and panic instead of failing the request.
         footer.validate(meta_off + meta.len() as u64)?;
+        input_blobs_below_output_threshold |= matches!(
+            output_blob_min_size,
+            Some(min_blob_size) if footer.min_blob_size < min_blob_size
+        );
         let layout = blob_segment_offsets(&meta_file, meta_off, &footer, segment_size)?;
         // One largest block per table, summed: an output blob table passes
         // `max_blob_table_size` by one value, which can come from any input.
@@ -681,7 +704,7 @@ async fn open_blob_tables(
         });
         inputs.files.insert(*file_id, file);
     }
-    Ok(())
+    Ok(input_blobs_below_output_threshold)
 }
 
 /// One input SST's prefetch layout and what it adds to the reservation.
@@ -705,6 +728,7 @@ fn sst_layout(
     meta_off: u64,
     segment_size: u64,
     blobs_inlined: bool,
+    inline_blob_threshold: Option<u32>,
 ) -> Result<Option<SstLayout>> {
     let meta_file = InMemFile::new(file_id, meta.clone());
     let footer_data = meta_file.read_footer(SsTable::footer_size())?;
@@ -736,12 +760,22 @@ fn sst_layout(
     // as the block's common prefix, so each one's 16 bytes of framing fit in the
     // whole key `old_kv_size` counts (every TiDB key is 16+ bytes). A kept blob
     // ref costs the ref, not the blob `old_kv_size` counts; charging a ref per
-    // old entry, blob or not, keeps this a bound.
+    // old entry, blob or not, keeps this a bound. When an output threshold
+    // exceeds an input table's threshold, add the largest old payload that
+    // could be inlined: at most the threshold per old entry and never more
+    // than the old blob bytes recorded for this SST.
     let old_block = if blobs_inlined {
         old_kv_size
     } else {
-        old_kv_size.saturating_sub(props.old_blob_size)
-            + u64::from(props.old_entries) * size_of::<BlobRef>() as u64
+        let potentially_inlined_blob_size = inline_blob_threshold.map_or(0, |threshold| {
+            props
+                .old_blob_size
+                .min(u64::from(props.old_entries) * u64::from(threshold))
+        });
+        old_kv_size
+            .saturating_sub(props.old_blob_size)
+            .saturating_add(u64::from(props.old_entries) * size_of::<BlobRef>() as u64)
+            .saturating_add(potentially_inlined_blob_size)
     };
     let main = uncompressed_block_size(segments.max_block_size, &props, footer.data_len() as u64);
     Ok(Some(SstLayout {
@@ -1318,6 +1352,7 @@ mod tests {
                 2,
                 &[(sst_id, file_meta)],
                 false,
+                None,
                 dfs::Options::default(),
                 &mut inputs,
             )
@@ -1406,6 +1441,7 @@ mod tests {
                 1,
                 &[(FILE_ID, file_meta.clone())],
                 false,
+                None,
                 dfs::Options::default(),
                 &mut StreamedInputs::unmeasured(),
             )
@@ -1427,6 +1463,7 @@ mod tests {
                 SEGMENT_SIZE as u64,
                 &[],
                 &[(FILE_ID, blob_meta)],
+                None,
                 dfs::Options::default(),
                 &mut StreamedInputs::unmeasured(),
             )
@@ -1539,6 +1576,7 @@ mod tests {
                 2,
                 &[(sst_id, file_meta)],
                 false,
+                None,
                 dfs::Options::default(),
                 &mut StreamedInputs::unmeasured(),
             )
@@ -1712,6 +1750,7 @@ mod tests {
             meta_off,
             SEGMENT_SIZE as u64,
             false,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -1786,6 +1825,7 @@ mod tests {
             meta_off,
             SEGMENT_SIZE as u64,
             blobs_inlined,
+            None,
         )
         .unwrap()
         .unwrap();
