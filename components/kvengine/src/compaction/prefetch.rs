@@ -349,6 +349,11 @@ pub struct StreamedInputs {
     /// bytes they came from, which together give the inputs' entry density.
     pub sst_entries: u64,
     pub sst_data_size: u64,
+    /// A Major after blob output was turned off or `min_blob_size` was raised
+    /// reads blobs back inline, which the streamed estimate does not size.
+    /// Both cases are rare, so `estimated_peak_memory` takes at least
+    /// `input_size * 2` instead of adding code to size them.
+    pub reads_blobs_back_inline: bool,
 }
 
 impl StreamedInputs {
@@ -366,6 +371,7 @@ impl StreamedInputs {
             max_blob_block: 0,
             sst_entries: 0,
             sst_data_size: 0,
+            reads_blobs_back_inline: false,
         }
     }
 
@@ -420,6 +426,7 @@ pub async fn open_inputs(
             return Ok(None);
         }
     }
+    let mut min_input_blob_size = u32::MAX;
     if !streamed_metas.blob_tables.is_empty() {
         // Blob tables stream only in a Major; its deepest streamed level is the
         // bottom level their key ranges are measured against.
@@ -428,7 +435,7 @@ pub async fn open_inputs(
             .iter()
             .max_by_key(|metas| metas[0].1.level)
             .map_or(&[][..], Vec::as_slice);
-        open_blob_tables(
+        min_input_blob_size = open_blob_tables(
             fetcher,
             segment_size,
             bottom_ssts,
@@ -438,6 +445,16 @@ pub async fn open_inputs(
         )
         .await?;
     }
+    // Which blobs a Major reads back inline, see `compact_for_cf`.
+    inputs.reads_blobs_back_inline = match &req.compaction_tp {
+        CompactionType::Major(c) if !c.blob_tables.is_empty() => match &c.bt_config {
+            // Blob output turned off: every blob is read back inline.
+            None => true,
+            // `min_blob_size` raised: the blobs below it are read back inline.
+            Some(config) => min_input_blob_size < config.min_blob_size,
+        },
+        _ => false,
+    };
     Ok(Some(inputs))
 }
 
@@ -619,7 +636,7 @@ fn sst_level_files(
 
 /// One buffer per blob table: a blob table's entries are written in key
 /// order by the merge loop, so each table is read forward on its own. Adds
-/// the tables to `inputs`.
+/// the tables to `inputs` and returns their lowest `min_blob_size`.
 async fn open_blob_tables(
     fetcher: &SegmentFetcher,
     segment_size: u64,
@@ -627,8 +644,9 @@ async fn open_blob_tables(
     files: &[(u64, FileMeta)],
     opts: dfs::Options,
     inputs: &mut StreamedInputs,
-) -> Result<()> {
+) -> Result<u32> {
     let metas = download_metas(files, FileType::Blob, opts, fetcher.dfs.as_ref()).await?;
+    let mut min_input_blob_size = u32::MAX;
 
     for ((file_id, file_meta), meta) in files.iter().zip(metas) {
         let meta_off = file_meta.table_meta_off as u64;
@@ -651,6 +669,7 @@ async fn open_blob_tables(
         // `index_len` is an unchecked subtraction, so a corrupt footer would
         // slice past the meta tail and panic instead of failing the request.
         footer.validate(meta_off + meta.len() as u64)?;
+        min_input_blob_size = min_input_blob_size.min(footer.min_blob_size);
         let layout = blob_segment_offsets(&meta_file, meta_off, &footer, segment_size)?;
         // One largest block per table, summed: an output blob table passes
         // `max_blob_table_size` by one value, which can come from any input.
@@ -681,7 +700,7 @@ async fn open_blob_tables(
         });
         inputs.files.insert(*file_id, file);
     }
-    Ok(())
+    Ok(min_input_blob_size)
 }
 
 /// One input SST's prefetch layout and what it adds to the reservation.

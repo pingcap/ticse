@@ -1068,7 +1068,9 @@ Why:
   old-version block is bounded by the SST property `old_kv_size`, so an input
   written before it makes the request read whole. Unless a Major without blob
   output reads the blobs back inline, `old_blob_size` is taken out of that
-  bound and one ref per old entry is added back. Above the MemoryLimiter
+  bound and one ref per old entry is added back. A Major that reads blobs back
+  inline (blob output off, or `min_blob_size` raised above an input blob
+  table's) reserves at least `input_size * 2`. Above the MemoryLimiter
   capacity the estimate is clamped so the request runs alone.
 - Every compaction keeps at most `max-inflight-upload-size` of uploads in
   flight.

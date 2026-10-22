@@ -945,12 +945,20 @@ impl CompactionRequest {
         let running_uploads =
             max_inflight_upload_size.max(largest_output_sst.max(largest_output_blob_table));
 
-        whole_read_inputs
+        let streamed_estimate = whole_read_inputs
             + prefetch_windows
             + output_sst_copies
             + output_sst_filter
             + largest_output_blob_table
-            + running_uploads
+            + running_uploads;
+        // The streamed terms miss inlined blob values: the input blocks hold
+        // only their refs. Both cases (blob output turned off, `min_blob_size`
+        // raised) are rare and last one round of Majors, so taking at least the
+        // whole read's 2x avoids the extra code that sizing them would need.
+        if inputs.reads_blobs_back_inline {
+            return streamed_estimate.max(self.input_size * 2);
+        }
+        streamed_estimate
     }
 }
 
@@ -11277,6 +11285,33 @@ mod tests {
         req
     }
 
+    /// A Major that inlines blob values still streams its inputs but reserves
+    /// at least `input_size * 2`: its input blocks hold only the refs.
+    #[rstest]
+    #[case::blob_output_disabled(None)]
+    #[case::min_blob_size_raised(Some(BlobTableBuildOptions::default()))]
+    fn test_estimated_peak_memory_reserves_at_least_double_input_when_a_major_inlines_blobs(
+        #[case] bt_config: Option<BlobTableBuildOptions>,
+    ) {
+        let _serial = metrics_test_lock();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
+        rt.block_on(async {
+            let mut req = major_request_with_blobs(&fs, NO_COMPRESSION).await;
+            if let CompactionType::Major(c) = &mut req.compaction_tp {
+                c.bt_config = bt_config;
+            }
+            let mut inputs = open_inputs_for_test(&fs, &req).await;
+            assert!(inputs.reads_blobs_back_inline);
+            let estimate =
+                req.estimated_peak_memory(DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE, Some(&inputs));
+            inputs.reads_blobs_back_inline = false;
+            let streamed_estimate =
+                req.estimated_peak_memory(DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE, Some(&inputs));
+            assert_eq!(estimate, streamed_estimate.max(req.input_size * 2));
+        });
+    }
+
     /// One L0 table (whole-file) overlapping two streamable L1 WRITE_CF
     /// tables.
     async fn l0_request_over(fs: &Arc<dyn dfs::Dfs>) -> CompactionRequest {
@@ -11334,10 +11369,13 @@ mod tests {
         let fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
         rt.block_on(async {
             let mut req = major_request_with_blobs(&fs, NO_COMPRESSION).await;
-            // The fixture inlines its blobs; a blob output is what gives `B` a
-            // source.
+            // The fixture inlines its blobs; a blob output at the input tables'
+            // `min_blob_size` keeps them refs and gives `B` a source.
             if let CompactionType::Major(c) = &mut req.compaction_tp {
-                c.bt_config = Some(BlobTableBuildOptions::default());
+                c.bt_config = Some(BlobTableBuildOptions {
+                    min_blob_size: 0,
+                    ..Default::default()
+                });
             }
             let inputs = open_inputs_for_test(&fs, &req).await;
             assert!(
