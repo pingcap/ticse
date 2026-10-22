@@ -1,0 +1,4 @@
+{
+  "pipeline": { "l0_soft_bytes": 134217728.0 },
+  "fault": { "compaction_capacity_factor": 0.01 }
+}

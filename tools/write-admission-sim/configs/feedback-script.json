@@ -1,0 +1,10 @@
+{
+  "lsm_sample_ms": 1000,
+  "pressure_overrides": [
+    { "domain": "wal", "signal": "pressured", "start_ms": 6000, "end_ms": 8000 },
+    { "domain": "apply", "signal": "pressured", "start_ms": 7000, "end_ms": 9000 },
+    { "domain": "lsm", "signal": "pressured", "start_ms": 8000, "end_ms": 10000 },
+    { "domain": "wal", "signal": "freeze", "start_ms": 11000, "end_ms": 13000 },
+    { "domain": "memory", "signal": "pressured", "start_ms": 14000, "end_ms": 14500 }
+  ]
+}
