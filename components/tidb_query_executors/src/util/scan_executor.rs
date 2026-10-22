@@ -6,6 +6,7 @@ use std::sync::Arc;
 use api_version::KvFormat;
 use async_trait::async_trait;
 use kvproto::coprocessor::KeyRange;
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use tidb_query_common::{
     Result,
     storage::{
@@ -61,6 +62,19 @@ pub struct ScanExecutor<S: Storage, I: ScanExecutorImpl, F> {
     columnar_scanner: Option<ColumnarScanner>,
 
     scan_limiter: Option<Arc<dyn ScanLimiter>>,
+
+    /// The row sampler of an Analyze request. It is `None` unless the
+    /// request samples rows for NDV. Without it, no row is skipped.
+    ///
+    /// With it, `fill_column_vec` skips a visible row with probability
+    /// `1 - keep_rate` before `process_kv_pair` fills the column vectors.
+    row_sampler: Option<RowSampler>,
+}
+
+struct RowSampler {
+    /// The probability that a visible row is kept.
+    keep_rate: f64,
+    rng: StdRng,
 }
 
 pub struct ScanExecutorOptions<S, I> {
@@ -111,7 +125,15 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             columnar_scanner,
             is_ended: false,
             scan_limiter,
+            row_sampler: None,
         })
+    }
+
+    pub fn sample_rows(&mut self, keep_rate: f64) {
+        self.row_sampler = Some(RowSampler {
+            keep_rate,
+            rng: StdRng::from_entropy(),
+        });
     }
 
     /// Fills a column vector and returns whether or not all ranges are drained.
@@ -131,6 +153,11 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             if let Some(row) = some_row {
                 // Retrieved one row from point range or non-point range.
                 batch_bytes = batch_bytes.saturating_add(row.key().len() + row.value().len());
+                if let Some(sampler) = &mut self.row_sampler {
+                    if sampler.rng.gen_range(0.0..1.0) >= sampler.keep_rate {
+                        continue;
+                    }
+                }
 
                 if let Err(e) =
                     self.imp
