@@ -512,7 +512,7 @@ impl<T> Controller<T> {
             credit_wait: None,
         };
         if let Some(budget) = &self.io_budget {
-            budget.observe_queue_credit(r.tenant, r.cost, &mut snapshot);
+            budget.observe_queue_credit(r.tenant, r.cost, tenant.pending.len() == 1, &mut snapshot);
         }
         let (bytes, slots) = self.inflight_reserve(r);
         snapshot.state = if tenant.pending.first() != Some(&id) {
@@ -722,7 +722,10 @@ impl<T> Controller<T> {
                             .saturating_sub(reserved_bytes)
                     {
                         TenantBlock::InflightBytes
-                    } else if budget.guarantee_candidate(r.tenant, r.cost).is_some() {
+                    } else if budget
+                        .guarantee_candidate(r.tenant, r.cost, tenant.pending.len() == 1)
+                        .is_some()
+                    {
                         TenantBlock::Ready
                     } else if !budget.elastic_eligible(r.tenant, r.cost) {
                         TenantBlock::TenantCredit
@@ -762,7 +765,11 @@ impl<T> Controller<T> {
             }
             if (request.cost as f64) <= budget.config.guard_cost {
                 private |= budget
-                    .guarantee_candidate(request.tenant, request.cost)
+                    .guarantee_candidate(
+                        request.tenant,
+                        request.cost,
+                        self.tenants[tenant_id].pending.len() == 1,
+                    )
                     .is_none();
             } else {
                 let envelope_fits = budget.normal_envelope_fits(request.tenant, request.cost);
@@ -1260,7 +1267,13 @@ impl<T> Controller<T> {
                     let id = *self.tenants[tenant_id].pending.first()?;
                     let request = self.requests[&id].request;
                     self.fits(request)
-                        .then(|| budget.guarantee_candidate(*tenant_id, request.cost))
+                        .then(|| {
+                            budget.guarantee_candidate(
+                                *tenant_id,
+                                request.cost,
+                                self.tenants[tenant_id].pending.len() == 1,
+                            )
+                        })
                         .flatten()
                         .map(|service| (service, id))
                 })
@@ -1319,7 +1332,11 @@ impl<T> Controller<T> {
                         && (!budget.reopening()
                             || (self.fits(request)
                                 && budget
-                                    .guarantee_candidate(*tenant_id, request.cost)
+                                    .guarantee_candidate(
+                                        *tenant_id,
+                                        request.cost,
+                                        self.tenants[tenant_id].pending.len() == 1,
+                                    )
                                     .is_some()))
                 });
                 let safe_to_probe = !private_pending
@@ -2065,7 +2082,11 @@ impl<T> Controller<T> {
             if let Some(budget) = &self.io_budget {
                 for (_, tenant) in &self.ready {
                     let id = *self.tenants[tenant].pending.first().unwrap();
-                    if let Some(wait) = budget.wait(*tenant, self.requests[&id].request.cost) {
+                    if let Some(wait) = budget.wait(
+                        *tenant,
+                        self.requests[&id].request.cost,
+                        self.tenants[tenant].pending.len() == 1,
+                    ) {
                         if !wait.is_zero() {
                             next = next.min(now + wait);
                         }
@@ -2238,7 +2259,11 @@ mod tests {
         assert!(!c.fits(victim_head));
         assert!(c.fits(offender_head));
         let budget = c.io_budget.as_ref().unwrap();
-        assert!(budget.guarantee_candidate(1, victim_head.cost).is_some());
+        assert!(
+            budget
+                .guarantee_candidate(1, victim_head.cost, true)
+                .is_some()
+        );
         assert!(budget.probe_eligible(2, offender_head.cost, at));
 
         let (payload, probe) = run(&mut c, at);
@@ -2797,6 +2822,28 @@ mod tests {
         c.complete(victim, false, at);
         c.complete(first_victim, true, at);
         c.complete(offender, true, at);
+    }
+
+    #[test]
+    fn test_only_non_backlogged_tenant_can_borrow_future_guarantee() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        c.enqueue(request(1, 10, now), 1, now).unwrap();
+        c.enqueue(request(1, 10, now), 2, now).unwrap();
+
+        // Initial credit is empty. A backlogged tenant waits for refill rather
+        // than splitting a sustained queue into one-command debt cohorts.
+        assert!(c.poll(now).is_none());
+        assert_eq!(c.io_budget.as_ref().unwrap().protected_debt_grants(), 0);
+
+        // Once the second request is gone, the latency-sensitive single head
+        // may bridge one bounded future-guarantee window.
+        assert_eq!(c.cancel(2), Some(2));
+        let (payload, permit) = run(&mut c, now);
+        assert_eq!(payload, 1);
+        assert_eq!(permit.io_charge.unwrap().guarantee, 10.0);
+        assert_eq!(c.io_budget.as_ref().unwrap().protected_debt_grants(), 1);
+        c.complete(permit, true, now);
     }
 
     #[test]

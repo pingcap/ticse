@@ -967,7 +967,7 @@ impl Budget {
             .min(self.total_rate * self.config.guarantee_burst.as_secs_f64())
     }
 
-    fn guarantee_can_grant(&self, id: u32, tenant: &Tenant, cost: f64) -> bool {
+    fn guarantee_can_grant(&self, id: u32, tenant: &Tenant, cost: f64, allow_debt: bool) -> bool {
         if cost > self.config.guard_cost || tenant.guarantee.capacity < cost {
             return false;
         }
@@ -978,7 +978,8 @@ impl Budget {
         // Borrow only to cross a private-credit boundary that shared elastic
         // cannot serve. Otherwise ordinary traffic would unnecessarily enter
         // guarantee debt and lose access to available elastic capacity.
-        !self.stalled
+        allow_debt
+            && !self.stalled
             && !self.reopening
             && !self.elastic_eligible(id, cost as u64)
             && balance - cost >= -self.tenant_guarantee_debt_limit(tenant)
@@ -1004,15 +1005,25 @@ impl Budget {
         protected == 0.0 || self.normal_total.tokens - cost >= protected
     }
 
-    pub fn guarantee_candidate(&self, id: u32, cost: u64) -> Option<u128> {
+    /// Return this tenant's guarantee service when its head can run. Future
+    /// guarantee borrowing is reserved for tenants without an existing
+    /// admission backlog; ordinary positive private credit is always usable.
+    pub fn guarantee_candidate(&self, id: u32, cost: u64, allow_debt: bool) -> Option<u128> {
         let tenant = self.tenants.get(&id)?;
-        (tenant.active && self.guarantee_can_grant(id, tenant, cost as f64))
+        (tenant.active && self.guarantee_can_grant(id, tenant, cost as f64, allow_debt))
             .then_some(tenant.guarantee_service)
     }
 
     /// Read the separate credit ledgers without refilling, charging, or
     /// changing eligibility. Resource/FIFO checks remain controller-owned.
-    pub fn observe_queue_credit(&self, id: u32, cost: u64, snapshot: &mut QueueSnapshot) {
+    /// Observe credit using the same debt eligibility as the controller.
+    pub fn observe_queue_credit(
+        &self,
+        id: u32,
+        cost: u64,
+        allow_debt: bool,
+        snapshot: &mut QueueSnapshot,
+    ) {
         let Some(tenant) = self.tenants.get(&id) else {
             return;
         };
@@ -1020,9 +1031,9 @@ impl Budget {
         snapshot.tenant_elastic_tokens = tenant.balance(&tenant.elastic, self.last_refill);
         snapshot.store_tokens = self.normal_total.tokens;
         snapshot.store_elastic_tokens = self.elastic.tokens;
-        snapshot.credit_wait = self.wait(id, cost);
+        snapshot.credit_wait = self.wait(id, cost, allow_debt);
         let guarantee_balance = tenant.balance(&tenant.guarantee, self.last_refill);
-        snapshot.state = if self.guarantee_candidate(id, cost).is_some() {
+        snapshot.state = if self.guarantee_candidate(id, cost, allow_debt).is_some() {
             QueueState::ReadyGuarantee
         } else if self.reopening {
             QueueState::IoReopening
@@ -1190,7 +1201,8 @@ impl Budget {
         1.0
     }
 
-    pub fn wait(&self, id: u32, cost: u64) -> Option<Duration> {
+    /// Earliest credit wakeup using the controller's current debt eligibility.
+    pub fn wait(&self, id: u32, cost: u64, allow_debt: bool) -> Option<Duration> {
         let tenant = &self.tenants[&id];
         let guarantee_bucket = Bucket {
             tokens: tenant.balance(&tenant.guarantee, self.last_refill),
@@ -1201,7 +1213,7 @@ impl Budget {
             ..tenant.elastic
         };
         let private = if cost as f64 <= self.config.guard_cost {
-            let debt_enabled = !self.stalled && !self.reopening;
+            let debt_enabled = allow_debt && !self.stalled && !self.reopening;
             let tenant_debt = if debt_enabled {
                 self.tenant_guarantee_debt_limit(tenant)
             } else {
@@ -2606,14 +2618,14 @@ pub(super) mod tests {
             store_elastic_tokens: f64::NAN,
             credit_wait: None,
         };
-        budget.observe_queue_credit(3, 10, &mut snapshot);
+        budget.observe_queue_credit(3, 10, true, &mut snapshot);
         assert_eq!(snapshot.state, QueueState::ReadyGuarantee);
         let tenant = budget.tenants.get_mut(&3).unwrap();
         tenant.guarantee.tokens = -10.0;
         tenant.elastic.tokens = 0.0;
         let store_credit = budget.normal_total.tokens;
         let elastic_credit = budget.elastic.tokens;
-        budget.observe_queue_credit(3, 10, &mut snapshot);
+        budget.observe_queue_credit(3, 10, true, &mut snapshot);
         assert_eq!(snapshot.state, QueueState::TenantGuaranteeDebt);
         assert!(snapshot.store_tokens >= 10.0 && snapshot.store_elastic_tokens >= 10.0);
         assert_eq!(budget.normal_total.tokens, store_credit);
@@ -2623,14 +2635,14 @@ pub(super) mod tests {
         // Commands larger than the protected limit still diagnose the shared
         // elastic ledgers independently of private guarantee debt.
         budget.tenants.get_mut(&3).unwrap().guarantee.tokens = 0.0;
-        budget.observe_queue_credit(3, 11, &mut snapshot);
+        budget.observe_queue_credit(3, 11, true, &mut snapshot);
         assert_eq!(snapshot.state, QueueState::TenantElasticCredit);
         budget.tenants.get_mut(&3).unwrap().elastic.tokens = 20.0;
         budget.elastic.tokens = 0.0;
-        budget.observe_queue_credit(3, 11, &mut snapshot);
+        budget.observe_queue_credit(3, 11, true, &mut snapshot);
         assert_eq!(snapshot.state, QueueState::StoreElasticCredit);
         budget.normal_total.tokens = 0.0;
-        budget.observe_queue_credit(3, 11, &mut snapshot);
+        budget.observe_queue_credit(3, 11, true, &mut snapshot);
         assert_eq!(snapshot.state, QueueState::StoreTotalCredit);
     }
 
@@ -2713,8 +2725,8 @@ pub(super) mod tests {
         }
         assert_eq!(budget.total_tokens(), total);
         assert_eq!(budget.tenants[&1].guarantee.tokens, private);
-        assert!(budget.guarantee_candidate(1, 10).is_some());
-        assert_eq!(budget.wait(1, 10), Some(Duration::ZERO));
+        assert!(budget.guarantee_candidate(1, 10, true).is_some());
+        assert_eq!(budget.wait(1, 10, true), Some(Duration::ZERO));
         let charge = budget.charge(1, 10, true).unwrap();
         assert_eq!(charge.guarantee, 10.0);
         assert_eq!(charge.elastic, 0.0);
@@ -2757,7 +2769,7 @@ pub(super) mod tests {
         budget.set_active(1, true, expired);
         assert_eq!(budget.tenants[&1].guarantee.tokens, 0.0);
         assert_eq!(budget.tenants[&1].elastic.tokens, 0.0);
-        assert!(budget.guarantee_candidate(1, 10).is_some());
+        assert!(budget.guarantee_candidate(1, 10, true).is_some());
         assert!(budget.charge(1, 10, true).is_some());
         assert_eq!(budget.tenants[&1].guarantee.tokens, -10.0);
         // The aggregate Store bucket still has credit from the previous
@@ -2784,13 +2796,29 @@ pub(super) mod tests {
         assert_eq!(budget.store_total_debt(), 10.0);
         assert_eq!(budget.protected_debt_grants(), 1);
         assert_eq!(budget.protected_debt_cost(), 10.0);
-        assert!(budget.guarantee_candidate(1, 10).is_none());
-        assert_eq!(budget.wait(1, 10), Some(Duration::from_millis(50)));
+        assert!(budget.guarantee_candidate(1, 10, true).is_none());
+        assert_eq!(budget.wait(1, 10, true), Some(Duration::from_millis(50)));
 
         // Unstarted work returns both views of the borrowed credit exactly.
         budget.refund(1, charge, true);
         assert_eq!(budget.tenants[&1].guarantee.tokens, 0.0);
         assert_eq!(budget.store_total_debt(), 0.0);
+    }
+
+    #[test]
+    fn test_backlogged_tenant_cannot_borrow_future_guarantee() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+
+        assert!(budget.guarantee_candidate(1, 10, true).is_some());
+        assert!(budget.guarantee_candidate(1, 10, false).is_none());
+        assert!(
+            budget
+                .wait(1, 10, false)
+                .is_some_and(|wait| !wait.is_zero())
+        );
+        assert_eq!(budget.protected_debt_grants(), 0);
     }
 
     #[test]
@@ -2837,8 +2865,8 @@ pub(super) mod tests {
         budget.reopening = true;
 
         assert!(budget.tenants[&1].guarantee.tokens >= 10.0);
-        assert!(budget.guarantee_candidate(1, 10).is_none());
-        assert_eq!(budget.wait(1, 10), Some(Duration::from_millis(5)));
+        assert!(budget.guarantee_candidate(1, 10, true).is_none());
+        assert_eq!(budget.wait(1, 10, true), Some(Duration::from_millis(5)));
         assert!(budget.charge(1, 10, true).is_none());
         assert_eq!(budget.store_total_debt(), 0.0);
     }
@@ -2877,7 +2905,7 @@ pub(super) mod tests {
         budget.refill(at);
         let offender = budget.charge(2, 100, false).unwrap();
         assert!(offender.elastic > 0.0);
-        assert!(budget.guarantee_candidate(1, 10).is_some());
+        assert!(budget.guarantee_candidate(1, 10, true).is_some());
         let victim = budget.charge(1, 10, true).unwrap();
         assert_eq!(victim.guarantee, 10.0);
         assert_eq!(victim.elastic, 0.0);
@@ -2913,7 +2941,7 @@ pub(super) mod tests {
         assert!(budget.charge(2, 300, false).is_none());
         budget.set_active(1, true, at + Duration::from_millis(50));
         budget.refill(at + Duration::from_millis(100));
-        assert!(budget.guarantee_candidate(1, 10).is_some());
+        assert!(budget.guarantee_candidate(1, 10, true).is_some());
         assert!(budget.charge(1, 10, true).is_some());
     }
 
@@ -3174,7 +3202,7 @@ pub(super) mod tests {
         for i in 1..=30 {
             let at = now + Duration::from_millis(100 * i);
             budget.refill(at);
-            if budget.guarantee_candidate(1, 5).is_some() {
+            if budget.guarantee_candidate(1, 5, true).is_some() {
                 budget.charge(1, 5, true).unwrap();
             }
             last = budget.update(sample(at, i, 2_000), at);
