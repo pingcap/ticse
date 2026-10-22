@@ -830,11 +830,20 @@ async fn handle_remote_coprocessor(
     } else {
         timeout
     };
-    let res = tokio::time::timeout(
-        permit_timeout,
-        ctx.coprocessor_limiter.acquire_permit(keyspace_id),
-    )
-    .await;
+    let res = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => {
+            return coprocessor_execution_error_response(
+                ExecutionError::Cancelled,
+                &outcome,
+                accept_pb,
+            );
+        }
+        res = tokio::time::timeout(
+            permit_timeout,
+            ctx.coprocessor_limiter.acquire_permit(keyspace_id),
+        ) => res,
+    };
     match res {
         Ok(Some(permit)) => {
             let resource_tag = ctx.resource_tag_factory.new_tag(cop_req.get_context());
