@@ -9,7 +9,8 @@ use tikv_util::{info, sys::SysQuota, warn};
 
 use crate::{
     ACTIVE_KEYSPACE_READ_BYTES, Config, CpuThrottleConfig, CpuType, ReadLimiter, ResourceEvent,
-    ResourceType, Severity, SeverityThreshold, TotalCpuMonitor, TransferLeaderLimiter,
+    ResourceType, Severity, SeverityThreshold, TargetTransferLeaderLimiter, TotalCpuMonitor,
+    TransferLeaderLimiter,
     metrics::{CPU_USAGE_MONITOR_GLOBAL, CPU_USAGE_MONITOR_KEYSPACE, keyspace_label},
     usage::{KeyspaceInstantUsages, Usages},
 };
@@ -558,6 +559,7 @@ pub struct TransferLeaderSubscriberData {
     pub(crate) transfer_leader_severity: Severity,
     pub(crate) usages: KeyspaceInstantUsages,
     pub(crate) transfer_leader_limiter: TransferLeaderLimiter,
+    pub(crate) target_transfer_leader_limiter: Option<TargetTransferLeaderLimiter>,
 }
 
 impl TransferLeaderSubscriberData {
@@ -569,6 +571,7 @@ impl TransferLeaderSubscriberData {
             transfer_leader_severity: Default::default(),
             usages: Default::default(),
             transfer_leader_limiter,
+            target_transfer_leader_limiter: None,
         };
         subscriber.update_config(&config);
         subscriber
@@ -590,8 +593,19 @@ impl TransferLeaderSubscriberData {
         if self.config.max_transfer_leader_per_second != new_config.max_transfer_leader_per_second {
             self.transfer_leader_limiter
                 .update_limit(new_config.max_transfer_leader_per_second);
+            if let Some(target_limiter) = &self.target_transfer_leader_limiter {
+                target_limiter.update_limit(new_config.max_transfer_leader_per_second);
+            }
         }
         self.config = new_config.clone()
+    }
+
+    pub fn set_target_transfer_leader_limiter(
+        &mut self,
+        target_transfer_leader_limiter: TargetTransferLeaderLimiter,
+    ) {
+        target_transfer_leader_limiter.update_limit(self.config.max_transfer_leader_per_second);
+        self.target_transfer_leader_limiter = Some(target_transfer_leader_limiter);
     }
 
     pub fn on_usages(&mut self, usages: &Usages) {
@@ -639,6 +653,14 @@ impl TransferLeaderSubscriber {
     pub fn update_config(&mut self, config: &Config) {
         let mut data = self.data.lock().unwrap();
         data.update_config(config);
+    }
+
+    pub fn set_target_transfer_leader_limiter(
+        &mut self,
+        target_transfer_leader_limiter: TargetTransferLeaderLimiter,
+    ) {
+        let mut data = self.data.lock().unwrap();
+        data.set_target_transfer_leader_limiter(target_transfer_leader_limiter);
     }
 
     pub fn on_usages(&mut self, usages: &Usages) {

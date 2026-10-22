@@ -63,7 +63,8 @@ use raftstore::store::TxnExt;
 use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost, store::SplitConfigManager};
 use resource_control::{
     CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
-    TotalCpuSubscriber, TransferLeaderLimiter, TransferLeaderSubscriber,
+    TargetTransferLeaderLimiter, TotalCpuSubscriber, TransferLeaderLimiter,
+    TransferLeaderSubscriber,
 };
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 #[cfg(feature = "testexport")]
@@ -159,7 +160,7 @@ const WHITELIST_KEYSPACE_FILE: &str = "whitelist_keyspace.json";
 struct StorageLeaderTransferAdmission {
     scheduler: PendingWriteCapacity,
     read_pool: tikv::read_pool::ReadPoolHandle,
-    transfer_limiter: TransferLeaderLimiter,
+    transfer_limiter: TargetTransferLeaderLimiter,
 }
 
 fn leader_transfer_is_pressured(scheduler_pressure: bool, read_pool_pressure: bool) -> bool {
@@ -170,17 +171,16 @@ impl LeaderTransferAdmission for StorageLeaderTransferAdmission {
     fn reject_reason(&self) -> Option<&'static str> {
         let scheduler_pressure = self.scheduler.has_pending_commands();
         let read_pool_pressure = self.read_pool.is_full();
-        if !leader_transfer_is_pressured(scheduler_pressure, read_pool_pressure) {
-            return None;
-        }
-
-        if self.transfer_limiter.allow_when_pressured() {
+        let pressured = leader_transfer_is_pressured(scheduler_pressure, read_pool_pressure);
+        if self.transfer_limiter.allow(pressured) {
             None
         } else {
             Some(if read_pool_pressure {
                 "leader transfer paced by unified read pool pressure"
-            } else {
+            } else if scheduler_pressure {
                 "leader transfer paced by scheduler pressure"
+            } else {
+                "leader transfer paced by target slow-start limiter"
             })
         }
     }
@@ -867,8 +867,8 @@ impl TikvServer {
         let resource_control_config = self.config.resource_control.clone();
         let transfer_limiter = self
             .resource_controller
-            .get_transfer_leader_limiter()
-            .unwrap_or_else(|| TransferLeaderLimiter::new(resource_control_config));
+            .get_target_transfer_leader_limiter()
+            .unwrap_or_else(|| TargetTransferLeaderLimiter::new(resource_control_config));
         let cfg_controller = self.cfg_controller.as_mut().unwrap();
 
         if let Some(manager) = self.legacy_admission.quota_config_manager() {
@@ -2078,9 +2078,15 @@ impl TikvServer {
 
         // Transfer Leader
         let transfer_leader_limiter = TransferLeaderLimiter::new(config.resource_control.clone());
+        let target_transfer_leader_limiter =
+            TargetTransferLeaderLimiter::new(config.resource_control.clone());
         resource_controller.set_transfer_leader_limiter(transfer_leader_limiter.clone());
-        let transfer_leader_subscriber =
+        resource_controller
+            .set_target_transfer_leader_limiter(target_transfer_leader_limiter.clone());
+        let mut transfer_leader_subscriber =
             TransferLeaderSubscriber::new(transfer_leader_limiter, config.resource_control.clone());
+        transfer_leader_subscriber
+            .set_target_transfer_leader_limiter(target_transfer_leader_limiter);
         resource_controller.register_subscriber(
             ResourceType::TransferLeader,
             Box::new(transfer_leader_subscriber.clone()),
