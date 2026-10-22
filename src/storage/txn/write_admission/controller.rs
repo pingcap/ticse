@@ -568,7 +568,7 @@ impl<T> Controller<T> {
                 .trace
                 .as_mut()
                 .unwrap()
-                .observe(snapshot);
+                .observe(snapshot, now);
         }
     }
 
@@ -984,9 +984,9 @@ impl<T> Controller<T> {
         );
         if traced {
             let snapshot = self.queue_snapshot(id, now);
-            let mut trace = Box::new(RequestTrace::new(snapshot));
+            let mut trace = Box::new(RequestTrace::new(snapshot, now));
             if snapshot.state == QueueState::TenantFifo {
-                trace.observe(snapshot);
+                trace.observe(snapshot, now);
             }
             self.requests.get_mut(&id).unwrap().trace = Some(trace);
             self.traced_pending_count += 1;

@@ -16,6 +16,8 @@ pub enum QueueState {
     InflightBytes,
     Bootstrap,
     TenantCeiling,
+    TenantGuaranteeDebt,
+    StoreGuaranteeDebt,
     StoreTotalCredit,
     PrivateReserve,
     TenantElasticCredit,
@@ -30,7 +32,7 @@ pub enum QueueState {
 
 impl QueueState {
     /// Complete, bounded metric vocabulary in discriminant order.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 19] = [
         Self::TenantFifo,
         Self::ProcessMemory,
         Self::StoreMemory,
@@ -38,6 +40,8 @@ impl QueueState {
         Self::InflightBytes,
         Self::Bootstrap,
         Self::TenantCeiling,
+        Self::TenantGuaranteeDebt,
+        Self::StoreGuaranteeDebt,
         Self::StoreTotalCredit,
         Self::PrivateReserve,
         Self::TenantElasticCredit,
@@ -60,6 +64,8 @@ impl QueueState {
             Self::InflightBytes => "inflight_bytes",
             Self::Bootstrap => "bootstrap",
             Self::TenantCeiling => "tenant_ceiling",
+            Self::TenantGuaranteeDebt => "tenant_guarantee_debt",
+            Self::StoreGuaranteeDebt => "store_guarantee_debt",
             Self::StoreTotalCredit => "store_total_credit",
             Self::PrivateReserve => "private_reserve",
             Self::TenantElasticCredit => "tenant_elastic_credit",
@@ -112,11 +118,14 @@ pub struct RequestTrace {
     pub checks: u64,
     pub inflight_peak: usize,
     pub max_credit_wait: Duration,
+    blocked: [Duration; QueueState::ALL.len()],
+    current_state: Option<QueueState>,
+    state_since: Instant,
 }
 
 impl RequestTrace {
     /// Capture enqueue balances without treating unrefilled credit as a block.
-    pub fn new(snapshot: QueueSnapshot) -> Self {
+    pub fn new(snapshot: QueueSnapshot, now: Instant) -> Self {
         Self {
             enqueue: snapshot,
             latest: snapshot,
@@ -126,11 +135,19 @@ impl RequestTrace {
             checks: 0,
             inflight_peak: 0,
             max_credit_wait: Duration::ZERO,
+            blocked: [Duration::ZERO; QueueState::ALL.len()],
+            current_state: None,
+            state_since: now,
         }
     }
 
     /// Remember one actual head check without changing admission state.
-    pub fn observe(&mut self, snapshot: QueueSnapshot) {
+    pub fn observe(&mut self, snapshot: QueueSnapshot, now: Instant) {
+        if let Some(state) = self.current_state {
+            self.blocked[state as usize] += now.saturating_duration_since(self.state_since);
+        }
+        self.current_state = Some(snapshot.state);
+        self.state_since = now;
         self.latest = snapshot;
         self.seen |= 1 << snapshot.state as usize;
         self.checks = self.checks.saturating_add(1);
@@ -149,6 +166,18 @@ impl RequestTrace {
     /// Whether at least one checkpoint observed this state.
     pub fn saw(&self, state: QueueState) -> bool {
         self.seen & (1 << state as usize) != 0
+    }
+
+    /// Time attributed to a blocked state between controller checkpoints.
+    /// State transitions can only be observed when the queue is polled, so
+    /// this is controller residence, not an independently sampled resource
+    /// wait.
+    pub fn blocked_duration(&self, state: QueueState, now: Instant) -> Duration {
+        let mut duration = self.blocked[state as usize];
+        if self.current_state == Some(state) {
+            duration += now.saturating_duration_since(self.state_since);
+        }
+        duration
     }
 }
 
@@ -207,19 +236,26 @@ mod tests {
             store_elastic_tokens: 900.0,
             credit_wait: None,
         };
-        let mut trace = RequestTrace::new(snapshot);
+        let now = Instant::now();
+        let mut trace = RequestTrace::new(snapshot, now);
         assert_eq!(trace.first_block, None);
-        trace.observe(QueueSnapshot {
-            state: QueueState::TenantElasticCredit,
-            credit_wait: Some(Duration::from_millis(4)),
-            ..snapshot
-        });
-        trace.observe(QueueSnapshot {
-            state: QueueState::InflightCount,
-            inflight_count: 256,
-            ..snapshot
-        });
-        trace.observe(snapshot);
+        trace.observe(
+            QueueSnapshot {
+                state: QueueState::TenantElasticCredit,
+                credit_wait: Some(Duration::from_millis(4)),
+                ..snapshot
+            },
+            now + Duration::from_millis(2),
+        );
+        trace.observe(
+            QueueSnapshot {
+                state: QueueState::InflightCount,
+                inflight_count: 256,
+                ..snapshot
+            },
+            now + Duration::from_millis(5),
+        );
+        trace.observe(snapshot, now + Duration::from_millis(9));
         assert_eq!(trace.first_block, Some(QueueState::TenantElasticCredit));
         assert!(trace.saw(QueueState::InflightCount));
         assert_eq!(trace.inflight_peak, 256);
@@ -227,5 +263,16 @@ mod tests {
         assert_eq!(trace.last_blocked.unwrap().state, QueueState::InflightCount);
         assert_eq!(trace.last_blocked.unwrap().inflight_count, 256);
         assert_eq!(trace.checks, 3);
+        assert_eq!(
+            trace.blocked_duration(
+                QueueState::TenantElasticCredit,
+                now + Duration::from_millis(9)
+            ),
+            Duration::from_millis(3)
+        );
+        assert_eq!(
+            trace.blocked_duration(QueueState::InflightCount, now + Duration::from_millis(9)),
+            Duration::from_millis(4)
+        );
     }
 }

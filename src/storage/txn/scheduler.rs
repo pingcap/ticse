@@ -2891,13 +2891,31 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     write_admission::diagnostics::Phase::Drain,
                     admission.detailed_diagnostics_enabled(),
                 );
+                let mut tenant_cohorts = admission
+                    .detailed_diagnostics_enabled()
+                    .then(SmallVec::<[(u32, usize); 8]>::new);
+                let mut admitted = 0;
                 let mut dispatched = 0;
                 while dispatched < 64 {
                     let Some(action) = admission.poll() else {
                         break;
                     };
+                    if let (Some(cohorts), Some(tenant)) =
+                        (&mut tenant_cohorts, action.admitted_tenant())
+                    {
+                        admitted += 1;
+                        if let Some((_, count)) = cohorts.iter_mut().find(|(id, _)| *id == tenant) {
+                            *count += 1;
+                        } else {
+                            cohorts.push((tenant, 1));
+                        }
+                    }
                     scheduler.dispatch_admission(action);
                     dispatched += 1;
+                }
+                if let Some(cohorts) = tenant_cohorts {
+                    let largest_tenant = cohorts.iter().map(|(_, count)| *count).max().unwrap_or(0);
+                    write_admission::record_drain_batch(admitted, largest_tenant);
                 }
                 drop(drain_timer);
                 drop(scheduler); // never retain the scheduler across a wait

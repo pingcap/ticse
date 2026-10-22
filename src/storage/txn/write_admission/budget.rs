@@ -272,6 +272,8 @@ struct Tenant {
     guarantee_service: u128,
     granted: [f64; 2],
     refunded: [f64; 2],
+    protected_debt_grants: u64,
+    protected_debt_cost: f64,
     last_refill: Instant,
 }
 
@@ -312,10 +314,14 @@ pub struct TenantStatus {
     /// a separately reserved tenant share of that pool.
     pub elastic: f64,
     pub guarantee_tokens: f64,
+    pub guarantee_debt: f64,
+    pub guarantee_debt_limit: f64,
     pub elastic_tokens: f64,
     pub burst: f64,
     pub grants: [f64; 2],
     pub refunds: [f64; 2],
+    pub protected_debt_grants: u64,
+    pub protected_debt_cost: f64,
 }
 
 pub struct Budget {
@@ -365,6 +371,8 @@ pub struct Budget {
     refunded_elastic: f64,
     refunded_guarantee: f64,
     refunded_probe: f64,
+    protected_debt_grants: u64,
+    protected_debt_cost: f64,
     guaranteed_rate: f64,
     active_count: usize,
     active_set_epoch: u64,
@@ -464,6 +472,8 @@ impl Budget {
             refunded_elastic: 0.0,
             refunded_guarantee: 0.0,
             refunded_probe: 0.0,
+            protected_debt_grants: 0,
+            protected_debt_cost: 0.0,
             guaranteed_rate: 0.0,
             active_count: 0,
             active_set_epoch: 0,
@@ -742,6 +752,8 @@ impl Budget {
             guarantee_service: 0,
             granted: [0.0; 2],
             refunded: [0.0; 2],
+            protected_debt_grants: 0,
+            protected_debt_cost: 0.0,
             last_refill: now,
         });
         if tenant.active == active {
@@ -934,15 +946,59 @@ impl Budget {
             .min(self.normal_total.capacity)
     }
 
-    fn total_can_grant(&self, cost: f64, private: bool) -> bool {
-        // Elastic debt belongs only to the elastic Store and tenant ledgers.
-        // Borrowing from this aggregate bucket could spend credit that a
-        // newly active tenant is about to earn as its private guarantee.
-        if self.normal_total.tokens < cost {
+    fn tenant_guarantee_debt_limit(&self, tenant: &Tenant) -> f64 {
+        self.config
+            .guard_cost
+            .min(tenant.guarantee.rate * self.config.guarantee_burst.as_secs_f64())
+    }
+
+    fn store_guarantee_debt_limit(&self) -> f64 {
+        if self.active_count == 0 {
+            return 0.0;
+        }
+        // Guarantee-partition members have equal rates. Keep this hot-path
+        // check O(1) even when the Store has thousands of known keyspaces.
+        let per_tenant_rate = self.guaranteed_rate / self.active_count as f64;
+        let per_tenant_limit = self
+            .config
+            .guard_cost
+            .min(per_tenant_rate * self.config.guarantee_burst.as_secs_f64());
+        (per_tenant_limit * self.active_count as f64)
+            .min(self.total_rate * self.config.guarantee_burst.as_secs_f64())
+    }
+
+    fn guarantee_can_grant(&self, id: u32, tenant: &Tenant, cost: f64) -> bool {
+        if cost > self.config.guard_cost || tenant.guarantee.capacity < cost {
             return false;
         }
+        let balance = tenant.balance(&tenant.guarantee, self.last_refill);
+        if balance >= cost {
+            return self.total_can_grant(cost, true);
+        }
+        // Borrow only to cross a private-credit boundary that shared elastic
+        // cannot serve. Otherwise ordinary traffic would unnecessarily enter
+        // guarantee debt and lose access to available elastic capacity.
+        !self.stalled
+            && !self.reopening
+            && !self.elastic_eligible(id, cost as u64)
+            && balance - cost >= -self.tenant_guarantee_debt_limit(tenant)
+            && self.normal_total.tokens - cost >= -self.store_guarantee_debt_limit()
+    }
+
+    fn total_can_grant(&self, cost: f64, private: bool) -> bool {
+        // Private grants may borrow only the bounded future guarantee window.
+        // Elastic debt remains confined to the elastic Store and tenant
+        // ledgers and cannot consume that protected window.
         if private {
-            return true;
+            let debt_limit = if self.stalled || self.reopening {
+                0.0
+            } else {
+                self.store_guarantee_debt_limit()
+            };
+            return self.normal_total.tokens - cost >= -debt_limit;
+        }
+        if self.normal_total.tokens < cost {
+            return false;
         }
         let protected = self.protected_credit();
         protected == 0.0 || self.normal_total.tokens - cost >= protected
@@ -950,11 +1006,8 @@ impl Budget {
 
     pub fn guarantee_candidate(&self, id: u32, cost: u64) -> Option<u128> {
         let tenant = self.tenants.get(&id)?;
-        (tenant.active
-            && (cost as f64) <= self.config.guard_cost
-            && tenant.balance(&tenant.guarantee, self.last_refill) >= cost as f64
-            && self.total_can_grant(cost as f64, true))
-        .then_some(tenant.guarantee_service)
+        (tenant.active && self.guarantee_can_grant(id, tenant, cost as f64))
+            .then_some(tenant.guarantee_service)
     }
 
     /// Read the separate credit ledgers without refilling, charging, or
@@ -968,6 +1021,7 @@ impl Budget {
         snapshot.store_tokens = self.normal_total.tokens;
         snapshot.store_elastic_tokens = self.elastic.tokens;
         snapshot.credit_wait = self.wait(id, cost);
+        let guarantee_balance = tenant.balance(&tenant.guarantee, self.last_refill);
         snapshot.state = if self.guarantee_candidate(id, cost).is_some() {
             QueueState::ReadyGuarantee
         } else if self.reopening {
@@ -976,6 +1030,14 @@ impl Budget {
             QueueState::ElasticClosed
         } else if !self.normal_envelope_fits(id, cost) {
             QueueState::LargeCommand
+        } else if guarantee_balance < 0.0 && (cost as f64) <= self.config.guard_cost {
+            QueueState::TenantGuaranteeDebt
+        } else if (cost as f64) <= self.config.guard_cost
+            && tenant.guarantee.capacity >= cost as f64
+            && guarantee_balance - cost as f64 >= -self.tenant_guarantee_debt_limit(tenant)
+            && self.normal_total.tokens - (cost as f64) < -self.store_guarantee_debt_limit()
+        {
+            QueueState::StoreGuaranteeDebt
         } else if self.normal_total.tokens < cost as f64 {
             QueueState::StoreTotalCredit
         } else if !self.total_can_grant(cost as f64, false) {
@@ -1008,7 +1070,10 @@ impl Budget {
     /// Eligibility of this tenant's head; does not reserve any partial credit.
     pub fn elastic_eligible(&self, id: u32, cost: u64) -> bool {
         let tenant = &self.tenants[&id];
-        if !tenant.active || !self.total_can_grant(cost as f64, false) {
+        if !tenant.active
+            || tenant.balance(&tenant.guarantee, self.last_refill) < 0.0
+            || !self.total_can_grant(cost as f64, false)
+        {
             return false;
         }
         let guarantee = if cost as f64 <= self.config.guard_cost {
@@ -1051,7 +1116,17 @@ impl Budget {
             0.0
         };
         let elastic = cost as f64 - guarantee;
-        if tenant.guarantee.tokens < guarantee {
+        let tenant_debt_limit = self
+            .config
+            .guard_cost
+            .min(tenant.guarantee.rate * self.config.guarantee_burst.as_secs_f64());
+        if private && tenant.guarantee.tokens - guarantee < -tenant_debt_limit {
+            return None;
+        }
+        if !private && tenant.guarantee.tokens < guarantee {
+            return None;
+        }
+        if !private && tenant.guarantee.tokens < 0.0 {
             return None;
         }
         if elastic > 0.0 {
@@ -1061,6 +1136,8 @@ impl Budget {
                 return None;
             }
         }
+        let old_store_debt = (-self.normal_total.tokens).max(0.0);
+        let old_tenant_debt = (-tenant.guarantee.tokens).max(0.0);
         self.normal_total.tokens -= cost as f64;
         tenant.guarantee.tokens -= guarantee;
         tenant.elastic.tokens -= elastic;
@@ -1070,6 +1147,16 @@ impl Budget {
         tenant.guarantee_service = tenant.guarantee_service.saturating_add(guarantee as u128);
         self.granted_elastic += elastic;
         self.granted_guarantee += guarantee;
+        if private {
+            let borrowed = ((-tenant.guarantee.tokens).max(0.0) - old_tenant_debt)
+                .max(((-self.normal_total.tokens).max(0.0) - old_store_debt).max(0.0));
+            if borrowed > 0.0 {
+                tenant.protected_debt_grants += 1;
+                tenant.protected_debt_cost += borrowed;
+                self.protected_debt_grants += 1;
+                self.protected_debt_cost += borrowed;
+            }
+        }
         Some(Charge {
             guarantee,
             elastic,
@@ -1114,7 +1201,38 @@ impl Budget {
             ..tenant.elastic
         };
         let private = if cost as f64 <= self.config.guard_cost {
-            guarantee_bucket.wait(cost as f64, Duration::ZERO)
+            let debt_enabled = !self.stalled && !self.reopening;
+            let tenant_debt = if debt_enabled {
+                self.tenant_guarantee_debt_limit(tenant)
+            } else {
+                0.0
+            };
+            let store_debt = if debt_enabled {
+                self.store_guarantee_debt_limit()
+            } else {
+                0.0
+            };
+            let tenant_needed = cost as f64 - tenant_debt;
+            let store_needed = cost as f64 - store_debt;
+            let tenant_wait = if guarantee_bucket.tokens >= tenant_needed {
+                Some(Duration::ZERO)
+            } else {
+                (guarantee_bucket.rate > 0.0).then(|| {
+                    Duration::from_secs_f64(
+                        (tenant_needed - guarantee_bucket.tokens) / guarantee_bucket.rate,
+                    )
+                })
+            };
+            let store_wait = if self.normal_total.tokens >= store_needed {
+                Some(Duration::ZERO)
+            } else {
+                (self.normal_total.rate > 0.0).then(|| {
+                    Duration::from_secs_f64(
+                        (store_needed - self.normal_total.tokens) / self.normal_total.rate,
+                    )
+                })
+            };
+            tenant_wait.zip(store_wait).map(|(a, b)| a.max(b))
         } else {
             None
         };
@@ -1127,11 +1245,17 @@ impl Budget {
             0.0
         };
         let elastic = cost as f64 - guarantee;
+        let private_debt_wait = (guarantee_bucket.tokens < 0.0).then(|| {
+            Duration::from_secs_f64(
+                -guarantee_bucket.tokens / guarantee_bucket.rate.max(f64::MIN_POSITIVE),
+            )
+        });
         let shared = elastic_bucket
             .wait(elastic, self.config.debt)
             .zip(self.elastic.wait(elastic, self.config.debt))
             .zip(self.normal_total.wait(cost as f64, Duration::ZERO))
-            .map(|((a, b), c)| a.max(b).max(c));
+            .map(|((a, b), c)| a.max(b).max(c))
+            .map(|wait| private_debt_wait.map_or(wait, |debt| wait.max(debt)));
         match (private, shared) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -1848,11 +1972,38 @@ impl Budget {
                 guaranteed: tenant.guarantee.rate,
                 elastic: tenant.elastic.rate,
                 guarantee_tokens: tenant.balance(&tenant.guarantee, self.last_refill),
+                guarantee_debt: (-tenant.balance(&tenant.guarantee, self.last_refill)).max(0.0),
+                guarantee_debt_limit: self.tenant_guarantee_debt_limit(tenant),
                 elastic_tokens: tenant.balance(&tenant.elastic, self.last_refill),
                 burst: tenant.guarantee.capacity + tenant.elastic.capacity,
                 grants: tenant.granted,
                 refunds: tenant.refunded,
+                protected_debt_grants: tenant.protected_debt_grants,
+                protected_debt_cost: tenant.protected_debt_cost,
             })
+    }
+
+    pub fn protected_debt(&self) -> f64 {
+        self.tenants
+            .values()
+            .map(|tenant| (-tenant.balance(&tenant.guarantee, self.last_refill)).max(0.0))
+            .sum()
+    }
+
+    pub fn protected_debt_limit(&self) -> f64 {
+        self.store_guarantee_debt_limit()
+    }
+
+    pub fn store_total_debt(&self) -> f64 {
+        (-self.normal_total.tokens).max(0.0)
+    }
+
+    pub fn protected_debt_grants(&self) -> u64 {
+        self.protected_debt_grants
+    }
+
+    pub fn protected_debt_cost(&self) -> f64 {
+        self.protected_debt_cost
     }
 
     /// Safety-domain changes discard exploration evidence without touching
@@ -2439,7 +2590,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn test_credit_observation_separates_tenant_cold_start_from_store_credit() {
+    fn test_credit_observation_separates_guarantee_debt_from_shared_credit() {
         let now = Instant::now();
         let mut budget = Budget::new(config(), now);
         budget.set_active(3, true, now);
@@ -2458,22 +2609,28 @@ pub(super) mod tests {
         budget.observe_queue_credit(3, 10, &mut snapshot);
         assert_eq!(snapshot.state, QueueState::ReadyGuarantee);
         let tenant = budget.tenants.get_mut(&3).unwrap();
-        tenant.guarantee.tokens = 0.0;
+        tenant.guarantee.tokens = -10.0;
         tenant.elastic.tokens = 0.0;
         let store_credit = budget.normal_total.tokens;
         let elastic_credit = budget.elastic.tokens;
         budget.observe_queue_credit(3, 10, &mut snapshot);
-        assert_eq!(snapshot.state, QueueState::TenantElasticCredit);
+        assert_eq!(snapshot.state, QueueState::TenantGuaranteeDebt);
         assert!(snapshot.store_tokens >= 10.0 && snapshot.store_elastic_tokens >= 10.0);
         assert_eq!(budget.normal_total.tokens, store_credit);
         assert_eq!(budget.elastic.tokens, elastic_credit);
         assert_eq!(budget.tenants[&3].elastic.tokens, 0.0);
+
+        // Commands larger than the protected limit still diagnose the shared
+        // elastic ledgers independently of private guarantee debt.
+        budget.tenants.get_mut(&3).unwrap().guarantee.tokens = 0.0;
+        budget.observe_queue_credit(3, 11, &mut snapshot);
+        assert_eq!(snapshot.state, QueueState::TenantElasticCredit);
         budget.tenants.get_mut(&3).unwrap().elastic.tokens = 20.0;
         budget.elastic.tokens = 0.0;
-        budget.observe_queue_credit(3, 10, &mut snapshot);
+        budget.observe_queue_credit(3, 11, &mut snapshot);
         assert_eq!(snapshot.state, QueueState::StoreElasticCredit);
         budget.normal_total.tokens = 0.0;
-        budget.observe_queue_credit(3, 10, &mut snapshot);
+        budget.observe_queue_credit(3, 11, &mut snapshot);
         assert_eq!(snapshot.state, QueueState::StoreTotalCredit);
     }
 
@@ -2588,7 +2745,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn test_reactivation_after_grace_cannot_revive_private_credit_before_feedback() {
+    fn test_reactivation_after_grace_can_borrow_bounded_guarantee() {
         let now = Instant::now();
         let mut budget = Budget::new(config(), now);
         budget.set_active(1, true, now);
@@ -2600,9 +2757,90 @@ pub(super) mod tests {
         budget.set_active(1, true, expired);
         assert_eq!(budget.tenants[&1].guarantee.tokens, 0.0);
         assert_eq!(budget.tenants[&1].elastic.tokens, 0.0);
-        assert!(budget.guarantee_candidate(1, 10).is_none());
+        assert!(budget.guarantee_candidate(1, 10).is_some());
+        assert!(budget.charge(1, 10, true).is_some());
+        assert_eq!(budget.tenants[&1].guarantee.tokens, -10.0);
+        // The aggregate Store bucket still has credit from the previous
+        // active epoch; only this reactivated tenant borrows here.
+        assert_eq!(budget.store_total_debt(), 0.0);
+        assert_eq!(budget.protected_debt_cost(), 10.0);
         assert!(budget.charge(1, 10, false).is_none());
         assert_eq!(budget.idle_guarantee_expired_cost, 20.0);
+    }
+
+    #[test]
+    fn test_protected_debt_bridges_one_empty_guarantee_window() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+
+        assert_eq!(
+            budget.tenant_guarantee_debt_limit(&budget.tenants[&1]),
+            10.0
+        );
+        assert_eq!(budget.store_guarantee_debt_limit(), 10.0);
+        let charge = budget.charge(1, 10, true).unwrap();
+        assert_eq!(budget.tenants[&1].guarantee.tokens, -10.0);
+        assert_eq!(budget.store_total_debt(), 10.0);
+        assert_eq!(budget.protected_debt_grants(), 1);
+        assert_eq!(budget.protected_debt_cost(), 10.0);
+        assert!(budget.guarantee_candidate(1, 10).is_none());
+        assert_eq!(budget.wait(1, 10), Some(Duration::from_millis(50)));
+
+        // Unstarted work returns both views of the borrowed credit exactly.
+        budget.refund(1, charge, true);
+        assert_eq!(budget.tenants[&1].guarantee.tokens, 0.0);
+        assert_eq!(budget.store_total_debt(), 0.0);
+    }
+
+    #[test]
+    fn test_protected_debt_repaid_before_elastic_borrowing() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+        budget.charge(1, 10, true).unwrap();
+
+        // Store credit recovers faster than this tenant's private share. The
+        // tenant cannot switch to elastic while its guarantee is still owed.
+        budget.refill(now + Duration::from_millis(20));
+        assert!(budget.normal_total.tokens >= 11.0);
+        assert!(budget.tenants[&1].guarantee.tokens < 0.0);
+        assert!(budget.charge(1, 11, false).is_none());
+
+        budget.refill(now + Duration::from_millis(50));
+        assert_eq!(budget.tenants[&1].guarantee.tokens, 0.0);
+        assert!(budget.charge(1, 11, false).is_some());
+    }
+
+    #[test]
+    fn test_each_active_tenant_can_use_an_independent_guarantee_debt() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+        budget.set_active(2, true, now);
+
+        assert_eq!(budget.store_guarantee_debt_limit(), 20.0);
+        assert!(budget.charge(1, 10, true).is_some());
+        assert!(budget.charge(2, 10, true).is_some());
+        assert_eq!(budget.store_total_debt(), 20.0);
+        assert!(budget.charge(1, 1, true).is_none());
+        assert!(budget.charge(2, 1, true).is_none());
+    }
+
+    #[test]
+    fn test_reopening_does_not_create_new_guarantee_debt() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+        budget.refill(now + Duration::from_millis(100));
+        budget.normal_total.tokens = 0.0;
+        budget.reopening = true;
+
+        assert!(budget.tenants[&1].guarantee.tokens >= 10.0);
+        assert!(budget.guarantee_candidate(1, 10).is_none());
+        assert_eq!(budget.wait(1, 10), Some(Duration::from_millis(5)));
+        assert!(budget.charge(1, 10, true).is_none());
+        assert_eq!(budget.store_total_debt(), 0.0);
     }
 
     #[test]
@@ -2698,9 +2936,9 @@ pub(super) mod tests {
                 admitted += charge.guarantee;
             }
         }
-        assert_eq!(admitted, 110.0);
-        assert_eq!(budget.total_tokens(), 0.0);
-        assert!(admitted <= 1_000.0 * 0.1 + 10.0);
+        assert_eq!(admitted, 210.0);
+        assert_eq!(budget.total_tokens(), -100.0);
+        assert!(admitted <= 1_000.0 * 0.1 + 10.0 + budget.store_guarantee_debt_limit());
     }
 
     #[test]

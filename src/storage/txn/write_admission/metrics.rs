@@ -284,6 +284,20 @@ pub fn record_timer_wakeup(lateness: Duration) {
     TIMER_WAKEUP_LATENESS.observe(lateness.as_secs_f64());
 }
 
+/// Record the size and largest tenant cohort of one background drain pass.
+/// Immediate grants selected by a submitter are deliberately excluded.
+pub(in crate::storage::txn) fn record_drain_batch(total: usize, largest_tenant: usize) {
+    if total == 0 {
+        return;
+    }
+    DRAIN_BATCH
+        .with_label_values(&["total"])
+        .observe(total as f64);
+    DRAIN_BATCH
+        .with_label_values(&["largest_tenant"])
+        .observe(largest_tenant as f64);
+}
+
 fn command_label(work: Work) -> &'static str {
     use crate::storage::metrics::CommandKind;
     match work.command {
@@ -319,6 +333,14 @@ pub fn record_request_trace(
             REQUEST_STATES
                 .with_label_values(&[&tenant, kind, state.label(), outcome])
                 .inc();
+        }
+        if state.blocked() {
+            let duration = trace.blocked_duration(state, now);
+            if !duration.is_zero() {
+                REQUEST_BLOCKED_DURATION
+                    .with_label_values(&[&tenant, kind, state.label(), outcome])
+                    .observe(duration.as_secs_f64());
+            }
         }
     }
     if seconds < 0.001 {
@@ -614,6 +636,18 @@ lazy_static! {
         "tikv_storage_write_admission_request_observed_states_total",
         "Terminal requests checked in each state at least once; states overlap, not polling visits or blocked durations; write-path allowlist only",
         &["keyspace_id", "type", "state", "outcome"]
+    ).unwrap();
+    static ref REQUEST_BLOCKED_DURATION: HistogramVec = register_histogram_vec!(
+        "tikv_storage_write_admission_request_blocked_duration_seconds",
+        "Per-request time attributed to each blocked state between controller checkpoints; one request may publish multiple states but attributed intervals are disjoint; write-path allowlist only",
+        &["keyspace_id", "type", "state", "outcome"],
+        vec![0.00001,0.00005,0.0001,0.00025,0.0005,0.001,0.002,0.004,0.006,0.008,0.01,0.02,0.05,0.1,0.5,1.0,5.0]
+    ).unwrap();
+    static ref DRAIN_BATCH: HistogramVec = register_histogram_vec!(
+        "tikv_storage_write_admission_drain_batch_commands",
+        "Auto permits dispatched by one background-loop drain pass, total and largest single-tenant cohort; detailed diagnostics only",
+        &["scope"],
+        vec![1.0,2.0,4.0,8.0,16.0,32.0,64.0]
     ).unwrap();
     static ref PERMIT_HOLD: HistogramVec = register_histogram_vec!(
         "tikv_storage_write_admission_permit_hold_seconds",
@@ -1034,6 +1068,14 @@ pub fn record_io<T>(
         ("total_tokens", budget.total_tokens()),
         ("elastic_tokens", budget.store_tokens()),
         ("probe_debt", budget.probe_debt()),
+        ("protected_debt", budget.protected_debt()),
+        ("protected_debt_limit", budget.protected_debt_limit()),
+        ("store_total_debt", budget.store_total_debt()),
+        (
+            "protected_debt_grants",
+            budget.protected_debt_grants() as f64,
+        ),
+        ("protected_debt_granted_cost", budget.protected_debt_cost()),
         ("probe_outstanding", f64::from(budget.probe_outstanding())),
         ("changes", budget.changes as f64),
         ("capacity_shortfall", budget.shortfall),
@@ -1102,6 +1144,8 @@ pub fn record_io<T>(
                 ("effective_guarantee_rate", tenant.guaranteed),
                 ("elastic_borrow_rate_limit", tenant.elastic),
                 ("guarantee_tokens", tenant.guarantee_tokens),
+                ("guarantee_debt", tenant.guarantee_debt),
+                ("guarantee_debt_limit", tenant.guarantee_debt_limit),
                 ("elastic_tokens", tenant.elastic_tokens),
                 ("burst_cost", tenant.burst),
                 (
@@ -1112,6 +1156,8 @@ pub fn record_io<T>(
                 ("granted_elastic_cost", tenant.grants[1]),
                 ("refunded_guarantee_cost", tenant.refunds[0]),
                 ("refunded_elastic_cost", tenant.refunds[1]),
+                ("protected_debt_grants", tenant.protected_debt_grants as f64),
+                ("protected_debt_granted_cost", tenant.protected_debt_cost),
             ],
         );
     }

@@ -26,6 +26,7 @@ use tokio::sync::Notify;
 use self::controller::{
     Action as Decision, Controller, Health, Limits, Pressure, Request, Reservation, Sample,
 };
+pub(super) use self::metrics::record_drain_batch;
 pub use self::{
     budget::Config as IoConfig,
     controller::{CostModel, Mode, Rejection, TenantCeilingPolicy},
@@ -35,6 +36,17 @@ pub use self::{
 pub enum Action<T> {
     Run(T, Option<Permit<T>>),
     Reject(T, Rejection),
+}
+
+impl<T> Action<T> {
+    /// Return the tenant of an admitted Auto request. Off and DryRun requests
+    /// have no permit and are intentionally excluded from drain diagnostics.
+    pub(super) fn admitted_tenant(&self) -> Option<u32> {
+        match self {
+            Self::Run(_, Some(permit)) => Some(permit.tenant()),
+            Self::Run(_, None) | Self::Reject(..) => None,
+        }
+    }
 }
 
 /// The input to the cost formula at the post-TxnFile, pre-latch boundary.
@@ -493,6 +505,10 @@ pub struct Permit<T> {
 }
 
 impl<T> Permit<T> {
+    fn tenant(&self) -> u32 {
+        self.reservation.as_ref().unwrap().tenant()
+    }
+
     /// Request-lifetime ownership survives Off/Auto switches. The scheduler
     /// must skip only this request's downstream Store byte limiter.
     pub fn owns_store_limiter(&self) -> bool {
