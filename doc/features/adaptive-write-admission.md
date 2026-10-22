@@ -52,18 +52,27 @@ With Store enforcement enabled, it additionally combines
 early memory regulation with the independent Store emergency guard. One-second
 O(1) observations count Arena allocation capacity and Crossbeam retained-object
 estimates, including reader-held retired generations, independently of the
-legacy heartbeat/submitted-size gauges. The guard reserves a quarter of the
-soft/hard gap and projects positive growth across observation/response latency.
-It can stop new foreground grants, including guarantee and probes; it never
-blocks apply/flush and cannot retract old writes. Low-water confirmation and
-small, backed-off probes reopen the same R without minting credit. This is not
-an absolute memory bound or follower fan-in coordination.
+legacy heartbeat/submitted-size gauges. Positive growth projected across
+observation/response latency continuously reduces the single R; predicted
+exhaustion closes elastic before private service. Full pauses are reserved for
+extreme process-memory risk or stale observations, not memtable hard occupancy
+alone. Private service reopens before elastic. Apply/flush never wait on the
+guard, and old writes cannot be retracted. This is not an absolute memory bound
+or follower fan-in coordination.
 
-Actual grants can anchor the elastic allocation; they must not turn unused
-private guarantees into a lower capacity estimate. Equal guarantees shrink
-proportionally only when sustained growth forecasts approach the guard's
-headroom, with renewed confirmation after each cut. A nearly flat plateau above
-soft must not keep shrinking the partition.
+`storage.write-admission.dynamic-ceiling.process-memory-emergency-usage-ratio`
+is startup-only, defaults to 0.95, and must be finite and in (0, 1). It uses the
+TiKV cgroup/system memory quota, independently of memtable soft/hard. Its pause
+requires stalled allocation reclamation; a final boundary halfway to 100%
+protects against real exhaustion even if tiny releases still occur. Detailed
+trigger, staged recovery and rate validation rules are below.
+
+The smooth rate curve uses one anchor per pressure episode; unchanged occupancy
+cannot repeatedly spend another multiplicative cut. Unused private guarantees
+are not a lower capacity estimate. Equal guarantees shrink proportionally only
+when sustained growth threatens headroom after old elastic grants retire, with
+renewed confirmation after each cut. A nearly flat plateau above soft must not
+keep shrinking the partition.
 
 A permit records Store ownership at grant. Owned requests skip only the later
 Store byte consume/refund, preserving RegionLimiter. Off/DryRun and unowned
@@ -172,8 +181,9 @@ by `storage.scheduler-worker-pool-size`: four workers allow 16384 commands acros
 all keyspaces. This is one Store-wide limit, not an individual worker queue cap
 or a per-tenant allowance. Zero and overflowing limits are rejected at startup.
 At most 8192 tenant records exist. These are resource bounds, not throughput
-settings. Existing global process-memory pressure blocks new grants while
-deadlines still expire.
+settings. With Store protection enabled, dynamic admission uses the memory
+emergency policy below. Legacy admission and disabled Store protection retain
+the existing process-pressure gate. Deadlines expire in every protection state.
 Waiting callbacks are dispatched outside the controller lock, at most 64 per
 worker turn. The effective admission deadline is the earlier of the command
 deadline and `max-wait`.
@@ -192,7 +202,7 @@ reclaimed by their admission deadline or shutdown.
 | --- | --- |
 | Raft IO/WAL | The recent one-second physical persist, channel/pending wait, batch size, and live queue age are the preferred feedback. The coarse WAL batch lifetime/busy signal is a fallback in the same IO domain, not another independent cut vote. |
 | Apply | Committed batch lifetime through apply completion, including queued/paused/split work; age or completed interval peak >= 100 ms. |
-| LSM | Combined Auto uses one-second allocation observations: soft pressure first cuts elastic, continued growth/headroom exhaustion can reduce equal guarantees, and an independent guard pauses grants near hard. Without dynamic admission, compatibility feedback retains the roughly 10 s Store usage source. Region pressure stays with RegionLimiter. |
+| LSM | Combined Auto uses one-second allocation observations and continuous soft→hard rate contraction: elastic shrinks first, sustained overload may shrink equal guarantees, and only extreme/stalled recovery or stale observations pauses every grant. Without dynamic admission, compatibility feedback retains the roughly 10 s Store usage source. Region pressure stays with RegionLimiter. |
 
 Fast observations run every 100 ms. Ordinary Raft IO cuts require three consecutive
 disjoint pressured one-second windows; missing or unpressured windows reset the
@@ -257,12 +267,40 @@ memory bound. This slow-source gate remains armed after the cut cause clears.
 Each accepted probe raises R by 5%, then validates the slow source again before
 another increase. A cut or mode switch interrupts outstanding probe validation;
 Off/DryRun time cannot validate a probe. These uncombined compatibility rules do not add a second cut to combined memory
-regulation. The combined path anchors soft cuts to actual grants, keeps the
-equal-guarantee boundary until capacity pressure requires crossing it, and
-validates recovery probes for 20–80 seconds with rollback/backoff. IO and memory
-health accumulate in parallel; the memory gate must pass before every increase.
-Shared
+regulation. The combined path anchors a smooth occupancy curve to R once per
+pressure episode, instead of repeatedly multiplying the same memory evidence.
+Projected occupancy between soft and hard exponentially reduces the elastic
+remainder towards the equal-guarantee partition. Each new source epoch can cut
+R once, by at most 20%; ordinary soft pressure requires three seconds of
+confirmation, while predicted exhaustion can act sooner. Earned private credit
+and actual debt survive these cuts. Continued growth may proportionally reduce
+private shares only after older elastic grants retire and five seconds confirm
+private-partition overload. A stable plateau cannot repeatedly shrink them.
 IO/apply and memory candidates still change only one R per decision.
+
+The Store source separately records flush installation and actual allocation
+releases, including retired generations. A flush does not prove reclamation
+while readers still pin its memtables. Predicted exhaustion closes elastic and
+large-command probes, preserving earned private service within R. Full pauses
+require no allocation reclamation for five seconds together with process RSS at
+`process-memory-emergency-usage-ratio` (default 0.95 of the TiKV cgroup/system
+memory quota). Memtable hard pressure continues reducing private shares rather
+than imposing an unconditional all-tenant stop. A final process-exhaustion boundary halfway from that ratio to
+1.0 (97.5% by default) pauses independently of small reclaim events. Stale
+producer observations also fail closed. Apply, flush and reclamation never wait
+on this foreground guard. None of these boundaries is an in-flight reservation
+or a strict allocation cap.
+
+Fresh safe projections below soft and process usage below 98% of the emergency
+ratio reopen private service after three seconds; positive growth is allowed
+while the projection is safe. Elastic waits ten safe seconds and must also clear
+ordinary process pressure. Reduced private shares may recover towards N*G before
+elastic exploration, with fresh healthy IO/apply, retired old work and bounded
+five-second steps. Memory capacity probes retain 20–80 second validation and
+rollback/backoff. A completed flush plus actual reclamation back to the prior
+probe's occupancy can validate the next step after five seconds, without
+bypassing a failed probe's longer backoff. A brief soft excursion alone does not
+roll back a probe. Health and physical retirement still gate every R increase.
 
 A bounded upward probe, including recovery from an IO-only cut, recognizes
 periodic batches whose elastic grants use at least 95% of their available rate
@@ -455,10 +493,12 @@ only elastic allocation. After memory regulation, the first recovery still uses
 history. Partition demand may replace utilization-based demand only when that
 memory-regulated Store actually has waiting private or elastic work. Both demand
 forms use the same bounded low-water IO history; evidence collected near soft
-cannot fund a fast probe after a single low-water sample. Every increase retains the full
-20–80s memory validation interval. Near soft, ordinary 5% recovery applies.
-Cuts, private guarantees, large-command debt, and emergency/stall gates are
-unchanged. `store_memory{kind="recovery_ready"}` and recovery reason
+cannot fund a fast probe after a single low-water sample. Every increase retains
+memory validation; an observed flush/reclaim response may shorten a successful
+probe's confirmation as described above. Near soft, ordinary 5% recovery applies.
+The existing shallow-queue guarantee-debt policy remains bounded and does not
+bypass memory protection; memory-protected or IO-reopening service cannot create
+new private debt. `store_memory{kind="recovery_ready"}` and recovery reason
 `confirming_memory` distinguish memory confirmation from IO confirmation;
 `regulated_history` remains set across successful recovery. `recovery_ready`
 reports only the memory gate (and is true when that gate is inactive), not the

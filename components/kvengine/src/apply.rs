@@ -5,7 +5,7 @@ use std::{
     fmt::{Debug, Formatter},
     iter::Iterator,
     ops::Deref,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
 };
 
 use bytes::Buf;
@@ -521,6 +521,7 @@ impl EngineCore {
         if cs.has_flush() {
             ENGINE_APPLY_CHANGE_SET_COUNTER.flush.inc();
             self.apply_flush(&shard, cs);
+            self.flush_completed.fetch_add(1, Ordering::Relaxed);
         } else if cs.has_compaction()
             || cs.has_destroy_range()
             || cs.has_truncate_ts()

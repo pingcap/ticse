@@ -12,6 +12,7 @@ pub enum QueueState {
     TenantFifo,
     ProcessMemory,
     StoreMemory,
+    MemoryElastic,
     InflightCount,
     InflightBytes,
     Bootstrap,
@@ -32,10 +33,11 @@ pub enum QueueState {
 
 impl QueueState {
     /// Complete, bounded metric vocabulary in discriminant order.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::TenantFifo,
         Self::ProcessMemory,
         Self::StoreMemory,
+        Self::MemoryElastic,
         Self::InflightCount,
         Self::InflightBytes,
         Self::Bootstrap,
@@ -60,6 +62,7 @@ impl QueueState {
             Self::TenantFifo => "tenant_fifo",
             Self::ProcessMemory => "process_memory",
             Self::StoreMemory => "store_memory",
+            Self::MemoryElastic => "memory_elastic",
             Self::InflightCount => "inflight_count",
             Self::InflightBytes => "inflight_bytes",
             Self::Bootstrap => "bootstrap",

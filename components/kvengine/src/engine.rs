@@ -214,6 +214,8 @@ impl Engine {
             store_limiter,
             write_pressure: Default::default(),
             memtable_memory_usage: Default::default(),
+            flush_completed: AtomicU64::new(0),
+            process_memory_limit: tikv_util::sys::SysQuota::memory_limit_in_bytes(),
             free_tx,
             loaded: AtomicBool::new(false),
             file_locks,
@@ -508,6 +510,10 @@ impl Engine {
             soft,
             hard,
             enabled: self.store_limiter.enabled(),
+            flush_completed: self.flush_completed.load(Ordering::Relaxed),
+            reclaimed_bytes: self.memtable_memory_usage.reclaimed_bytes(),
+            process_memory_ratio: tikv_util::sys::get_global_memory_usage() as f64
+                / self.process_memory_limit.max(1) as f64,
         }
     }
 
@@ -554,6 +560,9 @@ pub struct EngineCore {
     /// Store-local observations shared with foreground write admission.
     pub write_pressure: crate::write_pressure::WritePressure,
     pub(crate) memtable_memory_usage: MemTableMemoryUsage,
+    /// Completed flush installations, independent of metrics flushing.
+    pub(crate) flush_completed: AtomicU64,
+    pub(crate) process_memory_limit: u64,
     pub(crate) free_tx: mpsc::Sender<FreeMemMsg>,
     pub(crate) loaded: AtomicBool,
     pub(crate) file_locks: Vec<Mutex<()>>,

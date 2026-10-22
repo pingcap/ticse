@@ -1024,6 +1024,9 @@ pub struct DynamicWriteCeilingConfig {
     pub raft_io_queue_wait_pressure_threshold: ReadableDuration,
     pub raft_io_queue_wait_recovery_threshold: ReadableDuration,
     pub raft_io_stall_age_threshold: ReadableDuration,
+    /// Fraction of the TiKV cgroup/system memory quota. Full memory stops
+    /// require this pressure together with stalled flush/reclamation.
+    pub process_memory_emergency_usage_ratio: f64,
 }
 
 impl Default for DynamicWriteCeilingConfig {
@@ -1042,6 +1045,7 @@ impl Default for DynamicWriteCeilingConfig {
             raft_io_queue_wait_pressure_threshold: ReadableDuration::millis(1),
             raft_io_queue_wait_recovery_threshold: ReadableDuration::micros(500),
             raft_io_stall_age_threshold: ReadableDuration::millis(10),
+            process_memory_emergency_usage_ratio: 0.95,
         }
     }
 }
@@ -1062,10 +1066,19 @@ impl DynamicWriteCeilingConfig {
             queue_pressure: self.raft_io_queue_wait_pressure_threshold.0,
             queue_recovery: self.raft_io_queue_wait_recovery_threshold.0,
             stall: self.raft_io_stall_age_threshold.0,
+            process_memory_emergency_ratio: self.process_memory_emergency_usage_ratio,
         })
     }
 
     fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if !self.process_memory_emergency_usage_ratio.is_finite()
+            || self.process_memory_emergency_usage_ratio <= 0.0
+            || self.process_memory_emergency_usage_ratio >= 1.0
+        {
+            return Err(
+                "dynamic ceiling process-memory-emergency-usage-ratio must be in (0, 1)".into(),
+            );
+        }
         let finite_cost = |v: u64| v > 0 && v <= (1 << 53);
         if !finite_cost(self.initial_store_admission_cost_per_sec)
             || !finite_cost(self.tenant_guarantee_cost_per_sec)
@@ -1318,6 +1331,33 @@ mod tests {
         storage.write_admission.max_inflight_commands_per_worker = usize::MAX;
         storage.scheduler_worker_pool_size = 4;
         assert!(storage.validate().is_err());
+    }
+
+    #[test]
+    fn test_write_admission_memory_emergency_config_is_finite_and_bounded() {
+        let config: WriteAdmissionConfig = toml::from_str(
+            "[dynamic-ceiling]\nenabled = true\nprocess-memory-emergency-usage-ratio = 0.96",
+        )
+        .unwrap();
+        assert_eq!(
+            config
+                .dynamic_ceiling
+                .runtime()
+                .unwrap()
+                .process_memory_emergency_ratio,
+            0.96
+        );
+        config.validate().unwrap();
+        for value in [0.0, 1.0, -0.1, f64::NAN, f64::INFINITY] {
+            let mut invalid = config.clone();
+            invalid.dynamic_ceiling.process_memory_emergency_usage_ratio = value;
+            assert!(invalid.validate().is_err());
+        }
+        let encoded = toml::to_string(&config).unwrap();
+        assert_eq!(
+            toml::from_str::<WriteAdmissionConfig>(&encoded).unwrap(),
+            config
+        );
     }
 
     #[test]

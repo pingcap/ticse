@@ -151,6 +151,8 @@ pub struct Config {
     pub queue_pressure: Duration,
     pub queue_recovery: Duration,
     pub stall: Duration,
+    /// Process RSS/quota watermark; the guard also requires stalled reclaim.
+    pub process_memory_emergency_ratio: f64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -406,6 +408,7 @@ pub struct Budget {
     awaiting_relief: bool,
     stall_samples: usize,
     stalled: bool,
+    memory_protected: bool,
     reopening: bool,
     restart_probe: RestartProbe,
     stall_recovery: StallRecovery,
@@ -507,6 +510,7 @@ impl Budget {
             awaiting_relief: false,
             stall_samples: 0,
             stalled: false,
+            memory_protected: false,
             reopening: false,
             restart_probe: RestartProbe::None,
             stall_recovery: StallRecovery::default(),
@@ -541,6 +545,17 @@ impl Budget {
                 .tenants
                 .values()
                 .any(|tenant| tenant.guarantee.tokens < 0.0 || tenant.elastic.tokens < 0.0)
+    }
+
+    /// Rate contraction drops shared burst credit without erasing earned
+    /// private guarantees or forgiving any Store/tenant debt.
+    pub fn reset_elastic_credit(&mut self, now: Instant) {
+        self.refill(now);
+        self.elastic.tokens = self.elastic.tokens.min(0.0);
+        for tenant in self.tenants.values_mut() {
+            tenant.elastic.tokens = tenant.elastic.tokens.min(0.0);
+        }
+        self.normal_total.tokens = self.normal_total.tokens.min(self.protected_credit());
     }
 
     pub fn reset_positive(&mut self, now: Instant) {
@@ -644,6 +659,19 @@ impl Budget {
         self.last_refill = now;
     }
 
+    /// Memory recovery restores private service before elastic. Discard only
+    /// positive shared credit on entry; private credit and real debt survive.
+    pub fn protect_memory(&mut self, protected: bool, now: Instant) {
+        if protected && !self.memory_protected {
+            self.refill(now);
+            self.elastic.tokens = self.elastic.tokens.min(0.0);
+            for tenant in self.tenants.values_mut() {
+                tenant.elastic.tokens = tenant.elastic.tokens.min(0.0);
+            }
+        }
+        self.memory_protected = protected;
+    }
+
     /// Divide one finite Store rate into equal private shares and an elastic
     /// remainder. Inactive tenants retain a brief place in the partition; an
     /// inactive tenant with debt stays until its original source is repaid.
@@ -676,7 +704,7 @@ impl Budget {
             self.guaranteed_rate / self.active_count as f64
         };
         let elastic_rate = (rate - self.guaranteed_rate).max(0.0);
-        self.effective_rate = if self.stalled || self.reopening {
+        self.effective_rate = if self.stalled || self.reopening || self.memory_protected {
             0.0
         } else {
             elastic_rate
@@ -840,6 +868,7 @@ impl Budget {
             && (self.reopening || !self.normal_envelope_fits(id, cost))
             && self.total_rate > 0.0
             && !self.stalled
+            && !self.memory_protected
             && !self.probe_outstanding
             && self.probe_debt == 0.0
             && self
@@ -980,6 +1009,7 @@ impl Budget {
         // guarantee debt and lose access to available elastic capacity.
         allow_debt
             && !self.stalled
+            && !self.memory_protected
             && !self.reopening
             && !self.elastic_eligible(id, cost as u64)
             && balance - cost >= -self.tenant_guarantee_debt_limit(tenant)
@@ -991,7 +1021,7 @@ impl Budget {
         // Elastic debt remains confined to the elastic Store and tenant
         // ledgers and cannot consume that protected window.
         if private {
-            let debt_limit = if self.stalled || self.reopening {
+            let debt_limit = if self.stalled || self.reopening || self.memory_protected {
                 0.0
             } else {
                 self.store_guarantee_debt_limit()
@@ -1035,6 +1065,8 @@ impl Budget {
         let guarantee_balance = tenant.balance(&tenant.guarantee, self.last_refill);
         snapshot.state = if self.guarantee_candidate(id, cost, allow_debt).is_some() {
             QueueState::ReadyGuarantee
+        } else if self.memory_protected {
+            QueueState::MemoryElastic
         } else if self.reopening {
             QueueState::IoReopening
         } else if self.stalled {
@@ -1081,7 +1113,8 @@ impl Budget {
     /// Eligibility of this tenant's head; does not reserve any partial credit.
     pub fn elastic_eligible(&self, id: u32, cost: u64) -> bool {
         let tenant = &self.tenants[&id];
-        if !tenant.active
+        if self.memory_protected
+            || !tenant.active
             || tenant.balance(&tenant.guarantee, self.last_refill) < 0.0
             || !self.total_can_grant(cost as f64, false)
         {
@@ -1109,7 +1142,7 @@ impl Budget {
     }
 
     pub fn charge(&mut self, id: u32, cost: u64, private: bool) -> Option<Charge> {
-        if !self.total_can_grant(cost as f64, private) {
+        if (!private && self.memory_protected) || !self.total_can_grant(cost as f64, private) {
             return None;
         }
         let tenant = self.tenants.get_mut(&id)?;
@@ -1621,6 +1654,7 @@ impl Budget {
             decision.queue_stable &= fresh && !live_queue_growth;
             decision.probe_safe &= probe_was_unblocked
                 && !self.stalled
+                && !self.memory_protected
                 && !self.ineffective
                 && fresh
                 && old_work_retired
@@ -1806,6 +1840,7 @@ impl Budget {
         }
         let safety_recoverable = lane_was_open
             && !self.stalled
+            && !self.memory_protected
             && old_work_retired
             && !growing
             && !live_stall
@@ -1870,6 +1905,7 @@ impl Budget {
             && old_work_retired
             && cooled
             && !self.stalled
+            && !self.memory_protected
             && !self.reopening
             && !self.ineffective
             && if self.effective_rate > 0.0 {
@@ -1890,6 +1926,7 @@ impl Budget {
         }
         let probe_safe = probe_was_unblocked
             && !self.stalled
+            && !self.memory_protected
             && !self.ineffective
             && old_work_retired
             && sample.persist.count >= 200
@@ -1923,6 +1960,7 @@ impl Budget {
             && old_work_retired
             && cooled
             && !self.stalled
+            && !self.memory_protected
             && !self.ineffective
             && self.demand_windows >= 3
             && self
@@ -1931,6 +1969,7 @@ impl Budget {
         let probe_health_ready = probe_safe
             && cooled
             && !self.stalled
+            && !self.memory_protected
             && !self.ineffective
             && self
                 .probe_healthy_since
@@ -2313,6 +2352,7 @@ pub(super) mod tests {
             queue_pressure: Duration::from_millis(1),
             queue_recovery: Duration::from_micros(500),
             stall: Duration::from_millis(10),
+            process_memory_emergency_ratio: 0.95,
         }
     }
 
@@ -2423,6 +2463,53 @@ pub(super) mod tests {
             decision = budget.update(periodic_sample(at, (second - 1) * 10 + tick, second), at);
         }
         decision
+    }
+
+    #[test]
+    fn test_memory_protection_preserves_earned_guarantee_and_closes_elastic() {
+        let at = Instant::now();
+        let mut budget = Budget::new(config(), at);
+        budget.set_active(1, true, at);
+        budget.set_active(2, true, at);
+        let now = at + Duration::from_millis(100);
+        budget.refill(now);
+        let earned = budget.tenants[&1].guarantee.tokens;
+        assert!(earned >= 10.0);
+        budget.protect_memory(true, now);
+        budget.allocate(1_000.0, now);
+        assert_eq!(budget.tenants[&1].guarantee.tokens, earned);
+        assert_eq!(budget.effective_rate, 0.0);
+        assert!(budget.guarantee_candidate(1, 10, true).is_some());
+        assert!(budget.charge(1, 10, true).is_some());
+        assert!(!budget.elastic_eligible(2, 100));
+        assert!(budget.charge(2, 100, false).is_none());
+        budget.protect_memory(false, now);
+        budget.allocate(1_000.0, now);
+        assert!(budget.effective_rate > 0.0);
+        assert_eq!(budget.elastic.tokens, 0.0);
+    }
+
+    #[test]
+    fn test_smooth_memory_cut_keeps_private_credit_and_real_debt() {
+        let at = Instant::now();
+        let mut budget = Budget::new(config(), at);
+        budget.set_active(1, true, at);
+        budget.set_active(2, true, at);
+        let now = at + Duration::from_millis(100);
+        budget.refill(now);
+        for _ in 0..3 {
+            assert!(budget.charge(1, 10, true).is_some());
+        }
+        let owed = budget.tenants[&1].guarantee.tokens;
+        let earned = budget.tenants[&2].guarantee.tokens;
+        assert!(owed < 0.0);
+        assert!(earned > 0.0);
+        budget.reset_elastic_credit(now);
+        budget.allocate(800.0, now);
+        assert_eq!(budget.tenants[&1].guarantee.tokens, owed);
+        assert_eq!(budget.tenants[&2].guarantee.tokens, earned);
+        assert!(budget.charge(2, 10, true).is_some());
+        assert!(!budget.elastic_eligible(1, 100));
     }
 
     #[test]

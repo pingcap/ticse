@@ -301,8 +301,10 @@ mod tests {
             assert!(store.bytes() >= initial);
             drop(successor);
             assert_eq!(store.bytes(), initial);
+            let reclaimed = store.reclaimed_bytes();
             drop(iter);
             assert_eq!(store.bytes(), 0);
+            assert_eq!(store.reclaimed_bytes() - reclaimed, initial);
         }
     }
 

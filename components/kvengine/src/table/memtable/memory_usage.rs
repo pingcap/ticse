@@ -13,18 +13,31 @@ use std::sync::{
 /// snapshots or split children does not duplicate its charge. This is not RSS,
 /// an allocation quota, or an estimate of writes that have not reached apply.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct MemTableMemoryUsage(Arc<AtomicU64>);
+pub(crate) struct MemTableMemoryUsage(Arc<MemoryUsage>);
+
+#[derive(Debug, Default)]
+struct MemoryUsage {
+    bytes: AtomicU64,
+    reclaimed: AtomicU64,
+}
 
 impl MemTableMemoryUsage {
     pub(super) fn add(&self, bytes: u64) {
-        self.0.fetch_add(bytes, Ordering::Relaxed);
+        self.0.bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
     pub(super) fn remove(&self, bytes: u64) {
-        self.0.fetch_sub(bytes, Ordering::Relaxed);
+        self.0.bytes.fetch_sub(bytes, Ordering::Relaxed);
+        self.0.reclaimed.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Allocation-lifetime releases, including old generations. This is a
+    /// progress counter, not a reservation or a write-path memory ledger.
+    pub(crate) fn reclaimed_bytes(&self) -> u64 {
+        self.0.reclaimed.load(Ordering::Relaxed)
     }
 
     pub(crate) fn bytes(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
+        self.0.bytes.load(Ordering::Relaxed)
     }
 }

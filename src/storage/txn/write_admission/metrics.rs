@@ -762,6 +762,11 @@ lazy_static! {
         "Allocation observations, independent safety guard and memory rate candidates",
         &["kind"]
     ).unwrap();
+    static ref MEMORY_GUARD_STATE: GaugeVec = register_gauge_vec!(
+        "tikv_storage_write_admission_memory_guard_state",
+        "Bounded current and last-entry memory guard reasons",
+        &["phase", "reason"]
+    ).unwrap();
     pub static ref OUTCOMES: IntCounterVec = register_int_counter_vec!(
         "tikv_storage_write_admission_requests_total",
         "Admission decisions",
@@ -826,6 +831,35 @@ fn record_with_memory_source<T>(
                 now.saturating_duration_since(s.at).as_secs_f64()
             }),
         ),
+        (
+            "process_memory_ratio",
+            guard.sample.map_or(f64::NAN, |s| s.process_memory_ratio),
+        ),
+        ("process_emergency_ratio", guard.process_emergency_ratio),
+        (
+            "flush_completed",
+            guard.sample.map_or(0.0, |s| s.flush_completed as f64),
+        ),
+        (
+            "reclaimed_bytes",
+            guard.sample.map_or(0.0, |s| s.reclaimed_bytes as f64),
+        ),
+        ("recovery_stalled", f64::from(guard.recovery_stalled(now))),
+        (
+            "recovery_progress_age_seconds",
+            guard.recovery_age(now).as_secs_f64(),
+        ),
+        ("safe_for_seconds", guard.safe_for(now).as_secs_f64()),
+        ("elastic_protected", f64::from(guard.protecting)),
+        ("guard_paused_seconds", guard.paused_seconds(now)),
+        ("guard_entry_allocated_bytes", guard.entry_bytes as f64),
+        ("guard_entry_projected_bytes", guard.entry_projected),
+        ("guard_entry_growth_bytes_per_second", guard.entry_growth),
+        ("guard_entry_process_ratio", guard.entry_process_ratio),
+        (
+            "smooth_target_cost_per_second",
+            memory.target_rate.unwrap_or(f64::NAN),
+        ),
         ("growth_bytes_per_second", guard.growth),
         ("source_generation", memory.samples as f64),
         ("guarantee_shrink_risk", f64::from(memory.guarantee_risk)),
@@ -855,6 +889,21 @@ fn record_with_memory_source<T>(
         ),
     ] {
         MEMORY.with_label_values(&[name]).set(value);
+    }
+    for (phase, current) in [("current", guard.reason), ("entry", guard.entry_reason)] {
+        for reason in [
+            "initial",
+            "stale_memory",
+            "process_memory_stalled",
+            "process_memory_exhausted",
+            "protect_guarantee",
+            "guarantee_reopened",
+            "elastic_reopened",
+        ] {
+            MEMORY_GUARD_STATE
+                .with_label_values(&[phase, reason])
+                .set(f64::from(reason == current));
+        }
     }
     let reserved = c.reserved_head_status(now);
     let mut ceiling_values = BTreeMap::new();
@@ -1367,6 +1416,9 @@ mod tests {
             soft: 600,
             hard: 1000,
             enabled: false,
+            flush_completed: 0,
+            reclaimed_bytes: 0,
+            process_memory_ratio: 0.0,
         }
     }
 

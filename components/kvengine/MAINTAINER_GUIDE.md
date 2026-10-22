@@ -1474,8 +1474,15 @@ Why:
 - Store limiter retains its byte-rate curve for unowned/Off/DryRun requests.
   Dynamic foreground admission uses its independent `store_guard` with the same
   soft/hard limits; a request-lifetime permit bypasses only the old Store bucket.
-  The guard never blocks committed apply or reclamation and does not convert cost
-  to bytes. Region limiters remain independent.
+  Ordinary pressure continuously reduces the single admission rate, preserving
+  earned private credit. Predicted exhaustion closes elastic first. Full stops
+  require stale observations or extreme process-memory risk; actual memtable
+  hard pressure alone continues reducing the private partition rather than
+  stopping every tenant; private service reopens before elastic. Allocation release and flush
+  installation are separate O(1) progress observations: a flushed generation
+  retained by a snapshot is not reclaimed. The guard never blocks committed
+  apply or reclamation and does not convert cost to bytes. Region limiters
+  remain independent.
 - Store enforcement can be disabled independently of Region limiters at startup.
   Keep its configured soft/hard boundaries when disabled: Store LSM observations
   still use the soft boundary, independently of token-bucket enforcement.

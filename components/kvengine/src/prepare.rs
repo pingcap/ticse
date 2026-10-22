@@ -160,6 +160,8 @@ impl EngineCore {
             store_limiter: Arc::new(limiter::StoreLimiter::dummy()),
             write_pressure: Default::default(),
             memtable_memory_usage: Default::default(),
+            flush_completed: AtomicU64::new(0),
+            process_memory_limit: tikv_util::sys::SysQuota::memory_limit_in_bytes(),
             free_tx,
             loaded: std::sync::atomic::AtomicBool::new(false),
             file_locks,

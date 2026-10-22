@@ -293,6 +293,7 @@ pub enum TenantBlock {
     None,
     ProcessMemory,
     StoreMemory,
+    MemoryElastic,
     InflightCount,
     InflightBytes,
     Ready,
@@ -302,10 +303,11 @@ pub enum TenantBlock {
 
 impl TenantBlock {
     /// The bounded labels exported together as a one-hot tenant snapshot.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::None,
         Self::ProcessMemory,
         Self::StoreMemory,
+        Self::MemoryElastic,
         Self::InflightCount,
         Self::InflightBytes,
         Self::Ready,
@@ -319,6 +321,7 @@ impl TenantBlock {
             Self::None => "none",
             Self::ProcessMemory => "process_memory",
             Self::StoreMemory => "store_memory",
+            Self::MemoryElastic => "memory_elastic",
             Self::InflightCount => "inflight_count",
             Self::InflightBytes => "inflight_bytes",
             Self::Ready => "ready",
@@ -646,6 +649,7 @@ impl<T> Controller<T> {
     pub fn set_io_budget(&mut self, config: IoConfig, now: Instant) {
         debug_assert!(self.requests.is_empty() && self.inflight_count == 0);
         self.rate = Some(config.initial_rate);
+        self.memory.guard.process_emergency_ratio = config.process_memory_emergency_ratio;
         self.io_budget = Some(Budget::new(config, now));
         self.recovery = super::recovery::Recovery::new(now);
         self.validated_rate = None;
@@ -671,6 +675,7 @@ impl<T> Controller<T> {
     fn allocate_io(&mut self, now: Instant) {
         let safe = self.safe_rate();
         if let Some(budget) = &mut self.io_budget {
+            budget.protect_memory(self.memory.guard.protecting, now);
             budget.allocate(safe, now);
         }
     }
@@ -727,6 +732,8 @@ impl<T> Controller<T> {
                         .is_some()
                     {
                         TenantBlock::Ready
+                    } else if self.memory.guard.protecting {
+                        TenantBlock::MemoryElastic
                     } else if !budget.elastic_eligible(r.tenant, r.cost) {
                         TenantBlock::TenantCredit
                     } else {
@@ -1707,7 +1714,7 @@ impl<T> Controller<T> {
         let memory_candidate = if now.saturating_duration_since(self.last_adjust) >= ADJUST_INTERVAL
         {
             self.memory
-                .candidate(rate, nominal, demand, now)
+                .candidate(rate, nominal, demand, drained, now)
                 .filter(|next| next.is_normal() && *next < rate)
         } else {
             None
@@ -1752,7 +1759,12 @@ impl<T> Controller<T> {
                 self.recovery.cut(safety_causes & LSM_CAUSE != 0, now);
                 if memory_candidate.is_some() {
                     self.memory.cut(now);
-                    self.io_budget.as_mut().unwrap().reset_positive(now);
+                    let budget = self.io_budget.as_mut().unwrap();
+                    if self.memory.guard.blocked(now) {
+                        budget.reset_positive(now);
+                    } else {
+                        budget.reset_elastic_credit(now);
+                    }
                 }
                 self.last_adjust = now;
                 self.healthy_since = None;
@@ -1776,6 +1788,31 @@ impl<T> Controller<T> {
         let (elastic_pending, private_pending, _) = self.budget_backlog();
         let memory_recovery_demand =
             combined && self.memory.regulated && (elastic_pending || private_pending);
+        // Rebuild a reduced private partition before reopening elastic. This
+        // still requires independent, fresh downstream safety and retirement.
+        if rate < nominal
+            && self.dynamic_causes & (IO_CAUSE | APPLY_CAUSE) == 0
+            && private_pending
+            && drained
+            && safety_healthy
+            && detailed_io
+            && io_decision.health == Health::Healthy
+            && !io_decision.stalled
+            && !self.io_budget.as_ref().unwrap().reopening()
+            && io_decision.old_work_retired
+            && self.memory.private_recovery_ready(now)
+            && now.saturating_duration_since(self.last_adjust) >= Duration::from_secs(5)
+        {
+            self.memory.probe(rate, now);
+            self.rate = Some((rate * 1.25).min(nominal));
+            self.reason = "guarantee_recovery";
+            self.last_adjust = now;
+            self.action_grant_watermark = self.next_grant_id;
+            self.allocate_io(now);
+            self.io_budget.as_mut().unwrap().record_action(io, now);
+            return;
+        }
+
         let exploration_safe = safety_healthy
             && self.dynamic_causes == 0
             && self.memory.exploration_safe(now)
@@ -2334,6 +2371,9 @@ mod tests {
                 soft: 100_000,
                 hard: 200_000,
                 enabled: true,
+                flush_completed: 0,
+                reclaimed_bytes: 0,
+                process_memory_ratio: 0.0,
             }),
             false,
             now + Duration::from_secs(second - 1),
@@ -2360,6 +2400,9 @@ mod tests {
                     soft: 100_000,
                     hard: 200_000,
                     enabled: true,
+                    flush_completed: 0,
+                    reclaimed_bytes: 0,
+                    process_memory_ratio: 0.0,
                 }),
                 false,
                 at,
@@ -2508,16 +2551,20 @@ mod tests {
 
         // Pressure returns after the accelerated probe. Undo that probe and
         // retain the existing doubled recovery interval, without an emergency.
-        memory_recovery_window(&mut c, now, 43, 101_000, 100);
+        // Short occupancy spikes do not fail a probe. Sustained pressure
+        // still rolls it back before any further capacity exploration.
+        for second in 43..=46 {
+            memory_recovery_window(&mut c, now, second, 101_000, 100);
+        }
         assert_eq!(c.rate, Some(1_680.0));
         assert_eq!(c.memory.rollbacks, 1);
         assert_eq!(c.memory.recovery_delay, Duration::from_secs(40));
         assert_eq!(c.memory.guard.entries, 0);
-        for second in 44..=83 {
+        for second in 47..=86 {
             memory_recovery_window(&mut c, now, second, 74_000, 100);
             assert_eq!(c.rate, Some(1_680.0));
         }
-        memory_recovery_window(&mut c, now, 84, 74_000, 100);
+        memory_recovery_window(&mut c, now, 87, 74_000, 100);
         assert!(
             (c.rate.unwrap() - 1_764.0).abs() < 1e-9,
             "rate={:?}, probes={}, blocked={:?}",
@@ -2711,6 +2758,9 @@ mod tests {
                                 soft: 600,
                                 hard: 2000,
                                 enabled: true,
+                                flush_completed: 0,
+                                reclaimed_bytes: 0,
+                                process_memory_ratio: 0.0,
                             }),
                             false,
                             at,
@@ -3041,6 +3091,9 @@ mod tests {
                 soft: 600,
                 hard: 1000,
                 enabled: true,
+                flush_completed: 0,
+                reclaimed_bytes: 0,
+                process_memory_ratio: 0.0,
             }),
             false,
             at,
@@ -3060,20 +3113,93 @@ mod tests {
     }
 
     #[test]
+    fn test_private_partition_recovers_before_elastic_without_bypassing_io_cuts() {
+        for io_cause in [0, IO_CAUSE] {
+            let at = Instant::now();
+            let mut c = dynamic_controller(at);
+            c.dynamic_causes = LSM_CAUSE | io_cause;
+            c.state = State::Regulated;
+            c.rate = Some(100.0);
+            c.memory.cut(at);
+            for second in 0..=2 {
+                let now = at + Duration::from_secs(second);
+                c.memory.observe(
+                    Some(kvengine::limiter::store_guard::MemorySample {
+                        at: now,
+                        bytes: 550 + second * 50,
+                        soft: 600,
+                        hard: 1000,
+                        enabled: true,
+                        flush_completed: 0,
+                        reclaimed_bytes: 0,
+                        process_memory_ratio: 0.0,
+                    }),
+                    false,
+                    now,
+                );
+            }
+            assert!(c.memory.guard.protecting);
+            let queued_at = at + Duration::from_secs(2);
+            c.enqueue(request(1, 10, queued_at), 1, queued_at).unwrap();
+            c.enqueue(request(2, 10, queued_at), 2, queued_at).unwrap();
+            c.allocate_io(queued_at);
+            for tick in 21..=85 {
+                let now = at + Duration::from_millis(tick * 100);
+                // Offered private work continuously consumes earned credit;
+                // the pending head still needs its next refill at feedback.
+                let budget = c.io_budget.as_mut().unwrap();
+                while budget.charge(1, 10, true).is_some() {}
+                while budget.charge(2, 10, true).is_some() {}
+                c.memory.observe(
+                    Some(kvengine::limiter::store_guard::MemorySample {
+                        at: now,
+                        bytes: 400,
+                        soft: 600,
+                        hard: 1000,
+                        enabled: true,
+                        flush_completed: 1,
+                        reclaimed_bytes: 1000,
+                        process_memory_ratio: 0.0,
+                    }),
+                    false,
+                    now,
+                );
+                let io = super::super::budget::tests::sample(now, tick, 100);
+                c.update_feedback(pressure(now, tick, Health::Healthy), Some(io), now);
+            }
+            assert!(c.memory.guard.protecting);
+            assert_eq!(c.io_budget.as_ref().unwrap().effective_rate, 0.0);
+            if io_cause == 0 {
+                assert!(c.rate.unwrap() > 100.0);
+                assert_eq!(c.reason, "guarantee_recovery");
+            } else {
+                assert_eq!(c.rate, Some(100.0));
+            }
+        }
+    }
+
+    #[test]
     fn test_memory_emergency_blocks_guarantee_and_probe_before_latches() {
         let at = Instant::now();
         let mut c = dynamic_controller(at);
-        c.memory.observe(
-            Some(kvengine::limiter::store_guard::MemorySample {
-                at,
-                bytes: 1000,
-                soft: 600,
-                hard: 1000,
-                enabled: true,
-            }),
-            false,
-            at,
-        );
+        for second in 0..=5 {
+            let now = at + Duration::from_secs(second);
+            c.memory.observe(
+                Some(kvengine::limiter::store_guard::MemorySample {
+                    at: now,
+                    bytes: 1000,
+                    soft: 600,
+                    hard: 1000,
+                    enabled: true,
+                    flush_completed: 0,
+                    reclaimed_bytes: 0,
+                    process_memory_ratio: 0.96,
+                }),
+                true,
+                now,
+            );
+        }
+        let at = at + Duration::from_secs(5);
         c.enqueue(request(1, 10, at), 1, at).unwrap();
         c.enqueue(request(3, 100, at), 3, at).unwrap();
         assert!(c.poll(at + Duration::from_millis(200)).is_none());

@@ -308,8 +308,9 @@ impl<T> Admission<T> {
                     ),
                     deadline,
                 };
-                controller.memory_pressure =
-                    tikv_util::sys::memory_usage_over_throttling_level().is_some();
+                controller.memory_pressure = !(controller.io_budget.is_some()
+                    && controller.memory.guard.enabled())
+                    && tikv_util::sys::memory_usage_over_throttling_level().is_some();
                 let measured = Measured {
                     payload,
                     enqueued_at: diagnostic_work.map(|_| Instant::now()),
@@ -395,8 +396,9 @@ impl<T> Admission<T> {
     pub fn poll(self: &Arc<Self>) -> Option<Action<T>> {
         let decision = {
             let mut controller = self.lock_controller(diagnostics::Operation::Poll);
-            controller.memory_pressure =
-                tikv_util::sys::memory_usage_over_throttling_level().is_some();
+            controller.memory_pressure = !(controller.io_budget.is_some()
+                && controller.memory.guard.enabled())
+                && tikv_util::sys::memory_usage_over_throttling_level().is_some();
             controller.poll(Instant::now())
         };
         decision.map(|decision| self.wrap(decision, None))
@@ -406,11 +408,14 @@ impl<T> Admission<T> {
         let mut controller = self.lock_controller(diagnostics::Operation::Pressure);
         let now = Instant::now();
         let before = (controller.state, controller.rate);
-        controller.memory_pressure = tikv_util::sys::memory_usage_over_throttling_level().is_some();
-        let process = controller.memory_pressure;
+        let process = tikv_util::sys::memory_usage_over_throttling_level().is_some();
         controller
             .memory
             .observe(observation.store_memory, process, now);
+        // Only combined Store protection replaces the legacy process gate.
+        // Disabling its enforcement must not silently remove that safeguard.
+        controller.memory_pressure =
+            !(controller.io_budget.is_some() && controller.memory.guard.enabled()) && process;
         let mut pressure = observation.pressure;
         pressure.store_lsm_ratio = observation.store_lsm_ratio;
         if controller.io_budget.is_some() {
