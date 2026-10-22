@@ -204,6 +204,7 @@ impl PeerInbox {
                 apply_pool,
                 msgs,
                 &ctx.raft_metrics,
+                enabled,
             );
         }
         drop(apply_timer);
@@ -581,6 +582,7 @@ impl RaftWorker {
                         &self.apply_pool,
                         msgs,
                         &self.ctx.raft_metrics,
+                        enabled,
                     );
                 }
             }
@@ -850,10 +852,12 @@ fn maybe_send_apply(
     apply_pool: &FuturePool,
     mut msgs: Vec<ApplyMsg>,
     metrics: &RaftMetrics,
+    diagnostics: bool,
 ) {
     if msgs.is_empty() {
         return;
     }
+    let timer = WorkTimer::start(diagnostics, "apply_submit", "prepare");
     let now = StdInstant::now();
     let mut estimated_size = 0;
     for msg in &mut msgs {
@@ -867,7 +871,9 @@ fn maybe_send_apply(
     };
     MEMTRACE_APPLY_INFLIGHT.trace(TraceEvent::Add(estimated_size));
 
+    drop(timer);
     let mut need_spawn = false;
+    let timer = WorkTimer::start(diagnostics, "apply_submit", "queue_lock");
     {
         let mut pending_state_mut = pending_state.lock().unwrap();
         pending_state_mut.pending_msgs.push_back(apply_task);
@@ -876,7 +882,9 @@ fn maybe_send_apply(
             pending_state_mut.is_running = true;
         }
     }
+    drop(timer);
     if need_spawn {
+        let _timer = WorkTimer::start(diagnostics, "apply_submit", "spawn");
         let apply_fut = ApplyFuture {
             applier: applier.clone(),
             apply_task_state: pending_state.clone(),

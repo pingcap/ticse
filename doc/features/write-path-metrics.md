@@ -230,3 +230,17 @@ throttling evidence to distinguish those causes. A high message count alone
 does not establish expensive flush/compaction completion processing. Compare
 visit counts, CPU/wall tails and sums in the same short window, with shared
 Ready and loop tails, before attributing foreground channel delay.
+
+Apply handoff additionally separates `stage="apply_submit"` into `prepare`
+(message size/tracker preparation), `queue_lock` (pending-queue mutex acquisition
+and enqueue, including unlock) and `spawn` (only visits that start a new apply
+future). On Linux only, `rfstore_peer_worker_apply_submit_duration_seconds`
+classifies the same visits by `switch_class`: `none`, `voluntary`, `involuntary`
+or `mixed`. It samples calling-thread `getrusage(RUSAGE_THREAD)` at the synchronous
+scope boundaries, never procfs on a request. Voluntary switches include blocking
+or yielding, while involuntary switches indicate preemption; mixed visits cannot
+be apportioned between them. These flags are diagnostic evidence, not per-lock
+traces or a breakdown of wait time. Unsupported/failed counter reads emit no
+classified observation, while wall/CPU observations remain available. Clock and
+counter boundary reads add small observer overhead; correlate matching visit
+counts and short-window distributions, not individual sample quantiles.
