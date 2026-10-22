@@ -119,8 +119,9 @@ Key interactions:
 
 Raft transport can use a startup-only dedicated gRPC environment, independently
 of RPC fairness. Both outgoing channels and incoming method routing must use
-it to isolate Raft codecs from KV CQs; ports and wire format stay unchanged.
-See the cloud_server guide for routing and resource-sharing limits.
+it to isolate Raft codecs from KV CQs. Incoming streams use interleaved accept
+slots across Raft CQs and keep their binding for life; ports and wire format
+stay unchanged. See the cloud_server guide for routing and resource-sharing limits.
 
 ### rfstore
 

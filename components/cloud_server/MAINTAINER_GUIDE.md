@@ -1056,10 +1056,13 @@ CQs. Routing must happen before handler entry; moving only a decoded request
 would leave its completions on the original CQ. The environment has separate
 batching load statistics, preserves allocator/thread-group hooks, and adds
 threads without resizing KV or fairness pools. Port and wire format stay the
-same, so stores may use mixed settings. Incoming Raft calls select the first
-available Raft CQ rather than balancing across them; routed `host()` is empty,
-which the Raft handlers do not use. Core socket polling and machine resources
-can remain shared. See [server wiring](src/server.rs).
+same, so stores may use mixed settings. Incoming Raft calls use interleaved
+accept slots across Raft CQs; a stream keeps its assigned CQ for life. This
+distributes streams, not CPU load. Accept notifications use the first Raft CQ
+with a one-time handoff before handler entry, so a busy first CQ can still
+delay new stream establishment. Routed `host()` is empty, which Raft handlers
+do not use. Core socket polling and machine resources can remain shared.
+See [server wiring](src/server.rs).
 
 Key points.
 - batch_raft accepts BatchRaftMessage and splits them.

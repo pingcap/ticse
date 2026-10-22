@@ -537,7 +537,7 @@ mod tests {
         }
     }
 
-    fn check_raft_method_threads(isolated: bool) {
+    fn check_raft_method_threads(raft_cq_count: usize) {
         let env = Arc::new(
             EnvBuilder::new()
                 .cq_count(1)
@@ -547,10 +547,10 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut builder =
             ServerBuilder::new(env).register_service(create_tikv(ThreadRecorder { tx }));
-        if isolated {
+        if raft_cq_count > 0 {
             let raft_env = Arc::new(
                 EnvBuilder::new()
-                    .cq_count(1)
+                    .cq_count(raft_cq_count)
                     .non_listening(true)
                     .name_prefix(GRPC_RAFT_THREAD)
                     .build(),
@@ -605,7 +605,7 @@ mod tests {
         assert_eq!(events.len(), 18, "{events:?}");
         let served_by: HashMap<_, _> = events.iter().cloned().collect();
         assert_eq!(served_by.len(), 5, "{served_by:?}");
-        let raft_prefix = if isolated {
+        let raft_prefix = if raft_cq_count > 0 {
             GRPC_RAFT_THREAD
         } else {
             GRPC_SERVER_THREAD
@@ -624,17 +624,30 @@ mod tests {
                 expected
             );
         }
+        for stage in ["Raft", "RaftReceive", "BatchRaft", "BatchRaftReceive"] {
+            let queues: std::collections::HashSet<_> = events
+                .iter()
+                .filter(|(event, _)| *event == stage)
+                .map(|(_, name)| name)
+                .collect();
+            assert_eq!(queues.len(), raft_cq_count.max(1), "{stage}: {events:?}");
+        }
         block_on(server.shutdown()).unwrap();
     }
 
     #[test]
     fn test_raft_methods_use_shared_cq_by_default() {
-        check_raft_method_threads(false);
+        check_raft_method_threads(0);
     }
 
     #[test]
     fn test_raft_methods_use_dedicated_cq() {
-        check_raft_method_threads(true);
+        check_raft_method_threads(1);
+    }
+
+    #[test]
+    fn test_raft_methods_distribute_incoming_streams_across_dedicated_cqs() {
+        check_raft_method_threads(2);
     }
 
     #[test]

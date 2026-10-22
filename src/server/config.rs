@@ -178,7 +178,8 @@ pub struct Config {
     pub grpc_concurrency: usize,
     /// Dedicated Raft completion-queue threads, independent of RPC fairness.
     /// Zero shares the ordinary gRPC environment. Incoming Raft streams use
-    /// the first available Raft CQ rather than being balanced across threads.
+    /// interleaved accept slots across Raft CQs and keep their CQ for life;
+    /// this distributes streams rather than balancing their CPU load.
     #[online_config(skip)]
     pub raft_grpc_concurrency: usize,
     /// Worker count for the independent RPC fairness pool. Zero inherits
