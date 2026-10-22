@@ -426,6 +426,7 @@ fn test_ia_prefetch_and_read_record_remote_miss_once_and_executor_hit() {
                     Deadline::from_now(Duration::from_secs(3)),
                     None,
                     true,
+                    None,
                 )
                 .await
                 .unwrap();

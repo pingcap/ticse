@@ -3,7 +3,6 @@
 use std::{
     fmt,
     hash::Hash,
-    ops,
     sync::{
         Arc,
         atomic::{AtomicI64, Ordering},
@@ -117,6 +116,15 @@ impl FileSegmentData {
         Self::InMem(Arc::new(InMemSegmentData::new(data, memory_permit)))
     }
 
+    /// The Bytes backing already owns the reservation, including after
+    /// promotion.
+    pub(crate) fn accounted_memory(data: Bytes) -> Self {
+        Self::InMem(Arc::new(InMemSegmentData {
+            data,
+            _memory_permit: None,
+        }))
+    }
+
     pub fn memory_size(&self) -> i64 {
         match self {
             Self::InMem(data) => data.memory_size(),
@@ -125,17 +133,18 @@ impl FileSegmentData {
     }
 }
 
-/// In-memory segment bytes plus the semaphore permit that accounts for them.
+/// Resident segment bytes. Disk mode keeps its read permit until persistence;
+/// memory mode keeps the charge in Bytes backing through reader release.
 pub struct InMemSegmentData {
     data: Bytes,
-    _memory_permit: OwnedSemaphorePermit,
+    _memory_permit: Option<OwnedSemaphorePermit>,
 }
 
 impl InMemSegmentData {
     fn new(data: Bytes, memory_permit: OwnedSemaphorePermit) -> Self {
         Self {
             data,
-            _memory_permit: memory_permit,
+            _memory_permit: Some(memory_permit),
         }
     }
 
@@ -261,51 +270,79 @@ impl LocalSegmentMap {
     }
 }
 
+/// Keeps one mutex per key while either a holder or a waiter still uses it.
 pub(crate) struct GuardMap<K: Eq + Hash, V> {
-    core: DashMap<K, Arc<Mutex<V>>>,
+    core: Arc<DashMap<K, LoadingEntry<V>>>,
 }
 
-impl<K, V> ops::Deref for GuardMap<K, V>
-where
-    K: Eq + Hash,
-{
-    type Target = DashMap<K, Arc<Mutex<V>>>;
+struct LoadingEntry<V> {
+    mutex: Arc<Mutex<V>>,
+    users: usize,
+}
 
-    fn deref(&self) -> &Self::Target {
-        &self.core
+/// The mutex guard must drop before the registration, so a new key generation
+/// cannot start while the previous holder still owns the lock.
+pub(crate) struct LoadingGuard<K: Eq + Hash, V> {
+    _guard: OwnedMutexGuard<V>,
+    _registration: LoadingRegistration<K, V>,
+}
+
+struct LoadingRegistration<K: Eq + Hash, V> {
+    core: Arc<DashMap<K, LoadingEntry<V>>>,
+    key: K,
+}
+
+impl<K: Eq + Hash, V> Drop for LoadingRegistration<K, V> {
+    fn drop(&mut self) {
+        // Both registration and removal hold the map entry lock. Waiters count
+        // as users even before they acquire the mutex, including during cancel.
+        self.core.remove_if_mut(&self.key, |_, entry| {
+            entry.users -= 1;
+            entry.users == 0
+        });
     }
 }
 
-impl<K, V> Default for GuardMap<K, V>
-where
-    K: Eq + Hash,
-{
+impl<K: Eq + Hash, V> Default for GuardMap<K, V> {
     fn default() -> Self {
         Self {
-            core: DashMap::default(),
+            core: Arc::new(DashMap::default()),
         }
     }
 }
 
-impl<K, V> GuardMap<K, V>
-where
-    K: Eq + Hash + Clone + fmt::Debug,
-    V: Default,
-{
-    pub(crate) async fn get_locked(&self, key: K) -> OwnedMutexGuard<V> {
-        match self.core.entry(key) {
-            Entry::Occupied(entry) => {
-                let mutex = entry.get().clone();
-                drop(entry);
-                mutex.lock_owned().await
-            }
-            Entry::Vacant(entry) => {
-                let mutex = Arc::new(Mutex::new(Default::default()));
-                let guard = mutex.clone().try_lock_owned().unwrap();
-                entry.insert(mutex);
-                guard
-            }
+impl<K: Eq + Hash + Clone, V: Default> GuardMap<K, V> {
+    pub(crate) async fn get_locked(&self, key: K) -> LoadingGuard<K, V> {
+        let mutex = {
+            let mut entry = self
+                .core
+                .entry(key.clone())
+                .or_insert_with(|| LoadingEntry {
+                    mutex: Arc::new(Mutex::new(V::default())),
+                    users: 0,
+                });
+            entry.users += 1;
+            entry.mutex.clone()
+        };
+        let registration = LoadingRegistration {
+            core: self.core.clone(),
+            key,
+        };
+        let guard = mutex.lock_owned().await;
+        LoadingGuard {
+            _guard: guard,
+            _registration: registration,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.core.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn users(&self, key: &K) -> usize {
+        self.core.get(key).map_or(0, |entry| entry.users)
     }
 }
 
@@ -356,6 +393,42 @@ impl Default for TableMetaInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_loading_lock_keeps_waiters_on_one_mutex_and_cleans_up() {
+        futures::executor::block_on(async {
+            let map = GuardMap::<u64, ()>::default();
+            let holder = map.get_locked(1).await;
+            let mut cancelled = Box::pin(map.get_locked(1));
+            let mut waiter = Box::pin(map.get_locked(1));
+            assert!(futures::poll!(cancelled.as_mut()).is_pending());
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+            assert_eq!(map.users(&1), 3);
+            drop(cancelled);
+            assert_eq!(map.users(&1), 2);
+            drop(holder);
+            assert_eq!(map.users(&1), 1);
+
+            // A newcomer must still wait behind the registered waiter.
+            let holder = waiter.await;
+            let mut newcomer = Box::pin(map.get_locked(1));
+            assert!(futures::poll!(newcomer.as_mut()).is_pending());
+            assert_eq!(map.users(&1), 2);
+            drop(holder);
+            let holder = newcomer.await;
+            assert_eq!(map.len(), 1);
+            drop(holder);
+            assert_eq!(map.len(), 0);
+
+            // Cancelling the last waiter also permits complete cleanup.
+            let holder = map.get_locked(1).await;
+            let mut waiter = Box::pin(map.get_locked(1));
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+            drop(waiter);
+            drop(holder);
+            assert_eq!(map.len(), 0);
+        });
+    }
 
     #[test]
     fn test_file_segment_ident() {

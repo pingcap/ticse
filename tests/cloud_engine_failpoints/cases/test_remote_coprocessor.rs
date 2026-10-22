@@ -25,10 +25,8 @@ use crate::cases::FailpointGuard;
 const KEYSPACE_ID: u32 = 1;
 const TABLE_ID: i64 = 101;
 
-// Runs one DAG coprocessor request through the full remote path: tikv-server
-// offloads it to a tikv worker (IA on by default), whose prefetch step hits
-// the active `prefetch_ia_remote_segments_err` failpoint.
-fn remote_cop_request_with_prefetch_failure() -> kvproto::coprocessor::Response {
+// Prepare an L1-backed request for worker prefetch and execution failures.
+fn remote_cop_request(memory_store: bool) -> kvproto::coprocessor::Response {
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("test");
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let node_id = alloc_node_id();
@@ -44,7 +42,12 @@ fn remote_cop_request_with_prefetch_failure() -> kvproto::coprocessor::Response 
     })
     .pd(pd_wrapper)
     .build();
-    cluster.start_tikv_workers(worker_ids, TikvWorkerOptions::default());
+    let mut worker_options = TikvWorkerOptions::default();
+    if memory_store {
+        worker_options.ia_segment_store = cloud_worker::IaSegmentStore::Memory;
+        worker_options.ia_segment_size = 4096;
+    }
+    cluster.start_tikv_workers(worker_ids, worker_options);
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
     client.split_keyspace(KEYSPACE_ID);
@@ -111,8 +114,94 @@ fn remote_cop_request_with_prefetch_failure() -> kvproto::coprocessor::Response 
     let mut key_range = KeyRange::new();
     key_range.set_start(start_key);
     key_range.set_end(end_key);
-    req.set_ranges(vec![key_range].into());
-    let resp = client.simple_cop_request(req);
+    req.set_ranges(vec![key_range.clone()].into());
+    let resp = if memory_store {
+        let shard = kvengine
+            .get_shard(client.get_region_id(key_range.get_start()))
+            .unwrap();
+        let class: schema::schema::StorageClassSpec = schema::schema::StorageClass::Ia.into();
+        shard.set_property(kvengine::STORAGE_CLASS_KEY, &class.marshal());
+        let (mem, snap, context) = client
+            .get_memtable_snapshot(None, req.get_start_ts(), vec![key_range])
+            .unwrap();
+        req.set_context(context);
+        req.mut_context().set_keyspace_id(KEYSPACE_ID);
+        req.mut_context()
+            .set_api_version(kvproto::kvrpcpb::ApiVersion::V2);
+        req.mut_context().set_max_execution_duration_ms(30_000);
+        // Analyze reads cold SST blocks during execution without DAG prefetch.
+        let columns = dag
+            .get_executors()
+            .iter()
+            .find(|e| e.has_tbl_scan())
+            .unwrap()
+            .get_tbl_scan()
+            .get_columns()
+            .to_vec();
+        let mut column_req = tipb::AnalyzeColumnsReq::default();
+        column_req.set_columns_info(columns.into());
+        let mut analyze = tipb::AnalyzeReq::default();
+        analyze.set_tp(tipb::AnalyzeType::TypeColumn);
+        analyze.set_col_req(column_req);
+        req.set_tp(tikv::coprocessor::REQ_TYPE_ANALYZE);
+        req.set_data(analyze.write_to_bytes().unwrap());
+        let body = tikv::coprocessor::remote_dispatcher::encode_remote_cop_request(
+            &req.write_to_bytes().unwrap(),
+            &mem,
+            &snap,
+        );
+        let url = format!("http://{}/coprocessor", cluster.tikv_worker_endpoints()[0]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let send = || async {
+            let response = hyper::Client::new()
+                .request(
+                    http::Request::post(&url)
+                        .body(hyper::Body::from(body.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let (parts, body) = response.into_parts();
+            (parts.status, hyper::body::to_bytes(body).await.unwrap())
+        };
+        // Exhaust the actual shared quota after snapshot preparation. The worker
+        // must release it and return 503 promptly, then accept the same request.
+        let guard = FailpointGuard::new()
+            .cfg("ia_memory_reserve_full", "off")
+            .cfg_callback("worker_cop_before_execute", || {
+                fail::cfg("ia_memory_reserve_full", "return").unwrap();
+            });
+        let (status, body) = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), send())
+                .await
+                .unwrap()
+        });
+        assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(String::from_utf8_lossy(&body).contains("exceeding memory quota"));
+        must_wait(
+            || {
+                prometheus::gather()
+                    .iter()
+                    .filter(|f| f.get_name() == "tikv_worker_memory_limiter_current_used")
+                    .flat_map(|f| f.get_metric())
+                    .map(|m| m.get_gauge().get_value())
+                    .sum::<f64>()
+                    == 0.0
+            },
+            5,
+            || "failed request retained quota".to_owned(),
+        );
+        drop(guard);
+        let (status, body) = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), send())
+                .await
+                .unwrap()
+        });
+        assert_eq!(status, http::StatusCode::OK);
+        protobuf::parse_from_bytes(&body).unwrap()
+    } else {
+        client.simple_cop_request(req)
+    };
     cluster.stop();
     resp
 }
@@ -122,7 +211,7 @@ fn remote_cop_request_with_prefetch_failure() -> kvproto::coprocessor::Response 
 #[test]
 fn test_remote_cop_prefetch_timeout_returns_server_is_busy() {
     let _guard = FailpointGuard::new().cfg("prefetch_ia_remote_segments_err", "return(deadline)");
-    let resp = remote_cop_request_with_prefetch_failure();
+    let resp = remote_cop_request(false);
     assert!(
         resp.get_region_error().has_server_is_busy(),
         "expected server_is_busy region error, got {:?}",
@@ -136,12 +225,25 @@ fn test_remote_cop_prefetch_timeout_returns_server_is_busy() {
 #[test]
 fn test_remote_cop_prefetch_failure_returns_error_detail() {
     let _guard = FailpointGuard::new().cfg("prefetch_ia_remote_segments_err", "return(other)");
-    let resp = remote_cop_request_with_prefetch_failure();
+    let resp = remote_cop_request(false);
     assert!(!resp.has_region_error(), "{:?}", resp);
     assert!(
         resp.get_other_error()
             .contains("injected prefetch segments failure"),
         "expected the injected error detail, got {:?}",
         resp
+    );
+}
+
+#[test]
+fn test_http_worker_memory_exhaustion_releases_loading_state() {
+    let resp = remote_cop_request(true);
+    assert!(!resp.has_region_error(), "{:?}", resp);
+    assert!(resp.get_other_error().is_empty(), "{:?}", resp);
+    assert!(
+        resp.get_exec_details_v2()
+            .get_scan_detail_v2()
+            .get_ia_remote_read_segment_count()
+            > 0
     );
 }

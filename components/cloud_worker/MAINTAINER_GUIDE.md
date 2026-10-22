@@ -184,7 +184,15 @@ Dynamic reloading:
 
 IA enablement (conceptual):
 - IA is enabled only when remote cop is enabled,
-  `data_dir` is set, and IA mem/disk caps are non-zero.
+  `data_dir` is set, and the selected backend's main-queue cap is non-zero.
+  Disk mode keeps the existing positive small-queue requirement and uses
+  `ia.disk-cap`; memory mode uses `ia.memory-main-queue-cap`, keeps metadata
+  on disk, and requires a positive `ia.mem-cap`.
+- Memory main-queue percentages use the process/container memory limit. Its
+  effective cap is clamped by the shared retention budget after request,
+  block-cache, and metadata-cache reservations. The worker samples RSS
+  independently; high water rejects new Copr requests and reclaims cache
+  references while reader-held bytes remain charged.
 - This avoids IA overhead when the worker is not serving cop requests.
 
 --------------------------------------------------------------------------
@@ -250,7 +258,7 @@ stress different resources.
 
 ### MemoryLimiter
 
-- Constructed from `memory_upper_threshold`.
+- Shares request and IA memory-mode accounting; RSS protection is independent.
 - Used when building snapshots for remote coprocessor.
 - Used when performing remote compaction.
 - Returns `SERVICE_UNAVAILABLE` for memory exhaustion.
@@ -347,15 +355,9 @@ Behavior:
 
 ### IA prefetch (when enabled)
 
-If IA is enabled and the request is DAG:
-- The worker prefetches IA segments for the requested key ranges.
-- Cache hit ratios are tracked for observability.
-- If prefetch exceeds the request deadline,
-  the handler returns `503 Service Unavailable`.
-
-Rationale:
-- IA prefetch is helpful when the DFS cache misses.
-- It avoids partially executing large DAG requests.
+DAG prefetch is skipped when memory quota is insufficient. In memory mode,
+prefetched segments stay accessible until execution finishes, so FIFO eviction
+cannot force the same request to download them again.
 
 ### Error handling
 
