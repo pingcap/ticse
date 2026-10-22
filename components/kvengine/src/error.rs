@@ -64,6 +64,7 @@ pub enum Error {
 impl From<table::Error> for Error {
     fn from(e: table::Error) -> Self {
         match e {
+            table::Error::MemoryLimitExceeded(bytes) => Error::MemoryLimitExceeded(bytes),
             table::Error::EncryptionKeyUnavailable(err) => Error::EncryptionKeyUnavailable(err),
             other => Error::TableError(other),
         }

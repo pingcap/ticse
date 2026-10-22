@@ -25,11 +25,15 @@ use crate::ia::debug::*;
 use crate::{
     ia::{
         manager::SegmentDataContext,
+        memory::MemoryReclaim,
         types::{FileSegmentData, FileSegmentIdent},
     },
     metrics::ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE,
     table::{Error, Result},
 };
+
+// Bound pressure passes even when readers pin all payloads.
+const MEMORY_RECLAIM_MAX_STEPS: usize = 1024;
 
 /// A simple wrapper for `S3Fifo`.
 pub(crate) struct S3FifoHandle {
@@ -38,7 +42,9 @@ pub(crate) struct S3FifoHandle {
 }
 
 impl S3FifoHandle {
-    /// `small_cap` can be `0` to disable small queue for test.
+    /// `memory_capacity` bounds eager metadata relative to the memory-store
+    /// retention budget.
+    /// `small_cap` can be `0` to disable the small queue for test.
     pub(crate) fn new(
         small_cap: Arc<AtomicI64>,
         main_cap: Arc<AtomicI64>,
@@ -46,6 +52,7 @@ impl S3FifoHandle {
         freq_update_interval: Duration,
         runtime: WorkerPoolHandle,
         segment_data_ctx: SegmentDataContext,
+        memory_capacity: Option<u64>,
     ) -> Self {
         let (task_tx, task_rx) = crossbeam::channel::unbounded();
         let task_tx_clone = task_tx.clone();
@@ -61,6 +68,7 @@ impl S3FifoHandle {
                     task_rx,
                     runtime,
                     segment_data_ctx,
+                    memory_capacity,
                 );
                 fifo.run()
             })
@@ -84,6 +92,23 @@ impl S3FifoHandle {
             .send(FifoTask::Read { ident, insert_main })
             .map_err(|e| Error::IaMgr(format!("read: send failed: {ident}: {e:?}")))?;
         Ok(())
+    }
+    /// Admit new payload independently from later cache-hit notifications.
+    pub(crate) fn admit(&self, ident: FileSegmentIdent) -> Result<()> {
+        self.task_tx
+            .send(FifoTask::Admit(ident))
+            .map_err(|e| Error::IaMgr(format!("admit: send failed: {ident}: {e:?}")))?;
+        Ok(())
+    }
+
+    /// Run a bounded eviction pass against actual charged usage.
+    pub(crate) async fn reclaim_memory(&self, target: MemoryReclaim) -> Result<()> {
+        let (done, wait) = tokio::sync::oneshot::channel();
+        self.task_tx
+            .send(FifoTask::ReclaimMemory { target, done })
+            .map_err(|e| Error::IaMgr(format!("reclaim memory: {e}")))?;
+        wait.await
+            .map_err(|e| Error::IaMgr(format!("reclaim memory: {e}")))
     }
 }
 
@@ -119,6 +144,11 @@ impl Drop for S3FifoHandle {
 }
 
 enum FifoTask {
+    Admit(FileSegmentIdent),
+    ReclaimMemory {
+        target: MemoryReclaim,
+        done: tokio::sync::oneshot::Sender<()>,
+    },
     Read {
         ident: FileSegmentIdent,
         insert_main: bool,
@@ -138,6 +168,10 @@ enum FifoTask {
 impl fmt::Debug for FifoTask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            FifoTask::Admit(ident) => f.debug_tuple("Admit").field(ident).finish(),
+            FifoTask::ReclaimMemory { target, .. } => {
+                f.debug_tuple("ReclaimMemory").field(target).finish()
+            }
             FifoTask::Read { ident, insert_main } => f
                 .debug_struct("Read")
                 .field("ident", ident)
@@ -184,12 +218,13 @@ impl S3Fifo {
         task_rx: crossbeam::channel::Receiver<FifoTask>,
         runtime: WorkerPoolHandle,
         segment_data_ctx: SegmentDataContext,
+        memory_capacity: Option<u64>,
     ) -> Self {
         #[cfg(not(any(test, feature = "testexport")))]
         assert!(small_cap.load(Ordering::Relaxed) > 0);
 
         Self {
-            queue_state: QueueState::new(small_cap, main_cap, avg_item_size),
+            queue_state: QueueState::new(small_cap, main_cap, avg_item_size, memory_capacity),
             freq_update_interval,
             task_tx,
             task_rx,
@@ -203,6 +238,18 @@ impl S3Fifo {
         info!("s3fifo core started");
         while let Ok(task) = self.task_rx.recv() {
             match task {
+                FifoTask::Admit(ident) => {
+                    if let Err(err) = self.read(ident, false) {
+                        error!("admit failed"; "ident" => %ident, "err" => ?err);
+                    }
+                }
+                FifoTask::ReclaimMemory { target, done } => {
+                    self.reclaim_memory(target, &done);
+                    let _ = done.send(());
+                }
+                FifoTask::Read { ident, .. }
+                    if self.segment_data_ctx.bounded_memory_store
+                        && self.queue_state.get_item_ref(ident).is_none() => {}
                 FifoTask::Read { ident, insert_main } => match self.read(ident, insert_main) {
                     Ok(pos) => debug!("read"; "ident" => %ident, "pos" => ?pos),
                     Err(err) => error!("read failed"; "ident" => %ident, "err" => ?err),
@@ -251,21 +298,110 @@ impl S3Fifo {
     }
 
     fn promote_to_main(&mut self, ident: FileSegmentIdent) {
-        debug!("fifo.insert_main"; "ident" => %ident);
-        #[cfg(feature = "debug-trace-ia-segments")]
-        trace_segment_action(ident, SegmentAction::InsertMain);
-
-        let current = self.move_item_to_store(ident);
-        if current.is_some() {
-            self.queue_state.insert_main(ident);
+        if self.insert_main(ident) {
             let mut cap = None;
             while let Some(tail) = self.queue_state.evict_main(ident, &mut cap) {
                 self.evict_item(tail);
             }
-        } else {
-            warn!("insert main: skip, segment data is not cached"; "ident" => %ident);
         }
-        ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE.set(self.queue_state.main_queue_total_size());
+        if self.segment_data_ctx.bounded_memory_store {
+            crate::metrics::ENGINE_IA_MEMORY_STORE_MAIN_BYTES
+                .set(self.queue_state.main_queue_total_size());
+        } else {
+            ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE.set(self.queue_state.main_queue_total_size());
+        }
+    }
+
+    // Pressure reclaim inserts without an unbounded main-queue trim.
+    fn insert_main(&mut self, ident: FileSegmentIdent) -> bool {
+        if self.segment_data_ctx.bounded_memory_store
+            && ident.size() > self.queue_state.main_queue.capacity() as u64
+        {
+            self.segment_data_ctx.remove_segment_data(ident);
+            return false;
+        }
+        if self.move_item_to_store(ident).is_some() {
+            self.queue_state.insert_main(ident);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reclaim_memory(&mut self, target: MemoryReclaim, done: &tokio::sync::oneshot::Sender<()>) {
+        assert!(self.segment_data_ctx.bounded_memory_store);
+        let mut remaining = MEMORY_RECLAIM_MAX_STEPS;
+        let mut small_remaining = (remaining / 2).min(self.queue_state.small_queue.items.len());
+        while remaining > 0 {
+            if target.satisfied() || done.is_closed() {
+                break;
+            }
+            // Make room in the incoming entry's queue before GET. In
+            // particular, a cold insertion must not evict main and then also
+            // trim small on completion. Shared request/RSS pressure filters
+            // small first too, retaining its promotion and ghost semantics.
+            let prefer_small = target
+                .incoming
+                .is_none_or(|ident| !self.queue_state.is_in_ghost(ident));
+            if prefer_small && small_remaining > 0 && self.reclaim_small(&mut remaining) {
+                small_remaining -= 1;
+                continue;
+            }
+            // Make room for a hot small entry before promoting it. Bound clock
+            // rotations as well as removals, leaving scan steps for cold small
+            // entries if hot main cannot release memory.
+            let main_budget = remaining - small_remaining.min(remaining / 2);
+            let mut main_remaining = main_budget;
+            let item = self
+                .queue_state
+                .main_queue
+                .pop_with_zero_freq_bounded(&mut main_remaining);
+            remaining -= main_budget - main_remaining;
+            if let Some((ident, _)) = item {
+                self.segment_data_ctx.remove_segment_data(ident);
+            } else if self.reclaim_small(&mut remaining) {
+                small_remaining = small_remaining.saturating_sub(1);
+            } else {
+                break;
+            }
+        }
+        crate::metrics::ENGINE_IA_MEMORY_STORE_MAIN_BYTES
+            .set(self.queue_state.main_queue_total_size());
+    }
+
+    // Use the same small-queue filter under quota pressure and queue overflow.
+    // A hot entry stays in small until the bounded main scan makes room,
+    // without blocking cold entries behind it.
+    fn reclaim_small(&mut self, remaining: &mut usize) -> bool {
+        if *remaining == 0 {
+            return false;
+        }
+        let Some(&ident) = self.queue_state.small_queue.queue.front() else {
+            return false;
+        };
+        let main = &self.queue_state.main_queue;
+        let main_capacity = main.capacity() as u64;
+        if self.queue_state.small_queue.get(ident).unwrap().freq() > 1
+            && ident.size() <= main_capacity
+            && main.total_size as u64 + ident.size() > main_capacity
+        {
+            let small = &mut self.queue_state.small_queue.queue;
+            small.pop_front();
+            small.push_back(ident);
+            *remaining -= 1;
+            return true;
+        }
+        let action = self.queue_state.pop_small().unwrap();
+        *remaining -= 1;
+        match action {
+            SmallQueueAction::PromoteToMain(ident) => {
+                self.insert_main(ident);
+            }
+            SmallQueueAction::Evict(ident) => {
+                self.segment_data_ctx.remove_segment_data(ident);
+            }
+        }
+        true
     }
 
     fn evict_item(&self, ident: FileSegmentIdent) {
@@ -310,6 +446,9 @@ impl S3Fifo {
     // Return current segment data before move.
     fn move_item_to_store(&self, ident: FileSegmentIdent) -> Option<FileSegmentData> {
         let segment_data = self.segment_data_ctx.get_segment_data(ident);
+        if self.segment_data_ctx.bounded_memory_store {
+            return segment_data;
+        }
         match &segment_data {
             Some(FileSegmentData::InMem(data)) => {
                 self.spawn_save_to_main_store(ident, data.bytes().clone());
@@ -477,10 +616,10 @@ struct Queue {
 }
 
 impl Queue {
-    fn new(cap: Arc<AtomicI64>, item_size: i64) -> Self {
+    fn new(cap: Arc<AtomicI64>, initial_capacity: usize) -> Self {
         Self {
             items: HashMap::new(),
-            queue: VecDeque::with_capacity((cap.load(Ordering::Relaxed) / item_size) as usize),
+            queue: VecDeque::with_capacity(initial_capacity),
             cap,
             total_size: 0,
         }
@@ -506,7 +645,17 @@ impl Queue {
     /// Pop item with `freq == 0`. Other items will decrease freq and push to
     /// queue again.
     fn pop_with_zero_freq(&mut self) -> Option<(FileSegmentIdent, QueueItemMeta)> {
-        while let Some(ident) = self.queue.pop_front() {
+        let mut remaining = usize::MAX;
+        self.pop_with_zero_freq_bounded(&mut remaining)
+    }
+
+    fn pop_with_zero_freq_bounded(
+        &mut self,
+        remaining: &mut usize,
+    ) -> Option<(FileSegmentIdent, QueueItemMeta)> {
+        while *remaining > 0 {
+            let ident = self.queue.pop_front()?;
+            *remaining -= 1;
             let item = self.items.get(&ident).unwrap();
             if item.freq() > 0 {
                 item.freq_desc();
@@ -536,15 +685,34 @@ struct QueueState {
 }
 
 impl QueueState {
-    fn new(small_cap: Arc<AtomicI64>, main_cap: Arc<AtomicI64>, avg_item_size: i64) -> Self {
+    fn new(
+        small_cap: Arc<AtomicI64>,
+        main_cap: Arc<AtomicI64>,
+        avg_item_size: i64,
+        memory_capacity: Option<u64>,
+    ) -> Self {
         assert!(avg_item_size > 0, "avg_item_size must be positive");
-        let main_queue_len = main_cap.load(Ordering::Relaxed) / avg_item_size;
-        let mut ghost_queue = vec![];
-        ghost_queue.resize(main_queue_len as usize, None);
+        let small_entries = (small_cap.load(Ordering::Relaxed) / avg_item_size) as usize;
+        let main_entries = (main_cap.load(Ordering::Relaxed) / avg_item_size) as usize;
+        // Grow live memory-mode queues only as entries arrive; bound eagerly
+        // initialized ghost history to 1/64 of the effective cache budget. This
+        // keeps normal segment-sized history while limiting overhead for tiny
+        // segments.
+        let (small_initial, main_initial, ghost_entries) = match memory_capacity {
+            Some(capacity) => (
+                0,
+                0,
+                main_entries.min(
+                    (capacity / 64 / std::mem::size_of::<Option<FileSegmentIdent>>() as u64)
+                        as usize,
+                ),
+            ),
+            None => (small_entries, main_entries, main_entries),
+        };
         Self {
-            small_queue: Queue::new(small_cap, avg_item_size),
-            main_queue: Queue::new(main_cap, avg_item_size),
-            ghost_queue,
+            small_queue: Queue::new(small_cap, small_initial),
+            main_queue: Queue::new(main_cap, main_initial),
+            ghost_queue: vec![None; ghost_entries],
         }
     }
 
@@ -616,12 +784,15 @@ impl QueueState {
         }
         debug!("fifo.evict_small"; "for" => %ident);
 
+        self.pop_small()
+    }
+
+    fn pop_small(&mut self) -> Option<SmallQueueAction> {
         let (tail, queue_item) = self.small_queue.pop()?;
 
         debug!("fifo.evict_tail (small)";
             "tail" => %tail,
-            "queue_item" => ?queue_item,
-            "for" => %ident);
+            "queue_item" => ?queue_item);
         #[cfg(feature = "debug-trace-ia-segments")]
         trace_segment_action(tail, SegmentAction::EvictFromSmall);
 
@@ -737,6 +908,7 @@ mod tests {
             Duration::ZERO,
             worker_pool.handle(),
             segment_data_ctx.clone(),
+            None,
         );
         (fifo, segment_data_ctx)
     }
@@ -906,13 +1078,22 @@ mod tests {
     #[test]
     #[should_panic(expected = "avg_item_size must be positive")]
     fn test_queue_state_rejects_non_positive_avg_item_size() {
-        let _ = QueueState::new(Arc::new(AtomicI64::new(1)), Arc::new(AtomicI64::new(1)), 0);
+        let _ = QueueState::new(
+            Arc::new(AtomicI64::new(1)),
+            Arc::new(AtomicI64::new(1)),
+            0,
+            None,
+        );
     }
 
     #[test]
     fn test_queue_state_skips_ghost_tracking_when_main_queue_is_smaller_than_item() {
-        let mut queue_state =
-            QueueState::new(Arc::new(AtomicI64::new(1)), Arc::new(AtomicI64::new(0)), 1);
+        let mut queue_state = QueueState::new(
+            Arc::new(AtomicI64::new(1)),
+            Arc::new(AtomicI64::new(0)),
+            1,
+            None,
+        );
         let ident = test_ident(0);
 
         assert!(!queue_state.is_in_ghost(ident));
@@ -966,6 +1147,7 @@ mod benches {
             Duration::ZERO,
             worker_pool.handle(),
             segment_data_ctx,
+            None,
         ));
 
         let mut access_seqs = vec![];

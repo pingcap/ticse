@@ -1378,8 +1378,10 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
-- Remote-read memory admission uses the configured small queue cap, plus a
+- Disk-backed remote-read memory admission uses the configured small queue cap, plus a
   fixed concurrent-read buffer with a small segment-size multiplier.
+- Downloads own admission until IO stops; completed results retain the memory
+  charge until consumed or dropped, including cancellation races.
 - IA remote reads and local segment-cache writes have independent byte-rate
   limiters. They protect object storage and local disk without throttling
   non-IA DFS loads. In TiKV server, these two limiter fields are online
@@ -1404,6 +1406,20 @@ Why:
   size before the full-file read starts. If the size lookup fails, the
   transition falls back to unbounded loading for that file instead of failing the
   whole reload.
+- Memory-mode segment backing shares the worker request quota. Eviction only
+  releases FIFO ownership; quota returns when the last reader releases the bytes.
+- Fully admitted reads are tracked until their loading lock and backing are
+  released, so quota-blocked async execution gives the current read batch a
+  short chance to finish before aborting at the request boundary. This releases
+  held resources without returning errors through infallible SST iterators.
+  Synchronous reads keep waiting.
+- Memory-mode retention leaves two configured segment sizes of download headroom,
+  capped at half the shared budget. The fixed main-queue cap is bounded by the
+  configured queue target and the retention budget minus the small queue.
+  Cacheable reads enforce the retention waterline against shared usage, including
+  requests and pinned backing; demand reads may use the remaining budget with
+  caching bypassed. Prefetch, handles, and mmap slices keep backing discoverable
+  until release despite FIFO eviction.
 - Stores a local "meta file" for quick access to table metadata.
 - IA futures polled directly by TiKV read or scheduler pools must remain
   executor-neutral because those pools can use either Tokio or Yatp. Use the

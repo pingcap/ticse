@@ -539,6 +539,7 @@ impl Shard {
                                 fm.file_type,
                                 Some(ctx.dfs.deref()),
                                 charge_ia_remote_read,
+                                false,
                             )
                             .await?;
                         Some(handle.into_inner())
@@ -802,7 +803,13 @@ impl Shard {
                     // Cache the whole file as a segment.
                     let ident = FileSegmentIdent::new(id, 0, fm.l0_size as u64);
                     let handle = ia_mgr
-                        .get_segment_handle(ident, fm.file_type, Some(fs), charge_ia_remote_read)
+                        .get_segment_handle(
+                            ident,
+                            fm.file_type,
+                            Some(fs),
+                            charge_ia_remote_read,
+                            false,
+                        )
                         .await;
                     handle
                         .map(|handle| handle.into_inner())
