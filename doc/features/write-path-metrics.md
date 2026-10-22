@@ -237,10 +237,14 @@ and enqueue, including unlock) and `spawn` (only visits that start a new apply
 future). On Linux only, `rfstore_peer_worker_apply_submit_duration_seconds`
 classifies the same visits by `switch_class`: `none`, `voluntary`, `involuntary`
 or `mixed`. It samples calling-thread `getrusage(RUSAGE_THREAD)` at the synchronous
-scope boundaries, never procfs on a request. Voluntary switches include blocking
-or yielding, while involuntary switches indicate preemption; mixed visits cannot
-be apportioned between them. These flags are diagnostic evidence, not per-lock
-traces or a breakdown of wait time. Unsupported/failed counter reads emit no
-classified observation, while wall/CPU observations remain available. Clock and
+scope boundaries, never procfs on a request. These are Linux accounting classes,
+not a complete classification of why a thread left the CPU. A runnable thread's
+explicit `sched_yield` can increment the involuntary counter; that counter alone
+does not establish automatic preemption. Use `sched_switch`, `sched_wakeup` and
+syscall boundaries to distinguish explicit yield, blocking and a wakeup followed
+by preemption. Mixed visits cannot be apportioned between their counters. These
+flags are diagnostic evidence, not per-lock traces or a breakdown of wait time.
+Unsupported/failed counter reads emit no classified observation, while wall/CPU
+observations remain available. Clock and
 counter boundary reads add small observer overhead; correlate matching visit
 counts and short-window distributions, not individual sample quantiles.
