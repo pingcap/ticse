@@ -1405,6 +1405,7 @@ impl Engine {
             if changes.peek().is_none() {
                 return true;
             }
+            fail_point!("kvengine_gc_states_after_chunk");
         }
     }
 
