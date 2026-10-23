@@ -223,14 +223,10 @@ fn test_update_gc_safe_point_avoiding_concurrent_running() {
 struct WatchPdClient {
     watch_results:
         std::sync::Mutex<std::collections::VecDeque<pd_client::Result<pd_client::GcStatesStream>>>,
-    poll_results: std::sync::Mutex<std::collections::VecDeque<PdFuture<ClusterGcStates>>>,
     watch_calls: AtomicUsize,
     poll_calls: AtomicUsize,
     legacy_calls: AtomicUsize,
     legacy_watch_calls: AtomicUsize,
-    legacy_watch_entered: AtomicUsize,
-    legacy_watch_exits: AtomicUsize,
-    legacy_block: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     poll_supported: std::sync::atomic::AtomicBool,
     point: std::sync::atomic::AtomicU64,
 }
@@ -239,14 +235,10 @@ impl WatchPdClient {
     fn new() -> Self {
         Self {
             watch_results: Default::default(),
-            poll_results: Default::default(),
             watch_calls: AtomicUsize::new(0),
             poll_calls: AtomicUsize::new(0),
             legacy_calls: AtomicUsize::new(0),
             legacy_watch_calls: AtomicUsize::new(0),
-            legacy_watch_entered: AtomicUsize::new(0),
-            legacy_watch_exits: AtomicUsize::new(0),
-            legacy_block: Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new())),
             poll_supported: std::sync::atomic::AtomicBool::new(true),
             point: std::sync::atomic::AtomicU64::new(10),
         }
@@ -290,9 +282,6 @@ impl PdClient for WatchPdClient {
     }
     fn get_all_keyspaces_gc_states(&self) -> PdFuture<ClusterGcStates> {
         self.poll_calls.fetch_add(1, Ordering::SeqCst);
-        if let Some(result) = self.poll_results.lock().unwrap().pop_front() {
-            return result;
-        }
         let supported = self.poll_supported.load(Ordering::SeqCst);
         let point = self.point.load(Ordering::SeqCst);
         Box::pin(async move {
@@ -311,19 +300,6 @@ impl PdClient for WatchPdClient {
     }
     async fn watch_gc_safepoint_v2(&self) {
         self.legacy_watch_calls.fetch_add(1, Ordering::SeqCst);
-        tikv_util::defer!({
-            self.legacy_watch_exits.fetch_add(1, Ordering::SeqCst);
-        });
-        // Real legacy sync_request drives reconnect with this executor internally.
-        futures::executor::block_on(async {});
-        self.legacy_watch_entered.fetch_add(1, Ordering::SeqCst);
-        {
-            let (lock, wake) = &*self.legacy_block;
-            let mut released = lock.lock().unwrap();
-            while !*released {
-                released = wake.wait(released).unwrap();
-            }
-        }
         futures::future::pending::<()>().await;
     }
 
@@ -460,6 +436,19 @@ fn test_gc_watch_short_lived_streams_increase_reconnect_backoff() {
             .unwrap();
         wait_for_gc(|| suite.engines.kv.get_gc_safe_point(1).into_inner() == point);
         let disconnected_at = std::time::Instant::now();
+        match index {
+            0 => stream.unbounded_send(Err(Error::Incompatible)).unwrap(),
+            1 | 2 => stream
+                .unbounded_send(Err(Error::Grpc(grpcio::Error::RpcFailure(
+                    grpcio::RpcStatus::new(if index == 1 {
+                        grpcio::RpcStatusCode::UNAVAILABLE
+                    } else {
+                        grpcio::RpcStatusCode::UNIMPLEMENTED
+                    }),
+                ))))
+                .unwrap(),
+            _ => (), // EOF after accepted state.
+        }
         drop(stream);
         wait_for_gc(|| pd.watch_calls.load(Ordering::SeqCst) == index + 2);
         // The test base is 10 ms; each failure doubles it, with at most 20% jitter.
@@ -533,201 +522,114 @@ fn test_gc_watch_default_waits_for_split_initial_and_reconnect_responses() {
 }
 
 #[test]
-fn test_gc_watch_capability_probe_keeps_polling_until_valid_response() {
-    let pd = Arc::new(WatchPdClient::new());
-    let first = pd.stream();
-    first.unbounded_send(Err(Error::Incompatible)).unwrap();
-    let suite = TestPdRunnerSuite::with_config(
-        pd.clone(),
-        Config {
-            enable_watch_gc_states: true,
-            ..Config::default()
-        },
-    );
-    wait_for_gc(|| suite.engines.kv.get_gc_safe_point(1).into_inner() == 10);
-    let probe = pd.stream();
-    wait_for_gc(|| pd.watch_calls.load(Ordering::SeqCst) >= 2);
-    pd.point.store(20, Ordering::SeqCst);
-    suite
-        .pd_worker
-        .scheduler()
-        .schedule(PdTask::UpdateGcSafePoint)
-        .unwrap();
-    wait_for_gc(|| suite.engines.kv.get_gc_safe_point(1).into_inner() == 20);
-    probe.unbounded_send(Ok(vec![watch_upsert(2, 30)])).unwrap();
-    wait_for_gc(|| suite.engines.kv.get_gc_safe_point(2).into_inner() == 30);
-    assert_eq!(suite.engines.kv.get_gc_safe_point(1).into_inner(), 0);
-    let polls = pd.poll_calls.load(Ordering::SeqCst);
-    suite
-        .pd_worker
-        .scheduler()
-        .schedule(PdTask::UpdateGcSafePoint)
-        .unwrap();
-    probe.unbounded_send(Ok(vec![watch_upsert(2, 40)])).unwrap();
-    wait_for_gc(|| suite.engines.kv.get_gc_safe_point(2).into_inner() == 40);
-    assert_eq!(pd.poll_calls.load(Ordering::SeqCst), polls);
+fn test_gc_watch_unsupported_before_first_response_retries_without_polling() {
+    for first_receive in [false, true] {
+        for grpc in [false, true] {
+            let pd = Arc::new(WatchPdClient::new());
+            pd.poll_supported.store(false, Ordering::SeqCst);
+            let error = if grpc {
+                Error::Grpc(grpcio::Error::RpcFailure(grpcio::RpcStatus::new(
+                    grpcio::RpcStatusCode::UNIMPLEMENTED,
+                )))
+            } else {
+                Error::Incompatible
+            };
+            let first = if first_receive {
+                let first = pd.stream();
+                first.unbounded_send(Err(error)).unwrap();
+                Some(first)
+            } else {
+                pd.watch_results.lock().unwrap().push_back(Err(error));
+                None
+            };
+            let recovered = pd.stream();
+            let suite = TestPdRunnerSuite::with_config_and_legacy(
+                pd.clone(),
+                Config {
+                    enable_watch_gc_states: true,
+                    ..Config::default()
+                },
+                true,
+            );
+            wait_for_gc(|| pd.watch_calls.load(Ordering::SeqCst) == 2);
+            if let Some(first) = first {
+                assert!(first.is_closed(), "first receive error was not consumed");
+            }
+            // A stream handle without a response cannot publish success. Old
+            // polling ticks must also leave all fallback APIs unused.
+            suite
+                .pd_worker
+                .scheduler()
+                .schedule(PdTask::UpdateGcSafePoint)
+                .unwrap();
+            assert_eq!(suite.engines.kv.get_gc_safe_point(1).into_inner(), 0);
+            assert_eq!(
+                suite
+                    .engines
+                    .kv
+                    .get_gc_safe_point(NULL_KEYSPACE_ID)
+                    .into_inner(),
+                0
+            );
+            assert_eq!(pd.poll_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(pd.legacy_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(pd.legacy_watch_calls.load(Ordering::SeqCst), 0);
+            recovered
+                .unbounded_send(Ok(vec![watch_upsert(1, 30)]))
+                .unwrap();
+            wait_for_gc(|| suite.engines.kv.get_gc_safe_point(1).into_inner() == 30);
+            assert_eq!(pd.poll_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(pd.legacy_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(pd.legacy_watch_calls.load(Ordering::SeqCst), 0);
+        }
+    }
 }
 
 #[test]
-fn test_gc_watch_falls_back_to_legacy_and_recovers() {
-    let pd = Arc::new(WatchPdClient::new());
-    pd.poll_supported.store(false, Ordering::SeqCst);
-    let suite = TestPdRunnerSuite::with_config(
-        pd.clone(),
-        Config {
-            enable_watch_gc_states: true,
-            ..Config::default()
-        },
-    );
-    wait_for_gc(|| {
-        suite
-            .engines
-            .kv
-            .get_gc_safe_point(NULL_KEYSPACE_ID)
-            .into_inner()
-            == 10
-    });
-    assert!(suite.engines.kv.fallback_to_legacy_gc_api());
-    assert!(pd.poll_calls.load(Ordering::SeqCst) > 0);
-    assert!(pd.legacy_calls.load(Ordering::SeqCst) > 0);
-    let probe = pd.stream();
-    probe.unbounded_send(Ok(vec![watch_upsert(1, 30)])).unwrap();
-    wait_for_gc(|| suite.engines.kv.get_gc_safe_point(1).into_inner() == 30);
-    assert!(!suite.engines.kv.fallback_to_legacy_gc_api());
-    assert_eq!(
-        suite
-            .engines
-            .kv
-            .get_gc_safe_point(NULL_KEYSPACE_ID)
-            .into_inner(),
-        0
-    );
-}
-
-#[test]
-fn test_gc_watch_takeover_cancels_delayed_polling_response() {
-    let pd = Arc::new(WatchPdClient::new());
-    let snapshot = |point: u64| {
-        let now = Instant::now();
-        ClusterGcStates::new(
-            HashMap::from_iter([(
-                NULL_KEYSPACE_ID,
-                GcState::new(
-                    NULL_KEYSPACE_ID,
-                    false,
-                    point.into(),
-                    point.into(),
-                    vec![],
-                    now,
-                ),
-            )]),
-            now,
-        )
-    };
-    let initial = snapshot(90);
-    pd.poll_results
-        .lock()
-        .unwrap()
-        .push_back(Box::pin(async move { Ok(initial) }));
-    let suite = TestPdRunnerSuite::with_config(
-        pd.clone(),
-        Config {
-            enable_watch_gc_states: true,
-            ..Config::default()
-        },
-    );
-    let engine = &suite.engines.kv;
-    wait_for_gc(|| engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner() == 90);
-    assert_eq!(
-        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
-        90
-    );
-
-    // Leave a newer complete snapshot pending while probing Watch capability.
-    let (delayed, receive) = futures::channel::oneshot::channel::<ClusterGcStates>();
-    pd.poll_results
-        .lock()
-        .unwrap()
-        .push_back(Box::pin(async move { Ok(receive.await.unwrap()) }));
-    suite
-        .pd_worker
-        .scheduler()
-        .schedule(PdTask::UpdateGcSafePoint)
-        .unwrap();
-    wait_for_gc(|| pd.poll_calls.load(Ordering::SeqCst) >= 2);
-    let probe = pd.stream();
-    assert_eq!(
-        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
-        90
-    );
-
-    // The first null-only response switches both the map and its read policy.
-    probe
-        .unbounded_send(Ok(vec![watch_upsert(NULL_KEYSPACE_ID, 100)]))
-        .unwrap();
-    wait_for_gc(|| engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner() == 100);
-    assert_eq!(
-        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
-        0
-    );
-    assert!(
-        delayed.send(snapshot(200)).is_err(),
-        "takeover must drop pending polling"
-    );
-    // A later response is a processing barrier after the obsolete poll is released.
-    probe.unbounded_send(Ok(vec![watch_upsert(2, 30)])).unwrap();
-    wait_for_gc(|| engine.get_gc_safe_point(2).into_inner() == 30);
-    assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 100);
-    assert_eq!(
-        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
-        0
-    );
-    probe
-        .unbounded_send(Ok(vec![watch_upsert(DEFAULT_KEYSPACE_ID, 10)]))
-        .unwrap();
-    wait_for_gc(|| engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner() == 10);
-}
-
-#[test]
-fn test_gc_watch_polling_transient_failure_does_not_select_legacy() {
-    let pd = Arc::new(WatchPdClient::new());
-    let suite = TestPdRunnerSuite::with_config(
-        pd.clone(),
-        Config {
-            enable_watch_gc_states: true,
-            ..Config::default()
-        },
-    );
-    wait_for_gc(|| suite.engines.kv.get_gc_safe_point(1).into_inner() == 10);
-    pd.poll_results.lock().unwrap().push_back(Box::pin(async {
-        Err(Error::Grpc(grpcio::Error::RpcFailure(
-            grpcio::RpcStatus::new(grpcio::RpcStatusCode::UNAVAILABLE),
-        )))
-    }));
-    pd.point.store(20, Ordering::SeqCst);
-    wait_for_gc(|| {
-        suite
-            .pd_worker
-            .scheduler()
-            .schedule(PdTask::UpdateGcSafePoint)
+fn test_gc_watch_unsupported_after_accepted_state_retains_cache_and_recovers() {
+    for grpc in [false, true] {
+        let pd = Arc::new(WatchPdClient::new());
+        pd.poll_supported.store(false, Ordering::SeqCst);
+        let first = pd.stream();
+        let recovered = pd.stream();
+        let suite = TestPdRunnerSuite::with_config_and_legacy(
+            pd.clone(),
+            Config {
+                enable_watch_gc_states: true,
+                ..Config::default()
+            },
+            true,
+        );
+        first.unbounded_send(Ok(vec![watch_upsert(1, 20)])).unwrap();
+        wait_for_gc(|| suite.engines.kv.get_gc_safe_point(1).into_inner() == 20);
+        let error = if grpc {
+            Error::Grpc(grpcio::Error::RpcFailure(grpcio::RpcStatus::new(
+                grpcio::RpcStatusCode::UNIMPLEMENTED,
+            )))
+        } else {
+            Error::Incompatible
+        };
+        first.unbounded_send(Err(error)).unwrap();
+        wait_for_gc(|| first.is_closed());
+        assert_eq!(suite.engines.kv.get_gc_safe_point(1).into_inner(), 20);
+        wait_for_gc(|| pd.watch_calls.load(Ordering::SeqCst) == 2);
+        assert_eq!(suite.engines.kv.get_gc_safe_point(1).into_inner(), 20);
+        recovered
+            .unbounded_send(Ok(vec![watch_upsert(2, 30)]))
             .unwrap();
-        suite.engines.kv.get_gc_safe_point(1).into_inner() == 20
-    });
-    assert_eq!(pd.legacy_calls.load(Ordering::SeqCst), 0);
-    assert!(!suite.engines.kv.fallback_to_legacy_gc_api());
+        wait_for_gc(|| suite.engines.kv.get_gc_safe_point(2).into_inner() == 30);
+        assert_eq!(suite.engines.kv.get_gc_safe_point(1).into_inner(), 0);
+        assert_eq!(pd.poll_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(pd.legacy_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(pd.legacy_watch_calls.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[test]
-fn test_gc_watch_blocked_legacy_watcher_cannot_block_takeover_or_shutdown() {
+fn test_gc_watch_pre_response_failures_increase_reconnect_backoff() {
     let pd = Arc::new(WatchPdClient::new());
-    pd.poll_supported.store(false, Ordering::SeqCst);
-    *pd.legacy_block.0.lock().unwrap() = false;
-    // Always release the mock's synchronous wait, including assertion unwinding.
-    let release = pd.legacy_block.clone();
-    tikv_util::defer!({
-        *release.0.lock().unwrap() = true;
-        release.1.notify_all();
-    });
+    let streams: Vec<_> = (0..4).map(|_| pd.stream()).collect();
+    let recovered = pd.stream();
     let suite = TestPdRunnerSuite::with_config_and_legacy(
         pd.clone(),
         Config {
@@ -736,27 +638,82 @@ fn test_gc_watch_blocked_legacy_watcher_cannot_block_takeover_or_shutdown() {
         },
         true,
     );
-    wait_for_gc(|| pd.legacy_watch_entered.load(Ordering::SeqCst) == 1);
-    let probe = pd.stream();
-    probe.unbounded_send(Ok(vec![watch_upsert(1, 30)])).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_millis(500);
-    while suite.engines.kv.get_gc_safe_point(1).into_inner() != 30
-        && std::time::Instant::now() < deadline
-    {
-        std::thread::sleep(Duration::from_millis(5));
+    for (index, stream) in streams.into_iter().enumerate() {
+        wait_for_gc(|| pd.watch_calls.load(Ordering::SeqCst) == index + 1);
+        let failed_at = std::time::Instant::now();
+        match index {
+            0 => stream.unbounded_send(Err(Error::Incompatible)).unwrap(),
+            1 | 3 => stream
+                .unbounded_send(Err(Error::Grpc(grpcio::Error::RpcFailure(
+                    grpcio::RpcStatus::new(if index == 1 {
+                        grpcio::RpcStatusCode::UNAVAILABLE
+                    } else {
+                        grpcio::RpcStatusCode::UNIMPLEMENTED
+                    }),
+                ))))
+                .unwrap(),
+            _ => (), // EOF before the first response.
+        }
+        drop(stream);
+        wait_for_gc(|| pd.watch_calls.load(Ordering::SeqCst) == index + 2);
+        assert!(failed_at.elapsed() >= Duration::from_millis(16 << index));
+        assert_eq!(suite.engines.kv.get_gc_safe_point(1).into_inner(), 0);
     }
-    let took_over = suite.engines.kv.get_gc_safe_point(1).into_inner() == 30;
-    if !took_over {
-        // Release before assertion unwinding so the pre-fix owner can shut down.
-        *pd.legacy_block.0.lock().unwrap() = true;
-        pd.legacy_block.1.notify_all();
+    recovered
+        .unbounded_send(Ok(vec![watch_upsert(1, 30)]))
+        .unwrap();
+    wait_for_gc(|| suite.engines.kv.get_gc_safe_point(1).into_inner() == 30);
+    assert_eq!(pd.poll_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(pd.legacy_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(pd.legacy_watch_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn test_gc_watch_disabled_retains_get_all_and_legacy_fallback() {
+    for enable_safe_point_v2 in [false, true] {
+        let pd = Arc::new(WatchPdClient::new());
+        let suite = TestPdRunnerSuite::with_config_and_legacy(
+            pd.clone(),
+            Config::default(),
+            enable_safe_point_v2,
+        );
+        suite
+            .pd_worker
+            .scheduler()
+            .schedule(PdTask::UpdateGcSafePoint)
+            .unwrap();
+        wait_for_gc(|| suite.engines.kv.get_gc_safe_point(1).into_inner() == 10);
+        assert_eq!(pd.poll_calls.load(Ordering::SeqCst), 1);
+
+        // Only explicit unsupported GetAll selects the original legacy path.
+        pd.poll_supported.store(false, Ordering::SeqCst);
+        suite
+            .pd_worker
+            .scheduler()
+            .schedule(PdTask::UpdateGcSafePoint)
+            .unwrap();
+        wait_for_gc(|| suite.engines.kv.fallback_to_legacy_gc_api());
+        pd.point.store(20, Ordering::SeqCst);
+        suite
+            .pd_worker
+            .scheduler()
+            .schedule(PdTask::UpdateGcSafePoint)
+            .unwrap();
+        wait_for_gc(|| {
+            suite
+                .engines
+                .kv
+                .get_gc_safe_point(NULL_KEYSPACE_ID)
+                .into_inner()
+                == 20
+        });
+        if enable_safe_point_v2 {
+            wait_for_gc(|| pd.legacy_watch_calls.load(Ordering::SeqCst) == 1);
+        } else {
+            assert_eq!(pd.legacy_watch_calls.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(pd.poll_calls.load(Ordering::SeqCst), 2);
+        assert!(pd.legacy_calls.load(Ordering::SeqCst) > 0);
+        assert_eq!(pd.watch_calls.load(Ordering::SeqCst), 0);
     }
-    assert!(took_over, "blocked legacy RPC stalled Watch takeover");
-    let stopped = std::time::Instant::now();
-    drop(suite);
-    assert!(stopped.elapsed() < Duration::from_secs(1));
-    wait_for_gc(|| probe.is_closed());
-    *pd.legacy_block.0.lock().unwrap() = true;
-    pd.legacy_block.1.notify_all();
-    wait_for_gc(|| pd.legacy_watch_exits.load(Ordering::SeqCst) == 1);
 }

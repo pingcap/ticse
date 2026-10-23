@@ -1552,7 +1552,6 @@ impl PdRunner {
             super::gc_states::GcStatesSync::start(
                 pd_client.clone(),
                 kv.clone(),
-                enable_safe_point_v2,
                 &background_worker_remote,
             )
         });
@@ -2983,8 +2982,7 @@ impl PdRunner {
     }
 
     fn handle_update_gc_safe_point(&mut self) {
-        if let Some(sync) = self.gc_states_sync.as_mut() {
-            sync.tick();
+        if self.gc_states_sync.is_some() {
             let reportable = reportable_gc_safe_point_keyspaces(
                 &self.keyspace_storage_size_metrics,
                 self.skip_storage_size_metrics_threshold,

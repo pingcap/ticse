@@ -1151,23 +1151,28 @@ PD tasks issued by rfstore.
 - Safe ts updates and sync region queries.
 
 `enable-watch-gc-states` is startup-only and defaults off; Starter opts in.
-When enabled, one store-owned task selects Watch, GetAll, or Legacy. Only explicit
-unsupported-API errors lower capability; transient failures reconnect with initial
-loading. Fallback probes leave polling active until a valid first response, then
-cancel older requests and fence their generation. Kvengine's published source
-changes with accepted data, not attempted RPCs: Watch keeps missing default at
-zero until its own state arrives; complete GetAll snapshots retain its null
-fallback. No periodic GetAll runs during a healthy Watch. The owner synchronously
-drops the task at shutdown, because an executor may stop before an asynchronous
-abort is polled. The legacy v2 watcher uses one isolated thread only after
-fallback: its synchronous RPCs must never
-block Watch or the shared executor. Its Tokio thread driver permits the legacy
-client's nested synchronous futures executor. Shutdown signals abort without
-joining; the current synchronous RPC may finish before cancellation takes effect.
-Its independent cache cannot affect modern GC after takeover. PD lifecycle
-publication remains incomplete: deleted/disabled entries may stay cached, and
-new ordinary unified keyspaces may remain at zero until reconnect. Runtime
-GC-mode changes are unsupported.
+When enabled, one store-owned task uses Watch only, including after explicit
+`Incompatible` or gRPC `UNIMPLEMENTED` errors. Unsupported errors log at error;
+transient failures and EOF log at warning. Both retain the readable cache and
+reuse the same exponential retry: nominal 2/4/8/16/30 seconds, capped before
+±20% jitter (about 24–36 seconds at the nominal cap). Failure history resets only
+when an accepted stream disconnects after at least 30 seconds, including silent
+time; accepting its first valid response alone does not reset it. Each
+subscription reuses the PD client's leader refresh and initial loading.
+Kvengine's published source changes with accepted data: the new generation's
+first chunk atomically selects Watch and resets the map; missing default stays
+zero until its own state arrives. Shutdown marks the shared shutdown flag and
+synchronously fences the generation before dropping receivers and timers, even
+if the executor has stopped. Unexpected generation rejection logs an error and
+ends the task. With the flag off, the original GetAll -> Legacy v1/v2 path,
+retry/probe timing, and complete-snapshot default/null fallback remain intact.
+Upgrade PD to support Watch before upgrading/enabling CSE Watch. Before rolling
+PD back without Watch support, disable the flag and restart CSE or roll CSE back
+first. Switching Starter to full polling requires PD-load evaluation; Watch
+reconnects still load full initial state. PD lifecycle publication remains
+incomplete: deleted/disabled entries may stay cached, and new ordinary unified
+keyspaces may remain at zero until reconnect. Runtime GC-mode changes are
+unsupported.
 
 Flow stats reporting.
 - `FlowStatsReporter` forwards read and write stats to PD worker.
