@@ -1304,7 +1304,7 @@ impl Engine {
     /// Replaces the full view while retaining explicit legacy source selection.
     pub fn update_cluster_gc_states_cache(&self, gc_states: ClusterGcStates) {
         // Check if there's still any keyspaces configured to use unified GC. If any,
-        // print a warning log.
+        // print an error log.
         // There are two ways to GC for a keyspace: keyspace level GC and unified GC,
         // the latter of which is not expected to be enabled anymore for user
         // keyspaces. But there are exceptions:
@@ -1329,7 +1329,7 @@ impl Engine {
             })
             .peekable();
         if unified_gc_keyspaces.peek().is_some() {
-            warn!("some keyspaces are still using unified GC"; "keyspace_ids" => ?unified_gc_keyspaces.collect::<Vec<_>>());
+            error!("some keyspaces are still using unified GC"; "keyspace_ids" => ?unified_gc_keyspaces.collect::<Vec<_>>());
         }
         let old = {
             let mut cache = self.cluster_gc_states.write().unwrap();
@@ -1375,7 +1375,7 @@ impl Engine {
             })
             .collect::<Vec<_>>();
         if !unified.is_empty() {
-            warn!("some changed keyspaces are still using unified GC"; "keyspace_ids" => ?unified);
+            error!("some changed keyspaces are still using unified GC"; "keyspace_ids" => ?unified);
         }
         // Bound reader exclusion even if PD sends a large response. The first
         // chunk and cache reset share a critical section; old maps are freed outside
