@@ -602,10 +602,18 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
 
     /// Subscribes with initial loading. Errors may arrive on the first receive;
     /// creating a stream does not establish remote capability support.
+    ///
+    /// Keyspace and global GC barrier details are omitted. Empty barrier lists
+    /// do not mean protection is absent. Use the effective safe points returned
+    /// by PD, which enforces barrier constraints on their advancement.
     fn watch_gc_states(&self) -> PdFuture<GcStatesStream> {
         Box::pin(async { Err(Error::Incompatible) })
     }
 
+    /// Gets all keyspaces' GC states, excluding keyspace and global GC barrier
+    /// details. Empty barrier lists do not mean protection is absent. Use the
+    /// effective safe points returned by PD, which enforces barrier constraints
+    /// on their advancement.
     fn get_all_keyspaces_gc_states(&self) -> PdFuture<txn_types::ClusterGcStates> {
         unimplemented!();
     }
