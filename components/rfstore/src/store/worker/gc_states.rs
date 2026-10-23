@@ -5,7 +5,10 @@
 //! independently.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     task::Poll,
     time::{Duration, Instant},
 };
@@ -19,7 +22,9 @@ use futures::{
 };
 use pd_client::{GcStatesStream, PdClient, PdFuture};
 use rand::Rng;
-use tikv_util::{box_err, sys::thread::StdThreadBuildWrapper, timer::GLOBAL_TIMER_HANDLE, warn};
+use tikv_util::{
+    box_err, error, sys::thread::StdThreadBuildWrapper, timer::GLOBAL_TIMER_HANDLE, warn,
+};
 use txn_types::{ClusterGcStates, GcStateChange};
 use yatp::{Remote, task::future::TaskCell};
 
@@ -35,7 +40,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 const STABLE_WATCH_DURATION: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Source {
     Watch,
     GetAll,
@@ -60,6 +65,7 @@ pub(super) struct GcStatesSync {
     legacy_abort: Arc<Mutex<Option<AbortHandle>>>,
     ticks: mpsc::Sender<()>,
     engine: kvengine::Engine,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl GcStatesSync {
@@ -72,6 +78,7 @@ impl GcStatesSync {
         let generation = engine.new_gc_states_generation();
         let (ticks, receiver) = mpsc::channel(1);
         let legacy_abort = Arc::new(Mutex::new(None));
+        let shutdown = Arc::new(AtomicBool::new(false));
         let task = Arc::new(Mutex::new(Some(
             run(
                 pd,
@@ -80,6 +87,7 @@ impl GcStatesSync {
                 enable_safe_point_v2,
                 legacy_abort.clone(),
                 receiver,
+                shutdown.clone(),
             )
             .boxed(),
         )));
@@ -106,6 +114,7 @@ impl GcStatesSync {
             legacy_abort,
             ticks,
             engine,
+            shutdown,
         }
     }
 
@@ -117,6 +126,9 @@ impl GcStatesSync {
 
 impl Drop for GcStatesSync {
     fn drop(&mut self) {
+        // An in-flight operation may see the fence before cancellation obtains
+        // the task lock. Mark shutdown first so that rejection stays silent.
+        self.shutdown.store(true, Ordering::Release);
         self.engine.new_gc_states_generation();
         let task = self.task.lock().unwrap().take();
         drop(task);
@@ -194,6 +206,7 @@ async fn run(
     enable_safe_point_v2: bool,
     legacy_abort: Arc<Mutex<Option<AbortHandle>>>,
     mut ticks: mpsc::Receiver<()>,
+    shutdown: Arc<AtomicBool>,
 ) {
     let mut source = Source::Watch;
     source.report();
@@ -207,7 +220,7 @@ async fn run(
     let mut last_snapshot_probe = Instant::now();
     let mut failures = 0u32;
     let mut connected_at = None;
-    loop {
+    let rejected_operation = loop {
         enum Event {
             Tick(Option<()>),
             Retry,
@@ -248,7 +261,7 @@ async fn run(
         })
         .await;
         match event {
-            Event::Tick(None) => break,
+            Event::Tick(None) => return,
             Event::Tick(Some(())) => {
                 if source == Source::GetAll && snapshot.is_terminated() {
                     snapshot = pd.get_all_keyspaces_gc_states().fuse();
@@ -272,11 +285,11 @@ async fn run(
                 // A stream handle alone does not prove support. Accept only after
                 // validating a response, and drop in-flight polling at takeover.
                 let Some(next_generation) = engine.advance_gc_states_generation(generation) else {
-                    break;
+                    break "advance_generation";
                 };
                 generation = next_generation;
                 if !apply(&engine, generation, true, first) {
-                    break;
+                    break "apply_initial_state";
                 }
                 snapshot = Fuse::terminated();
                 legacy_poll = Fuse::terminated();
@@ -312,7 +325,7 @@ async fn run(
             }
             Event::Change(Some(Ok(changes))) => {
                 if !apply(&engine, generation, false, changes) {
-                    break;
+                    break "apply_changes";
                 }
             }
             Event::Change(result) => {
@@ -343,7 +356,7 @@ async fn run(
             }
             Event::Snapshot(Ok(states)) => {
                 if !engine.replace_gc_states_cache(generation, states) {
-                    break;
+                    break "replace_snapshot";
                 }
                 source = Source::GetAll;
                 source.report();
@@ -352,7 +365,7 @@ async fn run(
             }
             Event::Snapshot(Err(error)) if unsupported(&error) => {
                 if !engine.use_legacy_gc_states(generation) {
-                    break;
+                    break "select_legacy";
                 }
                 source = Source::Legacy;
                 source.report();
@@ -367,12 +380,16 @@ async fn run(
             Event::Snapshot(Err(error)) => warn!("GC state polling failed"; "error" => ?error),
             Event::Legacy(Ok(ts)) => {
                 if !engine.update_legacy_gc_safe_point(generation, ts) {
-                    break;
+                    break "publish_legacy_safe_point";
                 }
                 raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE.set(ts as i64);
             }
             Event::Legacy(Err(error)) => warn!("legacy GC polling failed"; "error" => ?error),
         }
+    };
+    if !shutdown.load(Ordering::Acquire) {
+        error!("GC state synchronization stopped after generation rejection";
+            "generation" => generation, "source" => ?source, "operation" => rejected_operation);
     }
 }
 
@@ -464,7 +481,284 @@ fn apply(
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{self, Write},
+        process::Command,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use security::GetSecurityManager;
+    use slog::Drain;
+    use txn_types::{GcState, NULL_KEYSPACE_ID};
+
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for CapturedLogs {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct GenerationPdClient {
+        watch: Mutex<Option<GcStatesStream>>,
+        snapshot: Mutex<Option<PdFuture<ClusterGcStates>>>,
+        legacy: Mutex<Option<PdFuture<u64>>>,
+        watch_calls: AtomicUsize,
+    }
+
+    impl GetSecurityManager for GenerationPdClient {}
+
+    impl PdClient for GenerationPdClient {
+        fn watch_gc_states(&self) -> PdFuture<GcStatesStream> {
+            self.watch_calls.fetch_add(1, Ordering::SeqCst);
+            let watch = self.watch.lock().unwrap().take();
+            async move { watch.ok_or(pd_client::Error::Incompatible) }.boxed()
+        }
+
+        fn get_all_keyspaces_gc_states(&self) -> PdFuture<ClusterGcStates> {
+            self.snapshot
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| future::pending().boxed())
+        }
+
+        fn get_gc_safe_point(&self) -> PdFuture<u64> {
+            self.legacy
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| future::pending().boxed())
+        }
+    }
+
+    fn state(point: u64) -> GcState {
+        GcState::new(
+            NULL_KEYSPACE_ID,
+            false,
+            point.into(),
+            point.into(),
+            vec![],
+            tikv_util::time::Instant::now(),
+        )
+    }
+
+    #[test]
+    fn test_gc_watch_generation_rejection_logs_once() {
+        const CHILD_ENV: &str = "RFSTORE_GC_GENERATION_LOG_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            // Logger replacement stays inside a child process, isolated from
+            // other tests and their background engine threads.
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "store::worker::gc_states::tests::test_gc_watch_generation_rejection_logs_once",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let logs = CapturedLogs::default();
+        slog_global::set_global(slog::Logger::root(
+            Mutex::new(tikv_util::logger::text_format(logs.clone(), false)).fuse(),
+            slog::o!(),
+        ));
+        let (engines, _dir) = crate::store::tests::new_test_engines();
+        let engine = engines.kv;
+        for (operation, source, expected_point) in [
+            ("advance_generation", "Watch", 10),
+            ("apply_changes", "Watch", 20),
+            ("replace_snapshot", "GetAll", 10),
+            ("select_legacy", "GetAll", 10),
+            ("publish_legacy_safe_point", "Legacy", 0),
+        ] {
+            let generation = engine.new_gc_states_generation();
+            assert!(engine.apply_gc_states_changes(
+                generation,
+                true,
+                vec![GcStateChange::Upsert(state(10))],
+            ));
+            let pd = Arc::new(GenerationPdClient::default());
+            let invalidated = engine.clone();
+            let mut expected_generation = generation;
+            match operation {
+                "advance_generation" | "apply_changes" => {
+                    let rejected = futures::stream::once(async move {
+                        invalidated.new_gc_states_generation();
+                        Ok(vec![GcStateChange::Upsert(state(30))])
+                    });
+                    *pd.watch.lock().unwrap() = Some(if operation == "apply_changes" {
+                        expected_generation += 1;
+                        Box::pin(
+                            futures::stream::once(async {
+                                Ok(vec![GcStateChange::Upsert(state(20))])
+                            })
+                            .chain(rejected),
+                        )
+                    } else {
+                        Box::pin(rejected)
+                    });
+                }
+                "replace_snapshot" | "select_legacy" => {
+                    *pd.snapshot.lock().unwrap() = Some(
+                        async move {
+                            invalidated.new_gc_states_generation();
+                            if operation == "select_legacy" {
+                                return Err(pd_client::Error::Incompatible);
+                            }
+                            let state = state(30);
+                            Ok(ClusterGcStates::new(
+                                std::iter::once((NULL_KEYSPACE_ID, state)).collect(),
+                                tikv_util::time::Instant::now(),
+                            ))
+                        }
+                        .boxed(),
+                    );
+                }
+                "publish_legacy_safe_point" => {
+                    *pd.snapshot.lock().unwrap() =
+                        Some(async { Err(pd_client::Error::Incompatible) }.boxed());
+                    *pd.legacy.lock().unwrap() = Some(
+                        async move {
+                            invalidated.new_gc_states_generation();
+                            Ok(30)
+                        }
+                        .boxed(),
+                    );
+                }
+                _ => unreachable!(),
+            }
+            logs.0.lock().unwrap().clear();
+            let (_ticks, receiver) = mpsc::channel(1);
+            let task = run(
+                pd.clone(),
+                engine.clone(),
+                generation,
+                false,
+                Arc::new(Mutex::new(None)),
+                receiver,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .boxed();
+            futures::executor::block_on(async {
+                assert!(matches!(
+                    future::select(task, delay(Duration::from_secs(5))).await,
+                    future::Either::Left(_)
+                ));
+            });
+            assert_eq!(pd.watch_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(),
+                expected_point
+            );
+            let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            let errors: Vec<_> = output
+                .lines()
+                .filter(|line| line.contains("[ERROR]"))
+                .collect();
+            assert_eq!(errors.len(), 1, "{operation}: {output}");
+            assert!(errors[0].contains(&format!("generation={expected_generation}")));
+            assert!(errors[0].contains(&format!("source={source}")));
+            assert!(errors[0].contains(&format!("operation={operation}")));
+        }
+
+        // A closed tick channel exits normally without the rejection error.
+        logs.0.lock().unwrap().clear();
+        let (ticks, receiver) = mpsc::channel(1);
+        drop(ticks);
+        futures::executor::block_on(run(
+            Arc::new(GenerationPdClient::default()),
+            engine.clone(),
+            engine.new_gc_states_generation(),
+            false,
+            Arc::new(Mutex::new(None)),
+            receiver,
+            Arc::new(AtomicBool::new(false)),
+        ));
+        assert!(!String::from_utf8_lossy(&logs.0.lock().unwrap()).contains("[ERROR]"));
+
+        // Poll a real owner while holding its task lock, leaving an accepted
+        // update between receive and apply when Drop installs its fence.
+        let pd = Arc::new(GenerationPdClient::default());
+        let (updates, mut receiver) = mpsc::unbounded();
+        let (accepted, wait_accepted) = std::sync::mpsc::sync_channel(1);
+        let mut accepted = Some(accepted);
+        *pd.watch.lock().unwrap() = Some(Box::pin(
+            futures::stream::once(async { Ok(vec![GcStateChange::Upsert(state(20))]) }).chain(
+                futures::stream::poll_fn(move |cx| {
+                    if let Some(accepted) = accepted.take() {
+                        // Polling the next response proves initial apply finished.
+                        accepted.send(()).unwrap();
+                    }
+                    receiver.poll_next_unpin(cx)
+                }),
+            ),
+        ));
+        let pool = yatp::Builder::new("test-gc-generation")
+            .max_thread_count(1)
+            .build_future_pool();
+        let previous_generation = engine.new_gc_states_generation();
+        let owner = GcStatesSync::start(pd.clone(), engine.clone(), false, pool.remote());
+        wait_accepted.recv_timeout(Duration::from_secs(5)).unwrap();
+        let generation = previous_generation + 2;
+        let task_state = owner.task.clone();
+        let mut task = task_state.lock().unwrap();
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        updates
+            .unbounded_send(Ok(vec![GcStateChange::Upsert(state(30))]))
+            .unwrap();
+        assert!(task.as_mut().unwrap().as_mut().poll(&mut cx).is_pending());
+        logs.0.lock().unwrap().clear();
+        std::thread::scope(|scope| {
+            let dropping = scope.spawn(move || drop(owner));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            // Empty batches preserve the accepted view while witnessing the
+            // synchronous fence. Drop cannot cancel until we release task_state.
+            while engine.apply_gc_states_changes(generation, false, vec![])
+                && Instant::now() < deadline
+            {
+                std::thread::yield_now();
+            }
+            let fenced = !engine.apply_gc_states_changes(generation, false, vec![]);
+            let finished = task.as_mut().unwrap().as_mut().poll(&mut cx).is_ready();
+            task.take();
+            let receiver_closed = updates.is_closed();
+            drop(task);
+            dropping.join().unwrap();
+            assert!(fenced, "shutdown did not install its fence");
+            assert!(finished, "rejected update did not end the loop");
+            assert!(receiver_closed);
+        });
+        assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 20);
+        assert_eq!(pd.watch_calls.load(Ordering::SeqCst), 1);
+        assert!(!String::from_utf8_lossy(&logs.0.lock().unwrap()).contains("[ERROR]"));
+
+        // Cancellation also drops an unaccepted receiver without an error.
+        let pd = Arc::new(GenerationPdClient::default());
+        let (updates, receiver) = mpsc::unbounded();
+        *pd.watch.lock().unwrap() = Some(Box::pin(receiver));
+        let owner = GcStatesSync::start(pd, engine.clone(), false, pool.remote());
+        drop(owner);
+        assert!(updates.is_closed());
+        assert!(!String::from_utf8_lossy(&logs.0.lock().unwrap()).contains("[ERROR]"));
+    }
 
     #[test]
     fn test_gc_watch_reconnect_failures_accumulate_before_first_response() {
