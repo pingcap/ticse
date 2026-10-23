@@ -63,6 +63,10 @@ impl GcStatesSync {
             let finished = result.is_ready().then(|| task.take());
             drop(task);
             drop(finished);
+            if result.is_ready() {
+                // Break the cycle between the completed task and its saved waker.
+                drop(task_waker.take());
+            }
             result
         }));
         Self {
@@ -355,6 +359,72 @@ mod tests {
             vec![],
             tikv_util::time::Instant::now(),
         )
+    }
+
+    #[test]
+    fn test_gc_watch_cancellation_releases_task_and_waker() {
+        #[derive(Clone)]
+        struct ObservedRunner {
+            inner: yatp::task::future::Runner,
+            handled: std::sync::mpsc::Sender<bool>,
+        }
+
+        impl yatp::pool::Runner for ObservedRunner {
+            type TaskCell = TaskCell;
+
+            fn handle(&mut self, local: &mut yatp::pool::Local<TaskCell>, task: TaskCell) -> bool {
+                let finished = self.inner.handle(local, task);
+                self.handled.send(finished).unwrap();
+                finished
+            }
+        }
+
+        let (handled, wait_handled) = std::sync::mpsc::channel();
+        let pool = yatp::Builder::new("test-gc-cancellation")
+            .max_thread_count(1)
+            .build_with_queue_and_runner(
+                yatp::queue::QueueType::SingleLevel,
+                yatp::pool::CloneRunnerBuilder(ObservedRunner {
+                    inner: yatp::task::future::Runner::default(),
+                    handled,
+                }),
+            );
+        let (engines, _dir) = crate::store::tests::new_test_engines();
+        let engine = engines.kv;
+        for accepted in [false, true] {
+            let pd = Arc::new(GenerationPdClient::default());
+            let (updates, receiver) = mpsc::unbounded();
+            if accepted {
+                updates
+                    .unbounded_send(Ok(vec![GcStateChange::Upsert(state(20))]))
+                    .unwrap();
+            }
+            *pd.watch.lock().unwrap() = Some(Ok(Box::pin(receiver)));
+            let owner = GcStatesSync::start(pd.clone(), engine.clone(), pool.remote());
+            let task = Arc::downgrade(&owner.task);
+            let waker = Arc::downgrade(&owner.waker);
+
+            // Wait until the subscription is pending, before or after its first response.
+            loop {
+                assert!(!wait_handled.recv_timeout(Duration::from_secs(5)).unwrap());
+                if pd.watch_calls.load(Ordering::SeqCst) > 0
+                    && (!accepted || engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner() == 20)
+                {
+                    break;
+                }
+            }
+            drop(owner);
+
+            // The real executor has returned from the terminal poll and released
+            // its task reference. Keep the pool alive while checking for cycles.
+            while !wait_handled.recv_timeout(Duration::from_secs(5)).unwrap() {}
+            assert!(updates.is_closed());
+            // The mock sender also owns the receiver's registered waker.
+            drop(updates);
+            assert!(task.upgrade().is_none(), "completed GC task was retained");
+            assert!(waker.upgrade().is_none(), "completed GC waker was retained");
+        }
+        pool.shutdown();
     }
 
     #[test]
