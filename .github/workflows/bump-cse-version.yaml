@@ -36,11 +36,22 @@ jobs:
         with:
           ref: ${{ github.event.inputs.version }}
 
+      - name: Mint aws-shared-cd dispatcher token
+        id: dispatch-aws-shared-cd
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.AWS_SHARED_CD_DISPATCHER_CLIENT_ID }}
+          private-key: ${{ secrets.AWS_SHARED_CD_DISPATCHER_PRIVATE_KEY }}
+          owner: tidbcloud
+          repositories: aws-shared-cd
+          permission-actions: write
       - name: Invoke workflow in aws-shared-cd repo with inputs
         uses: benc-uk/workflow-dispatch@v1
         with:
           workflow: Bump TiKV version
           repo: tidbcloud/aws-shared-cd
           ref: refs/heads/main
-          token: ${{ secrets.GIT_ACTION_BOT }}
+          token: ${{ steps.dispatch-aws-shared-cd.outputs.token }}
           inputs: '{ "commit_tikv": "${{ github.event.inputs.version }}", "env": "${{ github.event.inputs.deploy_env }}", "action_url": "${{github.server_url}}/${{ github.repository }}/actions/runs/${{ github.run_id }}", "author": "${{ github.actor }}" }'
+    permissions:
+      contents: read
