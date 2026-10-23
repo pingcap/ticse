@@ -33,6 +33,7 @@ const PROBE_INTERVAL: Duration = Duration::from_millis(100);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+const STABLE_WATCH_DURATION: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Source {
@@ -205,6 +206,7 @@ async fn run(
     let mut legacy_watch_started = false;
     let mut last_snapshot_probe = Instant::now();
     let mut failures = 0u32;
+    let mut connected_at = None;
     loop {
         enum Event {
             Tick(Option<()>),
@@ -282,7 +284,7 @@ async fn run(
                 source = Source::Watch;
                 source.report();
                 active.set(true);
-                failures = 0;
+                connected_at = Some(Instant::now());
             }
             Event::Subscribed(Err(error)) => {
                 let incompatible = unsupported(&error);
@@ -300,8 +302,10 @@ async fn run(
                     snapshot = pd.get_all_keyspaces_gc_states().fuse();
                 }
                 if source == Source::Watch {
-                    failures = failures.saturating_add(1);
-                    retry = delay(reconnect_delay(failures)).fuse();
+                    let (next_failures, wait) =
+                        retry_after_failure(failures, connected_at.take(), Instant::now(), false);
+                    failures = next_failures;
+                    retry = delay(wait).fuse();
                 } else {
                     retry = delay(jitter(PROBE_INTERVAL)).fuse();
                 }
@@ -314,6 +318,7 @@ async fn run(
             Event::Change(result) => {
                 stream = None;
                 active.set(false);
+                let connected_at = connected_at.take();
                 let incompatible = result
                     .as_ref()
                     .is_some_and(|r| r.as_ref().is_err_and(unsupported));
@@ -326,15 +331,15 @@ async fn run(
                 };
                 GC_STATES_RECONNECTS.with_label_values(&[reason]).inc();
                 warn!("GC state subscription interrupted"; "reason" => reason, "result" => ?result);
+                let (next_failures, wait) =
+                    retry_after_failure(failures, connected_at, Instant::now(), incompatible);
+                failures = next_failures;
                 if incompatible {
                     source = Source::GetAll;
                     source.report();
                     snapshot = pd.get_all_keyspaces_gc_states().fuse();
-                    retry = delay(jitter(PROBE_INTERVAL)).fuse();
-                } else {
-                    failures = failures.saturating_add(1);
-                    retry = delay(reconnect_delay(failures)).fuse();
                 }
+                retry = delay(wait).fuse();
             }
             Event::Snapshot(Ok(states)) => {
                 if !engine.replace_gc_states_cache(generation, states) {
@@ -415,6 +420,31 @@ fn reconnect_delay(failures: u32) -> Duration {
     jitter((base * (1 << failures.min(5))).min(Duration::from_secs(30)))
 }
 
+/// Counts a failure and selects its retry delay, resetting backoff only after a
+/// stable accepted watch.
+/// Silent periods count toward stability; a first response alone must not let
+/// repeatedly short-lived watches reload initial state at the shortest
+/// interval.
+fn retry_after_failure(
+    mut failures: u32,
+    connected_at: Option<Instant>,
+    disconnected_at: Instant,
+    incompatible: bool,
+) -> (u32, Duration) {
+    if connected_at
+        .is_some_and(|start| disconnected_at.duration_since(start) >= STABLE_WATCH_DURATION)
+    {
+        failures = 0;
+    }
+    failures = failures.saturating_add(1);
+    let wait = if incompatible {
+        jitter(PROBE_INTERVAL)
+    } else {
+        reconnect_delay(failures)
+    };
+    (failures, wait)
+}
+
 fn apply(
     engine: &kvengine::Engine,
     generation: u64,
@@ -430,4 +460,63 @@ fn apply(
         GC_STATES_CACHE_ENTRIES.set(engine.gc_states_cache_len() as i64);
     }
     applied
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gc_watch_reconnect_failures_accumulate_before_first_response() {
+        let now = Instant::now();
+        let mut failures = 0;
+        for expected in [1, 2, 3, 4] {
+            failures = retry_after_failure(failures, None, now, false).0;
+            assert_eq!(failures, expected);
+        }
+    }
+
+    #[test]
+    fn test_gc_watch_reconnect_failures_reset_only_at_stable_duration() {
+        let connected_at = Instant::now();
+        for incompatible in [false, true] {
+            for (duration, expected) in [
+                (Duration::from_secs(30) - Duration::from_nanos(1), 5),
+                (Duration::from_secs(30), 1),
+                (Duration::from_secs(60), 1),
+            ] {
+                // No additional messages are needed for a connection to be stable.
+                let (failures, _) = retry_after_failure(
+                    4,
+                    Some(connected_at),
+                    connected_at + duration,
+                    incompatible,
+                );
+                assert_eq!(
+                    failures, expected,
+                    "watch lifetime: {duration:?}, incompatible: {incompatible}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_gc_watch_stable_unsupported_disconnect_resets_backoff() {
+        let connected_at = Instant::now();
+        let disconnected_at = connected_at + Duration::from_secs(30);
+        let (failures, wait) = retry_after_failure(4, Some(connected_at), disconnected_at, true);
+        assert_eq!(failures, 1);
+        assert!((Duration::from_millis(80)..=Duration::from_millis(120)).contains(&wait));
+
+        // A recovered watch that ends quickly starts from the cleared history.
+        let next_connected_at = disconnected_at + Duration::from_secs(1);
+        let (failures, wait) = retry_after_failure(
+            failures,
+            Some(next_connected_at),
+            next_connected_at + Duration::from_secs(1),
+            false,
+        );
+        assert_eq!(failures, 2);
+        assert!((Duration::from_millis(32)..=Duration::from_millis(48)).contains(&wait));
+    }
 }

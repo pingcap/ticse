@@ -440,6 +440,39 @@ fn test_gc_watch_reconnect_discards_absent_scopes_without_falling_back() {
 }
 
 #[test]
+fn test_gc_watch_short_lived_streams_increase_reconnect_backoff() {
+    let pd = Arc::new(WatchPdClient::new());
+    let streams: Vec<_> = (0..4).map(|_| pd.stream()).collect();
+    let _last_stream = pd.stream();
+    let suite = TestPdRunnerSuite::with_config(
+        pd.clone(),
+        Config {
+            enable_watch_gc_states: true,
+            ..Config::default()
+        },
+    );
+
+    // Accept each initial response, then disconnect before the watch is stable.
+    for (index, stream) in streams.into_iter().enumerate() {
+        let point = index as u64 + 1;
+        stream
+            .unbounded_send(Ok(vec![watch_upsert(1, point)]))
+            .unwrap();
+        wait_for_gc(|| suite.engines.kv.get_gc_safe_point(1).into_inner() == point);
+        let disconnected_at = std::time::Instant::now();
+        drop(stream);
+        wait_for_gc(|| pd.watch_calls.load(Ordering::SeqCst) == index + 2);
+        // The test base is 10 ms; each failure doubles it, with at most 20% jitter.
+        assert!(
+            disconnected_at.elapsed() >= Duration::from_millis(16 << index),
+            "short-lived watch {} reset the reconnect backoff",
+            index + 1,
+        );
+    }
+    assert_eq!(pd.poll_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn test_gc_watch_default_waits_for_split_initial_and_reconnect_responses() {
     let pd = Arc::new(WatchPdClient::new());
     let first = pd.stream();
