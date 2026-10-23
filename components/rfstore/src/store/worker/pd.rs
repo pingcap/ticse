@@ -3669,13 +3669,13 @@ fn calculate_region_cpu_records(
     region_cpu_records: &mut HashMap<u64, RegionCpuRecord>,
 ) {
     for (tag, record) in &records.records {
-        let record_store_id = tag.store_id;
+        let record_store_id = tag.store_id();
         if record_store_id != store_id {
             continue;
         }
         // Reporting a region heartbeat later will clear the corresponding record.
         region_cpu_records
-            .entry(tag.region_id)
+            .entry(tag.region_id())
             .or_default()
             .merge_raw_record(record);
     }
@@ -4275,13 +4275,13 @@ mod tests {
     }
 
     fn tag(store_id: u64, region_id: u64) -> Arc<TagInfos> {
-        Arc::new(TagInfos {
+        Arc::new(TagInfos::new(
             store_id,
             region_id,
-            peer_id: region_id + 10,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::default(),
-        })
+            region_id + 10,
+            vec![],
+            Arc::default(),
+        ))
     }
 
     #[test]

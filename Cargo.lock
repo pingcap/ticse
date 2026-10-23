@@ -8350,6 +8350,7 @@ dependencies = [
  "toml",
  "tracker",
  "workspace-hack",
+ "xxhash-rust",
 ]
 
 [[package]]
