@@ -1164,8 +1164,10 @@ fallback: its synchronous RPCs must never
 block Watch or the shared executor. Its Tokio thread driver permits the legacy
 client's nested synchronous futures executor. Shutdown signals abort without
 joining; the current synchronous RPC may finish before cancellation takes effect.
-Its independent cache cannot affect modern GC after takeover. PD lifecycle-event gaps
-remain documented in `doc/features/watch_gc_states_design.md`.
+Its independent cache cannot affect modern GC after takeover. PD lifecycle
+publication remains incomplete: deleted/disabled entries may stay cached, and
+new ordinary unified keyspaces may remain at zero until reconnect. Runtime
+GC-mode changes are unsupported.
 
 Flow stats reporting.
 - `FlowStatsReporter` forwards read and write stats to PD worker.
