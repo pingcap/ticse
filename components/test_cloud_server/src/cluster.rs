@@ -1070,6 +1070,11 @@ impl ServerCluster {
                 ..Default::default()
             };
 
+            tikv_worker_conf
+                .compaction_streaming
+                .min_streamed_input_size = opts.streaming_min_streamed_input_size;
+            tikv_worker_conf.compaction_streaming.enabled = opts.streaming_enabled;
+
             // Temporary config to fix https://github.com/tidbcloud/cloud-storage-engine/issues/3525.
             // The value is not used as replication worker is disabled.
             // TODO: remove after next upgrade.
@@ -1779,6 +1784,12 @@ pub struct TikvWorkerOptions {
     pub ia_freq_update_interval: Duration,
     pub ia_mem_cap: u64,
     pub ia_disk_cap: u64,
+    /// Turns on compaction input streaming, as `[compaction-streaming]
+    /// enabled` does in production. Off by default in tests.
+    pub streaming_enabled: bool,
+    /// Streamable inputs below this are never streamed; lower it so tiny test
+    /// inputs are.
+    pub streaming_min_streamed_input_size: ReadableSize,
 
     pub backup_interval: Duration,
     pub backup_delay: Duration,
@@ -1804,6 +1815,8 @@ impl Default for TikvWorkerOptions {
             ia_freq_update_interval: IA_FREQ_UPDATE_INTERVAL_DEF,
             ia_mem_cap: IA_MEM_CAP_DEF,
             ia_disk_cap: IA_DISK_CAP_DEF,
+            streaming_enabled: false,
+            streaming_min_streamed_input_size: ReadableSize::mb(128),
             backup_interval: Duration::ZERO,
             backup_delay: Duration::ZERO,
             backup_skip_keyspace_meta: true,
