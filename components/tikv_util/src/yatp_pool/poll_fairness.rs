@@ -47,7 +47,8 @@ impl KeyspaceFairnessRecorder {
         }
     }
 
-    /// Reconciles the reservation with the CPU or wall time of this poll only.
+    /// Reconciles the reservation with the CPU or wall time of this poll only,
+    /// and reports the same measured usage to the recorder.
     #[inline]
     pub fn observe_poll(&self, cpu_time: Duration, wall_time: Duration) {
         let used_us = if self.use_wall_time {
@@ -56,6 +57,7 @@ impl KeyspaceFairnessRecorder {
             cpu_time
         }
         .as_micros() as u64;
+        self.recorder.record_usage(self.keyspace_id, used_us);
         if used_us >= self.slice_precharge_us {
             let extra_used_us = used_us - self.slice_precharge_us;
             if extra_used_us > 0 {

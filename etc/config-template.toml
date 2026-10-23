@@ -188,6 +188,13 @@
 ## worker sooner, at the cost of rescheduling long tasks more often.
 # max-time-slice-us = 1000
 
+## Maximum number of keyspaces that get their own fair-queue group. 0 gives every
+## keyspace its own group. A nonzero value K (2 to 256) bounds the groups to K
+## heavy keyspaces plus K / 2 lanes shared by all other keyspaces, so scheduling
+## cost does not grow with the number of keyspaces. Startup only. 16 is
+## recommended for nodes that serve many keyspaces.
+# max-active-keyspaces = 0
+
 [readpool.storage]
 ## Whether to use the unified read pool to handle storage requests.
 # use-unified-pool = true
@@ -474,6 +481,9 @@
 # slice-precharge-us = 100
 ## Cooperative poll slice: 100..100000 us; 0 selects queue-only fairness.
 # max-time-slice-us = 1000
+## Keyspaces with their own fair-queue group: 0 for every keyspace, or 2..256
+## with all other keyspaces sharing K / 2 lanes.
+# max-active-keyspaces = 0
 
 [storage.flow-control]
 ## Flow controller is used to throttle the write rate at scheduler level, aiming

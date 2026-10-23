@@ -516,6 +516,18 @@ Keyspace fairness and admission:
   number of mostly stable groups, such as active keyspaces. Group creation and
   cleanup take the registry write lock and should remain rare; per-task or
   high-churn group keys are a poor fit.
+- `keyspace-fairness.max-active-keyspaces = K > 0` bounds the groups for nodes
+  with many keyspaces (`yatp_pool/active_keyspace.rs`). At most K heavy
+  keyspaces keep their own group; all others hash into K / 2 shared lanes and
+  keep no per-keyspace state. A keyspace whose share of recent poll usage
+  reaches 1/K is promoted once per second. A full set replaces only members
+  below half that share, and there is no other demotion. Keep lanes fewer than
+  K: a keyspace inside a lane cannot exceed the lane's share, so it could never
+  reach the threshold otherwise. A promoted group starts without catch-up
+  credit, its lane drops to the lag floor, and `pop` moves slices queued in the
+  lane before the promotion into the new group. Lane keyspaces share the
+  `keyspace_id="tail"` metrics. See
+  [the design](doc/features/large-scale-keyspace-fairness.md).
 - Per-keyspace read-pool metrics are disabled by default. When
   `readpool.unified.enable-yatp-keyspace-metrics` is enabled and the keyspace-fair
   YATP queue is in use, the fair queue reports a histogram of each keyspace

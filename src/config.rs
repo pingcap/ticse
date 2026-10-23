@@ -1197,6 +1197,13 @@ pub struct FairnessConfig {
     /// the others. It also reschedules long tasks more often, so the scheduling
     /// overhead a task pays grows as the slice shrinks.
     pub max_time_slice_us: u64,
+    /// Maximum number of keyspaces that get their own fair-queue group.
+    ///
+    /// `0` gives every keyspace its own group. A nonzero value `K` bounds the
+    /// groups to `K` heavy keyspaces plus `K / 2` lanes shared by all other
+    /// keyspaces, so scheduling cost does not grow with the keyspace count.
+    #[online_config(skip)]
+    pub max_active_keyspaces: usize,
 }
 
 impl Default for FairnessConfig {
@@ -1208,6 +1215,7 @@ impl Default for FairnessConfig {
             use_wall_time: true,
             max_tasks_per_keyspace: DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE,
             max_time_slice_us: DEFAULT_MAX_TIME_SLICE_US,
+            max_active_keyspaces: 0,
         }
     }
 }
@@ -1225,6 +1233,16 @@ impl FairnessConfig {
         }
         if self.max_tasks_per_keyspace <= 1 {
             return Err(format!("{prefix}.max-tasks-per-keyspace should be > 1").into());
+        }
+        if self.max_active_keyspaces != 0
+            && !yatp_pool::MAX_ACTIVE_KEYSPACES_RANGE.contains(&self.max_active_keyspaces)
+        {
+            return Err(format!(
+                "{prefix}.max-active-keyspaces should be 0 or between {} and {}",
+                yatp_pool::MAX_ACTIVE_KEYSPACES_RANGE.start(),
+                yatp_pool::MAX_ACTIVE_KEYSPACES_RANGE.end()
+            )
+            .into());
         }
         if !(MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US..=MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US)
             .contains(&self.max_time_slice_us)
@@ -1533,6 +1551,28 @@ mod unified_read_pool_tests {
             let invalid_cfg = UnifiedReadPoolConfig {
                 keyspace_fairness: FairnessConfig {
                     max_time_slice_us,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            invalid_cfg.validate().unwrap_err();
+        }
+
+        for max_active_keyspaces in [0, 2, 16, 256] {
+            let valid_cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_active_keyspaces,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            valid_cfg.validate().unwrap();
+        }
+
+        for max_active_keyspaces in [1, 257] {
+            let invalid_cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_active_keyspaces,
                     ..cfg.keyspace_fairness
                 },
                 ..cfg

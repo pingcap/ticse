@@ -220,6 +220,19 @@ where
         self.registry.entry_count()
     }
 
+    /// Ensures the group identified by `key` exists and has no catch-up
+    /// credit.
+    ///
+    /// A new group normally starts `max_vt_lag` behind the maximum virtual
+    /// time. This method raises the group to at least the current maximum
+    /// instead, for a group whose owner has already consumed its share
+    /// elsewhere. Creating the group takes the registry write lock.
+    pub fn ensure_group_at_max_vt(&self, key: K) {
+        self.registry.ensure_entry_vt_at_least_max(key, || {
+            FairGroup::new(self.create_group_queue.as_ref()(key))
+        });
+    }
+
     /// Drains tasks from all groups present in the current key snapshot.
     ///
     /// This is intended for shutdown-style draining. It does not prevent
@@ -568,6 +581,28 @@ where
         }
     }
 
+    /// Ensures an entry exists and raises its virtual time to at least the
+    /// registry's maximum virtual time.
+    ///
+    /// If `key` is missing, `create` builds the value under the registry write
+    /// lock. Unlike [`FairRegistry::ensure_entry_with_op`], the entry does not
+    /// keep the `max_vt_lag` catch-up credit.
+    pub fn ensure_entry_vt_at_least_max(&self, key: K, create: impl FnOnce() -> V) {
+        let raise_to_max_vt = |entry: &FairRegistryEntry<K, V>| {
+            let max_vt = self.max_vt.load(Ordering::Acquire);
+            entry.virtual_time.fetch_max(max_vt, Ordering::AcqRel);
+        };
+        if let Some(entry) = self.entries.read().unwrap().get(&key) {
+            raise_to_max_vt(entry);
+            return;
+        }
+        let mut entries = self.entries.write().unwrap();
+        let entry = entries
+            .entry(key)
+            .or_insert_with(|| self.new_entry(key, create()));
+        raise_to_max_vt(entry);
+    }
+
     /// Removes an entry if it exists and satisfies `cond`.
     ///
     /// The condition is checked while holding the registry write lock. Returns
@@ -675,6 +710,14 @@ pub trait FairnessRecorder<K: FairRegistryKey>: Send + Sync {
 
     /// Decreases the virtual time of `k` by `vt`.
     fn decrease_vt(&self, k: K, vt: u64);
+
+    /// Records the measured usage of one poll of `k`, independent of virtual
+    /// time.
+    ///
+    /// Virtual-time charges include precharges and lag clamping, so callers
+    /// that need actual usage, such as a classifier that decides which keys
+    /// own dedicated groups, observe it here. The default ignores it.
+    fn record_usage(&self, _k: K, _used: u64) {}
 }
 
 impl<K: FairRegistryKey, V: FairRegistryValue> FairnessRecorder<K> for FairRegistry<K, V> {
@@ -1106,6 +1149,29 @@ mod tests {
         registry.decrease_entry_vt(1, 1_000);
         assert_eq!(entry_vt(&registry, 1), 900);
         assert_eq!(registry.max_vt.load(Ordering::Acquire), 1_000);
+    }
+
+    #[test]
+    fn test_fair_registry_ensure_entry_vt_at_least_max_removes_catch_up_credit() {
+        let registry = FairRegistry::new(100);
+
+        // Advance max vt so a regular new entry would start 100 behind it.
+        registry.ensure_entry_with_op(1, || (), |_| ());
+        registry.increase_entry_vt(1, 1_000);
+
+        // A missing entry starts at max vt instead of max vt minus the lag.
+        registry.ensure_entry_vt_at_least_max(2, || ());
+        assert_eq!(entry_vt(&registry, 2), 1_000);
+
+        // An existing entry behind max vt is raised to it.
+        registry.ensure_entry_with_op(3, || (), |_| ());
+        assert_eq!(entry_vt(&registry, 3), 900);
+        registry.ensure_entry_vt_at_least_max(3, || unreachable!());
+        assert_eq!(entry_vt(&registry, 3), 1_000);
+
+        // An entry already at max vt keeps its value.
+        registry.ensure_entry_vt_at_least_max(1, || unreachable!());
+        assert_eq!(entry_vt(&registry, 1), 1_000);
     }
 
     #[test]

@@ -35,7 +35,7 @@ use tikv_util::{
     yatp_pool::{
         self, FairAdmitOutcome, FairCpuBudgetAction, FairCpuPermit, FairQueueAdmissionController,
         FairQueueAdmissionResult, FuturePool, KeyspaceFairnessRecorder, KeyspaceInnerMetricsHandle,
-        KeyspaceMetrics, KeyspaceQueuePolicy, KeyspaceTaskObserver, PoolTicker,
+        KeyspaceMetrics, KeyspaceMetricsKey, KeyspaceQueuePolicy, KeyspaceTaskObserver, PoolTicker,
         ScalableTokioHandle, ScalableTokioRuntime, YatpDispatchContext, YatpKeyspaceFairQueue,
         YatpPoolBuilder,
     },
@@ -66,19 +66,23 @@ const READ_POOL_REJECT_REASON_GLOBAL_FULL: &str = "global_full";
 const READ_POOL_REJECT_REASON_KEYSPACE_FULL: &str = "keyspace_full";
 const KEYSPACE_TASK_COUNTER_CLEANUP_THRESHOLD: usize = 8192;
 
-fn record_read_pool_reject(pool_name: &str, keyspace_id: Option<u32>, reason: &str) {
-    read_pool_reject_counter(pool_name, keyspace_id, reason).inc();
+fn record_read_pool_reject(pool_name: &str, keyspace: Option<KeyspaceMetricsKey>, reason: &str) {
+    read_pool_reject_counter(pool_name, keyspace, reason).inc();
 }
 
-fn read_pool_reject_keyspace_label(keyspace_id: Option<u32>) -> Cow<'static, str> {
-    match keyspace_id {
-        Some(keyspace_id) => Cow::Owned(keyspace_id.to_string()),
+fn read_pool_reject_keyspace_label(keyspace: Option<KeyspaceMetricsKey>) -> Cow<'static, str> {
+    match keyspace {
+        Some(keyspace) => keyspace.label(),
         None => Cow::Borrowed("-"),
     }
 }
 
-fn read_pool_reject_counter(pool_name: &str, keyspace_id: Option<u32>, reason: &str) -> IntCounter {
-    let keyspace_label = read_pool_reject_keyspace_label(keyspace_id);
+fn read_pool_reject_counter(
+    pool_name: &str,
+    keyspace: Option<KeyspaceMetricsKey>,
+    reason: &str,
+) -> IntCounter {
+    let keyspace_label = read_pool_reject_keyspace_label(keyspace);
     UNIFIED_READ_POOL_REJECT_TASKS.with_label_values(&[pool_name, reason, keyspace_label.as_ref()])
 }
 
@@ -1231,6 +1235,12 @@ impl ReadPoolHandle {
                 ..
             } => {
                 let running_tasks = running_tasks.clone();
+                // In active-set mode, long-tail keyspaces share one metrics
+                // target so label cardinality stays bounded.
+                let metrics_key = match keyspace_fair_queue {
+                    Some(queue) => queue.metrics_key(keyspace_id),
+                    None => KeyspaceMetricsKey::Keyspace(keyspace_id),
+                };
                 let keyspace_task_permit = match keyspace_task_limiter {
                     Some(limiter) => Some(
                         // Keyspace fairness replaces the old pool-global max
@@ -1243,7 +1253,7 @@ impl ReadPoolHandle {
                             .map_err(|KeyspaceTaskLimitError::Full| {
                                 record_read_pool_reject(
                                     pool_name,
-                                    Some(keyspace_id),
+                                    Some(metrics_key),
                                     READ_POOL_REJECT_REASON_KEYSPACE_FULL,
                                 );
                                 ReadPoolError::UnifiedReadPoolFull
@@ -1270,7 +1280,7 @@ impl ReadPoolHandle {
 
                 if let Some(keyspace_metrics) = keyspace_metrics.as_ref() {
                     f.set_keyspace_inner_metrics(Some(
-                        keyspace_metrics.get_keyspace_metrics(keyspace_id),
+                        keyspace_metrics.get_keyspace_metrics(metrics_key),
                     ));
                 }
                 running_tasks.inc();
@@ -1725,7 +1735,9 @@ fn finish_yatp_read_pool<T: PoolTicker>(
     let keyspace_metrics = config
         .enable_yatp_keyspace_metrics
         .then(|| tikv_util::yatp_pool::create_keyspace_metrics(pool_name));
-    builder.keyspace_metrics(keyspace_metrics.clone());
+    builder
+        .keyspace_metrics(keyspace_metrics.clone())
+        .max_active_keyspaces(config.keyspace_fairness.max_active_keyspaces);
     let (pool, keyspace_fair_queue) = if config.keyspace_fairness.enabled {
         let controller = fair_global_cpu_admission_controller
             .as_ref()
@@ -2310,6 +2322,9 @@ fn try_tick_reporter_ticker_if_due() {
         }
     });
 }
+
+#[cfg(test)]
+mod keyspace_fairness_load_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3782,9 +3797,21 @@ mod tests {
         let handle = pool.handle();
         let limiter = yatp_keyspace_task_limiter(&handle);
         let reason = READ_POOL_REJECT_REASON_KEYSPACE_FULL;
-        let counter = read_pool_reject_counter(POOL_NAME, Some(KEYSPACE_ID), reason);
-        let other_counter = read_pool_reject_counter(OTHER_POOL_NAME, Some(KEYSPACE_ID), reason);
-        let tikv_counter = read_pool_reject_counter("unified-read-pool", Some(KEYSPACE_ID), reason);
+        let counter = read_pool_reject_counter(
+            POOL_NAME,
+            Some(KeyspaceMetricsKey::Keyspace(KEYSPACE_ID)),
+            reason,
+        );
+        let other_counter = read_pool_reject_counter(
+            OTHER_POOL_NAME,
+            Some(KeyspaceMetricsKey::Keyspace(KEYSPACE_ID)),
+            reason,
+        );
+        let tikv_counter = read_pool_reject_counter(
+            "unified-read-pool",
+            Some(KeyspaceMetricsKey::Keyspace(KEYSPACE_ID)),
+            reason,
+        );
         let before = (counter.get(), other_counter.get(), tikv_counter.get());
 
         let (finish_tx, finish_rx) = oneshot::channel::<()>();
@@ -4121,7 +4148,9 @@ mod tests {
             }),
             1,
         );
-        future.set_keyspace_inner_metrics(Some(metrics.get_keyspace_metrics(1)));
+        future.set_keyspace_inner_metrics(Some(
+            metrics.get_keyspace_metrics(KeyspaceMetricsKey::Keyspace(1)),
+        ));
         let mut future = Box::pin(future);
         let waker = futures::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
@@ -4838,14 +4867,18 @@ mod tests {
         const KEYSPACE_ID: u32 = 70_004;
         let pool_name = "read-pool-reject-metric-test";
         assert_eq!(
-            read_pool_reject_keyspace_label(Some(KEYSPACE_ID)),
+            read_pool_reject_keyspace_label(Some(KeyspaceMetricsKey::Keyspace(KEYSPACE_ID))),
             KEYSPACE_ID.to_string()
+        );
+        assert_eq!(
+            read_pool_reject_keyspace_label(Some(KeyspaceMetricsKey::Tail)),
+            "tail"
         );
         assert_eq!(read_pool_reject_keyspace_label(None), "-");
 
         let fair_counter = read_pool_reject_counter(
             pool_name,
-            Some(KEYSPACE_ID),
+            Some(KeyspaceMetricsKey::Keyspace(KEYSPACE_ID)),
             READ_POOL_REJECT_REASON_GLOBAL_FULL,
         );
         let non_fair_counter =
@@ -4855,7 +4888,7 @@ mod tests {
 
         record_read_pool_reject(
             pool_name,
-            Some(KEYSPACE_ID),
+            Some(KeyspaceMetricsKey::Keyspace(KEYSPACE_ID)),
             READ_POOL_REJECT_REASON_GLOBAL_FULL,
         );
         record_read_pool_reject(pool_name, None, READ_POOL_REJECT_REASON_GLOBAL_FULL);

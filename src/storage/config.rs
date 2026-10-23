@@ -59,6 +59,10 @@ pub struct SchedulerKeyspaceFairnessConfig {
     pub slice_precharge_us: u64,
     /// Cooperative poll slice. Zero disables checkpoints for queue-only tests.
     pub max_time_slice_us: u64,
+    /// Maximum number of keyspaces with their own fair-queue group. Zero gives
+    /// every keyspace its own group; a nonzero `K` shares `K / 2` lanes among
+    /// all other keyspaces.
+    pub max_active_keyspaces: usize,
 }
 
 impl Default for SchedulerKeyspaceFairnessConfig {
@@ -68,6 +72,7 @@ impl Default for SchedulerKeyspaceFairnessConfig {
             use_wall_time: true,
             slice_precharge_us: 100,
             max_time_slice_us: tikv_util::task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
+            max_active_keyspaces: 0,
         }
     }
 }
@@ -84,6 +89,17 @@ impl SchedulerKeyspaceFairnessConfig {
         }
         if self.max_time_slice_us != 0 && !(100..=100_000).contains(&self.max_time_slice_us) {
             return Err("storage.scheduler-keyspace-fairness.max-time-slice-us must be 0 or between 100 and 100000".into());
+        }
+        let active_keyspaces_range = tikv_util::yatp_pool::MAX_ACTIVE_KEYSPACES_RANGE;
+        if self.max_active_keyspaces != 0
+            && !active_keyspaces_range.contains(&self.max_active_keyspaces)
+        {
+            return Err(format!(
+                "storage.scheduler-keyspace-fairness.max-active-keyspaces must be 0 or between {} and {}",
+                active_keyspaces_range.start(),
+                active_keyspaces_range.end()
+            )
+            .into());
         }
         Ok(())
     }
@@ -1058,6 +1074,14 @@ mod tests {
         config.scheduler_keyspace_fairness.slice_precharge_us = 10_001;
         assert!(config.validate().is_err());
         config.scheduler_keyspace_fairness.slice_precharge_us = 100;
+        for max_active_keyspaces in [1, 257] {
+            config.scheduler_keyspace_fairness.max_active_keyspaces = max_active_keyspaces;
+            assert!(config.validate().is_err());
+        }
+        for max_active_keyspaces in [0, 2, 256, 16] {
+            config.scheduler_keyspace_fairness.max_active_keyspaces = max_active_keyspaces;
+            config.validate().unwrap();
+        }
         config.scheduler_keyspace_fairness.use_wall_time = false;
         config.validate().unwrap();
         let decoded: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();

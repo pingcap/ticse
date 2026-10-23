@@ -26,9 +26,9 @@ use tikv_util::{
     sys::{SysQuota, thread::ThreadBuildWrapper},
     task_reschedule::PollRescheduleContextGuard,
     yatp_pool::{
-        self, FuturePool, KeyspaceFairnessRecorder, KeyspaceMetrics, KeyspaceQueuePolicy,
-        KeyspaceTaskObserver, PoolTicker, ScalableTokioHandle, ScalableTokioRuntime, TaskMetadata,
-        YatpKeyspaceFairQueue, YatpPoolBuilder,
+        self, FuturePool, KeyspaceFairnessRecorder, KeyspaceMetrics, KeyspaceMetricsKey,
+        KeyspaceQueuePolicy, KeyspaceTaskObserver, PoolTicker, ScalableTokioHandle,
+        ScalableTokioRuntime, TaskMetadata, YatpKeyspaceFairQueue, YatpPoolBuilder,
     },
 };
 use tracker::TrackedFuture;
@@ -191,6 +191,7 @@ impl SchedPool {
             // commands in the same keyspace based on accumulated running time.
             let (pool, queue) = builder
                 .keyspace_queue_policy(KeyspaceQueuePolicy::Fifo)
+                .max_active_keyspaces(fairness_config.max_active_keyspaces)
                 .build_keyspace_fair_pool(None);
             (
                 FuturePool::from_pool(pool, name_prefix, pool_size, usize::MAX),
@@ -324,7 +325,11 @@ impl SchedPool {
                 }
                 let metrics = keyspace_metrics.as_ref().map(|metrics| {
                     metrics.clear_inactive_keyspace_metrics_if_needed();
-                    KeyspaceTaskObserver::new(metrics.get_keyspace_metrics(keyspace_id))
+                    let key = match fair_queue {
+                        Some(queue) => queue.metrics_key(keyspace_id),
+                        None => KeyspaceMetricsKey::Keyspace(keyspace_id),
+                    };
+                    KeyspaceTaskObserver::new(metrics.get_keyspace_metrics(key))
                 });
                 let recorder = fair_queue.as_ref().map(|queue| {
                     queue.maintain_queue_if_needed();
