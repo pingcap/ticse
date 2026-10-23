@@ -96,6 +96,17 @@ macro_rules! next_version_async {
     }};
 }
 
+// Inline async `next_all_version`: the boxed trait method allocates on every
+// step.
+#[macro_export]
+macro_rules! next_all_version_async {
+    ($expr:expr) => {{
+        if !$crate::next_version_async!($expr) {
+            $crate::next_async!($expr);
+        }
+    }};
+}
+
 #[maybe_async::async_trait]
 pub trait Iterator: Send {
     // next returns the next entry with different key on the latest version.
@@ -653,6 +664,8 @@ pub enum Error {
     MemoryLimitExceeded(u64),
     #[error("IA manager error: {0}")]
     IaMgr(String),
+    #[error("compaction input streaming error: {0}")]
+    CompactionStreaming(String),
     #[error("Deadline is exceeded: {0}")]
     DeadlineExceeded(String),
     #[error("Corrupted meta pack: {0}")]
