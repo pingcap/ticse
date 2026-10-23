@@ -549,7 +549,9 @@
 
 [raftstore]
 ## Use incremental PD GC state subscriptions. Starter deployments explicitly enable this.
-## Requires restart; unsupported PD versions fall back to full polling and then legacy GC.
+## Requires restart and a PD version supporting WatchGCStates. When enabled,
+## failures retry Watch without falling back to full polling or legacy GC.
+## Disable this option and restart CSE before downgrading PD to a version without Watch support.
 # enable-watch-gc-states = false
 
 ## Whether to enable Raft prevote.
