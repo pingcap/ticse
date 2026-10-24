@@ -11,6 +11,8 @@ use kvproto::raft_cmdpb::{CustomRequest, RaftCmdRequest};
 use protobuf::Message;
 use tikv_util::{codec::number::U64_SIZE, warn};
 
+pub(crate) mod resolve_lock;
+
 use crate::store::{PeerTag, is_change_set_affect_mem_table};
 
 pub fn get_custom_log(req: &RaftCmdRequest) -> Option<CustomRaftLog<'_>> {
@@ -339,51 +341,38 @@ impl<'a> CustomRaftLog<'a> {
         });
     }
 
-    pub fn iterate_resolve_lock_entries<F>(&self, mut f: F)
+    pub fn iterate_resolve_lock_entries<F>(&self, f: F)
     where
         F: FnMut(ResolveLockLogEntry<'_>),
     {
-        let mut data = &self.data[HEADER_SIZE..];
-        while !data.is_empty() {
-            let tp: CustomRaftLogType = data.get_u8().into();
-            let (rest, entry) = match tp {
-                CustomRaftLogType::Commit => {
-                    let (data, key) = decode_key(data);
-                    let mut data = data;
-                    let commit_ts = data.get_u64_le();
-                    (data, ResolveLockLogEntry::Commit { key, commit_ts })
-                }
-                CustomRaftLogType::Rollback => {
-                    let (data, key) = decode_key(data);
-                    let mut data = data;
-                    let start_ts = data.get_u64_le();
-                    let delete_lock = data.get_u8() > 0;
-                    (
-                        data,
-                        ResolveLockLogEntry::Rollback {
-                            key,
-                            start_ts,
-                            delete_lock,
-                        },
-                    )
-                }
-                CustomRaftLogType::SharedLockWritePut => {
-                    let (data, modify) = decode_write_payload(data);
-                    (data, ResolveLockLogEntry::SharedLockModify(modify))
-                }
-                CustomRaftLogType::SharedLockLockPut => {
-                    let (data, modify) = decode_lock_put_payload(data);
-                    (data, ResolveLockLogEntry::SharedLockModify(modify))
-                }
-                CustomRaftLogType::SharedLockLockDelete => {
-                    let (data, modify) = decode_lock_delete_payload(data);
-                    (data, ResolveLockLogEntry::SharedLockModify(modify))
-                }
-                _ => unreachable!("unexpected custom raft log type: {:?}", tp),
-            };
-            data = rest;
-            f(entry);
+        self.visit_resolve_lock(None, f)
+            .unwrap_or_else(|err| panic!("{}", err));
+    }
+
+    /// TiDB/API v2 callers guarantee that a ResolveLock batch stays in one
+    /// keyspace. Prefer region bounds; otherwise anchor that batch keyspace at
+    /// the first intact tagged key. Full validation still precedes every
+    /// callback.
+    pub(crate) fn iterate_resolve_lock_entries_in_region(
+        &self,
+        region: &kvproto::metapb::Region,
+        f: impl FnMut(ResolveLockLogEntry<'_>),
+    ) -> Result<usize, resolve_lock::DecodeError> {
+        let scope = resolve_lock::RecoveryScope::from_region(region)
+            .or_else(|| resolve_lock::RecoveryScope::from_single_keyspace_batch(self.data));
+        self.visit_resolve_lock(scope, f)
+    }
+
+    fn visit_resolve_lock(
+        &self,
+        scope: Option<resolve_lock::RecoveryScope>,
+        f: impl FnMut(ResolveLockLogEntry<'_>),
+    ) -> Result<usize, resolve_lock::DecodeError> {
+        let duplicates = resolve_lock::visit(self.data, scope, f)?;
+        if duplicates > 0 {
+            warn!("recovered duplicate ResolveLock rollback payloads"; "duplicates" => duplicates);
         }
+        Ok(duplicates)
     }
 
     pub(crate) fn get_switch_mem_table(&self) -> u64 {
@@ -558,7 +547,7 @@ impl<'a> CustomRaftLog<'a> {
                 f.write_str("ResolveLock { items: [")?;
                 let mut first = true;
                 let mut result = Ok(());
-                self.iterate_resolve_lock_entries(|entry| {
+                let decoded = resolve_lock::visit(self.data, None, |entry| {
                     if result.is_err() {
                         return;
                     }
@@ -589,6 +578,9 @@ impl<'a> CustomRaftLog<'a> {
                     })();
                 });
                 result?;
+                if let Err(err) = decoded {
+                    write!(f, "<{}>", err)?;
+                }
                 f.write_str("] }")
             }
             CustomRaftLogType::SharedLockModifies => {
@@ -1048,6 +1040,165 @@ mod tests {
                 let _: CustomRaftLogType = i.into();
             });
             assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn test_resolve_lock_recovers_duplicate_rollback_payloads() {
+        // Cover invalid types, valid top-level but unsupported sub-entry types,
+        // reserved types, and both bytes of the key length. Supported sub-entry
+        // type bytes are deliberately excluded: their interpretation is ambiguous.
+        for key_len in (0..=256).chain([260, 300, u16::MAX as usize]) {
+            if matches!(key_len as u8, 2 | 3 | 13 | 14 | 15) {
+                continue;
+            }
+            let key = vec![b'x'; key_len];
+            for delete_lock in [false, true] {
+                for duplicates in [1, 3] {
+                    let mut builder = CustomBuilder::new();
+                    builder.set_type(CustomRaftLogType::ResolveLock);
+                    builder.append_type(CustomRaftLogType::Commit);
+                    builder.append_commit(b"before", 100);
+                    builder.append_type(CustomRaftLogType::Rollback);
+                    builder.append_rollback(&key, 110, delete_lock);
+                    // Reproduce the old encoder: only the first payload has a tag.
+                    for _ in 0..duplicates {
+                        builder.append_rollback(&key, 110, false);
+                    }
+                    builder.append_type(CustomRaftLogType::Rollback);
+                    builder.append_rollback(b"other-rollback", 120, true);
+                    builder.append_type(CustomRaftLogType::Rollback);
+                    builder.append_rollback(b"delete-only", 0, true);
+                    builder.append_type(CustomRaftLogType::Commit);
+                    builder.append_commit(b"after", 130);
+                    let req = builder.build();
+                    let log = CustomRaftLog::new_from_data(req.get_data());
+                    let expected = [
+                        ResolveLockLogEntry::Commit {
+                            key: b"before",
+                            commit_ts: 100,
+                        },
+                        ResolveLockLogEntry::Rollback {
+                            key: &key,
+                            start_ts: 110,
+                            delete_lock,
+                        },
+                        ResolveLockLogEntry::Rollback {
+                            key: b"other-rollback",
+                            start_ts: 120,
+                            delete_lock: true,
+                        },
+                        ResolveLockLogEntry::Rollback {
+                            key: b"delete-only",
+                            start_ts: 0,
+                            delete_lock: true,
+                        },
+                        ResolveLockLogEntry::Commit {
+                            key: b"after",
+                            commit_ts: 130,
+                        },
+                    ];
+                    let mut expected = expected.iter();
+                    log.iterate_resolve_lock_entries(|entry| {
+                        assert_eq!(
+                            Some(&entry),
+                            expected.next(),
+                            "key_len={key_len}, delete_lock={delete_lock}, duplicates={duplicates}"
+                        );
+                    });
+                    assert_eq!(expected.next(), None);
+                    // Diagnostics use the same iterator and must not panic either.
+                    assert!(format!("{log}").contains("ResolveLock"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_resolve_lock_does_not_skip_unrecognized_payloads() {
+        let key = b"abcdefghijklmnopqrs"; // length 19 is not a type byte.
+        for case in 0..7 {
+            let mut builder = CustomBuilder::new();
+            builder.set_type(CustomRaftLogType::ResolveLock);
+            builder.append_type(CustomRaftLogType::Rollback);
+            builder.append_rollback(key, if case == 5 { 0 } else { 110 }, true);
+            match case {
+                0 => builder.append_rollback(b"Abcdefghijklmnopqrs", 110, false),
+                1 => builder.append_rollback(key, 111, false),
+                2 => builder.append_rollback(key, 110, true),
+                3 => {
+                    builder.append_rollback(key, 110, false);
+                    builder.buf.pop(); // incomplete duplicate
+                }
+                4 => {
+                    // Missing Commit tag is not the known encoder defect.
+                    builder.append_commit(key, 110);
+                }
+                5 => builder.append_rollback(key, 0, false),
+                6 => {
+                    // A valid duplicate must not hide later unrelated corruption.
+                    builder.append_rollback(key, 110, false);
+                    builder.buf.push(255);
+                }
+                _ => unreachable!(),
+            }
+            let req = builder.build();
+            let result = std::panic::catch_unwind(|| {
+                CustomRaftLog::new_from_data(req.get_data()).iterate_resolve_lock_entries(|_| {});
+            });
+            assert!(result.is_err(), "unexpectedly accepted case {}", case);
+        }
+    }
+
+    #[test]
+    fn test_resolve_lock_refuses_ambiguous_entries_without_scope() {
+        // The exact duplicate bytes can also be the prefix of a valid typed
+        // entry with a long key. Never consume that prefix as an untagged item.
+        for tp in [
+            CustomRaftLogType::Commit,
+            CustomRaftLogType::Rollback,
+            CustomRaftLogType::SharedLockWritePut,
+            CustomRaftLogType::SharedLockLockPut,
+            CustomRaftLogType::SharedLockLockDelete,
+        ] {
+            let key = vec![b'a'; tp as usize];
+            let mut duplicate = CustomBuilder::new();
+            duplicate.append_rollback(&key, 110, false);
+            let duplicate = duplicate.build();
+            let payload = &duplicate.get_data()[HEADER_SIZE..];
+            let next_key_len = LittleEndian::read_u16(&payload[1..3]) as usize;
+            let mut next_key = payload[3..].to_vec();
+            next_key.resize(next_key_len, b'b');
+            let mut builder = CustomBuilder::new();
+            builder.set_type(CustomRaftLogType::ResolveLock);
+            builder.append_type(CustomRaftLogType::Rollback);
+            builder.append_rollback(&key, 110, true);
+            let offset = builder.buf.len();
+            builder.append_type(tp);
+            match tp {
+                CustomRaftLogType::Commit => builder.append_commit(&next_key, 120),
+                CustomRaftLogType::Rollback => builder.append_rollback(&next_key, 120, false),
+                CustomRaftLogType::SharedLockWritePut => {
+                    builder.append_shared_lock_write_put(&next_key, 120, b"write")
+                }
+                CustomRaftLogType::SharedLockLockPut => {
+                    builder.append_shared_lock_lock_put(&next_key, b"lock")
+                }
+                CustomRaftLogType::SharedLockLockDelete => {
+                    builder.append_shared_lock_lock_delete(&next_key)
+                }
+                _ => unreachable!(),
+            }
+            assert!(builder.buf[offset..].starts_with(payload));
+            builder.append_type(CustomRaftLogType::Commit);
+            builder.append_commit(b"after", 130);
+            let req = builder.build();
+            let log = CustomRaftLog::new_from_data(req.get_data());
+            let mut calls = 0;
+            resolve_lock::visit(log.data, None, |_| calls += 1).unwrap_err();
+            assert_eq!(calls, 0);
+            // This is a valid generic stream, but also a missing-type rollback
+            // stream. Refuse it without trusted scope instead of guessing.
         }
     }
 

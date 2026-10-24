@@ -1316,15 +1316,17 @@ mod tests {
 
     // It saves the write data of the last request for testing custom raft log.
     #[derive(Clone)]
-    struct MockEngine {
-        base: BTreeEngine,
+    struct MockEngine<E = BTreeEngine> {
+        base: E,
+        capture_resolve_lock: bool,
         last_write_data: Arc<Mutex<Option<WriteData>>>,
     }
 
-    impl MockEngine {
-        fn new(base: BTreeEngine) -> Self {
+    impl<E> MockEngine<E> {
+        fn new(base: E) -> Self {
             Self {
                 base,
+                capture_resolve_lock: false,
                 last_write_data: Arc::default(),
             }
         }
@@ -1339,9 +1341,9 @@ mod tests {
         }
     }
 
-    impl Engine for MockEngine {
-        type Snap = <BTreeEngine as Engine>::Snap;
-        type Local = <BTreeEngine as Engine>::Local;
+    impl<E: Engine> Engine for MockEngine<E> {
+        type Snap = <E as Engine>::Snap;
+        type Local = <E as Engine>::Local;
 
         fn kv_engine(&self) -> Option<Self::Local> {
             self.base.kv_engine()
@@ -1351,12 +1353,12 @@ mod tests {
             self.base.modify_on_kv_engine(modifies)
         }
 
-        type SnapshotRes = <BTreeEngine as Engine>::SnapshotRes;
+        type SnapshotRes = <E as Engine>::SnapshotRes;
         fn async_snapshot(&mut self, ctx: SnapContext<'_>) -> Self::SnapshotRes {
             self.base.async_snapshot(ctx)
         }
 
-        type WriteRes = <BTreeEngine as Engine>::WriteRes;
+        type WriteRes = std::pin::Pin<Box<dyn futures::Stream<Item = tikv_kv::WriteEvent> + Send>>;
         fn async_write(
             &self,
             ctx: &Context,
@@ -1366,8 +1368,17 @@ mod tests {
             tracker: Option<TrackerToken>,
         ) -> Self::WriteRes {
             self.set_write_data(&batch);
-            self.base
-                .async_write(ctx, batch, subscribed, on_applied, tracker)
+            if self.capture_resolve_lock && batch.extra.req_type == ReqType::ResolveLock {
+                // Producer tests stop at the write boundary, before the old
+                // builder's debug assertion. Reads still use real KVEngine.
+                return Box::pin(futures::stream::iter([tikv_kv::WriteEvent::Finished(Ok(
+                    (),
+                ))]));
+            }
+            Box::pin(
+                self.base
+                    .async_write(ctx, batch, subscribed, on_applied, tracker),
+            )
         }
     }
 
@@ -2018,6 +2029,96 @@ mod tests {
             entries.push((key.to_vec(), commit_ts));
         });
         assert_eq!(entries, vec![(b"pk".to_vec(), 30)]);
+    }
+
+    #[test]
+    #[cfg(feature = "testexport")]
+    fn test_duplicate_resolve_lock_rollback_producer_lock_states() {
+        use tikv::storage::{
+            TestStorageBuilderApiV1, lock_manager::MockLockManager, test_util::expect_ok_callback,
+            txn::commands,
+        };
+
+        use crate::mock_kv_engine::TestKvEngine;
+
+        for lock_ts in [None, Some(100), Some(200)] {
+            for copies in [2, 8] {
+                let mut engine = MockEngine::new(TestKvEngine::new_default_api_v2().unwrap());
+                engine.capture_resolve_lock = true;
+                let mut raw = b"x\0\0\x01t".to_vec();
+                raw.extend_from_slice(&(1u64 ^ (1 << 63)).to_be_bytes());
+                raw.extend_from_slice(b"_r");
+                raw.extend_from_slice(&(1u64 ^ (1 << 63)).to_be_bytes());
+                let key = Key::from_raw(&raw);
+                if let Some(ts) = lock_ts {
+                    let lock = txn_types::Lock::new(
+                        txn_types::LockType::Put,
+                        raw.clone(),
+                        ts.into(),
+                        3000,
+                        Some(b"value".to_vec()),
+                        0.into(),
+                        1,
+                        0.into(),
+                    );
+                    let mut wb = kvengine::WriteBatch::default();
+                    wb.reset(1);
+                    wb.set_sequence(1);
+                    wb.put(kvengine::LOCK_CF, &raw, &lock.to_bytes(), 0, &[], 0);
+                    engine.base.engine.write(&mut wb, &[]);
+                }
+                let storage = TestStorageBuilderApiV1::from_engine_and_lock_mgr(
+                    engine.clone(),
+                    MockLockManager::new(),
+                )
+                .build()
+                .unwrap();
+                let (tx, rx) = mpsc::channel();
+                storage
+                    .sched_txn_command(
+                        commands::ResolveLockLite::new(
+                            100.into(),
+                            0.into(),
+                            vec![key; copies],
+                            false,
+                            Context::default(),
+                        ),
+                        expect_ok_callback(tx, 1),
+                    )
+                    .unwrap();
+                rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                let data = engine.take_last_write_data().unwrap();
+                assert_eq!(data.extra.req_type, ReqType::ResolveLock);
+                assert_eq!(
+                    data.modifies
+                        .iter()
+                        .filter(|m| matches!(m, Modify::Put(CF_WRITE, ..)))
+                        .count(),
+                    copies
+                );
+                let deletes = data
+                    .modifies
+                    .iter()
+                    .filter(|m| matches!(m, Modify::Delete(CF_LOCK, _)))
+                    .count();
+                assert_eq!(deletes, usize::from(lock_ts == Some(100)));
+
+                // Run the real group encoder. The outer debug-only assertion
+                // rejects >2 modifies, while the deployed release encoder emits
+                // one tag followed by all these payloads.
+                let mut old = CustomBuilder::new();
+                old.append_type(rlog::CustomRaftLogType::Rollback);
+                build_rollback(&mut old, data.modifies, false);
+                old.set_type(rlog::CustomRaftLogType::ResolveLock);
+                let mut expected = CustomBuilder::new();
+                expected.set_type(rlog::CustomRaftLogType::ResolveLock);
+                expected.append_type(rlog::CustomRaftLogType::Rollback);
+                for i in 0..copies {
+                    expected.append_rollback(&raw, 100, i == 0 && lock_ts == Some(100));
+                }
+                assert_eq!(old.build().get_data(), expected.build().get_data());
+            }
+        }
     }
 
     #[test]
