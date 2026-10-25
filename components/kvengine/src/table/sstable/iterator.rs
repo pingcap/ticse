@@ -125,11 +125,20 @@ impl BlockIterator {
             Equal => {}
         };
         let diff_key = &key[common_prefix.len()..];
-        let found_idx = search(self.num_entries(), |i| {
-            self.set_idx(i as i32);
-            self.get_diff_key() >= diff_key
+        let num_entries = self.num_entries();
+        let found_idx = search(num_entries, |i| {
+            let entry = self.get_entry_addr(i).get(self.b.chunk());
+            let key_len = LittleEndian::read_u16(entry) as usize;
+            &entry[2..2 + key_len] >= diff_key
         });
-        self.set_idx(found_idx as i32);
+        // An exhausted search previously decoded the last entry before setting
+        // EOF. Preserve those fields: is_next_version_sync can inspect old_ver
+        // on an invalid cursor. Decode only the selected (or final) entry.
+        self.set_idx(found_idx.min(num_entries.saturating_sub(1)) as i32);
+        if found_idx == num_entries {
+            self.idx = found_idx as i32;
+            self.err = Some(table::Error::Eof);
+        }
     }
 
     fn seek_to_first(&mut self) {
@@ -682,6 +691,8 @@ impl table::Iterator for TableIterator {
 
 #[cfg(test)]
 mod tests {
+    use std::iter::Iterator as StdIterator;
+
     use bytes::Bytes;
 
     use super::*;
@@ -705,6 +716,185 @@ mod tests {
         builder.finish_block(sst_fid, checksum_type).unwrap();
         let block_data = builder.get_buf()[4..].to_vec(); // Skip the first 4 bytes of the buffer, which is the checksum
         Bytes::from(block_data)
+    }
+
+    fn create_seek_block(keys: &[Vec<u8>]) -> Bytes {
+        let mut builder = BlockBuilder::default();
+        for (i, key) in keys.iter().enumerate() {
+            let encoded = Value::encode_buf(0, &[i as u8], 100 + i as u64, key);
+            builder.add_entry(key, Value::decode(&encoded), None);
+        }
+        builder.finish_block(123, ChecksumType::Crc32c).unwrap();
+        Bytes::copy_from_slice(&builder.get_buf()[4..])
+    }
+
+    fn assert_seek_entry(it: &BlockIterator, keys: &[Vec<u8>], i: usize) {
+        assert!(it.err.is_none());
+        assert_eq!(it.idx, i as i32);
+        let mut key = it.get_common_prefix().to_vec();
+        key.extend_from_slice(it.get_diff_key());
+        assert_eq!(key, keys[i]);
+        assert_eq!(it.ver, 100 + i as u64);
+        assert_eq!(it.old_ver, 0);
+        let value = Value::new_with_meta_version(
+            it.meta,
+            it.ver,
+            it.user_meta_len,
+            it.val_addr.get(it.b.chunk()),
+        );
+        assert_eq!(value.user_meta(), &[i as u8]);
+        assert_eq!(value.get_value(), keys[i].as_slice());
+    }
+
+    #[test]
+    fn test_block_seek_matches_linear_oracle_and_traversal() {
+        let cases = [
+            vec![b"prefix".to_vec()],
+            vec![
+                b"prefix".to_vec(),
+                b"prefix-a".to_vec(),
+                b"prefix-aa".to_vec(),
+                b"prefix-c".to_vec(),
+            ],
+            vec![vec![0], vec![127], vec![255]],
+            (0..64)
+                .map(|i| format!("prefix{:04}", i * 2).into_bytes())
+                .collect(),
+        ];
+        for keys in cases {
+            let mut it = BlockIterator::default();
+            it.set_block(create_seek_block(&keys));
+            let mut queries = vec![vec![], b"a".to_vec(), b"q".to_vec(), vec![255, 255]];
+            for key in &keys {
+                // Every prefix, exact key, and an absent extension between keys.
+                queries.extend((0..=key.len()).map(|n| key[..n].to_vec()));
+                let mut extension = key.clone();
+                extension.push(0);
+                queries.push(extension);
+            }
+            for query in queries.iter().chain(queries.iter().rev()) {
+                let expected = keys
+                    .iter()
+                    .position(|key| key >= query)
+                    .unwrap_or(keys.len());
+                it.seek(InnerKey::from_inner_buf(query));
+                assert_eq!(it.idx, expected as i32, "query={query:?}");
+                if expected < keys.len() {
+                    assert_seek_entry(&it, &keys, expected);
+                } else {
+                    assert!(matches!(it.err, Some(table::Error::Eof)));
+                }
+            }
+            it.seek(InnerKey::from_inner_buf(&[]));
+            for i in 0..keys.len() {
+                assert_seek_entry(&it, &keys, i);
+                it.next();
+            }
+            assert!(matches!(it.err, Some(table::Error::Eof)));
+            it.prev();
+            for i in (0..keys.len()).rev() {
+                assert_seek_entry(&it, &keys, i);
+                it.prev();
+            }
+            assert!(matches!(it.err, Some(table::Error::Eof)));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_table_seek_preserves_mvcc_reverse_and_eof_state() {
+        use cloud_encryption::EncryptionState;
+
+        use crate::table::{
+            NO_COMPRESSION,
+            file::InMemFile,
+            sstable::{BlockCache, Builder},
+        };
+
+        let keys: &[&[u8]] = &[b"prefix-a", b"prefix-c", b"prefix-e"];
+        for last_has_old in [false, true] {
+            let mut builder =
+                Builder::new(123, 4096, NO_COMPRESSION, 0, ChecksumType::Crc32c, None);
+            for (i, key) in keys.iter().enumerate() {
+                let versions: &[u64] = if i == 0 || (i == 2 && last_has_old) {
+                    &[30, 20, 10]
+                } else {
+                    &[30]
+                };
+                for &version in versions {
+                    builder
+                        .add(
+                            InnerKey::from_inner_buf(key),
+                            &Value::new_with_version(key, version),
+                            None,
+                        )
+                        .unwrap();
+                }
+            }
+            let mut data = Vec::new();
+            builder.finish(0, &mut data).unwrap();
+            let table = SsTable::new(
+                Arc::new(InMemFile::new_async(123, data.into()).await),
+                BlockCache::None,
+                EncryptionState::Disabled,
+            )
+            .unwrap();
+            let queries: &[&[u8]] = &[
+                b"",
+                b"prefix",
+                b"prefix-a",
+                b"prefix-b",
+                b"prefix-c",
+                b"prefix-d",
+                b"prefix-e",
+                b"prefix-z",
+                b"z",
+            ];
+            for reversed in [false, true] {
+                let mut it = table.new_iterator(reversed, true);
+                for &query in queries {
+                    let expected = if reversed {
+                        keys.iter().rposition(|&key| key <= query)
+                    } else {
+                        keys.iter().position(|&key| key >= query)
+                    };
+                    it.seek_async(InnerKey::from_inner_buf(query)).await;
+                    assert_eq!(it.valid(), expected.is_some());
+                    if let Some(i) = expected {
+                        assert_eq!(it.key().deref(), keys[i]);
+                        assert_eq!(it.value().version, 30);
+                        assert_eq!(it.value().get_value(), keys[i]);
+                        if i == 0 || (i == 2 && last_has_old) {
+                            for version in [20, 10] {
+                                assert!(it.next_version_async().await);
+                                assert_eq!(it.value().version, version);
+                                assert_eq!(it.value().get_value(), keys[i]);
+                            }
+                        }
+                        assert!(!it.next_version_async().await);
+                        assert!(it.is_next_version_sync());
+                        it.next_async().await;
+                        let next = if reversed {
+                            i.checked_sub(1)
+                        } else {
+                            (i + 1 < keys.len()).then_some(i + 1)
+                        };
+                        assert_eq!(it.valid(), next.is_some());
+                        if let Some(next) = next {
+                            assert_eq!(it.key().deref(), keys[next]);
+                            assert_eq!(it.value().version, 30);
+                        }
+                    }
+                }
+            }
+            let mut it = table.new_iterator(false, true);
+            it.seek_async(InnerKey::from_inner_buf(keys[0])).await;
+            assert_eq!(it.bi.old_ver, 20);
+            it.seek_async(InnerKey::from_inner_buf(b"prefix-z")).await;
+            assert!(!it.valid());
+            assert_eq!(it.bi.ver, 30);
+            assert_eq!(it.bi.old_ver, if last_has_old { 20 } else { 0 });
+            assert_eq!(it.is_next_version_sync(), !last_has_old);
+        }
     }
 
     #[test]
