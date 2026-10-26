@@ -255,6 +255,14 @@ pub struct Config {
     // Deprecated for next-gen
     pub snap_max_write_bytes_per_sec: ReadableSize,
     pub end_point_memory_quota: ReadableSize,
+    /// Test knob that delays completed coprocessor responses for one keyspace.
+    /// Leave unset to disable it. The delay keeps requests and their responses
+    /// in flight and can exhaust read-pool capacity when enabled under load.
+    #[online_config(skip)]
+    pub coprocessor_response_hold_keyspace_id: Option<u32>,
+    /// Delay in milliseconds for the configured coprocessor response keyspace.
+    #[online_config(skip)]
+    pub coprocessor_response_hold_ms: u64,
     // Deprecated for next-gen
     pub snap_max_total_size: ReadableSize,
     #[online_config(skip)]
@@ -384,6 +392,8 @@ impl Default for Config {
             end_point_max_concurrency: cmp::max(cpu_num as usize, MIN_ENDPOINT_MAX_CONCURRENCY),
             snap_max_write_bytes_per_sec: ReadableSize(DEFAULT_SNAP_MAX_BYTES_PER_SEC),
             end_point_memory_quota: *DEFAULT_ENDPOINT_MEMORY_QUOTA,
+            coprocessor_response_hold_keyspace_id: None,
+            coprocessor_response_hold_ms: 0,
             snap_max_total_size: ReadableSize(0),
             stats_concurrency: 1,
             // 75 means a gRPC thread is under heavy load if its total CPU usage
@@ -500,6 +510,14 @@ impl Config {
         if self.end_point_memory_quota == *DEFAULT_ENDPOINT_MEMORY_QUOTA {
             info!("using default coprocessor quota";
                 "quota" => ?*DEFAULT_ENDPOINT_MEMORY_QUOTA);
+        }
+
+        if self.coprocessor_response_hold_ms > 0
+            && self.coprocessor_response_hold_keyspace_id.is_none()
+        {
+            return Err(box_err!(
+                "server.coprocessor-response-hold-keyspace-id must be set when response hold is enabled"
+            ));
         }
 
         if self.max_grpc_send_msg_len <= 0 {
@@ -678,6 +696,8 @@ mod tests {
     #[test]
     fn test_config_validate() {
         let mut cfg = Config::default();
+        assert_eq!(cfg.coprocessor_response_hold_keyspace_id, None);
+        assert_eq!(cfg.coprocessor_response_hold_ms, 0);
         assert!(cfg.advertise_addr.is_empty());
         assert!(cfg.advertise_status_addr.is_empty());
         cfg.validate().unwrap();
@@ -698,6 +718,15 @@ mod tests {
         let mut invalid_cfg = cfg.clone();
         invalid_cfg.end_point_recursion_limit = 0;
         invalid_cfg.validate().unwrap_err();
+
+        let mut invalid_cfg = cfg.clone();
+        invalid_cfg.coprocessor_response_hold_ms = 100;
+        assert!(invalid_cfg.validate().is_err());
+
+        let mut valid_cfg = cfg.clone();
+        valid_cfg.coprocessor_response_hold_keyspace_id = Some(0);
+        valid_cfg.coprocessor_response_hold_ms = 100;
+        valid_cfg.validate().unwrap();
 
         let mut invalid_cfg = cfg.clone();
         invalid_cfg.grpc_memory_pool_quota = ReadableSize::mb(0);

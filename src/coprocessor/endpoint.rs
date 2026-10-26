@@ -569,6 +569,9 @@ pub struct Endpoint<E: Engine> {
     /// The memory quota for coprocessor requests.
     memory_quota: Arc<MemoryQuota>,
 
+    cop_response_hold_keyspace_id: Option<u32>,
+    cop_response_hold_duration: Duration,
+
     concurrency_manager: ConcurrencyManager,
 
     region_info_accessor: Option<RegionInfoAccessor>,
@@ -863,6 +866,8 @@ impl<E: Engine> Endpoint<E> {
             read_pool,
             semaphore,
             memory_quota,
+            cop_response_hold_keyspace_id: cfg.coprocessor_response_hold_keyspace_id,
+            cop_response_hold_duration: Duration::from_millis(cfg.coprocessor_response_hold_ms),
             concurrency_manager,
             region_info_accessor,
             resource_tag_factory,
@@ -1582,6 +1587,8 @@ impl<E: Engine> Endpoint<E> {
         resource_publisher: Option<Arc<dyn ResourcePublisher>>,
         poll_cpu_recorder: Option<Arc<CoprReadPoolPollCpuRecorder>>,
         fair_global_cpu_gate_active: bool,
+        cop_response_hold_keyspace_id: Option<u32>,
+        cop_response_hold_duration: Duration,
         read_limiter: Option<ReadLimiter>,
         keyspace_read_limiter: Option<KeyspaceReadLimiter>,
         resource_dry_run: bool,
@@ -1848,6 +1855,11 @@ impl<E: Engine> Endpoint<E> {
                 }));
             }
         }
+        if cop_response_hold_keyspace_id == Some(tracker.req_ctx.context.get_keyspace_id())
+            && !cop_response_hold_duration.is_zero()
+        {
+            tikv_util::retry::sleep_async(cop_response_hold_duration).await;
+        }
         Ok(output)
     }
 
@@ -1950,6 +1962,8 @@ impl<E: Engine> Endpoint<E> {
             resource_publisher,
             poll_cpu_recorder.clone(),
             fair_global_cpu_gate_active,
+            self.cop_response_hold_keyspace_id,
+            self.cop_response_hold_duration,
             read_limiter,
             keyspace_read_limiter,
             resource_dry_run,
@@ -3912,6 +3926,8 @@ mod tests {
             copr.resource_publisher.clone(),
             poll_cpu_recorder,
             fair_global_cpu_gate_active,
+            copr.cop_response_hold_keyspace_id,
+            copr.cop_response_hold_duration,
             read_limiter,
             keyspace_read_limiter,
             false,
