@@ -2351,7 +2351,6 @@ impl PdRunner {
             .filter(|(_, score)| *score != 1)
             .collect();
         stats.set_network_slow_scores(network_scores);
-        stats.set_keyspace_id_reuse_protocol_version(6);
 
         debug!("Sending store heartbeat."; "stats" => ?stats);
         let optional_report = None;
