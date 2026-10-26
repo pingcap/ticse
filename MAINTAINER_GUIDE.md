@@ -520,10 +520,14 @@ Keyspace fairness and admission:
   with many keyspaces (`yatp_pool/active_keyspace.rs`). At most K heavy
   keyspaces keep their own group; all others hash into K / 2 shared lanes and
   keep no per-keyspace state. A keyspace whose share of recent poll usage
-  reaches 1/K is promoted once per second. A full set replaces only members
-  below half that share, and there is no other demotion. Keep lanes fewer than
-  K: a keyspace inside a lane cannot exceed the lane's share, so it could never
-  reach the threshold otherwise. A promoted group starts without catch-up
+  reaches 1/K is promoted once per second. Tail usage uses a 1024-entry reservoir
+  of weighted records; scale retained usage by the inverse retention probability
+  before classification. Atomic slots pack keyspace ids and usage weights,
+  accepting out-of-order stores for approximate classification. Switch buffers
+  through ArcSwap and finish old writers before aggregation. A full set replaces
+  only members below half that share, and there is no other demotion. Keep lanes
+  fewer than K: a keyspace inside a lane cannot exceed the lane's share, so it
+  could never reach the threshold otherwise. A promoted group starts without catch-up
   credit, its lane drops to the lag floor, and `pop` moves slices queued in the
   lane before the promotion into the new group. Lane keyspaces share the
   `keyspace_id="tail"` metrics. See

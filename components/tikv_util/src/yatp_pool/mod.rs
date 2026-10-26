@@ -882,7 +882,7 @@ impl GroupInnerQueue<KeyspaceFairTaskCell> for KeyspaceInnerQueue {
     }
 
     fn pop(&self) -> Option<KeyspaceFairTaskCell> {
-        let mut task_cell = match &self.queues {
+        let task_cell = match &self.queues {
             KeyspaceTaskQueues::Fifo(queue) => queue.pop(),
             KeyspaceTaskQueues::Multilevel { levels, .. } => {
                 let expected_level = Self::next_level();
@@ -891,22 +891,6 @@ impl GroupInnerQueue<KeyspaceFairTaskCell> for KeyspaceInnerQueue {
             }
         }?;
         self.len.fetch_sub(1, Ordering::AcqRel);
-        let popped_before_current = self
-            .fair_queue_popped_task_count
-            .fetch_add(1, Ordering::Relaxed);
-        task_cell.set_current_pop_waits(
-            popped_before_current.saturating_sub(task_cell.fair_queue_popped_task_count_at_push),
-        );
-        if let Some(metrics) = self.metrics.as_ref() {
-            let enqueue_time = task_cell.mut_extras().schedule_time();
-            let schedule_interval =
-                self.task_slice_schedule_interval(enqueue_time, StdInstant::now());
-
-            metrics.observe_fair_queue_popped_task_slice(&mut task_cell);
-            if let Some(schedule_interval) = schedule_interval {
-                metrics.observe_fair_queue_task_slice_schedule_interval(schedule_interval);
-            }
-        }
         Some(task_cell)
     }
 
@@ -918,6 +902,31 @@ impl GroupInnerQueue<KeyspaceFairTaskCell> for KeyspaceInnerQueue {
 impl KeyspaceInnerQueue {
     const CHANCE_RATIO: u32 = 4;
     const LEVEL0_CHANCE: f64 = 0.8;
+
+    /// Records that `task_cell`, popped from this queue, is dispatched to a
+    /// worker.
+    ///
+    /// A slice moved to another group is not a dispatch and must not be
+    /// recorded; it is recorded once by the queue that finally dispatches it.
+    /// Its schedule interval still starts from its original enqueue time.
+    fn record_dispatch(&self, task_cell: &mut KeyspaceFairTaskCell) {
+        let popped_before_current = self
+            .fair_queue_popped_task_count
+            .fetch_add(1, Ordering::Relaxed);
+        task_cell.set_current_pop_waits(
+            popped_before_current.saturating_sub(task_cell.fair_queue_popped_task_count_at_push),
+        );
+        if let Some(metrics) = self.metrics.as_ref() {
+            let enqueue_time = task_cell.mut_extras().schedule_time();
+            let schedule_interval =
+                self.task_slice_schedule_interval(enqueue_time, StdInstant::now());
+
+            metrics.observe_fair_queue_popped_task_slice(task_cell);
+            if let Some(schedule_interval) = schedule_interval {
+                metrics.observe_fair_queue_task_slice_schedule_interval(schedule_interval);
+            }
+        }
+    }
 
     fn next_level() -> usize {
         let mut rng = thread_rng();
@@ -1332,6 +1341,15 @@ impl FairnessRecorder<u32> for KeyspaceGroupRecorder {
     }
 }
 
+/// A task slice popped by [`YatpKeyspaceFairQueue`].
+enum PoppedTask {
+    /// The slice is dispatched to a worker.
+    Dispatch(KeyspaceFairTaskCell),
+    /// The slice waited in a lane before its keyspace was promoted and moves
+    /// to the keyspace's dedicated group instead of running.
+    Move(KeyspaceGroupKey, KeyspaceFairTaskCell),
+}
+
 /// YATP custom queue used by the unified read pool when keyspace fairness is
 /// enabled.
 ///
@@ -1452,6 +1470,12 @@ impl YatpKeyspaceFairQueue {
         self.inner.group_count()
     }
 
+    /// Returns whether an active set bounds the groups, so keyspaces outside
+    /// it share lanes and their membership changes over time.
+    pub fn has_active_set(&self) -> bool {
+        self.classifier.is_some()
+    }
+
     /// Returns the metrics target of `keyspace_id`: the keyspace itself unless
     /// the active set routes it into a shared lane, in which case it reports
     /// to [`KeyspaceMetricsKey::Tail`].
@@ -1489,32 +1513,52 @@ impl YatpKeyspaceFairQueue {
     /// that runs from the lane. A moved slice stays counted by the queue, so a
     /// concurrent `pop` can only miss it if it is the last queued slice, which
     /// the moving worker then pops itself.
+    ///
+    /// Moving a slice is not a dispatch: dispatch accounting is recorded only
+    /// for the slice returned to the worker, by the queue it is popped from.
     fn pop_task(&self) -> Option<KeyspaceFairTaskCell> {
-        let Some(classifier) = self.classifier.as_ref() else {
-            return self.inner.pop();
-        };
         let mut migrated = 0;
         let popped = loop {
-            let Some(mut task) = self.inner.pop() else {
-                break None;
-            };
-            if migrated == Self::MAX_LANE_MIGRATIONS_PER_POP
-                || !matches!(task.group, KeyspaceGroupKey::Lane(_))
-            {
-                break Some(task);
+            let popped = self.inner.pop_with(|_, queue, mut task| {
+                if migrated < Self::MAX_LANE_MIGRATIONS_PER_POP {
+                    if let Some(group) = self.promoted_group(&mut task) {
+                        return PoppedTask::Move(group, task);
+                    }
+                }
+                queue.record_dispatch(&mut task);
+                PoppedTask::Dispatch(task)
+            });
+            match popped {
+                None => break None,
+                Some(PoppedTask::Dispatch(task)) => break Some(task),
+                Some(PoppedTask::Move(group, mut task)) => {
+                    // Push outside the registry read lock, because creating a
+                    // missing group takes the write lock.
+                    task.group = group;
+                    self.inner.push(group, task);
+                    migrated += 1;
+                }
             }
-            let group = classifier.route(task_keyspace_id(&mut task.task_cell));
-            if !matches!(group, KeyspaceGroupKey::Keyspace(_)) {
-                break Some(task);
-            }
-            task.group = group;
-            self.inner.push(group, task);
-            migrated += 1;
         };
         if migrated > 0 {
-            classifier.on_lane_tasks_migrated(migrated);
+            if let Some(classifier) = self.classifier.as_ref() {
+                classifier.on_lane_tasks_migrated(migrated);
+            }
         }
         popped
+    }
+
+    /// Returns the dedicated group of a slice that waited in a lane before its
+    /// keyspace was promoted, or `None` if the slice should run where it is.
+    fn promoted_group(&self, task: &mut KeyspaceFairTaskCell) -> Option<KeyspaceGroupKey> {
+        let classifier = self.classifier.as_ref()?;
+        if !matches!(task.group, KeyspaceGroupKey::Lane(_)) {
+            return None;
+        }
+        match classifier.route(task_keyspace_id(&mut task.task_cell)) {
+            group @ KeyspaceGroupKey::Keyspace(_) => Some(group),
+            KeyspaceGroupKey::Lane(_) => None,
+        }
     }
 
     /// Runs periodic queue maintenance when the maintenance interval has
@@ -3132,8 +3176,23 @@ mod tests {
         tick_active_set(&queue);
 
         // The first pop moves the queued burst to the heavy keyspace's own
-        // group and returns the neighbor's task instead.
-        assert_eq!(pop_task_id(&queue), 10);
+        // group and returns the neighbor's task instead. Moves are not
+        // dispatches, so the neighbor waited behind no dispatched slice.
+        match queue.pop() {
+            PopResult::Ready(mut task) => {
+                assert_eq!(task.task_cell.mut_extras().task_id(), 10);
+                let _ctx_guard = YatpDispatchContext::install(&mut task.task_cell);
+                let waited = YatpDispatchContext::with_tls(|ctx| {
+                    ctx.unwrap().fair_queue_waited_task_slices()
+                });
+                assert_eq!(waited, Some(0));
+            }
+            _ => panic!("the neighbor's task should be ready"),
+        }
+        assert_eq!(
+            queue.fair_queue_popped_task_count.load(Ordering::Relaxed),
+            1
+        );
         assert_eq!(migrations.get() - migrations_before, 3);
         assert_eq!(queue.inner.len(), 3);
         for task_id in 1..=3 {

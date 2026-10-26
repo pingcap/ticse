@@ -192,17 +192,27 @@ pub enum KeyspaceGroupKey {
   `KeyspaceFairnessRecorder::observe_poll` 中已经算出了 `used_us`（wall 或 CPU，
   取决于 `use-wall-time`），在那里多调一次即可。
 - **active**：`ActiveKeyspace.used_us.fetch_add(used_us)`，精确计数。
-- **tail**：系统抽样，概率与用量成正比，内存有界：
+- **tail**：按 lane 用量生成带权记录，再用蓄水池抽样限制内存：
   ```
   prev = lane.used_us.fetch_add(used_us)
   crossings = (prev + used_us) / Q − prev / Q        // Q = 1000µs
-  if crossings > 0 { samples.push((ks, crossings.min(u16::MAX))) }   // 满了就丢，计 metric
+  if crossings > 0 { reservoir.record(ks, crossings) }
   ```
-  `samples` 是一个 `crossbeam::ArrayQueue<(u32, u16)>`，容量 16K。
-  一个 sample 约代表 1ms 用量。16 个 worker 跑满时每秒约 16K 个 sample。
-- tick 时把 sample 按 keyspace 聚合，得到每个 tail keyspace 在上一个窗口的估计用量
-  （`Σ crossings × Q`），供 4.5 节的晋升判定使用。聚合用一个 tick 内复用的
-  `HashMap<u32, u64>`：每次 tick 先 `clear()` 再填充，大小 ≤ 当轮 sample 数。
+  `UsageReservoir` 每个窗口最多保留 1024 条 `(keyspace_id, quanta)` 记录。
+  前 1024 条全部保存；第 n 条记录随机生成 `j ∈ [0, n)`，若 `j < 1024` 则替换
+  第 j 个槽位，否则丢弃新记录。顺序执行时每条输入记录的保留概率都是 `min(1, 1024/n)`，
+  不会只留下窗口前段的记录。一次长 poll 的记录可以代表多个 quantum，必须保留其权重。
+  槽位使用固定长度的 `AtomicU64` slice，高 32 位为 keyspace id，低 32 位为 quanta，
+  每个缓冲区占 8 KiB；累计记录数用原子计数。quanta 超过 `u32::MAX` 时饱和，
+  对应单条记录约 49.7 天的用量。抽中后直接原子写入，省去槽锁和记录序号；
+  接受并发乱序写入时旧记录覆盖新记录的可能偏差，用于近似热点分类。
+- 每个生产者持有当前缓冲区的 `ArcSwap` guard。tick 切换两个复用的缓冲区，
+  等旧 guard 释放后聚合旧窗口；等待期间新窗口继续接收记录。
+  因此槽位数组无须全局 mutex，但暂停的旧窗口生产者可能延迟一次分类。
+  设窗口共生成 n 条记录、保留 m 条，估计用量为 `Σ retained_quanta × Q × n/m`；
+  无记录时估计用量为零。active 和 lane 的精确用量分母不做缩放。
+  因此即使生成记录数远大于容量，候选者用量也不会被固定容量封顶。
+  聚合用一个 tick 内复用的 `HashMap<u32, u64>`：每次 tick 先 `clear()` 再填充，大小 ≤ 1024。
   判定完成后不保留任何 tail keyspace 的信息，因此 tail keyspace 没有跨 tick 的常驻状态。
 
 ### 4.5 分类 tick
@@ -215,7 +225,7 @@ tick 每秒一次，在 push 路径上用 CAS 门控，复用 `maintain_queue_if
    - `total_eff = max(total, 1s)`，即至少按 1 个 worker 跑满计。
      这样空闲节点上不会因为分母很小而误判晋升。
 2. **晋升**：
-   - tail 候选的占比 = `samples_i × Q / total_eff`，占比 ≥ θ = 1/K 即晋升。
+   - tail 候选的占比 = `estimated_used_us_i / total_eff`，占比 ≥ θ = 1/K 即晋升。
      K = 16 时 θ = 6.25%；目标场景中把资源吃满的 keyspace 远高于这个值。
    - 判定只用上一个窗口，不做平滑，求快。新的重负载 keyspace 在 1–2 个 tick 内被隔离。
    - 晋升时依次：
@@ -295,7 +305,7 @@ tick 每秒一次，在 push 路径上用 CAS 门控，复用 `maintain_queue_if
 |---|---|
 | push | 一次 `ArcSwap::load`，一次二分查找（≤ K 个条目），一次 lane hash，task cell 多写一个 group 字段 |
 | pop | 比较一次记录的 group 与当前路由；只有晋升后的积压才会触发迁移 |
-| 每次 poll 记账 | 两次 `route`（precharge 和 observe 各一次），一次 lane `fetch_add`，约每 1ms 用量一次 `ArrayQueue::push` |
+| 每次 poll 记账 | 两次 `route`（precharge 和 observe 各一次），一次 lane `fetch_add`；跨过 1ms 用量边界时用 `ArcSwap` 读取蓄水池、原子递增记录数，满后做一次随机选择，抽中后原子写入目标槽位 |
 | 内存 | 0（无常驻状态） |
 
 相比现状省掉的部分：
@@ -330,7 +340,7 @@ metrics 只需要区分“独立的 keyspace”和“长尾整体”。映射为
 | 状态 | 处理 |
 |---|---|
 | `KeyspaceMetrics` 的 per-keyspace handle（read pool 在 `read_pool.rs:1273`、scheduler 在 `sched_pool.rs` 按 spawn 获取） | handle 由队列按 route 提供（`metrics_for_keyspace(ks)`）。label 名仍是 `keyspace_id`：active keyspace 取 keyspace id，长尾取 `tail`。8 个 lane 的 inner queue 和长尾任务共用同一个 `Tail` handle。每个 pool 的基数 ≤ K+1。未开 fairness、只开 metrics 的 pool 没有 classifier，始终使用 `Keyspace(ks)`，行为不变 |
-| `UNIFIED_READ_POOL_REJECT_TASKS{keyspace}`（`max-tasks-per-keyspace` 拒绝时打点，永不删除） | 按 route 打标签，取值规则同上 |
+| `UNIFIED_READ_POOL_REJECT_TASKS{keyspace}`（`max-tasks-per-keyspace` 拒绝时打点，永不删除） | active-set 模式下不带 keyspace label，统一记为 `-`：active set 的成员会变化，按 keyspace 打的 label 会随成员轮换不断累积。`max-active-keyspaces = 0` 时仍按 keyspace id 打标签，与现状一致 |
 | `KeyspaceTaskLimiter`（`read_pool.rs:102`） | 保留。entry 数只与在途任务和待清理的零计数相关，不随 N 增长 |
 
 ## 5. 配置
@@ -355,7 +365,6 @@ read pool 的全局 CPU gate 及其配置不变。
   运行一段时间后通常接近 K，它表示“曾经重负载且未被替换”，不表示“当前重负载”。
 - `tikv_yatp_pool_fair_queue_keyspace_promotions_total{name}`、`…_replacements_total{name}`
 - `tikv_yatp_pool_fair_queue_lane_task_migrations_total{name}`：懒迁移的任务数。
-- `tikv_yatp_pool_fair_queue_usage_samples_dropped_total{name}`
 - 晋升和替换打 info 日志，内容包括 keyspace、占比，以及被替换者及其占比，频率受 tick 限制。
 - 已有的 `fair_queue_group_count` 继续保留，用来验证 G ≤ K + S。
 
@@ -389,9 +398,10 @@ read pool 的全局 CPU gate 及其配置不变。
   要涨回 θ 才能再次晋升，2 倍间隔足以防止反复替换。
 - **陈旧成员**：变轻的 active keyspace 一直占着名额和一组 metrics 序列，直到被替换。
   名额上限是 K，代价有界。
-- **抽样丢失**：线程数远超 16 时，抽样队列可能在窗口后段被填满，后到的 sample 被丢弃，
-  统计会偏向窗口前段活跃的 keyspace。重负载 keyspace 的占比通常远高于阈值，
-  影响很小；有 metric 可观测，必要时让 Q 随线程数缩放。
+- **抽样误差**：蓄水池保留的 1024 条记录覆盖整个窗口，并按保留概率还原用量；
+  阈值附近的判定仍会有随机误差，K 越大时越明显。记录权重不同时，不能只按命中条数估计 CPU 占比。
+  并发乱序写入同一原子槽位时旧记录可能覆盖新记录，因此不保证严格均匀采样。
+  上游仍把每个 quantum 归给跨过边界的 poll，因此固定交错顺序造成的归因偏差仍然存在。
 - **write scheduler 的 FIFO 例外**：见 4.6，需在文档中注明。
 
 ## 9. 实施计划
@@ -415,7 +425,7 @@ read pool 的全局 CPU gate 及其配置不变。
    - maintenance 中执行 tick；
    - 新增 `metrics_for_keyspace(ks)`。
 6. 三处 `max-active-keyspaces` 配置与校验；read_pool 和 sched_pool 在 fair 模式下改用
-   `metrics_for_keyspace`；`UNIFIED_READ_POOL_REJECT_TASKS` 按 route 打标签。
+   `metrics_for_keyspace`；active-set 模式下 `UNIFIED_READ_POOL_REJECT_TASKS` 不带 keyspace label。
 7. 更新 `MAINTAINER_GUIDE.md` 第 8.2 节，以及 `scheduler-keyspace-fairness.md`
    （FIFO 例外、group 数上界）。
 

@@ -158,6 +158,17 @@ where
     /// returns, later [`MultiGroupFairQueue::pop`] calls are expected to
     /// observe that task, unless another pop has already taken it.
     pub fn pop(&self) -> Option<T> {
+        self.pop_with(|_, _, task| task)
+    }
+
+    /// Pops one task like [`MultiGroupFairQueue::pop`] and passes it to
+    /// `finish` together with its group's key and inner queue.
+    ///
+    /// This lets callers update per-group state only for tasks they actually
+    /// dispatch, for example when some popped tasks are moved to another
+    /// group instead. `finish` runs while the registry read lock is held, so it
+    /// must be short and must not call back into this queue.
+    pub fn pop_with<R>(&self, mut finish: impl FnMut(K, &Q, T) -> R) -> Option<R> {
         if self.is_empty() {
             return None;
         }
@@ -175,12 +186,15 @@ where
         loop {
             let popped = self.registry.operate_min_vt_entry(
                 |key, g| !g.is_empty() && !skip_list.contains(&key),
-                |key, g| g.pop().ok_or(key),
+                |key, g| match g.pop() {
+                    Some(task) => Ok(finish(key, &g.queue, task)),
+                    None => Err(key),
+                },
             )?;
             match popped {
-                Ok(task) => {
+                Ok(finished) => {
                     self.len.fetch_sub(1, Ordering::AcqRel);
-                    return Some(task);
+                    return Some(finished);
                 }
                 Err(key) => {
                     // The selected group had no task by the time we popped it.

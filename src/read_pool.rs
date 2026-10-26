@@ -66,23 +66,19 @@ const READ_POOL_REJECT_REASON_GLOBAL_FULL: &str = "global_full";
 const READ_POOL_REJECT_REASON_KEYSPACE_FULL: &str = "keyspace_full";
 const KEYSPACE_TASK_COUNTER_CLEANUP_THRESHOLD: usize = 8192;
 
-fn record_read_pool_reject(pool_name: &str, keyspace: Option<KeyspaceMetricsKey>, reason: &str) {
-    read_pool_reject_counter(pool_name, keyspace, reason).inc();
+fn record_read_pool_reject(pool_name: &str, keyspace_id: Option<u32>, reason: &str) {
+    read_pool_reject_counter(pool_name, keyspace_id, reason).inc();
 }
 
-fn read_pool_reject_keyspace_label(keyspace: Option<KeyspaceMetricsKey>) -> Cow<'static, str> {
-    match keyspace {
-        Some(keyspace) => keyspace.label(),
+fn read_pool_reject_keyspace_label(keyspace_id: Option<u32>) -> Cow<'static, str> {
+    match keyspace_id {
+        Some(keyspace_id) => Cow::Owned(keyspace_id.to_string()),
         None => Cow::Borrowed("-"),
     }
 }
 
-fn read_pool_reject_counter(
-    pool_name: &str,
-    keyspace: Option<KeyspaceMetricsKey>,
-    reason: &str,
-) -> IntCounter {
-    let keyspace_label = read_pool_reject_keyspace_label(keyspace);
+fn read_pool_reject_counter(pool_name: &str, keyspace_id: Option<u32>, reason: &str) -> IntCounter {
+    let keyspace_label = read_pool_reject_keyspace_label(keyspace_id);
     UNIFIED_READ_POOL_REJECT_TASKS.with_label_values(&[pool_name, reason, keyspace_label.as_ref()])
 }
 
@@ -1235,12 +1231,6 @@ impl ReadPoolHandle {
                 ..
             } => {
                 let running_tasks = running_tasks.clone();
-                // In active-set mode, long-tail keyspaces share one metrics
-                // target so label cardinality stays bounded.
-                let metrics_key = match keyspace_fair_queue {
-                    Some(queue) => queue.metrics_key(keyspace_id),
-                    None => KeyspaceMetricsKey::Keyspace(keyspace_id),
-                };
                 let keyspace_task_permit = match keyspace_task_limiter {
                     Some(limiter) => Some(
                         // Keyspace fairness replaces the old pool-global max
@@ -1251,9 +1241,16 @@ impl ReadPoolHandle {
                         limiter
                             .try_acquire(keyspace_id, priority == CommandPri::High)
                             .map_err(|KeyspaceTaskLimitError::Full| {
+                                // Rejection counters are never unregistered.
+                                // An active set changes members over time, so
+                                // its rejections are not labeled by keyspace.
+                                let reject_keyspace_id = keyspace_fair_queue
+                                    .as_ref()
+                                    .filter(|queue| !queue.has_active_set())
+                                    .map(|_| keyspace_id);
                                 record_read_pool_reject(
                                     pool_name,
-                                    Some(metrics_key),
+                                    reject_keyspace_id,
                                     READ_POOL_REJECT_REASON_KEYSPACE_FULL,
                                 );
                                 ReadPoolError::UnifiedReadPoolFull
@@ -1279,6 +1276,12 @@ impl ReadPoolHandle {
                 };
 
                 if let Some(keyspace_metrics) = keyspace_metrics.as_ref() {
+                    // In active-set mode, long-tail keyspaces share one
+                    // metrics target so label cardinality stays bounded.
+                    let metrics_key = match keyspace_fair_queue {
+                        Some(queue) => queue.metrics_key(keyspace_id),
+                        None => KeyspaceMetricsKey::Keyspace(keyspace_id),
+                    };
                     f.set_keyspace_inner_metrics(Some(
                         keyspace_metrics.get_keyspace_metrics(metrics_key),
                     ));
@@ -3797,21 +3800,9 @@ mod tests {
         let handle = pool.handle();
         let limiter = yatp_keyspace_task_limiter(&handle);
         let reason = READ_POOL_REJECT_REASON_KEYSPACE_FULL;
-        let counter = read_pool_reject_counter(
-            POOL_NAME,
-            Some(KeyspaceMetricsKey::Keyspace(KEYSPACE_ID)),
-            reason,
-        );
-        let other_counter = read_pool_reject_counter(
-            OTHER_POOL_NAME,
-            Some(KeyspaceMetricsKey::Keyspace(KEYSPACE_ID)),
-            reason,
-        );
-        let tikv_counter = read_pool_reject_counter(
-            "unified-read-pool",
-            Some(KeyspaceMetricsKey::Keyspace(KEYSPACE_ID)),
-            reason,
-        );
+        let counter = read_pool_reject_counter(POOL_NAME, Some(KEYSPACE_ID), reason);
+        let other_counter = read_pool_reject_counter(OTHER_POOL_NAME, Some(KEYSPACE_ID), reason);
+        let tikv_counter = read_pool_reject_counter("unified-read-pool", Some(KEYSPACE_ID), reason);
         let before = (counter.get(), other_counter.get(), tikv_counter.get());
 
         let (finish_tx, finish_rx) = oneshot::channel::<()>();
@@ -4867,18 +4858,14 @@ mod tests {
         const KEYSPACE_ID: u32 = 70_004;
         let pool_name = "read-pool-reject-metric-test";
         assert_eq!(
-            read_pool_reject_keyspace_label(Some(KeyspaceMetricsKey::Keyspace(KEYSPACE_ID))),
+            read_pool_reject_keyspace_label(Some(KEYSPACE_ID)),
             KEYSPACE_ID.to_string()
-        );
-        assert_eq!(
-            read_pool_reject_keyspace_label(Some(KeyspaceMetricsKey::Tail)),
-            "tail"
         );
         assert_eq!(read_pool_reject_keyspace_label(None), "-");
 
         let fair_counter = read_pool_reject_counter(
             pool_name,
-            Some(KeyspaceMetricsKey::Keyspace(KEYSPACE_ID)),
+            Some(KEYSPACE_ID),
             READ_POOL_REJECT_REASON_GLOBAL_FULL,
         );
         let non_fair_counter =
@@ -4888,7 +4875,7 @@ mod tests {
 
         record_read_pool_reject(
             pool_name,
-            Some(KeyspaceMetricsKey::Keyspace(KEYSPACE_ID)),
+            Some(KEYSPACE_ID),
             READ_POOL_REJECT_REASON_GLOBAL_FULL,
         );
         record_read_pool_reject(pool_name, None, READ_POOL_REJECT_REASON_GLOBAL_FULL);

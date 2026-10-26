@@ -31,16 +31,16 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use crossbeam::{queue::ArrayQueue, utils::CachePadded};
+use crossbeam::utils::CachePadded;
 use parking_lot::Mutex;
 use prometheus::{IntCounter, IntGauge};
+use rand::{Rng, thread_rng};
 
 use super::metrics::{
     YATP_POOL_FAIR_QUEUE_ACTIVE_KEYSPACE_COUNT_GAUGE_VEC,
     YATP_POOL_FAIR_QUEUE_KEYSPACE_PROMOTIONS_COUNTER_VEC,
     YATP_POOL_FAIR_QUEUE_KEYSPACE_REPLACEMENTS_COUNTER_VEC,
     YATP_POOL_FAIR_QUEUE_LANE_TASK_MIGRATIONS_COUNTER_VEC,
-    YATP_POOL_FAIR_QUEUE_USAGE_SAMPLES_DROPPED_COUNTER_VEC,
 };
 use crate::time::Instant;
 
@@ -55,8 +55,8 @@ pub enum KeyspaceGroupKey {
 
 /// Measured usage represented by one long-tail usage sample.
 const USAGE_SAMPLE_QUANTUM_US: u64 = 1_000;
-/// Capacity of the long-tail usage sample queue, drained once per tick.
-const USAGE_SAMPLE_CAPACITY: usize = 16 * 1024;
+/// Number of long-tail sample records retained per classify window.
+const USAGE_SAMPLE_CAPACITY: usize = 1_024;
 /// Interval between membership decisions.
 const CLASSIFY_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -66,7 +66,6 @@ pub(crate) struct ActiveKeyspaceMetrics {
     promotions: IntCounter,
     replacements: IntCounter,
     pub(crate) lane_task_migrations: IntCounter,
-    dropped_usage_samples: IntCounter,
 }
 
 impl ActiveKeyspaceMetrics {
@@ -81,17 +80,16 @@ impl ActiveKeyspaceMetrics {
                 .with_label_values(&labels),
             lane_task_migrations: YATP_POOL_FAIR_QUEUE_LANE_TASK_MIGRATIONS_COUNTER_VEC
                 .with_label_values(&labels),
-            dropped_usage_samples: YATP_POOL_FAIR_QUEUE_USAGE_SAMPLES_DROPPED_COUNTER_VEC
-                .with_label_values(&labels),
         }
     }
 }
 
 /// Decides which keyspaces own dedicated fair-queue groups.
 ///
-/// Routing and usage recording are lock-free: they read the current active
-/// set through an [`ArcSwap`] snapshot. Membership changes only in
-/// [`ActiveKeyspaceClassifier::tick_if_due`], at most once per
+/// Routing and active usage recording read the current active set through an
+/// [`ArcSwap`] snapshot. Tail samples use fixed slots with atomic writes;
+/// tick switches reservoirs before waiting for old sample writers. Membership
+/// changes only in [`ActiveKeyspaceClassifier::tick_if_due`], at most once per
 /// [`CLASSIFY_INTERVAL`]:
 ///
 /// * A long-tail keyspace whose sampled usage in the last window is at least `1
@@ -110,8 +108,8 @@ pub(crate) struct ActiveKeyspaceClassifier {
     lane_used_us: Box<[CachePadded<AtomicU64>]>,
     /// Current active set, replaced as a whole when membership changes.
     active: ArcSwap<ActiveSnapshot>,
-    /// Long-tail usage samples `(keyspace_id, quanta)` since the last tick.
-    usage_samples: ArrayQueue<(u32, u16)>,
+    /// Reservoir of long-tail usage samples since the last tick.
+    usage_samples: ArcSwap<UsageReservoir>,
     /// Origin of the coarse clock used to rate-limit ticks.
     clock_origin: Instant,
     /// Milliseconds after `clock_origin` when the last tick started.
@@ -159,6 +157,84 @@ struct TickState {
     /// Long-tail usage aggregated from samples, reused across ticks to avoid
     /// reallocating.
     tail_used_us: HashMap<u32, u64>,
+    /// Empty buffer swapped with the live reservoir at the next tick.
+    usage_samples: Arc<UsageReservoir>,
+}
+
+/// Approximately samples weighted records from one classify window.
+///
+/// Algorithm R selects records with probability
+/// `min(1, USAGE_SAMPLE_CAPACITY / seen_samples)`. Concurrent stores to the
+/// same slot can finish out of input order; this potential bias is accepted for
+/// approximate hotspot classification to keep sample writes lock-free.
+/// Records can represent different amounts of usage, so aggregation keeps their
+/// quanta and scales the sum by the inverse retention probability.
+struct UsageReservoir {
+    /// High 32 bits: keyspace id. Low 32 bits: nonzero quanta, capped at
+    /// u32::MAX (about 49.7 days). Zero denotes an empty slot.
+    samples: Box<[AtomicU64]>,
+    seen_samples: AtomicU64,
+}
+
+impl UsageReservoir {
+    fn new() -> Self {
+        Self {
+            samples: (0..USAGE_SAMPLE_CAPACITY)
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            seen_samples: AtomicU64::new(0),
+        }
+    }
+
+    /// Records one weighted sample.
+    fn record(&self, keyspace_id: u32, quanta: u64, rng: &mut impl Rng) {
+        let number = self.seen_samples.fetch_add(1, Ordering::Relaxed) + 1;
+        // This admits the new record with probability capacity / seen_samples
+        // and, when admitted, replaces a uniformly chosen retained record.
+        let index = if number <= USAGE_SAMPLE_CAPACITY as u64 {
+            number - 1
+        } else {
+            rng.gen_range(0..number)
+        };
+        if index < USAGE_SAMPLE_CAPACITY as u64 {
+            let quanta = quanta.min(u64::from(u32::MAX));
+            let sample = (u64::from(keyspace_id) << 32) | quanta;
+            self.samples[index as usize].store(sample, Ordering::Relaxed);
+        }
+    }
+
+    /// Waits for producers of a retired window before aggregating it.
+    /// New producers already use the other buffer, so they do not wait here.
+    fn aggregate_window(window: &mut Arc<Self>, used_us: &mut HashMap<u32, u64>) {
+        loop {
+            if let Some(window) = Arc::get_mut(window) {
+                window.aggregate_into(used_us);
+                return;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// Aggregates the window's estimated usage and reuses the empty buffer.
+    fn aggregate_into(&mut self, used_us: &mut HashMap<u32, u64>) {
+        used_us.clear();
+        let seen_samples = std::mem::take(self.seen_samples.get_mut());
+        let retained = seen_samples.min(USAGE_SAMPLE_CAPACITY as u64);
+        for slot in self.samples.iter_mut().take(retained as usize) {
+            let sample = std::mem::take(slot.get_mut());
+            let keyspace_id = (sample >> 32) as u32;
+            let quanta = u64::from(sample as u32);
+            *used_us.entry(keyspace_id).or_default() += quanta * USAGE_SAMPLE_QUANTUM_US;
+        }
+        if seen_samples > retained {
+            for used_us in used_us.values_mut() {
+                // Widen before multiplying so the estimate need not fit in
+                // u64 until after dividing by the retained sample count.
+                *used_us =
+                    (u128::from(*used_us) * u128::from(seen_samples) / u128::from(retained)) as u64;
+            }
+        }
+    }
 }
 
 impl ActiveKeyspaceClassifier {
@@ -179,13 +255,14 @@ impl ActiveKeyspaceClassifier {
                 .map(|_| CachePadded::new(AtomicU64::new(0)))
                 .collect(),
             active: ArcSwap::from_pointee(ActiveSnapshot::default()),
-            usage_samples: ArrayQueue::new(USAGE_SAMPLE_CAPACITY),
+            usage_samples: ArcSwap::from_pointee(UsageReservoir::new()),
             clock_origin,
             last_tick_ms: AtomicU64::new(0),
             tick_state: Mutex::new(TickState {
                 last_tick_at: clock_origin,
                 last_lane_used_us: vec![0; lane_count],
                 tail_used_us: HashMap::default(),
+                usage_samples: Arc::new(UsageReservoir::new()),
             }),
             metrics,
         }
@@ -206,8 +283,9 @@ impl ActiveKeyspaceClassifier {
     /// Active keyspaces are counted exactly. Long-tail usage is added to the
     /// keyspace's lane, and every whole [`USAGE_SAMPLE_QUANTUM_US`] crossed by
     /// the lane counter is attributed to the keyspace whose poll crossed it.
-    /// A keyspace is therefore sampled in proportion to its usage without
-    /// keeping a counter of its own.
+    /// Reservoir selection covers the whole window instead of only its start.
+    /// Quantum-crossing attribution and concurrent sample stores remain
+    /// order-dependent.
     pub(crate) fn record_usage(&self, keyspace_id: u32, used_us: u64) {
         if used_us == 0 {
             return;
@@ -221,10 +299,10 @@ impl ActiveKeyspaceClassifier {
         let quanta = (prev_used_us + used_us) / USAGE_SAMPLE_QUANTUM_US
             - prev_used_us / USAGE_SAMPLE_QUANTUM_US;
         if quanta > 0 {
-            let quanta = quanta.min(u16::MAX as u64) as u16;
-            if self.usage_samples.push((keyspace_id, quanta)).is_err() {
-                self.metrics.dropped_usage_samples.inc();
-            }
+            let mut rng = thread_rng();
+            self.usage_samples
+                .load()
+                .record(keyspace_id, quanta, &mut rng);
         }
     }
 
@@ -295,11 +373,11 @@ impl ActiveKeyspaceClassifier {
             total_used_us += used_us.saturating_sub(*last_used_us);
             *last_used_us = used_us;
         }
-        state.tail_used_us.clear();
-        while let Some((keyspace_id, quanta)) = self.usage_samples.pop() {
-            *state.tail_used_us.entry(keyspace_id).or_default() +=
-                u64::from(quanta) * USAGE_SAMPLE_QUANTUM_US;
-        }
+        // Every producer holds its window's ArcSwap guard through recording.
+        // Switch windows, then wait for those guards before reading the old
+        // window's count and samples. Both buffers keep their fixed slots.
+        state.usage_samples = self.usage_samples.swap(state.usage_samples.clone());
+        UsageReservoir::aggregate_window(&mut state.usage_samples, &mut state.tail_used_us);
 
         // Count at least one fully busy worker, so that a nearly idle pool
         // does not promote keyspaces whose usage is tiny in absolute terms.
@@ -409,7 +487,9 @@ fn plan_membership(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::{collections::HashSet, sync::mpsc};
+
+    use rand::{SeedableRng, rngs::StdRng};
 
     use super::*;
 
@@ -439,6 +519,17 @@ mod tests {
             .members
             .iter()
             .map(|member| member.keyspace_id)
+            .collect()
+    }
+
+    fn retained_samples(reservoir: &UsageReservoir) -> Vec<(u32, u64)> {
+        reservoir
+            .samples
+            .iter()
+            .filter_map(|slot| {
+                let sample = slot.load(Ordering::Relaxed);
+                (sample != 0).then_some(((sample >> 32) as u32, u64::from(sample as u32)))
+            })
             .collect()
     }
 
@@ -472,27 +563,117 @@ mod tests {
         for _ in 0..10 {
             classifier.record_usage(7, 100);
         }
-        assert_eq!(classifier.usage_samples.pop(), Some((7, 1)));
-        assert_eq!(classifier.usage_samples.pop(), None);
+        assert_eq!(
+            retained_samples(&classifier.usage_samples.load()),
+            vec![(7, 1)]
+        );
 
         // A long poll crosses several quanta at once.
         classifier.record_usage(7, 3_500);
-        assert_eq!(classifier.usage_samples.pop(), Some((7, 3)));
+        assert_eq!(
+            retained_samples(&classifier.usage_samples.load()),
+            vec![(7, 1), (7, 3)]
+        );
     }
 
     #[test]
-    fn test_tail_usage_samples_are_dropped_when_queue_is_full() {
-        let classifier = new_test_classifier(16);
-        let dropped_before = classifier.metrics.dropped_usage_samples.get();
-
-        for _ in 0..USAGE_SAMPLE_CAPACITY + 3 {
-            classifier.record_usage(7, USAGE_SAMPLE_QUANTUM_US);
+    fn test_usage_reservoir_scales_usage_and_reuses_packed_slots() {
+        let mut reservoir = UsageReservoir::new();
+        let mut rng = StdRng::seed_from_u64(1);
+        let sample_count = USAGE_SAMPLE_CAPACITY * 4;
+        for _ in 0..sample_count {
+            reservoir.record(7, 3, &mut rng);
         }
-        assert_eq!(classifier.usage_samples.len(), USAGE_SAMPLE_CAPACITY);
+        assert_eq!(retained_samples(&reservoir).len(), USAGE_SAMPLE_CAPACITY);
+        let mut used_us = HashMap::default();
+        reservoir.aggregate_into(&mut used_us);
         assert_eq!(
-            classifier.metrics.dropped_usage_samples.get() - dropped_before,
-            3
+            used_us,
+            HashMap::from([(7, sample_count as u64 * 3 * USAGE_SAMPLE_QUANTUM_US)])
         );
+        assert!(retained_samples(&reservoir).is_empty());
+
+        // Reusing the buffer resets its weights and scaling. Packed ids must
+        // retain all bits, and oversized weights must saturate without spilling.
+        let max_quanta = u64::from(u32::MAX);
+        reservoir.record(0, 1, &mut rng);
+        reservoir.record(u32::MAX, max_quanta, &mut rng);
+        reservoir.record(6, max_quanta + 1, &mut rng);
+        reservoir.aggregate_into(&mut used_us);
+        assert_eq!(
+            used_us,
+            HashMap::from([
+                (0, USAGE_SAMPLE_QUANTUM_US),
+                (u32::MAX, max_quanta * USAGE_SAMPLE_QUANTUM_US),
+                (6, max_quanta * USAGE_SAMPLE_QUANTUM_US),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_usage_reservoir_samples_early_and_late_records_uniformly() {
+        let reservoir = UsageReservoir::new();
+        let mut rng = StdRng::seed_from_u64(2);
+        let records_per_keyspace = USAGE_SAMPLE_CAPACITY * 8;
+        for keyspace_id in [1, 2] {
+            for _ in 0..records_per_keyspace {
+                reservoir.record(keyspace_id, 1, &mut rng);
+            }
+        }
+        let early_samples = retained_samples(&reservoir)
+            .iter()
+            .filter(|&&(keyspace_id, _)| keyspace_id == 1)
+            .count();
+        // Both halves of the input should occupy about half of the reservoir.
+        // Use a fixed seed and allow ample room for sampling variance.
+        assert!((448..=576).contains(&early_samples), "{}", early_samples);
+    }
+
+    #[test]
+    fn test_heavy_keyspace_arriving_after_reservoir_fills_is_promoted() {
+        let classifier = new_test_classifier(2);
+        for _ in 0..USAGE_SAMPLE_CAPACITY {
+            classifier.record_usage(1, USAGE_SAMPLE_QUANTUM_US);
+        }
+        // A 64-worker window overflows the reservoir. Scaling must let a
+        // keyspace arriving after the initial fill reach the promotion threshold.
+        for _ in 0..64_000 {
+            classifier.record_usage(2, USAGE_SAMPLE_QUANTUM_US);
+        }
+        assert_eq!(tick(&classifier, WINDOW), vec![(2, 0)]);
+        assert_eq!(classifier.route(1), KeyspaceGroupKey::Lane(0));
+        assert_eq!(classifier.route(2), KeyspaceGroupKey::Keyspace(2));
+    }
+
+    #[test]
+    fn test_usage_reservoir_window_switch_keeps_in_flight_writers() {
+        let live = Arc::new(ArcSwap::from_pointee(UsageReservoir::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (proceed_tx, proceed_rx) = mpsc::channel();
+        let producer = {
+            let live = live.clone();
+            std::thread::spawn(move || {
+                let window = live.load();
+                entered_tx.send(()).unwrap();
+                proceed_rx.recv().unwrap();
+                window.record(7, 1, &mut StdRng::seed_from_u64(1));
+            })
+        };
+
+        entered_rx.recv().unwrap();
+        let mut retired = live.swap(Arc::new(UsageReservoir::new()));
+        assert!(Arc::get_mut(&mut retired).is_none());
+        // New records proceed in the new window while the old writer pauses.
+        live.load().record(8, 2, &mut StdRng::seed_from_u64(2));
+        proceed_tx.send(()).unwrap();
+        producer.join().unwrap();
+
+        let mut used_us = HashMap::default();
+        UsageReservoir::aggregate_window(&mut retired, &mut used_us);
+        assert_eq!(used_us, HashMap::from([(7, USAGE_SAMPLE_QUANTUM_US)]));
+        retired = live.swap(retired);
+        UsageReservoir::aggregate_window(&mut retired, &mut used_us);
+        assert_eq!(used_us, HashMap::from([(8, 2 * USAGE_SAMPLE_QUANTUM_US)]));
     }
 
     #[test]

@@ -127,13 +127,6 @@ lazy_static! {
             &["name"]
         )
         .unwrap();
-    pub static ref YATP_POOL_FAIR_QUEUE_USAGE_SAMPLES_DROPPED_COUNTER_VEC: IntCounterVec =
-        register_int_counter_vec!(
-            "tikv_yatp_pool_fair_queue_usage_samples_dropped_total",
-            "Total number of long-tail keyspace usage samples dropped because the sample queue was full.",
-            &["name"]
-        )
-        .unwrap();
 }
 
 /// Creates cached Prometheus handles shared by read and write YATP pools.
