@@ -2244,6 +2244,67 @@ mod tests {
     }
 
     #[test]
+    fn test_region_peer_map_recovery_ignores_cross_keyspace_persist_order() {
+        for old_destroyed in [false, true] {
+            for new_destroyed in [false, true] {
+                for reverse in [false, true] {
+                    for merged in [false, true] {
+                        let dir = tempfile::tempdir().unwrap();
+                        let mut cfg = Config::new(16 * 1024 * 1024);
+                        cfg.disable_compaction = true;
+                        let engine = RfEngine::open(dir.path(), &cfg, None, None).unwrap();
+                        let mut batches = Vec::new();
+                        // A new peer incarnation may have different keyspace attribution.
+                        // Recovery must choose the higher peer ID, not the last WAL record.
+                        for (peer_id, keyspace_id, destroyed) in
+                            [(10, 42, old_destroyed), (20, 44, new_destroyed)]
+                        {
+                            let mut wb = WriteBatch::new();
+                            wb.append_raft_log(
+                                peer_id,
+                                100,
+                                keyspace_id,
+                                &new_raft_entry(EntryType::EntryNormal, 1, 1, b"data", 0),
+                            );
+                            if destroyed {
+                                wb.truncate_raft_log(peer_id, 100, keyspace_id, TRUNCATE_ALL_INDEX);
+                            }
+                            engine.apply(&wb);
+                            batches.push(wb);
+                        }
+                        if reverse {
+                            batches.reverse();
+                        }
+                        if merged {
+                            let mut combined = WriteBatch::new();
+                            for wb in batches {
+                                combined.merge_write_batch(wb);
+                            }
+                            engine.persist(combined).unwrap();
+                        } else {
+                            for wb in batches {
+                                engine.persist(wb).unwrap();
+                            }
+                        }
+                        let expected = if new_destroyed { None } else { Some(20) };
+                        assert_eq!(engine.get_region_peer_map().get(&100).copied(), expected);
+                        engine.stop_worker(false);
+                        drop(engine);
+
+                        let reopened = RfEngine::open(dir.path(), &cfg, None, None).unwrap();
+                        assert_eq!(
+                            reopened.get_region_peer_map().get(&100).copied(),
+                            expected,
+                            "old_destroyed={old_destroyed}, new_destroyed={new_destroyed}, reverse={reverse}, merged={merged}"
+                        );
+                        reopened.stop_worker(true);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_load_store_region_states() {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();

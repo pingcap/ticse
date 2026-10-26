@@ -280,6 +280,12 @@ pub enum StoreMsg {
         inspector: LatencyInspector,
     },
     Stop,
+    /// Exercises the committed-removal handler without a consensus fixture.
+    #[cfg(any(test, feature = "testexport"))]
+    DestroyPeerForTest {
+        region_id: u64,
+        callback: Box<dyn FnOnce() + Send>,
+    },
     #[cfg(any(test, feature = "testexport"))]
     QueryColdPeerStates {
         region_ids: Arc<HashSet<u64>>,
@@ -336,13 +342,20 @@ impl fmt::Debug for StoreMsg {
 pub struct PersistReady {
     pub(crate) region_id: u64,
     pub(crate) peer_id: u64,
+    pub(crate) keyspace_id: u32,
     pub(crate) ready_number: u64,
     pub(crate) _commit_idx: u64,
     pub(crate) raft_messages: Vec<RaftMessage>,
 }
 
-/// IOTask contains I/O tasks which need to be persisted to raft db.
-pub(crate) struct IoTask {
+/// One independently schedulable unit of Raft persistence work.
+pub(crate) struct PersistUnit {
+    /// `None` marks an ordering barrier that must retain its position relative
+    /// to all surrounding persistence work.
+    pub(crate) keyspace_id: Option<u32>,
+    /// The sole peer in an independently schedulable unit. Global barriers
+    /// may contain several peers and do not need a single-peer identity.
+    pub(crate) peer_id: Option<u64>,
     pub(crate) readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
@@ -351,7 +364,7 @@ pub(crate) struct IoTask {
 }
 
 pub(crate) enum IoWorkerTask {
-    IoTask(IoTask),
+    PersistUnits(Vec<PersistUnit>),
     UpdateConfig {
         max_batch_size: Option<usize>,
         min_write_duration: Option<Duration>,

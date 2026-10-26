@@ -253,10 +253,28 @@ bitflags! {
         const PREPARE_MERGE  = 0b0000_0100;
         const PRE_PROCESS    = 0b0000_1000;
         const ENCRYPTED      = 0b0001_0000;
+        /// Allows cross-peer persistence reordering; same-peer FIFO still applies.
+        const INDEPENDENT_PEER_PERSIST = 0b0010_0000;
     }
 }
 
 impl ProposalContext {
+    /// Whether raw entry context explicitly permits cross-peer persistence
+    /// reordering.
+    ///
+    /// Only the audited marker, optionally combined with encryption, is
+    /// accepted. Missing/malformed contexts, unknown bits, and control
+    /// flags remain barriers. Inspect raw bytes because `from_bytes`
+    /// intentionally discards unknown bits.
+    pub fn allows_independent_peer_persist(context: &[u8]) -> bool {
+        if context.len() != 1 {
+            return false;
+        }
+        let flags = context[0];
+        flags == Self::INDEPENDENT_PEER_PERSIST.bits()
+            || flags == (Self::INDEPENDENT_PEER_PERSIST | Self::ENCRYPTED).bits()
+    }
+
     /// Converts itself to a vector.
     pub fn to_vec(self) -> Vec<u8> {
         if self.is_empty() {
@@ -2423,6 +2441,7 @@ impl Peer {
             region_id: self.region_id,
             ready_number: ready.number(),
             peer_id: self.peer_id(),
+            keyspace_id: self.keyspace_id,
             _commit_idx: self.get_store().commit_index(),
             raft_messages: persist_messages,
         });
@@ -2680,6 +2699,15 @@ impl PreprocessRef<'_> {
         entry: &Entry,
     ) -> PreprocessResult {
         debug_assert!(entry.index > 0, "{} invalid entry: {:?}", self.tag(), entry);
+        // A committed Ready may produce metadata without appending any entries.
+        // Keep the veto monotonic, including when this entry was preprocessed
+        // already and the duplicate check below skips its semantic effects.
+        if ctx.cfg.io_worker_keyspace_fairness
+            && (entry.entry_type != eraftpb::EntryType::EntryNormal
+                || !ProposalContext::allows_independent_peer_persist(&entry.context))
+        {
+            *ctx.persist_barrier = true;
+        }
         if *self.preprocessed_index > 0 && entry.index <= *self.preprocessed_index {
             return PreprocessResult::Rejected {
                 reason: RejectedReason::Duplicated,
@@ -3127,6 +3155,9 @@ impl PreprocessRef<'_> {
             shard_meta.get_property(ENCRYPTION_META_KEY),
             &properties_helper,
         );
+        // A split writes the parent and its new children as one atomic Raft
+        // engine batch. Keep it as an ordering barrier for fair scheduling.
+        *ctx.persist_barrier = true;
         info!("{} preprocess_pending_splits, split: {:?}", tag, split);
         let new_metas = shard_meta.apply_split(&split, entry.index, RAFT_INIT_LOG_INDEX);
         let mut cs = shard_meta.to_change_set();
@@ -3357,6 +3388,9 @@ impl PreprocessRef<'_> {
         entry: &Entry,
         req: &RaftCmdRequest,
     ) {
+        // Commit-merge persists the target update and source tombstone
+        // atomically, potentially across keyspaces while metadata converges.
+        *ctx.persist_barrier = true;
         let commit_merge = req.get_admin_request().get_commit_merge();
         let source_region = commit_merge.get_source();
         let source_peer_id = get_peer_id_by_store_id(source_region, self.peer.store_id).unwrap();
@@ -4639,6 +4673,19 @@ impl Peer {
         let mut ctx = ProposalContext::empty();
         if req.has_custom_request() {
             let data = req.get_custom_request().get_data();
+            if !req.has_admin_request()
+                && req.get_requests().is_empty()
+                && req.get_unknown_fields().iter().next().is_none()
+                && req
+                    .get_custom_request()
+                    .get_unknown_fields()
+                    .iter()
+                    .next()
+                    .is_none()
+                && rlog::is_independent_peer_persist_log(data)
+            {
+                ctx.insert(ProposalContext::INDEPENDENT_PEER_PERSIST);
+            }
             if rlog::is_engine_meta_log(data)
                 || rlog::is_trigger_trim_over_bound(data)
                 || rlog::is_txn_file_ref(data)
@@ -5738,6 +5785,9 @@ pub struct PreprocessContext<'a> {
     pub raft: &'a rfengine::RfEngine,
     pub raft_wb: &'a mut rfengine::WriteBatch,
     pub remove_dependents: &'a mut Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
+    /// Whether this preprocessing batch contains cross-peer state that must be
+    /// persisted without reordering or splitting.
+    pub persist_barrier: &'a mut bool,
     pub apply_msgs: &'a mut ApplyMsgs,
     pub cfg: &'a Config,
     pub destroying: &'a mut std::collections::HashSet<u64>,
@@ -5751,6 +5801,7 @@ impl<'a> PreprocessContext<'a> {
             raft: &raft_ctx.global.engines.raft,
             raft_wb: &mut raft_ctx.raft_wb,
             remove_dependents: &mut raft_ctx.remove_dependents,
+            persist_barrier: &mut raft_ctx.persist_barrier,
             apply_msgs: &mut raft_ctx.apply_msgs,
             cfg: &raft_ctx.cfg,
             destroying: &mut raft_ctx.global.destroying,
@@ -5782,6 +5833,7 @@ impl<'a> PreprocessContext<'a> {
     // Remove dependent will be done after preprocess is persisted.
     // See https://github.com/tidbcloud/cloud-storage-engine/issues/1540.
     pub fn add_remove_dependent(&mut self, parent_id: u64, dependent_id: u64) {
+        *self.persist_barrier = true;
         self.remove_dependents.push((parent_id, dependent_id));
     }
 
@@ -5862,6 +5914,103 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn test_independent_peer_persist_context_rejects_missing_and_control_flags() {
+        // Check all flag combinations, including future/unknown bits. Encryption
+        // is the only additional flag allowed alongside the explicit marker.
+        for flags in 0..=u8::MAX {
+            let expected = flags == 0x20 || flags == 0x30;
+            assert_eq!(
+                ProposalContext::allows_independent_peer_persist(&[flags]),
+                expected,
+                "flags={flags:#04x}"
+            );
+        }
+        for malformed in [vec![], vec![0x20, 0], vec![0x30, 0, 0]] {
+            assert!(!ProposalContext::allows_independent_peer_persist(
+                &malformed
+            ));
+        }
+    }
+
+    #[test]
+    fn test_pre_propose_marks_audited_logs_independently_of_local_fairness() {
+        use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
+
+        use crate::store::tests::{new_test_engines, new_test_peer_fsm, new_test_raft_ctx};
+
+        set_properties(Some(GroupProperties::default()));
+        let (engines, _tmp_dir) = new_test_engines();
+        let mut fsm = new_test_peer_fsm(engines.clone(), &initial_region(1, 1, 1)).unwrap();
+        let mut raft_ctx = new_test_raft_ctx(engines, None);
+
+        let mut builder = CustomBuilder::new();
+        builder.set_type(CustomRaftLogType::Prewrite);
+        builder.append_lock(b"key", b"value");
+        let mut write = RaftCmdRequest::default();
+        write.set_custom_request(builder.build());
+
+        let mut builder = CustomBuilder::new();
+        builder.set_change_set(&kvenginepb::ChangeSet::default());
+        let mut metadata = RaftCmdRequest::default();
+        metadata.set_custom_request(builder.build());
+
+        let mut unknown = write.clone();
+        unknown.mut_custom_request().mut_data()[0] = 17;
+        let mut mixed_admin = write.clone();
+        mixed_admin
+            .mut_admin_request()
+            .set_cmd_type(AdminCmdType::CompactLog);
+        let mut mixed_request = write.clone();
+        mixed_request.mut_requests().push(Default::default());
+        let mut unknown_field = write.clone();
+        unknown_field.mut_unknown_fields().add_varint(1000, 1);
+        let mut unknown_custom_field = write.clone();
+        unknown_custom_field
+            .mut_custom_request()
+            .mut_unknown_fields()
+            .add_varint(1000, 1);
+
+        for fairness in [false, true] {
+            raft_ctx.cfg.io_worker_keyspace_fairness = fairness;
+            for encrypted in [false, true] {
+                fsm.peer.encryption_state = if encrypted {
+                    EncryptionState::Ready(EncryptionKey::new(
+                        vec![],
+                        vec![0; 32],
+                        cloud_encryption::KEY_TYPE_AES_256_CTR,
+                    ))
+                } else {
+                    EncryptionState::Disabled
+                };
+                for (mut req, allowed) in [
+                    (write.clone(), true),
+                    (metadata.clone(), false),
+                    (unknown.clone(), false),
+                    (mixed_admin.clone(), false),
+                    (mixed_request.clone(), false),
+                    (unknown_field.clone(), false),
+                    (unknown_custom_field.clone(), false),
+                ] {
+                    let context = fsm.peer.pre_propose(&mut raft_ctx, &mut req).unwrap();
+                    assert_eq!(
+                        context.contains(ProposalContext::INDEPENDENT_PEER_PERSIST),
+                        allowed,
+                        "fairness={fairness}, encrypted={encrypted}, req={req:?}"
+                    );
+                    assert_eq!(
+                        ProposalContext::allows_independent_peer_persist(&context.to_vec()),
+                        allowed
+                    );
+                    if allowed {
+                        assert_eq!(context.contains(ProposalContext::ENCRYPTED), encrypted);
+                    }
+                }
+            }
+        }
+        mark_shutdown();
+    }
+
     fn region_with_range(start: &[u8], end: &[u8]) -> Region {
         let mut region = Region::default();
         region.set_start_key(start.to_vec());
@@ -5916,6 +6065,7 @@ mod tests {
         let (engines, _tmp_dir) = crate::store::tests::new_test_engines();
         let mut raft_wb = rfengine::WriteBatch::new();
         let mut remove_dependents = vec![];
+        let mut persist_barrier = false;
         let mut apply_msgs = ApplyMsgs::default();
         let cfg = Config::default();
         let mut destroying = HashSet::default();
@@ -5926,6 +6076,7 @@ mod tests {
             raft: &engines.raft,
             raft_wb: &mut raft_wb,
             remove_dependents: &mut remove_dependents,
+            persist_barrier: &mut persist_barrier,
             apply_msgs: &mut apply_msgs,
             cfg: &cfg,
             destroying: &mut destroying,

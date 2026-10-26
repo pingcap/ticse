@@ -1806,6 +1806,7 @@ impl MergedEngine {
         // Prepare context.
         let mut raft_wb = rfengine::WriteBatch::new();
         let mut remove_dependents = Vec::new();
+        let mut persist_barrier = false;
         let mut apply_msgs = ApplyMsgs::default();
         let raft_cfg = rfstore::store::Config::default();
         let mut destroying = StdHashSet::default();
@@ -1816,6 +1817,7 @@ impl MergedEngine {
             raft: &raft_engine,
             raft_wb: &mut raft_wb,
             remove_dependents: &mut remove_dependents,
+            persist_barrier: &mut persist_barrier,
             apply_msgs: &mut apply_msgs,
             cfg: &raft_cfg,
             destroying: &mut destroying,
