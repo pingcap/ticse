@@ -297,7 +297,8 @@ based on size or policy.
 ### Request Flow Summary
 
 1. Hyper receives `/coprocessor` request.
-2. Body is read into memory (bytes).
+2. Body bytes reserve shared memory before reading and retain that reservation
+   through their last slice.
 3. Request is decoded into three parts:
    - coprocessor request protobuf.
    - in-memory table data.
@@ -309,9 +310,8 @@ based on size or policy.
 8. Optional IA prefetch for DAG requests.
 9. The coprocessor is executed via `parse_request_and_handle_remote_cop`.
 10. Metrics and logs are emitted.
-11. Response is serialized and returned. Its backing bytes retain the global
-    and keyspace permits until the transport releases them; dropping a response
-    also releases admission. The bounded final chunk is copied so it cannot
+11. Response backing bytes retain global and keyspace permits through the
+    transport's last shared view. The bounded final chunk is copied so it cannot
     retain the complete response allocation.
 
 ### Why this design
@@ -355,10 +355,9 @@ cancellation destroys its owners: txn-file loads and IA-meta reads/writes use
 caller-owned async DFS futures and is cancellable, as are scan and encoding.
 Cancellation is checked at poll boundaries, after preparation drains (including
 errors), and before publishing a success. The task
-owns the tracker through encoding, transfers the permit to successful response
-backing bytes, and owns snapshot accounting until
-scan ends. The processing gauge counts started tasks until they finish, even
-after an HTTP disconnect. Queue wait and preparation consume the original deadline.
+owns the tracker through encoding and snapshot accounting until scan ends;
+successful responses take over the permits. The processing gauge counts tasks
+until they finish, even after an HTTP disconnect. Queue wait and preparation consume the original deadline.
 Preparation and scan reach cooperative checkpoints, but individual synchronous operations,
 including protobuf encoding and local file reads, cannot be preempted.
 Pool saturation returns HTTP 503. Both modes create the deadline before waiting
@@ -778,7 +777,7 @@ and store them in DFS for later commit.
 ### Key flow
 
 1. Client sends `/txn_chunk` POST with keyspace id.
-2. Worker acquires per-keyspace permit.
+2. Worker acquires global and per-keyspace transaction-chunk permits.
 3. Worker resolves the keyspace encryption state through PD and DFS, falling
    back to shard metadata when PD has no encryption-meta file id.
 4. Worker decrypts the selected encryption key (if any).
@@ -791,6 +790,9 @@ and store them in DFS for later commit.
 
 - Prevent a single keyspace from exhausting CPU and memory.
 - Protect DFS from overload due to large uploads.
+- Transaction chunks use an independent limiter sized by the existing
+  `coprocessor-limiter` concurrency factors. Slow cop responses cannot consume
+  write admission; mixed workloads can occupy both APIs' separate allowances.
 
 ### Encryption key handling
 

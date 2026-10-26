@@ -19,6 +19,7 @@ use crate::{
     encryption,
     error::Result,
     server::Context,
+    worker_limiter::WorkerLimiter,
 };
 pub(crate) const TARGET_BLOCK_SIZE_DEF: usize = 65536; // 64KB
 
@@ -77,7 +78,12 @@ pub(crate) async fn handle_txn_chunk(
         ));
     }
 
-    let Some(_keyspace_permit) = ctx.coprocessor_limiter.acquire_permit(keyspace_id).await else {
+    let Some(_permit) = ctx
+        .txn_chunk_handler
+        .limiter
+        .acquire_permit(keyspace_id)
+        .await
+    else {
         return Ok(make_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "wait permit queue full",
@@ -215,11 +221,15 @@ pub(crate) struct KeyspaceInfo {
 
 pub(crate) struct TxnChunkHandler {
     target_block_size: usize,
+    limiter: WorkerLimiter,
 }
 
 impl TxnChunkHandler {
-    pub(crate) fn new(target_block_size: usize) -> Self {
-        Self { target_block_size }
+    pub(crate) fn new(target_block_size: usize, limiter: WorkerLimiter) -> Self {
+        Self {
+            target_block_size,
+            limiter,
+        }
     }
 
     async fn acquire_keyspace_info(

@@ -65,7 +65,7 @@ use tikv_util::{
     defer, error,
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
     http_response, info,
-    memory::{MemoryLimiter, MemoryLimiterGuard},
+    memory::MemoryLimiter,
     metrics::{dump, dump_to},
     time::Instant,
     warn,
@@ -509,12 +509,13 @@ fn memory_pressure_response() -> hyper::Response<hyper::Body> {
     )
 }
 
-struct CoprocessorBody {
+/// Retains admission until the last byte view drops, releasing data first.
+struct GuardedBytes<G> {
     data: Bytes,
-    _memory_guard: MemoryLimiterGuard,
+    _guard: G,
 }
 
-impl AsRef<[u8]> for CoprocessorBody {
+impl<G> AsRef<[u8]> for GuardedBytes<G> {
     fn as_ref(&self) -> &[u8] {
         &self.data
     }
@@ -543,9 +544,9 @@ async fn read_coprocessor_body(
                 .inc();
             crate::common::make_response(StatusCode::SERVICE_UNAVAILABLE, "body read timeout")
         })??;
-    Ok(Bytes::from_owner(CoprocessorBody {
+    Ok(Bytes::from_owner(GuardedBytes {
         data,
-        _memory_guard: memory_guard,
+        _guard: memory_guard,
     }))
 }
 
@@ -711,48 +712,35 @@ async fn handle_load_data_sleep(ctx: Arc<Context>) -> hyper::Result<hyper::Respo
 const DEFAULT_COP_TIMEOUT: Duration = Duration::from_secs(60);
 const COP_RESPONSE_CHUNK_SIZE: usize = 1024 * 1024;
 
-/// Keeps both concurrency permits alive while the transport retains response
-/// data.
-struct CoprocessorResponseBody {
-    data: Bytes,
-    _permit: Permit,
-}
-
-impl AsRef<[u8]> for CoprocessorResponseBody {
-    fn as_ref(&self) -> &[u8] {
-        &self.data
-    }
-}
-
 fn make_coprocessor_response(data: Bytes, permit: Permit) -> Response<Body> {
     let content_length = data.len();
     // Hyper can retain yielded chunks after dropping the stream. Attach the
     // permit to their backing allocation, including the small-body fast path.
-    let data = if data.is_empty() {
+    let mut data = if data.is_empty() {
         drop(permit);
         data
     } else {
-        Bytes::from_owner(CoprocessorResponseBody {
+        Bytes::from_owner(GuardedBytes {
             data,
-            _permit: permit,
+            _guard: permit,
         })
     };
     let body = if content_length <= COP_RESPONSE_CHUNK_SIZE {
         Body::from(data)
     } else {
-        Body::wrap_stream(futures::stream::unfold(data, |mut remaining| async move {
-            if remaining.is_empty() {
+        Body::wrap_stream(futures::stream::iter(std::iter::from_fn(move || {
+            if data.is_empty() {
                 return None;
             }
-            let chunk = if remaining.len() <= COP_RESPONSE_CHUNK_SIZE {
-                let chunk = Bytes::copy_from_slice(&remaining);
-                remaining = Bytes::new();
+            let chunk = if data.len() <= COP_RESPONSE_CHUNK_SIZE {
+                let chunk = Bytes::copy_from_slice(&data);
+                data = Bytes::new();
                 chunk
             } else {
-                remaining.split_to(COP_RESPONSE_CHUNK_SIZE)
+                data.split_to(COP_RESPONSE_CHUNK_SIZE)
             };
-            Some((Ok::<_, Infallible>(chunk), remaining))
-        }))
+            Some(Ok::<_, Infallible>(chunk))
+        })))
     };
     Response::builder()
         .status(StatusCode::OK)

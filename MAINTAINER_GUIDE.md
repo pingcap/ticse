@@ -803,9 +803,7 @@ Cross-cutting controls:
 
 - Handles coprocessor requests via HTTP and optional gRPC delegate.
 - Uses its own runtime and caching to avoid interfering with CSE nodes.
-- Enforces concurrency and memory limits before heavy processing. HTTP response
-  backing bytes retain concurrency permits through transport release, bounding
-  completed results queued behind slow receivers.
+- Enforces concurrency and memory limits before heavy processing.
 
 Design rationale:
 - Coprocessor workloads are compute heavy and bursty.

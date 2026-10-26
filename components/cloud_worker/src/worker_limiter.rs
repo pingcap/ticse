@@ -143,6 +143,7 @@ impl WriteSstLimiterConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkerType {
     Coprocessor,
+    TxnChunk,
     Compaction,
     WriteSst,
 }
@@ -152,6 +153,7 @@ impl WorkerType {
     pub fn as_str(&self) -> &'static str {
         match self {
             WorkerType::Coprocessor => "coprocessor",
+            WorkerType::TxnChunk => "txn_chunk",
             WorkerType::Compaction => "compaction",
             WorkerType::WriteSst => "write_sst",
         }
