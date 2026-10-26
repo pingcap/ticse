@@ -524,30 +524,43 @@ impl AsRef<[u8]> for CoprocessorBody {
 async fn read_coprocessor_body(
     body: Body,
     limiter: &MemoryLimiter,
+    ia_ctx: &IaCtx,
     timeout: Duration,
 ) -> Result<Bytes, Response<Body>> {
     let length = body.size_hint().exact().ok_or_else(|| {
         crate::common::make_response(StatusCode::LENGTH_REQUIRED, "body length required")
     })?;
-    let memory_guard = limiter.acquire(length).map_err(|_| {
-        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
-        crate::common::make_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "worker memory budget exhausted by request body",
-        )
-    })?;
-    let data = tokio::time::timeout(timeout, collect_coprocessor_body(body, length))
-        .await
-        .map_err(|_| {
-            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
-                .body_read_timeout
-                .inc();
-            crate::common::make_response(StatusCode::SERVICE_UNAVAILABLE, "body read timeout")
-        })??;
-    Ok(Bytes::from_owner(CoprocessorBody {
-        data,
-        _memory_guard: memory_guard,
-    }))
+    let receive = async {
+        let mut admission = limiter.acquire(length);
+        if let (Err(exceeded), IaCtx::Enabled(manager, _)) = (&admission, ia_ctx) {
+            if length <= limiter.capacity() {
+                // Idle IA cache may occupy the shared budget. Reclaim once,
+                // as snapshot admission does; pinned readers remain charged.
+                if let Err(err) = manager.reclaim_memory(*exceeded).await {
+                    warn!("reclaim IA memory for request body failed"; "err" => ?err);
+                }
+                admission = limiter.acquire(length);
+            }
+        }
+        let memory_guard = admission.map_err(|_| {
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
+            crate::common::make_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "worker memory budget exhausted by request body",
+            )
+        })?;
+        let data = collect_coprocessor_body(body, length).await?;
+        Ok(Bytes::from_owner(CoprocessorBody {
+            data,
+            _memory_guard: memory_guard,
+        }))
+    };
+    tokio::time::timeout(timeout, receive).await.map_err(|_| {
+        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
+            .body_read_timeout
+            .inc();
+        crate::common::make_response(StatusCode::SERVICE_UNAVAILABLE, "body read timeout")
+    })?
 }
 
 async fn collect_coprocessor_body(mut body: Body, length: u64) -> Result<Bytes, Response<Body>> {
@@ -612,6 +625,7 @@ async fn handle_coprocessor(
     let body = match read_coprocessor_body(
         body,
         &ctx.memory_limiter,
+        &ctx.ia_ctx,
         ctx.config.cop_request_body_timeout.0,
     )
     .await
@@ -1425,6 +1439,83 @@ mod tests {
     use tipb::{ExecType, Executor, TopN};
 
     use super::*;
+
+    #[test]
+    fn test_coprocessor_body_reclaims_cache_but_preserves_reader_charges() {
+        use kvengine::{
+            dfs::{FileType, InMemFs, Options},
+            ia::{types::FileSegmentIdent, util::IaConfig},
+        };
+        use tikv_util::config::ReadableSize;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let timeout = Duration::from_secs(5);
+        for pinned in [false, true] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let config = Config {
+                addr: "127.0.0.1:0".into(),
+                data_dir: dir.path().to_str().unwrap().into(),
+                ia_segment_store: crate::IaSegmentStore::Memory,
+                ia: IaConfig {
+                    mem_cap: ReadableSize(8).into(),
+                    memory_main_queue_cap: ReadableSize(8).into(),
+                    segment_size: 8,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let fs = Arc::new(InMemFs::new());
+            let limiter = MemoryLimiter::new(32, None);
+            let ia_ctx =
+                crate::create_ia_ctx(&config, fs.clone(), runtime.handle(), &limiter).unwrap();
+            let IaCtx::Enabled(manager, _) = &ia_ctx else {
+                panic!("expected memory store");
+            };
+            runtime.block_on(async {
+                fs.create(1, Bytes::from_static(b"12345678"), Options::default())
+                    .await
+                    .unwrap();
+                let reader = manager
+                    .get_segment_handle(
+                        FileSegmentIdent::new(1, 0, 8),
+                        FileType::Sst,
+                        None,
+                        true,
+                        true,
+                    )
+                    .await
+                    .unwrap();
+                manager.flush_tasks(timeout).await.unwrap();
+                let reader = if pinned {
+                    Some(reader)
+                } else {
+                    drop(reader);
+                    None
+                };
+                assert_eq!(limiter.used(), 8);
+
+                // The body needs four bytes beyond the idle headroom. Cache
+                // backing is reclaimable only when no reader still holds it.
+                let result =
+                    read_coprocessor_body(Body::from(vec![0; 28]), &limiter, &ia_ctx, timeout)
+                        .await;
+                if pinned {
+                    assert_eq!(
+                        result.unwrap_err().status(),
+                        StatusCode::SERVICE_UNAVAILABLE
+                    );
+                    assert_eq!(limiter.used(), 8);
+                } else {
+                    let body = result.unwrap();
+                    assert_eq!(body.len(), 28);
+                    assert_eq!(limiter.used(), 28);
+                    drop(body);
+                }
+                drop(reader);
+                assert_eq!(limiter.used(), 0);
+            });
+        }
+    }
 
     #[tokio::test]
     async fn test_coprocessor_response_chunks_preserve_content_and_detach_tail() {

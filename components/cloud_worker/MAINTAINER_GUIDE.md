@@ -298,7 +298,8 @@ based on size or policy.
 
 1. Hyper receives `/coprocessor` request.
 2. Body bytes reserve shared memory before reading and retain that reservation
-   through their last slice.
+   through their last slice. Admission reclaims idle IA cache once before rejecting;
+   reclamation and reception share the body timeout.
 3. Request is decoded into three parts:
    - coprocessor request protobuf.
    - in-memory table data.

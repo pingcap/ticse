@@ -1104,7 +1104,8 @@ pub struct Config {
     /// remaining budget.
     pub memory_upper_threshold: AbsoluteOrPercentSize,
 
-    /// Absolute time limit for receiving one HTTP coprocessor body.
+    /// Absolute time limit for admitting and receiving one HTTP coprocessor
+    /// body.
     pub cop_request_body_timeout: ReadableDuration,
 
     /// Hard upper bound on heap-resident SST `Bytes` flowing through the
