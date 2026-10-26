@@ -119,8 +119,8 @@ Metadata invariants.
 - Change sets for a shard must be applied in sequence order.
 
 Safety invariants.
-- A snapshot cannot be applied while dependents exist.
-- A peer cannot be destroyed while dependents exist.
+- A snapshot cannot be applied while another region depends on the peer.
+- A peer cannot be destroyed while another region depends on it.
 - A split or merge proposal is rejected if metadata is known to be stale.
 - Local reads require the leader lease to be valid.
 - A peer re-syncs max ts from PD when it becomes leader and after commit merge.
@@ -298,8 +298,27 @@ Apply batching.
 - `ApplyFuture` uses explicit yielding to avoid a single region monopolizing apply threads.
 
 IO batching.
-- `IoWorker` merges multiple write batches into one persist call.
+- `IoWorker` merges multiple persistence units into one persist call.
 - This reduces fsync frequency and write amplification.
+- With `io_worker_keyspace_fairness`, `persist_states` splits ordinary work
+  into per-peer `PersistUnit`s. For throughput fairness, the IO worker selects
+  the keyspace with the smallest accumulated scheduling charge, then charges
+  the full estimated encoded byte size, subject to a 4 KiB minimum. Rejoining
+  keyspaces have at most 1 MiB of scheduling credit; both values are fixed
+  internal policy constants.
+- FIFO order is retained within each keyspace and for a peer whose keyspace
+  changes. The IO consumer tracks ownership only for pending peer units and
+  turns a changed attribution into a global barrier while older units remain.
+  Selection retires this tracking; the selected batch finishes before more
+  input is received, so drained peers need no ownership history.
+- The physical batch-size target bounds already-selected work; the final
+  indivisible unit may exceed that target.
+- Split, commit-merge, dependent-removal, and unknown-keyspace work remain
+  barriers. Work before a barrier drains first, and no work after it can pass.
+- Pending lookahead counts expanded units, not just channel envelopes. Stop
+  draining an envelope snapshot when the pending threshold has been reached.
+- See the [Raft IO fairness contract](../../doc/features/raft-io-keyspace-fairness.md)
+  for scheduling guarantees and metrics.
 
 Backpressure points.
 - Peer and store channels are bounded by `channel_capacity` or worker specific limits.
@@ -487,11 +506,16 @@ Persistence is split between the raft loop and the IO worker.
 
 In raft thread persistence.
 - `RaftContext` collects `raft_wb` and `persist_readies` per batch.
-- `persist_states` applies the write batch to rfengine and sends an `IoTask`.
-- `IoTask` contains persisted readies and merged write batches.
+- `persist_states` applies the write batch to rfengine and sends one or more
+  `PersistUnit`s. A unit owns the write batch fragment, persisted readies,
+  trackers, and post-persist dependency work.
+- Cross-peer atomic state changes remain one barrier unit.
 
 IO worker flow.
-- `IoWorker` receives `IoTask` and merges write batches.
+- `IoWorker` receives persistence units and merges selected write batches.
+- The default path is FIFO. The optional keyspace-fair path uses byte-based
+  accumulated scheduling charges; idle keyspaces rejoin with bounded credit
+  while oversized units retain their full debt.
 - It persists a combined batch via `rfengine::RfEngine::persist`.
 - It sends raft messages after persistence to avoid sending unpersisted logs.
 - It returns `PeerMsg::Persisted` to the raft worker for each ready.
@@ -933,8 +957,16 @@ They are tracked in rfengine and surfaced to rfstore.
 Dependency mechanics.
 - A child region depends on its parent until initial flush or snapshot.
 - rfengine stores dependent relationships between region ids.
-- `remove_dependent` is called after preprocess is persisted.
-- When dependents drop to zero, `StoreMsg::DependentsEmpty` is emitted.
+- Dependency releases from preprocessing, snapshot replacement, and destruction
+  run only after the corresponding state is persisted. These transitions remain
+  ordering barriers, so parent cleanup cannot overtake child recovery metadata.
+- A delayed destroy retains its parent dependency until its own tombstone is
+  prepared and persisted. A self-dependency does not block that destruction
+  and is cleared after the tombstone persists, even when current metadata no
+  longer records a parent.
+- When dependents drop to zero or only the parent itself remains,
+  `StoreMsg::DependentsEmpty` wakes delayed destruction, which rechecks the
+  dependent set before preparing a tombstone.
 - The long-check tick only garbage-collects versioned region/raft state after
   the current shard has completed initial flush and the dependent set is
   strictly empty. It writes tombstones for at most 4096 distinct old versions
