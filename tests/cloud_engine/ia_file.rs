@@ -66,6 +66,7 @@ fn make_file_meta(file_type: FileType) -> FileMeta {
 #[case::memory(IaCapacity::MemoryCap(3000.into()), 300, 2700)]
 #[case::big_cap(IaCapacity::MemoryAndDiskCap(1000.into(), vec![PathBuf::from("ia")], 10000.into()), 1000, 10000)]
 #[case::small_cap(IaCapacity::MemoryAndDiskCap(256.into(), vec![PathBuf::from("ia")], 1024.into()), 256, 1024)]
+#[case::disk_only(IaCapacity::MemoryAndDiskCap(0.into(), vec![PathBuf::from("ia")], 1024.into()), 0, 1024)]
 fn test_read(#[case] mut ia_cap: IaCapacity, #[case] small_cap: i64, #[case] main_cap: i64) {
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();

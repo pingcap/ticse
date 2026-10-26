@@ -11,6 +11,7 @@ error_code = { workspace = true }
 futures-io = { workspace = true }
 kvproto = { workspace = true }
 lazy_static = { workspace = true }
+libc = { workspace = true }
 openssl = { workspace = true }
 prometheus = { workspace = true }
 protobuf = { workspace = true }
@@ -21,3 +22,4 @@ workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
 fail = { workspace = true }
+tempfile = { workspace = true }

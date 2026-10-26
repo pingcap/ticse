@@ -325,6 +325,7 @@ impl PackedBackupReader {
             ia_ctx: IaCtx::disabled(&Default::default()),
             prepare_type: PrepareType::SstOnly,
             read_columnar: false,
+            prepare_on_caller: false,
             meta_file_cache: new_meta_file_cache(0),
             columnar_meta_cache: ColumnarMetaCache::default(),
             encryption_key_manager: self.encryption_key_manager.clone(),

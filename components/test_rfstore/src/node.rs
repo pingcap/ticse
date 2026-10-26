@@ -11,7 +11,7 @@ use collections::HashSet;
 use concurrency_manager::ConcurrencyManager;
 use health_controller::HealthController;
 use kvproto::{raft_cmdpb::*, raft_serverpb::RaftMessage};
-use raftstore::coprocessor::CoprocessorHost;
+use raftstore::{coprocessor::CoprocessorHost, store::TxnExt};
 use resource_control::{ResourceController, TransferLeaderLimiter};
 use resource_metering::CollectorRegHandle;
 use rfstore::{
@@ -102,6 +102,11 @@ impl NodeCluster {
     pub fn get_concurrency_manager(&self, node_id: u64) -> ConcurrencyManager {
         self.concurrency_managers.get(&node_id).unwrap().clone()
     }
+
+    /// Get the `TxnExt` of the region's peer on the node.
+    pub fn get_txn_ext(&self, node_id: u64, region_id: u64) -> Option<Arc<TxnExt>> {
+        self.local_readers.get(&node_id)?.get_txn_ext(region_id)
+    }
 }
 
 impl Simulator for NodeCluster {
@@ -174,7 +179,6 @@ impl Simulator for NodeCluster {
 
         node.start(
             engines,
-            Box::new(simulate_trans.clone()),
             Box::new(simulate_trans.clone()),
             pd_worker,
             txn_file_lock_resolve_scheduler,

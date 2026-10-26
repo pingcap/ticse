@@ -22,6 +22,7 @@ use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, EncryptionMethod, EncryptionState, MasterKey,
     encryption_state_from_meta_bytes,
 };
+use futures::{Future, StreamExt, future::poll_fn, stream::FuturesUnordered};
 use kvenginepb::{self as pb, TxnFileRef};
 use quick_cache::sync::Cache;
 use rand::Rng;
@@ -606,6 +607,7 @@ impl Shard {
                                 fm.file_type,
                                 Some(ctx.dfs.deref()),
                                 charge_ia_remote_read,
+                                false,
                             )
                             .await?;
                         Some(handle.into_inner())
@@ -634,10 +636,11 @@ impl Shard {
             }
             ids.retain(|id, _| !added_files.contains(id));
         }
+        let mut tasks = FuturesUnordered::new();
         let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut task_count = 0;
         let runtime = ctx.dfs.get_runtime();
         let opts = dfs::Options::default().with_shard(cs.shard_id, cs.shard_ver);
-        let mut msg_count = 0;
         for (&id, fm) in &ids {
             if fm.is_schema_file() {
                 if let Some(schema_files) = ctx.schema_files.as_ref() {
@@ -651,9 +654,7 @@ impl Shard {
                 continue;
             }
             let fs = ctx.dfs.clone();
-            let tx = result_tx.clone();
             let fm = fm.clone();
-            let tag = tag.to_string();
             let ia_ctx = if fm.can_use_ia() || fm.is_l0_sst_with_size() {
                 ctx.ia_ctx.clone()
             } else {
@@ -662,8 +663,8 @@ impl Shard {
             let meta_file_cache = ctx.meta_file_cache.clone();
             let strict_file_memory_quota = ctx.strict_file_memory_quota.clone();
             let strict_file_memory_quota_wait_timeout = ctx.strict_file_memory_quota_wait_timeout;
-            runtime.spawn(async move {
-                let res = Self::prepare_file(
+            let task = async move {
+                Self::prepare_file(
                     id,
                     &fm,
                     fs.as_ref(),
@@ -674,16 +675,45 @@ impl Shard {
                     strict_file_memory_quota_wait_timeout,
                     charge_ia_remote_read,
                 )
-                .await;
-                if let Err(err) = tx.send(res.map(|file| (id, fm, file))) {
-                    error!("failed to send result"; "tag" => tag, "file_id" => id, "err" => %err);
-                }
-            });
-            msg_count += 1;
+                .await
+                .map(|file| (id, fm, file))
+            };
+            if ctx.prepare_on_caller {
+                let runtime = runtime.handle().clone();
+                tasks.push(async move {
+                    fail::fail_point!("remote_snapshot_prepare_on_caller");
+                    let mut task = std::pin::pin!(task);
+                    poll_fn(|cx| {
+                        // Enter only for this poll. IO uses its own reactor,
+                        // while parsing and cache work stay on the caller.
+                        let _enter = runtime.enter();
+                        task.as_mut().poll(cx)
+                    })
+                    .await
+                });
+            } else {
+                // Preserve eager spawning and channel completion for worker
+                // fairness OFF, gRPC delegates and tooling.
+                let tx = result_tx.clone();
+                let tag = tag.to_string();
+                runtime.spawn(async move {
+                    if let Err(err) = tx.send(task.await) {
+                        error!("failed to send result"; "tag" => tag, "file_id" => id, "err" => %err);
+                    }
+                });
+            }
+            task_count += 1;
         }
         let mut errors: Vec<Error> = vec![];
-        for _ in 0..msg_count {
-            match result_rx.recv().await.unwrap() {
+        for _ in 0..task_count {
+            let result = if ctx.prepare_on_caller {
+                let result = tasks.next().await.unwrap();
+                tikv_util::cooperative_checkpoint().await;
+                result
+            } else {
+                result_rx.recv().await.unwrap()
+            };
+            match result {
                 Ok((id, fm, file)) => {
                     cs.add_file(
                         id,
@@ -705,7 +735,7 @@ impl Shard {
                     }
                 }
                 Err(err) => {
-                    error!("prefetch failed {:?}", &err);
+                    error!("{} prefetch failed {:?}", tag, &err);
                     errors.push(err);
                 }
             }
@@ -872,7 +902,13 @@ impl Shard {
                     // Cache the whole file as a segment.
                     let ident = FileSegmentIdent::new(id, 0, fm.l0_size as u64);
                     let handle = ia_mgr
-                        .get_segment_handle(ident, fm.file_type, Some(fs), charge_ia_remote_read)
+                        .get_segment_handle(
+                            ident,
+                            fm.file_type,
+                            Some(fs),
+                            charge_ia_remote_read,
+                            false,
+                        )
                         .await;
                     handle
                         .map(|handle| handle.into_inner())
@@ -1019,7 +1055,7 @@ impl Shard {
         store_usage_stats.columnar_size = lv_stats.columnar_size;
         store_usage_stats.fts_size = fts_size;
         store_usage_stats.vector_size = vector_index_size;
-        store_usage_stats.ia.data_size = lv_stats.ia_data_size;
+        store_usage_stats.ia.data_size = lv_stats.ia_data_size + data.get_ia_blob_size();
         store_usage_stats.ia.kv_size = lv_stats.ia_kv_size;
         store_usage_stats.ia.num_shards = usize::from(sc_spec.is_specified());
         self.classify_write_cf_obsolete(&mut store_usage_stats.obsolete_file_buckets);
@@ -1792,41 +1828,6 @@ impl Shard {
             *self.compaction_priority.write().unwrap() = Some(CompactionPriority::TrimOverBound);
             return;
         }
-        if !data.blob_tbl_map.is_empty() {
-            let blob_table_utilization = {
-                let mut in_use_blob_size = 0;
-                let mut total_blob_size = 0;
-                for l0 in &data.l0_tbls {
-                    in_use_blob_size += l0.total_blob_size();
-                }
-                for cf in &data.cfs {
-                    for lh in &cf.levels {
-                        for sst in &(*lh.tables) {
-                            in_use_blob_size += sst.total_blob_size();
-                        }
-                    }
-                }
-
-                for blob_table in data.blob_tbl_map.values() {
-                    total_blob_size += blob_table.total_blob_size();
-                }
-                if total_blob_size == 0 {
-                    1.0
-                } else {
-                    in_use_blob_size as f64 / total_blob_size as f64
-                }
-            };
-            if blob_table_utilization < self.opt.blob_table_gc_ratio && !data.has_unconverted_l0s()
-            {
-                let mut lock = self.compaction_priority.write().unwrap();
-                *lock = Some(CompactionPriority::Major {
-                    score: f64::MAX,
-                    is_manual: false,
-                });
-                return;
-            }
-        }
-
         if let Some(priority) = self.get_col_or_vec_idx_compaction_high_priority(&data) {
             let mut lock = self.compaction_priority.write().unwrap();
             *lock = Some(priority);
@@ -1887,9 +1888,11 @@ impl Shard {
         } else {
             // NOTE: the columnar compaction priority should be lower than sst compaction
             // to avoid sst compaction being blocked by columnar major compaction.
+            // Blob GC only reclaims space, so it comes last.
             self.get_columnar_compaction_priority(&data)
                 .or_else(|| self.get_vector_index_priority(&data))
                 .or_else(|| self.get_fts_compaction_priority(&data))
+                .or_else(|| self.get_blob_gc_priority(&data))
         };
 
         // Trigger L0 compaction for test purpose.
@@ -2578,6 +2581,59 @@ impl Shard {
                 l2_file_ids,
             })
         }
+    }
+
+    /// Returns a major compaction priority when the blob tables hold enough
+    /// garbage to be worth rewriting the shard, see
+    /// `Options::blob_gc_garbage_ratio`. The score is the garbage ratio, so
+    /// blob GC never outranks a size-triggered compaction.
+    fn get_blob_gc_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+        if data.blob_tbl_map.is_empty() || data.has_unconverted_l0s() {
+            return None;
+        }
+        // After a split, the sibling shard shares the SSTs and blob tables
+        // crossing the split key. Like `get_level_stats`, count half of such
+        // an SST and of the blobs it references, and only the blob bytes
+        // within this shard's range.
+        let shard_bound = data.data_bound();
+        let mut sst_size = 0u64;
+        let mut in_use_blob_size = 0u64;
+        for l0 in &data.l0_tbls {
+            if shard_bound.contains_bound(l0.data_bound()) {
+                sst_size += l0.size();
+                in_use_blob_size += l0.total_blob_size();
+            } else {
+                sst_size += l0.size() / 2;
+                in_use_blob_size += l0.total_blob_size() / 2;
+            }
+        }
+        for (cf, shard_cf) in data.cfs.iter().enumerate() {
+            for lh in &shard_cf.levels {
+                // The storage class spec only affects `ia_kv_size`, which is
+                // not used here.
+                let stats = data.get_level_stats(cf, lh, &StorageClassSpec::default());
+                sst_size += stats.data_size;
+                in_use_blob_size += stats.blob_size;
+            }
+        }
+        let total_blob_size = data
+            .blob_tbl_map
+            .values()
+            .map(|blob_table| blob_table.estimated_blob_size_in_bound(shard_bound))
+            .sum::<u64>();
+        let garbage = total_blob_size.saturating_sub(in_use_blob_size);
+        // Without garbage there may be no in-range bytes to divide by either.
+        if garbage == 0 || garbage < self.opt.blob_gc_min_garbage_size {
+            return None;
+        }
+        let garbage_ratio = garbage as f64 / (sst_size + total_blob_size) as f64;
+        if garbage_ratio < self.opt.blob_gc_garbage_ratio {
+            return None;
+        }
+        Some(CompactionPriority::Major {
+            score: garbage_ratio,
+            is_manual: false,
+        })
     }
 
     pub(crate) fn get_compaction_priority(&self) -> Option<CompactionPriority> {
@@ -3481,19 +3537,22 @@ impl Shard {
         let data = self.get_data();
         let current_ts = TimeStamp::now().into_inner();
 
+        let auto_files = data.cfs[WRITE_CF]
+            .levels
+            .iter()
+            .flat_map(|level| level.tables.iter().map(|t| t.try_get_auto_ia_file()))
+            .chain(data.blob_tbl_map.values().map(|t| t.try_get_auto_ia_file()));
         let mut transited_to_ia = 0;
-        for level in &data.cfs[WRITE_CF].levels {
-            for t in level.tables.as_ref() {
-                let Some(auto_file) = t.try_get_auto_ia_file() else {
-                    // Must be updating storage class spec.
-                    info!("{} try_transit_sc: skip, not auto IA file", tag);
-                    return transited_to_ia;
-                };
+        for auto_file in auto_files {
+            let Some(auto_file) = auto_file else {
+                // Must be updating storage class spec.
+                info!("{} try_transit_sc: skip, not auto IA file", tag);
+                return transited_to_ia;
+            };
 
-                match auto_file.try_transit(current_ts) {
-                    TransitResult::NoChange => {}
-                    TransitResult::TransitedToIa => transited_to_ia += 1,
-                }
+            match auto_file.try_transit(current_ts) {
+                TransitResult::NoChange => {}
+                TransitResult::TransitedToIa => transited_to_ia += 1,
             }
         }
         transited_to_ia
@@ -4211,6 +4270,23 @@ impl ShardDataCore {
 
     pub(crate) fn get_l0_total_size(&self) -> u64 {
         self.get_l0_stats().data_size
+    }
+
+    /// Returns physical bytes of IA blob files in this shard's range, counting
+    /// half of a file crossing its boundary, like SST statistics do.
+    pub(crate) fn get_ia_blob_size(&self) -> u64 {
+        let bound = self.data_bound();
+        self.blob_tbl_map
+            .values()
+            .filter(|table| table.is_storage_class_ia() && bound.overlap_bound(table.data_bound()))
+            .map(|table| {
+                if bound.contains_bound(table.data_bound()) {
+                    table.size()
+                } else {
+                    table.size() / 2
+                }
+            })
+            .sum()
     }
 
     pub(crate) fn get_l0_stats(&self) -> LevelStatsLite {
@@ -5336,9 +5412,228 @@ mod tests {
 
     use super::*;
     use crate::table::{
+        LZ4_COMPRESSION, NO_COMPRESSION, Value,
+        blobtable::builder::BlobTableBuilder,
         file::InMemFile,
-        sstable::{BlockCache, SsTable},
+        memtable::CfTable,
+        sstable::{BlockCache, SsTable, test_util::new_table_builder_for_test},
     };
+
+    fn blob_layout_key(i: usize) -> Vec<u8> {
+        format!("key{:04}", i).into_bytes()
+    }
+
+    /// Builds a blob table holding `num_blobs` copies of `value`, and an SST
+    /// holding `inline_entries` entries with 4KB inline values followed by
+    /// references to the blobs of the keys in `referenced`.
+    fn build_blob_layout(
+        value: &[u8],
+        compression_type: u8,
+        num_blobs: usize,
+        referenced: std::ops::Range<usize>,
+        inline_entries: usize,
+    ) -> (SsTable, BlobTable) {
+        let (sst_id, blob_id) = (1, 2);
+        let mut blob_builder = BlobTableBuilder::new(blob_id, compression_type, 0, 0, 1024, None);
+        let mut sst_builder = new_table_builder_for_test(sst_id);
+        // Inline keys sort before the blob keys.
+        let inline_buf = [b'i'; 4096];
+        let inline_val = Value::new_with_meta_version(0, 10, 0, &inline_buf);
+        for i in 0..inline_entries {
+            let key = format!("inline{:04}", i).into_bytes();
+            sst_builder
+                .add(InnerKey::from_inner_buf(&key), &inline_val, None)
+                .unwrap();
+        }
+        for i in 0..num_blobs {
+            let key = blob_layout_key(i);
+            let blob_ref = blob_builder
+                .add_blob(InnerKey::from_inner_buf(&key), 10, value, None)
+                .unwrap();
+            if referenced.contains(&i) {
+                let mut val = Value::new_with_meta_version(0, 10, 0, b"");
+                val.set_blob_ref();
+                sst_builder
+                    .add(InnerKey::from_inner_buf(&key), &val, Some(blob_ref))
+                    .unwrap();
+            }
+        }
+        let mut sst_buf = vec![];
+        sst_builder.finish(0, &mut sst_buf).unwrap();
+        let sst_file = Arc::new(InMemFile::new(sst_id, sst_buf.into()));
+        let sst = SsTable::new(sst_file, BlockCache::None, EncryptionState::Disabled).unwrap();
+        let blob_file = Arc::new(InMemFile::new(blob_id, blob_builder.finish()));
+        (sst, BlobTable::new(blob_file).unwrap())
+    }
+
+    /// Options that let the few hundred KB of blob garbage in these layouts
+    /// trigger blob GC on the garbage ratio alone.
+    fn blob_gc_test_options() -> Options {
+        let mut opts = Options::default();
+        opts.blob_gc_min_garbage_size = 0;
+        opts
+    }
+
+    fn new_shard_with_blob_layout(
+        range: ShardRange,
+        sst: SsTable,
+        blob: BlobTable,
+        opts: Options,
+    ) -> Shard {
+        let shard = Shard::new(
+            1,
+            &pb::Properties::new(),
+            1,
+            range,
+            0,
+            Arc::new(opts),
+            &MasterKey::new(&[1u8; 32]),
+            Arc::new(EncryptionKeyManager::new()),
+        );
+        let mut write_cf_builder = ShardCfBuilder::new(WRITE_CF);
+        write_cf_builder.add_table(sst, 1);
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_mem_tbls(vec![CfTable::new()]);
+        builder.set_cfs([
+            write_cf_builder.build(),
+            ShardCf::new(LOCK_CF),
+            ShardCf::new(EXTRA_CF),
+        ]);
+        builder.set_blob_tbls(HashMap::from([(blob.id(), blob)]));
+        shard.set_data(builder.build());
+        shard.refresh_states();
+        shard
+    }
+
+    #[test]
+    fn test_blob_gc_not_triggered_for_compressed_blobs_in_use() {
+        // Every blob is referenced, so compression alone must not make the blob
+        // table look like garbage.
+        let (sst, blob) = build_blob_layout(&[b'a'; 8192], LZ4_COMPRESSION, 100, 0..100, 0);
+
+        let shard = new_shard_with_blob_layout(
+            ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+            sst,
+            blob,
+            blob_gc_test_options(),
+        );
+
+        let priority = shard.get_compaction_priority();
+        assert!(
+            !matches!(priority, Some(CompactionPriority::Major { .. })),
+            "unexpected blob GC priority {:?}",
+            priority
+        );
+    }
+
+    #[test]
+    fn test_blob_gc_ignores_blob_bytes_outside_shard_range() {
+        // After a split the child keeps the parent's whole blob table but only
+        // references the blobs inside its own range, all of which are in use.
+        let (sst, blob) = build_blob_layout(&[b'v'; 1024], NO_COMPRESSION, 300, 0..100, 0);
+        let range = ShardRange::new(&blob_layout_key(0), &blob_layout_key(100));
+
+        let shard = new_shard_with_blob_layout(range, sst, blob, blob_gc_test_options());
+
+        let priority = shard.get_compaction_priority();
+        assert!(
+            !matches!(priority, Some(CompactionPriority::Major { .. })),
+            "unexpected blob GC priority {:?}",
+            priority
+        );
+    }
+
+    #[test]
+    fn test_blob_gc_triggered_for_unreferenced_blobs_in_shard_range() {
+        // Only a quarter of the in-range blobs are still referenced, and the SST
+        // holds little besides the references, so most of the shard is garbage.
+        let (sst, blob) = build_blob_layout(&[b'v'; 1024], NO_COMPRESSION, 300, 0..25, 0);
+        let range = ShardRange::new(&blob_layout_key(0), &blob_layout_key(100));
+
+        let shard = new_shard_with_blob_layout(range, sst, blob, blob_gc_test_options());
+
+        let priority = shard.get_compaction_priority();
+        assert!(
+            matches!(priority, Some(CompactionPriority::Major { score, .. }) if score < 1.0),
+            "expected blob GC priority below size-triggered compactions, got {:?}",
+            priority
+        );
+    }
+
+    #[test]
+    fn test_blob_gc_not_triggered_when_garbage_is_small_relative_to_ssts() {
+        // 90% of the blob table is garbage, but the SST is mostly inline data,
+        // so the major compaction would rewrite far more than it reclaims.
+        let (sst, blob) = build_blob_layout(&[b'v'; 1024], NO_COMPRESSION, 100, 0..10, 400);
+
+        let shard = new_shard_with_blob_layout(
+            ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+            sst,
+            blob,
+            blob_gc_test_options(),
+        );
+
+        let priority = shard.get_compaction_priority();
+        assert!(
+            !matches!(priority, Some(CompactionPriority::Major { .. })),
+            "unexpected blob GC priority {:?}",
+            priority
+        );
+    }
+
+    #[test]
+    fn test_blob_gc_not_triggered_below_min_garbage_size() {
+        // The same layout as the triggered case, but the default minimum
+        // garbage size is far above its few hundred KB of garbage.
+        let (sst, blob) = build_blob_layout(&[b'v'; 1024], NO_COMPRESSION, 300, 0..25, 0);
+        let range = ShardRange::new(&blob_layout_key(0), &blob_layout_key(100));
+
+        let shard = new_shard_with_blob_layout(range, sst, blob, Options::default());
+
+        let priority = shard.get_compaction_priority();
+        assert!(
+            !matches!(priority, Some(CompactionPriority::Major { .. })),
+            "unexpected blob GC priority {:?}",
+            priority
+        );
+    }
+
+    #[test]
+    fn test_blob_gc_yields_to_size_triggered_compaction() {
+        // With a tiny base size the L1 table alone scores a size-triggered
+        // compaction, which must win over blob GC of the same shard.
+        let (sst, blob) = build_blob_layout(&[b'v'; 1024], NO_COMPRESSION, 300, 0..25, 0);
+        let range = ShardRange::new(&blob_layout_key(0), &blob_layout_key(100));
+        let mut opts = blob_gc_test_options();
+        opts.base_size = 1;
+
+        let shard = new_shard_with_blob_layout(range, sst, blob, opts);
+
+        let priority = shard.get_compaction_priority();
+        assert!(
+            matches!(priority, Some(CompactionPriority::L1Plus { .. })),
+            "expected size-triggered compaction, got {:?}",
+            priority
+        );
+    }
+
+    #[test]
+    fn test_blob_gc_triggered_when_boundary_sst_references_outside_shard() {
+        // After a split the SST crossing the split key is shared with the
+        // sibling. Only 60 of its 120 references are inside this shard, which
+        // references 60 of its 200 in-range blobs.
+        let (sst, blob) = build_blob_layout(&[b'v'; 1024], NO_COMPRESSION, 300, 40..160, 0);
+        let range = ShardRange::new(&blob_layout_key(100), &blob_layout_key(300));
+
+        let shard = new_shard_with_blob_layout(range, sst, blob, blob_gc_test_options());
+
+        let priority = shard.get_compaction_priority();
+        assert!(
+            matches!(priority, Some(CompactionPriority::Major { .. })),
+            "expected blob GC priority, got {:?}",
+            priority
+        );
+    }
 
     #[test]
     fn test_approx_split_index_budget_counts_failed_loads_and_bytes() {

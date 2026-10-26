@@ -227,9 +227,6 @@ fn test_committed_put_locks_read_through_get_and_batch_get_for_all_value_sizes()
 }
 
 #[test]
-// TODO: remove this ignore after cloud-storage-engine#6439 is fixed and
-// committed-lock read-through is restored for scans.
-#[ignore = "committed-lock scan read-through is disabled by the temporary #6439 workaround"]
 fn test_kv_scan_reads_through_committed_put_and_delete_locks() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
@@ -309,9 +306,7 @@ fn test_kv_scan_reads_through_committed_put_and_delete_locks() {
 }
 
 #[test]
-// Temporary regression guard for cloud-storage-engine#6439. Remove this test
-// when scan committed-lock read-through is restored.
-fn test_kv_scan_committed_locks_are_temporarily_ignored() {
+fn test_kv_scan_committed_lock_cache_limit_returns_locked_error() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
@@ -319,7 +314,11 @@ fn test_kv_scan_committed_locks_are_temporarily_ignored() {
     client.split_keyspace(keyspace_id);
 
     let primary_key = i_to_key(1);
-    let locked_key = i_to_key(2);
+    let first_locked_key = i_to_key(2);
+    let overflow_locked_key = i_to_key(3);
+    // Each value fits within the 1 MiB total cache limit, but both together do
+    // not. The scan must return the lock that crosses the limit.
+    let large_value = vec![b'x'; 600 * 1024];
     let primary = new_put_mutation(primary_key.clone(), b"primary".to_vec());
     let start_ts = client.get_ts();
     client
@@ -328,11 +327,12 @@ fn test_kv_scan_committed_locks_are_temporarily_ignored() {
             None,
             TxnMutations::from_normal(vec![
                 primary.clone(),
-                new_put_mutation(locked_key.clone(), b"locked".to_vec()),
+                new_put_mutation(first_locked_key.clone(), large_value.clone()),
+                new_put_mutation(overflow_locked_key.clone(), large_value),
             ]),
             start_ts,
         )
-        .expect("prewrite primary and secondary rows");
+        .expect("prewrite primary and large secondary rows");
     let commit_ts = client.get_ts();
     client
         .kv_commit(
@@ -344,7 +344,14 @@ fn test_kv_scan_committed_locks_are_temporarily_ignored() {
         .expect("commit primary row");
     must_locked_with_properties(
         &mut client,
-        &locked_key,
+        &first_locked_key,
+        &primary_key,
+        start_ts,
+        LockType::Put,
+    );
+    must_locked_with_properties(
+        &mut client,
+        &overflow_locked_key,
         &primary_key,
         start_ts,
         LockType::Put,
@@ -357,16 +364,20 @@ fn test_kv_scan_committed_locks_are_temporarily_ignored() {
     let rpc = client.get_kv_client(context.get_peer().get_store_id());
     let mut request = ScanRequest::default();
     request.set_context(context);
-    request.set_start_key(primary_key);
-    request.set_end_key(i_to_key(3));
+    request.set_start_key(first_locked_key);
+    request.set_end_key(i_to_key(4));
     request.set_limit(10);
     request.set_version(client.get_ts().into_inner());
 
-    let response = rpc.kv_scan(&request).expect("scan with committed lock");
+    let response = rpc
+        .kv_scan(&request)
+        .expect("scan beyond committed-lock cache limit");
     assert!(!response.has_region_error(), "{:?}", response);
     assert!(response.has_error(), "{:?}", response);
     assert!(response.get_error().has_locked(), "{:?}", response);
-    assert_eq!(response.get_error().get_locked().get_key(), locked_key);
+    let lock = response.get_error().get_locked();
+    assert_eq!(lock.get_key(), overflow_locked_key);
+    assert_eq!(lock.get_lock_version(), start_ts.into_inner());
 
     cluster.stop();
 }

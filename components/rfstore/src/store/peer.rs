@@ -650,7 +650,6 @@ pub(crate) struct Peer {
     /// entry cannot be decrypted.
     pub(crate) encryption_paused_index: Option<u64>,
     pub(crate) encryption_buf: Vec<u8>,
-    pub(crate) last_active_time: tikv_util::time::Instant,
     // TODO: finished the implementation of read_progress
     pub read_progress: Arc<RegionReadProgress>,
     pub txn_extra_op: Arc<AtomicCell<TxnExtraOp>>,
@@ -780,7 +779,6 @@ impl Peer {
             encryption_state,
             encryption_paused_index: None,
             encryption_buf: vec![],
-            last_active_time: tikv_util::time::Instant::now_coarse(),
             read_progress: Arc::new(RegionReadProgress::new(
                 region,
                 applied_index,
@@ -1358,11 +1356,7 @@ impl Peer {
     #[inline]
     pub fn send_raft_messages(&mut self, ctx: &mut RaftContext, msgs: Vec<RaftMessage>) {
         let start = tikv_util::time::Instant::now_coarse();
-        let trans = if ctx.worker_type == WorkerType::Idle {
-            &mut ctx.global.trans_idle
-        } else {
-            &mut ctx.global.trans
-        };
+        let trans = &mut ctx.global.trans;
         for msg in msgs {
             let msg_type = msg.get_message().get_msg_type();
             if msg_type == MessageType::MsgSnapshot {
@@ -2424,14 +2418,6 @@ impl Peer {
         let mut persist_messages = self.build_raft_messages(ctx, ready.take_persisted_messages());
         if !ready.snapshot().is_empty() {
             self.mut_store().on_apply_snapshot_msgs = std::mem::take(&mut persist_messages);
-        }
-        if ctx.worker_type == WorkerType::Idle {
-            // avoid persist ready message to wake up idle peer.
-            self.send_raft_messages(ctx, persist_messages);
-            let ready_number = ready.number();
-            self.raft_group.advance_append_async(ready);
-            self.on_persist_ready(ctx, ready_number);
-            return;
         }
         ctx.persist_readies.push(PersistReady {
             region_id: self.region_id,

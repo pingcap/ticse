@@ -445,7 +445,7 @@ slog = { version = "2.3", features = [
 slog-global = { git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9", default-features = true }
 tipb = { git = "https://github.com/pingcap/tipb.git" }
 tikv-client = { git = "https://github.com/tikv/client-rust.git", rev = "ab4be1c2cdd58d4e593202991fb520221c83bdfd", default-features = false }
-kvproto = { git = "https://github.com/pingcap/kvproto.git", rev = "107095f" }
+kvproto = { git = "https://github.com/pingcap/kvproto.git", rev = "d80b6c5e7821b55f78092caead501ab0f00102da" }
 yatp = { git = "https://github.com/tikv/yatp.git", branch = "master", default-features = true }
 tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix", default-features = true }
 aligned-vec = { version = "0.6.1", default-features = true }
@@ -469,6 +469,9 @@ aws-credential-types = { version = "1", features = [
     "hardcoded-credentials",
 ], default-features = true }
 aws-sdk-kms = { version = "=1.40.0", default-features = false }
+aws-sdk-ec2 = { version = "=1.96.0", default-features = false, features = [
+    "rt-tokio",
+] }
 aws-sdk-s3 = { version = "=1.40.0", features = [
     "rt-tokio",
 ], default-features = false }
@@ -504,7 +507,7 @@ boolinator = { version = "2.4.0", default-features = true }
 bstr = { version = "0.2.17", default-features = true }
 bytemuck = { version = "1.14.3", default-features = true }
 byteorder = { version = "1.5.0", default-features = true }
-bytes = { version = "1.11.1", default-features = true }
+bytes = { version = "1.11.1", default-features = true, features = ["serde"] }
 cargo_metadata = { version = "0.9", default-features = true }
 cc = { version = "1.0", default-features = true }
 charabia = { version = "0.9.6", features = [

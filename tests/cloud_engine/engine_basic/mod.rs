@@ -29,7 +29,7 @@ use test_cloud_server::{
 };
 use tikv::storage::{
     Scanner,
-    config::{DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES, ExtraCfScanMode},
+    config::{ExtraCfScanMode, StorageRuntimeConfig},
     mvcc::CloudReader,
     txn::CloudStoreScanner,
 };
@@ -724,7 +724,7 @@ fn test_cloud_store_reverse_scan() {
             false,
             false,
             false,
-            DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+            StorageRuntimeConfig::default(),
         )
         .unwrap();
         let mut indices = vec![2, 3, 4];
@@ -770,7 +770,7 @@ fn test_cloud_store_scan_processed_keys_counts_returned_keys_only() {
             false,
             false,
             false,
-            DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+            StorageRuntimeConfig::default(),
         )
         .unwrap();
         let mut keys = Vec::new();
@@ -803,7 +803,7 @@ fn test_cloud_store_scan_processed_keys_counts_returned_keys_only() {
             false,
             false,
             false,
-            DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+            StorageRuntimeConfig::default(),
         )
         .unwrap();
 
@@ -935,6 +935,9 @@ fn test_cloud_store_reset_range() {
     client.put_kv(30..40, i_to_key, i_to_val);
 
     let region_id = client.get_region_id("x123".as_bytes());
+    // Make the rows immutable. A monotonic range reuses the write cursor only
+    // when the writable memtable has no data in that range.
+    cluster.flush_memtable(region_id).unwrap();
     let engine = cluster.get_kvengine(node_id);
     let snap = engine.get_snap_access(region_id).unwrap();
     let read_ts = block_on(cluster.get_pd_client().get_tso())
@@ -987,6 +990,8 @@ fn test_cloud_store_reset_range() {
         .kv_prewrite(txn_muts.primary(), None, txn_muts, start_ts)
         .expect("kv_prewrite");
 
+    // The locks are in the writable memtable, so a range containing a lock
+    // always seeks.
     let snap = engine.get_snap_access(region_id).unwrap();
     let (locked, seeked) = (true, true);
     let read_ts = block_on(cluster.get_pd_client().get_tso())
@@ -996,9 +1001,9 @@ fn test_cloud_store_reset_range() {
     let lock_cases = vec![
         ((0, 10), false, seeked),
         ((10, 20), false, false),
-        ((20, 25), locked, false),
+        ((20, 25), locked, seeked),
         ((25, 30), false, seeked),
-        ((30, 40), locked, false),
+        ((30, 40), locked, seeked),
         ((55, 60), false, seeked),
         ((60, 65), false, false),
         ((70, 85), false, false),
@@ -1020,7 +1025,7 @@ fn test_cloud_store_reset_range() {
         ((55, 60), false, false),
         ((30, 40), locked, seeked), // locked(31)
         ((25, 30), false, seeked),
-        ((20, 25), locked, false), // locked(21)
+        ((20, 25), locked, seeked), // locked(21)
         ((10, 20), false, seeked),
         ((0, 10), false, false),
     ];
@@ -1048,7 +1053,7 @@ fn new_scanner(snap: &SnapAccess, desc: bool, read_ts: u64) -> CloudStoreScanner
         false,
         false,
         false,
-        DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+        StorageRuntimeConfig::default(),
     )
     .unwrap()
 }

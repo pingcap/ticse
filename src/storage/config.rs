@@ -39,6 +39,7 @@ const DEFAULT_MAX_KEY_SIZE: usize = 8 * 1024;
 pub const DEFAULT_RANGE_SCAN_RESCHEDULE_CHECK_KEYS: usize = 32;
 pub const DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS: usize = 32;
 pub const DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES: usize = 512;
+pub const DEFAULT_READ_THROUGH_LOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(1);
 const MIN_RANGE_SCAN_MAX_TIME_SLICE_US: u64 = 100;
 const MAX_RANGE_SCAN_MAX_TIME_SLICE_US: u64 = 100_000;
 const DEFAULT_SCHED_CONCURRENCY: usize = 1024 * 512;
@@ -247,6 +248,7 @@ impl Default for ReadRescheduleConfig {
 #[derive(Clone, Debug)]
 pub struct StorageRuntimeConfig {
     read_reschedule: ReadRescheduleConfig,
+    read_through_lock_cache_bytes: Arc<AtomicUsize>,
     enable_get_in_read_pool: Arc<AtomicBool>,
     lock_hints: LockHintConfig,
 }
@@ -256,6 +258,9 @@ impl StorageRuntimeConfig {
     pub fn new(config: &Config) -> Self {
         Self {
             read_reschedule: ReadRescheduleConfig::new(config),
+            read_through_lock_cache_bytes: Arc::new(AtomicUsize::new(
+                usize::try_from(config.read_through_lock_cache_size.0).unwrap_or(usize::MAX),
+            )),
             enable_get_in_read_pool: Arc::new(AtomicBool::new(config.enable_get_in_read_pool)),
             lock_hints: LockHintConfig::new(
                 &config.committed_locks_allowed_origins,
@@ -268,6 +273,14 @@ impl StorageRuntimeConfig {
     /// Returns the shared online read-reschedule configuration.
     pub fn read_reschedule(&self) -> &ReadRescheduleConfig {
         &self.read_reschedule
+    }
+
+    /// Returns the current maximum total bytes of committed-lock keys and
+    /// values that a CloudStore scanner may cache while validating one range.
+    /// Read requests should load it once to keep the limit stable while they
+    /// run.
+    pub fn read_through_lock_cache_bytes(&self) -> usize {
+        self.read_through_lock_cache_bytes.load(Ordering::Relaxed)
     }
 
     /// Returns the lock-hint policy shared with coprocessor and the config
@@ -284,6 +297,13 @@ impl StorageRuntimeConfig {
 
     pub(crate) fn set_enable_get_in_read_pool(&self, value: bool) {
         self.enable_get_in_read_pool.store(value, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_read_through_lock_cache_size(&self, value: ReadableSize) {
+        self.read_through_lock_cache_bytes.store(
+            usize::try_from(value.0).unwrap_or(usize::MAX),
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -387,6 +407,10 @@ pub struct Config {
     /// bottom-level CloudStore scans and the storage-backed KV ScanLock path.
     /// Zero disables checkpoints in both paths.
     pub cloud_store_fair_cpu_checkpoint_entries: usize,
+    /// Maximum total size of committed-lock keys and values cached while a
+    /// CloudStore scanner validates one range. Zero disables read-through for
+    /// scans by returning `KeyIsLocked` for the first matching lock.
+    pub read_through_lock_cache_size: ReadableSize,
     #[online_config(skip)]
     pub scheduler_concurrency: usize,
     pub scheduler_worker_pool_size: usize,
@@ -409,8 +433,9 @@ pub struct Config {
     /// Keyspace fairness takes precedence and always uses the fair read pool.
     pub enable_get_in_read_pool: bool,
     /// Comma-separated request origins allowed to use committed-lock hints.
-    /// Supports `tidb`, `unknown`, and `*`; `!` excludes an origin and always
-    /// wins. Empty denies all; a deny-only list implicitly allows others.
+    /// Supports `tidb`, `unknown`, `ticdc`, `br`, `tiflash`, and `*`.
+    /// `!` excludes an origin and always wins. Empty denies all; a deny-only
+    /// list implicitly allows others.
     pub committed_locks_allowed_origins: String,
     /// Origin policy for resolved-lock hints, with the same syntax as above.
     pub resolved_locks_allowed_origins: String,
@@ -419,8 +444,13 @@ pub struct Config {
     pub reserve_space: ReadableSize,
     #[online_config(skip)]
     pub reserve_raft_space: ReadableSize,
+    /// Ingest and restore reject available space below both this threshold and
+    /// `low_space_threshold_max`. Percentages use the latest disk capacity.
     #[online_config(skip)]
     pub low_space_threshold: AbsoluteOrPercentSize,
+    /// Absolute upper bound on the ingest and restore low-space threshold.
+    #[online_config(skip)]
+    pub low_space_threshold_max: ReadableSize,
     #[online_config(skip)]
     pub enable_async_apply_prewrite: bool,
     /// Interval to batch async region-level resolve-lock requests.
@@ -456,6 +486,8 @@ pub struct Config {
     // TODO: Do not support online config currently.
     #[online_config(submodule)]
     pub block_cache: BlockCacheConfig,
+    #[online_config(skip)]
+    pub io_capacity: IoCapacityConfig,
     #[online_config(submodule)]
     pub io_rate_limit: IoRateLimitConfig,
     #[online_config(submodule)]
@@ -474,6 +506,7 @@ impl Default for Config {
             batch_get_fairness_checkpoint_keys: DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS,
             cloud_store_fair_cpu_checkpoint_entries:
                 DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+            read_through_lock_cache_size: DEFAULT_READ_THROUGH_LOCK_CACHE_SIZE,
             scheduler_concurrency: DEFAULT_SCHED_CONCURRENCY,
             scheduler_worker_pool_size: default_scheduler_worker_pool_size(cpu_num),
             scheduler_low_priority_worker_pool_size: None,
@@ -488,7 +521,8 @@ impl Default for Config {
             resolved_locks_allowed_origins: "*".to_owned(),
             reserve_space: ReadableSize::gb(DEFAULT_RESERVED_SPACE_GB),
             reserve_raft_space: ReadableSize::gb(DEFAULT_RESERVED_RAFT_SPACE_GB),
-            low_space_threshold: AbsoluteOrPercentSize::Percent(20.),
+            low_space_threshold: AbsoluteOrPercentSize::Percent(10.),
+            low_space_threshold_max: ReadableSize::gb(200),
             enable_async_apply_prewrite: false,
             scheduler_async_resolve_lock_batch_interval: ReadableDuration::millis(500),
             max_txn_file_locks_per_region: DEFAULT_MAX_TXN_FILE_LOCKS_PER_REGION,
@@ -500,6 +534,7 @@ impl Default for Config {
             txn_status_cache_capacity: DEFAULT_TXN_STATUS_CACHE_CAPACITY,
             flow_control: FlowControlConfig::default(),
             block_cache: BlockCacheConfig::default(),
+            io_capacity: IoCapacityConfig::default(),
             io_rate_limit: IoRateLimitConfig::default(),
             background_error_recovery_window: ReadableDuration::hours(1),
             max_ts: MaxTsConfig::default(),
@@ -808,6 +843,21 @@ impl BlockCacheConfig {
     }
 }
 
+/// Configuration for read-only cloud I/O capacity observation.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct IoCapacityConfig {
+    /// Enables the observer at process startup. Changes require a restart.
+    pub enabled: bool,
+}
+
+impl Default for IoCapacityConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -1070,6 +1120,13 @@ mod tests {
     #[test]
     fn test_validate_storage_config() {
         let mut cfg = Config::default();
+        assert!(cfg.io_capacity.enabled);
+        assert!(toml::from_str::<IoCapacityConfig>("").unwrap().enabled);
+        assert!(
+            !toml::from_str::<IoCapacityConfig>("enabled = false")
+                .unwrap()
+                .enabled
+        );
         assert_eq!(cfg.extra_cf_scan_mode, DEFAULT_EXTRA_CF_SCAN_MODE);
         assert_eq!(cfg.extra_cf_scan_mode(), ExtraCfScanMode::Both);
         cfg.validate().unwrap();

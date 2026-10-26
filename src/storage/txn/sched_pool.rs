@@ -26,9 +26,9 @@ use tikv_util::{
     sys::{SysQuota, thread::ThreadBuildWrapper},
     task_reschedule::PollRescheduleContextGuard,
     yatp_pool::{
-        self, FuturePool, KeyspaceFairnessRecorder, KeyspaceMetrics, KeyspaceTaskObserver,
-        PoolTicker, ScalableTokioHandle, ScalableTokioRuntime, TaskMetadata, YatpKeyspaceFairQueue,
-        YatpPoolBuilder,
+        self, FuturePool, KeyspaceFairnessRecorder, KeyspaceMetrics, KeyspaceQueuePolicy,
+        KeyspaceTaskObserver, PoolTicker, ScalableTokioHandle, ScalableTokioRuntime, TaskMetadata,
+        YatpKeyspaceFairQueue, YatpPoolBuilder,
     },
 };
 use tracker::TrackedFuture;
@@ -187,7 +187,11 @@ impl SchedPool {
         let (pool, fair_queue) = if fairness_config.enabled {
             // Writes use their own ledger without the read pool's CPU gate or
             // per-keyspace task cap. Internal force_spawn must remain accepted.
-            let (pool, queue) = builder.build_keyspace_fair_pool(None);
+            // Yielded commands retain latches. Do not demote them behind newer
+            // commands in the same keyspace based on accumulated running time.
+            let (pool, queue) = builder
+                .keyspace_queue_policy(KeyspaceQueuePolicy::Fifo)
+                .build_keyspace_fair_pool(None);
             (
                 FuturePool::from_pool(pool, name_prefix, pool_size, usize::MAX),
                 Some(queue),
@@ -291,7 +295,7 @@ impl SchedPool {
     pub fn spawn<F>(
         &self,
         future: F,
-        priority: CommandPri,
+        _priority: CommandPri,
         keyspace_id: u32,
         task_id: u64,
     ) -> Result<(), yatp_pool::Full>
@@ -340,14 +344,10 @@ impl SchedPool {
                 if fair_queue.is_none() {
                     return pool.spawn(future);
                 }
-                // Priority orders tasks within the selected tenant. It does
-                // not bypass the outer keyspace virtual-time ordering.
-                let fixed_level = match priority {
-                    CommandPri::High => Some(0),
-                    CommandPri::Normal => None,
-                    CommandPri::Low => Some(2),
-                };
-                let mut extras = Extras::new_multilevel(task_id, fixed_level);
+                // The custom YATP runner needs per-task timing from these
+                // extras. FIFO preserves the command ID without using levels
+                // or attaching accumulated execution history.
+                let mut extras = Extras::new_multilevel(task_id, None);
                 yatp_pool::set_task_meta(
                     &mut extras,
                     &TaskMetadata {
@@ -475,6 +475,10 @@ mod tests {
     use futures::{channel::oneshot, future::poll_fn, task::noop_waker};
     use raftstore::store::ReadStats;
     use tikv_util::{fairness::FairnessRecorder, task_reschedule::is_reschedule_context_active};
+    use yatp::{
+        queue::{PopResult, TaskCell as _, TaskQueue},
+        task::future::TaskCell,
+    };
 
     use super::*;
     use crate::storage::{
@@ -510,6 +514,7 @@ mod tests {
         })
         .thread_count(1, 1, 1)
         .name_prefix(name)
+        .keyspace_queue_policy(KeyspaceQueuePolicy::Fifo)
         .build_keyspace_fair_pool(None);
         SchedPool::Yatp {
             pool: FuturePool::from_pool(pool, name, 1, usize::MAX),
@@ -521,6 +526,58 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn test_scheduler_keyspace_fairness_preserves_fifo_on_requeue() {
+        let pool = SchedPool::new_yatp(
+            TestEngineBuilder::new().build().unwrap(),
+            1,
+            TestReporter::default(),
+            latest_feature_gate(),
+            "sched-fair-fifo",
+            SchedulerKeyspaceFairnessConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            false,
+        );
+        let SchedPool::Yatp {
+            pool,
+            fair_queue: Some(queue),
+            ..
+        } = pool
+        else {
+            panic!("expected a fair YATP pool");
+        };
+        // Use the production constructor, then stop workers so they cannot
+        // consume tasks while checking the configured queue's ordering.
+        pool.shutdown();
+        for (id, fixed_level) in [(1, None), (2, Some(0)), (3, Some(2)), (4, None)] {
+            let mut extras = Extras::new_multilevel(id, fixed_level);
+            yatp_pool::set_task_meta(
+                &mut extras,
+                &TaskMetadata {
+                    keyspace_id: 7,
+                    fair_cpu_admission: None,
+                },
+            );
+            queue.push(TaskCell::new(std::future::pending::<()>(), extras));
+        }
+        for (index, expected_id) in [1, 2, 3, 4, 1].iter().copied().enumerate() {
+            let PopResult::Ready(mut task) = queue.pop() else {
+                panic!("expected a ready scheduler task");
+            };
+            let extras = task.task_cell.mut_extras();
+            assert_eq!(extras.task_id(), expected_id);
+            // FIFO must not attach execution history that could demote a
+            // command while it continues holding scheduler latches.
+            assert!(extras.running_time().is_none());
+            if index == 0 {
+                queue.push(task.task_cell);
+            }
+        }
+        assert!(queue.pop().is_empty());
     }
 
     #[test]

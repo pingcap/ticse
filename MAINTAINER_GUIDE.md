@@ -324,6 +324,11 @@ Shutdown principles:
 cloud_worker intentionally uses a split runtime model.
 It builds separate Tokio runtimes for heavy work and HTTP serving.
 This prevents request parsing from being blocked by long-running tasks.
+The optional startup-only `coprocessor-fairness` executor moves HTTP cop snapshot
+preparation, prefetch, execution and encoding to a worker-owned keyspace-fair YATP
+pool with the same effective thread count. Tokio drives IO. There is no CPU cap.
+The pool owns cancellation and drains tasks before Tokio/resource-metering
+shutdown. See `components/cloud_worker/MAINTAINER_GUIDE.md` for lifetime rules.
 
 High-level sequence (simplified):
 1) Build worker-server runtime for heavy tasks.
@@ -431,9 +436,11 @@ Why this design exists:
 - `storage.scheduler-keyspace-fairness` is startup-only, disabled by default,
   and requires the separated YATP scheduler. It reuses the read pool's generic
   fair queue and poll recorder with an independent ledger and no read CPU gate.
-- Preserve keyspace/priority/task metadata at every spawn. Charge every poll
-  independently of request diagnostics and RPC lifetime. High-priority
-  internal work must remain accepted; its priority applies within a keyspace.
+- Preserve keyspace and task metadata at every spawn. Charge every poll
+  independently of request diagnostics and RPC lifetime. Within each keyspace,
+  ready task slices use FIFO without priority sorting or execution-time demotion,
+  since yielded commands retain scheduler latches. Internal work must remain
+  accepted, and command priority still controls flow-control exemptions.
 - Batch-command and MVCC-scan checkpoints require asynchronous execution of
   both read and write commands, including local snapshots. They run between
   completed keys or iterator operations, outside short-lived lock guards.
@@ -493,8 +500,9 @@ Keyspace fairness and admission:
 - The implementation entry point is `components/tikv_util/src/yatp_pool/mod.rs`.
   `YatpPoolBuilder::build_keyspace_fair_pool` installs a custom Yatp queue,
   `YatpKeyspaceFairQueue` routes tasks by keyspace, and
-  `MultiLevelInnerQueue` preserves Yatp-style multilevel priority inside one
-  selected keyspace.
+  `KeyspaceInnerQueue` orders tasks inside the selected keyspace. The default
+  policy preserves Yatp-style multilevel priority. The HTTP coprocessor worker
+  selects FIFO for ready task slices, without query-history demotion.
 - `YatpKeyspaceFairQueue` wraps `tikv_util::fairness::MultiGroupFairQueue`.
   Virtual time is measured in microseconds and is charged by the read-pool
   execution path, not by queue pop itself.
@@ -531,8 +539,9 @@ Keyspace fairness and admission:
   exists. The context starts at the beginning of each `Future::poll`, is
   discarded whenever that poll returns, and is rebuilt after `Pending`.
   Deadline-bypassed tasks therefore still receive wall-time rescheduling even
-  without a fair-CPU permit, while fairness-disabled tasks, Tokio read pools,
-  and standalone remote-coprocessor execution do not.
+  without a fair-CPU permit, while fairness-disabled tasks and Tokio read pools
+  do not. The optional HTTP worker fair pool installs the same reschedule context
+  without attaching a global CPU gate.
 - `tikv_util::task_reschedule` owns only the poll's wall-time slice. Its context
   contains `poll_started_at` and the slice snapshotted when the context was
   installed, and its helper performs a work-conserving Yatp reschedule when that

@@ -166,6 +166,7 @@ fn test_random_replication() {
         .rfengine
         .target_file_size;
     let mut worker_conf = cloud_worker::Config::default();
+    worker_conf.io_capacity.enabled = false;
     worker_conf.data_dir = rep_dir.to_str().unwrap().to_string();
     worker_conf.addr = "127.0.0.1:5998".to_string();
     worker_conf.pd.endpoints = tc.pd.endpoints();
