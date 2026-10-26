@@ -44,30 +44,74 @@ pub enum CustomRaftLogType {
     // Note: Please make sure tiflash proxy is updated if you add a new type.
 }
 
-impl From<u8> for CustomRaftLogType {
-    fn from(v: u8) -> Self {
-        match v {
-            1 => CustomRaftLogType::Prewrite,
-            2 => CustomRaftLogType::Commit,
-            3 => CustomRaftLogType::Rollback,
-            4 => CustomRaftLogType::PessimisticLock,
-            5 => CustomRaftLogType::PessimisticRollback,
-            6 => CustomRaftLogType::OnePc,
-            7 => CustomRaftLogType::EngineMeta,
-            8 => CustomRaftLogType::ResolveLock,
-            9 => CustomRaftLogType::SwitchMemTable,
-            10 => CustomRaftLogType::TriggerTrimOverBound,
-            12 => CustomRaftLogType::TxnFileRef,
-            13 => CustomRaftLogType::SharedLockWritePut,
-            14 => CustomRaftLogType::SharedLockLockPut,
-            15 => CustomRaftLogType::SharedLockLockDelete,
-            16 => CustomRaftLogType::SharedLockModifies,
-            _ => panic!("unexpected custom raft log type: {:?}", v),
+impl CustomRaftLogType {
+    fn from_byte(v: u8) -> Option<Self> {
+        Some(match v {
+            1 => Self::Prewrite,
+            2 => Self::Commit,
+            3 => Self::Rollback,
+            4 => Self::PessimisticLock,
+            5 => Self::PessimisticRollback,
+            6 => Self::OnePc,
+            7 => Self::EngineMeta,
+            8 => Self::ResolveLock,
+            9 => Self::SwitchMemTable,
+            10 => Self::TriggerTrimOverBound,
+            12 => Self::TxnFileRef,
+            13 => Self::SharedLockWritePut,
+            14 => Self::SharedLockLockPut,
+            15 => Self::SharedLockLockDelete,
+            16 => Self::SharedLockModifies,
+            _ => return None,
+        })
+    }
+
+    fn allows_independent_peer_persist(self) -> bool {
+        // Keep this exhaustive: adding a type must explicitly choose a policy.
+        // Composite and metadata logs require a separate semantic audit before
+        // their persistence can be reordered across peers.
+        match self {
+            Self::Prewrite
+            | Self::Commit
+            | Self::Rollback
+            | Self::PessimisticLock
+            | Self::PessimisticRollback
+            | Self::OnePc
+            | Self::SharedLockWritePut
+            | Self::SharedLockLockPut
+            | Self::SharedLockLockDelete => true,
+            Self::EngineMeta
+            | Self::ResolveLock
+            | Self::SwitchMemTable
+            | Self::TriggerTrimOverBound
+            | Self::TxnFileRef
+            | Self::SharedLockModifies => false,
         }
     }
 }
 
+impl From<u8> for CustomRaftLogType {
+    fn from(v: u8) -> Self {
+        Self::from_byte(v).unwrap_or_else(|| panic!("unexpected custom raft log type: {:?}", v))
+    }
+}
+
 const HEADER_SIZE: usize = 2;
+
+/// Whether this known custom-log shape permits cross-peer persistence
+/// reordering.
+///
+/// The leader uses this allowlist before encrypting the proposal. Unknown
+/// types, truncated headers, and nonzero reserved bytes do not opt in. This
+/// permission never relaxes ordering within a peer or an existing lifecycle
+/// barrier.
+pub fn is_independent_peer_persist_log(data: &[u8]) -> bool {
+    if data.len() < HEADER_SIZE || data[1] != 0 {
+        return false;
+    }
+    CustomRaftLogType::from_byte(data[0])
+        .is_some_and(CustomRaftLogType::allows_independent_peer_persist)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -980,6 +1024,30 @@ impl AffectMemtable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_independent_peer_persist_log_allows_only_audited_types() {
+        // Enumerate every byte so newly decoded/reserved values cannot gain
+        // reordering permission just because apply learns to understand them.
+        for log_type in 0..=u8::MAX {
+            assert_eq!(
+                is_independent_peer_persist_log(&[log_type, 0]),
+                [1, 2, 3, 4, 5, 6, 13, 14, 15].contains(&log_type),
+                "log_type={log_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_independent_peer_persist_log_rejects_unknown_header_shapes() {
+        assert!(!is_independent_peer_persist_log(&[]));
+        for log_type in 0..=u8::MAX {
+            assert!(!is_independent_peer_persist_log(&[log_type]));
+            for reserved in 1..=u8::MAX {
+                assert!(!is_independent_peer_persist_log(&[log_type, reserved]));
+            }
+        }
+    }
 
     #[test]
     fn test_custom_log() {

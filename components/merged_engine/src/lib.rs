@@ -1814,8 +1814,7 @@ impl MergedEngine {
         let pre_ctx = PreprocessContext {
             store_id: self.merged_store_id(),
             raft: &raft_engine,
-            raft_wb: &mut raft_wb,
-            remove_dependents: &mut remove_dependents,
+            writes: rfstore::store::PreprocessWrites::offline(&mut raft_wb, &mut remove_dependents),
             apply_msgs: &mut apply_msgs,
             cfg: &raft_cfg,
             destroying: &mut destroying,
@@ -1847,11 +1846,13 @@ impl MergedEngine {
         self.sync_merged_for_regions(ctx, &updated_regions)?;
         self.handle_prepared_msgs(ctx);
         self.remove_dependents(ctx, &mut updated_regions);
-        self.update_progress_and_truncate(&updated_regions, ctx.raft_wb)?;
+        self.update_progress_and_truncate(&updated_regions, &mut ctx.writes)?;
         self.destroy_regions(ctx);
-        if !ctx.raft_wb.is_empty() {
+        if !ctx.writes.is_empty() {
             try_force_stop_err!(self);
-            self.raft.write(mem::take(ctx.raft_wb)).expect("raft write");
+            self.raft
+                .write(mem::take(&mut *ctx.writes))
+                .expect("raft write");
         }
         self.manifest
             .update_region_progresses(&self.region_progresses);
@@ -2043,7 +2044,7 @@ impl MergedEngine {
                 ApiV2::get_u32_keyspace_id_by_key(preprocessor_ref.region.get_start_key())
                     .unwrap_or_default();
             wb_encoded_len +=
-                ctx.raft_wb
+                ctx.writes
                     .append_raft_log(updated_region, updated_region, keyspace_id, &entry);
             if preprocessed_ok {
                 if let Some(admin_req) = admin_req {
@@ -2087,11 +2088,11 @@ impl MergedEngine {
                 break;
             }
         }
-        if ctx.raft_wb.is_empty() {
+        if ctx.writes.is_empty() {
             return Ok(res);
         }
         preprocessor_ref.write_raft_state(ctx);
-        let wb = mem::take(ctx.raft_wb);
+        let wb = mem::take(&mut *ctx.writes);
         ctx.raft.apply(&wb);
         *merged_wb_estimated_size += wb.estimated_size();
         merged_wb.merge_write_batch(wb);
@@ -2253,7 +2254,7 @@ impl MergedEngine {
         ctx: &mut SyncRegionsContext<'_>,
         updated_regions: &mut HashSet<u64>,
     ) {
-        for (parent_id, dependent_id) in mem::take(ctx.remove_dependents) {
+        for (parent_id, dependent_id) in ctx.writes.take_offline_remove_dependents() {
             let dependent_len = self.raft.remove_dependent(parent_id, dependent_id);
             if dependent_len == 0 {
                 // Dependents became empty; the parent may now be eligible for raft-log
@@ -2372,7 +2373,7 @@ impl MergedEngine {
 
             info!("{} destroy", self.get_region_tag(region_id, 0));
             self.raft.iterate_peer_states(region_id, false, |k, _| {
-                ctx.pre_ctx.raft_wb.set_state_bytes(
+                ctx.pre_ctx.writes.set_state_bytes(
                     region_id,
                     region_id,
                     keyspace_id,
@@ -2381,7 +2382,7 @@ impl MergedEngine {
                 );
                 true
             });
-            ctx.pre_ctx.raft_wb.truncate_raft_log(
+            ctx.pre_ctx.writes.truncate_raft_log(
                 region_id,
                 region_id,
                 keyspace_id,
@@ -2575,10 +2576,10 @@ impl MergedEngine {
             return Ok(None);
         };
         let keyspace_id = bootstrap.shard_meta.range.keyspace_id;
-        write_engine_meta(ctx.raft_wb, region_id, &bootstrap.shard_meta);
+        write_engine_meta(&mut ctx.writes, region_id, &bootstrap.shard_meta);
         for (k, v) in &bootstrap.peer_states {
             update_peer_state_without_engine_meta(
-                ctx.raft_wb,
+                &mut ctx.writes,
                 k,
                 v,
                 self.merged_store_id(),
@@ -2586,7 +2587,7 @@ impl MergedEngine {
                 keyspace_id,
             );
         }
-        ctx.raft_wb
+        ctx.writes
             .truncate_raft_log(region_id, region_id, keyspace_id, bootstrap.truncated_index);
 
         let progress = self.region_progresses.get_mut(&region_id).unwrap();
@@ -2629,10 +2630,10 @@ impl MergedEngine {
         merged_wb: &mut rfengine::WriteBatch,
         merged_wb_estimated_size: &mut usize,
     ) {
-        if ctx.raft_wb.is_empty() {
+        if ctx.writes.is_empty() {
             return;
         }
-        let wb = mem::take(ctx.raft_wb);
+        let wb = mem::take(&mut *ctx.writes);
         ctx.raft.apply(&wb);
         *merged_wb_estimated_size += wb.estimated_size();
         merged_wb.merge_write_batch(wb);
@@ -2690,7 +2691,7 @@ impl Drop for SyncRegionsContext<'_> {
         debug_assert!(self.apply_msgs.is_empty());
         debug_assert!(self.prepared_msgs.is_empty());
         debug_assert!(self.destroyed_regions.is_empty());
-        debug_assert!(self.raft_wb.is_empty());
+        debug_assert!(self.writes.is_empty());
     }
 }
 
@@ -2703,7 +2704,7 @@ impl SyncRegionsContext<'_> {
         self.apply_msgs.clear();
         self.prepared_msgs.clear();
         self.destroyed_regions.clear();
-        self.raft_wb.reset();
+        self.writes.reset();
     }
 }
 
@@ -2713,7 +2714,7 @@ impl fmt::Debug for SyncRegionsContext<'_> {
             .field("apply_msgs", &self.apply_msgs.len())
             .field("prepared_msgs", &self.prepared_msgs.len())
             .field("destroyed_regions", &self.destroyed_regions.len())
-            .field("raft_wb", &self.raft_wb.len())
+            .field("raft_wb", &self.writes.len())
             .finish()
     }
 }
