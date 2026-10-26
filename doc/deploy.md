@@ -121,6 +121,7 @@ s3-region = "local"
 
 [kvengine]
 build-columnar = true
+build-fts-index = true
 ```
 
 ### `pd.toml`
@@ -258,7 +259,7 @@ s3-region = "local"
 remote-compactor-addr = "http://127.0.0.1:19000/compact"
 
 [kvengine]
-build-columnar = true
+build-fts-index = true
 remote-worker-addr = "http://127.0.0.1:19000/coprocessor"
 remote-coprocessor-addr = ""
 ```
@@ -373,8 +374,9 @@ Keep the installed binary with its adjacent shared libraries.
 
 ### Prepare the config files
 
-Reuse `pd.toml` and `tikv-with-worker.toml` from section 6. Create
-`tidb-columnar.toml`:
+Reuse `pd.toml` and `tikv-with-worker.toml` from section 6. In
+`tikv-with-worker.toml`, add `build-columnar = true` under `[kvengine]` to enable
+Columnar file generation on CSE. Create `tidb-columnar.toml`:
 
 ```toml
 keyspace-name = "keyspace1"
@@ -388,11 +390,9 @@ columnar-store-type = "columnar"
 enable-sem = false
 ```
 
-Create `tikv-worker-columnar.toml` to enable schema management and Columnar reads:
+Create `tikv-worker-columnar.toml` to enable schema management:
 
 ```toml
-read-columnar = true
-
 [schema-manager]
 enabled = true
 keyspace-refresh-interval = "3s"
