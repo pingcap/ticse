@@ -1410,6 +1410,7 @@ impl Engine {
     }
 
     /// Publishes a polling result only while its source generation is current.
+    #[cfg(any(test, feature = "testexport"))]
     pub fn replace_gc_states_cache(&self, generation: u64, states: ClusterGcStates) -> bool {
         let old = {
             let mut cache = self.cluster_gc_states.write().unwrap();
@@ -1425,6 +1426,7 @@ impl Engine {
 
     /// Selects legacy GC without allowing an obsolete task to change the
     /// source.
+    #[cfg(any(test, feature = "testexport"))]
     pub fn use_legacy_gc_states(&self, generation: u64) -> bool {
         let mut cache = self.cluster_gc_states.write().unwrap();
         if cache.generation != generation {
@@ -1466,6 +1468,7 @@ impl Engine {
     }
 
     /// Publishes a legacy polling result while its owner is still active.
+    #[cfg(any(test, feature = "testexport"))]
     pub fn update_legacy_gc_safe_point(&self, generation: u64, ts: u64) -> bool {
         let cache = self.cluster_gc_states.read().unwrap();
         if cache.generation != generation || cache.source != GcStatesSource::Legacy {
