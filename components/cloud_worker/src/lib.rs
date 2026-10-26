@@ -327,25 +327,19 @@ fn start_server_impl(
     ));
     spawn_br_background_worker(br_manager.clone(), config_file_path, running_ctl.handle());
 
-    // Preserve each API's configured limits, but keep transaction writes
-    // independent of coprocessor permits held by slow response receivers.
-    let new_request_limiter = |worker_type| {
-        WorkerLimiter::new(
-            config.coprocessor_limiter.global_concurrency_factor,
-            config.coprocessor_limiter.keyspace_concurrency_factor,
-            config.coprocessor_limiter.vector_index_concurrency_factor,
-            // wait_timeout is not supported for coprocessor limiter.
-            Duration::from_secs(u64::MAX),
-            // max_queue_size is not supported for coprocessor limiter.
-            i64::MAX as u64, // Use i64::MAX to avoid overflow.
-            worker_type,
-        )
-    };
-    let coprocessor_limiter = new_request_limiter(WorkerType::Coprocessor);
-    let txn_chunk_handler = Arc::new(TxnChunkHandler::new(
-        config.txn_chunk_target_block_size,
-        new_request_limiter(WorkerType::TxnChunk),
-    ));
+    let txn_chunk_handler = Arc::new(TxnChunkHandler::new(config.txn_chunk_target_block_size));
+
+    // Create task limiters for remote coprocessor and remote compaction
+    let coprocessor_limiter = WorkerLimiter::new(
+        config.coprocessor_limiter.global_concurrency_factor,
+        config.coprocessor_limiter.keyspace_concurrency_factor,
+        config.coprocessor_limiter.vector_index_concurrency_factor,
+        // wait_timeout is not supported for coprocessor limiter.
+        Duration::from_secs(u64::MAX),
+        // max_queue_size is not supported for coprocessor limiter.
+        i64::MAX as u64, // Use i64::MAX to avoid overflow.
+        WorkerType::Coprocessor,
+    );
     let compaction_limiter = WorkerLimiter::new(
         config.compaction_limiter.global_concurrency_factor,
         // keyspace_concurrency_factor is not supported for compaction limiter.

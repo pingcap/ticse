@@ -310,9 +310,8 @@ based on size or policy.
 8. Optional IA prefetch for DAG requests.
 9. The coprocessor is executed via `parse_request_and_handle_remote_cop`.
 10. Metrics and logs are emitted.
-11. Response backing bytes retain global and keyspace permits through the
-    transport's last shared view. The bounded final chunk is copied so it cannot
-    retain the complete response allocation.
+11. Response is serialized and returned in bounded chunks. The final chunk is
+    copied so a small transport-held tail cannot retain the complete allocation.
 
 ### Why this design
 
@@ -355,9 +354,9 @@ cancellation destroys its owners: txn-file loads and IA-meta reads/writes use
 caller-owned async DFS futures and is cancellable, as are scan and encoding.
 Cancellation is checked at poll boundaries, after preparation drains (including
 errors), and before publishing a success. The task
-owns the tracker through encoding and snapshot accounting until scan ends;
-successful responses take over the permits. The processing gauge counts tasks
-until they finish, even after an HTTP disconnect. Queue wait and preparation consume the original deadline.
+owns the permit and tracker through encoding and owns snapshot accounting until
+scan ends. The processing gauge counts started tasks until they finish, even
+after an HTTP disconnect. Queue wait and preparation consume the original deadline.
 Preparation and scan reach cooperative checkpoints, but individual synchronous operations,
 including protobuf encoding and local file reads, cannot be preempted.
 Pool saturation returns HTTP 503. Both modes create the deadline before waiting
@@ -777,7 +776,7 @@ and store them in DFS for later commit.
 ### Key flow
 
 1. Client sends `/txn_chunk` POST with keyspace id.
-2. Worker acquires global and per-keyspace transaction-chunk permits.
+2. Worker acquires per-keyspace permit.
 3. Worker resolves the keyspace encryption state through PD and DFS, falling
    back to shard metadata when PD has no encryption-meta file id.
 4. Worker decrypts the selected encryption key (if any).
@@ -790,9 +789,6 @@ and store them in DFS for later commit.
 
 - Prevent a single keyspace from exhausting CPU and memory.
 - Protect DFS from overload due to large uploads.
-- Transaction chunks use an independent limiter sized by the existing
-  `coprocessor-limiter` concurrency factors. Slow cop responses cannot consume
-  write admission; mixed workloads can occupy both APIs' separate allowances.
 
 ### Encryption key handling
 

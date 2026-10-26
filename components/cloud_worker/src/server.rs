@@ -65,7 +65,7 @@ use tikv_util::{
     defer, error,
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
     http_response, info,
-    memory::MemoryLimiter,
+    memory::{MemoryLimiter, MemoryLimiterGuard},
     metrics::{dump, dump_to},
     time::Instant,
     warn,
@@ -509,13 +509,13 @@ fn memory_pressure_response() -> hyper::Response<hyper::Body> {
     )
 }
 
-/// Retains admission until the last byte view drops, releasing data first.
-struct GuardedBytes<G> {
+/// Retains body memory admission until the last byte view drops.
+struct CoprocessorBody {
     data: Bytes,
-    _guard: G,
+    _memory_guard: MemoryLimiterGuard,
 }
 
-impl<G> AsRef<[u8]> for GuardedBytes<G> {
+impl AsRef<[u8]> for CoprocessorBody {
     fn as_ref(&self) -> &[u8] {
         &self.data
     }
@@ -544,9 +544,9 @@ async fn read_coprocessor_body(
                 .inc();
             crate::common::make_response(StatusCode::SERVICE_UNAVAILABLE, "body read timeout")
         })??;
-    Ok(Bytes::from_owner(GuardedBytes {
+    Ok(Bytes::from_owner(CoprocessorBody {
         data,
-        _guard: memory_guard,
+        _memory_guard: memory_guard,
     }))
 }
 
@@ -712,19 +712,8 @@ async fn handle_load_data_sleep(ctx: Arc<Context>) -> hyper::Result<hyper::Respo
 const DEFAULT_COP_TIMEOUT: Duration = Duration::from_secs(60);
 const COP_RESPONSE_CHUNK_SIZE: usize = 1024 * 1024;
 
-fn make_coprocessor_response(data: Bytes, permit: Permit) -> Response<Body> {
+fn make_coprocessor_response(mut data: Bytes) -> Response<Body> {
     let content_length = data.len();
-    // Hyper can retain yielded chunks after dropping the stream. Attach the
-    // permit to their backing allocation, including the small-body fast path.
-    let mut data = if data.is_empty() {
-        drop(permit);
-        data
-    } else {
-        Bytes::from_owner(GuardedBytes {
-            data,
-            _guard: permit,
-        })
-    };
     let body = if content_length <= COP_RESPONSE_CHUNK_SIZE {
         Body::from(data)
     } else {
@@ -1037,6 +1026,7 @@ async fn handle_remote_coprocessor_internal(
     if let Some(control) = &control {
         control.begin_preparation();
     }
+    let _permit = permit;
     REMOTE_COPR_PROCESSING_REQ_COUNTER.inc();
     defer! {
         REMOTE_COPR_PROCESSING_REQ_COUNTER.dec()
@@ -1298,7 +1288,7 @@ async fn handle_remote_coprocessor_internal(
                     control.check()?;
                 }
                 outcome.record_success();
-                Ok(make_coprocessor_response(response_data.into(), permit))
+                Ok(make_coprocessor_response(response_data.into()))
             }
             Err(err) => {
                 error!("{} serialize response failed, error {:?}", tag, err);
@@ -1435,85 +1425,29 @@ mod tests {
     use tipb::{ExecType, Executor, TopN};
 
     use super::*;
-    use crate::worker_limiter::WorkerType;
-
-    fn response_test_limiter() -> WorkerLimiter {
-        // Zero factors select the two-permit minimum independently of host CPUs.
-        WorkerLimiter::new(
-            0.0,
-            0.0,
-            0.0,
-            Duration::from_secs(1),
-            16,
-            WorkerType::Coprocessor,
-        )
-    }
 
     #[tokio::test]
-    async fn test_coprocessor_response_retains_permit_until_last_shared_chunk_drops() {
-        for size in [128, COP_RESPONSE_CHUNK_SIZE, COP_RESPONSE_CHUNK_SIZE + 17] {
-            for waiting_keyspace in [1, 2] {
-                let limiter = response_test_limiter();
-                let _other = limiter.acquire_permit(1).await.unwrap();
-                let permit = limiter.acquire_permit(1).await.unwrap();
-                let response = make_coprocessor_response(Bytes::from(vec![42; size]), permit);
-                assert_eq!(response.headers()[CONTENT_LENGTH], size.to_string());
-                let mut body = response.into_body();
-                let waiter = limiter.acquire_permit(waiting_keyspace);
-                tokio::pin!(waiter);
-                assert!(futures::poll!(&mut waiter).is_pending());
-
-                // A slow transport owns a chunk even after the body is cancelled.
-                let chunk = body.data().await.unwrap().unwrap();
-                let retained = chunk.clone();
-                drop(chunk);
-                drop(body);
-                assert!(futures::poll!(&mut waiter).is_pending());
-                drop(retained);
-                assert!(futures::poll!(&mut waiter).is_ready());
+    async fn test_coprocessor_response_chunks_preserve_content_and_detach_tail() {
+        for size in [
+            0,
+            128,
+            COP_RESPONSE_CHUNK_SIZE,
+            COP_RESPONSE_CHUNK_SIZE * 2 + 17,
+        ] {
+            let data = Bytes::from((0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+            let response = make_coprocessor_response(data.clone());
+            assert_eq!(response.headers()[CONTENT_LENGTH], size.to_string());
+            let mut body = response.into_body();
+            let mut received = Vec::new();
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.unwrap();
+                assert!(chunk.len() <= COP_RESPONSE_CHUNK_SIZE);
+                if size > COP_RESPONSE_CHUNK_SIZE && received.len() + chunk.len() == size {
+                    assert!(chunk.is_unique(), "tail retains the complete response");
+                }
+                received.extend_from_slice(&chunk);
             }
-        }
-    }
-
-    #[tokio::test]
-    async fn test_coprocessor_response_releases_permit_when_only_detached_tail_remains() {
-        let limiter = response_test_limiter();
-        let _other = limiter.acquire_permit(1).await.unwrap();
-        let permit = limiter.acquire_permit(1).await.unwrap();
-        let data = Bytes::from(vec![42; COP_RESPONSE_CHUNK_SIZE * 2 + 17]);
-        let mut body = make_coprocessor_response(data, permit).into_body();
-        let waiter = limiter.acquire_permit(1);
-        tokio::pin!(waiter);
-        for _ in 0..2 {
-            let chunk = body.data().await.unwrap().unwrap();
-            assert_eq!(chunk.len(), COP_RESPONSE_CHUNK_SIZE);
-            assert!(chunk.iter().all(|b| *b == 42));
-            drop(chunk);
-            assert!(futures::poll!(&mut waiter).is_pending());
-        }
-
-        // The bounded final copy must not keep the complete response admitted.
-        let tail = body.data().await.unwrap().unwrap();
-        assert_eq!(tail.as_ref(), &[42; 17]);
-        assert!(tail.is_unique());
-        assert!(futures::poll!(&mut waiter).is_ready());
-        assert!(body.data().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_coprocessor_response_drop_before_poll_and_empty_body_release_permit() {
-        for size in [0, COP_RESPONSE_CHUNK_SIZE + 1] {
-            let limiter = response_test_limiter();
-            let _other = limiter.acquire_permit(1).await.unwrap();
-            let permit = limiter.acquire_permit(1).await.unwrap();
-            let response = make_coprocessor_response(Bytes::from(vec![42; size]), permit);
-            let waiter = limiter.acquire_permit(1);
-            tokio::pin!(waiter);
-            if size != 0 {
-                assert!(futures::poll!(&mut waiter).is_pending());
-                drop(response);
-            }
-            assert!(futures::poll!(&mut waiter).is_ready());
+            assert_eq!(received.as_slice(), data.as_ref());
         }
     }
 
