@@ -1937,11 +1937,20 @@ impl ShardMeta {
             );
         }
 
-        if self.range.outer_end == source.range.outer_start {
-            self.range.outer_end = source.range.outer_end.clone();
+        let (outer_start, outer_end) = if self.range.outer_end == source.range.outer_start {
+            (
+                self.range.outer_start.clone(),
+                source.range.outer_end.clone(),
+            )
         } else {
-            self.range.outer_start = source.range.outer_start.clone();
-        }
+            (
+                source.range.outer_start.clone(),
+                self.range.outer_end.clone(),
+            )
+        };
+        // Rebuild the range instead of updating a bound in place, so the cached
+        // `keyspace_id` follows the merged `outer_start`.
+        self.range = ShardRange::from_bytes(outer_start, outer_end);
         self.ver = max(self.ver, source.ver) + 1;
         let source_mem_tbl_version = source.base_version + source.seq;
         let target_mem_tbl_version = self.base_version + sequence;
@@ -3770,6 +3779,42 @@ mod tests {
             "L2 files belonging to other tables should be removed"
         );
         assert_eq!(target.fts_l0_snap_version, source.fts_l0_snap_version);
+    }
+
+    #[test]
+    fn test_commit_merge_updates_keyspace_id_with_merged_range() {
+        let whole_keyspace_meta = |keyspace_id: u32, shard_id: u64| {
+            let mut meta = new_shard_meta_for_range(keyspace_id, 70, 0, 100, shard_id);
+            meta.range = ShardRange::new(
+                &ApiV2::get_txn_keyspace_prefix(keyspace_id),
+                &ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+            );
+            meta
+        };
+
+        // A source on the left moves the merged start into the source keyspace.
+        let mut target = whole_keyspace_meta(43, 20);
+        target.commit_merge(&whole_keyspace_meta(42, 30), 500);
+        assert_eq!(
+            target.range,
+            ShardRange::new(
+                &ApiV2::get_txn_keyspace_prefix(42),
+                &ApiV2::get_txn_keyspace_prefix(44),
+            )
+        );
+        assert_eq!(target.range.keyspace_id, 42);
+
+        // A source on the right keeps the target keyspace.
+        let mut target = whole_keyspace_meta(42, 20);
+        target.commit_merge(&whole_keyspace_meta(43, 30), 500);
+        assert_eq!(
+            target.range,
+            ShardRange::new(
+                &ApiV2::get_txn_keyspace_prefix(42),
+                &ApiV2::get_txn_keyspace_prefix(44),
+            )
+        );
+        assert_eq!(target.range.keyspace_id, 42);
     }
 
     #[test]
