@@ -402,7 +402,7 @@ fn test_shard_registry_reclaims_single_replaced_shard() {
 #[test]
 fn test_commit_merge_left_source_updates_keyspace_id() {
     ::test_util::init_log_for_test();
-    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let (engine, apply_tx) = new_test_engine_opt(false, DEF_BLOCK_SIZE, "");
 
     // Split the initial shard into whole-keyspace shards for keyspaces 1 and 2.
     let split_keys = vec![keyspace_prefix(1), keyspace_prefix(2), keyspace_prefix(3)];
@@ -422,6 +422,8 @@ fn test_commit_merge_left_source_updates_keyspace_id() {
     };
     let source_shard = find_shard(keyspace_prefix(1));
     let target_shard = find_shard(keyspace_prefix(2));
+    assert_eq!(source_shard.outer_end.as_ref(), keyspace_prefix(2));
+    assert_eq!(target_shard.outer_end.as_ref(), keyspace_prefix(3));
     assert_eq!(target_shard.keyspace_id, 2);
 
     // Prepare merge on the source shard, which is on the left of the target.
@@ -474,6 +476,26 @@ fn test_commit_merge_left_source_updates_keyspace_id() {
     assert_ne!(
         merged_shard.keyspace_id,
         merged_shard.range.get_end_keyspace_id()
+    );
+
+    // Reindex the surviving shard so removing the old keyspace preserves it.
+    assert!(
+        engine
+            .get_keyspace_shards(1)
+            .unwrap()
+            .contains(&target_shard.id)
+    );
+    assert!(engine.get_keyspace_shards(2).unwrap().is_empty());
+    assert!(engine.remove_keyspace_shards(2).unwrap().is_empty());
+    assert!(engine.get_shard(target_shard.id).is_some());
+
+    // Normal shard removal must also clear its new keyspace membership.
+    assert!(engine.remove_shard(target_shard.id));
+    assert!(
+        !engine
+            .get_keyspace_shards(1)
+            .unwrap()
+            .contains(&target_shard.id)
     );
 }
 
