@@ -269,7 +269,16 @@ impl SnapAccess {
         if matches!(ctx.ia_ctx, IaCtx::Disabled(_)) {
             tables_size += estimate_tables_size_from_snapshot(snap, ctx.prepare_type);
         }
-        let mem_limiter_guard = match memory_limiter.acquire(tables_size as u64) {
+        let mut admission = memory_limiter.acquire(tables_size as u64);
+        if let (Err(exceeded), IaCtx::Enabled(manager, _)) = (&admission, &ctx.ia_ctx) {
+            if tables_size as u64 <= memory_limiter.capacity() {
+                // Evict cache entries through FIFO before retrying admission;
+                // backing held by active readers remains charged until released.
+                manager.reclaim_memory(*exceeded).await?;
+                admission = memory_limiter.acquire(tables_size as u64);
+            }
+        }
+        let mem_limiter_guard = match admission {
             Ok(guard) => guard,
             Err(exceeded_size) => {
                 warn!("{} memory limit exceeded", tag;
@@ -4437,6 +4446,7 @@ pub struct CloudColumnarReader {
     schema: Schema,
     keyspace_id: u32,
     ia_ctx: IaCtx,
+    prefetched_segments: Vec<crate::ia::manager::PrefetchedSegment>,
     inited: bool,
     runtime_stats: ColumnarRuntimeStats,
     next_lm_batch_id: u64,
@@ -4640,6 +4650,7 @@ impl CloudColumnarReader {
             keyspace_id: snap_access.get_keyspace_id(),
             runtime_stats: ColumnarRuntimeStats::default(),
             ia_ctx,
+            prefetched_segments: Vec::new(),
             inited: false,
             next_lm_batch_id: 1,
             pending_lm_batch: None,
@@ -4670,7 +4681,7 @@ impl CloudColumnarReader {
         if let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx {
             let ia_mgr = ia_mgr.clone();
             let start = Instant::now_coarse();
-            let prefetch = self
+            let (prefetch, prefetched_segments) = self
                 .runtime
                 .block_on(self.reader.prefetch_ia_remote_segments(
                     &self.tag,
@@ -4683,13 +4694,16 @@ impl CloudColumnarReader {
                         format!("prefetch_ia_remote_segments failed: {:?}", e).into(),
                     )
                 })?;
+            self.prefetched_segments = prefetched_segments;
             let prefetch_elapsed = start.saturating_elapsed();
             self.runtime_stats.prefetch_ns = self
                 .runtime_stats
                 .prefetch_ns
                 .saturating_add(prefetch_elapsed.as_nanos().min(u128::from(u64::MAX)) as u64);
             COLUMNAR_PREFETCH_HISTOGRAM.observe(start.saturating_elapsed_secs());
-            COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM.observe(prefetch.unwrap_or(1.0) * 100.0);
+            if let Some(prefetch) = prefetch {
+                COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM.observe(prefetch * 100.0);
+            }
         }
         let rt = self.runtime.clone();
         rt.block_on(self.update_range_handle())?;

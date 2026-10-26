@@ -250,6 +250,7 @@ fn test_ia_prefetch_on_yatp() {
         .expect("first IA prefetch on Yatp timed out")
         .unwrap()
         .unwrap()
+        .0
         .unwrap();
     assert!(first_cache_hit < 1.0);
 
@@ -271,6 +272,7 @@ fn test_ia_prefetch_on_yatp() {
         .expect("second IA prefetch on Yatp timed out")
         .unwrap()
         .unwrap()
+        .0
         .unwrap();
     assert_eq!(second_cache_hit, 1.0);
 
@@ -430,7 +432,7 @@ fn test_non_ia_region_prefetch_skips_ia_remote_read_charge_when_worker_ia_enable
     );
 
     let charged_bytes_before = dag_test.ia_remote_read_total_bytes_consumed();
-    let cache_hit = dag_test
+    let (cache_hit, _prefetched) = dag_test
         .ctx
         .rt
         .block_on(tikv::coprocessor::prefetch_ia_remote_segments(
@@ -482,7 +484,7 @@ fn test_ia_region_prefetch_charges_ia_remote_read_after_snapshot_round_trip() {
     let snap_access = dag_test.get_snap_access(start_ts, vec![key_range.clone()]);
     assert!(snap_access.from_ia_region());
     let charged_bytes_before = dag_test.ia_remote_read_total_bytes_consumed();
-    let cache_hit = dag_test
+    let (cache_hit, _prefetched) = dag_test
         .ctx
         .rt
         .block_on(tikv::coprocessor::prefetch_ia_remote_segments(
@@ -2857,8 +2859,9 @@ impl<'a> DagTest<'a> {
                     .await
                     .map_err(|e| CopError::Other(format!("Failed to construct snapshot: {}", e)))?;
 
+                    let mut prefetched_segments = Vec::new();
                     if self.snap_ctx.ia_ctx.is_enabled() {
-                        tikv::coprocessor::prefetch_ia_remote_segments(
+                        prefetched_segments = tikv::coprocessor::prefetch_ia_remote_segments(
                             &tag,
                             &self.snap_ctx,
                             &snap_access,
@@ -2866,7 +2869,8 @@ impl<'a> DagTest<'a> {
                             Deadline::from_now(Duration::from_secs(60)),
                         )
                         .await
-                        .unwrap();
+                        .unwrap()
+                        .1;
                     }
 
                     let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
@@ -2877,6 +2881,7 @@ impl<'a> DagTest<'a> {
                         req, None, self.max_handle_duration, u64::MAX, snap
                     )
                     .await;
+                    drop(prefetched_segments);
                     drop(mem_limiter_guard);
                     res.map(|mut result| result.response.consume())
                 })
