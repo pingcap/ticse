@@ -700,6 +700,11 @@ pub struct Config {
     /// efficiency.
     pub raft_worker_max_batch_size: ReadableSize,
 
+    /// Schedule independently persistable Raft IO work fairly by keyspace.
+    /// This startup-only feature preserves the original FIFO path when off.
+    #[online_config(skip)]
+    pub io_worker_keyspace_fairness: bool,
+
     /// The minimum duration for IO worker to write data (ms).
     /// Used to avoid too frequent writes and reduce write amplification in
     /// next-gen engine.
@@ -899,7 +904,8 @@ impl Default for Config {
             // The aux worker's max CPU utilization is lower because it must sync with main
             // worker.
             aux_worker_max_util: 60,
-            raft_worker_max_batch_size: ReadableSize::mb(1),
+            raft_worker_max_batch_size: ReadableSize::kb(512),
+            io_worker_keyspace_fairness: false,
             io_worker_min_write_duration: ReadableDuration::millis(1),
             channel_capacity: 40960,
             enable_inner_key_offset: false,
@@ -1465,6 +1471,27 @@ mod tests {
     }
 
     #[test]
+    fn test_io_worker_keyspace_fairness_is_startup_only_and_defaults_to_disabled() {
+        let default_cfg = Config::default();
+        assert!(!default_cfg.io_worker_keyspace_fairness);
+
+        let cfg: Config = toml::from_str("io-worker-keyspace-fairness = true").unwrap();
+        assert!(cfg.io_worker_keyspace_fairness);
+        let serialized = toml::to_string(&cfg).unwrap();
+        let decoded: Config = toml::from_str(&serialized).unwrap();
+        assert!(decoded.io_worker_keyspace_fairness);
+        assert_eq!(
+            cfg.typed().get("io_worker_keyspace_fairness"),
+            Some(&online_config::ConfigValue::Skip)
+        );
+        assert!(
+            !default_cfg
+                .diff(&cfg)
+                .contains_key("io_worker_keyspace_fairness")
+        );
+    }
+
+    #[test]
     fn test_removed_idle_worker_config_keys_are_ignored() {
         let cfg: Config =
             toml::from_str("peer-idle-duration = '1s'\nidle-worker-tick-slow = false").unwrap();
@@ -1494,6 +1521,7 @@ mod tests {
     fn test_raft_batch_size_limits() {
         let mut cfg = Config::new();
         assert_eq!(cfg.raft_entry_max_size, ReadableSize::mb(16));
+        assert_eq!(cfg.raft_worker_max_batch_size, ReadableSize::kb(512));
         cfg.raft_entry_max_size = MAX_RAFT_ENTRY_SIZE;
         cfg.validate(
             ReadableSize::mb(96),

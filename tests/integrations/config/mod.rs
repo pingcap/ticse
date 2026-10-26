@@ -270,7 +270,7 @@ fn test_serde_custom_tikv_config() {
         ia_kv_size_discount: 0.5,
         enable_kv_engine_meta_diff: false,
         kv_engine_meta_diff_rewrite_percent: 20,
-        raft_worker_max_batch_size: ReadableSize::mb(1),
+        raft_worker_max_batch_size: ReadableSize::kb(512),
         io_worker_min_write_duration: ReadableDuration::millis(1),
         skip_storage_size_metrics_threshold: ReadableSize::mb(50),
         ..Default::default()

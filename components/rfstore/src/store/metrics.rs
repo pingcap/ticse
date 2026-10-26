@@ -98,6 +98,26 @@ lazy_static! {
         "The number of cold-region leader probes waiting for their timeout."
     )
     .unwrap();
+    pub static ref IO_FAIR_PENDING_UNITS: IntGauge = register_int_gauge!(
+        "rfstore_io_fair_pending_units",
+        "The number of Raft persistence units pending in the keyspace-fair IO queue."
+    )
+    .unwrap();
+    pub static ref IO_FAIR_ACTIVE_KEYSPACES: IntGauge = register_int_gauge!(
+        "rfstore_io_fair_active_keyspaces",
+        "The number of keyspaces with pending Raft persistence units."
+    )
+    .unwrap();
+    pub static ref IO_FAIR_CHARGED_BYTES: IntCounter = register_int_counter!(
+        "rfstore_io_fair_charged_bytes_total",
+        "Bytes charged by the keyspace throughput-fair Raft IO scheduler."
+    )
+    .unwrap();
+    pub static ref IO_FAIR_BARRIERS: IntCounter = register_int_counter!(
+        "rfstore_io_fair_barriers_total",
+        "The number of ordering barriers selected by the keyspace-fair Raft IO scheduler."
+    )
+    .unwrap();
     pub static ref COLD_CAMPAIGN_EVENT_COUNTER_VEC: ColdCampaignEventCounterVec =
         register_static_int_counter_vec!(
             ColdCampaignEventCounterVec,
