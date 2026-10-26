@@ -309,7 +309,10 @@ based on size or policy.
 8. Optional IA prefetch for DAG requests.
 9. The coprocessor is executed via `parse_request_and_handle_remote_cop`.
 10. Metrics and logs are emitted.
-11. Response is serialized and returned.
+11. Response is serialized and returned. Its backing bytes retain the global
+    and keyspace permits until the transport releases them; dropping a response
+    also releases admission. The bounded final chunk is copied so it cannot
+    retain the complete response allocation.
 
 ### Why this design
 
@@ -352,7 +355,8 @@ cancellation destroys its owners: txn-file loads and IA-meta reads/writes use
 caller-owned async DFS futures and is cancellable, as are scan and encoding.
 Cancellation is checked at poll boundaries, after preparation drains (including
 errors), and before publishing a success. The task
-owns the permit and tracker through encoding and owns snapshot accounting until
+owns the tracker through encoding, transfers the permit to successful response
+backing bytes, and owns snapshot accounting until
 scan ends. The processing gauge counts started tasks until they finish, even
 after an HTTP disconnect. Queue wait and preparation consume the original deadline.
 Preparation and scan reach cooperative checkpoints, but individual synchronous operations,
