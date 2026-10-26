@@ -259,7 +259,6 @@ s3-region = "local"
 remote-compactor-addr = "http://127.0.0.1:19000/compact"
 
 [kvengine]
-build-fts-index = true
 remote-worker-addr = "http://127.0.0.1:19000/coprocessor"
 remote-coprocessor-addr = ""
 ```
