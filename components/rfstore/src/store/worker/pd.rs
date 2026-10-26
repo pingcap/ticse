@@ -2369,12 +2369,7 @@ impl PdRunner {
             .map(|_| self.cold_store_liveness_refreshing.clone());
         let f = async move {
             match resp.await {
-                Ok(response) => {
-                    pd_client::keyspace::update_keyspace_name_revision(
-                        response.get_keyspace_name_revision(),
-                        response.get_invalidated_keyspace_ids(),
-                        response.get_invalidate_all_keyspace_names(),
-                    );
+                Ok(_) => {
                     if let Some(dfs_measure) = dfs_measure {
                         dfs_measure.acknowledge();
                     }

@@ -370,6 +370,10 @@ Store initialization.
 - `readers` is a concurrent map of `ReadDelegate` for local reads.
 - `pending_msgs` keeps early vote or append messages for newly split regions.
 - `black_list` optionally filters regions, keyspaces, or tables.
+- Local keyspace Region counts include followers and are rebuilt while loading peers.
+  Crossing zero invalidates the metric-name cache; the first arriving Region
+  refreshes its name from PD, as does snapshot installation on a lagging peer.
+  Cross-keyspace Regions have no single tenant name.
 
 `RegionMap` tradeoffs.
 - End key BTree allows fast range scans for sync region queries.

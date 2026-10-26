@@ -1120,7 +1120,6 @@ impl PdClient for RpcClient {
 
         let mut req = pdpb::StoreHeartbeatRequest::default();
         req.set_header(self.header());
-        req.set_keyspace_name_revision(crate::keyspace::keyspace_name_revision());
         stats
             .mut_interval()
             .set_end_timestamp(UnixSecs::now().into_inner());
