@@ -140,7 +140,7 @@ mod tests {
         fn collect(&self, records: Arc<RawRecords>) {
             if let Ok(mut r) = self.records.lock() {
                 for (tag, record) in records.records.iter() {
-                    r.entry(tag.extra_attachment.to_vec())
+                    r.entry(tag.extra_attachment().to_vec())
                         .or_insert_with(RawRecord::default)
                         .merge(record);
                 }

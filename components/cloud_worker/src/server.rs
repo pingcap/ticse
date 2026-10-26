@@ -30,11 +30,16 @@ use hyper::{
 use kvengine::{
     CURRENT_COMPACTOR_VERSION, CompactionCtx, CompactionRequest, CompactionType,
     INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SCHEMA_OUT_OF_DATE_ERROR_CODE, SnapAccess,
+    compaction::prefetch::{SegmentFetcher, StreamedInputs, open_inputs},
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
     dfs::{DFS_REMOTE_CACHE_ADDR_HEADER, Dfs},
     local_compact,
-    metrics::ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
+    metrics::{
+        ENGINE_COMPACTION_STREAMING_DECISION_TOTAL,
+        ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC, RemoteCompactMemoryLimitStage,
+        StreamingDecision,
+    },
     table::{
         ChecksumType,
         columnar::ColumnarMetaCache,
@@ -79,7 +84,7 @@ use tracker::{
 };
 
 use crate::{
-    Config,
+    CompactionStreamingConfig, Config,
     coprocessor_pool::{CoprocessorPoolHandle, ExecutionControl, ExecutionError},
     encryption::KeyspaceEncryptionInfoCache,
     load_data::{self, LoadDataManager},
@@ -118,6 +123,11 @@ pub(crate) struct Context {
     pub memory_limiter: MemoryLimiter,
     pub txn_chunk_manager: TxnChunkManager,
     pub ia_ctx: IaCtx,
+    /// Where compaction reads input segments. Not an `Option`: the gate is per
+    /// request, in `pick_segment_fetcher`. Independent of `ia_ctx`, which is
+    /// the snapshot read path's cache — checksum and analyze stay on
+    /// whole-file reads under `strict_file_memory_quota` either way.
+    pub segment_fetcher: SegmentFetcher,
     pub read_columnar: bool,
     pub meta_file_cache: Arc<quick_cache::sync::Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     pub http_client: Arc<HttpClient>,
@@ -332,6 +342,164 @@ async fn handle_compaction_internal(
     resp
 }
 
+/// Decides whether a compaction reads its inputs by segment. `Err` carries why
+/// not, or `None` when the feature is off or the shape never has streamed
+/// inputs, which is not counted. `open_inputs` can still fall back for a file
+/// before `old_kv_size`.
+fn pick_segment_fetcher(
+    comp_req: &CompactionRequest,
+    streaming_config: &CompactionStreamingConfig,
+    segment_fetcher: &SegmentFetcher,
+) -> Result<SegmentFetcher, Option<StreamingDecision>> {
+    let can_stream = matches!(
+        comp_req.compaction_tp,
+        CompactionType::L0(_) | CompactionType::L1Plus(_) | CompactionType::Major(_)
+    );
+    if !streaming_config.enabled || !can_stream {
+        return Err(None);
+    }
+    let streamed_metas = comp_req.streamed_input_metas();
+    if streamed_metas.is_empty() {
+        return Err(Some(StreamingDecision::no_streamable_input));
+    }
+    // See `min_streamed_input_size` for why small requests read whole.
+    if streamed_metas.size() < streaming_config.min_streamed_input_size.0 {
+        return Err(Some(StreamingDecision::below_min_streamed_input_size));
+    }
+    Ok(segment_fetcher.clone())
+}
+
+/// One stage of the compaction's memory admission.
+fn acquire_compaction_memory(
+    memory_limiter: &MemoryLimiter,
+    request_size: u64,
+    stage: RemoteCompactMemoryLimitStage,
+    tag: &str,
+) -> Result<MemoryLimiterGuard, hyper::Response<hyper::Body>> {
+    memory_limiter
+        .acquire(request_size)
+        .map_err(|exceeded_size| {
+            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC
+                .get(stage)
+                .inc();
+            warn!("compaction memory limit exceeded";
+              "tag" => tag,
+              "stage" => stage.get_str(),
+              "request_size" => request_size,
+              "exceeded" => exceeded_size,
+              "limiter" => ?memory_limiter);
+            hyper::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(hyper::Body::from("memory limit exceeded"))
+                .unwrap()
+        })
+}
+
+/// What a compaction reserves once it knows whether it has streamed inputs. A
+/// streaming request keeps its measured figure even above `input_size * 2`,
+/// because that figure sizes what its output builder holds and the 2x does not.
+/// Clamped to the limiter's capacity, so an oversized request runs alone on an
+/// idle pod instead of being refused on every retry. If it then outgrows the
+/// pod, the OOM is the accepted cost: never compacting the range is worse.
+fn compaction_reservation(
+    comp_req: &CompactionRequest,
+    max_inflight_upload_size: u64,
+    streamed_inputs: Option<&StreamedInputs>,
+    limiter_capacity: u64,
+) -> u64 {
+    let size = comp_req.estimated_peak_memory(max_inflight_upload_size, streamed_inputs);
+    if streamed_inputs.is_some() {
+        size.min(limiter_capacity)
+    } else {
+        size
+    }
+}
+
+/// Reserves the compaction's memory and opens its streamed inputs. The lower
+/// bound comes first, so a full pod answers 503 before downloading any meta
+/// tail; the measured figure follows once the inputs are open.
+async fn reserve_memory_and_open_inputs(
+    ctx: &Context,
+    comp_req: &CompactionRequest,
+) -> Result<(Option<StreamedInputs>, [MemoryLimiterGuard; 2]), hyper::Response<hyper::Body>> {
+    let tag = comp_req.get_tag();
+    let picked = pick_segment_fetcher(
+        comp_req,
+        &ctx.config.compaction_streaming,
+        &ctx.segment_fetcher,
+    );
+    let (segment_fetcher, mut decision) = match picked {
+        Ok(fetcher) => (Some(fetcher), Some(StreamingDecision::streamed)),
+        Err(reason) => (None, reason),
+    };
+    let max_inflight_upload_size = ctx.config.compaction_limiter.max_inflight_upload_size.0;
+    let unmeasured = segment_fetcher.is_some().then(StreamedInputs::unmeasured);
+    let capacity = ctx.memory_limiter.capacity();
+    // Neither outcome reserves less: a fallback takes `input_size * 2`.
+    let lower_bound = compaction_reservation(
+        comp_req,
+        max_inflight_upload_size,
+        unmeasured.as_ref(),
+        capacity,
+    )
+    .min(comp_req.input_size * 2);
+    let lower_bound_guard = acquire_compaction_memory(
+        &ctx.memory_limiter,
+        lower_bound,
+        RemoteCompactMemoryLimitStage::lower_bound,
+        &tag,
+    )?;
+
+    // Opened here rather than inside the compaction so the reservation can
+    // measure the real segment and block sizes.
+    let streamed_inputs = match segment_fetcher {
+        Some(fetcher) => {
+            let opts = dfs::Options::default().with_shard(comp_req.shard_id, comp_req.shard_ver);
+            let segment_size = ctx.config.ia.segment_size as u64;
+            let inputs = open_inputs(&fetcher, segment_size, comp_req, opts)
+                .await
+                .map_err(|e| {
+                    error!("failed to open compaction inputs"; "tag" => &tag, "err" => %e);
+                    hyper::Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .body(format!("failed to open compaction inputs: {}", e).into())
+                        .unwrap()
+                })?;
+            if inputs.is_none() {
+                decision = Some(StreamingDecision::no_old_kv_size);
+            }
+            inputs
+        }
+        None => None,
+    };
+    // The same estimate with the opened inputs. It never drops below
+    // `lower_bound` (kvengine's monotonicity test pins that), so the guard below
+    // takes only the difference and the two guards together hold `measured`.
+    let measured = compaction_reservation(
+        comp_req,
+        max_inflight_upload_size,
+        streamed_inputs.as_ref(),
+        capacity,
+    );
+    // A streaming figure at exactly the capacity is the clamp's.
+    if streamed_inputs.is_some() && measured == capacity {
+        decision = Some(StreamingDecision::streamed_clamped);
+    }
+    let measured_guard = acquire_compaction_memory(
+        &ctx.memory_limiter,
+        measured - lower_bound,
+        RemoteCompactMemoryLimitStage::measured,
+        &tag,
+    )?;
+    // Counted once admitted, so a 503 and its retries count once.
+    if let Some(decision) = decision {
+        ENGINE_COMPACTION_STREAMING_DECISION_TOTAL
+            .get(decision)
+            .inc();
+    }
+    Ok((streamed_inputs, [lower_bound_guard, measured_guard]))
+}
+
 /// Execute a remote compaction request submitted by a tikv node.
 ///
 /// Performs three layers of admission control before building a
@@ -388,24 +556,12 @@ async fn execute_remote_compaction(
             None
         };
 
-    // Memory limit: acquires `input_size * 2` from the worker-wide `memory_limiter`
-    // for both reading and writing. If the limit is exceeded, returns HTTP 503.
-    let memory_limiter = ctx.memory_limiter.clone();
-    let request_size = comp_req.input_size * 2;
-    let mem_limiter_guard = match memory_limiter.acquire(request_size) {
-        Ok(guard) => guard,
-        Err(exceeded_size) => {
-            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.inc();
-            warn!("{} memory limit exceeded", comp_req.get_tag();
-                "request_size" => request_size, "exceeded" => exceeded_size,
-                "limiter" => ?memory_limiter);
-            let body = hyper::Body::from("memory limit exceeded");
-            return Ok(hyper::Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .body(body)
-                .unwrap());
-        }
-    };
+    let (streamed_inputs, mem_limiter_guards) =
+        match reserve_memory_and_open_inputs(&ctx, &comp_req).await {
+            Ok(admitted) => admitted,
+            Err(resp) => return Ok(resp),
+        };
+    let max_inflight_upload_size = ctx.config.compaction_limiter.max_inflight_upload_size.0;
 
     let encryption_key = if !comp_req.exported_encryption_meta.is_empty() {
         match cloud_encryption::current_data_key_from_encryption_meta_bytes(
@@ -454,12 +610,14 @@ async fn execute_remote_compaction(
         for_restore: false,
         checksum_type,
         columnar_meta_cache: ctx.columnar_meta_cache.clone(),
+        streamed_inputs,
+        max_inflight_upload_size,
     };
 
     // The actual compaction runs asynchronously on the thread pool.
     let task = thread_pool.spawn(tikv_util::init_task_local(async move {
         tikv_util::set_current_region(comp_ctx.req.shard_id);
-        let _guard = mem_limiter_guard;
+        let _guards = mem_limiter_guards;
         local_compact(&comp_ctx).await
     }));
 
@@ -1436,6 +1594,7 @@ mod tests {
 
     use flate2::read::GzDecoder;
     use kvproto::coprocessor::Request;
+    use tikv_util::config::ReadableSize;
     use tipb::{ExecType, Executor, TopN};
 
     use super::*;
@@ -1709,5 +1868,130 @@ mod tests {
         assert!(!set_topn_paging_size(&mut req, 50_000));
         assert_eq!(req.get_paging_size(), 50_000);
         assert_eq!(req.get_data(), &[0xff]);
+    }
+
+    /// A streaming request measured above `input_size * 2` keeps its figure: it
+    /// is what the output builder holds for a hot row's old versions. The clamp
+    /// keeps it admissible on an idle pod instead of refused on every retry.
+    #[test]
+    fn test_streamed_reservation_keeps_its_measure_up_to_the_limiter_capacity() {
+        let input = ReadableSize::mb(200).0;
+        let upload_cap = ReadableSize::mb(64).0;
+        let req = CompactionRequest {
+            input_size: input,
+            compaction_tp: kvengine::l1_plus_compaction_for_test(vec![1], vec![2], 1),
+            ..Default::default()
+        };
+        let mut inputs = StreamedInputs::unmeasured();
+        inputs.max_sst_block_uncompressed = ReadableSize::gb(1).0;
+        let measured = req.estimated_peak_memory(upload_cap, Some(&inputs));
+        assert!(measured > input * 2);
+
+        assert_eq!(
+            compaction_reservation(&req, upload_cap, Some(&inputs), u64::MAX),
+            measured
+        );
+        let capacity = ReadableSize::gb(2).0;
+        assert_eq!(
+            compaction_reservation(&req, upload_cap, Some(&inputs), capacity),
+            capacity
+        );
+        assert_eq!(
+            compaction_reservation(&req, upload_cap, None, capacity),
+            input * 2,
+            "a request without streamed inputs keeps today's figure"
+        );
+    }
+
+    /// Shapes that never have streamed inputs, and pools with the feature off,
+    /// are not counted; the rest name why they read whole.
+    #[test]
+    fn test_pick_segment_fetcher_names_why_a_request_reads_whole() {
+        let fetcher = SegmentFetcher::new(Arc::new(kvengine::dfs::InMemFs::new()), 1);
+        let mut config = CompactionStreamingConfig {
+            enabled: true,
+            min_streamed_input_size: ReadableSize(0),
+        };
+        let l1_plus = CompactionRequest {
+            compaction_tp: kvengine::l1_plus_compaction_for_test(vec![1], vec![2], 1),
+            ..Default::default()
+        };
+        let reason = |req: &CompactionRequest, config: &CompactionStreamingConfig| {
+            pick_segment_fetcher(req, config, &fetcher).err()
+        };
+        assert_eq!(
+            reason(&l1_plus, &config),
+            Some(Some(StreamingDecision::no_streamable_input))
+        );
+        assert_eq!(reason(&CompactionRequest::default(), &config), Some(None));
+        config.enabled = false;
+        assert_eq!(reason(&l1_plus, &config), Some(None));
+    }
+
+    /// Only bytes read by segment count toward `min-streamed-input-size`: an
+    /// input downloaded whole, such as an L0 table, gains nothing from
+    /// streaming however large it is.
+    #[test]
+    fn test_pick_segment_fetcher_counts_only_streamed_bytes() {
+        let fetcher = SegmentFetcher::new(Arc::new(kvengine::dfs::InMemFs::new()), 1);
+        let config = CompactionStreamingConfig::default();
+        let streamed_meta = |size: ReadableSize| kvengine::FileMeta {
+            cf: kvengine::WRITE_CF as i8,
+            level: 2,
+            file_type: kvengine::dfs::FileType::Sst,
+            table_meta_off: size.0 as u32,
+            ..Default::default()
+        };
+        // Id 1 has no `FileMeta`, so it is read whole and counts only in
+        // `input_size`.
+        let mut req = CompactionRequest {
+            compaction_tp: kvengine::l1_plus_compaction_for_test(vec![1], vec![2], 1),
+            input_size: ReadableSize::mb(210).0,
+            ..Default::default()
+        };
+        req.input_files
+            .insert(2, streamed_meta(ReadableSize::mb(10)));
+        assert_eq!(
+            pick_segment_fetcher(&req, &config, &fetcher).err(),
+            Some(Some(StreamingDecision::below_min_streamed_input_size))
+        );
+
+        req.input_files
+            .insert(2, streamed_meta(ReadableSize::mb(200)));
+        pick_segment_fetcher(&req, &config, &fetcher).unwrap();
+    }
+
+    #[test]
+    fn test_staged_acquire_releases_the_lower_bound_on_a_measured_rejection() {
+        let limiter = MemoryLimiter::new(150, None);
+        let lower = acquire_compaction_memory(
+            &limiter,
+            100,
+            RemoteCompactMemoryLimitStage::lower_bound,
+            "[1:1:1]",
+        )
+        .unwrap();
+        let rejected = ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC
+            .measured
+            .get();
+        let resp = acquire_compaction_memory(
+            &limiter,
+            150,
+            RemoteCompactMemoryLimitStage::measured,
+            "[1:1:1]",
+        )
+        .err()
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC
+                .measured
+                .get(),
+            rejected + 1,
+            "the 503 must say which acquire refused the request"
+        );
+        assert_eq!(limiter.used(), 100, "the lower bound is still held");
+        drop(lower);
+        assert_eq!(limiter.used(), 0, "a 503 must leave nothing held");
     }
 }
