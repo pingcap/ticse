@@ -37,7 +37,7 @@ use crate::{
     errors::*,
     store::{
         Engines, PeerTag, RaftApplyState, RaftContext, RaftState, RaftTruncatedState, RegionIdVer,
-        SLOW_LOG_DURATION, TERM_KEY, raft_group_backup::exporting, worker::ReadTask,
+        SLOW_LOG_DURATION, TERM_KEY, worker::ReadTask,
     },
 };
 
@@ -804,7 +804,6 @@ impl PeerStorage {
                 self.get_region_id()
             ));
         }
-        let previous_export_state = exporting::current_export_state(ctx, self.peer_id);
         // If the region is created by raft message, parent_id is always None, but it's
         // possible a split request is applied lately and added it to the
         // dependent, so we avoid adding dependent when splitting regions by
@@ -824,14 +823,6 @@ impl PeerStorage {
             None,
         );
         let last_index = snap.get_metadata().get_index();
-        exporting::restore_export_state(
-            ctx,
-            self.peer_id,
-            &region,
-            &shard_meta,
-            last_index,
-            previous_export_state,
-        );
         let last_term = snap.get_metadata().get_term();
         self.raft_state.last_index = last_index;
         self.raft_state.commit = last_index;

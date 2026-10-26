@@ -3,7 +3,7 @@
 //! Complete a keyspace range using only successfully requested Region coverage.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     ops::Bound::{Excluded, Included, Unbounded},
     time::Duration,
 };
@@ -11,11 +11,11 @@ use std::{
 use async_trait::async_trait;
 use futures::{StreamExt, stream::FuturesUnordered};
 use kvproto::metapb::{Region, Store};
-use pd_client::PdClient;
+use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
 
 use crate::{
     error::{Error, Result},
-    region_scan::{keyspace_region_range, scan_keyspace_regions},
+    region_scan::keyspace_region_range,
 };
 
 mod context;
@@ -26,12 +26,14 @@ pub use context::RequestContext;
 #[async_trait]
 pub trait RangeOperation: Sync {
     type Output: Send;
+    /// Returns successful, self-described Regions intersecting the encoded
+    /// ranges. Each returned Region retains its complete, unclipped range.
     async fn request_batch(
         &self,
         context: &RequestContext,
         store: &Store,
-        regions: &[Region],
-    ) -> Result<Vec<(u64, Self::Output)>>;
+        ranges: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<Vec<(Region, Self::Output)>>;
 }
 
 /// Successfully requested, disjoint Regions, ordered by start key.
@@ -47,15 +49,18 @@ impl<T> RegionTree<T> {
             .next_back()
             .filter(|(_, (old, _))| old.end_key > region.start_key)
             .map(|(key, _)| key.clone());
-        if let Some(key) = predecessor {
-            self.0.remove(&key);
+        let overlap_start = predecessor.as_ref().unwrap_or(&region.start_key);
+        let overlaps = (Included(overlap_start), Excluded(&region.end_key));
+        // Stores can observe different split/merge epochs in the same round.
+        // A late result from an older topology must not replace newer coverage.
+        if self
+            .0
+            .range::<Vec<u8>, _>(overlaps)
+            .any(|(_, (old, _))| old.get_region_epoch().version > region.get_region_epoch().version)
+        {
+            return;
         }
-        self.0
-            .extract_if(
-                (Included(&region.start_key), Excluded(&region.end_key)),
-                |_, _| true,
-            )
-            .for_each(drop);
+        self.0.extract_if(overlaps, |_, _| true).for_each(drop);
         self.0.insert(region.start_key.clone(), (region, output));
     }
 
@@ -85,6 +90,8 @@ pub async fn request_keyspace<O: RangeOperation>(
     operation: &O,
 ) -> Result<Vec<(Region, O::Output)>> {
     let (start, end) = keyspace_region_range(keyspace_id);
+    // TODO: GPT arbitrarily added this overall request timeout.
+    // Change it before merging.
     tokio::time::timeout(timeout, async {
         let security_mgr = pd.get_security_mgr();
         let context = RequestContext {
@@ -94,60 +101,43 @@ pub async fn request_keyspace<O: RangeOperation>(
             timeout,
         };
         let mut tree = RegionTree(BTreeMap::new());
-        let stores = pd.get_all_stores_async(true).await?;
         loop {
             let missing = tree.missing_ranges(&start, &end);
             if missing.is_empty() {
                 return Ok(tree.0.into_values().collect());
             }
-            let regions = scan_keyspace_regions(pd, keyspace_id).await?;
-            let mut store_regions = BTreeMap::<u64, Vec<Region>>::new();
-            for (region, leader) in regions {
-                // Gaps are ordered and disjoint. Only the first gap ending
-                // after this Region starts can determine whether it overlaps.
-                let index = missing.partition_point(|(_, end)| *end <= region.start_key);
-                if missing
-                    .get(index)
-                    .is_some_and(|(start, _)| *start < region.end_key)
-                {
-                    store_regions
-                        .entry(leader.store_id)
-                        .or_default()
-                        .push(region);
-                }
-            }
+            let stores = get_all_stores_except_tiflash_async(pd, true).await?;
             let context = &context;
             let mut batches = stores
                 .iter()
-                .filter_map(|store| {
-                    store_regions
-                        .remove(&store.id)
-                        .map(|regions| (store, regions))
-                })
-                .map(|(store, regions)| async move {
-                    let outputs = operation.request_batch(context, store, &regions).await?;
-                    Ok::<_, Error>((regions, outputs))
-                })
+                .map(|store| operation.request_batch(context, store, &missing))
                 .collect::<FuturesUnordered<_>>();
             while let Some(batch) = batches.next().await {
-                let (regions, outputs) = batch?;
-                let regions_by_id: HashMap<_, _> =
-                    regions.iter().map(|region| (region.id, region)).collect();
-                for (id, output) in outputs {
-                    let region = regions_by_id.get(&id).copied().ok_or_else(|| {
-                        Error::RangeRequestFailed(format!("unrequested region {id}"))
-                    })?;
+                for (region, output) in batch? {
                     if region.start_key < start
                         || region.end_key > end
                         || region.start_key >= region.end_key
                     {
                         return Err(Error::RangeRequestFailed(format!(
-                            "region {id} is outside keyspace {keyspace_id}"
+                            "region {} is outside keyspace {keyspace_id}",
+                            region.id
                         )));
                     }
-                    tree.insert(region.clone(), output);
+                    let index = missing.partition_point(|(_, end)| *end <= region.start_key);
+                    if missing
+                        .get(index)
+                        .is_none_or(|(start, _)| *start >= region.end_key)
+                    {
+                        return Err(Error::RangeRequestFailed(format!(
+                            "region {} does not intersect the requested ranges",
+                            region.id
+                        )));
+                    }
+                    tree.insert(region, output);
                 }
             }
+            // TODO: GPT arbitrarily chose this hard-coded retry interval.
+            // Change it before merging.
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     })
@@ -177,10 +167,8 @@ mod tests {
     #[derive(Default)]
     struct TestPd {
         security_mgr: Arc<SecurityManager>,
-        regions: Vec<pdpb::Region>,
-        fail_scan: bool,
+        stores: Vec<Store>,
         fail_store: bool,
-        scans: AtomicUsize,
         store_lookups: AtomicUsize,
     }
 
@@ -196,13 +184,7 @@ mod tests {
         }
 
         fn scan_regions(&self, _: Vec<u8>, _: Vec<u8>, _: usize) -> PdFuture<Vec<pdpb::Region>> {
-            self.scans.fetch_add(1, Ordering::Relaxed);
-            let result = if self.fail_scan {
-                Err(pd_client::Error::Other(tikv_util::box_err!("scan failed")))
-            } else {
-                Ok(self.regions.clone())
-            };
-            Box::pin(async move { result })
+            panic!("range requests must discover regions on stores");
         }
 
         fn get_all_stores_async(&self, _: bool) -> PdFuture<Vec<Store>> {
@@ -212,35 +194,39 @@ mod tests {
                     "store lookup failed"
                 )))
             } else {
-                let mut store = Store::default();
-                store.id = 1;
-                Ok(vec![store])
+                Ok(self.stores.clone())
             };
             Box::pin(async move { result })
         }
     }
 
     fn test_pd() -> TestPd {
+        TestPd {
+            stores: vec![Store {
+                id: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn test_regions() -> [Region; 2] {
         let (start, end) = keyspace_region_range(1);
         let middle = Key::from_raw(b"x\0\0\x01m").into_encoded();
-        let mut pd = TestPd::default();
-        for (id, start, end) in [(1, start, middle.clone()), (2, middle, end)] {
-            let mut region = pdpb::Region::default();
-            region.mut_region().id = id;
-            region.mut_region().start_key = start;
-            region.mut_region().end_key = end;
-            region.mut_leader().store_id = 1;
-            pd.regions.push(region);
-        }
-        pd
+        [(1, start, middle.clone()), (2, middle, end)].map(|(id, start_key, end_key)| Region {
+            id,
+            start_key,
+            end_key,
+            ..Default::default()
+        })
     }
 
     #[derive(Default)]
     struct TestOperation {
         security_mgr: Arc<SecurityManager>,
-        requests: Mutex<Vec<Vec<u64>>>,
+        requests: Mutex<Vec<(u64, Vec<(Vec<u8>, Vec<u8>)>)>>,
         fail: bool,
-        response_ids: Option<Vec<u64>>,
+        responses: Option<Vec<Region>>,
     }
 
     #[async_trait]
@@ -250,16 +236,16 @@ mod tests {
         async fn request_batch(
             &self,
             context: &RequestContext,
-            _: &Store,
-            regions: &[Region],
-        ) -> Result<Vec<(u64, ())>> {
+            store: &Store,
+            ranges: &[(Vec<u8>, Vec<u8>)],
+        ) -> Result<Vec<(Region, ())>> {
             assert_eq!(context.cluster_id, 42);
             assert_eq!(context.timeout, Duration::from_secs(5));
             assert!(Arc::ptr_eq(&context.security_mgr, &self.security_mgr));
             self.requests
                 .lock()
                 .unwrap()
-                .push(regions.iter().map(|r| r.id).collect());
+                .push((store.id, ranges.to_vec()));
             if self.fail {
                 // Even a 503 must not be classified or retried by the executor.
                 return Err(Error::HttpError(
@@ -267,11 +253,18 @@ mod tests {
                     "operation failed".into(),
                 ));
             }
-            let ids = self
-                .response_ids
-                .clone()
-                .unwrap_or_else(|| vec![regions[0].id]);
-            Ok(ids.into_iter().map(|id| (id, ())).collect())
+            let regions = self.responses.clone().unwrap_or_else(|| {
+                test_regions()
+                    .into_iter()
+                    .filter(|region| {
+                        ranges
+                            .iter()
+                            .any(|(start, end)| region.start_key < *end && region.end_key > *start)
+                    })
+                    .take(1)
+                    .collect()
+            });
+            Ok(regions.into_iter().map(|region| (region, ())).collect())
         }
     }
 
@@ -289,18 +282,21 @@ mod tests {
             results.iter().map(|(r, ())| r.id).collect::<Vec<_>>(),
             vec![1, 2]
         );
+        let [_, second] = test_regions();
         assert_eq!(
             *operation.requests.lock().unwrap(),
-            vec![vec![1, 2], vec![2]]
+            vec![
+                (1, vec![keyspace_region_range(1)]),
+                (1, vec![(second.start_key, second.end_key)]),
+            ]
         );
-        assert_eq!(pd.scans.load(Ordering::Relaxed), 2);
+        assert_eq!(pd.store_lookups.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
     async fn test_routing_and_operation_errors_abort_without_retry() {
-        for failure in ["scan", "store", "operation"] {
+        for failure in ["store", "operation"] {
             let mut pd = test_pd();
-            pd.fail_scan = failure == "scan";
             pd.fail_store = failure == "store";
             let operation = TestOperation {
                 security_mgr: pd.security_mgr.clone(),
@@ -311,10 +307,6 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains(failure), "{err:?}");
-            assert_eq!(
-                pd.scans.load(Ordering::Relaxed),
-                usize::from(failure != "store")
-            );
             assert_eq!(pd.store_lookups.load(Ordering::Relaxed), 1);
             assert_eq!(
                 operation.requests.lock().unwrap().len(),
@@ -325,10 +317,24 @@ mod tests {
 
     #[tokio::test]
     async fn test_successful_responses_allow_reordering_and_duplicates() {
-        let pd = test_pd();
+        let mut pd = test_pd();
+        pd.stores.push(Store {
+            id: 2,
+            ..Default::default()
+        });
+        let mut tiflash = Store {
+            id: 3,
+            ..Default::default()
+        };
+        let mut label = kvproto::metapb::StoreLabel::default();
+        label.key = "engine".into();
+        label.value = "tiflash".into();
+        tiflash.labels.push(label);
+        pd.stores.push(tiflash);
+        let [first, second] = test_regions();
         let operation = TestOperation {
             security_mgr: pd.security_mgr.clone(),
-            response_ids: Some(vec![2, 1, 2]),
+            responses: Some(vec![second.clone(), first, second]),
             ..Default::default()
         };
         let results = request_keyspace(&pd, 1, Duration::from_secs(5), &operation)
@@ -341,22 +347,71 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![1, 2]
         );
-        assert_eq!(pd.scans.load(Ordering::Relaxed), 1);
+        let requests = operation.requests.lock().unwrap();
+        let mut requested_stores = requests.iter().map(|(store, _)| *store).collect::<Vec<_>>();
+        requested_stores.sort_unstable();
+        assert_eq!(requested_stores, vec![1, 2]);
+        let expected_ranges = vec![keyspace_region_range(1)];
+        assert!(
+            requests
+                .iter()
+                .all(|(_, ranges)| *ranges == expected_ranges)
+        );
     }
 
     #[tokio::test]
-    async fn test_unrequested_response_id_aborts() {
-        let pd = test_pd();
-        let operation = TestOperation {
-            security_mgr: pd.security_mgr.clone(),
-            response_ids: Some(vec![3]),
+    async fn test_results_outside_requested_ranges_abort() {
+        let [first, _] = test_regions();
+        for (region, expected_error) in [
+            (
+                Region {
+                    id: 3,
+                    start_key: b"a".to_vec(),
+                    end_key: b"z".to_vec(),
+                    ..Default::default()
+                },
+                "outside keyspace",
+            ),
+            (first, "does not intersect the requested ranges"),
+        ] {
+            let pd = test_pd();
+            let operation = TestOperation {
+                security_mgr: pd.security_mgr.clone(),
+                responses: Some(vec![region]),
+                ..Default::default()
+            };
+            let error = request_keyspace(&pd, 1, Duration::from_secs(5), &operation)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected_error), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_late_parent_does_not_replace_newer_split_coverage() {
+        let mut tree = RegionTree(BTreeMap::new());
+        let mut parent = Region {
+            id: 1,
+            start_key: b"a".to_vec(),
+            end_key: b"z".to_vec(),
             ..Default::default()
         };
-        let error = request_keyspace(&pd, 1, Duration::from_secs(5), &operation)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("unrequested region 3"));
-        assert_eq!(pd.scans.load(Ordering::Relaxed), 1);
+        parent.mut_region_epoch().version = 1;
+        tree.insert(parent.clone(), ());
+        let mut child = Region {
+            id: 2,
+            start_key: b"m".to_vec(),
+            end_key: b"z".to_vec(),
+            ..Default::default()
+        };
+        child.mut_region_epoch().version = 2;
+        tree.insert(child, ());
+        tree.insert(parent, ());
+        assert_eq!(
+            tree.missing_ranges(b"a", b"z"),
+            vec![(b"a".to_vec(), b"m".to_vec())]
+        );
+        assert_eq!(tree.0.len(), 1);
     }
 
     #[test]

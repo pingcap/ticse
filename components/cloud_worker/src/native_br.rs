@@ -3107,6 +3107,20 @@ pub mod v1x {
             [
                 ..,
                 "cluster",
+                "raft_group_backup",
+                "rotate_initial_snapshots",
+            ] => match method {
+                Method::POST => (
+                    raft_group_backup::handle_rotate_initial_snapshots(ctx)
+                        .await
+                        .json_with_status(StatusCode::OK),
+                    "x_rotate_raft_group_backup_initial_snapshots",
+                ),
+                _ => method_not_allowed(&ctx),
+            },
+            [
+                ..,
+                "cluster",
                 "raft_group_backup_export",
                 action @ ("enable" | "disable"),
             ] => match method {
@@ -4489,6 +4503,20 @@ pub mod test_utils {
             futures::executor::block_on(async {
                 Ok(box_try!(self.inner.post(
                     format!("api/v1/x/cluster/raft_group_backup_export/{}?keyspace_id={keyspace_id}", if enabled { "enable" } else { "disable" }),
+                    &DummyRequest {},
+                ).await))
+            })
+        }
+
+        /// Rotates every Region's initial snapshot from durable metadata,
+        /// returning the successfully requested Region IDs.
+        pub fn rotate_raft_group_backup_initial_snapshots(
+            &self,
+            keyspace_id: u32,
+        ) -> HttpResult<Vec<u64>> {
+            futures::executor::block_on(async {
+                Ok(box_try!(self.inner.post(
+                    format!("api/v1/x/cluster/raft_group_backup/rotate_initial_snapshots?keyspace_id={keyspace_id}"),
                     &DummyRequest {},
                 ).await))
             })

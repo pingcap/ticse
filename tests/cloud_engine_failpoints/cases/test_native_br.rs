@@ -1,6 +1,7 @@
 // Copyright 2025 PingCAP, Inc.
 
 use std::{
+    collections::HashSet,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -9,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use api_version::ApiV2;
 use bytes::Bytes;
 use chrono::{TimeZone, Utc};
 use cloud_encryption::KeyspaceEncryptionConfig;
@@ -21,7 +23,7 @@ use cloud_worker::native_br::{
     },
 };
 use collections::HashMap;
-use futures::executor::block_on;
+use futures::{TryStreamExt, executor::block_on};
 use kvengine::dfs::new_dfs_from_config;
 use kvproto::{
     kvrpcpb::Op,
@@ -54,7 +56,11 @@ use test_cloud_server::{
 };
 use test_pd_client::{PdWrapper, TestPdControlServer};
 use tikv::{config::TikvConfig, storage::mvcc::TimeStamp};
-use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, info};
+use tikv_util::{
+    codec::bytes::encode_bytes,
+    config::{ReadableDuration, ReadableSize},
+    info,
+};
 use tokio::runtime::Runtime;
 use txn_types::Key;
 
@@ -1113,6 +1119,35 @@ fn test_native_br_service_x(
     fail::remove(mock_get_keyspace_fp2);
 }
 
+fn restore_raft_group_backup(
+    client: &NativeBrSvcClient,
+    restore_id: u64,
+    backup_name: &str,
+    source_keyspace_id: u32,
+    target_keyspace_name: &str,
+) -> RestoredRaftGroupBackupView {
+    block_on(client.restore_raft_group_backup(
+        restore_id,
+        backup_name,
+        source_keyspace_id,
+        target_keyspace_name,
+    ))
+    .unwrap();
+    TryWaiter::timeout(100).interval(1).must_wait_result(
+        || {
+            let task = block_on(client.get_task_status(restore_id)).unwrap();
+            match task.state() {
+                TaskState::Done { info } => Ok(serde_json::from_value(info.clone()).unwrap()),
+                TaskState::Error { error } => {
+                    panic!("raft-group backup restore failed: {}", error)
+                }
+                _ => Err("restore task is pending"),
+            }
+        },
+        || "raft-group backup restore task did not finish".to_owned(),
+    )
+}
+
 #[test]
 fn test_api_v1_x_raft_group_backup_and_restore() {
     native_br::common::step_to_stdout();
@@ -1134,6 +1169,11 @@ fn test_api_v1_x_raft_group_backup_and_restore() {
         conf.dfs = dfs_config.clone();
         conf.rfengine.lightweight_backup = true;
         conf.raft_store.enable_inner_key_offset = true;
+        // Keep no-KV log GC from advancing snapshot indexes during the
+        // metadata-only rotation comparison.
+        conf.raft_store.raft_log_gc_tick_interval = ReadableDuration::secs(3600);
+        // Keep the log tail in memtables until both snapshots are captured.
+        conf.rocksdb.writecf.write_buffer_size = ReadableSize::mb(64);
     })
     .pd(pd_wrapper)
     .build();
@@ -1180,6 +1220,13 @@ fn test_api_v1_x_raft_group_backup_and_restore() {
     br_cli
         .create_raft_group_backup(SOURCE_KEYSPACE_ID)
         .unwrap_err();
+    assert!(
+        br_cli
+            .rotate_raft_group_backup_initial_snapshots(SOURCE_KEYSPACE_ID)
+            .unwrap_err()
+            .to_string()
+            .contains("export is stopped")
+    );
     let enabled = br_cli
         .set_raft_group_backup_export_enabled(SOURCE_KEYSPACE_ID, true)
         .unwrap();
@@ -1200,6 +1247,73 @@ fn test_api_v1_x_raft_group_backup_and_restore() {
         random_value::<VALUE_SIZE>,
     );
     let backup = br_cli.create_raft_group_backup(SOURCE_KEYSPACE_ID).unwrap();
+    let dfs = new_dfs_from_config(dfs_config.clone());
+    let original_meta =
+        native_br::raft_group_backup::load_backup_meta(dfs.as_ref(), &backup.backup_name).unwrap();
+
+    // Advance durable metadata, then rotate every Region through the HTTP API.
+    for &region_id in &enabled {
+        cluster.flush_memtable(region_id).unwrap();
+        assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
+    }
+    assert_eq!(
+        br_cli
+            .rotate_raft_group_backup_initial_snapshots(SOURCE_KEYSPACE_ID)
+            .unwrap(),
+        enabled
+    );
+    assert_eq!(
+        native_br::raft_group_backup::load_backup_meta(dfs.as_ref(), &backup.backup_name).unwrap(),
+        original_meta
+    );
+
+    // A later backup must restore from rotated snapshots and their new log tail.
+    client.put_kv(0..DATA_LEN, &source_key, random_value::<VALUE_SIZE>);
+    let previous_backup = br_cli.create_raft_group_backup(SOURCE_KEYSPACE_ID).unwrap();
+    let rotated_meta =
+        native_br::raft_group_backup::load_backup_meta(dfs.as_ref(), &previous_backup.backup_name)
+            .unwrap();
+    for region in &rotated_meta.regions {
+        let original = original_meta
+            .regions
+            .iter()
+            .find(|original| original.region_id == region.region_id)
+            .unwrap();
+        assert!(
+            region.get_state().get_initial_snapshot().index
+                > original.get_state().get_initial_snapshot().index
+        );
+    }
+
+    // A repeated enable advances metadata through Raft while leaving flushed
+    // data unchanged. Both backups retain the unflushed writes after that data.
+    br_cli
+        .set_raft_group_backup_export_enabled(SOURCE_KEYSPACE_ID, true)
+        .unwrap();
+    br_cli
+        .rotate_raft_group_backup_initial_snapshots(SOURCE_KEYSPACE_ID)
+        .unwrap();
+    let backup = br_cli.create_raft_group_backup(SOURCE_KEYSPACE_ID).unwrap();
+    assert_ne!(backup.backup_name, previous_backup.backup_name);
+    let latest_meta =
+        native_br::raft_group_backup::load_backup_meta(dfs.as_ref(), &backup.backup_name).unwrap();
+    for region in &latest_meta.regions {
+        let previous = rotated_meta
+            .regions
+            .iter()
+            .find(|previous| previous.region_id == region.region_id)
+            .unwrap();
+        let snapshot = region.get_state().get_initial_snapshot();
+        let previous_snapshot = previous.get_state().get_initial_snapshot();
+        assert_eq!(snapshot.index, previous_snapshot.index);
+        let (_, metadata) =
+            rfstore::store::peer_storage::decode_snap_data(&snapshot.snapshot_data).unwrap();
+        let (_, previous_metadata) =
+            rfstore::store::peer_storage::decode_snap_data(&previous_snapshot.snapshot_data)
+                .unwrap();
+        assert!(metadata.sequence > previous_metadata.sequence);
+        assert!(metadata.sequence > snapshot.index);
+    }
     let mut expected = client.dump_ref_store();
     expected.rewrite_keyspace_prefix(TARGET_KEYSPACE_ID);
     let disabled = br_cli
@@ -1222,46 +1336,206 @@ fn test_api_v1_x_raft_group_backup_and_restore() {
     br_cli.create_raft_group_backup(SOURCE_KEYSPACE_ID).unwrap();
     assert!(backup.backup_name.ends_with("_0000000000000001.meta"));
 
-    block_on(br_cli.restore_raft_group_backup(
-        1,
-        &backup.backup_name,
-        SOURCE_KEYSPACE_ID,
-        &format!("ks{TARGET_KEYSPACE_ID}"),
-    ))
-    .unwrap();
+    // Restore both real snapshots and compare their resulting data.
+    for (offset, backup) in [&previous_backup, &backup].iter().enumerate() {
+        let restore_id = offset as u64 + 1;
+        let restored = restore_raft_group_backup(
+            &br_cli,
+            restore_id,
+            &backup.backup_name,
+            SOURCE_KEYSPACE_ID,
+            &format!("ks{TARGET_KEYSPACE_ID}"),
+        );
+        assert_eq!(restored.source_keyspace_id, SOURCE_KEYSPACE_ID);
+        assert_eq!(restored.target_cluster_id, cluster_id);
+        assert_eq!(restored.target_keyspace_id, TARGET_KEYSPACE_ID);
+        assert_eq!(restored.target_keyspace_name, "ks2");
+        assert_eq!(restored.tolerated_err, 0);
 
-    TryWaiter::timeout(100).interval(1).must_wait(
-        || {
-            let task = block_on(br_cli.get_task_status(1)).unwrap();
-            match task.state() {
-                TaskState::Done { .. } => true,
-                TaskState::Error { error } => {
-                    panic!("raft-group backup restore failed: {}", error)
-                }
-                _ => false,
-            }
-        },
-        || "raft-group backup restore task did not finish".to_owned(),
-    );
-
-    let task = block_on(br_cli.get_task_status(1)).unwrap();
-    let TaskState::Done { info } = task.state() else {
-        unreachable!();
-    };
-    let restored = serde_json::from_value::<RestoredRaftGroupBackupView>(info.clone()).unwrap();
-    assert_eq!(restored.source_keyspace_id, SOURCE_KEYSPACE_ID);
-    assert_eq!(restored.target_cluster_id, cluster_id);
-    assert_eq!(restored.target_keyspace_id, TARGET_KEYSPACE_ID);
-    assert_eq!(restored.target_keyspace_name, "ks2");
-    assert_eq!(restored.tolerated_err, 0);
-
-    let (existed, deleted) = client
-        .verify_data_with_given_ref_store(&expected, None, &RequestOptions::default())
-        .unwrap();
-    assert_eq!(existed, DATA_LEN);
-    assert_eq!(deleted, 0);
+        let (existed, deleted) = client
+            .verify_data_with_given_ref_store(&expected, None, &RequestOptions::default())
+            .unwrap();
+        assert_eq!(existed, DATA_LEN);
+        assert_eq!(deleted, 0);
+    }
 
     fail::remove(mock_get_keyspace_fp);
+}
+
+#[test]
+fn test_raft_group_backup_publishes_once_per_store_for_all_regions() {
+    const SOURCE_KEYSPACE_ID: u32 = 1;
+    const TARGET_KEYSPACE_ID: u32 = 2;
+    const DATA_LEN: usize = 90;
+    const REGION_COUNT: usize = 9;
+    const BACKUP_ROUNDS: u8 = 10;
+
+    let _guard = FailpointGuard::new().cfg("pd_ctl::mock_get_keyspace_by_name", "return");
+    let runtime = Runtime::new().unwrap();
+    let _enter = runtime.enter();
+    let (_temp_dir, _oss, dfs_config) = prepare_dfs("raft_group_backup_batch_");
+    let nodes = alloc_node_id_vec(3);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(nodes.clone(), |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.rfengine.lightweight_backup = true;
+        conf.raft_store.enable_inner_key_offset = true;
+        conf.raft_store.raft_log_export_segment_size = ReadableSize::gb(1);
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(
+        vec![alloc_node_id()],
+        TikvWorkerOptions {
+            backup_skip_keyspace_meta: true,
+            restore_timeout_pd_control: Duration::from_secs(3),
+            ..Default::default()
+        },
+    );
+    cluster.wait_region_replicated(&[], 3);
+    let pd_client = cluster.get_pd_client();
+    pd_client.disable_default_operator();
+    for keyspace_id in [SOURCE_KEYSPACE_ID, TARGET_KEYSPACE_ID] {
+        runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+            keyspace_id,
+            format!("ks{keyspace_id}"),
+            &Default::default(),
+            false,
+        ));
+    }
+
+    // Keep several requested Regions on every Store, with stable leadership.
+    let mut client = cluster.new_client();
+    client.split_keyspace(SOURCE_KEYSPACE_ID);
+    client.split_keyspace(TARGET_KEYSPACE_ID);
+    let source_key = i_to_keyspace_key(SOURCE_KEYSPACE_ID);
+    client.put_kv(0..DATA_LEN, &source_key, |_| vec![0; 64]);
+    for offset in 1..REGION_COUNT {
+        client.split(&source_key(offset * DATA_LEN / REGION_COUNT));
+    }
+    let stores = nodes
+        .iter()
+        .map(|node| cluster.get_store_id(*node))
+        .collect::<Vec<_>>();
+    for index in 0..REGION_COUNT {
+        let region = client.get_region_by_key(&source_key(index * DATA_LEN / REGION_COUNT));
+        let store_id = stores[index % stores.len()];
+        let peer = region
+            .peers
+            .iter()
+            .find(|peer| peer.store_id == store_id)
+            .unwrap()
+            .clone();
+        cluster.transfer_leader(region.id, peer);
+    }
+    let cluster_id = pd_client.get_cluster_id().unwrap();
+    let br_cli = NativeBrSvcClient::new(
+        cluster_id,
+        cluster.tikv_worker_endpoints(),
+        Arc::new(SecurityManager::default()),
+    )
+    .unwrap();
+    assert_eq!(
+        br_cli
+            .set_raft_group_backup_export_enabled(SOURCE_KEYSPACE_ID, true)
+            .unwrap()
+            .len(),
+        REGION_COUNT
+    );
+    br_cli.create_raft_group_backup(SOURCE_KEYSPACE_ID).unwrap();
+
+    // A partial Region range returns a full export on its leader Store.
+    // Other Stores acknowledge an empty local selection.
+    let region = client.get_region_by_key(&source_key(0));
+    runtime.block_on(async {
+        let security_mgr = pd_client.get_security_mgr();
+        let context = native_br::range_request::RequestContext {
+            cluster_id,
+            client: security_mgr.http_client(hyper::Client::builder()).unwrap(),
+            security_mgr,
+            timeout: Duration::from_secs(10),
+        };
+        let request = rfstore::store::raft_group_backup::exporting::RangeRequest {
+            cluster_id: context.cluster_id,
+            ranges: vec![(encode_bytes(&source_key(1)), encode_bytes(&source_key(2)))],
+        };
+        for store in get_all_stores_except_tiflash_async(pd_client.as_ref(), true)
+            .await
+            .unwrap()
+        {
+            let response = context
+                .post(&store, "/raft-group-backup/backup", &request)
+                .await
+                .unwrap();
+            assert!(response.status().is_success());
+            let response: rfenginepb::RaftGroupBackupResponse =
+                protobuf::parse_from_bytes(response.body()).unwrap();
+            if store.id != stores[0] {
+                assert!(response.results.is_empty());
+                continue;
+            }
+            assert_eq!(response.results.len(), 1);
+            let export = response.results[0].get_export();
+            assert_eq!(export.region_id, region.id);
+            assert_eq!(export.start_key, encode_bytes(&region.raw_start));
+            assert_eq!(export.end_key, encode_bytes(&region.raw_end));
+        }
+    });
+    let dfs = new_dfs_from_config(dfs_config.clone());
+    let read_segments = || {
+        block_on(
+            native_br::raft_group_backup::BackupStorage::new(dfs.as_ref())
+                .read_segment_metadata(4usize)
+                .try_collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    let mut previous = read_segments()
+        .into_iter()
+        .map(|segment| segment.segment_id)
+        .collect::<HashSet<_>>();
+    let mut backups = Vec::with_capacity(2);
+
+    // Count durable objects rather than scheduler calls, and retain real
+    // backups for independent restore verification.
+    for round in 1..=BACKUP_ROUNDS {
+        client.put_kv(0..DATA_LEN, &source_key, |_| vec![round; 64]);
+        let backup = br_cli.create_raft_group_backup(SOURCE_KEYSPACE_ID).unwrap();
+        let mut counts = HashMap::default();
+        for segment in read_segments() {
+            if previous.insert(segment.segment_id) {
+                *counts.entry(segment.store_id).or_insert(0usize) += 1;
+            }
+        }
+        assert_eq!(counts.len(), stores.len(), "round {round}: {counts:?}");
+        for store_id in &stores {
+            assert_eq!(counts.get(store_id), Some(&1), "round {round}: {counts:?}");
+        }
+        if round == 1 || round == BACKUP_ROUNDS {
+            backups.push((backup, client.dump_ref_store()));
+        }
+    }
+
+    // Both an earlier backup and the latest one must restore their own data.
+    let mut scan_client = runtime.block_on(cluster.new_txn_client());
+    let start = ApiV2::get_keyspace_prefix_by_id(TARGET_KEYSPACE_ID);
+    let end = ApiV2::get_keyspace_prefix_by_id(TARGET_KEYSPACE_ID + 1);
+    for (offset, (backup, mut expected)) in backups.into_iter().enumerate() {
+        let restore_id = offset as u64 + 1;
+        let restored = restore_raft_group_backup(
+            &br_cli,
+            restore_id,
+            &backup.backup_name,
+            SOURCE_KEYSPACE_ID,
+            &format!("ks{TARGET_KEYSPACE_ID}"),
+        );
+        assert_eq!(restored.tolerated_err, 0);
+        expected.rewrite_keyspace_prefix(TARGET_KEYSPACE_ID);
+        let count = runtime
+            .block_on(scan_client.verify_data_by_scan(&expected, Some((&start, &end))))
+            .unwrap();
+        assert_eq!(count, DATA_LEN);
+    }
 }
 
 #[test]

@@ -902,15 +902,45 @@ impl<'a> PeerMsgHandler<'a> {
                 current_size,
                 callback,
             } => self.on_force_switch_mem_table(current_size, callback),
+            // TODO: unify name of the following four messages.
+            // RaftLogExport is legacy name.
             CasualMessage::ExportRaftGroupBackup {
+                requested,
+                ready,
+                callback,
+            } => {
+                if !self.fsm.peer.is_leader() {
+                    let error = Error::NotLeader(
+                        self.region_id(),
+                        self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id()),
+                    );
+                    self.ctx.export_batch.complete(callback, Err(error));
+                    return;
+                }
+                self.fsm.export.request_log_export(
+                    &self.fsm.peer,
+                    self.ctx,
+                    requested,
+                    ready,
+                    callback,
+                );
+            }
+            CasualMessage::RotateRaftGroupBackupInitialSnapshot {
                 requested,
                 callback,
             } => {
-                self.fsm
-                    .export
-                    .request_log_export(&self.fsm.peer, self.ctx, requested, callback);
+                let result = self.fsm.peer.rotate_initial_snapshot(
+                    self.ctx,
+                    &requested,
+                    &mut self.fsm.export,
+                );
+                callback(result);
             }
-            CasualMessage::RaftLogExportState { peer_id, update } => {
+            CasualMessage::RaftLogExportState {
+                // TODO: 在 Peer 的 Casual Message 里面塞 peer id 是担心什么？
+                peer_id,
+                update,
+            } => {
                 if peer_id == self.fsm.peer.peer_id() {
                     self.fsm
                         .peer

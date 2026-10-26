@@ -13,7 +13,7 @@ mod source;
 mod stats;
 
 pub(crate) use client::backup;
-pub use client::set_export_enabled;
+pub use client::{rotate_initial_snapshots, set_export_enabled};
 pub(crate) use manifest::backup_name;
 pub use manifest::load_backup_meta;
 pub use replay::{BatchId, RegionProgress, ReplaySession};

@@ -28,6 +28,8 @@ use crate::{
     },
 };
 
+// TODO: GPT arbitrarily chose this hard-coded retry interval.
+// Change it before merging.
 const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 /// A durable upper bound for one Region. The exporter reads its starting index

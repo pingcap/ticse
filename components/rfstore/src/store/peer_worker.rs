@@ -553,8 +553,11 @@ impl RaftWorker {
 
     fn handle_store_msg(&mut self) {
         while let Ok(msg) = self.store_fsm.receiver.try_recv() {
-            // Releasing the publication slot does not inspect Peer state.
-            if !matches!(msg, StoreMsg::RaftLogExportPublished) {
+            // Export scheduling messages do not inspect Peer state.
+            if !matches!(
+                msg,
+                StoreMsg::RaftLogExportPublished | StoreMsg::FlushRaftGroupBackup { .. }
+            ) {
                 self.sync_aux_worker();
             }
             let mut store_handler = StoreMsgHandler::new(&mut self.store_fsm, &mut self.ctx);

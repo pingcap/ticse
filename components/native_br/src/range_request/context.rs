@@ -38,6 +38,8 @@ impl RequestContext {
             .unwrap();
         let body = Bytes::from(serde_json::to_vec(request).unwrap());
         let start = Instant::now();
+        // TODO: GPT arbitrarily chose this hard-coded retry interval.
+        // Change it before merging.
         let retry_delay = Duration::from_millis(200);
         loop {
             let remaining = self.timeout.saturating_sub(start.elapsed());

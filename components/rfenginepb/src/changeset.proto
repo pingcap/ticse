@@ -131,7 +131,7 @@ message RegionExportState {
     RegionExportStateVersion version = 4;
 }
 
-// Opaque snapshot selected by its Raft log index.
+// Snapshot selected only by Raft log index.
 message InitialSnapshot {
     uint64 index = 1;
     bytes snapshot_data = 2;

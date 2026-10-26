@@ -536,32 +536,21 @@ loads the materialized snapshots into the keyspace pipeline
 ([implementation](src/raft_group_backup/restore.rs)):
 - Raft-group backup is an explicit backup type. Ordinary backup requests do
   not request Raft-group export or return export positions.
-- A Raft-group backup scans one exact Region tree from PD, groups Regions by
-  their reported leader Store, and requests each Region with its ID and range
-  version. A Store captures one Raft commit index after the coordinator obtained
-  `backup_ts`, exports through that index, and publishes the partial segment.
-  Normal commit progress after that capture does not invalidate the result; the
-  backup never requires Region logs to become idle. Membership-only epoch
-  changes do not invalidate the request. Adding another completion condition
-  requires explicit approval from a non-agent developer.
-- Backup and export controls share `src/range_request.rs`. Operations log and
-  classify transport and per-Region failures, returning successful Regions or
-  a terminal error. Store preparation stops at its first failing Region and
-  returns that error. After publication, Stores return a state or failure reason
-  for every requested Region.
-  The executor retains completed range coverage and propagates routing or
-  operation errors immediately. When an operation returns partial successes,
-  it rescans PD and exports only current Regions overlapping the remaining
-  gaps. A returned Region from a new topology replaces only previously collected
-  states that overlap its range, so later retries remain limited to uncovered
-  ranges. The manifest is published only after the collected states select one
-  exact, gap-free Region tree.
-- Restore reads only that Raft-group backup meta. Each `RegionExport` stores Region
-  ID, range version, and range beside its selected `RegionExportState`; Region
-  identity is not a field of the export state or initial_snapshot envelope.
-  The snapshot payload remains opaque to the state join. A backup position must
-  have an initial_snapshot, validated against the manifest Region before
-  streaming any log segments.
+- A backup captures a fixed Raft commit index after `backup_ts`. Later commits
+  and membership-only epoch changes must not delay completion; Region logs need
+  not become idle. Adding another completion condition requires explicit
+  approval from a non-agent developer.
+- [Range requests](src/range_request.rs) discover leaders on Stores to tolerate
+  topology changes independently of PD's leader view. The worker and Store
+  protocols must be upgraded together. Publication still requires exact,
+  gap-free Region coverage.
+- Explicit snapshot rotation must not force a data flush or alter existing
+  manifests. It refreshes future backup baselines while preserving their replay
+  tails. Stopped export requires an explicit mode change.
+- Region identity belongs beside the group-scoped export state. Restore must
+  validate the selected snapshot against that identity before replay. Snapshot
+  ordering and replay boundaries follow the
+  [rfstore export contract](../rfstore/MAINTAINER_GUIDE.md#persistence-pipeline-rfengine-and-io-worker).
 - Missed export-state gossip across leader changes can very rarely leave peers
   using different initial snapshots and publish Raft ranges out of order.
   Restore streams contiguous blocks immediately and retains only metadata beyond

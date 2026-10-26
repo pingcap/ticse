@@ -102,6 +102,16 @@ lazy_static! {
             "Total number of Raft log export state messages sent"
         )
         .unwrap();
+    pub static ref NATIVE_BR_RAFT_LOG_EXPORT_STATE_BYTES: IntCounter = register_int_counter!(
+        "native_br_raft_log_export_state_bytes_total",
+        "Export state payload bytes, including the format prefix, accepted by Raft transport per target peer"
+    )
+    .unwrap();
+    pub static ref NATIVE_BR_RAFT_LOG_EXPORT_RAFT_MESSAGE_BYTES: IntCounter = register_int_counter!(
+        "native_br_raft_log_export_raft_message_bytes_total",
+        "Serialized export state RaftMessage bytes accepted by Raft transport per target peer, excluding gRPC and TCP framing"
+    )
+    .unwrap();
     pub static ref NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_WRITE_DURATION_SECONDS: Histogram =
         register_histogram!(
             "native_br_raft_log_export_rfengine_write_duration_seconds",

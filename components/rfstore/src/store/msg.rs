@@ -232,6 +232,10 @@ impl ApplyMsg {
 
 pub enum StoreMsg {
     Tick,
+    /// Publish a backup request after all of its local targets are ready.
+    FlushRaftGroupBackup {
+        regions: Vec<u64>,
+    },
     /// Release the Store's publication slot after all objects are durable.
     RaftLogExportPublished,
     Start {
@@ -767,7 +771,12 @@ pub enum CasualMessage {
     },
     ExportRaftGroupBackup {
         requested: exporting::BackupRegion,
+        ready: tikv_util::callback::Callback<()>,
         callback: tikv_util::callback::Callback<crate::Result<rfenginepb::RegionExport>>,
+    },
+    RotateRaftGroupBackupInitialSnapshot {
+        requested: exporting::BackupRegion,
+        callback: tikv_util::callback::Callback<crate::Result<()>>,
     },
     RaftLogExportState {
         peer_id: u64,
@@ -848,6 +857,9 @@ impl fmt::Debug for CasualMessage {
             }
             CasualMessage::ExportRaftGroupBackup { requested, .. } => {
                 write!(fmt, "export committed logs for {}", requested.region_id)
+            }
+            CasualMessage::RotateRaftGroupBackupInitialSnapshot { requested, .. } => {
+                write!(fmt, "rotate initial snapshot for {}", requested.region_id)
             }
             CasualMessage::RaftLogExportState { peer_id, .. } => {
                 write!(fmt, "update raft log export state for peer {peer_id}")

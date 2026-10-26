@@ -1160,10 +1160,8 @@ Backup and WAL tracking notes.
 - rfengine backup validates cluster id from StoreIdent.
 - Optional backup_ts waits are coordinated via ConcurrencyManager.
 - [Raft-group backup](../rfstore/src/store/raft_group_backup/mod.rs) is independent
-  of ordinary lightweight backup. A successful response must match the requested
-  Region range version and cover its captured Raft commit index. Normal commit
-  progress after capture must not delay completion. Region identity accompanies
-  the group-scoped export state rather than becoming part of that state.
+  of ordinary lightweight backup. Normal commit progress after the captured
+  target must not delay completion.
 - WAL progress is returned asynchronously via rfengine callbacks.
 
 Recovery and blacklist.

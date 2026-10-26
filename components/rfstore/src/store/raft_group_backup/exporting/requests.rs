@@ -1,6 +1,9 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::collections::HashSet;
+
 use kvproto::{errorpb, metapb, raft_serverpb::RegionLocalState};
+use raftstore::RegionInfoAccessor;
 use serde::{Deserialize, Serialize};
 use tikv_util::{box_err, future::paired_future_callback};
 
@@ -10,9 +13,8 @@ use crate::{
     store::{Callback, CasualMessage, StoreMsg, peer_storage::load_last_peer_state},
 };
 
-/// One Region and range version requested by a raft-group backup
-/// coordinator.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+/// One locally selected Region and range version submitted to a Peer.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BackupRegion {
     /// Region ID assigned by PD.
     pub region_id: u64,
@@ -37,22 +39,47 @@ impl BackupRegion {
     }
 }
 
-/// Request for the durable raft-group backup positions of specific Regions.
+/// Store-side backup or export-control request over encoded, half-open ranges.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct BackupRequest {
+pub struct RangeRequest {
     /// PD cluster ID expected by the Store.
     pub cluster_id: u64,
-    /// Regions whose committed logs must be exported.
-    pub regions: Vec<BackupRegion>,
+    /// Ordered, disjoint ranges. Empty start/end keys denote negative/positive
+    /// infinity, respectively.
+    pub ranges: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
-/// Request to change raft-group backup export for specific Regions.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ControlRequest {
-    /// PD cluster ID expected by the Store.
-    pub cluster_id: u64,
-    /// Regions whose raft-group backup export mode must change.
-    pub regions: Vec<BackupRegion>,
+impl RangeRequest {
+    /// Validates the request and selects each intersecting local leader once.
+    /// Backup admission rechecks the selected epoch and leadership because
+    /// the accessor follows asynchronous Raft notifications.
+    pub fn local_leader_regions(
+        &self,
+        accessor: &RegionInfoAccessor,
+    ) -> Result<Vec<metapb::Region>> {
+        if self
+            .ranges
+            .iter()
+            .any(|(start, end)| !end.is_empty() && start >= end)
+            || self.ranges.windows(2).any(|pair| {
+                let (_, end) = &pair[0];
+                let (start, _) = &pair[1];
+                end.is_empty() || end > start
+            })
+        {
+            return Err(box_err!("ranges must be ordered, disjoint, and nonempty"));
+        }
+        let mut seen = HashSet::new();
+        let mut regions = Vec::new();
+        for (start, end) in &self.ranges {
+            for info in accessor.get_regions_in_range_opt(start, end, true, false, 0) {
+                if info.is_leader() && seen.insert(info.region.id) {
+                    regions.push(info.region);
+                }
+            }
+        }
+        Ok(regions)
+    }
 }
 
 /// Published Region states or per-Region request-resolution failures.
@@ -88,37 +115,84 @@ pub(super) fn matching_peer(
     Ok((peer_id, region_state))
 }
 
-/// Requests export on each local Peer. Scheduling and result collection belong
-/// to rfstore; the export worker has no backup request state.
+/// Prepares all local Peers before requesting one Store-wide publication.
+/// Preparation acknowledges durable targets and visible initial snapshots;
+/// completion still waits for published export progress covering each target.
 pub async fn collect_export_states(
     router: RaftRouter,
     requested_regions: Vec<BackupRegion>,
-) -> Result<BackupResults> {
-    Ok(
-        futures::future::join_all(requested_regions.into_iter().map(|requested| {
-            let router = router.clone();
-            async move {
-                let region_id = requested.region_id;
-                let (callback, future) = paired_future_callback();
-                router.send_casual_msg(
+) -> BackupResults {
+    let mut preparations = Vec::with_capacity(requested_regions.len());
+    let mut completions = Vec::with_capacity(requested_regions.len());
+    for requested in requested_regions {
+        let region_id = requested.region_id;
+        let (ready, preparation) = paired_future_callback();
+        let (callback, completion) = paired_future_callback();
+        router.send_casual_msg(
+            region_id,
+            CasualMessage::ExportRaftGroupBackup {
+                requested,
+                ready,
+                callback,
+            },
+        );
+        preparations.push(async move { preparation.await.ok().map(|()| region_id) });
+        completions.push(async move {
+            let result = completion.await.unwrap_or_else(|err| {
+                Err(box_err!(
+                    "failed to wait for region {} export: {}",
                     region_id,
-                    CasualMessage::ExportRaftGroupBackup {
-                        requested,
-                        callback,
-                    },
-                );
-                let result = future.await.unwrap_or_else(|err| {
+                    err
+                ))
+            });
+            (region_id, result)
+        });
+    }
+    // A dropped preparation belongs to a waiter that already completed or
+    // failed. Its completion carries the result, without requiring a flush.
+    let regions = futures::future::join_all(preparations)
+        .await
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    if !regions.is_empty() {
+        router.send_store_msg(StoreMsg::FlushRaftGroupBackup { regions });
+    }
+    futures::future::join_all(completions).await
+}
+
+/// Rotates each Region's initial snapshot using its latest durable metadata.
+/// Unchanged metadata succeeds without forcing a flush or log publication.
+pub async fn rotate_initial_snapshots(
+    router: RaftRouter,
+    regions: Vec<BackupRegion>,
+) -> Vec<(u64, std::result::Result<(), errorpb::Error>)> {
+    futures::future::join_all(regions.into_iter().map(|requested| {
+        let router = router.clone();
+        async move {
+            let region_id = requested.region_id;
+            let (callback, future) = paired_future_callback();
+            router.send_casual_msg(
+                region_id,
+                CasualMessage::RotateRaftGroupBackupInitialSnapshot {
+                    requested,
+                    callback,
+                },
+            );
+            let result = future
+                .await
+                .unwrap_or_else(|err| {
                     Err(box_err!(
-                        "failed to wait for region {} export: {}",
+                        "failed to wait for region {} rotation: {}",
                         region_id,
                         err
                     ))
-                });
-                (region_id, result)
-            }
-        }))
-        .await,
-    )
+                })
+                .map_err(errorpb::Error::from);
+            (region_id, result)
+        }
+    }))
+    .await
 }
 
 /// Proposes control changes in parallel and waits for each local Raft apply.
@@ -170,4 +244,91 @@ pub async fn set_export_enabled(
         }
     }))
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use raft::StateRole;
+    use raftstore::RegionInfo;
+
+    use super::*;
+
+    #[test]
+    fn test_range_request_selects_intersecting_leaders_once() {
+        let regions = [
+            (1, b"a", b"m", StateRole::Leader),
+            (2, b"m", b"t", StateRole::Follower),
+            (3, b"t", b"z", StateRole::Leader),
+        ]
+        .iter()
+        .map(|(id, start, end, role)| {
+            RegionInfo::new(
+                metapb::Region {
+                    id: *id,
+                    start_key: start.to_vec(),
+                    end_key: end.to_vec(),
+                    ..Default::default()
+                },
+                *role,
+                0,
+            )
+        })
+        .collect();
+        let accessor = RegionInfoAccessor::new_with_regions_for_test(regions);
+        tikv_util::defer!(accessor.stop());
+        let request = RangeRequest {
+            cluster_id: 42,
+            ranges: vec![
+                (b"b".to_vec(), b"c".to_vec()),
+                (b"f".to_vec(), b"t".to_vec()),
+            ],
+        };
+        let selected = request.local_leader_regions(&accessor).unwrap();
+        assert_eq!(
+            selected.iter().map(|region| region.id).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(selected[0].start_key, b"a");
+        assert_eq!(selected[0].end_key, b"m");
+
+        for (ranges, expected) in [
+            (vec![(Vec::new(), Vec::new())], vec![1, 3]),
+            (Vec::new(), Vec::new()),
+        ] {
+            let request = RangeRequest {
+                cluster_id: 42,
+                ranges,
+            };
+            let selected = request.local_leader_regions(&accessor).unwrap();
+            assert_eq!(
+                selected.iter().map(|region| region.id).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn test_range_request_rejects_invalid_or_overlapping_ranges() {
+        let accessor = RegionInfoAccessor::new_with_regions_for_test(Vec::new());
+        tikv_util::defer!(accessor.stop());
+        for ranges in [
+            vec![(b"b".to_vec(), b"a".to_vec())],
+            vec![(b"a".to_vec(), b"a".to_vec())],
+            vec![
+                (b"a".to_vec(), b"m".to_vec()),
+                (b"f".to_vec(), b"z".to_vec()),
+            ],
+            vec![
+                (b"m".to_vec(), b"z".to_vec()),
+                (b"a".to_vec(), b"f".to_vec()),
+            ],
+            vec![(b"a".to_vec(), Vec::new()), (b"m".to_vec(), b"z".to_vec())],
+        ] {
+            let request = RangeRequest {
+                cluster_id: 42,
+                ranges,
+            };
+            request.local_leader_regions(&accessor).unwrap_err();
+        }
+    }
 }

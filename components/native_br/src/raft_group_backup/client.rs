@@ -21,7 +21,7 @@ use rfstore::store::raft_group_backup::exporting;
 use slog_global::{info, warn};
 use tikv_util::{http::HeaderExt, time::Instant};
 
-use super::manifest::{publish_backup_meta, region_export_matches_region};
+use super::manifest::publish_backup_meta;
 use crate::{
     error::{Error, Result},
     range_request::{RangeOperation, RequestContext, request_keyspace},
@@ -78,16 +78,10 @@ impl RangeOperation for BackupOperation {
         &self,
         context: &RequestContext,
         store: &Store,
-        regions: &[metapb::Region],
-    ) -> Result<Vec<(u64, RegionExport)>> {
+        ranges: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<Vec<(metapb::Region, RegionExport)>> {
         let response = async {
-            let body = request_store(
-                context,
-                store,
-                "/raft-group-backup/backup",
-                &backup_request(context, regions),
-            )
-            .await?;
+            let body = request_store(context, store, "/raft-group-backup/backup", ranges).await?;
             let mut response = RaftGroupBackupResponse::new();
             response
                 .merge_from_bytes(&body)
@@ -98,18 +92,12 @@ impl RangeOperation for BackupOperation {
                 .map(|result| {
                     let output = match result.result {
                         Some(ExportResult::Export(export)) => {
-                            if regions.iter().any(|region| {
-                                result.region_id == region.id
-                                    && region_export_matches_region(&export, region)
-                            }) {
-                                Ok(export)
-                            } else {
-                                Err(rfstore::Error::EpochNotMatch(
-                                    "returned export does not match the requested region".into(),
-                                    Vec::new(),
-                                )
-                                .into())
+                            if result.region_id != export.region_id {
+                                return Err(Error::RangeRequestFailed(
+                                    "returned export does not match the result region ID".into(),
+                                ));
                             }
+                            Ok(export)
                         }
                         Some(ExportResult::Error(error)) => Err(decode_region_error(&error)?),
                         None => Err(errorpb::Error {
@@ -122,12 +110,24 @@ impl RangeOperation for BackupOperation {
                 .collect::<Result<Vec<_>>>()
         }
         .await;
-        successful_regions("backup", store.id, response)
+        Ok(successful_regions("backup", store.id, response)?
+            .into_iter()
+            .map(|export| {
+                let mut region = metapb::Region::new();
+                region.id = export.region_id;
+                region.mut_region_epoch().version = export.epoch_version;
+                region.start_key = export.start_key.clone();
+                region.end_key = export.end_key.clone();
+                (region, export)
+            })
+            .collect())
     }
 }
 
-struct ControlOperation {
-    enabled: bool,
+enum ControlOperation {
+    Enable,
+    Disable,
+    RotateInitialSnapshots,
 }
 
 #[async_trait]
@@ -137,19 +137,20 @@ impl RangeOperation for ControlOperation {
         &self,
         context: &RequestContext,
         store: &Store,
-        regions: &[metapb::Region],
-    ) -> Result<Vec<(u64, ())>> {
-        let operation = if self.enabled { "enable" } else { "disable" };
-        let path = if self.enabled {
-            "/raft-group-backup/enable"
-        } else {
-            "/raft-group-backup/disable"
+        ranges: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<Vec<(metapb::Region, ())>> {
+        let (operation, path) = match self {
+            Self::Enable => ("enable", "/raft-group-backup/enable"),
+            Self::Disable => ("disable", "/raft-group-backup/disable"),
+            Self::RotateInitialSnapshots => (
+                "rotate_initial_snapshots",
+                "/raft-group-backup/rotate-initial-snapshots",
+            ),
         };
         let response = async {
-            let body =
-                request_store(context, store, path, &control_request(context, regions)).await?;
+            let body = request_store(context, store, path, ranges).await?;
             let results =
-                serde_json::from_slice::<Vec<(u64, std::result::Result<(), Vec<u8>>)>>(&body)
+                serde_json::from_slice::<Vec<(u64, std::result::Result<Vec<u8>, Vec<u8>>)>>(&body)
                     .map_err(|err| Error::RangeRequestFailed(err.to_string()))?;
             results
                 .into_iter()
@@ -157,7 +158,17 @@ impl RangeOperation for ControlOperation {
                     Ok((
                         id,
                         match result {
-                            Ok(()) => Ok(()),
+                            Ok(bytes) => {
+                                let region: metapb::Region = protobuf::parse_from_bytes(&bytes)
+                                    .map_err(|err| Error::RangeRequestFailed(err.to_string()))?;
+                                if id != region.id {
+                                    return Err(Error::RangeRequestFailed(
+                                        "returned metadata does not match the result region ID"
+                                            .into(),
+                                    ));
+                                }
+                                Ok(region)
+                            }
                             Err(error) => Err(decode_region_error(&error)?),
                         },
                     ))
@@ -165,7 +176,10 @@ impl RangeOperation for ControlOperation {
                 .collect::<Result<Vec<_>>>()
         }
         .await;
-        successful_regions(operation, store.id, response)
+        Ok(successful_regions(operation, store.id, response)?
+            .into_iter()
+            .map(|region| (region, ()))
+            .collect())
     }
 }
 
@@ -175,7 +189,7 @@ fn successful_regions<T>(
     operation: &str,
     store_id: u64,
     response: Result<Vec<(u64, std::result::Result<T, errorpb::Error>)>>,
-) -> Result<Vec<(u64, T)>> {
+) -> Result<Vec<T>> {
     let response = match response {
         Ok(response) => response,
         Err(err) => {
@@ -188,7 +202,7 @@ fn successful_regions<T>(
     let mut successes = Vec::new();
     for (region_id, result) in response {
         match result {
-            Ok(output) => successes.push((region_id, output)),
+            Ok(output) => successes.push(output),
             Err(err) => {
                 warn!("raft-group backup request failed";
                     "operation" => operation, "store_id" => store_id,
@@ -213,7 +227,11 @@ pub async fn set_export_enabled(
     enabled: bool,
     timeout: Duration,
 ) -> Result<Vec<u64>> {
-    let operation = ControlOperation { enabled };
+    let operation = if enabled {
+        ControlOperation::Enable
+    } else {
+        ControlOperation::Disable
+    };
     Ok(request_keyspace(pd, keyspace_id, timeout, &operation)
         .await?
         .into_iter()
@@ -221,30 +239,25 @@ pub async fn set_export_enabled(
         .collect())
 }
 
-fn control_request(
-    context: &RequestContext,
-    regions: &[metapb::Region],
-) -> exporting::ControlRequest {
-    exporting::ControlRequest {
-        cluster_id: context.cluster_id,
-        regions: regions
-            .iter()
-            .map(exporting::BackupRegion::from_region)
-            .collect(),
-    }
-}
-
-fn backup_request(
-    context: &RequestContext,
-    regions: &[metapb::Region],
-) -> exporting::BackupRequest {
-    exporting::BackupRequest {
-        cluster_id: context.cluster_id,
-        regions: regions
-            .iter()
-            .map(exporting::BackupRegion::from_region)
-            .collect(),
-    }
+/// Rotates initial snapshots across a complete keyspace using durable metadata.
+/// Returns the successfully requested Region IDs in range order. Unchanged
+/// metadata succeeds without forcing a flush. A timeout may leave a partially
+/// rotated range; repeated requests are safe.
+pub async fn rotate_initial_snapshots(
+    pd: &dyn PdClient,
+    keyspace_id: u32,
+    timeout: Duration,
+) -> Result<Vec<u64>> {
+    Ok(request_keyspace(
+        pd,
+        keyspace_id,
+        timeout,
+        &ControlOperation::RotateInitialSnapshots,
+    )
+    .await?
+    .into_iter()
+    .map(|(region, ())| region.id)
+    .collect())
 }
 
 // Response interpretation and retries are internal to the operations.
@@ -252,12 +265,18 @@ async fn request_store(
     context: &RequestContext,
     store: &Store,
     path: &str,
-    request: &impl serde::Serialize,
+    ranges: &[(Vec<u8>, Vec<u8>)],
 ) -> Result<Bytes> {
+    let request = exporting::RangeRequest {
+        cluster_id: context.cluster_id,
+        ranges: ranges.to_vec(),
+    };
     let start = Instant::now();
+    // TODO: GPT arbitrarily chose this hard-coded retry interval.
+    // Change it before merging.
     let retry_delay = Duration::from_millis(200);
     loop {
-        let response = context.post(store, path, request).await?;
+        let response = context.post(store, path, &request).await?;
         let status = response.status();
         if status.is_success() {
             return Ok(response.into_body());
@@ -330,7 +349,7 @@ mod tests {
                 ])
             )
             .unwrap(),
-            vec![(1, 10)],
+            vec![10],
         );
         assert!(matches!(
             successful_regions::<()>(

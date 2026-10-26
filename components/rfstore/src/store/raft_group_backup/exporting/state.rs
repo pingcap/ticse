@@ -20,8 +20,10 @@ use crate::{
     store::{
         Peer, PeerFsm, RaftContext, StoreMeta,
         metrics::{
+            NATIVE_BR_RAFT_LOG_EXPORT_RAFT_MESSAGE_BYTES,
             NATIVE_BR_RAFT_LOG_EXPORT_RAFT_MESSAGE_COUNTER,
             NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_WRITE_DURATION_SECONDS,
+            NATIVE_BR_RAFT_LOG_EXPORT_STATE_BYTES,
         },
         peer::PreprocessContext,
         peer_storage::{
@@ -45,8 +47,17 @@ pub fn new_initial_snapshot(region: &Region, meta: &ShardMeta) -> InitialSnapsho
 /// Peer-local backup targets and a hint to reconsider its durable metadata.
 #[derive(Default)]
 pub(crate) struct PeerContext {
-    waiters: Vec<(u64, Callback<Result<()>>)>,
+    waiters: Vec<Waiter>,
     pending_advance: bool,
+}
+
+/// Preparation is acknowledged separately so one Store request can publish all
+/// of its Regions together. Dropping preparation means completion already
+/// succeeded or failed, so this waiter needs no publication from the request.
+struct Waiter {
+    index: u64,
+    ready: Option<Callback<()>>,
+    callback: Callback<Result<()>>,
 }
 
 impl PeerContext {
@@ -105,7 +116,14 @@ impl PeerContext {
             peer.broadcast_export_state(ctx, &state);
         }
         ctx.export_batch.requests.regions.insert(peer.region_id);
-        ctx.export_batch.requests.flush_requested |= !self.waiters.is_empty();
+        for waiter in &mut self.waiters {
+            if waiter.index > peer.durable_commit_index {
+                continue;
+            }
+            if let Some(ready) = waiter.ready.take() {
+                ctx.export_batch.callbacks.push(ready);
+            }
+        }
     }
 
     /// Register a backup target on rfstore. Only the post-write notification
@@ -115,6 +133,7 @@ impl PeerContext {
         peer: &Peer,
         ctx: &mut RaftContext,
         requested: BackupRegion,
+        ready: Callback<()>,
         callback: Callback<Result<rfenginepb::RegionExport>>,
     ) {
         let raft = ctx.global.engines.raft.clone();
@@ -148,7 +167,11 @@ impl PeerContext {
             return;
         }
         let index = peer.get_store().commit_index();
-        self.waiters.push((index, callback));
+        self.waiters.push(Waiter {
+            index,
+            ready: Some(ready),
+            callback,
+        });
         self.schedule();
     }
 
@@ -156,28 +179,78 @@ impl PeerContext {
         if !state.has_initial_snapshot() {
             return;
         }
-        for (_, callback) in self
+        for waiter in self
             .waiters
-            .extract_if(.., |(index, _)| *index <= state.exported_index)
+            .extract_if(.., |waiter| waiter.index <= state.exported_index)
         {
-            batch.complete(callback, Ok(()));
+            batch.complete(waiter.callback, Ok(()));
         }
     }
 
     pub(crate) fn fail_log_export(&mut self, peer: &Peer, batch: &mut Batch, error: impl ToString) {
         let message = error.to_string();
-        for (_, callback) in self.waiters.drain(..) {
+        for waiter in self.waiters.drain(..) {
             let error = crate::Error::ExportNotReady {
                 region_id: peer.region_id,
                 peer_id: peer.peer.id,
                 message: message.clone(),
             };
-            batch.complete(callback, Err(error));
+            batch.complete(waiter.callback, Err(error));
         }
     }
 }
 
 impl Peer {
+    /// Refreshes the snapshot without flushing data or discarding exported
+    /// logs. Metadata already covered by the installed snapshot is a
+    /// successful no-op.
+    pub(crate) fn rotate_initial_snapshot(
+        &mut self,
+        ctx: &mut RaftContext,
+        requested: &BackupRegion,
+        export: &mut PeerContext,
+    ) -> Result<()> {
+        let region = self.get_preprocessed_region();
+        if !requested.matches(region) {
+            return Err(crate::Error::EpochNotMatch(
+                format!("requested {requested:?}"),
+                vec![region.clone()],
+            ));
+        }
+        if !self.export_control().is_running() {
+            return Err(tikv_util::box_err!("export is stopped"));
+        }
+        let meta = self.get_store().shard_meta.as_ref().unwrap();
+        if !meta.initial_flushed() {
+            return Err(crate::Error::ExportNotReady {
+                region_id: self.region_id,
+                peer_id: self.peer_id(),
+                message: "export initial_snapshot metadata is not initial-flushed".to_owned(),
+            });
+        }
+        if meta.seq.max(meta.data_sequence) > self.durable_commit_index {
+            return Err(crate::Error::ExportNotReady {
+                region_id: self.region_id,
+                peer_id: self.peer_id(),
+                message: "export initial_snapshot metadata is not durable".to_owned(),
+            });
+        }
+        let mut state = RegionExportState::new();
+        state.set_initial_snapshot(new_initial_snapshot(region, meta));
+        state.exported_index = state.get_initial_snapshot().index;
+        state.version = RegionExportStateVersion::V1;
+        if let Some(current) = current_export_state(ctx, self.peer_id()) {
+            let previous = current.clone();
+            join_export_state(&mut state, current);
+            if state == previous {
+                return Ok(());
+            }
+        }
+        self.install_export_state(ctx, &state, export);
+        self.broadcast_export_state(ctx, &state);
+        Ok(())
+    }
+
     /// Apply only the new files and progress reported by the publisher.
     pub(crate) fn apply_export_update(
         &mut self,
@@ -259,8 +332,13 @@ impl Peer {
             extra_msg.set_type(ExtraMessageType::MsgPreLoadRegionResponse);
             msg.set_extra_msg(extra_msg);
             msg.set_extra_ctx(data.clone());
+            let message_bytes = msg.compute_size() as u64;
             match trans.send(msg) {
-                Ok(()) => NATIVE_BR_RAFT_LOG_EXPORT_RAFT_MESSAGE_COUNTER.inc(),
+                Ok(()) => {
+                    NATIVE_BR_RAFT_LOG_EXPORT_RAFT_MESSAGE_COUNTER.inc();
+                    NATIVE_BR_RAFT_LOG_EXPORT_STATE_BYTES.inc_by(data.len() as u64);
+                    NATIVE_BR_RAFT_LOG_EXPORT_RAFT_MESSAGE_BYTES.inc_by(message_bytes);
+                }
                 Err(err) => {
                     error!("failed to propagate raft log export state";
                         "tag" => self.tag(), "target" => ?target, "err" => ?err);
@@ -356,43 +434,6 @@ impl PreprocessContext<'_> {
     }
 }
 
-/// Retain published progress only when it covers the received snapshot.
-/// A snapshot is not evidence that its entries were exported. Otherwise the
-/// exporter must generate an initial snapshot from the restored metadata.
-pub(crate) fn restore_export_state(
-    ctx: &mut RaftContext,
-    peer_id: u64,
-    region: &kvproto::metapb::Region,
-    meta: &ShardMeta,
-    index: u64,
-    previous: Option<RegionExportState>,
-) {
-    let control = Control::from_meta(meta);
-    if !control.is_running() {
-        ctx.raft_wb.set_state(
-            peer_id,
-            region.id,
-            meta.range.keyspace_id,
-            RAFT_LOG_EXPORT_STATE_KEY,
-            &[],
-        );
-        return;
-    }
-    let previous =
-        previous.filter(|state| state.has_initial_snapshot() && state.exported_index >= index);
-    if let Some(state) = previous {
-        write_export_state(&mut ctx.raft_wb, peer_id, region, &state);
-        return;
-    }
-    ctx.raft_wb.set_state(
-        peer_id,
-        region.id,
-        meta.range.keyspace_id,
-        RAFT_LOG_EXPORT_STATE_KEY,
-        &[],
-    );
-}
-
 fn encode_raft_log_export_state(state: &RegionExportState) -> Vec<u8> {
     let state = encode_export_state(state);
     let mut data = Vec::with_capacity(RAFT_LOG_EXPORT_STATE_PREFIX.len() + state.len());
@@ -441,14 +482,12 @@ pub struct Published {
 pub(crate) struct PublicationRequests {
     pub regions: HashSet<u64>,
     pub bytes: usize,
-    pub flush_requested: bool,
 }
 
 impl PublicationRequests {
     pub fn extend(&mut self, other: Self) {
         self.regions.extend(other.regions);
         self.bytes = self.bytes.saturating_add(other.bytes);
-        self.flush_requested |= other.flush_requested;
     }
 }
 
@@ -460,7 +499,12 @@ pub struct Batch {
 }
 
 impl Batch {
-    fn complete(&mut self, callback: Callback<Result<()>>, result: Result<()>) {
+    /// Delivers completion after this Raft batch's writes become visible.
+    pub(crate) fn complete<T: Send + 'static>(
+        &mut self,
+        callback: Callback<Result<T>>,
+        result: Result<T>,
+    ) {
         self.callbacks.push(Box::new(move |()| callback(result)));
     }
 
@@ -511,19 +555,13 @@ pub fn load_ready_export_state(
         .filter(|state| state.has_initial_snapshot() && state.exported_index >= min_index)
 }
 
-/// Select the latest initial snapshot and retain only later file references.
+/// Select the initial snapshot with the larger index and retain only later file
+/// references. Equal indexes preserve the current snapshot.
 fn join_export_state(state: &mut RegionExportState, mut other: RegionExportState) {
-    let order = other
-        .get_initial_snapshot()
-        .index
-        .cmp(&state.get_initial_snapshot().index)
-        .then_with(|| {
-            other
-                .get_initial_snapshot()
-                .snapshot_data
-                .cmp(&state.get_initial_snapshot().snapshot_data)
-        });
-    if other.has_initial_snapshot() && (!state.has_initial_snapshot() || order.is_gt()) {
+    if other.has_initial_snapshot()
+        && (!state.has_initial_snapshot()
+            || other.get_initial_snapshot().index > state.get_initial_snapshot().index)
+    {
         state.set_initial_snapshot(other.take_initial_snapshot());
     }
     state.exported_index = state.exported_index.max(other.exported_index);
@@ -594,9 +632,14 @@ mod tests {
         dependencies: &[(FileType, u64, u64)],
     ) -> RegionExportState {
         let mut state = RegionExportState::new();
-        // Join and persistence treat the selected snapshot payload as opaque.
-        state.mut_initial_snapshot().index = snapshot.0;
-        state.mut_initial_snapshot().snapshot_data = snapshot.1.to_vec();
+        let region = initial_region(13, 211, 103);
+        let mut meta = ShardMeta::default();
+        meta.id = region.id;
+        meta.ver = region.get_region_epoch().version;
+        meta.seq = snapshot.0;
+        meta.data_sequence = snapshot.0;
+        meta.set_property("join-test", snapshot.1);
+        state.set_initial_snapshot(new_initial_snapshot(&region, &meta));
         state.exported_index = exported_index;
         state.dependency_objects = dependencies
             .iter()
@@ -630,6 +673,7 @@ mod tests {
             peer,
             ctx,
             requested,
+            Box::new(|()| {}),
             Box::new(move |result| tx.send(result).unwrap()),
         );
         rx
@@ -650,6 +694,143 @@ mod tests {
                 .unwrap();
         }
         ctx.export_batch.notify(&ctx.global);
+    }
+
+    #[test]
+    fn test_snapshot_rotation_uses_durable_metadata_and_retains_replay_tail() {
+        use FileType::{Blob, Sst};
+
+        tikv_util::thread_group::set_properties(Some(Default::default()));
+        tikv_util::defer!(tikv_util::thread_group::mark_shutdown());
+        let region = initial_region(1, 211, 103);
+        let (mut peer, mut ctx, _dir) = new_test_peer_env(&region, None);
+        let mut export = PeerContext::default();
+        let requested = BackupRegion::from_region(&region);
+        let meta = peer.peer.mut_store().shard_meta.as_mut().unwrap();
+        meta.set_property(
+            super::super::EXPORT_CONTROL_KEY,
+            &Control {
+                current: super::super::Mode::Running,
+            }
+            .encode(),
+        );
+        meta.data_sequence = 20;
+        meta.seq = 25;
+        let mut expected = state((20, b""), 30, &[(Blob, 11, 23)]);
+        expected.set_initial_snapshot(new_initial_snapshot(&region, meta));
+        expected.version = RegionExportStateVersion::V1;
+        let previous = state((10, b"old"), 30, &[(Sst, 11, 19), (Blob, 11, 23)]);
+        write_export_state(&mut ctx.raft_wb, 103, &region, &previous);
+        finish_batch(&mut ctx);
+
+        // Preprocessed metadata must be durable before it can become a snapshot.
+        peer.peer.durable_commit_index = 24;
+        assert!(matches!(
+            peer.peer
+                .rotate_initial_snapshot(&mut ctx, &requested, &mut export)
+                .unwrap_err(),
+            crate::Error::ExportNotReady { .. }
+        ));
+        assert_eq!(
+            load_export_state(&ctx.global.engines.raft, 103)
+                .unwrap()
+                .get_initial_snapshot()
+                .index,
+            10
+        );
+
+        // Rotation prunes covered references while preserving the exported tail.
+        peer.peer.durable_commit_index = 25;
+        write_export_state(&mut ctx.raft_wb, 103, &region, &previous);
+        peer.peer
+            .rotate_initial_snapshot(&mut ctx, &requested, &mut export)
+            .unwrap();
+        assert_state(
+            load_export_state(&ctx.global.engines.raft, 103).unwrap(),
+            expected.clone(),
+        );
+        finish_batch(&mut ctx);
+        assert_state(
+            load_export_state(&ctx.global.engines.raft, 103).unwrap(),
+            expected.clone(),
+        );
+
+        // Delayed gossip and an unchanged rotation retain the newer snapshot.
+        peer.peer.on_raft_log_export_state(
+            &mut ctx,
+            &encode_raft_log_export_state(&previous),
+            &mut export,
+        );
+        peer.peer
+            .rotate_initial_snapshot(&mut ctx, &requested, &mut export)
+            .unwrap();
+        assert_state(
+            load_export_state(&ctx.global.engines.raft, 103).unwrap(),
+            expected,
+        );
+        assert!(ctx.export_batch.requests.regions.is_empty());
+    }
+
+    #[test]
+    fn test_snapshot_rotation_rejects_stopped_and_changed_regions() {
+        tikv_util::thread_group::set_properties(Some(Default::default()));
+        tikv_util::defer!(tikv_util::thread_group::mark_shutdown());
+        let region = initial_region(1, 211, 103);
+        let (mut peer, mut ctx, _dir) = new_test_peer_env(&region, None);
+        let mut export = PeerContext::default();
+        let requested = BackupRegion::from_region(&region);
+        let stopped = kvproto::errorpb::Error::from(
+            peer.peer
+                .rotate_initial_snapshot(&mut ctx, &requested, &mut export)
+                .unwrap_err(),
+        );
+        let mut stale = requested;
+        stale.epoch_version += 1;
+        assert!(stopped.message.contains("export is stopped"));
+        assert!(!stopped.has_data_is_not_ready());
+        assert!(matches!(
+            peer.peer
+                .rotate_initial_snapshot(&mut ctx, &stale, &mut export)
+                .unwrap_err(),
+            crate::Error::EpochNotMatch(_, _)
+        ));
+        assert!(load_export_state(&ctx.global.engines.raft, 103).is_none());
+    }
+
+    #[test]
+    fn test_join_preserves_snapshot_at_the_same_index() {
+        tikv_util::thread_group::set_properties(Some(Default::default()));
+        tikv_util::defer!(tikv_util::thread_group::mark_shutdown());
+        let region = initial_region(1, 211, 103);
+        let (peer, _ctx, _dir) = new_test_peer_env(&region, None);
+        let mut meta = peer.peer.get_store().shard_meta.as_ref().unwrap().clone();
+        let mut versions = Vec::new();
+        for sequence in [254, 255, 256] {
+            let mut cs = kvengine::new_change_set(meta.id, meta.ver);
+            cs.sequence = sequence;
+            cs.property_key = "join-test".to_owned();
+            cs.property_value = b"same value".to_vec();
+            meta.apply_change_set(&cs);
+            let mut state = RegionExportState::new();
+            state.set_initial_snapshot(new_initial_snapshot(&region, &meta));
+            state.exported_index = 256;
+            versions.push(state);
+        }
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let expected = versions[order[0]].clone();
+            let mut joined = RegionExportState::new();
+            for index in order.iter().chain(&order).copied() {
+                join_export_state(&mut joined, versions[index].clone());
+            }
+            assert_state(joined, expected.clone());
+        }
     }
 
     #[test]

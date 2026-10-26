@@ -136,3 +136,16 @@ pub(super) async fn handle_set_export_enabled(
     )
     .await?)
 }
+
+pub(super) async fn handle_rotate_initial_snapshots(
+    cx: HttpRequestContext,
+) -> HttpResult<Vec<u64>> {
+    let req: CreateRaftGroupBackupRequest = cx.query_params()?;
+    let timeout = cx.br.config.rl().native_br.instant_backup_timeout.0;
+    Ok(archive::rotate_initial_snapshots(
+        cx.br.context.pd_client.as_ref(),
+        req.keyspace_id,
+        timeout,
+    )
+    .await?)
+}

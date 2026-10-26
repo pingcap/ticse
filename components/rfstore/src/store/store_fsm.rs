@@ -1771,6 +1771,7 @@ pub(crate) struct StoreFsm {
     last_unreachable_report: HashMap<u64, Instant>,
     pub(crate) stopped: bool,
     pub(crate) export_requests: exporting::PublicationRequests,
+    export_flush_requested: bool,
     export_target_size: usize,
     export_publication: Option<Arc<()>>,
 }
@@ -1786,6 +1787,7 @@ impl StoreFsm {
             last_unreachable_report: HashMap::new(),
             stopped: false,
             export_requests: Default::default(),
+            export_flush_requested: false,
             export_target_size: usize::try_from(cfg.raft_log_export_segment_size.0).unwrap(),
             export_publication: None,
         }
@@ -1796,10 +1798,11 @@ impl StoreFsm {
     pub(crate) fn publish_export(&mut self, ctx: &StoreContext) {
         if self.export_publication.is_some()
             || (self.export_requests.bytes < self.export_target_size
-                && !self.export_requests.flush_requested)
+                && !self.export_flush_requested)
         {
             return;
         }
+        self.export_flush_requested = false;
         let requests = std::mem::take(&mut self.export_requests);
         let regions = requests
             .regions
@@ -1859,6 +1862,10 @@ impl<'a> StoreMsgHandler<'a> {
         let mut apply_region = None;
         match msg {
             StoreMsg::Tick => self.on_tick(),
+            StoreMsg::FlushRaftGroupBackup { regions } => {
+                self.store.export_requests.regions.extend(regions);
+                self.store.export_flush_requested = true;
+            }
             StoreMsg::RaftLogExportPublished => {
                 self.store.export_publication = None;
             }

@@ -515,11 +515,11 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
 - Peers retain the durable commit index and backup waiters, with no entry
   buffer or second export cursor. Raft batch completion hands publication hints
   to StoreFsm through the existing main/aux result boundary.
-- Store-wide automatic publication uses a 200 MiB durable committed traffic
-  budget (`raft_log_export_segment_size`, restart-only). Backup requests bypass
-  the budget. Snapshot and gossip progress can reduce the actual fetched range;
-  historical tails after enable, restart, or leader change join the next
-  publication rather than contributing to the new-traffic budget.
+- Store-wide batching amortizes publication across Regions. A backup flush waits
+  for all local preparations so per-Peer scheduling cannot fragment its
+  publication. The automatic traffic budget measures new durable commits rather
+  than historical tails exposed by enable, restart, or leader change; those tails
+  join the next publication.
 - Checksum zero-allocation permits allocations whose total size is fixed at
   compile time. If checksum processing requires input-dependent allocations
   before production, replace application checksums with objstorage file-level
@@ -528,10 +528,9 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
   Segment decoding trusts writer-established field relationships after checksum
   verification. Segment cluster/store IDs are debug provenance reserved for
   future use; readers must not validate them.
-- Renew an existing initial snapshot only when the current `exported_index` has
-  been truncated or the Region epoch version changes. Snapshot restore and
-  Peer destruction proceed independently of export. Cold-fetch memory and
-  locking behavior belong to rfengine.
+- Explicit snapshot rotation must not force a data flush or discard the
+  published replay tail. Snapshot restore and Peer destruction proceed
+  independently of export. Cold-fetch memory and locking belong to rfengine.
 - Data files precede segment metadata. Upload retries reuse encoded bytes and
   object IDs. Completion releases the Store publication slot independently of
   Peer installation. No entry data is retained between publications.
@@ -541,22 +540,17 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
 - Rfstore retains the existing `RegionExportState` join, gossip, and backup
   contract. Publication gossip carries progress independently of leader transfer.
   A target that missed gossip can re-export under its local GC fence; transfer
-  messages therefore carry no export state. Join selects the latest initial snapshot,
-  with deterministic equal-index ties, and takes the maximum exported index.
-  Dependencies union their highest referencing indexes and prune references
-  covered by the selected snapshot. The snapshot payload remains opaque to the join.
-- Leadership selects automatic work, while followers can export for backup
-  requests and install completed progress. A request captures the local commit
-  index after `backup_ts`; a farther installed state satisfies it without winning
-  a particular publication. Its identity comes from the selected snapshot.
-  Membership-only changes preserve range identity. After a raft-worker batch's
-  writes become visible, callbacks run off the Raft loop and collect states from
-  rfengine. This also applies to batches containing no writes.
+  messages therefore carry no export state. Initial snapshots are compared only
+  by Raft index. Metadata sequence can advance beyond persisted data; it only
+  deduplicates metadata changes and must not skip ordinary replay writes.
+- Leadership gates new backup requests, while admitted requests survive leader
+  transfer. Published coverage satisfies a request independently of which
+  publication produced it. Backup callbacks must observe batch writes and run
+  off the Raft loop, including for batches containing no writes.
 - State installation uses rfengine's in-memory `apply`. Log GC persists progress
   together with truncation, so recovery cannot retain truncation ahead of export
   progress. Installation retries GC waiting on the fence using the selected
-  state. Snapshot restore retains progress only if it covers the snapshot;
-  receiving a snapshot itself never proves that its logs were exported.
+  state. Receiving a snapshot itself never proves that its logs were exported.
 - Admission and recovery integrity remain independent. Stopped Peers reject
   publications and gossip; Running Peers can join an earlier complete state.
   Installation requires an initial snapshot and coverage of current truncation.
