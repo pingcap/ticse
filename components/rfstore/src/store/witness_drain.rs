@@ -602,7 +602,7 @@ impl StoreDrainOwner {
         let mut bundle = current.bundle.take().ok_or_else(|| {
             Error::Other(tikv_util::box_err!("unfunded witness owner cannot seal"))
         })?;
-        let session = current.session.as_ref().unwrap().clone();
+        let session = current.session.take().unwrap();
         let operation = self.claim_operation(current, DrainPhase::Sealing);
         drop(guard);
         #[cfg(test)]
@@ -611,6 +611,7 @@ impl StoreDrainOwner {
         let mut guard = self.owner.lock().unwrap();
         let current = self.matching_operation(&mut guard, operation);
         current.bundle = Some(bundle);
+        current.session = Some(session);
         current.operation = None;
         match result {
             Ok(completion) => Ok(Some(DrainSeal {
@@ -662,10 +663,10 @@ impl StoreDrainOwner {
         if current.phase != DrainPhase::Sealed || current.operation.is_some() {
             return Ok(false);
         }
-        let session = current.session.as_ref().unwrap().clone();
-        let Some(barrier) = session.capture_barrier() else {
+        let Some(barrier) = current.session.as_ref().unwrap().capture_barrier() else {
             return Ok(false);
         };
+        let session = current.session.take().unwrap();
         let mut bundle = current.bundle.take().unwrap();
         let operation = self.claim_operation(current, DrainPhase::Sealed);
         drop(guard);
@@ -675,6 +676,7 @@ impl StoreDrainOwner {
         let mut guard = self.owner.lock().unwrap();
         let current = self.matching_operation(&mut guard, operation);
         current.bundle = Some(bundle);
+        current.session = Some(session);
         current.operation = None;
         let Some(pending) = prepared? else {
             return Ok(false);
