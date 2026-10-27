@@ -361,12 +361,12 @@ fn test_witness_pressure_unknown_recovers_with_idle_heartbeat_without_new_ready(
     let before = cluster
         .raft_state(leader.get_id(), leader.get_store_id())
         .unwrap()
-        .commit;
+        .get_commit();
     sleep_ms(750);
     let after = cluster
         .raft_state(leader.get_id(), leader.get_store_id())
         .unwrap()
-        .commit;
+        .get_commit();
     assert_eq!(
         before, after,
         "idle W liveness unexpectedly required another control entry"
@@ -413,7 +413,10 @@ fn test_full_checkpoint_recovers_witness_old_term_backlog_without_log_truncation
                 .msg_type(MessageType::MsgAppend),
         ),
     );
-    let before = cluster.raft_state(witness.get_id(), 2).unwrap().last_index;
+    let before = cluster
+        .raft_state(witness.get_id(), 2)
+        .unwrap()
+        .get_last_index();
     let value = vec![b'x'; 16 * 1024];
     for index in 0..96 {
         put_after_pressure_ready(
@@ -441,7 +444,10 @@ fn test_full_checkpoint_recovers_witness_old_term_backlog_without_log_truncation
     );
     // Drain any Append that was already in transit when the filter was added.
     // All later business appends are still blocked throughout this interval.
-    let blocked = cluster.raft_state(witness.get_id(), 2).unwrap().last_index;
+    let blocked = cluster
+        .raft_state(witness.get_id(), 2)
+        .unwrap()
+        .get_last_index();
     assert!(blocked < checkpoint);
     let old_term = cluster
         .get_raft_engine(2)
@@ -455,11 +461,14 @@ fn test_full_checkpoint_recovers_witness_old_term_backlog_without_log_truncation
         cluster
             .raft_state(find_peer(&region, target).unwrap().get_id(), target)
             .unwrap()
-            .term
+            .get_term()
             > old_term
     );
     assert_eq!(
-        cluster.raft_state(witness.get_id(), 2).unwrap().last_index,
+        cluster
+            .raft_state(witness.get_id(), 2)
+            .unwrap()
+            .get_last_index(),
         blocked
     );
     let (sender, receiver) = mpsc::sync_channel(1);
