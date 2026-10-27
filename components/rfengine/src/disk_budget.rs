@@ -552,6 +552,11 @@ impl Drop for MaintenanceLease {
 }
 
 impl WriteReservation {
+    /// Returns this ticket's normalized pending charges for diagnosis.
+    pub fn charges(&self) -> &[DeviceCharge] {
+        &self.charges
+    }
+
     /// Transfers part of this ticket to an independently queued IO operation.
     /// A failed split leaves both the parent and the global ledger unchanged.
     pub fn split(&mut self, charges: &[DeviceCharge]) -> Result<Self, BudgetError> {
