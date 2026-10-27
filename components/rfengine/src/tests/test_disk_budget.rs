@@ -11,11 +11,11 @@ fn budget() -> Arc<DiskBudget> {
     DiskBudget::new(&[
         DeviceLimit {
             device: 1,
-            control_reserve: 100,
+            minimum_free: 100,
         },
         DeviceLimit {
             device: 2,
-            control_reserve: 100,
+            minimum_free: 100,
         },
     ])
     .unwrap()
@@ -81,11 +81,11 @@ fn test_stale_failed_and_foreign_samples_cannot_clear_pressure() {
     let restarted = super::DiskBudget::new(&[
         DeviceLimit {
             device: 1,
-            control_reserve: 100,
+            minimum_free: 100,
         },
         DeviceLimit {
             device: 2,
-            control_reserve: 100,
+            minimum_free: 100,
         },
     ])
     .unwrap();
@@ -165,4 +165,133 @@ fn test_invalid_charge_and_floor_do_not_mutate_pending_bytes() {
     }
     assert!(budget.try_reserve(&[charge(1, 1)], u64::MAX).is_err());
     assert_eq!(budget.available_bytes(1).unwrap(), u64::MAX);
+}
+
+#[test]
+fn test_maintenance_window_keeps_pending_escrow_across_rewrite_and_sampling() {
+    let budget = budget();
+    sample(&budget, Some(2000), Some(2000));
+    let window = budget
+        .reserve_maintenance_window(&[charge(1, 400), charge(2, 200)], 300)
+        .unwrap();
+    assert_eq!(budget.available_bytes(1).unwrap(), 1600);
+    let mut lease = window.try_lease().unwrap();
+    assert!(window.try_lease().is_err());
+    let before_write = budget.begin_sample();
+    lease.begin_io();
+    lease.complete_io();
+    assert_eq!(budget.available_bytes(1).unwrap(), 1200);
+    let dir = tempfile::tempdir().unwrap();
+    let old = std::fs::File::create(dir.path().join("old")).unwrap();
+    std::fs::remove_file(dir.path().join("old")).unwrap();
+    lease.retire_manifest(old, dir.path()).unwrap();
+    assert!(budget.finish_sample(before_write, &[Some(2000), Some(2000)]));
+    assert!(
+        window.try_lease().is_err(),
+        "sample begun before retirement cannot authorize reuse"
+    );
+    sample(&budget, Some(2000), Some(2000));
+    assert_eq!(
+        budget.available_bytes(1).unwrap(),
+        1600,
+        "sampling does not refund P escrow"
+    );
+    let unused = window.try_lease().unwrap();
+    drop(unused); // No IO started, so the same prepaid window remains usable.
+    assert!(window.try_lease().is_ok());
+    drop(window);
+    assert_eq!(budget.available_bytes(1).unwrap(), 2000);
+}
+
+#[test]
+fn test_maintenance_window_failed_io_never_refunds_or_reuses_peak() {
+    let budget = budget();
+    sample(&budget, Some(1000), Some(1000));
+    let window = budget
+        .reserve_maintenance_window(&[charge(1, 300)], 0)
+        .unwrap();
+    let mut lease = window.try_lease().unwrap();
+    let in_flight_sample = budget.begin_sample();
+    lease.begin_io();
+    drop(lease);
+    assert!(!budget.finish_sample(in_flight_sample, &[Some(1000), Some(1000)]));
+    assert!(matches!(
+        budget.available_bytes(1),
+        Err(BudgetError::UnknownSpace(1))
+    ));
+    sample(&budget, Some(700), Some(1000));
+    assert_eq!(budget.available_bytes(1).unwrap(), 400);
+    assert!(
+        window.try_lease().is_err(),
+        "free space cannot replace physical retirement"
+    );
+    drop(window);
+    assert_eq!(budget.available_bytes(1).unwrap(), 700);
+}
+
+#[test]
+fn test_maintenance_growth_is_atomic_on_independent_devices() {
+    let budget = budget();
+    sample(&budget, Some(1000), Some(500));
+    let window = budget
+        .reserve_maintenance_window(&[charge(1, 200), charge(2, 200)], 0)
+        .unwrap();
+    assert!(window.grow(&[charge(1, 100), charge(2, 201)], 0).is_err());
+    assert_eq!(budget.available_bytes(1).unwrap(), 800);
+    assert_eq!(budget.available_bytes(2).unwrap(), 300);
+    window.grow(&[charge(1, 100), charge(2, 100)], 0).unwrap();
+    assert_eq!(budget.available_bytes(1).unwrap(), 700);
+    assert_eq!(budget.available_bytes(2).unwrap(), 200);
+}
+
+#[test]
+fn test_maintenance_retirement_error_invalidates_samples_without_double_write_debt() {
+    let budget = budget();
+    sample(&budget, Some(1000), Some(1000));
+    let window = budget
+        .reserve_maintenance_window(&[charge(1, 300)], 0)
+        .unwrap();
+    let mut lease = window.try_lease().unwrap();
+    lease.begin_io();
+    lease.complete_io();
+    let sampled_before_retirement = budget.begin_sample();
+    let dir = tempfile::tempdir().unwrap();
+    let old = std::fs::File::create(dir.path().join("old")).unwrap();
+    std::fs::remove_file(dir.path().join("old")).unwrap();
+    let missing = dir.path().join("missing");
+    assert!(lease.retire_manifest(old, &missing).is_err());
+    assert!(!budget.finish_sample(sampled_before_retirement, &[Some(1000), Some(1000)]));
+    assert!(window.retry_manifest_retirement().is_err());
+    std::fs::create_dir(&missing).unwrap();
+    window.retry_manifest_retirement().unwrap();
+    assert!(window.try_lease().is_err());
+    sample(&budget, Some(700), Some(1000));
+    assert!(window.try_lease().is_ok());
+    assert_eq!(budget.available_bytes(1).unwrap(), 400);
+}
+
+#[test]
+fn test_maintenance_peak_checked_before_io_and_linked_manifest_is_not_retired() {
+    let budget = budget();
+    sample(&budget, Some(1000), Some(1000));
+    let window = budget
+        .reserve_maintenance_window(&[charge(1, 300)], 0)
+        .unwrap();
+    let mut lease = window.try_lease().unwrap();
+    assert!(lease.check_write_bound(&[charge(1, 301)]).is_err());
+    assert!(lease.check_write_bound(&[charge(2, 1)]).is_err());
+    lease
+        .check_write_bound(&[charge(1, 150), charge(1, 150)])
+        .unwrap();
+    lease.begin_io();
+    lease.complete_io();
+    let dir = tempfile::tempdir().unwrap();
+    let linked = std::fs::File::create(dir.path().join("still-linked")).unwrap();
+    assert!(lease.retire_manifest(linked, dir.path()).is_err());
+    assert!(
+        window.retry_manifest_retirement().is_err(),
+        "linked old state cannot be repaired by syncing an arbitrary directory"
+    );
+    sample(&budget, Some(700), Some(1000));
+    assert!(window.try_lease().is_err());
 }

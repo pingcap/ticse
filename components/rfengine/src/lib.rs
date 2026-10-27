@@ -135,6 +135,8 @@ pub enum Error {
     EntriesUnavailable,
     #[error("The entries of region is compacted")]
     EntriesCompacted,
+    #[error("disk admission error: {0}")]
+    DiskBudget(#[from] disk_budget::BudgetError),
     #[error("Other error: {0}")]
     Other(String),
     #[error("dfs error: {0}")]

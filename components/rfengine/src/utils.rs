@@ -101,6 +101,27 @@ pub(crate) fn raft_log_file_name(dir: &Path, peer_id: u64, first: u64, last: u64
     ))
 }
 
+/// Returns the filesystem allocation unit for an already-open file. Admission
+/// must round physical output bounds using the filesystem rather than DMA size.
+pub(crate) fn filesystem_allocation_unit(file: &std::fs::File) -> std::io::Result<u64> {
+    use std::os::unix::io::AsRawFd;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: fstatvfs receives writable storage of the declared C struct size.
+    // It initializes the struct on success; no fields are read on an error.
+    if unsafe { libc::fstatvfs(file.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the successful syscall initialized stats.
+    let stats = unsafe { stats.assume_init() };
+    let bytes = stats.f_frsize.max(stats.f_bsize);
+    if bytes == 0 {
+        return Err(std::io::Error::other(
+            "filesystem reported zero allocation unit",
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Parses only canonical local rlog names; other files never enter rlog GC.
 pub(crate) fn parse_raft_log_file_name(name: &str) -> Option<(u64, u64, u64)> {
     let stem = name.strip_suffix(".rlog")?;
@@ -660,6 +681,13 @@ pub mod test_util {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_filesystem_allocation_unit_uses_open_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create(dir.path().join("allocation-unit")).unwrap();
+        assert!(super::filesystem_allocation_unit(&file).unwrap() > 0);
+    }
+
     #[test]
     fn test_parse_canonical_rlog_file_name() {
         assert_eq!(

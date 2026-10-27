@@ -567,6 +567,20 @@ Rationale:
 
 - This bounds MANIFEST size while keeping append-fast in steady state.
 - A full rewrite also compacts away stale tombstones and old files.
+- A configured physical-IO budget keeps a prepaid maintenance escrow pending
+  across rewrites. Its charge includes the complete retained metadata image,
+  filesystem allocation rounding and temporary output; a raw ChangeSet delta
+  alone is not a bound for full ShardMeta or split-child duplication. Grow the
+  window before admitting input that expands the projected image.
+- Rewrite IO adds conservative completed-write debt without refunding the
+  escrow. The superseded MANIFEST descriptor must have no directory links,
+  must close, and the directory must sync before reuse can be considered. A
+  new successful sample begun after that retirement is still required. Failed
+  IO or retirement invalidates prior/in-flight observations and retains debt.
+- The mandatory `minimum_free` floor is reserved for filesystem/OS safety.
+  Normal business leaves additional drain/maintenance headroom; using the
+  entire drain window as the mandatory floor would prevent an owner using it.
+
 
 ### Rlog GC from MANIFEST
 

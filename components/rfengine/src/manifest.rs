@@ -7,7 +7,7 @@ use std::{
     fs::{File, OpenOptions},
     io,
     ops::{Deref, DerefMut},
-    os::unix::fs::FileExt,
+    os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -20,8 +20,12 @@ use protobuf::Message;
 use tikv_util::{error, info, warn};
 
 use crate::{
-    PeerMeta, TRUNCATE_ALL_INDEX, metrics::RFENGINE_RLOG_GC_SIZE, raft_log_file_name,
-    utils::parse_raft_log_file_name, writer::EPOCH_SNAPSHOT_LEN,
+    PeerMeta, TRUNCATE_ALL_INDEX,
+    disk_budget::{BudgetError, DeviceCharge, MaintenanceLease, MaintenanceWindow},
+    metrics::RFENGINE_RLOG_GC_SIZE,
+    raft_log_file_name,
+    utils::{filesystem_allocation_unit, parse_raft_log_file_name},
+    writer::EPOCH_SNAPSHOT_LEN,
 };
 
 const REWRITE_DIFF: u32 = 10;
@@ -40,6 +44,7 @@ pub(crate) struct Manifest {
     // physical paths until deletion is durable, including across later rewrites.
     pending_deletions: HashMap<(u64, u64, u64), u64>,
     orphan_scan_needed: bool,
+    pub(crate) maintenance_window: Option<Arc<MaintenanceWindow>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -133,6 +138,7 @@ impl Manifest {
             first_epoch: 0,
             pending_deletions: HashMap::new(),
             orphan_scan_needed: true,
+            maintenance_window: None,
         };
         manifest.init()?;
         Ok(manifest)
@@ -178,11 +184,32 @@ impl Manifest {
             .iter()
             .map(|peer_meta| peer_meta.peer_id)
             .collect::<Vec<_>>();
+        let rewrite_needed = cs.epoch_id - self.first_epoch > REWRITE_DIFF;
+        // A temporarily unavailable escrow must not advance the in-memory
+        // MANIFEST epoch: the serialized compactor will retry this change set.
+        let rewrite_lease = if rewrite_needed {
+            if let Some(window) = &self.maintenance_window {
+                window.retry_manifest_retirement()?;
+                let lease = window.try_lease()?;
+                // Include the existing full image, not only the delta. State
+                // replacement and split children can copy large ShardMeta.
+                let projected = u64::from(self.to_change_set(false).compute_size())
+                    .checked_add(u64::from(cs.compute_size()))
+                    .and_then(|size| size.checked_add(8))
+                    .ok_or(BudgetError::Invalid("MANIFEST rewrite size overflow"))?;
+                lease.check_write_bound(&[self.rewrite_charge(projected)?])?;
+                Some(lease)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         self.apply_change_set(&cs)?;
         let engine_id = self.get_engine_id();
-        if self.epoch_id - self.first_epoch > REWRITE_DIFF {
+        if rewrite_needed {
             info!("{}: rewrite manifest epoch: {}", engine_id, self.epoch_id);
-            self.rewrite()?;
+            self.rewrite(rewrite_lease)?;
             self.first_epoch = self.epoch_id;
         } else {
             info!("{}: append manifest epoch: {}", engine_id, self.epoch_id);
@@ -245,18 +272,53 @@ impl Manifest {
         Ok(())
     }
 
-    fn rewrite(&mut self) -> crate::Result<()> {
+    fn rewrite_charge(&self, bytes: u64) -> crate::Result<DeviceCharge> {
+        let metadata = self.file.metadata()?;
+        let parent = self.file_path.parent().unwrap().metadata()?;
+        if metadata.dev() != parent.dev() {
+            return Err(BudgetError::UnknownDevice(parent.dev()).into());
+        }
+        // File allocation rounding plus a metadata/directory allocation unit.
+        // DMA alignment alone does not bound the filesystem's allocation size.
+        let unit = filesystem_allocation_unit(&self.file)?;
+        let bytes = bytes
+            .checked_add(unit - 1)
+            .map(|bytes| bytes / unit)
+            .and_then(|blocks| blocks.checked_add(1))
+            .and_then(|blocks| blocks.checked_mul(unit))
+            .ok_or(BudgetError::Invalid("MANIFEST allocation size overflow"))?;
+        Ok(DeviceCharge {
+            device: metadata.dev(),
+            bytes,
+        })
+    }
+
+    fn rewrite(&mut self, mut lease: Option<MaintenanceLease>) -> crate::Result<()> {
+        assert_eq!(self.maintenance_window.is_some(), lease.is_some());
         let dir = self.file_path.parent().unwrap();
         let tmp_path = self.file_path.with_extension("tmp");
-        let tmp_file = File::create(&tmp_path)?;
         let change_set = self.to_change_set(false);
+        if let Some(lease) = &mut lease {
+            lease.check_write_bound(&[
+                self.rewrite_charge(u64::from(change_set.compute_size()) + 8)?
+            ])?;
+            lease.begin_io();
+        }
+        let tmp_file = File::create(&tmp_path)?;
         self.offset = persist_change_set(&tmp_file, 0, &change_set)?;
         fs::rename(&tmp_path, &self.file_path)?;
-        file_system::sync_dir(dir)?;
-        self.file = OpenOptions::new()
+        let replacement = OpenOptions::new()
             .read(true)
             .write(true)
             .open(&self.file_path)?;
+        let previous = std::mem::replace(&mut self.file, replacement);
+        if let Some(mut lease) = lease {
+            lease.complete_io();
+            lease.retire_manifest(previous, dir)?;
+        } else {
+            drop(previous);
+            file_system::sync_dir(dir)?;
+        }
         Ok(())
     }
 
@@ -788,7 +850,7 @@ mod tests {
             manifest.retry_pending_deletions();
             assert!(manifest.pending_deletions.contains_key(&id));
             // Its metadata no longer exists in the durable full MANIFEST.
-            manifest.rewrite().unwrap();
+            manifest.rewrite(None).unwrap();
         }
         let mut recovered = Manifest::open(dir.path(), Arc::new(AtomicU64::new(1))).unwrap();
         assert!(recovered.pending_deletions.contains_key(&id));
@@ -820,6 +882,48 @@ mod tests {
         assert!(other.exists());
         assert!(!orphan.exists());
         assert!(manifest.pending_deletions.is_empty());
+    }
+
+    #[test]
+    fn test_manifest_rewrite_reuses_prepaid_window_only_after_retirement_sample() {
+        use crate::disk_budget::{DeviceLimit, DiskBudget};
+        let dir = tempfile::tempdir().unwrap();
+        let device = dir.path().metadata().unwrap().dev();
+        let budget = DiskBudget::new(&[DeviceLimit {
+            device,
+            minimum_free: 100,
+        }])
+        .unwrap();
+        assert!(budget.finish_sample(budget.begin_sample(), &[Some(1_000_000)]));
+        let window = budget
+            .reserve_maintenance_window(
+                &[DeviceCharge {
+                    device,
+                    bytes: 32768,
+                }],
+                0,
+            )
+            .unwrap();
+        let mut manifest = Manifest::open(dir.path(), Arc::new(AtomicU64::new(1))).unwrap();
+        manifest.maintenance_window = Some(window.clone());
+        let mut initial = rfenginepb::ChangeSet::default();
+        initial.epoch_id = 1;
+        manifest.handle_compaction(initial).unwrap();
+        let mut rewrite = rfenginepb::ChangeSet::default();
+        rewrite.epoch_id = 12;
+        manifest.handle_compaction(rewrite).unwrap();
+        assert!(window.try_lease().is_err());
+        let mut next = rfenginepb::ChangeSet::default();
+        next.epoch_id = 23;
+        assert!(manifest.handle_compaction(next.clone()).is_err());
+        assert_eq!(
+            manifest.epoch_id, 12,
+            "temporary escrow unavailability must not advance epoch"
+        );
+        assert!(budget.finish_sample(budget.begin_sample(), &[Some(1_000_000)]));
+        assert_eq!(budget.available_bytes(device).unwrap(), 1_000_000 - 32768);
+        manifest.handle_compaction(next).unwrap();
+        assert_eq!(manifest.epoch_id, 23);
     }
 
     #[test]
