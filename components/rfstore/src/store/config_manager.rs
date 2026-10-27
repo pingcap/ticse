@@ -604,10 +604,14 @@ mod tests {
             crate::store::StoreCapability::LogOnly,
         ] {
             let (mut manager, _limiter, pool) = build_manager(1);
-            manager.config.update(|config| {
-                config.store_capability = mode;
-                config.raft_worker_max_batch_size = ReadableSize::mb(1);
-            });
+            manager
+                .config
+                .update(|config| {
+                    config.store_capability = mode;
+                    config.raft_worker_max_batch_size = ReadableSize::mb(1);
+                    Ok(())
+                })
+                .unwrap();
             let before = manager.get_config();
             let mut proposed = before.clone();
             proposed.raft_max_size_per_msg = ReadableSize::mb(160);
