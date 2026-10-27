@@ -36,7 +36,7 @@ use crate::{
     table::{
         self, ChecksumType, DataBound, InnerKey, NO_COMPRESSION, OwnedInnerKey,
         columnar::{
-            VectorIndexDef, get_fixed_size, new_common_handle_column_info,
+            VectorIndexDef, get_fixed_size, is_version_column, new_common_handle_column_info,
             new_int_handle_column_info, new_version_column_info,
         },
         file::File,
@@ -975,7 +975,11 @@ impl Schema {
             || !self.vector_indexes.is_empty()
     }
 
+    /// Resolves a read column ID, including both aliases of the MVCC version.
     pub fn find_column_by_id(&self, id: i64) -> Option<&ColumnInfo> {
+        if is_version_column(id) {
+            return Some(&self.version_column);
+        }
         if let Some(c) = self.columns.iter().find(|c| c.get_column_id() == id) {
             return Some(c);
         }
