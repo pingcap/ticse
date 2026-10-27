@@ -889,17 +889,21 @@ mod tests {
         use crate::disk_budget::{DeviceLimit, DiskBudget};
         let dir = tempfile::tempdir().unwrap();
         let device = dir.path().metadata().unwrap().dev();
+        let probe = File::create(dir.path().join("allocation-probe")).unwrap();
+        let unit = filesystem_allocation_unit(&probe).unwrap();
+        let window_bytes = unit.checked_mul(8).unwrap();
+        let free_bytes = window_bytes.checked_mul(4).unwrap() + 100;
         let budget = DiskBudget::new(&[DeviceLimit {
             device,
             minimum_free: 100,
         }])
         .unwrap();
-        assert!(budget.finish_sample(budget.begin_sample(), &[Some(1_000_000)]));
+        assert!(budget.finish_sample(budget.begin_sample(), &[Some(free_bytes)]));
         let window = budget
             .reserve_maintenance_window(
                 &[DeviceCharge {
                     device,
-                    bytes: 32768,
+                    bytes: window_bytes,
                 }],
                 0,
             )
@@ -920,8 +924,11 @@ mod tests {
             manifest.epoch_id, 12,
             "temporary escrow unavailability must not advance epoch"
         );
-        assert!(budget.finish_sample(budget.begin_sample(), &[Some(1_000_000)]));
-        assert_eq!(budget.available_bytes(device).unwrap(), 1_000_000 - 32768);
+        assert!(budget.finish_sample(budget.begin_sample(), &[Some(free_bytes)]));
+        assert_eq!(
+            budget.available_bytes(device).unwrap(),
+            free_bytes - window_bytes
+        );
         manifest.handle_compaction(next).unwrap();
         assert_eq!(manifest.epoch_id, 23);
     }
