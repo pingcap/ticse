@@ -31,12 +31,14 @@ use tikv_util::{
     HandyRwLock, box_err,
     config::{AbsoluteOrPercentSize, ReadableSize},
     memory::MemoryLimiterGuard,
-    mpsc, spawn_anonymous_thread_with,
+    mpsc,
+    rolling_retriever::RollingRetriever,
+    spawn_anonymous_thread_with,
     sys::{disk, thread::StdThreadBuildWrapper},
     time::{Instant, monotonic_raw_now, timespec_to_ns},
 };
 use txn_chunk_manager::with_pool_size;
-use txn_types::GcState;
+use txn_types::{ClusterGcStates, GcState};
 
 use crate::{
     apply::ChangeSet,
@@ -224,7 +226,7 @@ impl Engine {
             files_in_blacklist: Arc::new(files_in_blacklist),
             shutting_down: AtomicBool::new(false),
             ks_safepoint_v2: ks_gc_sp_map,
-            cluster_gc_states: RwLock::new(GcStatesCache::default()),
+            cluster_gc_states: GcStatesCache::new(opts.enable_watch_gc_states),
             master_key,
             encryption_key_manager,
             txn_chunk_mgr,
@@ -523,7 +525,7 @@ pub struct EngineCore {
     pub(crate) shutting_down: AtomicBool,
     #[deprecated(note = "Legacy code kept for fallback.")]
     pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
-    pub(crate) cluster_gc_states: RwLock<GcStatesCache>,
+    pub(crate) cluster_gc_states: GcStatesCache,
     pub(crate) master_key: MasterKey,
     pub(crate) encryption_key_manager: Arc<EncryptionKeyManager>,
     pub(crate) txn_chunk_mgr: TxnChunkManager,
@@ -1948,6 +1950,31 @@ fn is_critical_low_space(capacity: u64, available: u64) -> bool {
     available * PERCENT_DENOMINATOR < capacity * CRITICAL_LOW_SPACE_AVAILABLE_PERCENT
 }
 
+/// Startup fixes both the publisher and missing-scope read policy.
+pub(crate) enum GcStatesCache {
+    Watch(DashMap<u32, GcState>),
+    Polling {
+        states: RollingRetriever<Arc<ClusterGcStates>>,
+        fallback_to_legacy: AtomicBool,
+    },
+}
+
+impl GcStatesCache {
+    /// Constructs the cache and read policy for the engine's lifetime.
+    pub fn new(watch: bool) -> Self {
+        if watch {
+            Self::Watch(DashMap::new())
+        } else {
+            Self::Polling {
+                states: RollingRetriever::new_with(|| {
+                    Arc::new(ClusterGcStates::new(Default::default(), Instant::now()))
+                }),
+                fallback_to_legacy: AtomicBool::new(false),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2327,22 +2354,4 @@ mod tests {
             0
         );
     }
-}
-
-/// The read policy of the published GC view, independent of pending RPCs.
-#[derive(Default, PartialEq, Eq)]
-pub(crate) enum GcStatesSource {
-    #[default]
-    Snapshot,
-    Watch,
-    Legacy,
-}
-
-/// The source selector and state map share one lock so readers cannot combine
-/// a new view with the previous source's missing-scope rules.
-#[derive(Default)]
-pub(crate) struct GcStatesCache {
-    pub generation: u64,
-    pub source: GcStatesSource,
-    pub states: collections::HashMap<u32, GcState>,
 }

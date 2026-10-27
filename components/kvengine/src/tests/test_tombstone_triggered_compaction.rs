@@ -351,7 +351,12 @@ fn test_gc_watch_default_compaction_preserves_versions_until_its_state_arrives()
 
     use super::gc_state;
 
-    let (engine, _) = crate::test_engine::new_test_engine();
+    let (engine, _) = crate::test_engine::new_test_engine_opt_with_custom_options(
+        false,
+        crate::test_engine::DEF_BLOCK_SIZE,
+        "",
+        |opts| opts.enable_watch_gc_states = true,
+    );
 
     // Install two persisted MVCC versions in the default keyspace.
     let key = engine.key_builder.i_to_inner_key(1);
@@ -401,21 +406,14 @@ fn test_gc_watch_default_compaction_preserves_versions_until_its_state_arrives()
     );
 
     // A reconnected stream publishes null before default's independent state.
-    let generation = engine.new_gc_states_generation();
-    assert!(engine.apply_gc_states_changes(
-        generation,
+    engine.apply_gc_states_changes(
         true,
         vec![
             Upsert(gc_state(NULL_KEYSPACE_ID, false, 90)),
             Upsert(gc_state(DEFAULT_KEYSPACE_ID, true, 10)),
         ],
-    ));
-    let generation = engine.advance_gc_states_generation(generation).unwrap();
-    assert!(engine.apply_gc_states_changes(
-        generation,
-        true,
-        vec![Upsert(gc_state(NULL_KEYSPACE_ID, false, 100))],
-    ));
+    );
+    engine.apply_gc_states_changes(true, vec![Upsert(gc_state(NULL_KEYSPACE_ID, false, 100))]);
 
     // Execute and apply real compaction while default is still unknown.
     let compact = |sequence| {
@@ -440,20 +438,15 @@ fn test_gc_watch_default_compaction_preserves_versions_until_its_state_arrives()
     drop(snap);
 
     // Default's own safe point authorizes normal reclamation once it advances.
-    assert!(engine.apply_gc_states_changes(
-        generation,
-        false,
-        vec![Upsert(gc_state(DEFAULT_KEYSPACE_ID, true, 10))],
-    ));
+    engine.apply_gc_states_changes(false, vec![Upsert(gc_state(DEFAULT_KEYSPACE_ID, true, 10))]);
     assert_eq!(
         engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
         10
     );
-    assert!(engine.apply_gc_states_changes(
-        generation,
+    engine.apply_gc_states_changes(
         false,
         vec![Upsert(gc_state(DEFAULT_KEYSPACE_ID, true, 100))],
-    ));
+    );
     compact(102);
     let snap = shard.new_snap_access();
     assert!(snap.get(WRITE_CF, &key.as_ref(), 50).is_empty());

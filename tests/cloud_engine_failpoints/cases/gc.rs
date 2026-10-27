@@ -8,7 +8,7 @@ use std::{
 
 use api_version::ApiV2;
 use futures::executor::block_on;
-use kvengine::test_engine::new_test_engine;
+use kvengine::test_engine::{DEF_BLOCK_SIZE, new_test_engine_opt_with_custom_options};
 use more_asserts::assert_le;
 use pd_client::PdClient;
 use test_cloud_server::{
@@ -16,7 +16,7 @@ use test_cloud_server::{
     util::request_major_compaction,
 };
 use txn_types::{
-    ClusterGcStates, DEFAULT_KEYSPACE_ID, GcState,
+    DEFAULT_KEYSPACE_ID, GcState,
     GcStateChange::{Removed, Upsert},
     Key, NULL_KEYSPACE_ID,
 };
@@ -34,11 +34,13 @@ fn gc_state(keyspace_id: u32, gc_safe_point: u64) -> GcState {
     )
 }
 
-fn pause_gc_watch_after_chunk() -> (mpsc::Receiver<()>, mpsc::SyncSender<()>, FailpointGuard) {
+fn pause_gc_watch_at(
+    name: &'static str,
+) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>, FailpointGuard) {
     let (entered_tx, entered_rx) = mpsc::sync_channel(1);
     let (resume_tx, resume_rx) = mpsc::sync_channel(1);
     let resume_rx = Mutex::new(Some(resume_rx));
-    let guard = FailpointGuard::new().cfg_callback("kvengine_gc_states_after_chunk", move || {
+    let guard = FailpointGuard::new().cfg_callback(name, move || {
         let Some(resume_rx) = resume_rx.lock().unwrap().take() else {
             return;
         };
@@ -54,135 +56,87 @@ fn pause_gc_watch_after_chunk() -> (mpsc::Receiver<()>, mpsc::SyncSender<()>, Fa
 }
 
 #[test]
-fn test_gc_watch_chunked_reset_keeps_intermediate_reads_safe() {
-    let (engine, _apply_tx) = new_test_engine();
-
-    // A complete snapshot permits default to use null's safe point.
-    engine.update_cluster_gc_states_cache(ClusterGcStates::new(
-        vec![
-            (NULL_KEYSPACE_ID, gc_state(NULL_KEYSPACE_ID, 90)),
-            (1000, gc_state(1000, 30)),
-        ]
-        .into_iter()
-        .collect(),
-        tikv_util::time::Instant::now(),
-    ));
-    let generation = engine.new_gc_states_generation();
-    assert_eq!(
-        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
-        90
-    );
-
-    // Null arrives in the first chunk; default's independent boundary and
-    // ordered changes to earlier scopes arrive in the second chunk.
-    let mut changes = vec![Upsert(gc_state(NULL_KEYSPACE_ID, 100))];
-    changes.extend((1..=255).map(|id| Upsert(gc_state(id, 20))));
-    changes.extend([
-        Upsert(gc_state(DEFAULT_KEYSPACE_ID, 10)),
-        Upsert(gc_state(256, 30)),
-        Removed(1),
-        Upsert(gc_state(2, 40)),
-    ]);
-    let (entered_rx, resume_tx, _guard) = pause_gc_watch_after_chunk();
-    let writer_engine = engine.engine.clone();
-    let writer =
-        thread::spawn(move || writer_engine.apply_gc_states_changes(generation, true, changes));
-    entered_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("GC state writer did not release its first chunk");
-
-    // Readers can acquire the lock while the batch is incomplete. Missing
-    // scopes, including default, must not inherit null or the previous view.
-    assert_eq!(engine.gc_states_cache_len(), 256);
-    for (id, expected) in [
-        (NULL_KEYSPACE_ID, 100),
-        (DEFAULT_KEYSPACE_ID, 0),
-        (1, 20),
-        (2, 20),
-        (255, 20),
-        (256, 0),
-        (1000, 0),
+fn test_gc_watch_reset_and_partial_publication_keep_reads_conservative() {
+    for boundary in [
+        "kvengine_gc_states_after_reset",
+        "kvengine_gc_states_after_change",
     ] {
-        assert_eq!(engine.get_gc_safe_point(id).into_inner(), expected, "{id}");
-    }
-
-    // Finishing the same call preserves the first chunk and applies the tail
-    // in order without resetting the cache again.
-    resume_tx.send(()).unwrap();
-    assert!(writer.join().unwrap());
-    assert_eq!(engine.gc_states_cache_len(), 257);
-    for (id, expected) in [
-        (NULL_KEYSPACE_ID, 100),
-        (DEFAULT_KEYSPACE_ID, 10),
-        (1, 0),
-        (2, 40),
-        (3, 20),
-        (255, 20),
-        (256, 30),
-        (1000, 0),
-    ] {
-        assert_eq!(engine.get_gc_safe_point(id).into_inner(), expected, "{id}");
-    }
-}
-
-#[test]
-fn test_gc_watch_chunked_updates_reject_stale_remainder() {
-    let (engine, _apply_tx) = new_test_engine();
-    for reset in [false, true] {
-        // Fence both a live incremental batch and a subscription's initial
-        // batch after their first chunk has already become readable.
-        let generation = engine.new_gc_states_generation();
-        let mut changes: Vec<_> = (1..=256).map(|id| Upsert(gc_state(id, 40))).collect();
-        changes.extend([
-            Upsert(gc_state(1, 50)),
-            Removed(2),
-            Upsert(gc_state(257, 50)),
-        ]);
-        let (entered_rx, resume_tx, _guard) = pause_gc_watch_after_chunk();
-        let writer_engine = engine.engine.clone();
-        let writer = thread::spawn(move || {
-            writer_engine.apply_gc_states_changes(generation, reset, changes)
-        });
-        entered_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("GC state writer did not release its first chunk");
-        assert_eq!(engine.get_gc_safe_point(256).into_inner(), 40);
-
-        // Reserving a generation retains the published prefix. A new owner
-        // then replaces it with a complete snapshot and its read policy.
-        let next = engine.new_gc_states_generation();
-        assert_eq!(engine.get_gc_safe_point(1).into_inner(), 40);
-        assert!(
-            engine.replace_gc_states_cache(
-                next,
-                ClusterGcStates::new(
-                    vec![
-                        (NULL_KEYSPACE_ID, gc_state(NULL_KEYSPACE_ID, 100)),
-                        (1, gc_state(1, 100)),
-                        (2, gc_state(2, 200)),
-                    ]
-                    .into_iter()
-                    .collect(),
-                    tikv_util::time::Instant::now(),
-                ),
-            )
+        let (engine, _apply_tx) =
+            new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |opts| {
+                opts.enable_watch_gc_states = true
+            });
+        engine.apply_gc_states_changes(
+            true,
+            vec![
+                Upsert(gc_state(NULL_KEYSPACE_ID, 90)),
+                Upsert(gc_state(DEFAULT_KEYSPACE_ID, 10)),
+                Upsert(gc_state(1000, 30)),
+            ],
         );
 
-        // The stale tail must neither overwrite, delete, nor insert a scope,
-        // and must not switch the new snapshot's default fallback to Watch.
+        // Pause either after clearing history or after publishing only null.
+        let changes = vec![
+            Upsert(gc_state(NULL_KEYSPACE_ID, 100)),
+            Upsert(gc_state(DEFAULT_KEYSPACE_ID, 10)),
+            Upsert(GcState::new(
+                2,
+                false,
+                20.into(),
+                20.into(),
+                vec![],
+                tikv_util::time::Instant::now(),
+            )),
+            Upsert(gc_state(1, 20)),
+            Removed(1),
+            Upsert(gc_state(1, 0)),
+        ];
+        let (entered_rx, resume_tx, _guard) = pause_gc_watch_at(boundary);
+        let writer_engine = engine.engine.clone();
+        let writer = thread::spawn(move || writer_engine.apply_gc_states_changes(true, changes));
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("GC state writer did not reach boundary");
+
+        // No DashMap guard survives the callback. Missing default cannot use null,
+        // and the previous subscription's absent scopes must remain discarded.
+        let null = if boundary == "kvengine_gc_states_after_change" {
+            100
+        } else {
+            0
+        };
+        for (id, expected) in [
+            (NULL_KEYSPACE_ID, null),
+            (DEFAULT_KEYSPACE_ID, 0),
+            (1, 0),
+            (2, 0),
+            (1000, 0),
+        ] {
+            assert_eq!(
+                engine.get_gc_safe_point(id).into_inner(),
+                expected,
+                "{boundary}: {id}"
+            );
+        }
         resume_tx.send(()).unwrap();
-        assert!(!writer.join().unwrap());
-        assert_eq!(engine.gc_states_cache_len(), 3);
+        writer.join().unwrap();
+
+        // The same response finishes in order, including remove then zero upsert.
         for (id, expected) in [
             (NULL_KEYSPACE_ID, 100),
-            (DEFAULT_KEYSPACE_ID, 100),
-            (1, 100),
-            (2, 200),
-            (256, 0),
-            (257, 0),
+            (DEFAULT_KEYSPACE_ID, 10),
+            (1, 0),
+            (2, 100),
+            (1000, 0),
         ] {
-            assert_eq!(engine.get_gc_safe_point(id).into_inner(), expected, "{id}");
+            assert_eq!(
+                engine.get_gc_safe_point(id).into_inner(),
+                expected,
+                "{boundary}: {id}"
+            );
         }
+        let raw = engine.gc_states_for_keyspaces([1, 2, 1000]);
+        assert_eq!(raw.keyspace_gc_states.len(), 2);
+        assert_eq!(raw.keyspace_gc_states[&2].gc_safe_point.into_inner(), 20);
     }
 }
 

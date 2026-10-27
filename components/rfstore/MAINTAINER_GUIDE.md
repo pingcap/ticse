@@ -1159,12 +1159,15 @@ reuse the same exponential retry: nominal 2/4/8/16/30 seconds, capped before
 when an accepted stream disconnects after at least 30 seconds, including silent
 time; accepting its first valid response alone does not reset it. Each
 subscription reuses the PD client's leader refresh and initial loading.
-Kvengine's published source changes with accepted data: the new generation's
-first chunk atomically selects Watch and resets the map; missing default stays
-zero until its own state arrives. Shutdown marks the shared shutdown flag and
-synchronously fences the generation before dropping receivers and timers, even
-if the executor has stopped. Unexpected generation rejection logs an error and
-ends the task. With the flag off, the original GetAll -> Legacy v1/v2 path,
+Kvengine fixes Watch or polling at construction. The sequential Watch loop keeps
+old data until the first valid response, then clears historical entries and
+applies ordered changes; a valid empty response also clears history. Missing
+default remains zero until its own state arrives. Regressing Upserts log a warning
+and leave the response and subscription running. The loop yields between batches;
+a synchronous clear/apply can still delay readers or cancellation. The owner drops
+the actual future under its mutex at shutdown, releasing receivers and timers even
+if the executor has stopped. Terminal polling clears the saved waker to avoid a
+reference cycle. With the flag off, the original GetAll -> Legacy v1/v2 path,
 retry/probe timing, and complete-snapshot default/null fallback remain intact.
 Upgrade PD to support Watch before upgrading/enabling CSE Watch. Before rolling
 PD back without Watch support, disable the flag and restart CSE or roll CSE back

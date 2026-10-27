@@ -27,10 +27,7 @@ use yatp::task::future;
 
 use crate::{
     RaftRouter,
-    store::{
-        Config, CpuUtilCollector, Engines, PdRunner, PdTask, tests::new_test_engines,
-        worker::AutoSplitController,
-    },
+    store::{Config, CpuUtilCollector, Engines, PdRunner, PdTask, worker::AutoSplitController},
 };
 
 struct TestPdRunnerSuite {
@@ -66,7 +63,10 @@ impl TestPdRunnerSuite {
             .max_thread_count(2)
             .build_future_pool();
 
-        let (engine, temp_dir) = new_test_engines();
+        let (engine, temp_dir) =
+            super::new_test_engines_with_options(&super::initial_region(1, 1, 1), |options| {
+                options.enable_watch_gc_states = rf_store_cfg.enable_watch_gc_states
+            });
         let cold_region_cfg_tracker =
             Arc::new(tikv_util::config::VersionTrack::new(rf_store_cfg.clone()))
                 .tracker("test-pd-cold-region".to_owned());
@@ -413,6 +413,94 @@ fn test_gc_watch_reconnect_discards_absent_scopes_without_falling_back() {
     assert_eq!(pd.poll_calls.load(Ordering::SeqCst), 0);
     drop(suite);
     wait_for_gc(|| after_eof.is_closed());
+}
+
+#[test]
+fn test_gc_watch_rejected_upserts_preserve_response_and_stream_progress() {
+    let pd = Arc::new(WatchPdClient::new());
+    let stream = pd.stream();
+    let suite = TestPdRunnerSuite::with_config(
+        pd.clone(),
+        Config {
+            enable_watch_gc_states: true,
+            ..Config::default()
+        },
+    );
+    let engine = &suite.engines.kv;
+    let state = |gc: u64, txn: u64| {
+        txn_types::GcStateChange::Upsert(GcState::new(
+            1,
+            true,
+            gc.into(),
+            txn.into(),
+            vec![],
+            Instant::now(),
+        ))
+    };
+    stream.unbounded_send(Ok(vec![state(100, 120)])).unwrap();
+    wait_for_gc(|| engine.get_gc_safe_point(1).into_inner() == 100);
+
+    // Reject either decreasing field without abandoning later changes in this
+    // response.
+    stream
+        .unbounded_send(Ok(vec![
+            state(99, 130),
+            state(101, 119),
+            watch_upsert(2, 20),
+        ]))
+        .unwrap();
+    wait_for_gc(|| engine.get_gc_safe_point(2).into_inner() == 20);
+    let raw = engine.gc_states_for_keyspaces([1]);
+    assert_eq!(raw.keyspace_gc_states[&1].gc_safe_point.into_inner(), 100);
+    assert_eq!(raw.keyspace_gc_states[&1].txn_safe_point.into_inner(), 120);
+
+    // Equality is valid, and subsequent responses keep using this subscription.
+    stream
+        .unbounded_send(Ok(vec![state(100, 130), watch_upsert(2, 30)]))
+        .unwrap();
+    wait_for_gc(|| engine.get_gc_safe_point(2).into_inner() == 30);
+    assert_eq!(
+        engine.gc_states_for_keyspaces([1]).keyspace_gc_states[&1]
+            .txn_safe_point
+            .into_inner(),
+        130
+    );
+    stream.unbounded_send(Ok(vec![state(110, 140)])).unwrap();
+    wait_for_gc(|| engine.get_gc_safe_point(1).into_inner() == 110);
+    assert_eq!(pd.watch_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(pd.poll_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn test_gc_watch_empty_first_response_clears_retained_cache() {
+    let pd = Arc::new(WatchPdClient::new());
+    let first = pd.stream();
+    let invalid = pd.stream();
+    let empty = pd.stream();
+    let suite = TestPdRunnerSuite::with_config(
+        pd.clone(),
+        Config {
+            enable_watch_gc_states: true,
+            ..Config::default()
+        },
+    );
+    let engine = &suite.engines.kv;
+    first.unbounded_send(Ok(vec![watch_upsert(1, 20)])).unwrap();
+    wait_for_gc(|| engine.get_gc_safe_point(1).into_inner() == 20);
+    drop(first);
+    wait_for_gc(|| pd.watch_calls.load(Ordering::SeqCst) == 2);
+    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 20);
+    invalid.unbounded_send(Err(Error::Incompatible)).unwrap();
+    wait_for_gc(|| pd.watch_calls.load(Ordering::SeqCst) == 3);
+    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 20);
+
+    // A valid empty initialization accepts the subscription and removes history.
+    empty.unbounded_send(Ok(vec![])).unwrap();
+    wait_for_gc(|| engine.gc_states_cache_len() == 0);
+    empty.unbounded_send(Ok(vec![watch_upsert(2, 30)])).unwrap();
+    wait_for_gc(|| engine.get_gc_safe_point(2).into_inner() == 30);
+    assert_eq!(pd.watch_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(pd.poll_calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]

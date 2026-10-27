@@ -162,6 +162,7 @@ impl EngineCore {
             columnar_meta_cache.clone(),
         );
 
+        let cluster_gc_states = crate::engine::GcStatesCache::new(opts.enable_watch_gc_states);
         Self {
             engine_id: AtomicU64::new(1),
             shards: papaya::HashMap::new(),
@@ -181,7 +182,7 @@ impl EngineCore {
             file_locks,
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             ks_safepoint_v2: None,
-            cluster_gc_states: std::sync::RwLock::new(crate::engine::GcStatesCache::default()),
+            cluster_gc_states,
             master_key: test_master_key,
             encryption_key_manager: test_encryption_key_manager,
             txn_chunk_mgr: txn_chunk_manager::TxnChunkManager::new(

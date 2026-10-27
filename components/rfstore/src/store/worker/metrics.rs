@@ -4,11 +4,6 @@ use lazy_static::lazy_static;
 use prometheus::*;
 
 lazy_static! {
-    pub static ref GC_STATES_SOURCE: IntGauge = register_int_gauge!(
-        "tikv_gc_states_source",
-        "Selected GC state source: 0 Watch, 1 GetAll, 2 Legacy."
-    )
-    .unwrap();
     pub static ref GC_STATES_ACTIVE_WATCHES: IntGauge = register_int_gauge!(
         "tikv_gc_states_active_watches",
         "Number of accepted GC state subscriptions."
@@ -22,18 +17,12 @@ lazy_static! {
     .unwrap();
     pub static ref GC_STATES_CHANGES: IntCounter = register_int_counter!(
         "tikv_gc_states_changes_total",
-        "Number of GC state changes applied from Watch."
+        "Number of GC state changes received from Watch."
     )
     .unwrap();
     pub static ref GC_STATES_CACHE_ENTRIES: IntGauge = register_int_gauge!(
         "tikv_gc_states_cache_entries",
         "Number of scopes in the GC state cache."
-    )
-    .unwrap();
-    pub static ref GC_STATES_APPLY_DURATION: Histogram = register_histogram!(
-        "tikv_gc_states_apply_duration_seconds",
-        "Time spent applying a GC state batch.",
-        exponential_buckets(0.00001, 2.0, 16).unwrap()
     )
     .unwrap();
     pub static ref LOCAL_FILES: IntGauge = register_int_gauge!(

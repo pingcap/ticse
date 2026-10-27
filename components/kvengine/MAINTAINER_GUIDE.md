@@ -958,16 +958,22 @@ Why:
 ### 15.4 Safe Point Integration
 
 - Compaction resolves effective safe points through `get_gc_safe_point`. Watch
-  returns zero for missing keyspaces, including default, throughout a subscription
-  and after removal. Known unified scopes resolve through null; a complete
-  Snapshot retains the default-missing fallback to null. Keyspace id comes from
-  the shard range prefix.
-- The shared cache publishes its source/read policy and data under one lock,
-  fenced by generation. Reserving a generation preserves the readable view.
-  Watch resets the view and selects Watch with its first valid chunk; full
-  polling publication selects Snapshot. Replaced maps are destroyed outside locks.
-- Legacy cache updates affect GC only while the source selector enables legacy.
-  Raw scope snapshots are for metrics; they are not effective GC boundaries.
+  returns zero for missing scopes, including default. Known unified scopes use
+  null's point when present, otherwise their own. Complete polling snapshots
+  retain the default-missing fallback to null. Keyspace id comes from the shard
+  range prefix.
+- Engine construction fixes the cache mode: Watch uses a DashMap; polling uses
+  RollingRetriever snapshots with a separate legacy selector. Runtime mode
+  changes and publication through the wrong mode are unsupported.
+- Watch retains old data until the first valid response, then clears historical
+  entries and applies changes in order. Reads may observe partial publication.
+  Each Upsert rejects a strict decrease of either safe point under its entry
+  guard; absent zero-valued metadata is valid. Remove and reset keep no tombstones.
+  Readers copy scope fields and release their guard before looking up null.
+- Safety relies on PD's authoritative safe points and unsupported runtime GC-mode
+  changes, not whole-response atomicity. Raw bounded snapshots are diagnostics;
+  GC decisions must use effective boundaries. Legacy caches affect only polling
+  with the legacy selector enabled.
 
 Why:
 

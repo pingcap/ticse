@@ -4,10 +4,7 @@
 //! streamed state; unsupported APIs and transient errors retry Watch.
 
 use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     task::Poll,
     time::{Duration, Instant},
 };
@@ -15,7 +12,7 @@ use std::{
 use futures::{
     FutureExt, StreamExt,
     compat::Future01CompatExt,
-    future::{self, BoxFuture, Fuse},
+    future::{self, BoxFuture},
     task::AtomicWaker,
 };
 use pd_client::{GcStatesStream, PdClient, PdFuture};
@@ -29,12 +26,10 @@ use super::metrics::*;
 const STABLE_WATCH_DURATION: Duration = Duration::from_secs(30);
 
 /// Cancels all pending receives and backoff timers when the store
-/// exits. The generation fence is installed synchronously before cancellation.
+/// exits, including when the executor has already stopped polling tasks.
 pub(super) struct GcStatesSync {
     task: Arc<Mutex<Option<BoxFuture<'static, ()>>>>,
     waker: Arc<AtomicWaker>,
-    engine: kvengine::Engine,
-    shutdown: Arc<AtomicBool>,
 }
 
 impl GcStatesSync {
@@ -43,11 +38,10 @@ impl GcStatesSync {
         engine: kvengine::Engine,
         remote: &Remote<TaskCell>,
     ) -> Self {
-        let generation = engine.new_gc_states_generation();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let task = Arc::new(Mutex::new(Some(
-            run(pd, engine.clone(), generation, shutdown.clone()).boxed(),
-        )));
+        // Register zero before the first poll, without overwriting another owner's
+        // count.
+        lazy_static::initialize(&GC_STATES_ACTIVE_WATCHES);
+        let task = Arc::new(Mutex::new(Some(run(pd, engine).boxed())));
         let waker = Arc::new(AtomicWaker::new());
         let polled_task = task.clone();
         let task_waker = waker.clone();
@@ -69,21 +63,12 @@ impl GcStatesSync {
             }
             result
         }));
-        Self {
-            task,
-            waker,
-            engine,
-            shutdown,
-        }
+        Self { task, waker }
     }
 }
 
 impl Drop for GcStatesSync {
     fn drop(&mut self) {
-        // An in-flight operation may see the fence before cancellation obtains
-        // the task lock. Mark shutdown first so that rejection stays silent.
-        self.shutdown.store(true, Ordering::Release);
-        self.engine.new_gc_states_generation();
         let task = self.task.lock().unwrap().take();
         drop(task);
         self.waker.wake();
@@ -136,100 +121,27 @@ impl Drop for ActiveSubscription {
     }
 }
 
-async fn run(
-    pd: Arc<dyn PdClient>,
-    engine: kvengine::Engine,
-    mut generation: u64,
-    shutdown: Arc<AtomicBool>,
-) {
-    GC_STATES_SOURCE.set(0);
+async fn run(pd: Arc<dyn PdClient>, engine: kvengine::Engine) {
     let mut active = ActiveSubscription(false);
-    let mut stream: Option<GcStatesStream> = None;
-    let mut subscription: Fuse<PdFuture<Subscription>> = Fuse::terminated();
-    let mut retry = delay(Duration::ZERO).fuse();
-    let mut failures = 0u32;
-    let mut connected_at = None;
-    let rejected_operation = loop {
-        enum Event {
-            Retry,
-            Subscribed(pd_client::Result<Subscription>),
-            Change(Option<pd_client::Result<Vec<GcStateChange>>>),
-        }
-        // End the stream borrow before replacing the receiver.
-        let event = {
-            let next = async {
-                match stream.as_mut() {
-                    Some(stream) => stream.next().await,
-                    None => future::pending().await,
-                }
-            }
-            .fuse();
-            futures::pin_mut!(next);
-            futures::select! {
-                _ = retry => Event::Retry,
-                result = subscription => Event::Subscribed(result),
-                change = next => Event::Change(change),
-            }
-        };
-        // Bound each executor poll, including when PD has a continuous backlog.
-        // This also bounds how long synchronous cancellation waits for the task.
-        let mut yielded = false;
-        future::poll_fn(|cx| {
-            if yielded {
-                return Poll::Ready(());
-            }
-            yielded = true;
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        })
-        .await;
-        match event {
-            Event::Retry => {
-                subscription = subscribe(pd.clone()).fuse();
-            }
-            Event::Subscribed(Ok((next, first))) => {
-                // A stream handle alone does not prove support. Accept only after
-                // validating a response.
-                let Some(next_generation) = engine.advance_gc_states_generation(generation) else {
-                    break "advance_generation";
-                };
-                generation = next_generation;
-                if !apply(&engine, generation, true, first) {
-                    break "apply_initial_state";
-                }
-                stream = Some(next);
+    let mut failures = 0;
+    loop {
+        let connected_at = match subscribe(pd.clone()).await {
+            Ok((mut stream, first)) => {
+                // A stream handle alone is not acceptance, even for an empty initialization.
+                apply(&engine, true, first);
                 active.set(true);
-                connected_at = Some(Instant::now());
-            }
-            Event::Subscribed(Err(error)) => {
-                let incompatible = unsupported(&error);
-                GC_STATES_RECONNECTS
-                    .with_label_values(&[if incompatible {
-                        "unsupported"
-                    } else {
-                        "connect"
-                    }])
-                    .inc();
-                if incompatible {
-                    error!("GC state subscription failed"; "error" => ?error, "unsupported" => true);
-                } else {
-                    warn!("GC state subscription failed"; "error" => ?error, "unsupported" => false);
-                }
-                let (next_failures, wait) =
-                    retry_after_failure(failures, connected_at.take(), Instant::now());
-                failures = next_failures;
-                retry = delay(wait).fuse();
-            }
-
-            Event::Change(Some(Ok(changes))) => {
-                if !apply(&engine, generation, false, changes) {
-                    break "apply_changes";
-                }
-            }
-            Event::Change(result) => {
-                stream = None;
+                let connected_at = Instant::now();
+                let result = loop {
+                    // grpcio prefetch can keep receives ready indefinitely. Yield between
+                    // batches, but a synchronous clear/apply still runs to completion.
+                    yield_between_batches().await;
+                    match stream.next().await {
+                        Some(Ok(changes)) => apply(&engine, false, changes),
+                        result => break result,
+                    }
+                };
+                drop(stream);
                 active.set(false);
-                let connected_at = connected_at.take();
                 let incompatible = result
                     .as_ref()
                     .is_some_and(|r| r.as_ref().is_err_and(unsupported));
@@ -246,17 +158,43 @@ async fn run(
                 } else {
                     warn!("GC state subscription interrupted"; "reason" => reason, "result" => ?result);
                 }
-                let (next_failures, wait) =
-                    retry_after_failure(failures, connected_at, Instant::now());
-                failures = next_failures;
-                retry = delay(wait).fuse();
+                Some(connected_at)
             }
-        }
-    };
-    if !shutdown.load(Ordering::Acquire) {
-        error!("GC state synchronization stopped after generation rejection";
-            "generation" => generation, "source" => "Watch", "operation" => rejected_operation);
+            Err(error) => {
+                let incompatible = unsupported(&error);
+                GC_STATES_RECONNECTS
+                    .with_label_values(&[if incompatible {
+                        "unsupported"
+                    } else {
+                        "connect"
+                    }])
+                    .inc();
+                if incompatible {
+                    error!("GC state subscription failed"; "error" => ?error, "unsupported" => true);
+                } else {
+                    warn!("GC state subscription failed"; "error" => ?error, "unsupported" => false);
+                }
+                None
+            }
+        };
+        let (next_failures, wait) = retry_after_failure(failures, connected_at, Instant::now());
+        failures = next_failures;
+        delay(wait).await;
     }
+}
+
+async fn yield_between_batches() {
+    let mut yielded = false;
+    future::poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
 }
 
 fn reconnect_delay(failures: u32) -> Duration {
@@ -286,21 +224,11 @@ fn retry_after_failure(
     (failures, reconnect_delay(failures))
 }
 
-fn apply(
-    engine: &kvengine::Engine,
-    generation: u64,
-    reset: bool,
-    changes: Vec<GcStateChange>,
-) -> bool {
+fn apply(engine: &kvengine::Engine, reset: bool, changes: Vec<GcStateChange>) {
     let count = changes.len();
-    let timer = GC_STATES_APPLY_DURATION.start_timer();
-    let applied = engine.apply_gc_states_changes(generation, reset, changes);
-    timer.observe_duration();
-    if applied {
-        GC_STATES_CHANGES.inc_by(count as u64);
-        GC_STATES_CACHE_ENTRIES.set(engine.gc_states_cache_len() as i64);
-    }
-    applied
+    engine.apply_gc_states_changes(reset, changes);
+    GC_STATES_CHANGES.inc_by(count as u64);
+    GC_STATES_CACHE_ENTRIES.set(engine.gc_states_cache_len() as i64);
 }
 
 #[cfg(test)]
@@ -332,14 +260,14 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct GenerationPdClient {
+    struct WatchTestPdClient {
         watch: Mutex<Option<pd_client::Result<GcStatesStream>>>,
         watch_calls: AtomicUsize,
     }
 
-    impl GetSecurityManager for GenerationPdClient {}
+    impl GetSecurityManager for WatchTestPdClient {}
 
-    impl PdClient for GenerationPdClient {
+    impl PdClient for WatchTestPdClient {
         fn watch_gc_states(&self) -> PdFuture<GcStatesStream> {
             self.watch_calls.fetch_add(1, Ordering::SeqCst);
             let watch = self.watch.lock().unwrap().take();
@@ -389,10 +317,13 @@ mod tests {
                     handled,
                 }),
             );
-        let (engines, _dir) = crate::store::tests::new_test_engines();
+        let (engines, _dir) = crate::store::tests::new_test_engines_with_options(
+            &crate::store::bootstrap::initial_region(1, 1, 1),
+            |opts| opts.enable_watch_gc_states = true,
+        );
         let engine = engines.kv;
         for accepted in [false, true] {
-            let pd = Arc::new(GenerationPdClient::default());
+            let pd = Arc::new(WatchTestPdClient::default());
             let (updates, receiver) = mpsc::unbounded();
             if accepted {
                 updates
@@ -428,15 +359,95 @@ mod tests {
     }
 
     #[test]
-    fn test_gc_watch_generation_rejection_logs_once() {
-        const CHILD_ENV: &str = "RFSTORE_GC_GENERATION_LOG_CHILD";
+    fn test_gc_watch_drop_releases_buffered_receiver_after_executor_shutdown() {
+        let pool = yatp::Builder::new("test-gc-backlog")
+            .max_thread_count(1)
+            .build_future_pool();
+        let (engines, _dir) = crate::store::tests::new_test_engines_with_options(
+            &crate::store::bootstrap::initial_region(1, 1, 1),
+            |opts| opts.enable_watch_gc_states = true,
+        );
+        let pd = Arc::new(WatchTestPdClient::default());
+        let (updates, receiver) = mpsc::unbounded();
+        for point in 1..=3 {
+            updates
+                .unbounded_send(Ok(vec![GcStateChange::Upsert(state(point))]))
+                .unwrap();
+        }
+        *pd.watch.lock().unwrap() = Some(Ok(Box::pin(receiver)));
+        pool.shutdown();
+        let owner = GcStatesSync::start(pd.clone(), engines.kv.clone(), pool.remote());
+        // Poll manually with the executor stopped. Each poll returns between
+        // batches despite buffered messages, leaving the receiver owned by the task.
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        for expected in [1, 2] {
+            assert!(
+                owner
+                    .task
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .unwrap()
+                    .as_mut()
+                    .poll(&mut cx)
+                    .is_pending()
+            );
+            assert_eq!(
+                engines.kv.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(),
+                expected
+            );
+        }
+        let point = engines.kv.get_gc_safe_point(NULL_KEYSPACE_ID);
+        assert!(!updates.is_closed());
+        drop(owner);
+        assert!(updates.is_closed());
+        assert_eq!(engines.kv.get_gc_safe_point(NULL_KEYSPACE_ID), point);
+        assert_eq!(pd.watch_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_gc_watch_drop_cancels_retry_timer() {
+        let pool = yatp::Builder::new("test-gc-retry-cancel")
+            .max_thread_count(1)
+            .build_future_pool();
+        let (engines, _dir) = crate::store::tests::new_test_engines_with_options(
+            &crate::store::bootstrap::initial_region(1, 1, 1),
+            |opts| opts.enable_watch_gc_states = true,
+        );
+        let pd = Arc::new(WatchTestPdClient::default());
+        // Manual polling enters a pending timer deterministically, independent of
+        // scheduling.
+        *pd.watch.lock().unwrap() = Some(Err(pd_client::Error::Incompatible));
+        pool.shutdown();
+        let owner = GcStatesSync::start(pd.clone(), engines.kv.clone(), pool.remote());
+        let task = owner.task.clone();
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        assert!(
+            task.lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .as_mut()
+                .poll(&mut cx)
+                .is_pending()
+        );
+        assert_eq!(pd.watch_calls.load(Ordering::SeqCst), 1);
+        drop(owner);
+        assert!(task.lock().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(pd.watch_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_gc_watch_failure_severity_and_cancellation() {
+        const CHILD_ENV: &str = "RFSTORE_GC_FAILURE_LOG_CHILD";
         if std::env::var_os(CHILD_ENV).is_none() {
             // Logger replacement stays inside a child process, isolated from
             // other tests and their background engine threads.
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "store::worker::gc_states::tests::test_gc_watch_generation_rejection_logs_once",
+                    "store::worker::gc_states::tests::test_gc_watch_failure_severity_and_cancellation",
                     "--nocapture",
                 ])
                 .env(CHILD_ENV, "1")
@@ -456,70 +467,47 @@ mod tests {
             Mutex::new(tikv_util::logger::text_format(logs.clone(), false)).fuse(),
             slog::o!(),
         ));
-        let (engines, _dir) = crate::store::tests::new_test_engines();
+        let (engines, _dir) = crate::store::tests::new_test_engines_with_options(
+            &crate::store::bootstrap::initial_region(1, 1, 1),
+            |opts| opts.enable_watch_gc_states = true,
+        );
         let engine = engines.kv;
-        for (operation, expected_point) in [("advance_generation", 10), ("apply_changes", 20)] {
-            let generation = engine.new_gc_states_generation();
-            assert!(engine.apply_gc_states_changes(
-                generation,
-                true,
-                vec![GcStateChange::Upsert(state(10))],
-            ));
-            let pd = Arc::new(GenerationPdClient::default());
-            let invalidated = engine.clone();
-            let mut expected_generation = generation;
-            let rejected = futures::stream::once(async move {
-                invalidated.new_gc_states_generation();
-                Ok(vec![GcStateChange::Upsert(state(30))])
-            });
-            *pd.watch.lock().unwrap() = Some(Ok(if operation == "apply_changes" {
-                expected_generation += 1;
-                Box::pin(
-                    futures::stream::once(async { Ok(vec![GcStateChange::Upsert(state(20))]) })
-                        .chain(rejected),
-                )
-            } else {
-                Box::pin(rejected)
-            }));
-            logs.0.lock().unwrap().clear();
-            let task = run(
-                pd.clone(),
-                engine.clone(),
-                generation,
-                Arc::new(AtomicBool::new(false)),
-            )
-            .boxed();
-            futures::executor::block_on(async {
-                assert!(matches!(
-                    future::select(task, delay(Duration::from_secs(5))).await,
-                    future::Either::Left(_)
-                ));
-            });
-            assert_eq!(pd.watch_calls.load(Ordering::SeqCst), 1);
-            assert_eq!(
-                engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(),
-                expected_point
-            );
-            let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-            let errors: Vec<_> = output
-                .lines()
-                .filter(|line| line.contains("[ERROR]"))
-                .collect();
-            assert_eq!(errors.len(), 1, "{operation}: {output}");
-            assert!(errors[0].contains(&format!("generation={expected_generation}")));
-            assert!(errors[0].contains("source=Watch"));
-            assert!(errors[0].contains(&format!("operation={operation}")));
-        }
+        // Registration must precede polling, even if the executor never runs.
+        let stopped_pool = yatp::Builder::new("test-gc-registration")
+            .max_thread_count(1)
+            .build_future_pool();
+        stopped_pool.shutdown();
+        let pending = GcStatesSync::start(
+            Arc::new(WatchTestPdClient::default()),
+            engine.clone(),
+            stopped_pool.remote(),
+        );
+        let gathered = prometheus::gather();
+        let active = gathered
+            .iter()
+            .find(|family| family.get_name() == "tikv_gc_states_active_watches")
+            .unwrap();
+        assert_eq!(active.get_metric()[0].get_gauge().get_value(), 0.0);
+        drop(pending);
 
         // Each failure logs at its classified severity and retries Watch. The
         // next call remains pending, so no later error can satisfy this check.
-        let pool = yatp::Builder::new("test-gc-generation")
+        let pool = yatp::Builder::new("test-gc-failure")
             .max_thread_count(1)
             .build_future_pool();
-        for stage in ["call", "first", "accepted", "transient", "eof"] {
+        for stage in [
+            "call",
+            "call_transient",
+            "first",
+            "first_transient",
+            "first_eof",
+            "accepted",
+            "transient",
+            "eof",
+        ] {
             logs.0.lock().unwrap().clear();
-            let pd = Arc::new(GenerationPdClient::default());
-            let expected_error = !matches!(stage, "transient" | "eof");
+            let pd = Arc::new(WatchTestPdClient::default());
+            let expected_error = matches!(stage, "call" | "first" | "accepted");
             let failure = if stage == "call" {
                 pd_client::Error::Incompatible
             } else {
@@ -531,14 +519,14 @@ mod tests {
                     },
                 )))
             };
-            *pd.watch.lock().unwrap() = Some(if stage == "call" {
+            *pd.watch.lock().unwrap() = Some(if stage.starts_with("call") {
                 Err(failure)
             } else {
                 let mut responses = vec![];
-                if stage != "first" {
+                if !stage.starts_with("first") {
                     responses.push(Ok(vec![GcStateChange::Upsert(state(20))]));
                 }
-                if stage != "eof" {
+                if !stage.ends_with("eof") {
                     responses.push(Err(failure));
                 }
                 Ok(Box::pin(futures::stream::iter(responses)))
@@ -549,6 +537,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
             assert_eq!(pd.watch_calls.load(Ordering::SeqCst), 2, "{stage}");
+            assert_eq!(GC_STATES_ACTIVE_WATCHES.get(), 0, "{stage}");
             drop(owner);
             let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
             let diagnostics: Vec<_> = output
@@ -562,75 +551,84 @@ mod tests {
                 stage,
                 output
             );
-            assert!(
-                !output.contains("generation rejection"),
-                "{}: {}",
-                stage,
-                output
-            );
         }
 
-        // Poll a real owner while holding its task lock, leaving an accepted
-        // update between receive and apply when Drop installs its fence.
-        let pd = Arc::new(GenerationPdClient::default());
-        let (updates, mut receiver) = mpsc::unbounded();
-        let (accepted, wait_accepted) = std::sync::mpsc::sync_channel(1);
-        let mut accepted = Some(accepted);
-        *pd.watch.lock().unwrap() = Some(Ok(Box::pin(
-            futures::stream::once(async { Ok(vec![GcStateChange::Upsert(state(20))]) }).chain(
-                futures::stream::poll_fn(move |cx| {
-                    if let Some(accepted) = accepted.take() {
-                        // Polling the next response proves initial apply finished.
-                        accepted.send(()).unwrap();
-                    }
-                    receiver.poll_next_unpin(cx)
-                }),
-            ),
-        )));
-        let previous_generation = engine.new_gc_states_generation();
-        let owner = GcStatesSync::start(pd.clone(), engine.clone(), pool.remote());
-        wait_accepted.recv_timeout(Duration::from_secs(5)).unwrap();
-        let generation = previous_generation + 2;
-        let task_state = owner.task.clone();
-        let mut task = task_state.lock().unwrap();
-        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
-        updates
-            .unbounded_send(Ok(vec![GcStateChange::Upsert(state(30))]))
-            .unwrap();
-        assert!(task.as_mut().unwrap().as_mut().poll(&mut cx).is_pending());
-        logs.0.lock().unwrap().clear();
-        std::thread::scope(|scope| {
-            let dropping = scope.spawn(move || drop(owner));
-            let deadline = Instant::now() + Duration::from_secs(5);
-            // Empty batches preserve the accepted view while witnessing the
-            // synchronous fence. Drop cannot cancel until we release task_state.
-            while engine.apply_gc_states_changes(generation, false, vec![])
-                && Instant::now() < deadline
-            {
-                std::thread::yield_now();
-            }
-            let fenced = !engine.apply_gc_states_changes(generation, false, vec![]);
-            let finished = task.as_mut().unwrap().as_mut().poll(&mut cx).is_ready();
-            task.take();
-            let receiver_closed = updates.is_closed();
-            drop(task);
-            dropping.join().unwrap();
-            assert!(fenced, "shutdown did not install its fence");
-            assert!(finished, "rejected update did not end the loop");
-            assert!(receiver_closed);
-        });
-        assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 20);
-        assert_eq!(pd.watch_calls.load(Ordering::SeqCst), 1);
-        assert!(!String::from_utf8_lossy(&logs.0.lock().unwrap()).contains("[ERROR]"));
-
         // Cancellation also drops an unaccepted receiver without an error.
-        let pd = Arc::new(GenerationPdClient::default());
+        let pd = Arc::new(WatchTestPdClient::default());
         let (updates, receiver) = mpsc::unbounded();
         *pd.watch.lock().unwrap() = Some(Ok(Box::pin(receiver)));
-        let owner = GcStatesSync::start(pd, engine.clone(), pool.remote());
+        let owner = GcStatesSync::start(pd.clone(), engine.clone(), pool.remote());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pd.watch_calls.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
         drop(owner);
         assert!(updates.is_closed());
         assert!(!String::from_utf8_lossy(&logs.0.lock().unwrap()).contains("[ERROR]"));
+
+        // A second pending owner must not overwrite an accepted owner's gauge.
+        let accepted_pd = Arc::new(WatchTestPdClient::default());
+        let (updates, receiver) = mpsc::unbounded();
+        updates.unbounded_send(Ok(vec![])).unwrap();
+        *accepted_pd.watch.lock().unwrap() = Some(Ok(Box::pin(receiver)));
+        let accepted = GcStatesSync::start(accepted_pd, engine.clone(), pool.remote());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while GC_STATES_ACTIVE_WATCHES.get() != 1 {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let pending = GcStatesSync::start(
+            Arc::new(WatchTestPdClient::default()),
+            engine.clone(),
+            pool.remote(),
+        );
+        assert_eq!(GC_STATES_ACTIVE_WATCHES.get(), 1);
+        drop(pending);
+        assert_eq!(GC_STATES_ACTIVE_WATCHES.get(), 1);
+        drop(accepted);
+        assert_eq!(GC_STATES_ACTIVE_WATCHES.get(), 0);
+        assert!(
+            prometheus::gather()
+                .iter()
+                .any(|family| family.get_name() == "tikv_gc_states_active_watches")
+        );
+
+        // Each rejected Upsert reports both fields without turning a valid batch
+        // into a subscription failure. Equality must not generate a warning.
+        logs.0.lock().unwrap().clear();
+        let change = |gc: u64, txn: u64| {
+            GcStateChange::Upsert(GcState::new(
+                1,
+                true,
+                gc.into(),
+                txn.into(),
+                vec![],
+                tikv_util::time::Instant::now(),
+            ))
+        };
+        engine.apply_gc_states_changes(true, vec![change(100, 120)]);
+        engine.apply_gc_states_changes(
+            false,
+            vec![change(99, 130), change(101, 119), change(100, 130)],
+        );
+        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let warnings: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("ignoring regressing GC state"))
+            .collect();
+        assert_eq!(warnings.len(), 2, "{output}");
+        for (line, (gc, txn)) in warnings.iter().zip([(99, 130), (101, 119)]) {
+            for field in [
+                "[WARN]".to_owned(),
+                "keyspace_id=1".to_owned(),
+                "old_gc_safe_point=100".to_owned(),
+                "old_txn_safe_point=120".to_owned(),
+                format!("new_gc_safe_point={gc}"),
+                format!("new_txn_safe_point={txn}"),
+            ] {
+                assert!(line.contains(&field), "{}", line);
+            }
+        }
     }
 
     #[test]
