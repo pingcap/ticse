@@ -17,21 +17,26 @@ POOL_ID = 240005
 RMS = "ksyun-ii"
 
 
-def image(value: str, *, component: bool = False) -> tuple[str, str]:
-    if not value.startswith(("hub.pingcap.net/", "hub-zot.pingcap.net/")):
-        raise ValueError("use a China-accessible Harbor image, not an overseas registry")
+def image(value: str) -> tuple[str, str]:
+    """Split a pinned image for the operator's baseImage + ':' + version.
+
+    Keep tag@digest and plain digest references byte-for-byte intact when the
+    operator joins them. All accepted registries are approved domestic paths.
+    """
+    if not value.startswith(("hub.pingcap.net/", "hub-zot.pingcap.net/", "registry-mirror.pingcap.net/")):
+        raise ValueError("use an approved domestic registry, not an overseas registry")
+    if "@" in value:
+        reference, digest = value.rsplit("@", 1)
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise ValueError("invalid image digest")
+        if not reference or reference.endswith(("/", ":")):
+            raise ValueError("invalid image repository reference")
+        return reference + "@sha256", digest.removeprefix("sha256:")
     repository, separator, version = value.rpartition(":")
     if not separator or "/" in version:
         raise ValueError("image must have an immutable SHA tag or digest")
-    if "@sha256:" not in value and not re.fullmatch(r"[0-9a-f]{40}(?:-amd64)?", version):
+    if not re.fullmatch(r"(?:pd-logonly-)?[0-9a-f]{40}(?:-amd64)?", version):
         raise ValueError("image must have a full source SHA tag or sha256 digest")
-    if "@sha256:" in value:
-        repository, version = value.split("@sha256:", 1)
-        if not re.fullmatch(r"[0-9a-f]{64}", version):
-            raise ValueError("invalid image digest")
-        if component:
-            # Do not rely on operator repository/tag handling of digest refs.
-            raise ValueError("TidbCluster images require a full SHA tag; freeze runtime digest in preflight")
     return repository, version
 
 
@@ -54,9 +59,9 @@ def render(args) -> tuple[dict, dict]:
     for name in ("tikv_sha", "pd_sha"):
         if not re.fullmatch(r"[0-9a-f]{40}", getattr(args, name)):
             raise ValueError(f"{name} must be a full source commit SHA")
-    tikv_repo, tikv_tag = image(args.tikv_image, component=True)
-    pd_repo, pd_tag = image(args.pd_image, component=True)
-    tidb_repo, tidb_tag = image(args.tidb_image, component=True)
+    tikv_repo, tikv_tag = image(args.tikv_image)
+    pd_repo, pd_tag = image(args.pd_image)
+    tidb_repo, tidb_tag = image(args.tidb_image)
     for value in (args.worker_image, args.client_image, args.minio_image):
         image(value)
     monitor_images = json.loads(args.monitor_images.read_text())
@@ -66,8 +71,6 @@ def render(args) -> tuple[dict, dict]:
     monitor = {"replicas": 0, "persistent": False}
     for name, value in monitor_images.items():
         repository, version = image(value)
-        if "@sha256:" in value:
-            repository += "@sha256"
         monitor[name] = {"baseImage": repository, "version": version}
     # RMS creates a TidbMonitor for every TIDB_CLUSTER unconditionally. The
     # operator preserves explicit replicas=0 (it defaults only a nil pointer),
