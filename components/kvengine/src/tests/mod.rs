@@ -442,6 +442,106 @@ fn test_shard_registry_reclaims_single_replaced_shard() {
 }
 
 #[test]
+fn test_commit_merge_left_source_updates_keyspace_id() {
+    ::test_util::init_log_for_test();
+    let (engine, apply_tx) = new_test_engine_opt(false, DEF_BLOCK_SIZE, "");
+
+    // Split the initial shard into whole-keyspace shards for keyspaces 1 and 2.
+    let split_keys = vec![keyspace_prefix(1), keyspace_prefix(2), keyspace_prefix(3)];
+    let mut splitter = Splitter::new(split_keys, IdVer::new(1, 1), 1, apply_tx);
+    let handle = thread::spawn(move || {
+        splitter.run();
+    });
+    assert!(try_wait(|| engine.shards.len() == 4, 5), "split failed");
+    handle.join().unwrap();
+    let find_shard = |outer_start: Vec<u8>| {
+        engine
+            .get_all_shard_id_vers()
+            .into_iter()
+            .map(|id_ver| engine.get_shard(id_ver.id).unwrap())
+            .find(|shard| shard.outer_start.as_ref() == outer_start.as_slice())
+            .unwrap()
+    };
+    let source_shard = find_shard(keyspace_prefix(1));
+    let target_shard = find_shard(keyspace_prefix(2));
+    assert_eq!(source_shard.outer_end.as_ref(), keyspace_prefix(2));
+    assert_eq!(target_shard.outer_end.as_ref(), keyspace_prefix(3));
+    assert_eq!(target_shard.keyspace_id, 2);
+
+    // Prepare merge on the source shard, which is on the left of the target.
+    let source_ver = source_shard.ver;
+    engine
+        .prepare_merge(
+            source_shard.id,
+            source_ver,
+            source_shard.get_write_sequence() + 1,
+        )
+        .unwrap();
+    let mut source_cs = kvenginepb::ChangeSet::new();
+    source_cs.set_shard_id(source_shard.id);
+    source_cs.set_shard_ver(source_ver + 1);
+    let snap = source_cs.mut_snapshot();
+    snap.set_outer_start(source_shard.outer_start.to_vec());
+    snap.set_outer_end(source_shard.outer_end.to_vec());
+    snap.set_base_version(source_shard.get_base_version());
+    snap.set_data_sequence(source_shard.get_write_sequence());
+    let prepared_cs = engine
+        .prepare_change_set(
+            source_cs,
+            PrepareOpts {
+                prepare_type: FilePrepareType::Local {
+                    transit_from_ia: false,
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Commit merge on the target shard.
+    engine
+        .commit_merge(
+            target_shard.id,
+            target_shard.ver,
+            &prepared_cs,
+            target_shard.get_write_sequence() + 1,
+        )
+        .unwrap();
+
+    // The merged range starts at keyspace 1, so the cached keyspace id must
+    // follow it. A stale target keyspace id makes the two-keyspace range look
+    // like a partial single-keyspace range.
+    let merged_shard = engine.get_shard(target_shard.id).unwrap();
+    assert_eq!(merged_shard.outer_start.as_ref(), keyspace_prefix(1));
+    assert_eq!(merged_shard.outer_end.as_ref(), keyspace_prefix(3));
+    assert_eq!(merged_shard.keyspace_id, 1);
+    assert_eq!(merged_shard.get_data().range.keyspace_id, 1);
+    assert_ne!(
+        merged_shard.keyspace_id,
+        merged_shard.range.get_end_keyspace_id()
+    );
+
+    // Reindex the surviving shard so removing the old keyspace preserves it.
+    assert!(
+        engine
+            .get_keyspace_shards(1)
+            .unwrap()
+            .contains(&target_shard.id)
+    );
+    assert!(engine.get_keyspace_shards(2).unwrap().is_empty());
+    assert!(engine.remove_keyspace_shards(2).unwrap().is_empty());
+    assert!(engine.get_shard(target_shard.id).is_some());
+
+    // Normal shard removal must also clear its new keyspace membership.
+    assert!(engine.remove_shard(target_shard.id));
+    assert!(
+        !engine
+            .get_keyspace_shards(1)
+            .unwrap()
+            .contains(&target_shard.id)
+    );
+}
+
+#[test]
 fn test_collect_store_usage_stats_matches_full_stats() {
     ::test_util::init_log_for_test();
     let (engine, applier_tx) = new_test_engine();
