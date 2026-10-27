@@ -435,6 +435,13 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    /// Returns the active control plane's LogOnly protocol level. Older or
+    /// unmodified clients fail closed for new LogOnly membership admission.
+    /// Existing Raft replication and recovery never call this method.
+    fn get_log_only_protocol_version(&self) -> PdFuture<u32> {
+        Box::pin(async { Ok(0) })
+    }
+
     /// Gets all stores information.
     fn get_all_stores(&self, _exclude_tombstone: bool) -> Result<Vec<metapb::Store>> {
         unimplemented!();

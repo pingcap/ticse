@@ -3599,13 +3599,34 @@ impl Runnable for PdRunner {
             PdTask::QueryStoreCapability { store_id, cache } => {
                 let client = self.pd_client.clone();
                 self.remote.spawn(async move {
-                    let capability = match client.get_store_async(store_id).await {
-                        Ok(store) => match StoreCapability::from_store(&store) {
-                            Ok(capability) if store.get_id() == store_id => Some(capability),
-                            _ => None,
-                        },
+                    let (store, controller_version) = futures::join!(
+                        client.get_store_async(store_id),
+                        client.get_log_only_protocol_version(),
+                    );
+                    let capability = match store {
+                        Ok(store) if store.get_id() == store_id => {
+                            match StoreCapability::from_store(&store) {
+                                Ok(capability) => {
+                                    cache.finish_protocol_query(
+                                        store_id,
+                                        store.get_log_only_protocol_version(),
+                                        controller_version.unwrap_or(0),
+                                    );
+                                    Some(capability)
+                                }
+                                Err(_) => {
+                                    cache.finish_protocol_query(store_id, 0, 0);
+                                    None
+                                }
+                            }
+                        }
+                        Ok(_) => {
+                            cache.finish_protocol_query(store_id, 0, 0);
+                            None
+                        }
                         Err(error) => {
                             warn!("failed to query store capability"; "store_id" => store_id, "err" => ?error);
+                            cache.finish_protocol_query(store_id, 0, 0);
                             None
                         },
                     };
