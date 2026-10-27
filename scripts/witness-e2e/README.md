@@ -293,6 +293,10 @@ python3 scripts/witness-e2e/run.py prepare-density --directory "$RUN_DIR" \
   --target-regions 256 --rows 16384 --value-bytes 1024
 python3 scripts/witness-e2e/run.py steady --directory "$RUN_DIR" \
   --seconds 300 --interval 15 --concurrency 4 --write-percent 10
+# Run after both isolated arms complete the same density and steady workload.
+python3 scripts/witness-e2e/compare.py \
+  --witness "$WITNESS_RUN_DIR" --control "$CONTROL_RUN_DIR" \
+  --output "$PRIVATE_REPORT_DIR/comparison.json"
 python3 scripts/witness-e2e/run.py recover-log --directory "$RUN_DIR" --pd-down
 python3 scripts/witness-e2e/run.py recover-snapshot --directory "$RUN_DIR" --pd-down
 python3 scripts/witness-e2e/run.py restart --directory "$RUN_DIR"
@@ -321,6 +325,25 @@ read/write throughput and P50/P95/P99 latency upper bounds from 1%-spaced
 logarithmic buckets. Both comparison arms must use identical duration,
 concurrency and write percentage. This is client-observed closed-loop latency,
 not an open-loop saturation SLO or a continuous resource-peak guarantee.
+
+`compare.py` accepts only the exact `2:2:1` / `2:2:2` or `3:3:1` / `3:3:3`
+pair. It fails closed unless both arms have distinct DFS namespaces, identical
+source and image pins, the same runtime TiKV digest, data checksum, application
+and total Region counts, workload parameters, and completed discovery, density,
+steady and volume evidence. The report includes manifest and discovered CPU
+requests, requested/reported Store volume capacity, sampled main-data file peaks,
+and closed-loop throughput/latency deltas. Requested or reported PVC capacity is
+still not quota, physical SKU or billable capacity; sampled `/var/lib/tikv` files
+do not include Raft-volume files or prove continuous peaks.
+
+Cost remains `unmeasured` unless `--pricing` names a private JSON input with
+`schema_version: 1`, currency, region, billing mode, period, timezone-qualified
+`observed_at`, source, SHA-256 of the raw source, `scope: total-owned-testbed`,
+included/excluded categories, and one arm keyed by each exact run ID. Every arm
+must name its shape and provide positive total plus named/SKU line items whose
+`quantity * unit_price == amount` and whose amounts sum to the total. Only then
+does the report calculate absolute and percentage savings. Keep invoices and
+other private pricing inputs outside the repository and run directories.
 
 The recovery sequence deliberately uses real network faults:
 

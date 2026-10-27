@@ -29,6 +29,7 @@ def module(name, file):
 
 render = module('witness_render', 'render.py')
 run = module('witness_run', 'run.py')
+compare = module('witness_compare', 'compare.py')
 pd_source = module('witness_pd_source', 'verify_pd_source.py')
 tidb_source = module('witness_tidb_source', 'verify_tidb_source.py')
 image_absence = module('witness_image_absence', 'check_companion_image_absent.py')
@@ -501,6 +502,154 @@ class GroupedProfileTests(unittest.TestCase):
                 catalog=exp.capture_volumes()
             self.assertEqual(catalog['pvcs'][0]['requested'],'5Gi')
             self.assertIn('unverified',catalog['capacity_enforcement'])
+
+
+class ComparisonTests(unittest.TestCase):
+    def create_arm(self, root, run_id, shape_name):
+        directory = root / run_id
+        args = config(root)
+        args.run_id = run_id
+        args.shape = shape_name
+        args.density_mode = 'high'
+        args.full_region_limit = None
+        args.output = directory
+        with mock.patch.dict(os.environ, {'WITNESS_S3_KEY_ID':'fixture-key',
+                                          'WITNESS_S3_SECRET_KEY':'fixture-secret'}):
+            manifest,identity=render.render(args)
+        directory.mkdir()
+        for name,value in [('identity.json',identity),('testbed.json',manifest)]:
+            (directory/name).write_text(json.dumps(value))
+
+        profile=run.shape(shape_name)
+        groups=[]
+        for group,count,capability in [('A',profile['group_size'],'full-v1'),
+                                       ('B',profile['group_size'],'full-v1'),
+                                       ('W' if profile['witness'] else 'C',
+                                        1 if profile['witness'] else profile['group_size'],
+                                        'log-only-v1' if profile['witness'] else 'full-v1')]:
+            groups.extend((group,capability) for _ in range(count))
+        stores={}
+        pods={}
+        peer_counts={}
+        peaks={}
+        mounts={}
+        pvcs=[]
+        by_group={}
+        for index,(group,capability) in enumerate(groups,1):
+            store_id=str(index);pod='tikv-'+store_id
+            stores[store_id]={'pod':pod,'capability':capability,'group':group}
+            pods[pod]={'images':{'tikv':'docker-pullable://tikv@sha256:'+'e'*64}}
+            count=6 if capability=='log-only-v1' else 3
+            peer_counts[store_id]=count
+            by_group.setdefault(group,[]).append(count)
+            peaks[store_id]={'data_file_bytes':10 if capability=='log-only-v1' else 100,
+                              'data_allocated_bytes':20 if capability=='log-only-v1' else 200,
+                              'tikv_log_bytes':5}
+            data_claim='data-'+store_id;raft_claim='raft-'+store_id
+            mounts[store_id]={'pod':pod,'claims':{'/var/lib/tikv':data_claim,
+                                                  '/var/lib/raft':raft_claim}}
+            data_size='5Gi' if capability=='log-only-v1' else '20Gi'
+            raft_size='20Gi' if capability=='log-only-v1' else '5Gi'
+            for name,size in [(data_claim,data_size),(raft_claim,raft_size)]:
+                pvcs.append({'name':name,'requested':size,'reported':size})
+        environment={'run_id':run_id,'tikv_sha':identity['tikv_sha'],'pd_sha':identity['pd_sha'],
+                     'stores':stores,'pods':pods,'actual_requested_cpu':identity['resource_envelope']['actual']['cpu'],
+                     'suspended':[],'policies':[]}
+        (directory/'environment.json').write_text(json.dumps(environment))
+
+        density_intent={'schema_version':1,'table':run.DENSITY_TABLE,'seed':run.DENSITY_SEED,
+                        'target_regions':4,'rows':16,'value_bytes':8,'payload_bytes':128,
+                        'key_range':[0,16]}
+        group_summary={group:{'stores':len(counts),'min':min(counts),'mean':sum(counts)/len(counts),
+                              'max':max(counts),'total':sum(counts)}
+                       for group,counts in by_group.items()}
+        density={**density_intent,'data':{'n':16,'payload_bytes':128,'checksum':1234,
+                                          'versions':0,'min_id':0,'max_id':15},
+                 'actual_table_regions':4,'total_region_count':6,'peer_counts':peer_counts,
+                 'group_summary':group_summary,
+                 'witness_to_mean_full_peer_multiplier':profile['group_size'] if profile['witness'] else None,
+                 'membership_sha256':'a'*64}
+        steady_intent={'schema_version':1,'seed':run.STEADY_WORKLOAD_SEED,'rows':16,
+                       'payload_bytes':128,'seconds':60,'interval':15,'concurrency':4,
+                       'write_percent':10}
+        workload={'schema_version':1,'seed':run.STEADY_WORKLOAD_SEED,'rows':16,'seconds':60,
+                  'concurrency':4,'write_percent':10,'operations':100,'reads':90,'writes':10,
+                  'throughput_ops_per_second':100.0,
+                  'latency_microseconds':{
+                      'read':{'count':90,'mean':100,'min':50,'max':200,'p50_upper':100,
+                              'p95_upper':180,'p99_upper':200},
+                      'write':{'count':10,'mean':150,'min':100,'max':250,'p50_upper':150,
+                               'p95_upper':240,'p99_upper':250}}}
+        steady={'density_membership_sha256':'a'*64,'samples':4,'sample_interval_seconds':15,
+                'sampled_file_peaks':peaks,'workload':workload,
+                'data_before':{'n':16,'payload_bytes':128,'versions':0},
+                'data_after':{'n':16,'payload_bytes':128,'versions':10}}
+        for name,value in [('density-intent.json',density_intent),('density.json',density),
+                           ('steady-intent.json',steady_intent),('steady.json',steady)]:
+            (directory/name).write_text(json.dumps(value))
+        artifacts=directory/'artifacts';artifacts.mkdir()
+        (artifacts/'volume-catalog.json').write_text(json.dumps({
+            'pvcs':pvcs,'store_mounts':mounts,
+            'capacity_enforcement':'unverified: requests/status alone are not filesystem quota proof'}))
+        return directory
+
+    def paired(self, root):
+        return (self.create_arm(root,'witness-arm','2:2:1'),
+                self.create_arm(root,'control-arm','2:2:2'))
+
+    def test_comparison_requires_matched_evidence_and_keeps_cost_unmeasured(self):
+        with tempfile.TemporaryDirectory() as raw:
+            witness,control=self.paired(Path(raw))
+            result=compare.compare_runs(witness,control)
+            self.assertEqual(result['cost']['status'],'unmeasured')
+            self.assertEqual(result['matched_evidence']['total_region_count'],6)
+            self.assertEqual(result['resource_requests']['actual']['cpu']['witness'],7.5)
+            self.assertEqual(result['resource_requests']['actual']['cpu']['control'],9.0)
+            self.assertEqual(result['volume_capacity']['comparison']['data']['requested_bytes']['delta'],
+                             -35*1024**3)
+            self.assertEqual(result['volume_capacity']['comparison']['raft']['requested_bytes']['delta'],
+                             10*1024**3)
+            self.assertEqual(result['sampled_main_data_peaks']['comparison']['data_file_bytes']['witness'],410)
+            self.assertIn('not continuous',result['sampled_main_data_peaks']['scope'])
+
+    def test_comparison_rejects_unfair_or_incomplete_arms(self):
+        mutations=[
+            ('identity.json',lambda value:value.update(tikv_sha='f'*40),'frozen identity'),
+            ('density.json',lambda value:value.update(total_region_count=7),'Region count'),
+            ('steady-intent.json',lambda value:value.update(concurrency=8),'steady workload intent'),
+            ('environment.json',lambda value:value.update(suspended=[{'pod':'owned'}]),'fault state'),
+        ]
+        for file,mutate,message in mutations:
+            with self.subTest(file=file),tempfile.TemporaryDirectory() as raw:
+                witness,control=self.paired(Path(raw))
+                path=control/file;value=json.loads(path.read_text());mutate(value);path.write_text(json.dumps(value))
+                with self.assertRaisesRegex(RuntimeError,message):
+                    compare.compare_runs(witness,control)
+
+    def test_provenance_pricing_is_audited_before_savings_are_computed(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root=Path(raw);witness,control=self.paired(root)
+            pricing={'schema_version':1,'currency':'CNY','region':'cn-test-1',
+                     'billing_mode':'on-demand','period':'hour','observed_at':'2026-10-27T12:00:00Z',
+                     'source':'owned invoice export','source_sha256':'b'*64,
+                     'scope':'total-owned-testbed','includes':['compute','storage','shared services'],
+                     'exclusions':[],
+                     'arms':{
+                         'witness-arm':{'shape':'2:2:1','total':80,'line_items':[
+                             {'name':'owned testbed','sku':'witness-total','quantity':1,
+                              'unit_price':80,'amount':80}]},
+                         'control-arm':{'shape':'2:2:2','total':100,'line_items':[
+                             {'name':'owned testbed','sku':'control-total','quantity':1,
+                              'unit_price':100,'amount':100}]}}}
+            path=root/'pricing.json';path.write_text(json.dumps(pricing))
+            result=compare.compare_runs(witness,control,path)
+            self.assertEqual(result['cost']['status'],'measured')
+            self.assertEqual(result['cost']['absolute_savings'],20)
+            self.assertEqual(result['cost']['savings_percent'],20)
+            pricing['arms']['witness-arm']['line_items'][0]['amount']=79
+            path.write_text(json.dumps(pricing))
+            with self.assertRaisesRegex(RuntimeError,'quantity'):
+                compare.compare_runs(witness,control,path)
 
 
 class RuntimeTests(unittest.TestCase):

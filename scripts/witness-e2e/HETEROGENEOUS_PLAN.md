@@ -69,6 +69,8 @@ python3 scripts/witness-e2e/run.py preflight --directory "$NEW_PRIVATE_RUN"
 python3 scripts/witness-e2e/run.py prepare-density --directory "$OWNED_RUN" --target-regions 256 --rows 16384 --value-bytes 1024
 python3 scripts/witness-e2e/run.py census --directory "$OWNED_RUN"
 python3 scripts/witness-e2e/run.py steady --directory "$OWNED_RUN" --seconds 300 --interval 15 --concurrency 4 --write-percent 10
+# 两臂完成相同 density/steady 后，在私有目录生成配对报告。
+python3 scripts/witness-e2e/compare.py --witness "$WITNESS_RUN" --control "$CONTROL_RUN" --output "$PRIVATE_REPORT/comparison.json"
 # 仅低密；K 的校准证据必须先具备并在 render 时记录 --full-region-limit K。
 python3 scripts/witness-e2e/run.py node-fault --directory "$OWNED_RUN" --fault-store "$OWNED_FULL_ID" --replace-full
 python3 scripts/witness-e2e/run.py node-fault --directory "$OWNED_RUN" --fault-store "$OWNED_FULL_ID" --pd-down
@@ -80,6 +82,7 @@ python3 scripts/witness-e2e/run.py restart --directory "$OWNED_RUN"
 - `census` 验证 PD count、完整唯一 Region ID、每个 peer 的 capability/group/本地 peer ID、W 无 data shard，并在前后核对全部 membership/epoch。64 个 peer 一批、client 最多 4 并发，逐 peer JSONL 保存；零 peer Store 也保留。期间 membership 变化则拒绝混合样本。它是有起止时间的观测窗口，不伪装成全局原子快照。
 - `prepare-density` 只重建本 run 的 `density_probe` 表，以固定 seed、行数、value 大小和整数 key range 生成最多 1GiB 的确定性数据；按精确 key 边界分批创建最多 10,000 个表 Region，等待全部 Region 的 group/capability 收敛，再执行全量 census。输出冻结请求与实际表/全集群 Region 数、checksum、每 Store/group 的 min/mean/max 以及 W 相对平均 Full 的实测 peer 倍数。两臂必须使用相同参数；每个密度级使用新 run，避免把旧 split/数据残留混入下一档。
 - `steady` 用固定 seed 和相同 concurrency/write-percent 对冻结表执行闭环点读写，同时采 Store metrics 和 data/Raft 文件系统快照。读请求返回 version 与 payload checksum；写请求只递增定长 version 列，结束后验证行数、payload bytes 和累计写数。输出吞吐及 1% 对数桶的 P50/P95/P99 latency upper bound。它是相同客户端并发下的闭环对照，不冒充 open-loop 饱和 SLO；连续资源峰值仍需外部 telemetry。
+- `compare.py` 只接受 `2:2:1` 对 `2:2:2` 或 `3:3:1` 对 `3:3:3`，要求两臂 DFS 隔离且 source/image、运行时 TiKV digest、数据 checksum、应用/总 Region 数、负载参数完全一致；任一 discovery、density、steady、volume 证据不完整就拒绝报告。它分列请求/上报卷容量、采样到的 main-data 文件峰值与闭环吞吐/延迟，不把 PVC request/status 当硬配额或计费 SKU，也不把 main-data 文件样本当 Raft 盘或连续峰值。
 - `observe` 不产生故障；保存每 Store 原始 metrics、data/Raft 的 df/statfs/device ID、data 盘全部普通文件的逻辑/已分配字节、du、TiKV 主日志与备份字节、有效日志配置、cgroup IO/CPU/memory 与 diskstats。保存采样峰值，连续峰值需额外 telemetry；host diskstats 包含其他进程时不能归为本 Pod。比较完成时核对 Region membership 不变。
 - PVC request、PVC/PV reported capacity、实际 mount capacity/available、设备/FSID、StorageClass/provisioner、云卷 handle、配额证据与计费 SKU 分列。读取被 RBAC 拒绝时记 unknown；未经配额证明不声称 local-path 真的限制 5GiB。验证限额若需填盘测试，另立受控方案，不能在共享节点随意执行。
 - `node-fault` 先全量 census 和 N−1 校验，冻结所有受影响 Region 及 commit/data-persisted 水位，保留精确 PID/container/start identity 的故障恢复。报告逐 Region 协议 Full 就绪的观测时间上界、未恢复列表、W Leader 被采样的 Region。`--replace-full` 仅允许 PD 在线，保持故障直到每个受影响 Region 的组内新 Full peer 被证明可用。异常或结果落盘失败也先恢复 owned 故障。
@@ -94,6 +97,12 @@ python3 scripts/witness-e2e/run.py restart --directory "$OWNED_RUN"
 成本按同地域、同周期、同计费模式/折扣核算：计算/内存（若 SKU 捆绑则不伪造拆分价格）、节点固定开销、data 盘容量/IOPS、Raft 盘容量/IOPS、S3 容量和请求、网络及快照/恢复增量、共享 PD/TiDB/worker/client 成本。实例内含本地盘不得再重复加价。MinIO 功能计数不是真实 KS3 账单。优先真实 benchbot/账单 SKU 与成交价；[KEC 公开价](https://docs.ksyun.com/documents/37393)、[EBS 公开价](https://docs.ksyun.com/documents/37451) 仅可作注明日期/地域/型号的参考，不替代当前缺失的实际价格。
 
 总节省 `(C_3F-C_2F1W)/C_3F`；只看同价 Full 的 TiKV 节点部分为 `(n*C_F-C_W)/(3*n*C_F)`。它们是核算式，不是测得节省。没有真实规格、账单及 SLO 对齐的观测，最终成本百分比保持未测。
+
+配对报告默认将 cost 写成 `unmeasured`。只有显式提供私有 `--pricing`
+JSON 才计算成本：价格证据必须绑定准确 run ID/shape、地域、币种、计费模式、
+周期、带时区的观测时间、原始来源 SHA-256，以及 `total-owned-testbed` 范围的
+included/excluded 类目；每条 SKU 行项目必须满足数量乘单价等于小计且合计等于
+该臂总价。账单和价格原始文件不得提交到仓库或 run 目录。
 
 ## 模板依据
 

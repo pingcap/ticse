@@ -1,0 +1,466 @@
+#!/usr/bin/env python3
+# Copyright 2026 PingCAP, Inc.
+"""Build a fail-closed 2F1W versus 3F comparison from two completed runs."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import math
+import os
+from pathlib import Path
+import re
+
+from witness_profile import quantity, shape
+
+
+PAIRS = {"2:2:1": "2:2:2", "3:3:1": "3:3:3"}
+MATCHED_IDENTITY_FIELDS = ("tikv_sha", "pd_sha", "images", "monitor_images",
+                           "density_mode", "full_region_limit", "pool", "pool_id")
+MATCHED_DENSITY_FIELDS = ("schema_version", "table", "seed", "target_regions",
+                          "rows", "value_bytes", "payload_bytes", "key_range")
+MATCHED_DATA_FIELDS = ("n", "payload_bytes", "checksum", "versions", "min_id", "max_id")
+MATCHED_STEADY_FIELDS = ("schema_version", "seed", "rows", "payload_bytes", "seconds",
+                         "interval", "concurrency", "write_percent")
+FILE_PEAK_FIELDS = ("data_file_bytes", "data_allocated_bytes", "tikv_log_bytes")
+
+
+def load(directory: Path, name: str):
+    path = directory / name
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError(f"cannot read valid {name} from {directory}") from error
+    if not isinstance(value, dict):
+        raise RuntimeError(f"{name} in {directory} must be a JSON object")
+    return value
+
+
+def finite_number(value, name, *, positive=False):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise RuntimeError(name + " must be a finite number")
+    if positive and value <= 0:
+        raise RuntimeError(name + " must be positive")
+    if not positive and value < 0:
+        raise RuntimeError(name + " must be non-negative")
+    return value
+
+
+def comparison(witness, control):
+    finite_number(witness, "witness measurement")
+    finite_number(control, "control measurement")
+    if control == 0:
+        return {"witness": witness, "control": control, "delta": witness - control,
+                "ratio": None, "change_percent": None}
+    return {"witness": witness, "control": control, "delta": witness - control,
+            "ratio": witness / control, "change_percent": (witness - control) / control * 100}
+
+
+def require_equal(left, right, fields, label):
+    mismatches = [field for field in fields if left.get(field) != right.get(field)]
+    if mismatches:
+        raise RuntimeError(f"{label} differs between arms: {', '.join(mismatches)}")
+
+
+def store_inventory(identity, environment, expected_shape):
+    if any(environment.get(key) != identity.get(key) for key in ("run_id", "tikv_sha", "pd_sha")):
+        raise RuntimeError("environment identity does not match its rendered run")
+    if environment.get("suspended") or environment.get("policies"):
+        raise RuntimeError("comparison refuses a run with unresolved fault state")
+    stores = environment.get("stores")
+    pods = environment.get("pods")
+    if not isinstance(stores, dict) or not isinstance(pods, dict):
+        raise RuntimeError("comparison requires completed discovery evidence")
+    profile = shape(expected_shape)
+    capabilities = [store.get("capability") for store in stores.values() if isinstance(store, dict)]
+    if (len(capabilities) != len(stores) or capabilities.count("full-v1") != profile["full"]
+            or capabilities.count("log-only-v1") != profile["witness"]):
+        raise RuntimeError("runtime Store capabilities do not match the frozen shape")
+    image_ids = set()
+    for store in stores.values():
+        pod = pods.get(store.get("pod"))
+        image = pod.get("images", {}).get("tikv") if isinstance(pod, dict) else None
+        if not isinstance(image, str) or "sha256:" not in image:
+            raise RuntimeError("runtime TiKV digest is missing from discovery evidence")
+        image_ids.add(image)
+    if len(image_ids) != 1:
+        raise RuntimeError("one comparison arm used multiple runtime TiKV images")
+    actual_cpu = finite_number(environment.get("actual_requested_cpu"),
+                               "actual namespace CPU request", positive=True)
+    budget = identity.get("resource_envelope", {}).get("actual", {}).get("cpu")
+    finite_number(budget, "rendered CPU request", positive=True)
+    if actual_cpu > budget + 1e-9:
+        raise RuntimeError("actual namespace CPU request exceeds its frozen envelope")
+    return stores, image_ids.pop()
+
+
+def validate_density(directory, profile):
+    intent = load(directory, "density-intent.json")
+    result = load(directory, "density.json")
+    require_equal(intent, result, MATCHED_DENSITY_FIELDS, "density result and intent")
+    if result.get("actual_table_regions") != intent.get("target_regions"):
+        raise RuntimeError("density run did not reach its exact table Region target")
+    total = result.get("total_region_count")
+    if isinstance(total, bool) or not isinstance(total, int) or total <= 0:
+        raise RuntimeError("density result has no valid total Region count")
+    data = result.get("data")
+    if not isinstance(data, dict):
+        raise RuntimeError("density result omitted its verified data summary")
+    if (data.get("n") != intent.get("rows") or data.get("payload_bytes") != intent.get("payload_bytes")
+            or data.get("versions") != 0 or data.get("min_id") != 0
+            or data.get("max_id") != intent.get("rows") - 1):
+        raise RuntimeError("density data summary does not match the frozen intent")
+    expected_multiplier = profile["group_size"] if profile["witness"] else None
+    if result.get("witness_to_mean_full_peer_multiplier") != expected_multiplier:
+        raise RuntimeError("density result has the wrong witness peer multiplier")
+    counts = result.get("peer_counts")
+    groups = result.get("group_summary")
+    if not isinstance(counts, dict) or not isinstance(groups, dict):
+        raise RuntimeError("density result omitted Store/group distribution")
+    if any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in counts.values()):
+        raise RuntimeError("density result contains an invalid Store peer count")
+    if any(not isinstance(value, dict) or value.get("total") != total for value in groups.values()):
+        raise RuntimeError("a replica group does not cover every Region")
+    membership = result.get("membership_sha256")
+    if not isinstance(membership, str) or not re.fullmatch(r"[0-9a-z]+", membership):
+        raise RuntimeError("density result omitted its membership fingerprint")
+    return intent, result
+
+
+def validate_steady(directory, density):
+    intent = load(directory, "steady-intent.json")
+    result = load(directory, "steady.json")
+    workload = result.get("workload")
+    if not isinstance(workload, dict):
+        raise RuntimeError("steady result omitted its workload summary")
+    expected = {key: intent.get(key) for key in ("schema_version", "seed", "rows", "seconds",
+                                                  "concurrency", "write_percent")}
+    if any(workload.get(key) != value for key, value in expected.items()):
+        raise RuntimeError("steady workload identity does not match its frozen intent")
+    if (intent.get("rows") != density.get("rows")
+            or intent.get("payload_bytes") != density.get("payload_bytes")):
+        raise RuntimeError("steady intent does not match its frozen density data")
+    if result.get("density_membership_sha256") != density.get("membership_sha256"):
+        raise RuntimeError("Region membership changed between density and steady evidence")
+    operations = workload.get("operations")
+    reads = workload.get("reads")
+    writes = workload.get("writes")
+    for name, value in (("operations", operations), ("reads", reads), ("writes", writes)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise RuntimeError("steady workload has an invalid " + name)
+    if operations <= 0 or reads + writes != operations:
+        raise RuntimeError("steady workload operation counts are inconsistent")
+    finite_number(workload.get("throughput_ops_per_second"), "steady throughput", positive=True)
+    before = result.get("data_before")
+    after = result.get("data_after")
+    if (before != {"n": intent.get("rows"), "payload_bytes": intent.get("payload_bytes"), "versions": 0}
+            or after != {"n": intent.get("rows"), "payload_bytes": intent.get("payload_bytes"),
+                         "versions": writes}):
+        raise RuntimeError("steady workload did not preserve and verify its frozen data")
+    if (isinstance(result.get("samples"), bool) or not isinstance(result.get("samples"), int)
+            or result["samples"] <= 0 or result.get("sample_interval_seconds") != intent.get("interval")):
+        raise RuntimeError("steady resource sampling does not match its frozen interval")
+    latency = workload.get("latency_microseconds")
+    if not isinstance(latency, dict) or set(latency) != {"read", "write"}:
+        raise RuntimeError("steady workload omitted latency summaries")
+    for kind, count in (("read", reads), ("write", writes)):
+        summary = latency[kind]
+        if not isinstance(summary, dict) or summary.get("count") != count:
+            raise RuntimeError("steady latency count is inconsistent")
+        for field in ("mean", "min", "max", "p50_upper", "p95_upper", "p99_upper"):
+            value = summary.get(field)
+            if count:
+                finite_number(value, f"{kind} {field}", positive=True)
+            elif (field == "max" and value != 0) or (field != "max" and value is not None):
+                raise RuntimeError("empty steady latency summary contains observations")
+    return intent, result
+
+
+def validate_volumes(directory, stores):
+    catalog = load(directory, "artifacts/volume-catalog.json")
+    claims = catalog.get("pvcs")
+    mounts = catalog.get("store_mounts")
+    if not isinstance(claims, list) or not isinstance(mounts, dict):
+        raise RuntimeError("volume catalog omitted PVC or Store mount evidence")
+    claims_by_name = {}
+    for claim in claims:
+        if not isinstance(claim, dict) or not isinstance(claim.get("name"), str):
+            raise RuntimeError("volume catalog contains an invalid PVC")
+        if claim["name"] in claims_by_name:
+            raise RuntimeError("volume catalog contains a duplicate PVC")
+        claims_by_name[claim["name"]] = claim
+    used = set()
+    totals = {role: {mount: {"requested_bytes": 0, "reported_bytes": 0}
+                     for mount in ("data", "raft")} for role in ("full", "witness")}
+    for store_id, store in stores.items():
+        entry = mounts.get(store_id)
+        paths = entry.get("claims") if isinstance(entry, dict) else None
+        if not isinstance(paths, dict):
+            raise RuntimeError("volume catalog omitted a Store's mounted claims")
+        names = [paths.get("/var/lib/tikv"), paths.get("/var/lib/raft")]
+        if any(not isinstance(name, str) or not name for name in names) or names[0] == names[1]:
+            raise RuntimeError("data and Raft require two distinct mounted PVCs")
+        role = "witness" if store.get("capability") == "log-only-v1" else "full"
+        for mount, name in zip(("data", "raft"), names):
+            if name in used or name not in claims_by_name:
+                raise RuntimeError("mounted Store PVC is missing or shared")
+            used.add(name)
+            claim = claims_by_name[name]
+            try:
+                requested = quantity(claim["requested"], "memory")
+                reported = quantity(claim["reported"], "memory")
+            except (KeyError, TypeError, ValueError) as error:
+                raise RuntimeError("Store PVC has no supported requested/reported capacity") from error
+            totals[role][mount]["requested_bytes"] += requested
+            totals[role][mount]["reported_bytes"] += reported
+    return {"by_role": totals, "capacity_enforcement": catalog.get("capacity_enforcement"),
+            "interpretation": "PVC requests/reported capacity only; quota and billable SKU remain unverified"}
+
+
+def summarize_file_peaks(steady, stores):
+    peaks = steady.get("sampled_file_peaks")
+    if not isinstance(peaks, dict) or set(peaks) != set(stores):
+        raise RuntimeError("steady file peaks do not cover the exact runtime Store inventory")
+    roles = {role: {field: 0 for field in FILE_PEAK_FIELDS} for role in ("full", "witness")}
+    for store_id, values in peaks.items():
+        if not isinstance(values, dict):
+            raise RuntimeError("steady file peak entry is invalid")
+        role = "witness" if stores[store_id]["capability"] == "log-only-v1" else "full"
+        for field in FILE_PEAK_FIELDS:
+            roles[role][field] += finite_number(values.get(field), "sampled " + field)
+    roles["all"] = {field: roles["full"][field] + roles["witness"][field]
+                    for field in FILE_PEAK_FIELDS}
+    return roles
+
+
+def summarize_envelope(identity, environment):
+    envelope = identity.get("resource_envelope")
+    if not isinstance(envelope, dict):
+        raise RuntimeError("identity omitted its resource envelope")
+    result = {}
+    for scope in ("actual", "scheduler"):
+        values = envelope.get(scope)
+        if not isinstance(values, dict):
+            raise RuntimeError("resource envelope omitted " + scope)
+        result[scope] = {}
+        for field in ("cpu", "memory", "fastDisk"):
+            result[scope][field] = finite_number(values.get(field), f"{scope} {field}")
+    result["discovered_namespace_cpu"] = finite_number(environment.get("actual_requested_cpu"),
+                                                        "actual namespace CPU request", positive=True)
+    return result
+
+
+def parse_timestamp(value):
+    if not isinstance(value, str):
+        raise RuntimeError("pricing observed_at must be an ISO-8601 string")
+    try:
+        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise RuntimeError("pricing observed_at must be an ISO-8601 timestamp") from error
+    if parsed.tzinfo is None:
+        raise RuntimeError("pricing observed_at must include a timezone")
+    return value
+
+
+def price_result(path, witness_identity, control_identity):
+    if path is None:
+        return {"status": "unmeasured",
+                "reason": "no provenance-stamped total-owned-testbed pricing input was supplied"}
+    pricing = load(path.parent, path.name)
+    required_strings = ("currency", "region", "billing_mode", "period", "source", "scope")
+    if pricing.get("schema_version") != 1 or any(not isinstance(pricing.get(key), str)
+                                                  or not pricing[key].strip() for key in required_strings):
+        raise RuntimeError("pricing metadata is incomplete")
+    if pricing["scope"] != "total-owned-testbed":
+        raise RuntimeError("pricing scope must be total-owned-testbed")
+    parse_timestamp(pricing.get("observed_at"))
+    if not re.fullmatch(r"[0-9a-f]{64}", str(pricing.get("source_sha256", ""))):
+        raise RuntimeError("pricing must bind its raw source with source_sha256")
+    if not isinstance(pricing.get("includes"), list) or not pricing["includes"]:
+        raise RuntimeError("pricing must enumerate included cost categories")
+    if not isinstance(pricing.get("exclusions"), list):
+        raise RuntimeError("pricing exclusions must be a list")
+    arms = pricing.get("arms")
+    if not isinstance(arms, dict) or set(arms) != {witness_identity["run_id"], control_identity["run_id"]}:
+        raise RuntimeError("pricing arms must match the two exact run IDs")
+
+    totals = {}
+    for identity in (witness_identity, control_identity):
+        arm = arms[identity["run_id"]]
+        if not isinstance(arm, dict) or arm.get("shape") != identity["shape"]:
+            raise RuntimeError("pricing arm shape does not match its run")
+        line_items = arm.get("line_items")
+        if not isinstance(line_items, list) or not line_items:
+            raise RuntimeError("pricing arm requires non-empty line items")
+        amount = 0.0
+        names = set()
+        for item in line_items:
+            if not isinstance(item, dict) or any(not isinstance(item.get(key), str) or not item[key].strip()
+                                                  for key in ("name", "sku")):
+                raise RuntimeError("pricing line item has no name or SKU")
+            if item["name"] in names:
+                raise RuntimeError("pricing line item names must be unique within an arm")
+            names.add(item["name"])
+            count = finite_number(item.get("quantity"), "pricing quantity", positive=True)
+            unit = finite_number(item.get("unit_price"), "pricing unit price")
+            subtotal = finite_number(item.get("amount"), "pricing amount")
+            if not math.isclose(count * unit, subtotal, rel_tol=1e-9, abs_tol=1e-9):
+                raise RuntimeError("pricing line item amount differs from quantity * unit_price")
+            amount += subtotal
+        total = finite_number(arm.get("total"), "pricing arm total", positive=True)
+        if not math.isclose(amount, total, rel_tol=1e-9, abs_tol=1e-9):
+            raise RuntimeError("pricing line items do not sum to the arm total")
+        totals[identity["run_id"]] = total
+    witness_total = totals[witness_identity["run_id"]]
+    control_total = totals[control_identity["run_id"]]
+    return {"status": "measured", "currency": pricing["currency"], "region": pricing["region"],
+            "billing_mode": pricing["billing_mode"], "period": pricing["period"],
+            "observed_at": pricing["observed_at"], "source": pricing["source"],
+            "source_sha256": pricing["source_sha256"], "scope": pricing["scope"],
+            "includes": pricing["includes"], "exclusions": pricing["exclusions"],
+            "totals": {"witness": witness_total, "control": control_total},
+            "absolute_savings": control_total - witness_total,
+            "savings_percent": (control_total - witness_total) / control_total * 100}
+
+
+def compare_runs(witness_directory: Path, control_directory: Path, pricing_path: Path | None = None):
+    witness_directory = witness_directory.resolve()
+    control_directory = control_directory.resolve()
+    if witness_directory == control_directory:
+        raise RuntimeError("comparison requires two distinct run directories")
+    witness_identity = load(witness_directory, "identity.json")
+    control_identity = load(control_directory, "identity.json")
+    witness_shape = witness_identity.get("shape")
+    if PAIRS.get(witness_shape) != control_identity.get("shape"):
+        raise RuntimeError("comparison requires 2:2:1 vs 2:2:2 or 3:3:1 vs 3:3:3")
+    if witness_identity.get("run_id") == control_identity.get("run_id"):
+        raise RuntimeError("comparison arms must have distinct run IDs")
+    if witness_identity.get("dfs_bucket") == control_identity.get("dfs_bucket"):
+        raise RuntimeError("comparison arms must use isolated DFS buckets")
+    if witness_identity.get("dfs_prefix") == control_identity.get("dfs_prefix"):
+        raise RuntimeError("comparison arms must use isolated DFS prefixes")
+    require_equal(witness_identity, control_identity, MATCHED_IDENTITY_FIELDS, "frozen identity")
+
+    witness_environment = load(witness_directory, "environment.json")
+    control_environment = load(control_directory, "environment.json")
+    witness_stores, witness_image = store_inventory(witness_identity, witness_environment, witness_shape)
+    control_stores, control_image = store_inventory(control_identity, control_environment,
+                                                     control_identity["shape"])
+    if witness_image != control_image:
+        raise RuntimeError("runtime TiKV image digest differs between arms")
+
+    witness_density_intent, witness_density = validate_density(witness_directory, shape(witness_shape))
+    control_density_intent, control_density = validate_density(control_directory,
+                                                               shape(control_identity["shape"]))
+    require_equal(witness_density_intent, control_density_intent, MATCHED_DENSITY_FIELDS,
+                  "density intent")
+    require_equal(witness_density["data"], control_density["data"], MATCHED_DATA_FIELDS,
+                  "density data")
+    if witness_density["total_region_count"] != control_density["total_region_count"]:
+        raise RuntimeError("total Region count differs between arms")
+
+    witness_steady_intent, witness_steady = validate_steady(witness_directory, witness_density)
+    control_steady_intent, control_steady = validate_steady(control_directory, control_density)
+    require_equal(witness_steady_intent, control_steady_intent, MATCHED_STEADY_FIELDS,
+                  "steady workload intent")
+
+    witness_envelope = summarize_envelope(witness_identity, witness_environment)
+    control_envelope = summarize_envelope(control_identity, control_environment)
+    requests = {scope: {field: comparison(witness_envelope[scope][field],
+                                          control_envelope[scope][field])
+                        for field in ("cpu", "memory", "fastDisk")}
+                for scope in ("actual", "scheduler")}
+    requests["discovered_namespace_cpu"] = comparison(
+        witness_envelope["discovered_namespace_cpu"], control_envelope["discovered_namespace_cpu"])
+
+    witness_volumes = validate_volumes(witness_directory, witness_stores)
+    control_volumes = validate_volumes(control_directory, control_stores)
+    volume_comparison = {}
+    for mount in ("data", "raft"):
+        volume_comparison[mount] = {}
+        for field in ("requested_bytes", "reported_bytes"):
+            witness_total = sum(witness_volumes["by_role"][role][mount][field]
+                                for role in ("full", "witness"))
+            control_total = sum(control_volumes["by_role"][role][mount][field]
+                                for role in ("full", "witness"))
+            volume_comparison[mount][field] = comparison(witness_total, control_total)
+
+    witness_peaks = summarize_file_peaks(witness_steady, witness_stores)
+    control_peaks = summarize_file_peaks(control_steady, control_stores)
+    file_comparison = {field: comparison(witness_peaks["all"][field],
+                                         control_peaks["all"][field])
+                       for field in FILE_PEAK_FIELDS}
+    witness_workload = witness_steady["workload"]
+    control_workload = control_steady["workload"]
+    latency = {}
+    for kind in ("read", "write"):
+        latency[kind] = {}
+        for field in ("mean", "p50_upper", "p95_upper", "p99_upper"):
+            left = witness_workload["latency_microseconds"][kind][field]
+            right = control_workload["latency_microseconds"][kind][field]
+            latency[kind][field] = None if left is None or right is None else comparison(left, right)
+
+    return {"schema_version": 1, "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "arms": {"witness": {"run_id": witness_identity["run_id"], "shape": witness_shape,
+                                   "directory": str(witness_directory)},
+                     "control": {"run_id": control_identity["run_id"],
+                                  "shape": control_identity["shape"],
+                                  "directory": str(control_directory)}},
+            "matched_evidence": {"tikv_sha": witness_identity["tikv_sha"],
+                                  "pd_sha": witness_identity["pd_sha"],
+                                  "runtime_tikv_image": witness_image,
+                                  "density_intent": witness_density_intent,
+                                  "density_data": witness_density["data"],
+                                  "total_region_count": witness_density["total_region_count"],
+                                  "steady_intent": witness_steady_intent},
+            "resource_requests": requests,
+            "volume_capacity": {"comparison": volume_comparison,
+                                "witness_by_role": witness_volumes["by_role"],
+                                "control_by_role": control_volumes["by_role"],
+                                "capacity_enforcement": "unverified",
+                                "interpretation": witness_volumes["interpretation"]},
+            "sampled_main_data_peaks": {"comparison": file_comparison,
+                                        "witness_by_role": witness_peaks,
+                                        "control_by_role": control_peaks,
+                                        "scope": "sampled /var/lib/tikv files only; not continuous or Raft-volume peaks"},
+            "performance": {"throughput_ops_per_second": comparison(
+                                witness_workload["throughput_ops_per_second"],
+                                control_workload["throughput_ops_per_second"]),
+                            "latency_microseconds": latency,
+                            "witness_samples": witness_steady["samples"],
+                            "control_samples": control_steady["samples"],
+                            "scope": "fixed-concurrency closed-loop result; not an open-loop saturation SLO"},
+            "cost": price_result(pricing_path, witness_identity, control_identity)}
+
+
+def save(path: Path, value):
+    path = path.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    with temporary.open("w") as output:
+        json.dump(value, output, indent=2)
+        output.write("\n")
+        output.flush()
+        os.fsync(output.fileno())
+    temporary.chmod(0o600)
+    temporary.replace(path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--witness", required=True, type=Path)
+    parser.add_argument("--control", required=True, type=Path)
+    parser.add_argument("--pricing", type=Path,
+                        help="optional provenance-stamped total-owned-testbed pricing JSON")
+    parser.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args()
+    result = compare_runs(args.witness, args.control, args.pricing)
+    save(args.output, result)
+    print(json.dumps({"output": str(args.output.resolve()), "witness": result["arms"]["witness"],
+                      "control": result["arms"]["control"], "cost_status": result["cost"]["status"]},
+                     sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
