@@ -897,7 +897,16 @@ impl EngineCore {
         let keyspace_id = shard.keyspace_id;
         self.insert_keyspace_shard(keyspace_id, shard_id);
         let shards = self.shards.pin();
-        shards.insert(shard_id, shard).cloned()
+        let old_shard = shards.insert(shard_id, shard).cloned();
+        drop(shards);
+        if let Some(old_shard) = &old_shard {
+            if old_shard.keyspace_id != keyspace_id {
+                if let Some(shards) = self.keyspace_shard_ids(old_shard.keyspace_id) {
+                    shards.wl().remove(&shard_id);
+                }
+            }
+        }
+        old_shard
     }
 
     pub fn insert_shard_and_refresh(&self, shard: Arc<Shard>) {
