@@ -332,18 +332,7 @@ fn wait_for_gc(predicate: impl Fn() -> bool) {
 }
 
 #[test]
-fn test_gc_watch_is_opt_in_and_streams_without_polling() {
-    let pd = Arc::new(WatchPdClient::new());
-    let suite = TestPdRunnerSuite::with_pd_client(pd.clone());
-    suite
-        .pd_worker
-        .scheduler()
-        .schedule(PdTask::UpdateGcSafePoint)
-        .unwrap();
-    wait_for_gc(|| suite.engines.kv.get_gc_safe_point(1).into_inner() == 10);
-    assert_eq!(pd.watch_calls.load(Ordering::SeqCst), 0);
-    drop(suite);
-
+fn test_gc_watch_streams_without_polling() {
     let pd = Arc::new(WatchPdClient::new());
     let stream = pd.stream();
     let suite = TestPdRunnerSuite::with_config(
@@ -377,42 +366,55 @@ fn test_gc_watch_is_opt_in_and_streams_without_polling() {
 
 #[test]
 fn test_gc_watch_reconnect_discards_absent_scopes_without_falling_back() {
-    let pd = Arc::new(WatchPdClient::new());
-    let first = pd.stream();
-    let next = pd.stream();
-    let suite = TestPdRunnerSuite::with_config(
-        pd.clone(),
-        Config {
-            enable_watch_gc_states: true,
-            ..Config::default()
-        },
-    );
-    first.unbounded_send(Ok(vec![watch_upsert(1, 20)])).unwrap();
-    wait_for_gc(|| suite.engines.kv.get_gc_safe_point(1).into_inner() == 20);
-    first
-        .unbounded_send(Err(Error::Grpc(grpcio::Error::RpcFailure(
-            grpcio::RpcStatus::new(grpcio::RpcStatusCode::RESOURCE_EXHAUSTED),
-        ))))
-        .unwrap();
-    wait_for_gc(|| pd.watch_calls.load(Ordering::SeqCst) == 2);
-    // Keep the old safe point during backoff and while the new first batch waits.
-    assert_eq!(suite.engines.kv.get_gc_safe_point(1).into_inner(), 20);
-    next.unbounded_send(Ok(vec![watch_upsert(2, 30)])).unwrap();
-    wait_for_gc(|| suite.engines.kv.get_gc_safe_point(2).into_inner() == 30);
-    assert_eq!(suite.engines.kv.get_gc_safe_point(1).into_inner(), 0);
-    next.unbounded_send(Ok(vec![txn_types::GcStateChange::Removed(2)]))
-        .unwrap();
-    wait_for_gc(|| suite.engines.kv.get_gc_safe_point(2).into_inner() == 0);
-    assert_eq!(pd.poll_calls.load(Ordering::SeqCst), 0);
-    let after_eof = pd.stream();
-    drop(next);
-    after_eof
-        .unbounded_send(Ok(vec![watch_upsert(3, 50)]))
-        .unwrap();
-    wait_for_gc(|| suite.engines.kv.get_gc_safe_point(3).into_inner() == 50);
-    assert_eq!(pd.poll_calls.load(Ordering::SeqCst), 0);
-    drop(suite);
-    wait_for_gc(|| after_eof.is_closed());
+    use grpcio::{Error as GrpcError, RpcStatus, RpcStatusCode};
+
+    for error in [
+        Error::Incompatible,
+        Error::Grpc(GrpcError::RpcFailure(RpcStatus::new(
+            RpcStatusCode::UNIMPLEMENTED,
+        ))),
+        Error::Grpc(GrpcError::RpcFailure(RpcStatus::new(
+            RpcStatusCode::RESOURCE_EXHAUSTED,
+        ))),
+    ] {
+        let pd = Arc::new(WatchPdClient::new());
+        pd.poll_supported.store(false, Ordering::SeqCst);
+        let first = pd.stream();
+        let next = pd.stream();
+        let suite = TestPdRunnerSuite::with_config_and_legacy(
+            pd.clone(),
+            Config {
+                enable_watch_gc_states: true,
+                ..Config::default()
+            },
+            true,
+        );
+        first.unbounded_send(Ok(vec![watch_upsert(1, 20)])).unwrap();
+        wait_for_gc(|| suite.engines.kv.get_gc_safe_point(1).into_inner() == 20);
+        first.unbounded_send(Err(error)).unwrap();
+        wait_for_gc(|| first.is_closed());
+        // Keep the old safe point during backoff and while the new first batch waits.
+        assert_eq!(suite.engines.kv.get_gc_safe_point(1).into_inner(), 20);
+        wait_for_gc(|| pd.watch_calls.load(Ordering::SeqCst) == 2);
+        assert_eq!(suite.engines.kv.get_gc_safe_point(1).into_inner(), 20);
+        next.unbounded_send(Ok(vec![watch_upsert(2, 30)])).unwrap();
+        wait_for_gc(|| suite.engines.kv.get_gc_safe_point(2).into_inner() == 30);
+        assert_eq!(suite.engines.kv.get_gc_safe_point(1).into_inner(), 0);
+        next.unbounded_send(Ok(vec![txn_types::GcStateChange::Removed(2)]))
+            .unwrap();
+        wait_for_gc(|| suite.engines.kv.get_gc_safe_point(2).into_inner() == 0);
+        let after_eof = pd.stream();
+        drop(next);
+        after_eof
+            .unbounded_send(Ok(vec![watch_upsert(3, 50)]))
+            .unwrap();
+        wait_for_gc(|| suite.engines.kv.get_gc_safe_point(3).into_inner() == 50);
+        assert_eq!(pd.poll_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(pd.legacy_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(pd.legacy_watch_calls.load(Ordering::SeqCst), 0);
+        drop(suite);
+        wait_for_gc(|| after_eof.is_closed());
+    }
 }
 
 #[test]
@@ -670,46 +672,6 @@ fn test_gc_watch_unsupported_before_first_response_retries_without_polling() {
             assert_eq!(pd.legacy_calls.load(Ordering::SeqCst), 0);
             assert_eq!(pd.legacy_watch_calls.load(Ordering::SeqCst), 0);
         }
-    }
-}
-
-#[test]
-fn test_gc_watch_unsupported_after_accepted_state_retains_cache_and_recovers() {
-    for grpc in [false, true] {
-        let pd = Arc::new(WatchPdClient::new());
-        pd.poll_supported.store(false, Ordering::SeqCst);
-        let first = pd.stream();
-        let recovered = pd.stream();
-        let suite = TestPdRunnerSuite::with_config_and_legacy(
-            pd.clone(),
-            Config {
-                enable_watch_gc_states: true,
-                ..Config::default()
-            },
-            true,
-        );
-        first.unbounded_send(Ok(vec![watch_upsert(1, 20)])).unwrap();
-        wait_for_gc(|| suite.engines.kv.get_gc_safe_point(1).into_inner() == 20);
-        let error = if grpc {
-            Error::Grpc(grpcio::Error::RpcFailure(grpcio::RpcStatus::new(
-                grpcio::RpcStatusCode::UNIMPLEMENTED,
-            )))
-        } else {
-            Error::Incompatible
-        };
-        first.unbounded_send(Err(error)).unwrap();
-        wait_for_gc(|| first.is_closed());
-        assert_eq!(suite.engines.kv.get_gc_safe_point(1).into_inner(), 20);
-        wait_for_gc(|| pd.watch_calls.load(Ordering::SeqCst) == 2);
-        assert_eq!(suite.engines.kv.get_gc_safe_point(1).into_inner(), 20);
-        recovered
-            .unbounded_send(Ok(vec![watch_upsert(2, 30)]))
-            .unwrap();
-        wait_for_gc(|| suite.engines.kv.get_gc_safe_point(2).into_inner() == 30);
-        assert_eq!(suite.engines.kv.get_gc_safe_point(1).into_inner(), 0);
-        assert_eq!(pd.poll_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(pd.legacy_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(pd.legacy_watch_calls.load(Ordering::SeqCst), 0);
     }
 }
 

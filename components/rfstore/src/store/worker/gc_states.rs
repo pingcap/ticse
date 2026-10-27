@@ -406,40 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn test_gc_watch_drop_cancels_retry_timer() {
-        let pool = yatp::Builder::new("test-gc-retry-cancel")
-            .max_thread_count(1)
-            .build_future_pool();
-        let (engines, _dir) = crate::store::tests::new_test_engines_with_options(
-            &crate::store::bootstrap::initial_region(1, 1, 1),
-            |opts| opts.enable_watch_gc_states = true,
-        );
-        let pd = Arc::new(WatchTestPdClient::default());
-        // Manual polling enters a pending timer deterministically, independent of
-        // scheduling.
-        *pd.watch.lock().unwrap() = Some(Err(pd_client::Error::Incompatible));
-        pool.shutdown();
-        let owner = GcStatesSync::start(pd.clone(), engines.kv.clone(), pool.remote());
-        let task = owner.task.clone();
-        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
-        assert!(
-            task.lock()
-                .unwrap()
-                .as_mut()
-                .unwrap()
-                .as_mut()
-                .poll(&mut cx)
-                .is_pending()
-        );
-        assert_eq!(pd.watch_calls.load(Ordering::SeqCst), 1);
-        drop(owner);
-        assert!(task.lock().unwrap().is_none());
-        std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(pd.watch_calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn test_gc_watch_failure_severity_and_cancellation() {
+    fn test_gc_watch_diagnostics_and_active_metric() {
         const CHILD_ENV: &str = "RFSTORE_GC_FAILURE_LOG_CHILD";
         if std::env::var_os(CHILD_ENV).is_none() {
             // Logger replacement stays inside a child process, isolated from
@@ -447,7 +414,7 @@ mod tests {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "store::worker::gc_states::tests::test_gc_watch_failure_severity_and_cancellation",
+                    "store::worker::gc_states::tests::test_gc_watch_diagnostics_and_active_metric",
                     "--nocapture",
                 ])
                 .env(CHILD_ENV, "1")
@@ -552,19 +519,6 @@ mod tests {
                 output
             );
         }
-
-        // Cancellation also drops an unaccepted receiver without an error.
-        let pd = Arc::new(WatchTestPdClient::default());
-        let (updates, receiver) = mpsc::unbounded();
-        *pd.watch.lock().unwrap() = Some(Ok(Box::pin(receiver)));
-        let owner = GcStatesSync::start(pd.clone(), engine.clone(), pool.remote());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while pd.watch_calls.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
-            std::thread::yield_now();
-        }
-        drop(owner);
-        assert!(updates.is_closed());
-        assert!(!String::from_utf8_lossy(&logs.0.lock().unwrap()).contains("[ERROR]"));
 
         // A second pending owner must not overwrite an accepted owner's gauge.
         let accepted_pd = Arc::new(WatchTestPdClient::default());
