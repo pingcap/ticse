@@ -15,7 +15,9 @@ pub enum ReadTask {
     /// Filesystem sampling stays off the Raft FSM and never consults PD.
     WitnessResources {
         peer_id: u64,
-        callback: Box<dyn FnOnce(Option<rfengine::RetainedLogUsage>, Option<u64>) + Send>,
+        checkpoint_index: u64,
+        callback:
+            Box<dyn FnOnce(Option<rfengine::RetainedLogUsage>, Option<u64>, Option<u64>) + Send>,
     },
     FetchLogs {
         region_id: u64,
@@ -33,8 +35,16 @@ pub enum ReadTask {
 impl fmt::Display for ReadTask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ReadTask::WitnessResources { peer_id, .. } => {
-                write!(f, "WitnessResources(peer_id={})", peer_id)
+            ReadTask::WitnessResources {
+                peer_id,
+                checkpoint_index,
+                ..
+            } => {
+                write!(
+                    f,
+                    "WitnessResources(peer_id={}, checkpoint_index={})",
+                    peer_id, checkpoint_index
+                )
             }
             ReadTask::FetchLogs {
                 region_id,
@@ -76,9 +86,16 @@ impl<N> ReadRunner<N>
 where
     N: AsyncReadNotifier,
 {
-    fn witness_resources(&self, peer_id: u64) -> (Option<rfengine::RetainedLogUsage>, Option<u64>) {
-        fail_point!("witness_resource_sample_unknown", |_| (None, None));
-        let usage = self.raft_engine.retained_log_usage(peer_id).ok();
+    fn witness_resources(
+        &self,
+        peer_id: u64,
+        checkpoint_index: u64,
+    ) -> (Option<rfengine::RetainedLogUsage>, Option<u64>, Option<u64>) {
+        fail_point!("witness_resource_sample_unknown", |_| (None, None, None));
+        let usage = self
+            .raft_engine
+            .retained_log_usage_after(peer_id, checkpoint_index)
+            .ok();
         // Both the rlog/WAL data directory and an independent sync WAL
         // mount must have recovery headroom. Never use KV disk stats.
         let directories = self
@@ -86,15 +103,30 @@ where
             .db_dir()
             .into_iter()
             .chain(self.raft_engine.sync_wal_dirs());
-        let available = directories
+        let samples = directories
             .map(|path| {
-                tikv_util::sys::disk::get_disks_stats(&[path.to_path_buf()])
-                    .map(|(_, available)| available)
+                tikv_util::sys::disk::get_disks_stats(&[path.to_path_buf()]).and_then(
+                    |(capacity, available)| {
+                        if capacity == 0 || available > capacity {
+                            return Err(std::io::Error::other("invalid raft disk capacity sample"));
+                        }
+                        let used = capacity - available;
+                        let used_percent = ((u128::from(used) * 100 + u128::from(capacity) - 1)
+                            / u128::from(capacity))
+                            as u64;
+                        Ok((available, used_percent.min(100)))
+                    },
+                )
             })
             .collect::<std::io::Result<Vec<_>>>()
-            .ok()
-            .and_then(|samples| samples.into_iter().min());
-        (usage, available)
+            .ok();
+        let available = samples
+            .as_ref()
+            .and_then(|samples| samples.iter().map(|(available, _)| *available).min());
+        let used_percent = samples
+            .as_ref()
+            .and_then(|samples| samples.iter().map(|(_, used)| *used).max());
+        (usage, available, used_percent)
     }
 
     pub fn new(raft_engine: RfEngine, notifier: N) -> Self {
@@ -113,9 +145,14 @@ where
 
     fn run(&mut self, task: ReadTask) {
         match task {
-            ReadTask::WitnessResources { peer_id, callback } => {
-                let (usage, available) = self.witness_resources(peer_id);
-                callback(usage, available);
+            ReadTask::WitnessResources {
+                peer_id,
+                checkpoint_index,
+                callback,
+            } => {
+                let (usage, available, used_percent) =
+                    self.witness_resources(peer_id, checkpoint_index);
+                callback(usage, available, used_percent);
             }
             ReadTask::FetchLogs {
                 region_id,

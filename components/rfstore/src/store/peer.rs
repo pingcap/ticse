@@ -1858,7 +1858,7 @@ impl Peer {
         true
     }
 
-    fn schedule_witness_pressure_sample(&mut self, ctx: &RaftContext) {
+    pub(crate) fn schedule_witness_pressure_sample(&mut self, ctx: &RaftContext) {
         let state = self.witness_pressure.get_or_insert_with(Default::default);
         let Some((sample_id, received_bytes)) =
             state.start_sample(ctx.cfg.witness_pressure_sample_interval.0)
@@ -1867,17 +1867,26 @@ impl Peer {
         };
         let region_id = self.region_id;
         let peer_id = self.peer_id();
+        let checkpoint_index = self
+            .get_store()
+            .witness_gc_limit()
+            .unwrap_or_else(|| self.get_store().truncated_index());
         let router = ctx.global.router.clone();
         let task = super::worker::ReadTask::WitnessResources {
             peer_id,
-            callback: Box::new(move |usage, available| {
+            checkpoint_index,
+            callback: Box::new(move |usage, available, used_percent| {
                 router.send_casual_msg(
                     region_id,
                     CasualMessage::WitnessResources {
                         peer_id,
                         sample_id,
                         received_bytes,
-                        sample: super::witness_pressure::WitnessResourceSample { usage, available },
+                        sample: super::witness_pressure::WitnessResourceSample {
+                            usage,
+                            available,
+                            used_percent,
+                        },
                     },
                 );
             }),

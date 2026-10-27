@@ -908,6 +908,10 @@ impl<'a> PeerMsgHandler<'a> {
                 sample,
             } => {
                 if self.peer.is_witness() && self.peer.peer_id() == peer_id {
+                    if let Some(usage) = sample.usage.as_ref() {
+                        super::metrics::WITNESS_PHYSICAL_RETAINED_LOG_BYTES
+                            .observe(usage.bytes as f64);
+                    }
                     if let Some(state) = self.peer.witness_pressure.as_mut() {
                         state.complete_sample(sample_id, received_bytes, sample);
                     }
@@ -3795,10 +3799,22 @@ impl<'a> PeerMsgHandler<'a> {
         }
 
         if self.peer.is_witness() {
+            // Filesystem observation stays on the async read worker. A fresh
+            // sample from this or an earlier tick may authorize reclaiming the
+            // optional checkpointed prefix; it never defines the SafeMax.
+            self.peer.schedule_witness_pressure_sample(self.ctx);
+            let disk_requires_gc = self
+                .peer
+                .witness_pressure
+                .as_ref()
+                .is_some_and(|pressure| pressure.should_gc_checkpointed_prefix(&self.ctx.cfg));
             // A recovering leader may still be serving an older baseline and
             // log suffix. Pin the whole suffix until it steps down; a follower
             // can GC independently of a lagging full peer's matched index.
-            if self.peer.is_leader() || self.peer.get_store().parent_id().is_some() {
+            if !disk_requires_gc
+                || self.peer.is_leader()
+                || self.peer.get_store().parent_id().is_some()
+            {
                 return;
             }
             let requested = self.peer.get_store().last_index();

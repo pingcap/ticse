@@ -138,7 +138,7 @@ python3 scripts/witness-e2e/run.py restart --directory "$OWNED_RUN"
 
 ## 指标与账本
 
-每 Store 采 CPU 核秒/峰值/限流、RSS/峰值、peer 数、Ready/心跳延迟、网络收发与重传、日志 retained bytes/files/GC lag、data/Raft 分设备 IOPS/带宽/延迟/队列及空闲。W 还看 `rfstore_witness_peer_count`、`rfstore_witness_log_only_applied_entries_total`、`rfstore_witness_retained_log_bytes`、pressure rejection/flush counters 与 snapshot operations；Root 实现中的物理 P/W/sample-age/generation/owner/limits/usage 指标按最终激活版本采集，不把尚未激活的提示当硬 reserve。
+每 Store 采 CPU 核秒/峰值/限流、RSS/峰值、peer 数、Ready/心跳延迟、网络收发与重传、日志 retained bytes/files/GC lag、data/Raft 分设备 IOPS/带宽/延迟/队列及空闲。W 还看 `rfstore_witness_peer_count`、`rfstore_witness_log_only_applied_entries_total`、表示 checkpoint 后恢复尾部的 `rfstore_witness_retained_log_bytes`、包含可选旧历史的 `rfstore_witness_physical_retained_log_bytes`、pressure rejection/flush counters 与 snapshot operations；高密稳态必须覆盖低于/越过 90% Raft 盘水位时的保留和 SafeMax 截断行为。Root 实现中的物理 P/W/sample-age/generation/owner/limits/usage 指标按最终激活版本采集，不把尚未激活的提示当硬 reserve。
 
 低密另留 GC/control burst、单 owner 多 Region 排队、W 2x/3x peer density、Full replacement backlog、自动 transfer 阶段及恢复长尾。RTO 分协议/数据可读写/补副本三种，报告全受影响集合的 P50/P95/P99/max、未恢复数量和观察误差；不填无测量支持的数值。
 

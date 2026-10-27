@@ -4634,10 +4634,32 @@ fn run_witness_gc_tick(fsm: &mut PeerFsm, ctx: &mut RaftContext) {
     PeerMsgHandler::new(fsm, ctx).handle_msgs(&mut vec![Box::new(PeerMsg::Tick)]);
 }
 
+fn set_witness_raft_disk_used_percent(fsm: &mut PeerFsm, used_percent: u64) {
+    let mut pressure = Box::new(super::super::witness_pressure::WitnessPressure::default());
+    let (sample_id, received_bytes) = pressure.start_sample(Duration::ZERO).unwrap();
+    pressure.complete_sample(
+        sample_id,
+        received_bytes,
+        super::super::witness_pressure::WitnessResourceSample {
+            usage: None,
+            available: Some(u64::MAX),
+            used_percent: Some(used_percent),
+        },
+    );
+    fsm.peer.witness_pressure = Some(pressure);
+}
+
 #[test]
 fn test_witness_gc_caps_data_and_control_and_pins_recovery() {
     let (mut fsm, mut ctx, _dir) = build_witness_gc_env();
     let raft = ctx.global.engines.raft.clone();
+    // A safe checkpoint authorizes truncation but does not force it while the
+    // Raft device remains below the configured high watermark.
+    set_witness_raft_disk_used_percent(&mut fsm, ctx.cfg.witness_raft_disk_gc_high_watermark - 1);
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
+
+    set_witness_raft_disk_used_percent(&mut fsm, ctx.cfg.witness_raft_disk_gc_high_watermark);
     // A W leader pins the recovery suffix, even under extreme size pressure.
     ctx.cfg.raft_log_gc_size_limit = Some(tikv_util::config::ReadableSize(1));
     fsm.peer.raft_group.raft.state = Leader;

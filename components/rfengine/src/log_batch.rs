@@ -189,6 +189,29 @@ impl RaftLogs {
         self.blocks.iter().fold(0, |acc, b| acc + b.size)
     }
 
+    /// Returns payload bytes and entry count strictly after `index`.
+    ///
+    /// The caller adds the same fixed per-entry charge used by retained-log
+    /// accounting. Keeping the index filter here avoids cloning or decoding
+    /// entries on the asynchronous filesystem-sampling path.
+    pub(crate) fn usage_after(&self, index: u64) -> (usize, usize) {
+        self.blocks.iter().fold((0, 0), |(bytes, entries), block| {
+            if block.last_index() <= index {
+                return (bytes, entries);
+            }
+            if block.first_index() > index {
+                return (bytes + block.size, entries + block.logs.len());
+            }
+            block
+                .logs
+                .iter()
+                .filter(|entry| entry.index > index)
+                .fold((bytes, entries), |(bytes, entries), entry| {
+                    (bytes + entry.data.len(), entries + 1)
+                })
+        })
+    }
+
     pub(crate) fn first_index(&self) -> u64 {
         self.blocks.front().map_or(0, |front| front.first_index())
     }
@@ -314,6 +337,26 @@ mod tests {
         entry.set_data(data.to_vec().into());
         entry.set_context(vec![context].into());
         entry
+    }
+
+    #[test]
+    fn test_usage_after_checkpoint() {
+        let mut logs = RaftLogs::default();
+        for index in 1..=4 {
+            let _ = logs.append(
+                7,
+                RaftLogOp::new(&new_raft_entry(
+                    EntryType::EntryNormal,
+                    1,
+                    index,
+                    &[index as u8; 10],
+                    0,
+                )),
+            );
+        }
+        assert_eq!(logs.usage_after(0), (40, 4));
+        assert_eq!(logs.usage_after(2), (20, 2));
+        assert_eq!(logs.usage_after(4), (0, 0));
     }
 
     #[test]

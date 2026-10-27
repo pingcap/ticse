@@ -1572,7 +1572,13 @@ pub struct EngineDfsStats {
 /// counted twice until compaction, which is safe for pressure admission.
 #[derive(Clone, Debug, Default)]
 pub struct RetainedLogUsage {
+    /// Physical bytes charged to the complete retained suffix.
     pub bytes: u64,
+    /// Bytes strictly after `checkpoint_index`. Whole rlog files that cross
+    /// the boundary are charged conservatively.
+    pub bytes_after_checkpoint: u64,
+    /// Boundary used to calculate `bytes_after_checkpoint`.
+    pub checkpoint_index: u64,
     pub last_index: u64,
     pub truncated_index: u64,
 }

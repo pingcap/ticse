@@ -31,6 +31,9 @@ pub const MAX_APPEND_DATA_BYTES: u64 = 128 * 1024 * 1024;
 pub struct WitnessResourceSample {
     pub usage: Option<rfengine::RetainedLogUsage>,
     pub available: Option<u64>,
+    /// Highest used percentage among the rlog and configured sync-WAL
+    /// devices. Unknown is never treated as spare capacity.
+    pub used_percent: Option<u64>,
 }
 
 /// A replayed reply carries no new resource evidence. It must neither refresh
@@ -188,6 +191,23 @@ impl WitnessPressure {
         self.sampling = None;
     }
 
+    fn current_sample(&self, cfg: &Config) -> Option<&WitnessResourceSample> {
+        self.sample.as_ref().filter(|_| {
+            self.sampled_at.is_some_and(|sampled| {
+                sampled.elapsed() <= cfg.witness_pressure_sample_interval.0.saturating_mul(3)
+            })
+        })
+    }
+
+    /// Disk pressure is only a liveness trigger. The caller still caps the
+    /// actual truncation at the persisted ShardMeta/control SafeMax and keeps
+    /// leader, parent, merge and snapshot gates intact.
+    pub fn should_gc_checkpointed_prefix(&self, cfg: &Config) -> bool {
+        self.current_sample(cfg)
+            .and_then(|sample| sample.used_percent)
+            .is_some_and(|used| used >= cfg.witness_raft_disk_gc_high_watermark)
+    }
+
     pub fn response(
         &self,
         term: u64,
@@ -206,32 +226,38 @@ impl WitnessPressure {
         report.set_persisted_index(persisted);
         report.set_data_persisted_index(data_persisted);
         report.set_control_applied_index(control_applied);
-        let sample = self.sample.as_ref().filter(|_| {
-            self.sampled_at.is_some_and(|sampled| {
-                sampled.elapsed() <= cfg.witness_pressure_sample_interval.0.saturating_mul(3)
-            })
-        });
-        let usage = sample.and_then(|sample| sample.usage.as_ref());
+        let sample = self.current_sample(cfg);
+        let safe_max = data_persisted.min(control_applied);
+        let usage = sample
+            .and_then(|sample| sample.usage.as_ref())
+            .filter(|usage| usage.checkpoint_index <= safe_max);
         let available = sample.and_then(|sample| sample.available);
+        let used_percent = sample.and_then(|sample| sample.used_percent);
         let retained = usage.map(|usage| {
-            usage.bytes.saturating_add(
+            usage.bytes_after_checkpoint.saturating_add(
                 self.received_bytes
                     .saturating_sub(self.sampled_received_bytes),
             )
         });
         report.set_retained_log_bytes(retained.unwrap_or_default());
         report.set_truncated_index(usage.map_or(0, |usage| usage.truncated_index));
-        report.set_raft_disk_space_known(retained.is_some() && available.is_some());
+        report.set_raft_disk_space_known(
+            retained.is_some() && available.is_some() && used_percent.is_some(),
+        );
         report.set_raft_disk_available_bytes(available.unwrap_or_default());
         report.set_level(
             if !report.get_raft_disk_space_known()
                 || retained.is_some_and(|bytes| bytes >= cfg.witness_log_retention_hard_limit.0)
                 || available.is_some_and(|bytes| bytes <= cfg.witness_control_reserve.0)
+                || used_percent.is_some_and(|used| used >= cfg.witness_raft_disk_gc_high_watermark)
             {
                 WitnessLogPressureLevel::PressureCritical
             } else if retained.is_some_and(|bytes| bytes >= cfg.witness_log_retention_soft_limit.0)
                 || available
                     .is_some_and(|bytes| bytes <= cfg.witness_control_reserve.0.saturating_mul(2))
+                || used_percent.is_some_and(|used| {
+                    used >= cfg.witness_raft_disk_gc_high_watermark.saturating_sub(5)
+                })
             {
                 WitnessLogPressureLevel::PressureFlush
             } else {
@@ -605,10 +631,13 @@ mod tests {
             WitnessResourceSample {
                 usage: Some(rfengine::RetainedLogUsage {
                     bytes: 100,
+                    bytes_after_checkpoint: 100,
+                    checkpoint_index: 5,
                     last_index: 6,
                     truncated_index: 5,
                 }),
                 available: Some(cfg.witness_control_reserve.0 * 4),
+                used_percent: Some(10),
             },
         );
         let response = witness.response(9, &epoch, 6, 5, 5, &cfg).unwrap();
@@ -623,6 +652,7 @@ mod tests {
             WitnessResourceSample {
                 usage: None,
                 available: None,
+                used_percent: None,
             },
         );
         // A late successful callback from the old sample cannot clear unknown.
@@ -632,6 +662,7 @@ mod tests {
             WitnessResourceSample {
                 usage: Some(rfengine::RetainedLogUsage::default()),
                 available: Some(u64::MAX),
+                used_percent: Some(0),
             },
         );
         let response = witness.response(9, &epoch, 7, 5, 5, &cfg).unwrap();
@@ -641,6 +672,63 @@ mod tests {
             WitnessLogPressureLevel::PressureCritical
         );
         assert!(witness.response(10, &epoch, 7, 5, 5, &cfg).is_none());
+    }
+
+    #[test]
+    fn test_checkpointed_history_waits_for_disk_high_watermark() {
+        let cfg = Config::default();
+        let epoch = epoch();
+        let mut leader = WitnessPressure::default();
+        let request = leader.request(9, &epoch);
+        let mut witness = WitnessPressure::default();
+        witness.receive_request(9, &epoch, &request);
+
+        let (sample_id, received) = witness.start_sample(Duration::ZERO).unwrap();
+        witness.complete_sample(
+            sample_id,
+            received,
+            WitnessResourceSample {
+                usage: Some(rfengine::RetainedLogUsage {
+                    bytes: cfg.witness_log_retention_hard_limit.0 * 8,
+                    bytes_after_checkpoint: 1,
+                    checkpoint_index: 10,
+                    last_index: 11,
+                    truncated_index: 5,
+                }),
+                available: Some(cfg.witness_control_reserve.0 * 4),
+                used_percent: Some(cfg.witness_raft_disk_gc_high_watermark - 10),
+            },
+        );
+        let response = witness.response(9, &epoch, 11, 10, 10, &cfg).unwrap();
+        assert_eq!(response.get_retained_log_bytes(), 1);
+        assert_eq!(
+            response.get_level(),
+            WitnessLogPressureLevel::PressureNormal
+        );
+        assert!(!witness.should_gc_checkpointed_prefix(&cfg));
+
+        let (sample_id, received) = witness.start_sample(Duration::ZERO).unwrap();
+        witness.complete_sample(
+            sample_id,
+            received,
+            WitnessResourceSample {
+                usage: Some(rfengine::RetainedLogUsage {
+                    bytes: cfg.witness_log_retention_hard_limit.0 * 8,
+                    bytes_after_checkpoint: 1,
+                    checkpoint_index: 10,
+                    last_index: 11,
+                    truncated_index: 5,
+                }),
+                available: Some(cfg.witness_control_reserve.0 * 4),
+                used_percent: Some(cfg.witness_raft_disk_gc_high_watermark),
+            },
+        );
+        let response = witness.response(9, &epoch, 11, 10, 10, &cfg).unwrap();
+        assert_eq!(
+            response.get_level(),
+            WitnessLogPressureLevel::PressureCritical
+        );
+        assert!(witness.should_gc_checkpointed_prefix(&cfg));
     }
 
     #[test]
@@ -654,6 +742,11 @@ mod tests {
         assert!(invalid.validate_witness_pressure().is_err());
         let mut invalid = cfg.clone();
         invalid.witness_uncommitted_size_limit.0 = MAX_UNCOMMITTED_BUSINESS_BYTES + 1;
+        assert!(invalid.validate_witness_pressure().is_err());
+        let mut invalid = cfg.clone();
+        invalid.witness_raft_disk_gc_high_watermark = 0;
+        assert!(invalid.validate_witness_pressure().is_err());
+        invalid.witness_raft_disk_gc_high_watermark = 100;
         assert!(invalid.validate_witness_pressure().is_err());
         let mut invalid = cfg.clone();
         invalid.witness_control_reserve = ReadableSize(

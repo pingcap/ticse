@@ -1149,9 +1149,12 @@ durability and retention implications.
 
 `RaftPeers::retained_log_usage` measures suffix pressure off the Raft FSM: it
 charges in-memory WAL payloads plus whole overlapping rlog files, including
-partially truncated files. Unlike `PeerStats::size`, it covers offloaded and
-restart-restored logs. Duplicate coverage is conservative. A missing peer/file
-is an unknown sample, never zero; this observation cannot authorize truncation.
+partially truncated files. `retained_log_usage_after` additionally separates
+the bytes newer than a caller-provided durable recovery checkpoint; an rlog
+file crossing that boundary is charged in full. Unlike `PeerStats::size`, both
+cover offloaded and restart-restored logs. Duplicate coverage is conservative.
+A missing peer/file is an unknown sample, never zero; this observation can
+trigger GC timing but cannot define or advance the caller's truncation boundary.
 
 
 RfEngine exposes a focused set of metrics for operational health.

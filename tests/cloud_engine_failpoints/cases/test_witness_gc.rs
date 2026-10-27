@@ -13,6 +13,7 @@ use super::FailpointGuard;
 
 #[test]
 fn test_witness_gc_waits_for_metadata_io_before_truncating() {
+    let low_watermark = FailpointGuard::new().cfg("mock_disk_space_stats", "return(100,11)");
     let mut cluster = new_node_cluster(0, 3);
     cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(20);
     let pd = cluster.pd_client.clone();
@@ -65,6 +66,15 @@ fn test_witness_gc_waits_for_metadata_io_before_truncating() {
         &cluster.get_raft_engine(2)
     ));
     drop(guard);
+    // A durable checkpoint is permission, not an eager-GC command. Keep the
+    // optional old prefix while the Raft device remains below 90% used.
+    sleep_ms(200);
+    assert_eq!(
+        cluster.truncated_state(2, 2).unwrap().get_index(),
+        previous_truncated
+    );
+    drop(low_watermark);
+    let _high_watermark = FailpointGuard::new().cfg("mock_disk_space_stats", "return(100,10)");
     cluster.wait_log_truncated(2, 2, committed);
     let truncated = cluster.truncated_state(2, 2).unwrap().get_index();
     cluster.stop_node(2);

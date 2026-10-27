@@ -341,6 +341,17 @@ impl RaftPeers {
     /// or background worker, never on the Raft FSM. Failure is unknown usage,
     /// not an empty suffix.
     pub fn retained_log_usage(&self, peer_id: u64) -> crate::Result<RetainedLogUsage> {
+        self.retained_log_usage_after(peer_id, 0)
+    }
+
+    /// Samples both the complete retained suffix and the part newer than a
+    /// durable recovery checkpoint. The prefix at or before the checkpoint is
+    /// optional catch-up history; it need not make a Full leader flush again.
+    pub fn retained_log_usage_after(
+        &self,
+        peer_id: u64,
+        checkpoint_index: u64,
+    ) -> crate::Result<RetainedLogUsage> {
         let peers = self.peers.pin();
         let data = peers
             .get(&peer_id)
@@ -351,9 +362,15 @@ impl RaftPeers {
         // must not drop the in-memory entries between the two observations.
         let files = self.peer_rlog_files.load_full();
         let truncated = data.truncated_idx;
+        let checkpoint = checkpoint_index.max(truncated);
+        let (bytes_after_checkpoint, entries_after_checkpoint) =
+            data.raft_logs.usage_after(checkpoint);
         let mut usage = RetainedLogUsage {
             bytes: (data.raft_logs.size() as u64)
                 .saturating_add((data.raft_logs.len() as u64).saturating_mul(32)),
+            bytes_after_checkpoint: (bytes_after_checkpoint as u64)
+                .saturating_add((entries_after_checkpoint as u64).saturating_mul(32)),
+            checkpoint_index: checkpoint,
             last_index: data.raft_logs.last_index(),
             truncated_index: truncated,
         };
@@ -369,7 +386,14 @@ impl RaftPeers {
                     file.first_index,
                     file.last_index,
                 );
-                usage.bytes = usage.bytes.saturating_add(std::fs::metadata(path)?.len());
+                let bytes = std::fs::metadata(path)?.len();
+                usage.bytes = usage.bytes.saturating_add(bytes);
+                if file.last_index > checkpoint {
+                    // Charge a boundary-crossing immutable file in full. This
+                    // may request an earlier checkpoint, never a later one.
+                    usage.bytes_after_checkpoint =
+                        usage.bytes_after_checkpoint.saturating_add(bytes);
+                }
                 usage.last_index = usage.last_index.max(file.last_index);
             }
         }
@@ -646,8 +670,14 @@ mod tests {
         assert_eq!(peers.get_peer_stats(10).size, 0);
         let sample = peers.retained_log_usage(10).unwrap();
         assert_eq!(sample.bytes, 128);
+        assert_eq!(sample.bytes_after_checkpoint, 128);
+        assert_eq!(sample.checkpoint_index, 5);
         assert_eq!(sample.last_index, 9);
         assert_eq!(sample.truncated_index, 5);
+        let checkpointed = peers.retained_log_usage_after(10, 9).unwrap();
+        assert_eq!(checkpointed.bytes, 128);
+        assert_eq!(checkpointed.bytes_after_checkpoint, 0);
+        assert_eq!(checkpointed.checkpoint_index, 9);
         std::fs::remove_file(&path).unwrap();
         peers.retained_log_usage(10).unwrap_err();
         let mut batch = WriteBatch::new();

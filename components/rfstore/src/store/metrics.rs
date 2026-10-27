@@ -127,7 +127,12 @@ lazy_static! {
     ).unwrap();
     pub static ref WITNESS_RETAINED_LOG_BYTES: Histogram = register_histogram!(
         "rfstore_witness_retained_log_bytes",
-        "Conservatively charged W suffix bytes including offloaded rlog files.",
+        "W suffix bytes newer than its durable DFS recovery checkpoint.",
+        exponential_buckets(1024.0, 4.0, 12).unwrap()
+    ).unwrap();
+    pub static ref WITNESS_PHYSICAL_RETAINED_LOG_BYTES: Histogram = register_histogram!(
+        "rfstore_witness_physical_retained_log_bytes",
+        "Physical W suffix bytes, including optional checkpointed catch-up history.",
         exponential_buckets(1024.0, 4.0, 12).unwrap()
     ).unwrap();
     pub static ref WITNESS_PEER_COUNT: IntGauge = register_int_gauge!(

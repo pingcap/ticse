@@ -578,6 +578,11 @@ pub struct Config {
     pub witness_control_reserve: ReadableSize,
     #[online_config(skip)]
     pub witness_pressure_sample_interval: ReadableDuration,
+    /// Raft-device used percentage that permits a follower W to physically
+    /// truncate its optional checkpointed log prefix. The safety boundary is
+    /// still the persisted ShardMeta/control SafeMax.
+    #[online_config(skip)]
+    pub witness_raft_disk_gc_high_watermark: u64,
 
     // When the approximate size of raft log entries exceed this value,
     // gc will be forced trigger.
@@ -920,6 +925,7 @@ impl Default for Config {
                 super::witness_pressure::MAX_UNCOMMITTED_BUSINESS_ENTRIES,
             witness_control_reserve: ReadableSize::gb(1),
             witness_pressure_sample_interval: ReadableDuration::secs(1),
+            witness_raft_disk_gc_high_watermark: 90,
             raft_log_gc_size_limit: Some(ReadableSize::mb(32)),
             raft_log_gc_tick_interval: ReadableDuration::secs(3),
             // Enlarged to 16k. NextGen currently lacks entry cache eviction, so memory
@@ -1047,6 +1053,7 @@ impl Config {
             || self.witness_log_retention_soft_limit.0 >= self.witness_log_retention_hard_limit.0
             || self.witness_control_reserve.0 == 0
             || self.witness_pressure_sample_interval.0.is_zero()
+            || !(1..100).contains(&self.witness_raft_disk_gc_high_watermark)
         {
             return Err(box_err!(
                 "invalid witness pressure policy or protocol-v2 business/in-flight ceilings"

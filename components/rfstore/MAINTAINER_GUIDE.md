@@ -476,11 +476,19 @@ parent/dependent gates continue to protect logs and DFS references. A temporary
 witness leader cannot initiate topology work, but may hand off after applying
 an existing PrepareMerge or joint configuration so the Full leader can finish it.
 
-Never run the full-peer Raft log GC rule on a witness. A follower W truncates
-at most `min(ShardMeta.data_sequence, control applied_index)` after the metadata
-Ready has persisted. It cannot use the Full-peer empty-memtable shortcut to
-advance `data_sequence`. GC persists ShardMeta, Region state, control cursor and
-truncated index/term in one rfengine batch. Parent/dependent, merge and snapshot
+Never run the full-peer Raft log GC rule on a witness. A follower W may truncate
+at most `SafeMax = min(ShardMeta.data_sequence, control applied_index)` after the
+metadata Ready has persisted. The checkpoint proves that a Full already created
+the shared DFS files and committed their ChangeSet; it does not wait for a
+lagging Full to apply. W cannot use the Full-peer empty-memtable shortcut to
+advance `data_sequence`. Below the configured Raft-device high watermark W
+retains the checkpointed prefix as optional fast catch-up history. At or above
+the watermark it truncates to SafeMax; disk pressure authorizes timing, never a
+larger boundary. Pressure feedback charges only the suffix newer than the
+sampled SafeMax, so optional history does not repeatedly force another flush.
+Filesystem sampling remains asynchronous and unknown/stale samples do not
+authorize GC. GC persists ShardMeta, Region state, control cursor and truncated
+index/term in one rfengine batch. Parent/dependent, merge and snapshot
 installation gates still apply. A temporary W leader pins its entire log suffix
 until it steps down, conservatively protecting every active recovery session.
 Pending Full-peer restore truncation cannot bypass these limits.
@@ -1521,6 +1529,9 @@ Cold regions.
 Log GC.
 - `raft_log_gc_tick_interval` schedules log GC.
 - `raft_log_gc_size_limit` and `raft_log_gc_no_kv_count` gate GC triggers.
+- `witness_raft_disk_gc_high_watermark` defaults to 90 percent. A fresh async
+  Raft-device sample at or above it lets a follower W reclaim only its
+  checkpointed prefix; values must be in `[1, 99]` and require restart.
 
 GC and file cleanup.
 - `local_file_gc_timeout` and `local_file_gc_tick_interval` control file GC.
@@ -1584,9 +1595,13 @@ complete Ready budgets; log/cursor/owner/root writes remain separate charges.
 W preserves opaque encryption properties through topology and restart without
 resolving their keys; Full continues to resolve them in online preprocessing.
 Admission also bounds the W-specific Append window and validates recovery
-headroom against maximum message/entry bytes. Filesystem sampling runs on the async read worker across rlog and all
-sync WAL disks. Received bytes are only subtracted from incremental pressure
-after their Ready persistence boundary. These Region budgets do not constitute
+headroom against maximum message/entry bytes. Filesystem sampling runs on the
+async read worker across rlog and all sync WAL disks. It reports the most
+occupied device and distinguishes total physical retained history from the
+suffix newer than the sampled SafeMax. Received bytes are only subtracted from
+incremental pressure after their Ready persistence boundary. A sample taken at
+a newer boundary than current durable data/control progress is unknown rather
+than permission to undercharge. These Region budgets do not constitute
 a Store-wide physical disk reservation; concurrent Region IO requires separate
 Store pending-byte credits. Pressure never overrides W SafeMax/dependency GC
 fences, including the RecoveringLeader suffix pin. Common `propose_normal`

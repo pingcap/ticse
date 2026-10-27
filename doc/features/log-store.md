@@ -70,6 +70,15 @@ Log Store sizing must still cover complete Raft payloads, fsync, retained logs,
 control metadata and recovery bursts. This change does not provide an optimized
 minimal server runtime or production CPU/memory/RTO sizing. Existing prototype
 limits on witness topology operations and peripheral compatibility still apply.
+After a Full has persisted DFS files and the corresponding ChangeSet reaches W,
+`ShardMeta.data_sequence` supplies the data checkpoint. W keeps the suffix after
+`min(data_sequence, control_applied_index)` for recovery and may retain the older
+checkpointed prefix to avoid an unnecessary Full snapshot. The default
+`witness-raft-disk-gc-high-watermark = 90` triggers physical truncation of that
+optional prefix; it never permits truncation beyond the checkpoint. A recovered
+Full can therefore install the shared-DFS snapshot first and replay only the
+remaining W suffix. Unknown/stale disk samples retain logs and apply pressure;
+a temporary W leader, parent/dependent, merge or snapshot gate still pins them.
 The isolated test profile requests a 5 GiB (`5Gi`) data PVC and keeps the Raft
 PVC separate. Kubernetes startup accepts a LogOnly data mount with at least
 4 GiB visible capacity so filesystem formatting does not reject that request.
