@@ -65,6 +65,7 @@ KCI 渠道；不能据此推断本次 KCE/benchbot/local-path 的实际 SKU、�
 
 ```bash
 python3 scripts/witness-e2e/render.py ... --shape 2:2:1 --density-mode high --output "$NEW_PRIVATE_RUN"
+python3 scripts/witness-e2e/run.py preflight --directory "$NEW_PRIVATE_RUN"
 python3 scripts/witness-e2e/run.py census --directory "$OWNED_RUN"
 python3 scripts/witness-e2e/run.py observe --directory "$OWNED_RUN" --seconds 300 --interval 15
 # 仅低密；K 的校准证据必须先具备并在 render 时记录 --full-region-limit K。

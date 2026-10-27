@@ -1392,7 +1392,7 @@ echo resumed'''
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("create", "adopt", "discover", "placement", "smoke", "recover-log", "recover-snapshot", "restart", "split-merge", "gc", "census", "observe", "node-fault", "collect", "cleanup"))
+    parser.add_argument("command", choices=("preflight", "create", "adopt", "discover", "placement", "smoke", "recover-log", "recover-snapshot", "restart", "split-merge", "gc", "census", "observe", "node-fault", "collect", "cleanup"))
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--published-pr")
     parser.add_argument("--pd-down", action="store_true")
@@ -1403,6 +1403,9 @@ def main():
     parser.add_argument("--replace-full", action="store_true", help="with live PD, keep the Full fault until every affected Region proves an on-group replacement")
     args = parser.parse_args()
     experiment = Experiment(args.directory)
+    if args.command == "preflight":
+        print(json.dumps(experiment.pool_capacity(), sort_keys=True))
+        return
     if args.command == "create":
         experiment.create(args.published_pr or "")
         return

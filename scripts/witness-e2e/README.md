@@ -180,10 +180,18 @@ LogOnly Stores. `store-class` labels are placement hints; immutable
 After the draft PR contains this harness and all required protocol changes:
 
 ```bash
+python3 scripts/witness-e2e/run.py preflight \
+  --directory /private/tmp/witness-20261027-a
+
 python3 scripts/witness-e2e/run.py create \
   --directory /private/tmp/witness-20261027-a \
   --published-pr https://github.com/tidbcloud/cloud-storage-engine/pull/6381
 ```
+
+`preflight` performs the same fail-closed live RMS/TPS capacity calculation as
+`create`, saves `capacity-before.json`, and never submits an execution. Run it
+again immediately before `create`; a passing sample is evidence for that point
+in time, not a reservation.
 
 `--background` submits a TCMS one-shot; it does not write a kubeconfig. The
 controller captures the returned execution URL (including stderr) into a
