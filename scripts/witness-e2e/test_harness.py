@@ -144,6 +144,18 @@ class ManifestTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(ValueError,'WITNESS_S3'):
                 render.render(args)
 
+    def test_tagged_digest_keeps_repository_free_of_tag_for_tcms(self):
+        for reference in [
+            'hub.pingcap.net/example/tikv:'+SHA+'-amd64@sha256:'+'d'*64,
+            'hub.pingcap.net/example/pd:pd-logonly-'+PD_SHA+'-amd64@sha256:'+'d'*64,
+            'hub-zot.pingcap.net/mirrors/tidbx/tidb:release-nextgen-202603@sha256:'+'d'*64,
+        ]:
+            base,version=render.image(reference)
+            self.assertNotIn(':',base,'TCMS baseImage must contain only the repository')
+            self.assertNotIn('@',base)
+            self.assertIn('@sha256:',version)
+            self.assertEqual(base+':'+version,reference)
+
     def test_renderer_cli_private_artifacts(self):
         with tempfile.TemporaryDirectory() as raw:
             args=config(Path(raw))
