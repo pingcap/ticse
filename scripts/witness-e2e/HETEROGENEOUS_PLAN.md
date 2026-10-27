@@ -41,7 +41,7 @@ W Raft 请求先大于 Full，是为了预留集中 peer 的日志空间；20GiB
 
 以 manifest 重新计算 preflight，不能沿用 legacy 的 7 CPU / 11.5 CPU 常量，也不能通过降低 fractional CPU requests 绕过 TCMS 向上取整。公平对照顺序运行并彻底清理，不能同时占用两组资源。真正提交前还须 TCMS dryrun 与 fresh RMS/TPS/priority 预检；这些新形状目前未获执行。
 
-2026-10-27 09:40 UTC 的只读事实：RMS 总 CPU540、非 testbed27.121、10 个 testbed507.10，TPS free CPU **5.779**、memory1552611369216B、fastDisk10。priority100 的 execution8189855 / setup7536578 仍 PENDING。其 ResourcePoolScheduler 同时报 free5.78CPU。因 CPU 和优先级都不足，没有申请新 execution。TCMS pool metadata 不持久化 fastDisk，不能把其零字段当 RMS 的实际零盘；vcore 汇总也不能替代 occupation 扣减。
+2026-10-27 10:42 UTC 的只读 preflight：按 RMS total 减 non-testbed 和全部 testbed occupation 后，free CPU **34.879**、memory1615702089984B、fastDisk10；2:2:1 调度口径需要 CPU12、memory29515317248B、fastDisk5，容量项满足。相同资源池仍有 priority100 的 execution8189855 PENDING，而本 run priority50；preflight 因此拒绝提交，没有创建新 execution。TCMS pool metadata 不持久化 fastDisk，不能把其零字段当 RMS 的实际零盘；vcore 汇总也不能替代 occupation 扣减。
 
 现有 RMS 聚合接口及 TCMS pool metadata 未提供可核实的 KEC 小实例 SKU、真实地域/账单、StorageClass IOPS 或卷强制配额。没有借用别的 namespace/kubeconfig/credentials 查询。不得把 `local-path` 的 5GiB request、PVC status.capacity 或较小 Pod request 当成实际 5GiB 限额、独立 EBS SKU 或降本证据。
 
