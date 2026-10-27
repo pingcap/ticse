@@ -287,6 +287,10 @@ this run, and do not reuse an earlier run's journals.
 python3 scripts/witness-e2e/run.py discover --directory "$RUN_DIR"
 python3 scripts/witness-e2e/run.py placement --directory "$RUN_DIR"
 python3 scripts/witness-e2e/run.py smoke --directory "$RUN_DIR"
+# Grouped comparison runs only. Use the same rows/value size/target in both
+# 2:2:1 and 2:2:2 (or 3:3:1 and 3:3:3) run directories.
+python3 scripts/witness-e2e/run.py prepare-density --directory "$RUN_DIR" \
+  --target-regions 256 --rows 16384 --value-bytes 1024
 python3 scripts/witness-e2e/run.py recover-log --directory "$RUN_DIR" --pd-down
 python3 scripts/witness-e2e/run.py recover-snapshot --directory "$RUN_DIR" --pd-down
 python3 scripts/witness-e2e/run.py restart --directory "$RUN_DIR"
@@ -295,6 +299,17 @@ WITNESS_TIKV_CONFIG_PATH=/path/to/generated/config.toml \
   python3 scripts/witness-e2e/run.py gc --directory "$RUN_DIR"
 python3 scripts/witness-e2e/run.py collect --directory "$RUN_DIR"
 ```
+
+`prepare-density` recreates only the run-owned `density_probe` table, writes a
+deterministic data set (seed `witness-density-v1`), and splits its integer key
+space at exact boundaries. It permits at most 10,000 table Regions and 1GiB of
+logical payload. The command waits for every table Region to reach the frozen
+group placement, then runs the all-Region census and saves `density-intent.json`
+and `density.json`. The latter contains the application and total Region counts,
+checksum, per-Store/group peer distribution, and the measured W-to-mean-Full
+peer multiplier. A completed density level is immutable; use a new run directory
+for another level. High-density runs use only this preparation plus steady-state
+observation—never the fault commands below.
 
 The recovery sequence deliberately uses real network faults:
 

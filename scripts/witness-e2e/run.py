@@ -59,6 +59,31 @@ with c:
  with c.cursor(pymysql.cursors.DictCursor) as cur:
   cur.execute(p['sql']); print(json.dumps(cur.fetchall(),default=str))
 '''
+DENSITY_LOAD_SCRIPT = r'''
+import hashlib,json,re,sys,pymysql
+p=json.load(sys.stdin)
+if not re.fullmatch(r'witness_e2e_[a-z0-9_]+',p['database']):raise ValueError('unsafe database identifier')
+if not isinstance(p['rows'],int) or isinstance(p['rows'],bool) or p['rows']<1:raise ValueError('invalid row count')
+if not isinstance(p['value_bytes'],int) or isinstance(p['value_bytes'],bool) or not 1<=p['value_bytes']<=32768:raise ValueError('invalid value size')
+c=pymysql.connect(host=p['host'],port=4000,user=p['user'],password=p['password'],autocommit=True,connect_timeout=10,read_timeout=300,write_timeout=300)
+statement='INSERT INTO `'+p['database']+'`.`density_probe` (id,v) VALUES (%s,%s) ON DUPLICATE KEY UPDATE v=VALUES(v)'
+batch=max(1,min(500,(8*1024*1024)//p['value_bytes']))
+def value(row):
+ digest=hashlib.sha256(('witness-density-v1:'+str(row)).encode()).digest()
+ return (digest*((p['value_bytes']+len(digest)-1)//len(digest)))[:p['value_bytes']]
+with c:
+ with c.cursor(pymysql.cursors.DictCursor) as cur:
+  for start in range(0,p['rows'],batch):
+   cur.executemany(statement,[(row,value(row)) for row in range(start,min(start+batch,p['rows']))])
+  cur.execute('SELECT COUNT(*) AS n, COALESCE(SUM(OCTET_LENGTH(v)),0) AS payload_bytes, COALESCE(SUM(CRC32(v)),0) AS checksum, MIN(id) AS min_id, MAX(id) AS max_id FROM `'+p['database']+'`.`density_probe`')
+  print(json.dumps(cur.fetchall(),default=str))
+'''
+
+DENSITY_TABLE = "density_probe"
+DENSITY_SEED = "witness-density-v1"
+DENSITY_SPLIT_BATCH = 256
+DENSITY_MAX_REGIONS = 10_000
+DENSITY_MAX_PAYLOAD_BYTES = 1024**3
 
 
 def utc() -> str:
@@ -565,9 +590,123 @@ class Experiment:
         self.pd("/pd/api/v1/config/placement-rule?partial", "POST", [{"group_id": "witness-e2e", "group_index": 100,
                                                                    "group_override": True, "rules": rules}])
 
-    def table_regions(self):
-        rows = self.sql(f"SHOW TABLE `{self.database}`.`probe` REGIONS")
-        return [int({k.lower(): v for k, v in row.items()}["region_id"]) for row in rows]
+    def table_regions(self, table="probe"):
+        if table not in ("probe", DENSITY_TABLE):
+            raise ValueError("unsupported experiment table")
+        rows = self.sql(f"SHOW TABLE `{self.database}`.`{table}` REGIONS")
+        region_ids = [int({k.lower(): v for k, v in row.items()}["region_id"]) for row in rows]
+        if any(region_id <= 0 for region_id in region_ids) or len(set(region_ids)) != len(region_ids):
+            raise RuntimeError("SHOW TABLE returned invalid or duplicate Region IDs")
+        return region_ids
+
+    def load_density_rows(self, rows, value_bytes):
+        if "WITNESS_SQL_PASSWORD" not in os.environ:
+            raise RuntimeError("set WITNESS_SQL_PASSWORD explicitly; an empty password is allowed for this isolated test")
+        result = json.loads(self.remote(DENSITY_LOAD_SCRIPT, {
+            "host": "tc-tidb", "user": os.environ.get("WITNESS_SQL_USER", "root"),
+            "password": os.environ["WITNESS_SQL_PASSWORD"], "database": self.database,
+            "rows": rows, "value_bytes": value_bytes,
+        }))
+        if not isinstance(result, list) or len(result) != 1 or not isinstance(result[0], dict):
+            raise RuntimeError("density loader returned an invalid summary")
+        summary = {key.lower(): value for key, value in result[0].items()}
+        try:
+            observed = {key: int(summary[key]) for key in
+                        ("n", "payload_bytes", "checksum", "min_id", "max_id")}
+        except (KeyError, TypeError, ValueError) as error:
+            raise RuntimeError("density loader omitted its exact data summary") from error
+        if (observed["n"] != rows or observed["payload_bytes"] != rows * value_bytes
+                or observed["min_id"] != 0 or observed["max_id"] != rows - 1):
+            raise RuntimeError("density loader did not produce the frozen data set")
+        return observed
+
+    def prepare_density(self, target_regions, rows, value_bytes):
+        """Create one fixed-size data set and prove its complete Region layout."""
+        profile = shape(self.identity.get("shape", "legacy"))
+        if profile["group_size"] is None:
+            raise RuntimeError("prepare-density requires a grouped comparison profile")
+        for name, value in (("target-regions", target_regions), ("rows", rows),
+                            ("value-bytes", value_bytes)):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(name + " must be a positive integer")
+        if target_regions > DENSITY_MAX_REGIONS:
+            raise ValueError(f"target-regions exceeds the bounded limit {DENSITY_MAX_REGIONS}")
+        if rows < target_regions:
+            raise ValueError("rows must be at least target-regions so every split boundary is unique")
+        if value_bytes > 32768:
+            raise ValueError("value-bytes exceeds the table column limit")
+        if rows * value_bytes > DENSITY_MAX_PAYLOAD_BYTES:
+            raise ValueError("density payload exceeds the bounded 1GiB experiment limit")
+
+        intent = {"schema_version": 1, "table": DENSITY_TABLE, "seed": DENSITY_SEED,
+                  "target_regions": target_regions, "rows": rows, "value_bytes": value_bytes,
+                  "payload_bytes": rows * value_bytes, "key_range": [0, rows]}
+        intent_path = self.directory / "density-intent.json"
+        if intent_path.exists() and json.loads(intent_path.read_text()) != intent:
+            raise RuntimeError("density intent is immutable for one run directory")
+        if (self.directory / "density.json").exists():
+            raise RuntimeError("density result already frozen; use a new run for another level")
+        if not intent_path.exists():
+            self.save("density-intent.json", intent)
+
+        self.phase_name = "prepare-density"
+        self.sql(f"CREATE DATABASE IF NOT EXISTS `{self.database}`")
+        self.sql(f"DROP TABLE IF EXISTS `{self.database}`.`{DENSITY_TABLE}`")
+        self.sql(f"CREATE TABLE `{self.database}`.`{DENSITY_TABLE}` "
+                 "(id BIGINT PRIMARY KEY, v VARBINARY(32768))")
+        boundaries = [(rows * index) // target_regions for index in range(1, target_regions)]
+        if len(boundaries) != len(set(boundaries)) or any(value <= 0 or value >= rows for value in boundaries):
+            raise RuntimeError("density split boundaries are not exact and unique")
+        for start in range(0, len(boundaries), DENSITY_SPLIT_BATCH):
+            values = ", ".join(f"({value})" for value in boundaries[start:start + DENSITY_SPLIT_BATCH])
+            self.sql(f"SPLIT TABLE `{self.database}`.`{DENSITY_TABLE}` BY {values}")
+
+        data = self.load_density_rows(rows, value_bytes)
+
+        def complete_table_layout():
+            region_ids = self.table_regions(DENSITY_TABLE)
+            if len(region_ids) > target_regions:
+                raise RuntimeError("density table has more Regions than the frozen target")
+            if len(region_ids) < target_regions:
+                return None
+            inventory = {region["id"]: region for region in self.region_inventory()}
+            if any(region_id not in inventory for region_id in region_ids):
+                return None
+            return region_ids if all(self.compatible(inventory[region_id]) for region_id in region_ids) else None
+
+        region_ids = self.wait(complete_table_layout,
+                               "density table did not converge to its exact replica layout", timeout=600)
+        census = self.census()
+        counts_by_group = {}
+        for store_id, count in census["peer_counts"].items():
+            group = self.state["stores"][store_id]["group"]
+            counts_by_group.setdefault(group, []).append(count)
+        group_summary = {group: {"stores": len(counts), "min": min(counts),
+                                 "mean": sum(counts) / len(counts), "max": max(counts),
+                                 "total": sum(counts)}
+                         for group, counts in sorted(counts_by_group.items())}
+        if any(value["total"] != census["region_count"] for value in group_summary.values()):
+            raise RuntimeError("a replica group does not cover every inventoried Region")
+        witness_multiplier = None
+        if profile["witness"]:
+            witness = group_summary.get("W")
+            full_counts = [count for group, counts in counts_by_group.items() if group != "W" for count in counts]
+            if witness is None or witness["stores"] != 1 or not full_counts:
+                raise RuntimeError("heterogeneous density requires one W Store and populated Full groups")
+            witness_multiplier = witness["total"] / (sum(full_counts) / len(full_counts))
+            if not math.isclose(witness_multiplier, profile["group_size"], rel_tol=0, abs_tol=1e-9):
+                raise RuntimeError("W did not carry the expected 2x/3x average peer density")
+        result = {"at": utc(), **intent, "data": data, "table_region_ids": sorted(region_ids),
+                  "actual_table_regions": len(region_ids), "total_region_count": census["region_count"],
+                  "peer_counts": census["peer_counts"], "group_summary": group_summary,
+                  "witness_to_mean_full_peer_multiplier": witness_multiplier,
+                  "membership_sha256": census["membership_sha256"]}
+        self.save("density.json", result)
+        self.record("density-prepared", target_regions=target_regions,
+                    actual_table_regions=len(region_ids), total_region_count=census["region_count"],
+                    payload_bytes=rows * value_bytes, checksum=data["checksum"],
+                    witness_peer_multiplier=witness_multiplier)
+        return result
 
     def region(self, region_id):
         return self.pd(f"/pd/api/v1/region/id/{region_id}")
@@ -1433,7 +1572,7 @@ echo resumed'''
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("preflight", "create", "adopt", "discover", "placement", "smoke", "recover-log", "recover-snapshot", "restart", "split-merge", "gc", "census", "observe", "node-fault", "collect", "cleanup"))
+    parser.add_argument("command", choices=("preflight", "create", "adopt", "discover", "placement", "smoke", "prepare-density", "recover-log", "recover-snapshot", "restart", "split-merge", "gc", "census", "observe", "node-fault", "collect", "cleanup"))
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--published-pr")
     parser.add_argument("--pd-down", action="store_true")
@@ -1441,6 +1580,9 @@ def main():
     parser.add_argument("--interval", type=int, default=15)
     parser.add_argument("--fault-store", type=int)
     parser.add_argument("--fault-timeout", type=int, default=180)
+    parser.add_argument("--target-regions", type=int)
+    parser.add_argument("--rows", type=int, default=16384)
+    parser.add_argument("--value-bytes", type=int, default=1024)
     parser.add_argument("--replace-full", action="store_true", help="with live PD, keep the Full fault until every affected Region proves an on-group replacement")
     args = parser.parse_args()
     experiment = Experiment(args.directory)
@@ -1460,6 +1602,12 @@ def main():
     if args.command == "observe":
         experiment.verify_owner()
         experiment.observe(args.seconds, args.interval)
+        return
+    if args.command == "prepare-density":
+        experiment.verify_owner()
+        if args.target_regions is None:
+            parser.error("prepare-density requires --target-regions")
+        experiment.prepare_density(args.target_regions, args.rows, args.value_bytes)
         return
     if args.command != "cleanup":
         experiment.verify_owner()

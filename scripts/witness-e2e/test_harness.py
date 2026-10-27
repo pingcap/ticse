@@ -254,6 +254,67 @@ class GroupedProfileTests(unittest.TestCase):
             with mock.patch.object(exp,'remote',return_value='[]'),self.assertRaisesRegex(RuntimeError,'omitted'):
                 exp.peer_batch([(100,regions[0]['peers'][0])])
 
+    def test_prepare_density_freezes_data_regions_and_proves_w_multiplier(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw),'high')
+            regions=[{'id':rid,'peers':[{'id':rid*10+1,'store_id':1},
+                                        {'id':rid*10+3,'store_id':3},
+                                        {'id':rid*10+5,'store_id':5,'is_witness':True}]}
+                     for rid in range(100,104)]
+            data={'n':16,'payload_bytes':128,'checksum':1234,'min_id':0,'max_id':15}
+            census={'region_count':6,'peer_counts':{'1':3,'2':3,'3':3,'4':3,'5':6},
+                    'membership_sha256':'membership'}
+            with mock.patch.object(exp,'sql',return_value=[]) as sql, \
+                    mock.patch.object(exp,'load_density_rows',return_value=data) as load, \
+                    mock.patch.object(exp,'table_regions',return_value=[100,101,102,103]), \
+                    mock.patch.object(exp,'region_inventory',return_value=regions), \
+                    mock.patch.object(exp,'compatible',return_value=True), \
+                    mock.patch.object(exp,'census',return_value=census), \
+                    mock.patch.object(exp,'record'):
+                result=exp.prepare_density(4,16,8)
+            statements=[call.args[0] for call in sql.call_args_list]
+            self.assertIn('DROP TABLE IF EXISTS',statements[1])
+            self.assertEqual(statements[-1].split(' BY ',1)[1],'(4), (8), (12)')
+            load.assert_called_once_with(16,8)
+            self.assertEqual(result['actual_table_regions'],4)
+            self.assertEqual(result['total_region_count'],6)
+            self.assertEqual(result['witness_to_mean_full_peer_multiplier'],2)
+            self.assertEqual(result['group_summary']['W']['total'],6)
+            self.assertEqual(json.loads((exp.directory/'density-intent.json').read_text())['seed'],
+                             run.DENSITY_SEED)
+            self.assertEqual(json.loads((exp.directory/'density.json').read_text())['data'],data)
+            with mock.patch.object(exp,'sql') as no_sql,self.assertRaisesRegex(RuntimeError,'already frozen'):
+                exp.prepare_density(4,16,8)
+            no_sql.assert_not_called()
+
+    def test_prepare_density_rejects_unbounded_or_changed_work_before_sql(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw),'high')
+            invalid=[(0,16,8),(17,16,8),(run.DENSITY_MAX_REGIONS+1,20000,8),
+                     (2,2,32769),(2,32769,32768)]
+            for values in invalid:
+                with self.subTest(values=values),mock.patch.object(exp,'sql') as sql,self.assertRaises(ValueError):
+                    exp.prepare_density(*values)
+                sql.assert_not_called()
+            exp.save('density-intent.json',{'different':'workload'})
+            with mock.patch.object(exp,'sql') as sql,self.assertRaisesRegex(RuntimeError,'immutable'):
+                exp.prepare_density(4,16,8)
+            sql.assert_not_called()
+
+    def test_density_loader_requires_exact_summary_and_keeps_credentials_off_argv(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw),'high')
+            summary='[{"n":"4","payload_bytes":"32","checksum":"99","min_id":"0","max_id":"3"}]'
+            with mock.patch.dict(os.environ,{'WITNESS_SQL_PASSWORD':'private-password'}), \
+                    mock.patch.object(exp,'remote',return_value=summary) as remote:
+                self.assertEqual(exp.load_density_rows(4,8)['checksum'],99)
+            self.assertIs(remote.call_args.args[0],run.DENSITY_LOAD_SCRIPT)
+            self.assertEqual(remote.call_args.args[1]['password'],'private-password')
+            for bad in ('[]','[{"n":4}]','[{"n":3,"payload_bytes":24,"checksum":1,"min_id":0,"max_id":2}]'):
+                with self.subTest(bad=bad),mock.patch.dict(os.environ,{'WITNESS_SQL_PASSWORD':''}), \
+                        mock.patch.object(exp,'remote',return_value=bad),self.assertRaises(RuntimeError):
+                    exp.load_density_rows(4,8)
+
     def test_high_density_blocks_every_fault_path_before_side_effects(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,_=self.grouped(Path(raw),'high')
