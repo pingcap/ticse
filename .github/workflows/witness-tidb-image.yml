@@ -86,13 +86,7 @@ jobs:
           trap 'docker logout hub.pingcap.net >/dev/null 2>&1 || true; rm -rf "$DOCKER_CONFIG"' EXIT
           printf '%s' "$HARBOR_TOKEN" | docker login hub.pingcap.net \
             --username "$HARBOR_USER" --password-stdin
-          if docker manifest inspect "$TIDB_IMAGE" >/dev/null 2>"$DOCKER_CONFIG/inspect.error"; then
-            echo "Immutable TiDB tag already exists; refusing to overwrite it."
-            exit 1
-          elif ! grep -Eqi 'no such manifest|manifest[_ ]unknown' "$DOCKER_CONFIG/inspect.error"; then
-            cat "$DOCKER_CONFIG/inspect.error"
-            exit 1
-          fi
+          python3 harness/scripts/witness-e2e/check_companion_image_absent.py "$TIDB_IMAGE"
           docker push "$TIDB_IMAGE"
           digest_ref="$(docker image inspect "$TIDB_IMAGE" --format '{{range .RepoDigests}}{{println .}}{{end}}' | head -n 1)"
           test -n "$digest_ref"

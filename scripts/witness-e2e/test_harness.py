@@ -29,6 +29,7 @@ render = module('witness_render', 'render.py')
 run = module('witness_run', 'run.py')
 pd_source = module('witness_pd_source', 'verify_pd_source.py')
 tidb_source = module('witness_tidb_source', 'verify_tidb_source.py')
+image_absence = module('witness_image_absence', 'check_companion_image_absent.py')
 SHA = 'a' * 40
 PD_SHA = 'b' * 40
 TIDB_SHA = 'a5d81bc883742c66a38ab33a99bfd4bff17b36ef'
@@ -351,7 +352,7 @@ class PdImageSourceTests(unittest.TestCase):
         self.assertNotIn('HARBOR_TOKEN',build)
         self.assertNotIn('GH_TOKEN',build)
         self.assertIn('--password-stdin',workflow)
-        self.assertIn('refusing to overwrite',workflow)
+        self.assertIn('check_companion_image_absent.py',workflow)
         self.assertIn('group: witness-pd-image-publication',workflow)
         dockerfile=(SOURCE/'Dockerfile.pd').read_text()
         self.assertIn('make DASHBOARD=0 SWAGGER=0 build',dockerfile)
@@ -438,7 +439,7 @@ class TidbImageSourceTests(unittest.TestCase):
         self.assertIn('EXPECTED_CLIENT_VERSION',build)
         self.assertIn("DOCKER_BUILDKIT: '1'",build)
         self.assertIn('--password-stdin',workflow)
-        self.assertIn('refusing to overwrite',workflow)
+        self.assertIn('check_companion_image_absent.py',workflow)
         self.assertIn('group: witness-tidb-image-publication',workflow)
         self.assertNotIn('daily',workflow)
         before_publish=workflow.split('- name: Publish',1)[0]
@@ -464,6 +465,49 @@ class TidbImageSourceTests(unittest.TestCase):
             if line.startswith('FROM '):
                 self.assertTrue(line.startswith('FROM registry-mirror.pingcap.net/'))
                 self.assertRegex(line,r'@sha256:[0-9a-f]{64}')
+
+
+class CompanionImageAbsenceTests(unittest.TestCase):
+    def image(self,component='tidb'):
+        return 'hub.pingcap.net/sunxiaoguang/serverless/'+component+':'+component+'-logonly-'+SHA+'-amd64'
+
+    def test_only_exact_harbor_or_docker_missing_response_is_accepted(self):
+        for component in ['pd','tidb']:
+            image=self.image(component)
+            for error in ['unknown: artifact '+image.split('/',1)[1]+' not found', 'no such manifest: '+image]:
+                runner=mock.Mock(return_value=subprocess.CompletedProcess([],1,stdout='',stderr=error+'\n'))
+                image_absence.check_absent(image,runner)
+                runner.assert_called_once_with(['docker','manifest','inspect',image],capture_output=True,text=True,check=False)
+
+    def test_existing_tag_always_refuses_overwrite(self):
+        runner=mock.Mock(return_value=subprocess.CompletedProcess([],0,stdout='{}',stderr=''))
+        with self.assertRaisesRegex(RuntimeError,'refusing to overwrite'):
+            image_absence.check_absent(self.image(),runner)
+
+    def test_auth_transport_ambiguous_or_wrong_image_errors_fail_closed(self):
+        image=self.image()
+        missing='unknown: artifact '+image.split('/',1)[1]+' not found'
+        errors=['401 Unauthorized','403 Forbidden','denied: requested access to resource is denied',
+                'unauthorized: authentication required','connection refused','TLS handshake timeout',
+                'x509: certificate signed by unknown authority','no such host','',
+                missing+'\nunauthorized: fixture-secret-token',
+                'unknown: artifact other/repo:tag not found','no such manifest: '+self.image('pd')]
+        for error in errors:
+            runner=mock.Mock(return_value=subprocess.CompletedProcess([],1,stdout='',stderr=error))
+            with self.assertRaises(RuntimeError) as caught:image_absence.check_absent(image,runner)
+            self.assertNotIn('fixture-secret-token',str(caught.exception))
+        for code,stdout in [(125,''),(1,'{"schemaVersion":2}')]:
+            runner=mock.Mock(return_value=subprocess.CompletedProcess([],code,stdout=stdout,stderr=missing))
+            with self.assertRaises(RuntimeError):image_absence.check_absent(image,runner)
+
+    def test_only_scoped_full_sha_tags_can_be_probed(self):
+        for image in ['hub.pingcap.net/sunxiaoguang/serverless/tikv:'+SHA,
+                      'hub.pingcap.net/sunxiaoguang/serverless/tidb:daily',
+                      self.image().replace(SHA,'A'*40),self.image().replace(SHA,'a'*39),
+                      self.image().replace('tidb:tidb-','tidb:pd-'),self.image()+';echo unsafe']:
+            runner=mock.Mock()
+            with self.assertRaises(ValueError):image_absence.check_absent(image,runner)
+            runner.assert_not_called()
 
 
 if __name__=='__main__':
