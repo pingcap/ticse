@@ -1,0 +1,213 @@
+// Copyright 2026 PingCAP, Inc.
+
+use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
+
+use super::*;
+use crate::store::{PeerFsm, peer_storage::encode_log_only_snap_data};
+
+fn full_with_witness() -> (PeerFsm, RaftContext, tempfile::TempDir) {
+    set_properties(Some(GroupProperties::default()));
+    let (engines, directory) = crate::store::tests::new_test_engines();
+    let mut region = initial_region(1, 1, 1);
+    region
+        .mut_peers()
+        .push(tikv_util::store::new_witness_peer(2, 2));
+    region.mut_peers().push(tikv_util::store::new_peer(3, 3));
+    let mut fsm = PeerFsm::create(
+        1,
+        &Config::default(),
+        engines.clone(),
+        &region,
+        tikv_util::worker::dummy_scheduler().0,
+    )
+    .unwrap();
+    fsm.peer.raft_group.raft.state = raft::StateRole::Leader;
+    fsm.peer.raft_group.raft.leader_id = 1;
+    fsm.peer.raft_group.raft.term = RAFT_INIT_LOG_TERM + 1;
+    let witness = fsm.peer.raft_group.raft.mut_prs().get_mut(2).unwrap();
+    witness.matched = 0;
+    witness.recent_active = true;
+    let context = crate::store::tests::new_test_raft_ctx(engines, None);
+    (fsm, context, directory)
+}
+
+fn custom_request(mut builder: CustomBuilder) -> RaftCmdRequest {
+    let mut request = RaftCmdRequest::default();
+    request.set_custom_request(builder.build());
+    request
+}
+
+#[test]
+fn test_witness_control_marker_preserves_cmeks_and_excludes_user_writes() {
+    let (mut fsm, mut context, _directory) = full_with_witness();
+    fsm.peer.encryption_state =
+        cloud_encryption::EncryptionState::Ready(cloud_encryption::EncryptionKey::new(
+            vec![],
+            vec![1; 32],
+            cloud_encryption::KEY_TYPE_AES_256_CTR,
+        ));
+    let mut builder = CustomBuilder::new();
+    builder.set_switch_mem_table(0);
+    let mut request = custom_request(builder);
+    let flags = fsm.peer.pre_propose(&mut context, &mut request).unwrap();
+    assert!(flags.contains(ProposalContext::CONTROL));
+    assert!(flags.contains(ProposalContext::ENCRYPTED));
+
+    let mut change = kvengine::new_change_set(1, 1);
+    change.mut_initial_flush();
+    let mut builder = CustomBuilder::new();
+    builder.set_change_set(&change);
+    let mut request = custom_request(builder);
+    let flags = fsm.peer.pre_propose(&mut context, &mut request).unwrap();
+    assert!(flags.contains(ProposalContext::CONTROL | ProposalContext::PRE_PROCESS));
+    assert!(!flags.contains(ProposalContext::ENCRYPTED));
+
+    // TxnFileRef carries new transactional data despite needing PRE_PROCESS.
+    let mut builder = CustomBuilder::new();
+    builder.set_txn_file(&kvenginepb::TxnFileRef::default());
+    let mut request = custom_request(builder);
+    let flags = fsm.peer.pre_propose(&mut context, &mut request).unwrap();
+    assert!(flags.contains(ProposalContext::PRE_PROCESS));
+    assert!(!flags.contains(ProposalContext::CONTROL));
+    let mut request = RaftCmdRequest::default();
+    request.mut_requests().push(Default::default());
+    request.mut_requests()[0].set_cmd_type(kvproto::raft_cmdpb::CmdType::Put);
+    assert!(
+        !fsm.peer
+            .pre_propose(&mut context, &mut request)
+            .unwrap()
+            .contains(ProposalContext::CONTROL)
+    );
+    for restore in [false, true] {
+        let mut change = kvengine::new_change_set(1, 1);
+        if restore {
+            change
+                .mut_restore_shard()
+                .mut_schema_meta()
+                .set_restore_version(1);
+        } else {
+            change.mut_ingest_files();
+        }
+        let mut builder = CustomBuilder::new();
+        builder.set_change_set(&change);
+        let flags = fsm
+            .peer
+            .pre_propose(&mut context, &mut custom_request(builder))
+            .unwrap();
+        assert!(!flags.contains(ProposalContext::CONTROL));
+    }
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_checkpoint_can_use_old_term_baseline_without_current_term_noop() {
+    let (mut fsm, context, _directory) = full_with_witness();
+    assert!(fsm.peer.get_store().applied_index_term() < fsm.peer.term());
+    let checkpoint = fsm.peer.get_store().snapshot_index();
+    assert!(fsm.peer.try_send_witness_checkpoint(&context.cfg, 2));
+    let snapshot = fsm
+        .peer
+        .raft_group
+        .raft
+        .msgs
+        .iter()
+        .find(|message| message.get_msg_type() == MessageType::MsgSnapshot)
+        .unwrap()
+        .get_snapshot();
+    assert_eq!(snapshot.get_metadata().get_index(), checkpoint);
+    assert!(snapshot.get_metadata().get_term() < fsm.peer.term());
+    let expected = encode_log_only_snap_data(
+        fsm.peer.region(),
+        &fsm.peer
+            .get_store()
+            .shard_meta
+            .as_ref()
+            .unwrap()
+            .to_change_set(),
+    );
+    assert_eq!(snapshot.get_data(), expected.as_ref());
+    assert!(!fsm.peer.try_send_witness_checkpoint(&context.cfg, 2));
+    mark_shutdown();
+}
+
+fn append_entry(fsm: &mut PeerFsm, index: u64, control: bool, committed: bool) {
+    let mut entry = eraftpb::Entry::default();
+    entry.set_index(index);
+    entry.set_term(RAFT_INIT_LOG_TERM);
+    entry.set_data(vec![0; 64].into());
+    if control {
+        entry.set_context(ProposalContext::CONTROL.to_vec().into());
+    }
+    fsm.peer.raft_group.raft.raft_log.append(&[entry]);
+    if committed {
+        fsm.peer.raft_group.raft.raft_log.committed = index;
+        fsm.peer.raft_group.raft.raft_log.persisted = index;
+        fsm.peer
+            .mut_store()
+            .set_applied_state(RaftApplyState::new(index, RAFT_INIT_LOG_TERM));
+    }
+}
+
+#[test]
+fn test_witness_checkpoint_requires_all_committed_business_in_durable_baseline() {
+    let (mut fsm, context, _directory) = full_with_witness();
+    for index in 6..=36 {
+        append_entry(&mut fsm, index, false, true);
+    }
+    assert!(!fsm.peer.try_send_witness_checkpoint(&context.cfg, 2));
+    // An existing committed checkpoint can replace an arbitrarily longer old
+    // committed backlog without allocating that backlog in W's drain window.
+    fsm.peer
+        .mut_store()
+        .shard_meta
+        .as_mut()
+        .unwrap()
+        .data_sequence = 36;
+    append_entry(&mut fsm, 37, true, true);
+    // Uncommitted user data remains after the snapshot and still needs normal
+    // bounded admission; a checkpoint never invents its commit or data state.
+    append_entry(&mut fsm, 38, false, false);
+    assert!(fsm.peer.try_send_witness_checkpoint(&context.cfg, 2));
+    let snapshot = fsm
+        .peer
+        .raft_group
+        .raft
+        .msgs
+        .iter()
+        .find(|message| message.get_msg_type() == MessageType::MsgSnapshot)
+        .unwrap()
+        .get_snapshot();
+    assert_eq!(snapshot.get_metadata().get_index(), 36);
+    assert!(snapshot.get_metadata().get_index() < 38);
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_checkpoint_rejects_future_metadata_epoch_and_role_changes() {
+    let (mut fsm, context, _directory) = full_with_witness();
+    fsm.peer
+        .mut_store()
+        .shard_meta
+        .as_mut()
+        .unwrap()
+        .data_sequence = 6;
+    assert!(!fsm.peer.try_send_witness_checkpoint(&context.cfg, 2));
+    fsm.peer
+        .mut_store()
+        .shard_meta
+        .as_mut()
+        .unwrap()
+        .data_sequence = 5;
+    let mut epoch_changed = fsm.peer.region().clone();
+    epoch_changed.mut_region_epoch().set_conf_ver(2);
+    fsm.peer.mut_store().preprocessed_region = Some(epoch_changed);
+    assert!(!fsm.peer.try_send_witness_checkpoint(&context.cfg, 2));
+    fsm.peer.mut_store().preprocessed_region = None;
+    let mut learner = fsm.peer.region().clone();
+    learner.mut_peers()[1].set_role(PeerRole::Learner);
+    fsm.peer.mut_store().set_region(learner);
+    assert!(!fsm.peer.try_send_witness_checkpoint(&context.cfg, 2));
+    fsm.peer.raft_group.raft.state = raft::StateRole::Follower;
+    assert!(!fsm.peer.try_send_witness_checkpoint(&context.cfg, 2));
+    mark_shutdown();
+}

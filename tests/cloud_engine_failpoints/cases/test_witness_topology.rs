@@ -1,10 +1,14 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{Arc, atomic::AtomicBool, mpsc},
+    time::{Duration, Instant},
+};
 
 use kvproto::{metapb::Region, raft_serverpb::PeerState};
 use pd_client::PdClient;
+use raft::eraftpb::MessageType;
 use rfstore::{
     RaftStoreRouter,
     store::{
@@ -14,8 +18,8 @@ use rfstore::{
 };
 use test_raftstore::{find_peer, new_admin_request, new_prepare_merge, new_request, sleep_ms};
 use test_rfstore::{
-    Cluster, NodeCluster, Simulator, configure_for_merge, must_get_equal, must_get_none,
-    new_node_cluster, shard_must_not_exist,
+    Cluster, Direction, NodeCluster, RegionPacketFilter, Simulator, configure_for_merge,
+    must_get_equal, must_get_none, new_node_cluster, shard_must_not_exist,
 };
 use tikv_util::{
     HandyRwLock,
@@ -392,4 +396,122 @@ fn test_witness_pressure_two_full_voters_keep_writing_when_witness_is_unreachabl
         put_after_pressure_ready(&mut cluster, key, b"two-full-quorum");
         must_get_equal(&cluster.get_engine(3), 1, key, b"two-full-quorum");
     }
+}
+
+#[test]
+fn test_full_checkpoint_recovers_witness_old_term_backlog_without_log_truncation() {
+    let mut cluster = new_topology_cluster();
+    let region = cluster.get_region(b"a");
+    let witness = find_peer(&region, 2).unwrap();
+    // Heartbeats keep the W reachable, while business replication is blocked.
+    // The two Full voters can commit a backlog larger than one Append window.
+    cluster.add_recv_filter_on_node(
+        2,
+        Box::new(
+            RegionPacketFilter::new(region.get_id(), 2)
+                .direction(Direction::Recv)
+                .msg_type(MessageType::MsgAppend),
+        ),
+    );
+    let before = cluster.raft_state(witness.get_id(), 2).unwrap().last_index;
+    let value = vec![b'x'; 16 * 1024];
+    for index in 0..96 {
+        put_after_pressure_ready(
+            &mut cluster,
+            format!("backlog-{index:03}").as_bytes(),
+            &value,
+        );
+    }
+    flush_region(&mut cluster, &region);
+    let leader = cluster.leader_of_region(region.get_id()).unwrap();
+    let checkpoint = load_engine_meta(
+        &cluster.get_raft_engine(leader.get_store_id()),
+        leader.get_store_id(),
+        leader.get_id(),
+    )
+    .unwrap()
+    .data_sequence;
+    assert!(checkpoint > before + 96);
+    assert!(
+        cluster
+            .get_raft_engine(leader.get_store_id())
+            .get_raft_entry(leader.get_id(), before + 1)
+            .is_some(),
+        "checkpoint recovery must also work while the old logs are still available"
+    );
+    // Drain any Append that was already in transit when the filter was added.
+    // All later business appends are still blocked throughout this interval.
+    let blocked = cluster.raft_state(witness.get_id(), 2).unwrap().last_index;
+    assert!(blocked < checkpoint);
+    let old_term = cluster
+        .get_raft_engine(2)
+        .get_term(witness.get_id(), blocked)
+        .unwrap();
+    // A newer Full leader has a current-term no-op, but W's retained last entry
+    // is still from the old term: RawNode::request_snapshot would reject it.
+    let target = if leader.get_store_id() == 1 { 3 } else { 1 };
+    cluster.must_transfer_leader(region.get_id(), find_peer(&region, target).unwrap().clone());
+    assert!(
+        cluster
+            .raft_state(find_peer(&region, target).unwrap().get_id(), target)
+            .unwrap()
+            .term
+            > old_term
+    );
+    assert_eq!(
+        cluster.raft_state(witness.get_id(), 2).unwrap().last_index,
+        blocked
+    );
+    let (sender, receiver) = mpsc::sync_channel(1);
+    cluster.add_recv_filter_on_node(
+        2,
+        Box::new(
+            RegionPacketFilter::new(region.get_id(), 2)
+                .direction(Direction::Recv)
+                .msg_type(MessageType::MsgSnapshot)
+                .when(Arc::new(AtomicBool::new(false)))
+                .set_msg_callback(Arc::new(move |message| {
+                    let _ = sender.try_send(
+                        message
+                            .get_message()
+                            .get_snapshot()
+                            .get_metadata()
+                            .get_index(),
+                    );
+                })),
+        ),
+    );
+    // Only a fresh critical W report asks Full to replace that old committed
+    // prefix. No follower-side request_snapshot or fabricated reject is used.
+    let unknown = FailpointGuard::new().cfg("witness_resource_sample_unknown", "return");
+    let received = receiver.recv_timeout(Duration::from_secs(15)).unwrap();
+    assert!(received >= checkpoint);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while load_witness_apply_state(&cluster.get_raft_engine(2), witness.get_id())
+        .unwrap()
+        .is_none_or(|cursor| cursor.applied_index < received)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "W did not durably install checkpoint {}",
+            received
+        );
+        sleep_ms(10);
+    }
+    drop(unknown);
+    cluster.clear_recv_filter_on_node(2);
+    put_after_pressure_ready(&mut cluster, b"after-checkpoint-snapshot", b"ok");
+    must_get_equal(
+        &cluster.get_engine(1),
+        region.get_id(),
+        b"backlog-095",
+        &value,
+    );
+    must_get_equal(
+        &cluster.get_engine(3),
+        region.get_id(),
+        b"after-checkpoint-snapshot",
+        b"ok",
+    );
+    shard_must_not_exist(&cluster.get_engine(2), region.get_id());
 }

@@ -11,6 +11,7 @@ use kvproto::{
     raft_cmdpb::{CmdType, RaftCmdRequest},
     raft_serverpb::{WitnessLogPressure, WitnessLogPressureLevel},
 };
+use raft_proto::eraftpb::{Entry, EntryType};
 use uuid::Uuid;
 
 use super::{Config, CustomRaftLog, CustomRaftLogType};
@@ -324,6 +325,12 @@ impl WitnessPressure {
         self.remote.values().any(|pressure| pressure.critical)
     }
 
+    pub fn needs_checkpoint(&self, peer_id: u64) -> bool {
+        self.remote
+            .get(&peer_id)
+            .is_some_and(|pressure| pressure.critical)
+    }
+
     /// A normal report from an older term/epoch or a stale disk observation
     /// cannot fund a new business prefix when Full voters alone lack quorum.
     pub fn has_current_normal_report(
@@ -375,7 +382,7 @@ pub fn is_business_request(request: &RaftCmdRequest) -> bool {
         return match log.get_type() {
             CustomRaftLogType::SwitchMemTable | CustomRaftLogType::TriggerTrimOverBound => false,
             CustomRaftLogType::EngineMeta => match log.get_change_set() {
-                Ok(change) => change.has_ingest_files(),
+                Ok(change) => change.has_ingest_files() || change.has_restore_shard(),
                 Err(_) => true,
             },
             _ => true,
@@ -387,6 +394,17 @@ pub fn is_business_request(request: &RaftCmdRequest) -> bool {
             CmdType::Get | CmdType::Snap | CmdType::ReadIndex
         )
     })
+}
+
+/// Classification remains available on W without decrypting user data. Only
+/// a Full leader may inject CONTROL after validating the request semantics;
+/// legacy unmarked normal entries are conservatively business, even when they
+/// carry PRE_PROCESS (notably user transaction-file references).
+pub fn is_business_entry(entry: &Entry) -> bool {
+    !entry.data.is_empty()
+        && entry.entry_type == EntryType::EntryNormal
+        && !super::ProposalContext::from_bytes(&entry.context)
+            .contains(super::ProposalContext::CONTROL)
 }
 
 #[cfg(test)]
@@ -652,5 +670,26 @@ mod tests {
         request.set_custom_request(builder.build());
         assert!(is_business_request(&request));
         assert!(!request.write_to_bytes().unwrap().is_empty());
+        change.clear_ingest_files();
+        change
+            .mut_restore_shard()
+            .mut_schema_meta()
+            .set_restore_version(1);
+        let mut builder = CustomBuilder::new();
+        builder.set_change_set(&change);
+        request.set_custom_request(builder.build());
+        assert!(is_business_request(&request));
+        let mut builder = CustomBuilder::new();
+        builder.set_txn_file(&kvenginepb::TxnFileRef::default());
+        request.set_custom_request(builder.build());
+        assert!(is_business_request(&request));
+        let mut entry = Entry::default();
+        entry.set_data(request.write_to_bytes().unwrap().into());
+        entry.set_context(super::super::ProposalContext::PRE_PROCESS.to_vec().into());
+        assert!(is_business_entry(&entry));
+        entry.set_context(super::super::ProposalContext::CONTROL.to_vec().into());
+        assert!(!is_business_entry(&entry));
+        entry.clear_context();
+        assert!(is_business_entry(&entry));
     }
 }
