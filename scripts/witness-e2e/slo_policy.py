@@ -50,6 +50,7 @@ CALIBRATION_SOURCE_FIELDS = {
     "pool_id",
     "harness_sha256",
     "slo_policy_sha256",
+    "node_selection",
 }
 
 

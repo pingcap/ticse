@@ -15,6 +15,7 @@ from compare import (
     load,
     require_equal,
     save as save_result,
+    summarize_node_hardware,
     summarize_mount_usage,
     store_inventory,
     summarize_runtime_usage,
@@ -27,13 +28,15 @@ from witness_profile import shape
 
 
 MATCHED_IDENTITY_FIELDS = ("shape", "tikv_sha", "pd_sha", "images", "monitor_images",
-                           "pool", "pool_id", "harness_sha256", "slo_policy_sha256")
+                           "pool", "pool_id", "harness_sha256", "slo_policy_sha256",
+                           "node_selection")
 MATCHED_DENSITY_FIELDS = ("schema_version", "table", "seed", "rows", "value_bytes",
                           "payload_bytes", "key_range")
 MATCHED_STEADY_FIELDS = ("schema_version", "seed", "rows", "payload_bytes", "seconds",
                          "interval", "concurrency", "write_percent")
 SOURCE_IDENTITY_FIELDS = ("shape", "tikv_sha", "pd_sha", "images", "monitor_images",
-                          "pool", "pool_id", "harness_sha256", "slo_policy_sha256")
+                          "pool", "pool_id", "harness_sha256", "slo_policy_sha256",
+                          "node_selection")
 
 
 def stage(directory: Path, policy, policy_sha):
@@ -47,6 +50,7 @@ def stage(directory: Path, policy, policy_sha):
         raise RuntimeError("high-density calibration refuses fault evidence")
     environment = load(directory, "environment.json")
     stores, runtime_image = store_inventory(identity, environment, identity.get("shape"))
+    node_hardware = summarize_node_hardware(identity, environment, stores)
     profile = shape(identity["shape"])
     density_intent, density = validate_density(directory, profile)
     steady_intent, steady = validate_steady(directory, density)
@@ -109,6 +113,7 @@ def stage(directory: Path, policy, policy_sha):
         "write_p99_microseconds": workload["latency_microseconds"]["write"]["p99_upper"],
         "runtime_by_role": runtime,
         "mounted_filesystems_by_role": mount_usage,
+        "node_hardware": node_hardware,
         "passed": not violations,
         "violations": violations,
     }
@@ -177,7 +182,7 @@ def calibrate(directories, policy_path: Path):
             "full_peer_count_min", "full_peer_count_mean", "full_peer_count_max",
             "witness_peer_count_max", "throughput_ops_per_second", "read_p99_microseconds",
             "write_p99_microseconds", "runtime_by_role", "mounted_filesystems_by_role",
-            "passed", "violations")})
+            "node_hardware", "passed", "violations")})
     return {
         "schema_version": 1,
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),

@@ -71,6 +71,9 @@ def write_calibration(directory,args,shape_name,limit=10):
                            'images':images,'monitor_images':monitors,
                            'pool':'ksyun-benchbot','pool_id':240005,
                            'harness_sha256':render.harness_sha256(),
+                           'node_selection':{
+                               'full':render.parse_node_selector(getattr(args,'full_node_selector',None)),
+                               'witness':render.parse_node_selector(getattr(args,'witness_node_selector',None))},
                            'slo_policy_sha256':policy_sha},
         'shape':shape_name,'runtime_tikv_image':'docker-pullable://tikv@sha256:'+'e'*64,
         'status':'bracketed','sustainable_full_peer_count_lower_bound':limit,
@@ -321,6 +324,47 @@ class GroupedProfileTests(unittest.TestCase):
             args.full_region_calibration.write_text(json.dumps(evidence))
             with mock.patch.dict(os.environ,environment), \
                     self.assertRaisesRegex(ValueError,'strictly increasing'):
+                render.render(args)
+
+    def test_grouped_node_selectors_are_role_specific_and_frozen(self):
+        with tempfile.TemporaryDirectory() as raw:
+            directory=Path(raw);args=config(directory)
+            args.shape='2:2:1';args.density_mode='high';args.full_region_limit=None
+            args.slo_policy=write_slo_policy(directory)
+            args.full_node_selector=['node.kubernetes.io/instance-type=full.large']
+            args.witness_node_selector=['node.kubernetes.io/instance-type=log.small']
+            environment={'WITNESS_S3_KEY_ID':'fixture-key',
+                         'WITNESS_S3_SECRET_KEY':'fixture-secret'}
+            with mock.patch.dict(os.environ,environment):
+                manifest,identity=render.render(args)
+            clusters={item['name']:item for item in manifest['items']
+                      if item['type']=='TIDB_CLUSTER'}
+            self.assertEqual(clusters['tc']['spec']['tikv']['nodeSelector'],
+                             {'node.kubernetes.io/instance-type':'full.large'})
+            self.assertEqual(clusters['full-b']['spec']['tikv']['nodeSelector'],
+                             {'node.kubernetes.io/instance-type':'full.large'})
+            self.assertEqual(clusters['logs']['spec']['tikv']['nodeSelector'],
+                             {'node.kubernetes.io/instance-type':'log.small'})
+            self.assertEqual(identity['node_selection'],{
+                'full':{'node.kubernetes.io/instance-type':'full.large'},
+                'witness':{'node.kubernetes.io/instance-type':'log.small'}})
+            args.witness_node_selector=[]
+            with mock.patch.dict(os.environ,environment),self.assertRaisesRegex(
+                    ValueError,'both Full and W'):
+                render.render(args)
+            args.witness_node_selector=['bad assignment']
+            with mock.patch.dict(os.environ,environment),self.assertRaisesRegex(
+                    ValueError,'KEY=VALUE'):
+                render.render(args)
+            args.shape='2:2:2';args.witness_node_selector=[]
+            with mock.patch.dict(os.environ,environment):
+                control,_=render.render(args)
+            self.assertTrue(all(item['spec']['tikv']['nodeSelector'] ==
+                                {'node.kubernetes.io/instance-type':'full.large'}
+                                for item in control['items'] if item['type']=='TIDB_CLUSTER'))
+            args.witness_node_selector=['node.kubernetes.io/instance-type=log.small']
+            with mock.patch.dict(os.environ,environment),self.assertRaisesRegex(
+                    ValueError,'all-Full'):
                 render.render(args)
 
     def test_grouped_placement_requires_one_peer_from_each_exact_group(self):
@@ -762,6 +806,7 @@ class GroupedProfileTests(unittest.TestCase):
                 cpu='4' if witness else '8';memory='8Gi' if witness else '16Gi'
                 return json.dumps({'metadata':{'uid':'uid-'+name,'labels':{
                     'node.kubernetes.io/instance-type':instance_type,
+                    'witness-e2e-size':'log' if witness else 'full',
                     'topology.kubernetes.io/region':'cn-test-1'}},
                     'spec':{'providerID':'ksyun://'+name},
                     'status':{'capacity':{'cpu':cpu,'memory':memory,'pods':'110'},
@@ -771,6 +816,7 @@ class GroupedProfileTests(unittest.TestCase):
                 result=exp.capture_node_hardware()
             self.assertEqual(result['status'],'complete')
             self.assertEqual(result['instance_type_status'],'available')
+            self.assertEqual(result['selector_status'],'not-requested')
             self.assertEqual(result['bindings']['node-5']['roles'],['witness'])
             self.assertEqual(result['nodes']['node-5']['capacity']['memory'],'8Gi')
             self.assertRegex(result['nodes']['node-5']['provider_id_sha256'],r'^[0-9a-f]{64}$')
@@ -779,6 +825,24 @@ class GroupedProfileTests(unittest.TestCase):
                 unavailable=exp.capture_node_hardware()
             self.assertEqual(unavailable['status'],'incomplete')
             self.assertEqual(unavailable['instance_type_status'],'unavailable')
+            self.assertEqual(unavailable['selector_status'],'not-requested')
+
+            exp.identity['node_selection']={
+                'full':{'witness-e2e-size':'full'},
+                'witness':{'witness-e2e-size':'log'}}
+            with mock.patch.object(exp,'kubectl',side_effect=node_result):
+                selected=exp.capture_node_hardware()
+            self.assertEqual(selected['selector_status'],'verified')
+            self.assertTrue(all(node['selector_match'] for node in selected['nodes'].values()))
+
+            def wrong_node_result(arguments):
+                value=json.loads(node_result(arguments))
+                value['metadata']['labels']['witness-e2e-size']='full'
+                return json.dumps(value)
+
+            with mock.patch.object(exp,'kubectl',side_effect=wrong_node_result), \
+                    self.assertRaisesRegex(RuntimeError,'frozen node selectors'):
+                exp.capture_node_hardware()
 
 
 class ComparisonTests(unittest.TestCase):
@@ -790,6 +854,9 @@ class ComparisonTests(unittest.TestCase):
         args.density_mode = 'high'
         args.full_region_limit = None
         args.slo_policy = write_slo_policy(root)
+        args.full_node_selector=['node.kubernetes.io/instance-type=full.large']
+        args.witness_node_selector=(['node.kubernetes.io/instance-type=log.small']
+                                    if run.shape(shape_name)['witness'] else [])
         args.output = directory
         with mock.patch.dict(os.environ, {'WITNESS_S3_KEY_ID':'fixture-key',
                                           'WITNESS_S3_SECRET_KEY':'fixture-secret'}):
@@ -816,6 +883,8 @@ class ComparisonTests(unittest.TestCase):
         by_group={}
         node_hardware={'schema_version':1,'at':'2026-10-27T00:00:00+00:00',
                        'status':'complete','instance_type_status':'available',
+                       'selector_status':'verified',
+                       'requested_selectors':identity['node_selection'],
                        'nodes':{},'bindings':{},
                        'scope':'Kubernetes node labels/capacity and provider identity; not a price or tenancy guarantee'}
         for index,(group,capability) in enumerate(groups,1):
@@ -836,7 +905,10 @@ class ComparisonTests(unittest.TestCase):
                 'capacity':{'cpu':cpu,'memory':memory,'ephemeral-storage':'100Gi','pods':'110'},
                 'allocatable':{'cpu':cpu,'memory':memory,'ephemeral-storage':'90Gi','pods':'100'},
                 'provider_scheme':'ksyun',
-                'provider_id_sha256':hashlib.sha256(node_name.encode()).hexdigest()}
+                'provider_id_sha256':hashlib.sha256(node_name.encode()).hexdigest(),
+                'requested_selector':identity['node_selection'][role],
+                'selected_labels':{'node.kubernetes.io/instance-type':instance_type},
+                'selector_match':True}
             count=6 if capability=='log-only-v1' else 3
             peer_counts[store_id]=count
             by_group.setdefault(group,[]).append(count)
@@ -1041,6 +1113,9 @@ class ComparisonTests(unittest.TestCase):
                 'instance_type_distinct':True})
             self.assertEqual(result['node_hardware']['control']['witness_host_comparison'][
                 'status'],'not-applicable')
+            self.assertEqual(result['node_hardware']['witness']['selector_status'],'verified')
+            self.assertEqual(result['matched_evidence']['node_selection']['witness']['witness'],
+                             {'node.kubernetes.io/instance-type':'log.small'})
             self.assertAlmostEqual(result['runtime_process_usage']['comparison'][
                 'total_average_cpu_cores']['witness'],.45)
             self.assertAlmostEqual(result['runtime_process_usage']['comparison'][
@@ -1082,10 +1157,15 @@ class ComparisonTests(unittest.TestCase):
     def test_comparison_rejects_unfair_or_incomplete_arms(self):
         mutations=[
             ('identity.json',lambda value:value.update(tikv_sha='f'*40),'frozen identity'),
+            ('identity.json',lambda value:value['node_selection']['full'].update(
+                {'node.kubernetes.io/instance-type':'different.large'}),'Full node selector'),
             ('density.json',lambda value:value.update(total_region_count=7),'Region'),
             ('steady-intent.json',lambda value:value.update(concurrency=8),'steady workload'),
             ('steady.json',lambda value:value.pop('sampled_mounts'),'mounted-filesystem'),
             ('environment.json',lambda value:value.pop('node_hardware'),'node hardware'),
+            ('environment.json',lambda value:value['node_hardware']['nodes']['node-1'][
+                'selected_labels'].update({'node.kubernetes.io/instance-type':'wrong'}),
+             'does not prove'),
             ('environment.json',lambda value:value.update(suspended=[{'pod':'owned'}]),'fault state'),
         ]
         for file,mutate,message in mutations:

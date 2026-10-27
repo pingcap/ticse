@@ -928,8 +928,13 @@ class Experiment:
             binding["roles"].append("witness" if store["capability"] == "log-only-v1" else "full")
             binding["groups"].append(store.get("group"))
 
+        selectors = self.identity.get("node_selection", {"full": {}, "witness": {}})
+        if (not isinstance(selectors, dict) or set(selectors) != {"full", "witness"}
+                or any(not isinstance(value, dict) for value in selectors.values())):
+            raise RuntimeError("run identity has invalid node selectors")
         evidence = {"schema_version": 1, "at": utc(), "status": "complete", "nodes": {},
                     "bindings": bindings,
+                    "requested_selectors": selectors,
                     "scope": "Kubernetes node labels/capacity and provider identity; not a price or tenancy guarantee"}
         for node_name in sorted(bindings):
             try:
@@ -942,6 +947,14 @@ class Experiment:
                     raise RuntimeError("node instance-type labels disagree")
                 capacity = node.get("status", {}).get("capacity", {})
                 allocatable = node.get("status", {}).get("allocatable", {})
+                requested = {}
+                conflict = False
+                for role in bindings[node_name]["roles"]:
+                    for key, value in selectors[role].items():
+                        conflict = conflict or (key in requested and requested[key] != value)
+                        requested[key] = value
+                selector_match = not conflict and all(labels.get(key) == value
+                                                      for key, value in requested.items())
                 evidence["nodes"][node_name] = {
                     "uid": node.get("metadata", {}).get("uid"),
                     "instance_type": next(iter(instance_types), None),
@@ -953,7 +966,12 @@ class Experiment:
                                         if isinstance(provider_id, str) and "://" in provider_id else None),
                     "provider_id_sha256": (hashlib.sha256(provider_id.encode()).hexdigest()
                                             if isinstance(provider_id, str) and provider_id else None),
+                    "requested_selector": requested,
+                    "selected_labels": {key: labels.get(key) for key in requested},
+                    "selector_match": selector_match,
                 }
+                if not selector_match:
+                    evidence["status"] = "incomplete"
             except (RuntimeError, json.JSONDecodeError) as error:
                 evidence["status"] = "incomplete"
                 evidence["nodes"][node_name] = {"read_error": self.redact_text(str(error))}
@@ -961,7 +979,13 @@ class Experiment:
             "available" if evidence["status"] == "complete"
             and all(node.get("instance_type") for node in evidence["nodes"].values())
             else "unavailable")
+        selection_requested = any(selectors.values())
+        evidence["selector_status"] = (
+            "verified" if selection_requested and evidence["status"] == "complete"
+            else "unverified" if selection_requested else "not-requested")
         self.save("artifacts/node-hardware.json", evidence)
+        if selection_requested and evidence["selector_status"] != "verified":
+            raise RuntimeError("scheduled Store nodes do not prove the frozen node selectors")
         return evidence
 
     def placement(self):

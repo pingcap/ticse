@@ -76,6 +76,35 @@ def limits(cpu: str, memory: str, storage: str | None = None) -> dict:
     return {"requests": resource, "limits": dict(resource)}
 
 
+def parse_node_selector(values) -> dict:
+    """Parse a deliberately small, repeatable KEY=VALUE selector surface."""
+    def label_name(value):
+        return bool(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?", value))
+
+    def label_key(value):
+        parts = value.split("/")
+        if len(parts) > 2 or not label_name(parts[-1]):
+            return False
+        if len(parts) == 1:
+            return True
+        prefix = parts[0]
+        return (len(prefix) <= 253 and all(
+            re.fullmatch(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?", part)
+            for part in prefix.split(".")))
+
+    result = {}
+    for assignment in values or []:
+        if not isinstance(assignment, str) or assignment.count("=") != 1:
+            raise ValueError("node selectors must be KEY=VALUE")
+        key, value = assignment.split("=", 1)
+        if not label_key(key) or not label_name(value):
+            raise ValueError("node selector key or value is outside the supported label subset")
+        if key in result:
+            raise ValueError("node selector keys must be unique")
+        result[key] = value
+    return dict(sorted(result.items()))
+
+
 def node(name: str, img: str, cpu: str, memory: str, command: list[str], **extra) -> dict:
     container = {"name": name, "image": img, "imagePullPolicy": "IfNotPresent",
                  "command": command, "resources": limits(cpu, memory), **extra}
@@ -90,6 +119,14 @@ def render(args) -> tuple[dict, dict]:
         if not re.fullmatch(r"[0-9a-f]{40}", getattr(args, name)):
             raise ValueError(f"{name} must be a full source commit SHA")
     profile = shape(getattr(args, "shape", "legacy"))
+    full_node_selector = parse_node_selector(getattr(args, "full_node_selector", None))
+    witness_node_selector = parse_node_selector(getattr(args, "witness_node_selector", None))
+    if profile["group_size"] is None and (full_node_selector or witness_node_selector):
+        raise ValueError("node selectors are supported only by grouped comparison shapes")
+    if not profile["witness"] and witness_node_selector:
+        raise ValueError("an all-Full shape cannot declare a witness node selector")
+    if profile["witness"] and bool(full_node_selector) != bool(witness_node_selector):
+        raise ValueError("heterogeneous witness shapes require both Full and W node selectors")
     density_mode = getattr(args, "density_mode", "low")
     if density_mode not in ("low", "high"):
         raise ValueError("density-mode must be low or high")
@@ -133,7 +170,9 @@ def render(args) -> tuple[dict, dict]:
         expected_source = {"shape": profile["name"], "tikv_sha": args.tikv_sha,
                            "pd_sha": args.pd_sha, "images": images,
                            "monitor_images": monitor_images, "pool": POOL, "pool_id": POOL_ID,
-                           "harness_sha256": harness_source_sha256}
+                           "harness_sha256": harness_source_sha256,
+                           "node_selection": {"full": full_node_selector,
+                                              "witness": witness_node_selector}}
         source = calibration["source_identity"]
         if any(source.get(key) != value for key, value in expected_source.items()):
             raise ValueError("Full Region calibration source differs from this low-density run")
@@ -234,6 +273,9 @@ def render(args) -> tuple[dict, dict]:
             value["affinity"] = {"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
                 "labelSelector": {"matchLabels": {"witness-e2e-run": args.run_id}},
                 "topologyKey": "kubernetes.io/hostname"}]}}
+            selector = witness_node_selector if witness else full_node_selector
+            if selector:
+                value["nodeSelector"] = selector
             if group == "A":
                 items[0]["spec"]["tikv"] = value
             else:
@@ -268,6 +310,8 @@ def render(args) -> tuple[dict, dict]:
                 "full_region_calibration_runtime_tikv_image": calibration_runtime_tikv_image,
                 "resource_envelope": reservation, "cluster_names": reservation["clusters"], "run_id": args.run_id, "pool": POOL, "pool_id": POOL_ID,
                 "harness_sha256": harness_source_sha256,
+                "node_selection": {"full": full_node_selector,
+                                   "witness": witness_node_selector},
                 "priority": manifest.get("priority", 50),
                 "rms": RMS, "tikv_sha": args.tikv_sha, "pd_sha": args.pd_sha,
                 "images": {k: getattr(args, k + "_image") for k in
@@ -290,6 +334,10 @@ def main():
                         help="required bracketed calibrate.py result for grouped low-density runs")
     parser.add_argument("--slo-policy", type=Path,
                         help="required for high-density runs; exact policy SHA is frozen in run identity")
+    parser.add_argument("--full-node-selector", action="append", default=[], metavar="KEY=VALUE",
+                        help="repeatable Kubernetes node selector for every Full Store")
+    parser.add_argument("--witness-node-selector", action="append", default=[], metavar="KEY=VALUE",
+                        help="repeatable Kubernetes node selector for LogOnly Stores")
     parser.add_argument("--tikv-sha", required=True)
     parser.add_argument("--pd-sha", required=True)
     for component in ("tikv", "pd", "tidb", "worker", "client", "minio"):

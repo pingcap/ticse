@@ -15,21 +15,25 @@
 
 三个 `TIDB_CLUSTER` 分别持有静态 `witness-e2e-group=A/B/C|W` 标签，后两个用 `cluster.name=tc` 共享第一个的 PD；每组一条 count=1 的 PD capability + group 规则。所有 TiKV Pod 使用同一 run 标签的 required host anti-affinity；discovery 必须验证全部 TiKV 实际位于不同 host。Pod 请求变小不等于底层 VM SKU 变小或独占硬件，必须另留 node/实例证据。
 
-当前 test-infra `main` 的 `TiDBClusterComponentSpec` 不提供组件级 `nodeSelector`、
-instance type 或 SKU 字段，RMS raw spec 因而不能为 W 单独保证小规格物理节点。
-discovery 会把每个 Store 角色绑定到实际 Kubernetes node，并保存 instance-type
+当前 test-infra `main` 的 typed `TiDBClusterComponentSpec` 虽不声明组件级
+`nodeSelector`，但创建路径会把 raw spec 以 unstructured map 合并到 TiDBCluster，
+且随仓库固定的 Operator v1.6 CRD 明确支持 component `nodeSelector`、`affinity`
+和 `storageVolumes`。renderer 因此支持重复传入 `--full-node-selector KEY=VALUE`
+与 `--witness-node-selector KEY=VALUE`：2F1W 必须成对提供，3F 对照只提供相同的
+Full selector。selector 会进入高密校准和低密运行的冻结 identity，不能在看到
+结果后改变。discovery 会把每个 Store 角色绑定到实际 Kubernetes node，并保存 instance-type
 标签、CPU/RAM capacity/allocatable、拓扑以及哈希后的 provider identity。配对报告
 只有在 W node 的 CPU/RAM 不大于任一 Full node 且至少一项严格更小时才标记
 `verified`；同规格标记 `not-demonstrated`，缺 capacity/RBAC 证据标记
 `unverified`。这份证据仍不等于独占租户或账单价格。
 
-TCMS plan 会原样保存此异构布局、replicas、requests/limits、storageVolumes 与
-affinity 字段，但当前公开 test-infra `main` 的 component model 没有显式声明
-storageVolumes、affinity 或 node selector。因此 plan JSON 只证明模板被保存，不能
-证明 live RMS/provider 会把扩展字段下发给 TiDBCluster。实际 deployment 必须通过
-discovery 验证全部 Store 的不同 host、PVC/PV/StorageClass 和 data/Raft 不同 device；
-任一字段被静默丢弃都会使测量失败并走 owned cleanup。现有 `legacy` 3F2W 功能形状
-仍独立保留。
+RMS builder 对 raw spec 采用 unstructured merge，并对 storageVolumes 有专门的
+默认卷合并逻辑，因此 affinity、nodeSelector 和独立卷具备源码级下发路径。实际
+deployment 仍必须通过 discovery 验证全部 Store 的 selector label、不同 host、
+PVC/PV/StorageClass 和 data/Raft 不同 device；任一字段被静默丢弃都会使测量失败
+并走 owned cleanup。ksyun-benchbot 的聚合资源 API 不暴露可选机型 label/SKU，
+所以真实提交前还需要资源池提供方给出权威的小规格 W 与 Full label 映射，不能猜值。
+现有 `legacy` 3F2W 功能形状仍独立保留。
 
 ## 请求规格与调度器口径
 
@@ -125,6 +129,6 @@ included/excluded 类目；每条 SKU 行项目必须满足数量乘单价等于
 ## 模板依据
 
 - [RMS TiDBCluster model](https://github.com/pingcap/test-infra/blob/main/common/model/resource/tidbcluster.go)：heterogeneous `cluster.name`、replicas/maxReplicas、显式资源请求。
-- [RMS TiDBCluster builder](https://github.com/pingcap/test-infra/blob/main/sdk/resource/impl/k8s/tidbcluster.go)：实际部署仍须验证 provider 是否保留 operator/affinity/volume 扩展，不能从 TCMS 保存的 raw plan 推断下发成功。
+- [RMS TiDBCluster builder](https://github.com/pingcap/test-infra/blob/main/sdk/resource/impl/k8s/tidbcluster_client.go)：raw unstructured spec 合并、独立卷合并和组件移除；实际部署仍须验证最终 operator/affinity/nodeSelector/volume 结果。
 - [TCMS simulator](https://github.com/pingcap/test-infra/blob/main/services/simulator/resource/testbed.go)：每容器 CPU ceil、synthetic monitor/SDK 与 fast-disk 单位；不提供实际 IOPS/KSyun SKU。
 - [RMS statistics](https://github.com/pingcap/test-infra/blob/main/services/rms/service/resource/statistics.go) 与 [TPS priority](https://github.com/pingcap/test-infra/blob/main/services/tps/pkg/schedulers/priority.go)：live occupation 扣减、同池高优先级阻塞。

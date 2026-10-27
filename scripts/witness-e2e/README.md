@@ -193,14 +193,17 @@ nothing remotely. The profile uses two heterogeneous `TIDB_CLUSTER` resources:
 `tc` owns PD, TiDB and three Full TiKV Stores; `logs` joins `tc` with two
 LogOnly Stores. `store-class` labels are placement hints; immutable
 `cse-store-capability` is advertised from TiKV's local configuration.
-The current test-infra `TiDBClusterComponentSpec` has no component-level node
-selector or instance-SKU field, so this manifest cannot itself reserve a smaller
-physical W host. The runtime node inventory is evidence of what the pool actually
-assigned, not a promise that it will assign heterogeneous machines.
-That public model also does not explicitly declare the affinity/storageVolumes
-extensions present in the stored TCMS plan. Discovery therefore verifies actual
-host separation, PVC/PV/StorageClass and distinct data/Raft devices and fails
-closed if the live provider silently drops an extension.
+The typed test-infra `TiDBClusterComponentSpec` omits node selectors and extended
+volume/affinity fields, but its creation path deliberately merges the raw spec
+into an unstructured TiDBCluster and the pinned Operator CRD supports
+`nodeSelector`, `affinity` and `storageVolumes`. Grouped runs may repeat
+`--full-node-selector KEY=VALUE`; witness shapes must pair it with matching
+`--witness-node-selector KEY=VALUE` arguments. These exact selectors are frozen
+into high-density calibration and low-density execution identities. Discovery
+then verifies the scheduled node labels, actual host separation,
+PVC/PV/StorageClass and distinct data/Raft devices. The live pool API does not
+advertise which instance-size labels are available, so do not invent selector
+values: obtain the pool's authoritative label/SKU mapping before allocation.
 
 After the draft PR contains this harness and all required protocol changes:
 

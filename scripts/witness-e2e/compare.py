@@ -279,7 +279,21 @@ def store_inventory(identity, environment, expected_shape):
     return stores, image_ids.pop()
 
 
-def summarize_node_hardware(environment, stores):
+def validate_node_selection(identity, has_witness):
+    selectors = identity.get("node_selection")
+    if (not isinstance(selectors, dict) or set(selectors) != {"full", "witness"}
+            or any(not isinstance(value, dict) for value in selectors.values())
+            or any(not isinstance(key, str) or not isinstance(value, str)
+                   for selector in selectors.values() for key, value in selector.items())):
+        raise RuntimeError("run identity has invalid node selection")
+    if not has_witness and selectors["witness"]:
+        raise RuntimeError("all-Full run declares a witness node selector")
+    if has_witness and bool(selectors["full"]) != bool(selectors["witness"]):
+        raise RuntimeError("witness run has only one side of heterogeneous node selection")
+    return selectors
+
+
+def summarize_node_hardware(identity, environment, stores):
     """Report whether Kubernetes node evidence proves a smaller witness host."""
     evidence = environment.get("node_hardware")
     pods = environment.get("pods")
@@ -287,6 +301,13 @@ def summarize_node_hardware(environment, stores):
             or not isinstance(evidence.get("nodes"), dict)
             or not isinstance(evidence.get("bindings"), dict) or not isinstance(pods, dict)):
         raise RuntimeError("comparison requires node hardware discovery evidence")
+    selectors = validate_node_selection(identity, any(
+        store.get("capability") == "log-only-v1" for store in stores.values()))
+    if evidence.get("requested_selectors") != selectors:
+        raise RuntimeError("node hardware evidence differs from frozen node selection")
+    expected_selector_status = "verified" if any(selectors.values()) else "not-requested"
+    if evidence.get("selector_status") != expected_selector_status:
+        raise RuntimeError("node selector placement was not verified")
 
     rows = {"full": [], "witness": []}
     expected_bindings = {}
@@ -303,6 +324,13 @@ def summarize_node_hardware(environment, stores):
         node = evidence["nodes"].get(node_name)
         if not isinstance(node, dict):
             raise RuntimeError("node hardware inventory omitted a Store node")
+        expected_selector = selectors[role]
+        selected_labels = node.get("selected_labels")
+        if expected_selector and (node.get("requested_selector") != expected_selector
+                or not isinstance(selected_labels, dict)
+                or selected_labels != {key: value for key, value in expected_selector.items()}
+                or node.get("selector_match") is not True):
+            raise RuntimeError("node hardware inventory does not prove its Store selector")
         cpu = memory = None
         try:
             cpu = float(quantity(node.get("capacity", {}).get("cpu"), "cpu"))
@@ -344,6 +372,8 @@ def summarize_node_hardware(environment, stores):
                    "instance_type_distinct": distinct}
     return {"inventory_status": evidence.get("status"),
             "instance_type_status": evidence.get("instance_type_status"),
+            "selector_status": evidence.get("selector_status"),
+            "requested_selectors": selectors,
             "by_role": rows, "witness_host_comparison": smaller,
             "scope": evidence.get("scope")}
 
@@ -719,6 +749,10 @@ def compare_runs(witness_directory: Path, control_directory: Path, pricing_path:
     validate_density_contract(witness_identity)
     validate_density_contract(control_identity)
     require_equal(witness_identity, control_identity, MATCHED_IDENTITY_FIELDS, "frozen identity")
+    witness_selection = validate_node_selection(witness_identity, True)
+    control_selection = validate_node_selection(control_identity, False)
+    if witness_selection["full"] != control_selection["full"]:
+        raise RuntimeError("Full node selector differs between comparison arms")
 
     witness_environment = load(witness_directory, "environment.json")
     control_environment = load(control_directory, "environment.json")
@@ -727,8 +761,8 @@ def compare_runs(witness_directory: Path, control_directory: Path, pricing_path:
                                                      control_identity["shape"])
     if witness_image != control_image:
         raise RuntimeError("runtime TiKV image digest differs between arms")
-    witness_nodes = summarize_node_hardware(witness_environment, witness_stores)
-    control_nodes = summarize_node_hardware(control_environment, control_stores)
+    witness_nodes = summarize_node_hardware(witness_identity, witness_environment, witness_stores)
+    control_nodes = summarize_node_hardware(control_identity, control_environment, control_stores)
 
     witness_density_intent, witness_density = validate_density(witness_directory, shape(witness_shape))
     control_density_intent, control_density = validate_density(control_directory,
@@ -817,6 +851,8 @@ def compare_runs(witness_directory: Path, control_directory: Path, pricing_path:
                                   "full_region_calibration_sha256": {
                                       "witness": witness_identity["full_region_calibration_sha256"],
                                       "control": control_identity["full_region_calibration_sha256"]},
+                                  "node_selection": {"witness": witness_selection,
+                                                     "control": control_selection},
                                   "steady_intent": witness_steady_intent},
             "resource_requests": requests,
             "node_hardware": {"witness": witness_nodes, "control": control_nodes,
