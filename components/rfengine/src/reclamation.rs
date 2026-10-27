@@ -378,12 +378,12 @@ mod tests {
         assert!(!engine.backing_retired(&barrier));
         engine.observe_manifest(10, false, HashSet::new());
         assert!(!engine.backing_retired(&barrier));
-        engine.observe_manifest(10, true, [8].into_iter().copied().collect());
+        engine.observe_manifest(10, true, [8].iter().copied().collect());
         assert!(
             engine.backing_retired(&barrier),
             "another peer's failed unlink cannot freeze the namespace"
         );
-        engine.observe_manifest(10, true, [7].into_iter().copied().collect());
+        engine.observe_manifest(10, true, [7].iter().copied().collect());
         assert!(!engine.backing_retired(&barrier));
         engine.observe_manifest(10, true, HashSet::new());
         assert!(engine.backing_retired(&barrier));
@@ -423,7 +423,7 @@ mod tests {
         io.attach();
         io.complete();
         let barrier = owner.capture_barrier().unwrap();
-        engine.observe_manifest(4, true, [8].into_iter().copied().collect());
+        engine.observe_manifest(4, true, [8].iter().copied().collect());
         assert!(!engine.backing_retired(&barrier));
         engine.observe_manifest(4, true, HashSet::new());
         assert!(engine.backing_retired(&barrier));
