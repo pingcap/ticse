@@ -291,6 +291,8 @@ python3 scripts/witness-e2e/run.py smoke --directory "$RUN_DIR"
 # 2:2:1 and 2:2:2 (or 3:3:1 and 3:3:3) run directories.
 python3 scripts/witness-e2e/run.py prepare-density --directory "$RUN_DIR" \
   --target-regions 256 --rows 16384 --value-bytes 1024
+python3 scripts/witness-e2e/run.py steady --directory "$RUN_DIR" \
+  --seconds 300 --interval 15 --concurrency 4 --write-percent 10
 python3 scripts/witness-e2e/run.py recover-log --directory "$RUN_DIR" --pd-down
 python3 scripts/witness-e2e/run.py recover-snapshot --directory "$RUN_DIR" --pd-down
 python3 scripts/witness-e2e/run.py restart --directory "$RUN_DIR"
@@ -310,6 +312,15 @@ checksum, per-Store/group peer distribution, and the measured W-to-mean-Full
 peer multiplier. A completed density level is immutable; use a new run directory
 for another level. High-density runs use only this preparation plus steady-state
 observation—never the fault commands below.
+
+`steady` runs a fixed-seed, closed-loop point workload against the frozen table
+while collecting the same Store metrics and data/Raft filesystem samples. Reads
+fetch the row version and payload checksum; writes increment a separate fixed-size
+version column, so row count and payload bytes remain unchanged. It records total
+read/write throughput and P50/P95/P99 latency upper bounds from 1%-spaced
+logarithmic buckets. Both comparison arms must use identical duration,
+concurrency and write percentage. This is client-observed closed-loop latency,
+not an open-loop saturation SLO or a continuous resource-peak guarantee.
 
 The recovery sequence deliberately uses real network faults:
 

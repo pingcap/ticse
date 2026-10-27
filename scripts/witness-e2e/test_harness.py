@@ -261,7 +261,7 @@ class GroupedProfileTests(unittest.TestCase):
                                         {'id':rid*10+3,'store_id':3},
                                         {'id':rid*10+5,'store_id':5,'is_witness':True}]}
                      for rid in range(100,104)]
-            data={'n':16,'payload_bytes':128,'checksum':1234,'min_id':0,'max_id':15}
+            data={'n':16,'payload_bytes':128,'checksum':1234,'versions':0,'min_id':0,'max_id':15}
             census={'region_count':6,'peer_counts':{'1':3,'2':3,'3':3,'4':3,'5':6},
                     'membership_sha256':'membership'}
             with mock.patch.object(exp,'sql',return_value=[]) as sql, \
@@ -304,16 +304,89 @@ class GroupedProfileTests(unittest.TestCase):
     def test_density_loader_requires_exact_summary_and_keeps_credentials_off_argv(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,_=self.grouped(Path(raw),'high')
-            summary='[{"n":"4","payload_bytes":"32","checksum":"99","min_id":"0","max_id":"3"}]'
+            summary='[{"n":"4","payload_bytes":"32","checksum":"99","versions":"0","min_id":"0","max_id":"3"}]'
             with mock.patch.dict(os.environ,{'WITNESS_SQL_PASSWORD':'private-password'}), \
                     mock.patch.object(exp,'remote',return_value=summary) as remote:
                 self.assertEqual(exp.load_density_rows(4,8)['checksum'],99)
             self.assertIs(remote.call_args.args[0],run.DENSITY_LOAD_SCRIPT)
             self.assertEqual(remote.call_args.args[1]['password'],'private-password')
-            for bad in ('[]','[{"n":4}]','[{"n":3,"payload_bytes":24,"checksum":1,"min_id":0,"max_id":2}]'):
+            for bad in ('[]','[{"n":4}]','[{"n":3,"payload_bytes":24,"checksum":1,"versions":0,"min_id":0,"max_id":2}]',
+                        '[{"n":4,"payload_bytes":32,"checksum":1,"versions":1,"min_id":0,"max_id":3}]'):
                 with self.subTest(bad=bad),mock.patch.dict(os.environ,{'WITNESS_SQL_PASSWORD':''}), \
                         mock.patch.object(exp,'remote',return_value=bad),self.assertRaises(RuntimeError):
                     exp.load_density_rows(4,8)
+
+    def workload_result(self,**overrides):
+        value={'schema_version':1,'seed':run.STEADY_WORKLOAD_SEED,'rows':16,'seconds':1,
+               'concurrency':2,'write_percent':20,'elapsed_seconds':1.01,'operations':10,
+               'reads':8,'writes':2,'throughput_ops_per_second':9.9,
+               'latency_microseconds':{
+                   'read':{'count':8,'mean':100,'min':50,'max':200,'p50_upper':101,'p95_upper':202,'p99_upper':202},
+                   'write':{'count':2,'mean':300,'min':250,'max':350,'p50_upper':303,'p95_upper':353,'p99_upper':353}},
+               'histogram':'logarithmic upper bounds with 1% bucket spacing'}
+        value.update(overrides)
+        return value
+
+    def test_steady_workload_samples_resources_and_preserves_fixed_data(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw),'high')
+            exp.save('density.json',{'rows':16,'payload_bytes':128})
+            census={'membership_sha256':'stable','region_count':6,'peer_counts':{}}
+            sample={'stores':{'1':{'data_file_bytes':10,'data_allocated_bytes':20,'tikv_log_bytes':30}}}
+            workload=self.workload_result()
+            with mock.patch.object(exp,'census',side_effect=[census,census]), \
+                    mock.patch.object(exp,'capture_volumes') as volumes, \
+                    mock.patch.object(exp,'capture_metrics') as metrics, \
+                    mock.patch.object(exp,'capture_storage',return_value=sample) as storage, \
+                    mock.patch.object(exp,'run_steady_workload',return_value=workload) as runner, \
+                    mock.patch.object(exp,'sql',side_effect=[[{'n':'16','payload_bytes':'128','versions':'0'}],
+                                                             [{'n':'16','payload_bytes':'128','versions':'2'}]]), \
+                    mock.patch.object(exp,'record'):
+                result=exp.steady(1,1,2,20)
+            volumes.assert_called_once();metrics.assert_called_once_with('steady-workload')
+            storage.assert_called_once_with('steady-workload');runner.assert_called_once_with(16,1,2,20)
+            self.assertEqual(result['samples'],1)
+            self.assertEqual(result['sampled_file_peaks']['1']['tikv_log_bytes'],30)
+            self.assertEqual(result['data_after']['versions'],workload['writes'])
+            self.assertEqual(json.loads((exp.directory/'steady.json').read_text())['workload'],workload)
+
+    def test_steady_workload_requires_frozen_clean_run_and_stable_membership(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw),'high')
+            with mock.patch.object(exp,'census') as census,self.assertRaisesRegex(RuntimeError,'density'):
+                exp.steady(1,1,2,20)
+            census.assert_not_called()
+            exp.save('density.json',{'rows':16,'payload_bytes':128})
+            exp.suspended=[{'owned':'fault'}]
+            with mock.patch.object(exp,'census') as census,self.assertRaisesRegex(RuntimeError,'fault journal'):
+                exp.steady(1,1,2,20)
+            census.assert_not_called();exp.suspended=[]
+            first={'membership_sha256':'before'};after={'membership_sha256':'after'}
+            with mock.patch.object(exp,'census',side_effect=[first,after]), \
+                    mock.patch.object(exp,'capture_volumes'),mock.patch.object(exp,'capture_metrics'), \
+                    mock.patch.object(exp,'capture_storage',return_value={'stores':{}}), \
+                    mock.patch.object(exp,'run_steady_workload',return_value=self.workload_result()), \
+                    mock.patch.object(exp,'sql',return_value=[{'n':16,'payload_bytes':128,'versions':0}]) as sql, \
+                    self.assertRaisesRegex(RuntimeError,'layout changed'):
+                exp.steady(1,1,2,20)
+            sql.assert_called_once()
+
+    def test_steady_remote_result_is_source_bound_and_fail_closed(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw),'high')
+            compile(run.STEADY_WORKLOAD_SCRIPT,'steady-workload.py','exec')
+            result=self.workload_result()
+            with mock.patch.dict(os.environ,{'WITNESS_SQL_PASSWORD':'private-password'}), \
+                    mock.patch.object(exp,'remote',return_value=json.dumps(result)) as remote:
+                self.assertEqual(exp.run_steady_workload(16,1,2,20)['operations'],10)
+            self.assertIs(remote.call_args.args[0],run.STEADY_WORKLOAD_SCRIPT)
+            self.assertEqual(remote.call_args.args[1]['password'],'private-password')
+            bad=copy.deepcopy(result);bad['latency_microseconds']['read']['count']=7
+            for value in ({**result,'seed':'other'}, {**result,'operations':9}, bad,
+                          {**result,'throughput_ops_per_second':float('nan')}):
+                with self.subTest(value=value),mock.patch.dict(os.environ,{'WITNESS_SQL_PASSWORD':''}), \
+                        mock.patch.object(exp,'remote',return_value=json.dumps(value)),self.assertRaises(RuntimeError):
+                    exp.run_steady_workload(16,1,2,20)
 
     def test_high_density_blocks_every_fault_path_before_side_effects(self):
         with tempfile.TemporaryDirectory() as raw:

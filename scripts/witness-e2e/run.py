@@ -66,7 +66,7 @@ if not re.fullmatch(r'witness_e2e_[a-z0-9_]+',p['database']):raise ValueError('u
 if not isinstance(p['rows'],int) or isinstance(p['rows'],bool) or p['rows']<1:raise ValueError('invalid row count')
 if not isinstance(p['value_bytes'],int) or isinstance(p['value_bytes'],bool) or not 1<=p['value_bytes']<=32768:raise ValueError('invalid value size')
 c=pymysql.connect(host=p['host'],port=4000,user=p['user'],password=p['password'],autocommit=True,connect_timeout=10,read_timeout=300,write_timeout=300)
-statement='INSERT INTO `'+p['database']+'`.`density_probe` (id,v) VALUES (%s,%s) ON DUPLICATE KEY UPDATE v=VALUES(v)'
+statement='INSERT INTO `'+p['database']+'`.`density_probe` (id,v,version) VALUES (%s,%s,0) ON DUPLICATE KEY UPDATE v=VALUES(v),version=0'
 batch=max(1,min(500,(8*1024*1024)//p['value_bytes']))
 def value(row):
  digest=hashlib.sha256(('witness-density-v1:'+str(row)).encode()).digest()
@@ -75,12 +75,77 @@ with c:
  with c.cursor(pymysql.cursors.DictCursor) as cur:
   for start in range(0,p['rows'],batch):
    cur.executemany(statement,[(row,value(row)) for row in range(start,min(start+batch,p['rows']))])
-  cur.execute('SELECT COUNT(*) AS n, COALESCE(SUM(OCTET_LENGTH(v)),0) AS payload_bytes, COALESCE(SUM(CRC32(v)),0) AS checksum, MIN(id) AS min_id, MAX(id) AS max_id FROM `'+p['database']+'`.`density_probe`')
+  cur.execute('SELECT COUNT(*) AS n, COALESCE(SUM(OCTET_LENGTH(v)),0) AS payload_bytes, COALESCE(SUM(CRC32(v)),0) AS checksum, COALESCE(SUM(version),0) AS versions, MIN(id) AS min_id, MAX(id) AS max_id FROM `'+p['database']+'`.`density_probe`')
   print(json.dumps(cur.fetchall(),default=str))
+'''
+STEADY_WORKLOAD_SCRIPT = r'''
+import json,math,random,re,sys,threading,time,pymysql
+p=json.load(sys.stdin)
+if not re.fullmatch(r'witness_e2e_[a-z0-9_]+',p['database']):raise ValueError('unsafe database identifier')
+for key in ('rows','seconds','concurrency','write_percent'):
+ if not isinstance(p[key],int) or isinstance(p[key],bool):raise ValueError('invalid '+key)
+if p['rows']<1 or p['seconds']<1 or not 1<=p['concurrency']<=64 or not 0<=p['write_percent']<=100:raise ValueError('workload bounds exceeded')
+gamma=math.log(1.01)
+clock={}
+outputs=[None]*p['concurrency']
+errors=[]
+def begin():
+ clock['started_monotonic']=time.monotonic();clock['started_unix']=time.time();clock['deadline']=clock['started_monotonic']+p['seconds']
+barrier=threading.Barrier(p['concurrency'],action=begin)
+def bucket(micros):return 0 if micros<=1 else int(math.log(micros)/gamma)
+def worker(worker_id):
+ connection=None
+ try:
+  connection=pymysql.connect(host=p['host'],port=4000,user=p['user'],password=p['password'],autocommit=True,connect_timeout=10,read_timeout=60,write_timeout=60)
+  rng=random.Random(p['seed']+':'+str(worker_id));counts={'read':0,'write':0};total_us={'read':0,'write':0};minimum={'read':None,'write':None};maximum={'read':0,'write':0};hist={'read':{},'write':{}}
+  barrier.wait(timeout=30)
+  with connection.cursor() as cur:
+   while time.monotonic()<clock['deadline']:
+    kind='write' if rng.randrange(100)<p['write_percent'] else 'read';row=rng.randrange(p['rows']);started=time.perf_counter_ns()
+    if kind=='write':
+     cur.execute('UPDATE `'+p['database']+'`.`density_probe` SET version=version+1 WHERE id=%s',(row,))
+     if cur.rowcount!=1:raise RuntimeError('write missed frozen row')
+    else:
+     cur.execute('SELECT version,CRC32(v) FROM `'+p['database']+'`.`density_probe` WHERE id=%s',(row,))
+     if cur.fetchone() is None:raise RuntimeError('read missed frozen row')
+    micros=max(1,(time.perf_counter_ns()-started+999)//1000);counts[kind]+=1;total_us[kind]+=micros;minimum[kind]=micros if minimum[kind] is None else min(minimum[kind],micros);maximum[kind]=max(maximum[kind],micros);key=bucket(micros);hist[kind][key]=hist[kind].get(key,0)+1
+  outputs[worker_id]={'counts':counts,'total_us':total_us,'minimum':minimum,'maximum':maximum,'hist':hist}
+ except Exception as error:
+  errors.append({'worker':worker_id,'error':type(error).__name__+': '+str(error)});barrier.abort()
+ finally:
+  if connection is not None:connection.close()
+threads=[threading.Thread(target=worker,args=(worker_id,),daemon=True) for worker_id in range(p['concurrency'])]
+for thread in threads:thread.start()
+for thread in threads:thread.join()
+if errors:raise RuntimeError(json.dumps(errors))
+finished=time.monotonic();merged={kind:{} for kind in ('read','write')};counts={kind:0 for kind in merged};total_us={kind:0 for kind in merged};minimum={kind:None for kind in merged};maximum={kind:0 for kind in merged}
+for output in outputs:
+ if output is None:raise RuntimeError('worker omitted result')
+ for kind in merged:
+  counts[kind]+=output['counts'][kind];total_us[kind]+=output['total_us'][kind];maximum[kind]=max(maximum[kind],output['maximum'][kind]);value=output['minimum'][kind];minimum[kind]=value if minimum[kind] is None else minimum[kind] if value is None else min(minimum[kind],value)
+  for key,value in output['hist'][kind].items():merged[kind][int(key)]=merged[kind].get(int(key),0)+value
+def summary(kind):
+ count=counts[kind]
+ def quantile(fraction):
+  if count==0:return None
+  target=math.ceil(count*fraction);seen=0
+  for key,value in sorted(merged[kind].items()):
+   seen+=value
+   if seen>=target:return 1 if key==0 else 1.01**(key+1)
+ return maximum[kind]
+ return {'count':count,'mean':None if count==0 else total_us[kind]/count,'min':minimum[kind],'max':maximum[kind],
+         'p50_upper':quantile(.50),'p95_upper':quantile(.95),'p99_upper':quantile(.99)}
+elapsed=finished-clock['started_monotonic'];operations=counts['read']+counts['write']
+print(json.dumps({'schema_version':1,'seed':p['seed'],'rows':p['rows'],'seconds':p['seconds'],'concurrency':p['concurrency'],
+ 'write_percent':p['write_percent'],'started_unix':clock['started_unix'],'elapsed_seconds':elapsed,'operations':operations,
+ 'reads':counts['read'],'writes':counts['write'],'throughput_ops_per_second':operations/elapsed,
+ 'latency_microseconds':{'read':summary('read'),'write':summary('write')},
+ 'histogram':'logarithmic upper bounds with 1% bucket spacing'},sort_keys=True))
 '''
 
 DENSITY_TABLE = "density_probe"
 DENSITY_SEED = "witness-density-v1"
+STEADY_WORKLOAD_SEED = "witness-steady-v1"
 DENSITY_SPLIT_BATCH = 256
 DENSITY_MAX_REGIONS = 10_000
 DENSITY_MAX_PAYLOAD_BYTES = 1024**3
@@ -612,11 +677,12 @@ class Experiment:
         summary = {key.lower(): value for key, value in result[0].items()}
         try:
             observed = {key: int(summary[key]) for key in
-                        ("n", "payload_bytes", "checksum", "min_id", "max_id")}
+                        ("n", "payload_bytes", "checksum", "versions", "min_id", "max_id")}
         except (KeyError, TypeError, ValueError) as error:
             raise RuntimeError("density loader omitted its exact data summary") from error
         if (observed["n"] != rows or observed["payload_bytes"] != rows * value_bytes
-                or observed["min_id"] != 0 or observed["max_id"] != rows - 1):
+                or observed["versions"] != 0 or observed["min_id"] != 0
+                or observed["max_id"] != rows - 1):
             raise RuntimeError("density loader did not produce the frozen data set")
         return observed
 
@@ -653,7 +719,7 @@ class Experiment:
         self.sql(f"CREATE DATABASE IF NOT EXISTS `{self.database}`")
         self.sql(f"DROP TABLE IF EXISTS `{self.database}`.`{DENSITY_TABLE}`")
         self.sql(f"CREATE TABLE `{self.database}`.`{DENSITY_TABLE}` "
-                 "(id BIGINT PRIMARY KEY, v VARBINARY(32768))")
+                 "(id BIGINT PRIMARY KEY, v VARBINARY(32768), version BIGINT NOT NULL DEFAULT 0)")
         boundaries = [(rows * index) // target_regions for index in range(1, target_regions)]
         if len(boundaries) != len(set(boundaries)) or any(value <= 0 or value >= rows for value in boundaries):
             raise RuntimeError("density split boundaries are not exact and unique")
@@ -706,6 +772,139 @@ class Experiment:
                     actual_table_regions=len(region_ids), total_region_count=census["region_count"],
                     payload_bytes=rows * value_bytes, checksum=data["checksum"],
                     witness_peer_multiplier=witness_multiplier)
+        return result
+
+    def run_steady_workload(self, rows, seconds, concurrency, write_percent):
+        if "WITNESS_SQL_PASSWORD" not in os.environ:
+            raise RuntimeError("set WITNESS_SQL_PASSWORD explicitly; an empty password is allowed for this isolated test")
+        result = json.loads(self.remote(STEADY_WORKLOAD_SCRIPT, {
+            "host": "tc-tidb", "user": os.environ.get("WITNESS_SQL_USER", "root"),
+            "password": os.environ["WITNESS_SQL_PASSWORD"], "database": self.database,
+            "seed": STEADY_WORKLOAD_SEED, "rows": rows, "seconds": seconds,
+            "concurrency": concurrency, "write_percent": write_percent,
+        }))
+        expected = {"schema_version": 1, "seed": STEADY_WORKLOAD_SEED, "rows": rows,
+                    "seconds": seconds, "concurrency": concurrency, "write_percent": write_percent}
+        if not isinstance(result, dict) or any(result.get(key) != value for key, value in expected.items()):
+            raise RuntimeError("steady workload returned mismatched identity")
+        for key in ("operations", "reads", "writes"):
+            if isinstance(result.get(key), bool) or not isinstance(result.get(key), int) or result[key] < 0:
+                raise RuntimeError("steady workload returned invalid operation counts")
+        if result["operations"] <= 0 or result["reads"] + result["writes"] != result["operations"]:
+            raise RuntimeError("steady workload returned inconsistent operation counts")
+        if (isinstance(result.get("throughput_ops_per_second"), bool)
+                or not isinstance(result.get("throughput_ops_per_second"), (int, float))
+                or not math.isfinite(result["throughput_ops_per_second"])
+                or result["throughput_ops_per_second"] <= 0):
+            raise RuntimeError("steady workload returned invalid throughput")
+        latency = result.get("latency_microseconds")
+        if not isinstance(latency, dict) or set(latency) != {"read", "write"}:
+            raise RuntimeError("steady workload omitted latency histograms")
+        for kind, count in (("read", result["reads"]), ("write", result["writes"])):
+            summary = latency[kind]
+            if (not isinstance(summary, dict) or isinstance(summary.get("count"), bool)
+                    or summary.get("count") != count):
+                raise RuntimeError("steady workload returned inconsistent latency counts")
+            for key in ("mean", "min", "max", "p50_upper", "p95_upper", "p99_upper"):
+                value = summary.get(key)
+                if count == 0:
+                    if (key == "max" and value != 0) or (key != "max" and value is not None):
+                        raise RuntimeError("empty latency histogram contains observations")
+                elif (isinstance(value, bool) or not isinstance(value, (int, float))
+                      or not math.isfinite(value) or value <= 0):
+                    raise RuntimeError("steady workload returned invalid latency values")
+        return result
+
+    def steady(self, seconds, interval, concurrency, write_percent):
+        """Run the frozen workload while collecting resource samples."""
+        for name, value in (("seconds", seconds), ("interval", interval),
+                            ("concurrency", concurrency), ("write-percent", write_percent)):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(name + " must be an integer")
+        if seconds <= 0 or interval <= 0 or interval > seconds:
+            raise ValueError("positive workload duration >= interval required")
+        if not 1 <= concurrency <= 64 or not 0 <= write_percent <= 100:
+            raise ValueError("workload concurrency or write percentage is out of bounds")
+        if self.suspended or self.policies:
+            raise RuntimeError("steady workload refuses an active or unresolved fault journal")
+        density_path = self.directory / "density.json"
+        if not density_path.exists():
+            raise RuntimeError("steady workload requires a frozen density result")
+        if (self.directory / "steady.json").exists():
+            raise RuntimeError("steady workload result already frozen; use a new density run")
+        density = json.loads(density_path.read_text())
+        rows = density.get("rows")
+        payload_bytes = density.get("payload_bytes")
+        if (isinstance(rows, bool) or not isinstance(rows, int) or rows <= 0
+                or isinstance(payload_bytes, bool) or not isinstance(payload_bytes, int)
+                or payload_bytes <= 0):
+            raise RuntimeError("density result has no valid data size")
+        intent = {"schema_version": 1, "seed": STEADY_WORKLOAD_SEED, "rows": rows,
+                  "payload_bytes": payload_bytes, "seconds": seconds,
+                  "interval": interval, "concurrency": concurrency,
+                  "write_percent": write_percent}
+        intent_path = self.directory / "steady-intent.json"
+        if intent_path.exists() and json.loads(intent_path.read_text()) != intent:
+            raise RuntimeError("steady workload intent is immutable for one run directory")
+        if not intent_path.exists():
+            self.save("steady-intent.json", intent)
+
+        verification_sql = (f"SELECT COUNT(*) AS n, COALESCE(SUM(OCTET_LENGTH(v)),0) AS payload_bytes, "
+                            f"COALESCE(SUM(version),0) AS versions FROM `{self.database}`.`{DENSITY_TABLE}`")
+        initial = self.sql(verification_sql)
+        if not isinstance(initial, list) or len(initial) != 1:
+            raise RuntimeError("steady workload initial data verification returned an invalid summary")
+        initial_values = {key.lower(): value for key, value in initial[0].items()}
+        try:
+            data_before = {key: int(initial_values[key]) for key in ("n", "payload_bytes", "versions")}
+        except (KeyError, TypeError, ValueError) as error:
+            raise RuntimeError("steady workload initial data verification omitted fields") from error
+        if data_before != {"n": rows, "payload_bytes": payload_bytes, "versions": 0}:
+            raise RuntimeError("steady workload requires an uncontaminated frozen data set")
+
+        self.phase_name = "steady-workload"
+        before = self.census()
+        self.capture_volumes()
+        peaks = {}
+        samples = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            workload = pool.submit(self.run_steady_workload, rows, seconds, concurrency, write_percent)
+            while True:
+                self.capture_metrics("steady-workload")
+                sample = self.capture_storage("steady-workload")
+                for store_id, values in sample["stores"].items():
+                    peak = peaks.setdefault(store_id, {})
+                    for key in ("data_file_bytes", "data_allocated_bytes", "tikv_log_bytes"):
+                        peak[key] = max(peak.get(key, 0), values[key])
+                samples += 1
+                if workload.done():
+                    break
+                time.sleep(interval)
+            workload_result = workload.result()
+        after = self.census()
+        if before["membership_sha256"] != after["membership_sha256"]:
+            raise RuntimeError("Region layout changed during the steady workload")
+        summary = self.sql(verification_sql)
+        if not isinstance(summary, list) or len(summary) != 1:
+            raise RuntimeError("steady workload data verification returned an invalid summary")
+        values = {key.lower(): value for key, value in summary[0].items()}
+        try:
+            data_after = {key: int(values[key]) for key in ("n", "payload_bytes", "versions")}
+        except (KeyError, TypeError, ValueError) as error:
+            raise RuntimeError("steady workload data verification omitted fields") from error
+        if (data_after["n"] != rows or data_after["payload_bytes"] != payload_bytes
+                or data_after["versions"] != workload_result["writes"]):
+            raise RuntimeError("steady workload did not preserve the frozen data set")
+        result = {"at": utc(), "density_membership_sha256": before["membership_sha256"],
+                  "samples": samples, "sample_interval_seconds": interval,
+                  "sampled_file_peaks": peaks, "workload": workload_result,
+                  "data_before": data_before, "data_after": data_after,
+                  "peak_scope": "sampled upper observations only; continuous peaks require external telemetry"}
+        self.save("steady.json", result)
+        self.record("steady-workload-complete", operations=workload_result["operations"],
+                    throughput_ops_per_second=workload_result["throughput_ops_per_second"],
+                    reads=workload_result["reads"], writes=workload_result["writes"],
+                    samples=samples)
         return result
 
     def region(self, region_id):
@@ -1572,7 +1771,7 @@ echo resumed'''
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("preflight", "create", "adopt", "discover", "placement", "smoke", "prepare-density", "recover-log", "recover-snapshot", "restart", "split-merge", "gc", "census", "observe", "node-fault", "collect", "cleanup"))
+    parser.add_argument("command", choices=("preflight", "create", "adopt", "discover", "placement", "smoke", "prepare-density", "recover-log", "recover-snapshot", "restart", "split-merge", "gc", "census", "observe", "steady", "node-fault", "collect", "cleanup"))
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--published-pr")
     parser.add_argument("--pd-down", action="store_true")
@@ -1583,6 +1782,8 @@ def main():
     parser.add_argument("--target-regions", type=int)
     parser.add_argument("--rows", type=int, default=16384)
     parser.add_argument("--value-bytes", type=int, default=1024)
+    parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument("--write-percent", type=int, default=10)
     parser.add_argument("--replace-full", action="store_true", help="with live PD, keep the Full fault until every affected Region proves an on-group replacement")
     args = parser.parse_args()
     experiment = Experiment(args.directory)
@@ -1608,6 +1809,10 @@ def main():
         if args.target_regions is None:
             parser.error("prepare-density requires --target-regions")
         experiment.prepare_density(args.target_regions, args.rows, args.value_bytes)
+        return
+    if args.command == "steady":
+        experiment.verify_owner()
+        experiment.steady(args.seconds, args.interval, args.concurrency, args.write_percent)
         return
     if args.command != "cleanup":
         experiment.verify_owner()
