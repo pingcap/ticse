@@ -1280,7 +1280,10 @@ impl Applier {
                 }
             }
             CustomRaftLogType::ResolveLock => {
-                cl.iterate_resolve_lock_entries(|entry| match entry {
+                // TiDB/API v2 ResolveLock batches never span keyspaces, even if
+                // the region bounds alone cannot identify their keyspace.
+                let region = self.region.clone();
+                cl.iterate_resolve_lock_entries_in_region(&region, |entry| match entry {
                     ResolveLockLogEntry::Commit { key, commit_ts } => {
                         if encryption_pause.is_none() {
                             encryption_pause = self
@@ -1305,6 +1308,9 @@ impl Applier {
                         }
                     }
                 })
+                .unwrap_or_else(|err| {
+                    panic!("{} at raft index {}: {}", self.tag(), log_index, err)
+                });
             }
             CustomRaftLogType::SwitchMemTable => {
                 let switch_mem_table_size = cl.get_switch_mem_table();
@@ -4787,6 +4793,254 @@ mod tests {
             snap.get(LOCK_CF, &double_prefixed_key, 0).get_value(),
             lock.as_slice()
         );
+    }
+
+    #[test]
+    fn test_resolve_lock_duplicate_payload_apply_and_recovery_preserve_data() {
+        use crate::store::{
+            RecoverHandler, load_engine_meta, load_raft_truncated_state,
+            rlog::{
+                CustomBuilder, CustomRaftLog,
+                resolve_lock::tests::{index_key, region as test_region, row_key},
+            },
+            tests::new_test_engines_with_region,
+        };
+
+        for bounded_region in [false, true] {
+            for groups in [1, 26, 83, 141, 198, 255] {
+                for recover in [false, true] {
+                    let region = if bounded_region {
+                        test_region(1)
+                    } else {
+                        crate::store::initial_region(1, 1, 1)
+                    };
+                    let (engines, _tmp_dir) = new_test_engines_with_region(&region);
+                    let engine = &engines.kv;
+                    let rollback_key = index_key(1, groups, 1);
+                    let retained_lock_key = index_key(1, groups, 2);
+                    let missing_lock_key = index_key(1, groups, 3);
+                    let delete_only = index_key(1, 1, 7);
+                    let commit_keys = [row_key(4), index_key(1, 1, 5), index_key(1, 1, 6)];
+                    let committed_keys = commit_keys.each_ref().map(Vec::as_slice);
+                    let mut wb = WriteBatch::default();
+                    wb.reset(1);
+                    wb.set_sequence(5);
+                    wb.set_property(TERM_KEY, &5_u64.to_le_bytes());
+                    // Existing committed versions must survive, including on rolled-back keys.
+                    for key in committed_keys.iter().copied().chain([
+                        rollback_key.as_slice(),
+                        retained_lock_key.as_slice(),
+                        missing_lock_key.as_slice(),
+                        delete_only.as_slice(),
+                    ]) {
+                        wb.put(
+                            WRITE_CF,
+                            key,
+                            b"old-value",
+                            0,
+                            &UserMeta::new(1, 2).to_array(),
+                            2,
+                        );
+                        if key == missing_lock_key {
+                            continue;
+                        }
+                        let start_ts = if key == retained_lock_key { 200 } else { 100 };
+                        let lock_type = if key == delete_only {
+                            LockType::Pessimistic
+                        } else {
+                            LockType::Put
+                        };
+                        let lock = txn_types::Lock::new(
+                            lock_type,
+                            key.to_vec(),
+                            start_ts.into(),
+                            3000,
+                            Some(b"new-value".to_vec()),
+                            0.into(),
+                            1,
+                            0.into(),
+                        );
+                        wb.put(LOCK_CF, key, &lock.to_bytes(), 0, &[], 0);
+                    }
+                    engine.write(&mut wb, &[]);
+
+                    let mut builder = CustomBuilder::new();
+                    builder.set_type(CustomRaftLogType::ResolveLock);
+                    builder.append_type(CustomRaftLogType::Rollback);
+                    builder.append_rollback(&rollback_key, 100, true);
+                    builder.append_rollback(&rollback_key, 100, false);
+                    builder.append_rollback(&rollback_key, 100, false);
+                    builder.append_type(CustomRaftLogType::Commit);
+                    builder.append_commit(committed_keys[0], 110);
+                    builder.append_type(CustomRaftLogType::Rollback);
+                    builder.append_rollback(&retained_lock_key, 100, false);
+                    builder.append_rollback(&retained_lock_key, 100, false);
+                    builder.append_type(CustomRaftLogType::Commit);
+                    builder.append_commit(committed_keys[1], 110);
+                    builder.append_type(CustomRaftLogType::Rollback);
+                    builder.append_rollback(&delete_only, 0, true);
+                    builder.append_type(CustomRaftLogType::Rollback);
+                    builder.append_rollback(&missing_lock_key, 100, false);
+                    for _ in 0..7 {
+                        builder.append_rollback(&missing_lock_key, 100, false);
+                    }
+                    let damaged = builder.build();
+                    let mut builder = CustomBuilder::new();
+                    builder.set_type(CustomRaftLogType::Commit);
+                    builder.append_commit(committed_keys[2], 110);
+
+                    // Persist the original malformed bytes and a following entry. Recovery
+                    // must replay them at their original indexes, without truncation.
+                    let mut entries = vec![];
+                    let mut raft_wb = rfengine::WriteBatch::new();
+                    for (index, custom) in [(6, damaged), (7, builder.build())] {
+                        let mut req = RaftCmdRequest::default();
+                        req.mut_header().set_region_id(1);
+                        req.mut_header()
+                            .set_region_epoch(region.get_region_epoch().clone());
+                        req.set_custom_request(custom);
+                        let mut entry = Entry::default();
+                        entry.set_index(index);
+                        entry.set_term(5);
+                        entry.set_data(req.write_to_bytes().unwrap().into());
+                        raft_wb.append_raft_log(1, 1, 0, &entry);
+                        entries.push(entry);
+                    }
+                    let raft_state = crate::store::RaftState {
+                        term: 5,
+                        vote: 0,
+                        commit: 7,
+                        last_index: 7,
+                        last_preprocessed_index: 7,
+                    };
+                    raft_wb.set_state(1, 1, 0, &rfengine::raft_state_key(1), &raft_state.marshal());
+                    engines.raft.write(raft_wb).unwrap();
+                    let truncated = load_raft_truncated_state(&engines.raft, 1)
+                        .map(|state| (state.get_index(), state.get_term()));
+                    let shard = engine.get_shard(1).unwrap();
+                    let mut ctx = ApplyContext::new(engine.clone(), None, None, None);
+                    if recover {
+                        let meta = load_engine_meta(&engines.raft, 1, 1).unwrap();
+                        RecoverHandler::new(engines.raft.clone())
+                            .recover_with_apply_ctx(&mut ctx, &shard, &meta, false)
+                            .unwrap();
+                    } else {
+                        let mut applier = Applier::new_for_test();
+                        applier.region = region;
+                        for entry in &entries {
+                            let mut req = RaftCmdRequest::default();
+                            req.merge_from_bytes(entry.get_data()).unwrap();
+                            let log =
+                                CustomRaftLog::new_from_data(req.get_custom_request().get_data());
+                            ctx.exec_log_index = entry.index;
+                            ctx.exec_log_term = entry.term;
+                            applier
+                                .exec_custom_log(&mut ctx, TraceContext::default(), &log, None)
+                                .unwrap();
+                        }
+                    }
+                    assert_eq!(shard.get_write_sequence(), 7);
+                    assert_eq!(shard.get_property(TERM_KEY).unwrap().get_u64_le(), 5);
+                    let mut persisted = vec![];
+                    engines
+                        .raft
+                        .fetch_raft_entries_to(1, 6, 8, None, &mut persisted, None)
+                        .unwrap();
+                    assert_eq!(persisted, entries);
+                    let current_truncated = load_raft_truncated_state(&engines.raft, 1)
+                        .map(|state| (state.get_index(), state.get_term()));
+                    assert_eq!(current_truncated, truncated);
+
+                    let snap = shard.new_snap_access();
+                    for key in committed_keys {
+                        let item = snap.get(WRITE_CF, key, u64::MAX);
+                        assert_eq!(item.get_value(), b"new-value");
+                        let meta = UserMeta::from_slice(item.user_meta());
+                        assert_eq!((meta.start_ts, meta.commit_ts), (100, 110));
+                        assert_eq!(snap.get(WRITE_CF, key, 2).get_value(), b"old-value");
+                        assert!(snap.get(LOCK_CF, key, 0).is_value_empty());
+                    }
+                    for key in [&rollback_key, &retained_lock_key, &missing_lock_key] {
+                        assert_eq!(snap.get(WRITE_CF, key, u64::MAX).get_value(), b"old-value");
+                        let extra_key = encode_extra_txn_status_key(key, 100);
+                        let item = snap.get(EXTRA_CF, extra_key.chunk(), 100);
+                        assert_eq!(item.get_value(), &[0]);
+                        let meta = UserMeta::from_slice(item.user_meta());
+                        assert_eq!((meta.start_ts, meta.commit_ts), (100, 0));
+                    }
+                    assert!(snap.get(LOCK_CF, &rollback_key, 0).is_value_empty());
+                    assert!(snap.get(LOCK_CF, &delete_only, 0).is_value_empty());
+                    assert_eq!(
+                        snap.get(WRITE_CF, &delete_only, u64::MAX).get_value(),
+                        b"old-value"
+                    );
+                    assert!(snap.get(LOCK_CF, &missing_lock_key, 0).is_value_empty());
+                    let retained = snap.get(LOCK_CF, &retained_lock_key, 0);
+                    let lock = txn_types::parse_non_shared_lock(retained.get_value()).unwrap();
+                    assert_eq!(lock.ts, 200.into());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_resolve_lock_invalid_tail_leaves_locks_and_write_batch_untouched() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        use crate::store::rlog::{CustomBuilder, CustomRaftLog};
+
+        let (engines, _tmp_dir) = new_test_engines();
+        let key = b"locked-key";
+        let lock = txn_types::Lock::new(
+            LockType::Put,
+            key.to_vec(),
+            100.into(),
+            3000,
+            Some(b"new-value".to_vec()),
+            0.into(),
+            1,
+            0.into(),
+        )
+        .to_bytes();
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        wb.set_sequence(5);
+        wb.put(LOCK_CF, key, &lock, 0, &[], 0);
+        engines.kv.write(&mut wb, &[]);
+        for first in [CustomRaftLogType::Rollback, CustomRaftLogType::Commit] {
+            let mut builder = CustomBuilder::new();
+            builder.set_type(CustomRaftLogType::ResolveLock);
+            builder.append_type(first);
+            if first == CustomRaftLogType::Rollback {
+                builder.append_rollback(key, 100, true);
+            } else {
+                builder.append_commit(key, 110);
+            }
+            builder.append_type(CustomRaftLogType::Rollback); // truncated second record
+            let request = builder.build();
+            let log = CustomRaftLog::new_from_data(request.get_data());
+            let mut applier = Applier::new_for_test();
+            applier.lock_cache.insert(key.to_vec(), lock.clone());
+            let mut ctx = ApplyContext::new(engines.kv.clone(), None, None, None);
+            ctx.exec_log_index = 6;
+            ctx.exec_log_term = 5;
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| {
+                    applier
+                        .exec_custom_log(&mut ctx, TraceContext::default(), &log, None)
+                        .unwrap();
+                }))
+                .is_err()
+            );
+            assert_eq!(applier.lock_cache.get(key.as_slice()), Some(&lock));
+            // Verify that not even an unflushed write was staged by a callback.
+            assert!(wb_to_requests(&ctx.wb.borrow(), 0).is_empty());
+            let shard = engines.kv.get_shard(1).unwrap();
+            assert_eq!(shard.get_write_sequence(), 5);
+            let snap = shard.new_snap_access();
+            assert_eq!(snap.get(LOCK_CF, key, 0).get_value(), lock);
+            assert!(snap.get(WRITE_CF, key, u64::MAX).is_value_empty());
+        }
     }
 
     #[test]

@@ -659,6 +659,32 @@ from being emitted before every apply node understands them.
 Type ids are append only once assigned. In particular, type id `11` is
 reserved because older builds used it for `TYPE_TRIGGER_MAJOR_COMPACTION`.
 
+ResolveLock replay validates the entire entry before invoking any apply callback.
+The checked parser is shared by validation and replay. It tolerates the legacy
+builder's consecutive untagged rollback payloads only for identical keys and
+nonzero timestamps, with no lock deletion on duplicates; each skip is exactly
+`key_len + 11` bytes. It retains the first deletion flag and all tagged records.
+
+For length bytes that collide with supported sub-entry types, recovery uses the
+TiDB/API v2 caller contract that each batch belongs to one keyspace. Prefer a
+single-keyspace region range; when the range is broader, obtain the prefix from
+the first intact tagged key, before repairing any bytes. The legacy builder
+never omits that first tag. This contract is external; it cannot be inferred
+merely because a repaired entry parses. Generic byte iterators retain their
+refusal to guess without that contract.
+
+The rollback key must start with `[x,a,b,c,t/m]`, and every decoded key must have
+the same keyspace prefix. A tagged interpretation of a missing-tag duplicate
+shifts the key to `[a,b,c,t/m,...]`, which cannot have the original prefix for
+any keyspace id. Inconsistent keys and incomplete entries fail before any apply
+callback. Region bounds are a source of the prefix, not a required batch shape.
+
+This compatibility path changes neither stored Raft bytes nor indexes. It does
+not repair truncation, non-equivalent payloads, or shared-lock records. Exact
+record-boundary truncation requires the outer log framing/integrity checks.
+See [the checked decoder](src/store/rlog/resolve_lock.rs) and its
+[coverage tests](src/store/rlog/resolve_lock_tests.rs).
+
 `CustomRaftLogType` highlights.
 - Prewrite and PessimisticLock write to `LOCK_CF`.
 - Commit writes to `WRITE_CF` and removes locks.
