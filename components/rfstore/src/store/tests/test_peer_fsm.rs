@@ -3464,7 +3464,6 @@ fn test_on_ingest_files(
     }
 
     let mut cs = kvenginepb::ChangeSet::default();
-    cs.set_restore_version(1);
     cs.shard_ver = fsm.peer.region().get_region_epoch().version;
     if shard_version_mismatch {
         cs.shard_ver += 1;
@@ -3590,6 +3589,7 @@ fn test_on_restore_shard(
     }
 
     let mut cs = kvenginepb::ChangeSet::default();
+    cs.set_restore_version(1);
     cs.shard_ver = fsm.peer.region().get_region_epoch().version;
     if epoch_mismatch {
         cs.shard_ver += 1;
