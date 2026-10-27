@@ -16,7 +16,6 @@ use health_controller::HealthController;
 use kvproto::pdpb::RegionHeartbeatResponse;
 use pd_client::{Error, PdClient, PdFuture};
 use raftstore::store::SplitConfigManager;
-use resource_control::TransferLeaderLimiter;
 use resource_metering::CollectorRegHandle;
 use security::GetSecurityManager;
 use tempfile::TempDir;
@@ -78,7 +77,6 @@ impl TestPdRunnerSuite {
             background_worker.remote(),
             engine.kv.clone(),
             CpuUtilCollector::new("test-pd-".into()),
-            TransferLeaderLimiter::new(resource_control::Config::default()),
             rf_store_cfg.skip_storage_size_metrics_threshold.0,
             false,
             HealthController::new(),

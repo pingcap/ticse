@@ -4,7 +4,7 @@ use std::{
     ops::{Add, Deref, Sub},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicI64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -719,286 +719,187 @@ impl KeyspaceReadLimiter {
     }
 }
 
-#[derive(Clone)]
-pub struct TransferLeaderLimiter {
-    pub(crate) core: Arc<TransferLeaderLimiterCore>,
-}
+// Tolerate short request batches without accumulating a minute-sized burst.
+const LEADER_TRANSFER_BURST_WINDOW: Duration = Duration::from_secs(2);
+const LEADER_TRANSFER_MAX_RATE_INCREMENT: f64 = 30.0;
+const LEADER_TRANSFER_GROWTH_INTERVAL: Duration = Duration::from_secs(30);
+const LEADER_TRANSFER_DECREASE_INTERVAL: Duration = Duration::from_secs(10);
+const LEADER_TRANSFER_DEMAND_TIMEOUT: Duration = Duration::from_secs(10);
+const LEADER_TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-pub struct TransferLeaderLimiterCore {
-    pub(crate) enabled: AtomicBool,
-    rate_limiter: UniformLimiter,
-    last_time: AtomicTime,
-    stats_interval: AtomicDuration,
-    last_rate: AtomicU64,
-}
-
-const TARGET_TRANSFER_LEADER_MIN_RATE: u64 = 1;
-const TARGET_TRANSFER_LEADER_RAMP_INTERVAL: Duration = Duration::from_secs(1);
-
-#[derive(Debug)]
-struct TargetTransferLeaderRate {
-    rate: u64,
-    last_change: Option<Instant>,
-}
-
-impl TargetTransferLeaderRate {
-    fn new() -> Self {
-        Self {
-            rate: TARGET_TRANSFER_LEADER_MIN_RATE,
-            last_change: None,
-        }
-    }
-
-    fn adjust(&mut self, pressured: bool, max_rate: u64, now: Instant) -> bool {
-        let max_rate = max_rate.max(TARGET_TRANSFER_LEADER_MIN_RATE);
-        let next_rate = if pressured {
-            self.rate
-                .saturating_div(2)
-                .max(TARGET_TRANSFER_LEADER_MIN_RATE)
-        } else if self.rate < max_rate {
-            self.last_change
-                .filter(|last_change| {
-                    now.duration_since(*last_change) >= TARGET_TRANSFER_LEADER_RAMP_INTERVAL
-                })
-                .map(|_| self.rate.saturating_add(1).min(max_rate))
-                .unwrap_or(self.rate)
-        } else {
-            self.rate
-        };
-        let changed = next_rate != self.rate;
-        if changed {
-            self.rate = next_rate;
-            self.last_change = Some(now);
-        } else if pressured || self.last_change.is_none() {
-            // A pressure observation starts a fresh pressure-free interval,
-            // including when the rate is already at the minimum. The first
-            // request also starts the interval, so idle time cannot ramp the
-            // rate before any transfer request arrives.
-            self.last_change = Some(now);
-        }
-        changed
-    }
-}
-
-/// Store-local limiter for incoming leader transfers.
-///
-/// This limiter is deliberately independent from the PD heartbeat limiter.
-/// It starts at one transfer per second, halves its rate when the target Store
-/// is pressured, and ramps up by one transfer per second after each full
-/// pressure-free interval that has an admission request. Since the state is
-/// advanced only by `allow`, idle Stores do not accumulate transfer credits.
+/// Store-wide incoming-leader budget. Pressure sampling adjusts the rate;
+/// requests only replenish and consume a small token bucket. With active
+/// demand, healthy periods grow the rate with a bounded, adaptive increment.
+/// Pressure reduces both the rate and the next increment; the rate retains a
+/// one-per-minute probe floor.
 #[derive(Clone)]
 pub struct TargetTransferLeaderLimiter {
-    core: Arc<TargetTransferLeaderLimiterCore>,
+    state: Arc<Mutex<TargetTransferLeaderState>>,
 }
 
-struct TargetTransferLeaderLimiterCore {
-    rate_limiter: UniformLimiter,
-    max_rate: AtomicU64,
-    rate: Mutex<TargetTransferLeaderRate>,
+struct TargetTransferLeaderState {
+    enabled: bool,
+    initial_rate: f64,
+    rate_per_minute: f64,
+    max_rate_per_minute: f64,
+    increase_step: f64,
+    tokens: f64,
+    last_refill: Instant,
+    last_request: Option<Instant>,
+    last_sample: Instant,
+    sample_interval: Duration,
+    healthy_time: Duration,
+    pressure_time: Duration,
+}
+
+impl TargetTransferLeaderState {
+    fn refill(&mut self, now: Instant) {
+        // One extra allowance preserves fractional refill across batched retries.
+        let capacity =
+            (self.rate_per_minute * LEADER_TRANSFER_BURST_WINDOW.as_secs_f64() / 60.0).ceil() + 1.0;
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        self.tokens = (self.tokens + elapsed * self.rate_per_minute / 60.0).min(capacity);
+        self.last_refill = now;
+    }
+
+    fn change_rate(&mut self, rate: f64, now: Instant) {
+        self.refill(now);
+        if rate < self.rate_per_minute {
+            self.tokens = 0.0;
+        }
+        self.rate_per_minute = rate;
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        if self
+            .last_request
+            .is_none_or(|last| now.duration_since(last) >= LEADER_TRANSFER_IDLE_TIMEOUT)
+        {
+            self.rate_per_minute = self.rate_per_minute.min(self.initial_rate);
+            self.tokens = 1.0;
+            self.last_refill = now;
+            self.healthy_time = Duration::ZERO;
+            self.pressure_time = Duration::ZERO;
+        }
+        self.last_request = Some(now);
+        self.refill(now);
+        if self.tokens < 1.0 {
+            return false;
+        }
+        self.tokens -= 1.0;
+        true
+    }
+
+    fn observe_pressure(&mut self, pressure: Option<bool>, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.last_sample);
+        self.last_sample = now;
+        let active = self
+            .last_request
+            .is_some_and(|last| now.duration_since(last) <= LEADER_TRANSFER_DEMAND_TIMEOUT);
+        if !self.enabled
+            || !active
+            || pressure.is_none()
+            || elapsed > self.sample_interval.saturating_mul(2)
+        {
+            self.healthy_time = Duration::ZERO;
+            self.pressure_time = Duration::ZERO;
+            return;
+        }
+        if pressure.unwrap() {
+            self.pressure_time += elapsed;
+            self.healthy_time = self.healthy_time.saturating_sub(elapsed);
+        } else {
+            self.healthy_time += elapsed;
+            self.pressure_time = self.pressure_time.saturating_sub(elapsed);
+        }
+        if self.pressure_time >= LEADER_TRANSFER_DECREASE_INTERVAL {
+            let rate = (self.rate_per_minute / 2.0).max(1.0);
+            self.increase_step = (self.increase_step / 2.0).max(1.0).min(rate);
+            self.change_rate(rate, now);
+            self.healthy_time = Duration::ZERO;
+            self.pressure_time = Duration::ZERO;
+        } else if self.pressure_time.is_zero()
+            && self.healthy_time >= LEADER_TRANSFER_GROWTH_INTERVAL
+        {
+            self.change_rate(
+                (self.rate_per_minute + self.increase_step).min(self.max_rate_per_minute),
+                now,
+            );
+            self.increase_step =
+                (self.increase_step * 1.25).min(LEADER_TRANSFER_MAX_RATE_INCREMENT);
+            self.healthy_time = Duration::ZERO;
+        }
+    }
 }
 
 impl TargetTransferLeaderLimiter {
-    /// Creates a target-side limiter with the configured maximum as its
-    /// slow-start ceiling.
+    /// Starts with one probe and a conservative six-per-minute rate.
     pub fn new(config: Config) -> Self {
-        let max_rate = config.max_transfer_leader_per_second.max(1);
-        let rate = TargetTransferLeaderRate::new();
-        let rate_limiter = UniformLimiter::new(rate.rate);
+        let initial_rate = 6.0_f64.min(config.max_incoming_leaders_per_minute.max(1) as f64);
         Self {
-            core: Arc::new(TargetTransferLeaderLimiterCore {
-                rate_limiter,
-                max_rate: AtomicU64::new(max_rate),
-                rate: Mutex::new(rate),
-            }),
+            state: Arc::new(Mutex::new(TargetTransferLeaderState {
+                enabled: config.get_transfer_leader_enabled(),
+                initial_rate,
+                rate_per_minute: initial_rate,
+                max_rate_per_minute: config.max_incoming_leaders_per_minute.max(1) as f64,
+                increase_step: LEADER_TRANSFER_MAX_RATE_INCREMENT,
+                tokens: 1.0,
+                last_refill: Instant::now(),
+                last_request: None,
+                last_sample: Instant::now(),
+                sample_interval: config.stats_interval.0,
+                healthy_time: Duration::ZERO,
+                pressure_time: Duration::ZERO,
+            })),
         }
     }
 
-    /// Returns whether this transfer attempt is admitted.
-    pub fn allow(&self, pressured: bool) -> bool {
-        let now = Instant::now();
-        let mut rate = self.core.rate.lock().unwrap();
-        if rate.adjust(pressured, self.core.max_rate.load(Relaxed), now) {
-            self.core.rate_limiter.set_speed_limit(rate.rate);
-        }
-        drop(rate);
-        self.core.rate_limiter.allow(1)
-    }
-
-    /// Updates the configured ceiling without resetting slow-start progress.
-    pub fn update_limit(&self, max_rate: u64) {
-        let max_rate = max_rate.max(TARGET_TRANSFER_LEADER_MIN_RATE);
-        self.core.max_rate.store(max_rate, Relaxed);
-        let mut rate = self.core.rate.lock().unwrap();
-        if rate.rate > max_rate {
-            rate.rate = max_rate;
-            rate.last_change = Some(Instant::now());
-            self.core.rate_limiter.set_speed_limit(rate.rate);
-        }
-    }
-
-    /// Returns the current target-side transfer rate.
-    pub fn rate(&self) -> u64 {
-        self.core.rate.lock().unwrap().rate
-    }
-}
-
-impl Deref for TransferLeaderLimiter {
-    type Target = TransferLeaderLimiterCore;
-
-    fn deref(&self) -> &Self::Target {
-        &self.core
-    }
-}
-
-impl TransferLeaderLimiterCore {
-    pub fn new(config: Config) -> Self {
-        let rate_limiter = UniformLimiter::new(config.max_transfer_leader_per_second);
-        Self {
-            enabled: AtomicBool::from(config.get_transfer_leader_enabled()),
-            last_time: AtomicTime::new(Instant::now(), TimeUnit::Millisecond),
-            stats_interval: AtomicDuration::new(
-                config.limiter_stats_interval.0,
-                TimeUnit::Millisecond,
-            ),
-            rate_limiter,
-            last_rate: AtomicU64::default(),
-        }
-    }
-}
-
-impl TransferLeaderLimiter {
-    pub fn new(config: Config) -> Self {
-        Self {
-            core: Arc::new(TransferLeaderLimiterCore::new(config)),
-        }
-    }
-
-    pub(crate) fn update_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Relaxed);
-    }
-
-    pub(crate) fn get_enabled(&self) -> bool {
-        self.enabled.load(Relaxed)
-    }
-
-    pub(crate) fn update_stats_interval(&self, stats_interval: Duration) {
-        self.stats_interval.store(stats_interval);
-    }
-
-    pub(crate) fn update_limit(&self, speed_limit: u64) {
-        self.rate_limiter.set_speed_limit(speed_limit);
-        self.update_statistics();
-    }
-
+    /// Consumes an incoming-transfer allowance shared by all Region workers.
     pub fn allow(&self) -> bool {
-        if !self.get_enabled() {
-            return true;
-        }
-        let allow = self.rate_limiter.allow(1);
-
-        self.update_statistics(); // TODO: Remove this line after implementing dynamic speed adjustment.
-        allow
+        self.state.lock().unwrap().allow(Instant::now())
     }
 
-    fn update_statistics(&self) {
-        let last_time = self.last_time.load();
-        let dur = last_time.elapsed();
-        if dur < self.stats_interval.load() {
+    /// Samples Store pressure on the resource controller's periodic tick.
+    pub fn observe_pressure(&self, pressure: Option<bool>) {
+        self.state
+            .lock()
+            .unwrap()
+            .observe_pressure(pressure, Instant::now());
+    }
+
+    /// Applies online settings without granting extra transfer allowances.
+    pub fn update_config(&self, config: &Config) {
+        let mut state = self.state.lock().unwrap();
+        let max_rate = config.max_incoming_leaders_per_minute.max(1) as f64;
+        let enabled = config.get_transfer_leader_enabled();
+        if state.max_rate_per_minute == max_rate
+            && state.enabled == enabled
+            && state.sample_interval == config.stats_interval.0
+        {
             return;
         }
-        self.last_time.store(Instant::now());
-        let transfer_leader = self.rate_limiter.total_bytes_consumed() as f64;
-        self.rate_limiter.reset_statistics();
-        let rate = transfer_leader / dur.as_secs_f64();
-        info!("resource control update_statistics dur {:?}", dur;
-            "transfer_leader" => transfer_leader,
-            "rate" => rate,
-        );
-        self.last_rate.store(rate as u64, Relaxed)
-    }
-
-    pub fn rate(&self) -> u64 {
-        self.last_rate.load(Relaxed)
-    }
-}
-
-/// Lock-free, non-blocking, uniform rate limiter.
-/// Ensures smooth execution by rejecting requests if they arrive too early.
-///
-/// - rate_bytes_per_sec: throughput in bytes/sec
-pub struct UniformLimiter {
-    rate_bytes_per_sec: AtomicU64,
-    allowed_time: AtomicTime,
-    total_bytes_consumed: AtomicU64,
-}
-
-impl UniformLimiter {
-    pub fn new(rate_bytes_per_sec: u64) -> Self {
-        assert!(rate_bytes_per_sec > 0);
-        let base = Instant::now();
-        Self {
-            rate_bytes_per_sec: AtomicU64::new(rate_bytes_per_sec),
-            allowed_time: AtomicTime::new(base, TimeUnit::Nanosecond),
-            total_bytes_consumed: AtomicU64::default(),
-        }
-    }
-
-    fn bytes_to_dur(rate_bytes_per_sec: u64, bytes: u64) -> Duration {
-        let secs: f64 = if rate_bytes_per_sec == 0 || bytes == 0 {
-            0.0
-        } else {
-            bytes as f64 / rate_bytes_per_sec as f64
-        };
-        Duration::from_secs_f64(secs)
-    }
-
-    /// Dynamically changes the speed limit. The new limit applies to all clones
-    /// of this instance.
-    pub fn set_speed_limit(&self, speed_limit: u64) {
-        debug_assert!(speed_limit > 0, "speed limit must be positive");
-        self.rate_bytes_per_sec.store(speed_limit, Relaxed);
-    }
-
-    /// Non-blocking check. Returns true if request can proceed immediately,
-    /// false if it arrives too early (would break uniform pacing).
-    pub fn allow(&self, bytes: u64) -> bool {
-        if bytes == 0 {
-            return true;
-        }
-        self.total_bytes_consumed
-            .fetch_add(bytes, Ordering::Relaxed);
         let now = Instant::now();
-        let duration = UniformLimiter::bytes_to_dur(self.rate_bytes_per_sec.load(Relaxed), bytes);
-        let mut allowed = self.allowed_time.load();
-        loop {
-            if now < allowed {
-                // Too early, must reject to maintain smoothness
-                return false;
-            }
-            let scheduled_end = allowed.add(duration).max(now.sub(duration));
-            match self.allowed_time.compare_exchange(allowed, scheduled_end) {
-                Some(current) => {
-                    allowed = current;
-                }
-                None => {
-                    return true;
-                }
-            }
+        state.max_rate_per_minute = max_rate;
+        let rate = state.rate_per_minute.min(max_rate);
+        if rate < state.rate_per_minute {
+            state.increase_step = state.increase_step.min(rate);
         }
-    }
-
-    /// Obtains the total number of bytes consumed by this limiter so far.
-    ///
-    /// If more than `usize::MAX` bytes have been consumed, the count will wrap
-    /// around.
-    pub fn total_bytes_consumed(&self) -> usize {
-        self.total_bytes_consumed.load(Ordering::Relaxed) as usize
-    }
-
-    /// Resets the total number of bytes consumed to 0.
-    pub fn reset_statistics(&self) {
-        self.total_bytes_consumed.store(0, Ordering::Relaxed);
+        state.change_rate(rate, now);
+        if enabled != state.enabled {
+            state.rate_per_minute = state.initial_rate;
+            state.increase_step = LEADER_TRANSFER_MAX_RATE_INCREMENT;
+            state.tokens = if enabled { 1.0 } else { 0.0 };
+            state.last_request = enabled.then_some(now);
+        }
+        state.enabled = enabled;
+        state.sample_interval = config.stats_interval.0;
+        state.healthy_time = Duration::ZERO;
+        state.pressure_time = Duration::ZERO;
     }
 }
 
@@ -1006,102 +907,117 @@ impl UniformLimiter {
 mod tests {
     use std::{
         sync::{Arc, Barrier},
-        thread::{self, sleep},
+        thread,
         time::Instant,
     };
 
     use super::*;
 
-    #[test]
-    fn test_uniform_limiter() {
-        let limiter = UniformLimiter::new(1000); // ~1000 bytes/sec
-
-        // First request should pass.
-        assert!(limiter.allow(100));
-
-        // Immediate second request likely rejected (too soon).
-        assert!(!limiter.allow(100));
-
-        // After enough time passes, allow again.
-        sleep(Duration::from_millis(100));
-        assert!(limiter.allow(100));
-
-        sleep(Duration::from_millis(100));
-        assert!(limiter.allow(200));
-
-        // Request rejected due to insufficient wait time.
-        sleep(Duration::from_millis(100));
-        assert!(!limiter.allow(100));
-
-        // After enough time passes, allow again.
-        sleep(Duration::from_millis(100));
-        assert!(limiter.allow(100));
-
-        assert!(!limiter.allow(100));
-        sleep(Duration::from_millis(100));
-
-        for i in 10..30 {
-            assert!(limiter.allow(i));
-            sleep(Duration::from_millis(i));
+    fn incoming_config() -> Config {
+        Config {
+            enabled: true,
+            transfer_leader_enabled: true,
+            ..Config::default()
         }
     }
 
     #[test]
-    fn test_target_transfer_leader_rate_slow_start_and_pressure_backoff() {
+    fn test_target_transfer_leader_budget_and_pressure_recovery() {
+        let limiter = TargetTransferLeaderLimiter::new(incoming_config());
+        let mut state = limiter.state.lock().unwrap();
         let base = Instant::now();
-        let mut idle_rate = TargetTransferLeaderRate::new();
-        assert!(!idle_rate.adjust(false, 8, base + Duration::from_secs(10)));
-        assert_eq!(idle_rate.rate, 1);
-        assert!(idle_rate.adjust(false, 8, base + Duration::from_secs(11)));
-        assert_eq!(idle_rate.rate, 2);
-
-        let mut rate = TargetTransferLeaderRate {
-            rate: 8,
-            last_change: Some(base),
-        };
-
-        assert!(rate.adjust(true, 1, base + Duration::from_millis(1)));
-        assert_eq!(rate.rate, 4);
-        assert!(!rate.adjust(false, 4, base + Duration::from_millis(900)));
-        assert_eq!(rate.rate, 4);
-        assert!(!rate.adjust(false, 4, base + Duration::from_millis(1001)));
-        assert_eq!(rate.rate, 4);
-        // The rate ramps only after a full pressure-free interval and never
-        // exceeds the online-configured ceiling.
-        assert!(rate.adjust(false, 8, base + Duration::from_millis(2001)));
-        assert_eq!(rate.rate, 5);
-        assert!(!rate.adjust(false, 5, base + Duration::from_millis(3001)));
-        assert_eq!(rate.rate, 5);
+        state.rate_per_minute = 30.0;
+        state.initial_rate = 30.0;
+        state.last_sample = base;
+        assert!(state.allow(base));
+        assert!(!state.allow(base));
+        // A short retry batch can consume both accumulated allowances.
+        let batch = base + Duration::from_secs(4);
+        assert!(state.allow(batch));
+        assert!(state.allow(batch));
+        assert!(!state.allow(batch));
+        state.last_sample = batch;
+        for second in 5..=14 {
+            state.observe_pressure(Some(true), base + Duration::from_secs(second));
+        }
+        assert_eq!(state.rate_per_minute, 15.0);
+        assert_eq!(state.increase_step, 15.0);
+        // A missing sample clears both accumulators without changing the rate.
+        state.observe_pressure(None, base + Duration::from_secs(15));
+        assert_eq!(state.rate_per_minute, 15.0);
+        state.last_request = Some(base + Duration::from_secs(15));
+        for second in 16..46 {
+            let now = base + Duration::from_secs(second);
+            state.observe_pressure(Some(false), now);
+            state.allow(now);
+        }
+        assert_eq!(state.rate_per_minute, 30.0);
+        // Short pressure subtracts healthy time but does not immediately halve.
+        for second in 46..=50 {
+            state.observe_pressure(Some(true), base + Duration::from_secs(second));
+        }
+        assert_eq!(state.rate_per_minute, 30.0);
+        for second in 51..=55 {
+            state.observe_pressure(Some(true), base + Duration::from_secs(second));
+        }
+        assert_eq!(state.rate_per_minute, 15.0);
     }
 
     #[test]
-    fn test_target_transfer_leader_limiter_is_bounded_under_concurrency() {
-        let limiter = TargetTransferLeaderLimiter::new(Config {
-            max_transfer_leader_per_second: 8,
-            ..Config::default()
-        });
-        let barrier = Arc::new(Barrier::new(8));
-        let handles: Vec<_> = (0..8)
-            .map(|_| {
-                let limiter = limiter.clone();
-                let barrier = barrier.clone();
-                thread::spawn(move || {
-                    barrier.wait();
-                    limiter.allow(false)
+    fn test_target_transfer_leader_concurrent_admission_and_update() {
+        let mut config = incoming_config();
+        let limiter = TargetTransferLeaderLimiter::new(config.clone());
+        {
+            let mut state = limiter.state.lock().unwrap();
+            state.rate_per_minute = 30.0;
+            state.initial_rate = 30.0;
+            state.tokens = 2.0;
+            state.last_request = Some(Instant::now());
+        }
+        let barrier = Arc::new(Barrier::new(9));
+        thread::scope(|scope| {
+            let updater = scope.spawn(|| {
+                barrier.wait();
+                for max_rate in [60, 30, 45, 30] {
+                    let mut config = config.clone();
+                    config.max_incoming_leaders_per_minute = max_rate;
+                    limiter.update_config(&config);
+                }
+            });
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        limiter.allow()
+                    })
                 })
-            })
-            .collect();
-        let allowed = handles
-            .into_iter()
-            .filter_map(|handle| handle.join().ok())
-            .filter(|allowed| *allowed)
-            .count();
-
-        assert_eq!(allowed, 1);
-        assert_eq!(limiter.rate(), 1);
-
-        limiter.update_limit(4);
-        assert_eq!(limiter.rate(), 1);
+                .collect();
+            let allowed = handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .filter(|allowed| *allowed)
+                .count();
+            assert_eq!(allowed, 2);
+            updater.join().unwrap();
+        });
+        let mut state = limiter.state.lock().unwrap();
+        assert!(state.tokens < 1.0);
+        assert_eq!(state.rate_per_minute, 30.0);
+        state.last_request = Some(Instant::now() - Duration::from_secs(120));
+        drop(state);
+        assert!(limiter.allow());
+        assert!(!limiter.allow());
+        config.max_incoming_leaders_per_minute = 1;
+        limiter.update_config(&config);
+        assert_eq!(limiter.state.lock().unwrap().rate_per_minute, 1.0);
+        assert!(!limiter.allow());
+        config.transfer_leader_enabled = false;
+        limiter.update_config(&config);
+        assert!(limiter.allow());
+        config.transfer_leader_enabled = true;
+        limiter.update_config(&config);
+        assert!(limiter.allow());
+        assert!(!limiter.allow());
     }
 
     #[test]

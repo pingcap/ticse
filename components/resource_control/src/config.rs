@@ -141,9 +141,12 @@ pub struct Config {
     /// Online maximum wait for the legacy scan limiter. Startup intentionally
     /// retains the historical [`crate::limiter::MAX_WAIT_TIME`] value.
     pub max_read_wait_time: ReadableDuration,
-    // transfer leader
+    /// Enables Store-wide incoming leader-transfer admission when resource
+    /// control is enabled.
     pub transfer_leader_enabled: bool,
-    pub max_transfer_leader_per_second: u64,
+    /// Target Store's incoming-transfer ceiling in operations per minute.
+    /// Online increases preserve slow-start progress; decreases clamp it.
+    pub max_incoming_leaders_per_minute: u64,
     /// Enables adaptive QPS/bytes limit calculation after `read_enabled`
     /// activates the legacy scan-limiter path.
     pub enable_qps_bytes_limiter: bool,
@@ -179,7 +182,7 @@ impl Default for Config {
             max_read_bytes_per_core_per_second: ReadableSize::mb(64),
             max_read_wait_time: ReadableDuration::millis(MAX_WAIT_TIME.as_millis() as u64),
             transfer_leader_enabled: false,
-            max_transfer_leader_per_second: 64,
+            max_incoming_leaders_per_minute: 64 * 60,
             enable_qps_bytes_limiter: true,
             cpu_throttle: CpuThrottleSettings::default(),
         }
@@ -260,8 +263,8 @@ impl Config {
         if self.max_read_bytes_per_core_per_second.0 == 0 {
             return Err("max-read-bytes-per-core-per-second cannot be 0".into());
         }
-        if self.max_transfer_leader_per_second == 0 {
-            return Err("max-transfer-leader-per-second cannot be 0".into());
+        if self.max_incoming_leaders_per_minute == 0 {
+            return Err("max-incoming-leaders-per-minute cannot be 0".into());
         }
         // CPU throttle validation
         if self.cpu_throttle.enabled {
@@ -523,6 +526,27 @@ mod tests {
 
     impl ResourcePublisher for NoopPublisher {
         fn publish(&self, _event: ResourceEvent) {}
+    }
+
+    #[test]
+    fn test_incoming_leader_rate_config() {
+        let mut config: Config = serde_json::from_value(serde_json::json!({
+            "max-incoming-leaders-per-minute": 10
+        }))
+        .unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.max_incoming_leaders_per_minute, 10);
+        assert_eq!(
+            Config::default()
+                .diff(&config)
+                .get("max_incoming_leaders_per_minute"),
+            Some(&ConfigValue::U64(10))
+        );
+        config.max_incoming_leaders_per_minute = 0;
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "max-incoming-leaders-per-minute cannot be 0"
+        );
     }
 
     #[test]

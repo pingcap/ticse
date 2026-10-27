@@ -175,6 +175,11 @@ impl EventHubData {
                 usages: usages.clone(),
             });
         }
+        if let Some(subscribers) = self.subscribers.get_mut(&ResourceType::TransferLeader) {
+            for subscriber in subscribers {
+                subscriber.on_event(&ResourceEvent::Tick);
+            }
+        }
     }
 }
 

@@ -9,8 +9,7 @@ use tikv_util::{info, sys::SysQuota, warn};
 
 use crate::{
     ACTIVE_KEYSPACE_READ_BYTES, Config, CpuThrottleConfig, CpuType, ReadLimiter, ResourceEvent,
-    ResourceType, Severity, SeverityThreshold, TargetTransferLeaderLimiter, TotalCpuMonitor,
-    TransferLeaderLimiter,
+    ResourceType, Severity, SeverityThreshold, TotalCpuMonitor,
     metrics::{CPU_USAGE_MONITOR_GLOBAL, CPU_USAGE_MONITOR_KEYSPACE, keyspace_label},
     usage::{KeyspaceInstantUsages, Usages},
 };
@@ -515,12 +514,47 @@ impl TotalCpuSubscriberData {
         let Usages::Global { usages } = usages else {
             return;
         };
-        let interval = usages.usages.duration().as_secs_f64();
-        if interval <= 0.0 {
+        let samples = &usages.usages.usages;
+        if samples.len() < 2 {
             self.monitor.clear();
             return;
         }
+        let Some(interval) = samples
+            .first()
+            .and_then(|first| {
+                samples
+                    .last()?
+                    .instant
+                    .checked_duration_since(first.instant)
+            })
+            .map(|duration| duration.as_secs_f64())
+        else {
+            self.monitor.clear();
+            return;
+        };
         let total_cpu_ratio = usages.cpu_time() / (self.cpu_cores * interval);
+        let recent = samples[samples.len() - 1].usage.cpu_time()
+            - samples[samples.len() - 2].usage.cpu_time();
+        let Some(recent_interval) = samples[samples.len() - 1]
+            .instant
+            .checked_duration_since(samples[samples.len() - 2].instant)
+            .map(|duration| duration.as_secs_f64())
+        else {
+            self.monitor.clear();
+            return;
+        };
+        if !total_cpu_ratio.is_finite()
+            || total_cpu_ratio < 0.0
+            || !recent.is_finite()
+            || recent < 0.0
+            || !recent_interval.is_finite()
+            || recent_interval <= 0.0
+        {
+            self.monitor.clear();
+            return;
+        }
+        self.monitor
+            .set_recent_ratio(recent / (self.cpu_cores * recent_interval));
         self.monitor.set_ratio(total_cpu_ratio);
     }
 }
@@ -546,137 +580,6 @@ impl ResourceSubscriber for TotalCpuSubscriber {
             ResourceEvent::UpdateConfig(config) => {
                 self.data.lock().unwrap().update_config(config);
             }
-            _ => {}
-        }
-    }
-}
-
-pub struct TransferLeaderSubscriberData {
-    pub(crate) config: Config,
-    pub(crate) max_transfer_leader: u64,
-    pub(crate) severity_threshold: SeverityThreshold,
-    #[allow(dead_code)]
-    pub(crate) transfer_leader_severity: Severity,
-    pub(crate) usages: KeyspaceInstantUsages,
-    pub(crate) transfer_leader_limiter: TransferLeaderLimiter,
-    pub(crate) target_transfer_leader_limiter: Option<TargetTransferLeaderLimiter>,
-}
-
-impl TransferLeaderSubscriberData {
-    pub fn new(transfer_leader_limiter: TransferLeaderLimiter, config: Config) -> Self {
-        let mut subscriber = TransferLeaderSubscriberData {
-            config: config.clone(),
-            max_transfer_leader: Default::default(),
-            severity_threshold: Default::default(),
-            transfer_leader_severity: Default::default(),
-            usages: Default::default(),
-            transfer_leader_limiter,
-            target_transfer_leader_limiter: None,
-        };
-        subscriber.update_config(&config);
-        subscriber
-    }
-
-    pub fn update_config(&mut self, new_config: &Config) {
-        let window_secs = new_config.window_size.as_secs_f64();
-        self.max_transfer_leader =
-            (new_config.max_read_bytes_per_core_per_second.0 as f64 * window_secs) as u64;
-        self.severity_threshold = SeverityThreshold::from_config(new_config);
-        if self.config.get_transfer_leader_enabled() != new_config.get_transfer_leader_enabled() {
-            self.transfer_leader_limiter
-                .update_enabled(new_config.get_transfer_leader_enabled());
-        }
-        if self.config.limiter_stats_interval != new_config.limiter_stats_interval {
-            self.transfer_leader_limiter
-                .update_stats_interval(new_config.limiter_stats_interval.0);
-        }
-        if self.config.max_transfer_leader_per_second != new_config.max_transfer_leader_per_second {
-            self.transfer_leader_limiter
-                .update_limit(new_config.max_transfer_leader_per_second);
-            if let Some(target_limiter) = &self.target_transfer_leader_limiter {
-                target_limiter.update_limit(new_config.max_transfer_leader_per_second);
-            }
-        }
-        self.config = new_config.clone()
-    }
-
-    pub fn set_target_transfer_leader_limiter(
-        &mut self,
-        target_transfer_leader_limiter: TargetTransferLeaderLimiter,
-    ) {
-        target_transfer_leader_limiter.update_limit(self.config.max_transfer_leader_per_second);
-        self.target_transfer_leader_limiter = Some(target_transfer_leader_limiter);
-    }
-
-    pub fn on_usages(&mut self, usages: &Usages) {
-        // TODO: Collect metrics affected by transfer leader to dynamically adjust the
-        // transfer leader speed.
-        match usages {
-            Usages::Global { usages } => {
-                info!(
-                    "transfer leader subscriber on_usages Global {:?} {:?}",
-                    usages.resource_type,
-                    usages.total(),
-                );
-            }
-            Usages::Keyspace { usages } => {
-                self.usages = usages.clone();
-                info!(
-                    "transfer leader subscriber on_usages Keyspace {:?} {:?}",
-                    usages.resource_type,
-                    usages.total(),
-                );
-            }
-        };
-        self.transfer_leader_limiter
-            .update_limit(self.max_transfer_leader);
-    }
-}
-
-#[derive(Clone)]
-pub struct TransferLeaderSubscriber {
-    pub(crate) data: Arc<Mutex<TransferLeaderSubscriberData>>,
-}
-
-impl TransferLeaderSubscriber {
-    pub fn new(transfer_leader_limiter: TransferLeaderLimiter, config: Config) -> Self {
-        let mut subscriber = TransferLeaderSubscriber {
-            data: Arc::new(Mutex::new(TransferLeaderSubscriberData::new(
-                transfer_leader_limiter,
-                config.clone(),
-            ))),
-        };
-        subscriber.update_config(&config);
-        subscriber
-    }
-
-    pub fn update_config(&mut self, config: &Config) {
-        let mut data = self.data.lock().unwrap();
-        data.update_config(config);
-    }
-
-    pub fn set_target_transfer_leader_limiter(
-        &mut self,
-        target_transfer_leader_limiter: TargetTransferLeaderLimiter,
-    ) {
-        let mut data = self.data.lock().unwrap();
-        data.set_target_transfer_leader_limiter(target_transfer_leader_limiter);
-    }
-
-    pub fn on_usages(&mut self, usages: &Usages) {
-        let mut data = self.data.lock().unwrap();
-        data.on_usages(usages);
-    }
-}
-
-#[async_trait::async_trait]
-impl ResourceSubscriber for TransferLeaderSubscriber {
-    fn on_event(&mut self, event: &ResourceEvent) {
-        match event {
-            ResourceEvent::DispatchUsages(usages) => {
-                self.on_usages(usages);
-            }
-            ResourceEvent::UpdateConfig(config) => self.update_config(config),
             _ => {}
         }
     }
@@ -716,25 +619,18 @@ mod tests {
         }
     }
 
-    fn build_global_cpu_usages(
-        cpu_type: CpuType,
-        first: (Instant, f64),
-        second: (Instant, f64),
-    ) -> Usages {
+    fn build_global_cpu_usages(cpu_type: CpuType, samples: &[(Instant, f64)]) -> Usages {
         Usages::Global {
             usages: GlobalInstantUsages {
                 resource_type: ResourceType::Cpu { cpu_type },
                 usages: InstantUsages {
-                    usages: vec![
-                        InstantUsage {
-                            instant: first.0,
-                            usage: ResourceValue::CpuTime { value: first.1 },
-                        },
-                        InstantUsage {
-                            instant: second.0,
-                            usage: ResourceValue::CpuTime { value: second.1 },
-                        },
-                    ],
+                    usages: samples
+                        .iter()
+                        .map(|(instant, value)| InstantUsage {
+                            instant: *instant,
+                            usage: ResourceValue::CpuTime { value: *value },
+                        })
+                        .collect(),
                 },
             },
         }
@@ -745,19 +641,28 @@ mod tests {
         let monitor = Arc::new(TotalCpuMonitor::default());
         let mut subscriber = TotalCpuSubscriber::new(monitor.clone(), Config::default());
         let start = Instant::now();
-        let end = start + Duration::from_secs(2);
+        let middle = start + Duration::from_secs(1);
+        let end = middle + Duration::from_secs(1);
         let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
         let expected_ratio = 0.5;
-        let cpu_delta = cpu_cores * 2.0 * expected_ratio;
+        let expected_recent_ratio = 0.8;
         subscriber.on_event(&ResourceEvent::DispatchUsages(build_global_cpu_usages(
             CpuType::Total,
-            (start, 10.0),
-            (end, 10.0 + cpu_delta),
+            &[
+                (start, 10.0),
+                (middle, 10.0 + cpu_cores * 0.2),
+                (end, 10.0 + cpu_cores * (0.2 + expected_recent_ratio)),
+            ],
         )));
         let ratio = monitor.ratio().unwrap();
         assert!(
             (ratio - expected_ratio).abs() < 1e-6,
             "expected ratio {expected_ratio}, got {ratio}"
+        );
+        let recent_ratio = monitor.recent_ratio().unwrap();
+        assert!(
+            (recent_ratio - expected_recent_ratio).abs() < 1e-6,
+            "expected recent ratio {expected_recent_ratio}, got {recent_ratio}"
         );
     }
 
@@ -768,6 +673,7 @@ mod tests {
         monitor.set_ratio(0.42);
         std::thread::sleep(Duration::from_millis(1));
         assert!(monitor.ratio().is_none());
+        assert!(monitor.recent_ratio().is_none());
     }
 
     #[test]
@@ -976,8 +882,7 @@ mod tests {
         let start = Instant::now();
         let usages = build_global_cpu_usages(
             CpuType::UnifiedReadPool,
-            (start, 0.0),
-            (start + Duration::from_secs(1), 0.0),
+            &[(start, 0.0), (start + Duration::from_secs(1), 0.0)],
         );
         data.on_usages(&usages);
         assert_eq!(manager.fair_charge_scale(), 2.0);
@@ -999,8 +904,7 @@ mod tests {
         let start = Instant::now();
         data.on_usages(&build_global_cpu_usages(
             CpuType::UnifiedReadPool,
-            (start, 0.0),
-            (start + Duration::from_secs(1), 0.0),
+            &[(start, 0.0), (start + Duration::from_secs(1), 0.0)],
         ));
 
         let expected_max_cpu_time = startup_max_cpu_time / 3.0;

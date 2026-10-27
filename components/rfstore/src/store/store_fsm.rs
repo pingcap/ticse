@@ -53,7 +53,6 @@ use raftstore::{
         util::{self, is_initial_msg, is_region_initialized},
     },
 };
-use resource_control::ResourceController;
 use resource_metering::CollectorRegHandle;
 use rfengine::{REGION_META_KEY_BYTE, TRUNCATE_ALL_INDEX};
 use sst_importer::SstImporter;
@@ -174,7 +173,6 @@ impl RaftBatchSystem {
         importer: Arc<SstImporter>,
         health_controller: HealthController,
         concurrency_manager: ConcurrencyManager,
-        mut resource_controller: ResourceController,
         auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
     ) -> Result<()> {
@@ -379,7 +377,6 @@ impl RaftBatchSystem {
             background_worker.remote(),
             ctx.engines.kv.clone(),
             raft_cpu_util_collector,
-            resource_controller.get_transfer_leader_limiter().unwrap(),
             ctx.cfg.value().skip_storage_size_metrics_threshold.0,
             ctx.engines.kv.opts.enable_safe_point_v2,
             health_controller,

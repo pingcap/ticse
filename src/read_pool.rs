@@ -1169,12 +1169,27 @@ pub enum ReadPoolHandle {
 }
 
 impl ReadPoolHandle {
-    /// Returns whether a normal-priority task would be rejected by the pool.
-    pub fn is_full(&self) -> bool {
+    /// Returns whether a Store-wide read limit is currently exhausted.
+    /// Fair pools use their enforced global CPU gate, not the legacy task cap
+    /// or an individual keyspace's limit. Checking the gate refreshes tokens
+    /// without consuming them and respects dry-run mode.
+    pub fn has_store_pressure(&self) -> bool {
         match self {
             ReadPoolHandle::FuturePools {
                 read_pool_normal, ..
             } => read_pool_normal.is_full(),
+            ReadPoolHandle::Yatp {
+                keyspace_fair_queue: Some(_),
+                fair_global_cpu_admission_controller,
+                ..
+            } => fair_global_cpu_admission_controller
+                .as_ref()
+                .is_some_and(|controller| {
+                    matches!(
+                        controller.precheck(),
+                        FairQueueAdmissionResult::Pending { .. }
+                    )
+                }),
             ReadPoolHandle::Yatp {
                 running_tasks,
                 max_tasks,
@@ -3985,24 +4000,23 @@ mod tests {
     }
 
     #[test]
-    fn test_fair_global_cpu_admission_precheck_waits_when_global_bucket_is_empty() {
-        let (read_limiter, manager) = fair_global_cpu_read_limiter(1_000);
-        let controller = Arc::new(FairGlobalCpuAdmissionController::new(
-            manager.clone(),
-            read_limiter,
-        ));
-
-        assert!(matches!(
-            controller.precheck(),
-            FairQueueAdmissionResult::Ready
-        ));
+    fn test_fair_read_pool_store_pressure_recovers_after_refill() {
+        let (read_limiter, manager) = fair_global_cpu_read_limiter_with_refill(1_000, 1_000);
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pool = build_yatp_read_pool(
+            &keyspace_fairness_yatp_config(),
+            DummyReporter,
+            engine,
+            Some(read_limiter),
+        );
+        let handle = pool.handle();
+        assert!(!handle.has_store_pressure());
         assert!(!manager.consume_fair_global_cpu(1_000));
         assert_eq!(manager.global_available(), 0);
-
-        assert!(matches!(
-            controller.precheck(),
-            FairQueueAdmissionResult::Pending { .. }
-        ));
+        assert!(handle.has_store_pressure());
+        assert!(manager.consume_fair_global_cpu(1));
+        assert!(handle.has_store_pressure());
+        wait_until(Duration::from_secs(5), || !handle.has_store_pressure());
     }
 
     #[test]
@@ -4010,10 +4024,21 @@ mod tests {
         const KEYSPACE_ID: u32 = 13;
         const TASK_TYPE: u8 = 1;
         let (read_limiter, manager) = fair_global_cpu_read_limiter(100);
-        let controller = Arc::new(FairGlobalCpuAdmissionController::new(
-            manager.clone(),
-            read_limiter.clone(),
-        ));
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pool = build_yatp_read_pool(
+            &keyspace_fairness_yatp_config(),
+            DummyReporter,
+            engine,
+            Some(read_limiter.clone()),
+        );
+        let handle = pool.handle();
+        let ReadPoolHandle::Yatp {
+            fair_global_cpu_admission_controller: Some(controller),
+            ..
+        } = &handle
+        else {
+            panic!("expected fair global CPU gate");
+        };
         let mut resource_config = resource_control::Config {
             enabled: true,
             read_enabled: true,
@@ -4024,6 +4049,7 @@ mod tests {
         subscriber.set_cpu_throttle_manager(manager.clone());
 
         assert!(!manager.consume_fair_global_cpu(100));
+        assert!(handle.has_store_pressure());
         assert!(matches!(
             controller.precheck(),
             FairQueueAdmissionResult::Pending { .. }
@@ -4047,12 +4073,14 @@ mod tests {
         };
         assert_eq!(permit.consume(10), FairCpuBudgetAction::Continue);
         assert_eq!(manager.global_debt(), 10);
+        assert!(!handle.has_store_pressure());
 
         resource_config.dry_run = false;
         subscriber.update_config(&resource_config);
         assert!(!read_limiter.is_dry_run());
         assert_eq!(manager.global_available(), 100);
         assert_eq!(manager.global_debt(), 0);
+        assert!(!handle.has_store_pressure());
         assert!(matches!(
             controller.precheck(),
             FairQueueAdmissionResult::Ready
@@ -4431,6 +4459,7 @@ mod tests {
             .spawn(task3, CommandPri::Normal, OTHER_KEYSPACE_ID, 3)
             .unwrap();
         assert_eq!(limiter.task_count(OTHER_KEYSPACE_ID), 1);
+        assert!(!handle.has_store_pressure());
 
         let _ = tx1.send(());
         let _ = tx2.send(());
@@ -4736,6 +4765,7 @@ mod tests {
         };
 
         let mut handle = pool.handle();
+        assert!(!handle.has_store_pressure());
         let (task1, _tx1) = gen_task();
         let (task2, _tx2) = gen_task();
         let (task3, _tx3) = gen_task();
@@ -4755,7 +4785,9 @@ mod tests {
             _ => panic!("should return full error"),
         }
 
+        assert!(handle.has_store_pressure());
         handle.scale_pool_size(3);
+        assert!(!handle.has_store_pressure());
         assert_eq!(handle.get_normal_pool_size(), 3);
 
         handle

@@ -21,7 +21,11 @@ use std::{
     ops::AddAssign,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, Mutex, Once, mpsc::sync_channel},
+    sync::{
+        Arc, Mutex, Once,
+        atomic::{AtomicU64, Ordering},
+        mpsc::sync_channel,
+    },
     thread,
 };
 
@@ -62,9 +66,9 @@ use protobuf::Message;
 use raftstore::store::TxnExt;
 use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost, store::SplitConfigManager};
 use resource_control::{
-    CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
-    TargetTransferLeaderLimiter, TotalCpuSubscriber, TransferLeaderLimiter,
-    TransferLeaderSubscriber,
+    CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceEvent,
+    ResourceSubscriber, ResourceType, TargetTransferLeaderLimiter, TotalCpuMonitor,
+    TotalCpuSubscriber,
 };
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 #[cfg(feature = "testexport")]
@@ -157,31 +161,49 @@ const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
 const BLACKLIST_KEYSPACE_FILE: &str = "blacklist_keyspace.json";
 const WHITELIST_KEYSPACE_FILE: &str = "whitelist_keyspace.json";
 
+#[derive(Clone)]
 struct StorageLeaderTransferAdmission {
     scheduler: PendingWriteCapacity,
     read_pool: tikv::read_pool::ReadPoolHandle,
+    flow_controller: Arc<FlowController>,
+    total_cpu_monitor: Arc<TotalCpuMonitor>,
+    cpu_pressure_threshold_bits: Arc<AtomicU64>,
     transfer_limiter: TargetTransferLeaderLimiter,
 }
 
-fn leader_transfer_is_pressured(scheduler_pressure: bool, read_pool_pressure: bool) -> bool {
-    scheduler_pressure || read_pool_pressure
+impl StorageLeaderTransferAdmission {
+    fn pressure(&self) -> Option<bool> {
+        let other_pressure = self.scheduler.has_pending_commands()
+            || self.read_pool.has_store_pressure()
+            || (self.flow_controller.enabled() && !self.flow_controller.is_unlimited(0));
+        let cpu_pressure_threshold =
+            f64::from_bits(self.cpu_pressure_threshold_bits.load(Ordering::Acquire));
+        match self.total_cpu_monitor.recent_ratio() {
+            Some(cpu_ratio) => Some(other_pressure || cpu_ratio >= cpu_pressure_threshold),
+            None if other_pressure => Some(true),
+            None => None,
+        }
+    }
 }
 
 impl LeaderTransferAdmission for StorageLeaderTransferAdmission {
     fn reject_reason(&self) -> Option<&'static str> {
-        let scheduler_pressure = self.scheduler.has_pending_commands();
-        let read_pool_pressure = self.read_pool.is_full();
-        let pressured = leader_transfer_is_pressured(scheduler_pressure, read_pool_pressure);
-        if self.transfer_limiter.allow(pressured) {
-            None
-        } else {
-            Some(if read_pool_pressure {
-                "leader transfer paced by unified read pool pressure"
-            } else if scheduler_pressure {
-                "leader transfer paced by scheduler pressure"
-            } else {
-                "leader transfer paced by target slow-start limiter"
-            })
+        (!self.transfer_limiter.allow()).then_some("leader transfer paced by target admission")
+    }
+}
+
+impl ResourceSubscriber for StorageLeaderTransferAdmission {
+    fn on_event(&mut self, event: &ResourceEvent) {
+        match event {
+            ResourceEvent::Tick => self.transfer_limiter.observe_pressure(self.pressure()),
+            ResourceEvent::UpdateConfig(config) => {
+                self.cpu_pressure_threshold_bits.store(
+                    config.severity_threshold_exhausted.to_bits(),
+                    Ordering::Release,
+                );
+                self.transfer_limiter.update_config(config);
+            }
+            _ => {}
         }
     }
 }
@@ -864,11 +886,8 @@ impl TikvServer {
     ) -> Arc<VersionTrack<ServerConfig>> {
         info!("init servers");
 
-        let resource_control_config = self.config.resource_control.clone();
-        let transfer_limiter = self
-            .resource_controller
-            .get_target_transfer_leader_limiter()
-            .unwrap_or_else(|| TargetTransferLeaderLimiter::new(resource_control_config));
+        let transfer_limiter =
+            TargetTransferLeaderLimiter::new(self.config.resource_control.clone());
         let cfg_controller = self.cfg_controller.as_mut().unwrap();
 
         if let Some(manager) = self.legacy_admission.quota_config_manager() {
@@ -1104,8 +1123,20 @@ impl TikvServer {
         let leader_transfer_admission = Arc::new(StorageLeaderTransferAdmission {
             scheduler: storage.get_scheduler().pending_write_capacity(),
             read_pool: unified_read_pool.handle(),
+            flow_controller: self.flow_controller.clone(),
+            total_cpu_monitor: self.resource_controller.total_cpu_monitor(),
+            cpu_pressure_threshold_bits: Arc::new(AtomicU64::new(
+                self.config
+                    .resource_control
+                    .severity_threshold_exhausted
+                    .to_bits(),
+            )),
             transfer_limiter,
         });
+        self.resource_controller.register_subscriber(
+            ResourceType::TransferLeader,
+            Box::new((*leader_transfer_admission).clone()),
+        );
 
         ReplicaReadLockChecker::new(self.concurrency_manager.clone())
             .register(self.coprocessor_host.as_mut().unwrap());
@@ -1284,7 +1315,6 @@ impl TikvServer {
             self.coprocessor_host.clone().unwrap(),
             importer.clone(),
             self.concurrency_manager.clone(),
-            self.resource_controller.clone(),
             health_controller,
             auto_split_controller,
             collector_reg_handle,
@@ -2076,22 +2106,6 @@ impl TikvServer {
             Box::new(total_cpu_subscriber),
         );
 
-        // Transfer Leader
-        let transfer_leader_limiter = TransferLeaderLimiter::new(config.resource_control.clone());
-        let target_transfer_leader_limiter =
-            TargetTransferLeaderLimiter::new(config.resource_control.clone());
-        resource_controller.set_transfer_leader_limiter(transfer_leader_limiter.clone());
-        resource_controller
-            .set_target_transfer_leader_limiter(target_transfer_leader_limiter.clone());
-        let mut transfer_leader_subscriber =
-            TransferLeaderSubscriber::new(transfer_leader_limiter, config.resource_control.clone());
-        transfer_leader_subscriber
-            .set_target_transfer_leader_limiter(target_transfer_leader_limiter);
-        resource_controller.register_subscriber(
-            ResourceType::TransferLeader,
-            Box::new(transfer_leader_subscriber.clone()),
-        );
-
         resource_controller
     }
 }
@@ -2382,13 +2396,6 @@ impl Stop for Arc<resource_control::ServiceLimitFetcher> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_admission_pressure_uses_store_level_inputs() {
-        assert!(!leader_transfer_is_pressured(false, false));
-        assert!(leader_transfer_is_pressured(true, false));
-        assert!(leader_transfer_is_pressured(false, true));
-        assert!(leader_transfer_is_pressured(true, true));
-    }
     #[test]
     fn test_legacy_admission_runtime_available_without_fairness() {
         let mut config = TikvConfig::default();

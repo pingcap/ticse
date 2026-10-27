@@ -12,7 +12,6 @@ use kvengine::dfs::Dfs;
 use kvproto::metapb;
 use online_config::{ConfigManager, ConfigValue};
 use raftstore::coprocessor::CoprocessorHost;
-use resource_control::{ResourceController, TransferLeaderLimiter};
 use resource_metering::CollectorRegHandle;
 use rfstore::store::{
     RaftBatchSystem, StoreMeta, TxnFileLockResolveLimiter, TxnFileLockResolveScheduler,
@@ -88,9 +87,6 @@ fn test_rfstore_online_config() {
         Arc::new(SstImporter::new(&cfg.import, dir, None, cfg.storage.api_version()).unwrap())
     };
     let bg_worker = WorkerBuilder::new("background").thread_count(1).create();
-    let mut resource_controller = ResourceController::new(Default::default());
-    resource_controller
-        .set_transfer_leader_limiter(TransferLeaderLimiter::new(cfg.resource_control.clone()));
 
     system
         .spawn(
@@ -107,7 +103,6 @@ fn test_rfstore_online_config() {
             importer,
             HealthController::default(),
             cm,
-            resource_controller,
             AutoSplitController::default(),
             CollectorRegHandle::new_for_test(),
         )

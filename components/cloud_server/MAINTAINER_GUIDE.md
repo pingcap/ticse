@@ -576,17 +576,10 @@ Where it matters.
 
 ### Leader-transfer admission
 
-Leader-transfer admission is Store-global. Snapshot/sender validation runs
-before the overload check. Valid pre-transfer attempts use a Store-local
-`TargetTransferLeaderLimiter`, independent from the PD heartbeat
-`TransferLeaderLimiter` used for source-side transfer scheduling. The target
-limiter starts at one transfer per second, halves on observed scheduler/read
-pool pressure, and increases by one per second after each pressure-free
-interval that has an admission request. It never accumulates credits while
-idle, and online config changes update only its ceiling. Pressure therefore
-slows admission without becoming a permanent veto. An admitted
-lock-persistence fence does not consume another probe at its ACK. See
-`StorageLeaderTransferAdmission` in `tikv_server.rs`.
+Incoming transfers share one target-Store budget; source Stores forward PD
+commands without a second rate limit. Periodic pressure observations adjust the
+rate independently of retry frequency. Admission precedes the pre-transfer ACK;
+an admitted lock-persistence fence finishes without another admission check.
 
 ### Coprocessor concurrency compatibility
 `server.end-point-max-concurrency` retains the pre-fairness concurrency bound

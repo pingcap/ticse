@@ -373,7 +373,7 @@ struct SchedulerInner<L: LockManager> {
     background_pool: Arc<tikv_util::worker_pool::WorkerPool>,
 
     // used to control write flow
-    running_write_bytes: Arc<CachePadded<AtomicUsize>>,
+    running_write_bytes: CachePadded<AtomicUsize>,
     pending_commands: Arc<AtomicUsize>,
     running_write_bytes_by_keyspace: PapayaHashMap<u32, CachePadded<AtomicUsize>>,
 
@@ -631,6 +631,7 @@ pub struct Scheduler<E: Engine, L: LockManager> {
 }
 
 /// Read-only view of the scheduler's Store-wide pending write commands.
+#[derive(Clone)]
 pub struct PendingWriteCapacity {
     pending_commands: Arc<AtomicUsize>,
 }
@@ -648,8 +649,7 @@ impl PendingWriteCapacity {
 unsafe impl<E: Engine, L: LockManager> Send for Scheduler<E, L> {}
 
 impl<E: Engine, L: LockManager> Scheduler<E, L> {
-    /// Returns a read-only view of Store-wide latch backlog and queued
-    /// progress.
+    /// Returns a read-only view of Store-wide latch backlog.
     pub fn pending_write_capacity(&self) -> PendingWriteCapacity {
         PendingWriteCapacity {
             pending_commands: self.inner.pending_commands.clone(),
@@ -725,7 +725,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             task_slots,
             latches: GlobalLatches::new(config.scheduler_concurrency),
             engine: engine.get_kvengine(),
-            running_write_bytes: Arc::new(AtomicUsize::new(0).into()),
+            running_write_bytes: AtomicUsize::new(0).into(),
             pending_commands: Arc::new(AtomicUsize::new(0)),
             running_write_bytes_by_keyspace: PapayaHashMap::new(),
             sched_pending_write_threshold,
@@ -2951,60 +2951,12 @@ mod tests {
     }
 
     #[test]
-    fn test_pending_write_capacity_tracks_pending_commands() {
-        let (scheduler, _engine, _read_pool) =
-            new_test_scheduler_with_pending_write_threshold(100, 1);
-        let capacity = scheduler.pending_write_capacity();
-        assert!(!capacity.has_pending_commands());
-        scheduler
-            .inner
-            .pending_commands
-            .fetch_add(1, Ordering::AcqRel);
-        assert!(capacity.has_pending_commands());
-        scheduler
-            .inner
-            .pending_commands
-            .fetch_sub(1, Ordering::AcqRel);
-        assert!(!capacity.has_pending_commands());
-    }
-
-    #[test]
     fn test_pending_write_capacity_ignores_expired_waiters() {
-        let engine = TestEngineBuilder::new().build().unwrap();
-        let config = Config {
-            scheduler_concurrency: 1024,
-            scheduler_worker_pool_size: 1,
-            scheduler_pending_write_threshold: ReadableSize(100 * 1024 * 1024),
-            enable_async_apply_prewrite: false,
-            ..Default::default()
-        };
-        let read_pool = build_tokio_pool(
-            &UnifiedReadPoolConfig::default(),
-            DummyReporter,
-            engine.clone(),
-        );
-        let scheduler = Scheduler::new(
-            engine,
-            MockLockManager::new(),
-            ConcurrencyManager::new(1.into()),
-            &config,
-            DynamicConfigs {
-                pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
-                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
-                wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
-                in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
-                in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
-            },
-            Arc::new(FlowController::NoLimit),
-            DummyReporter,
-            ResourceTagFactory::new_for_test(),
-            None,
-            latest_feature_gate(),
-            SchedulerPool::Merged(read_pool.handle()),
-            None,
-        );
+        let (scheduler, _engine, _read_pool) =
+            new_test_scheduler_with_pending_write_threshold(100 * 1024 * 1024, 1);
 
         let capacity = scheduler.pending_write_capacity();
+        assert!(!capacity.has_pending_commands());
         let mut lock = Lock::new(0, &[Key::from_raw(b"b")], None);
         let cid = scheduler.inner.gen_id();
         assert!(scheduler.inner.latches.acquire(&mut lock, cid));
@@ -3016,6 +2968,7 @@ mod tests {
         let cmd: TypedCommand<()> = req.into();
         let (cb, f) = paired_future_callback();
         scheduler.run_cmd(cmd.cmd, StorageCallback::Boolean(cb));
+        assert!(capacity.has_pending_commands());
 
         // The task waits for 200ms until it acquires the latch, but the execution
         // time limit is 100ms. Before the latch is released, it should return

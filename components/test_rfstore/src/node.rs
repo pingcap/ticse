@@ -12,7 +12,6 @@ use concurrency_manager::ConcurrencyManager;
 use health_controller::HealthController;
 use kvproto::{raft_cmdpb::*, raft_serverpb::RaftMessage};
 use raftstore::coprocessor::CoprocessorHost;
-use resource_control::{ResourceController, TransferLeaderLimiter};
 use resource_metering::CollectorRegHandle;
 use rfstore::{
     Error as RaftError, RaftRouter, Result,
@@ -159,12 +158,6 @@ impl Simulator for NodeCluster {
             router.clone(),
         );
 
-        let mut resource_controller = ResourceController::new(Default::default());
-        // Production nodes always install the transfer-leader limiter before rfstore
-        // starts. Tests that boot rfstore directly need the same wiring to
-        // avoid spawn-time unwraps.
-        resource_controller
-            .set_transfer_leader_limiter(TransferLeaderLimiter::new(cfg.resource_control.clone()));
         let (txn_file_lock_resolve_scheduler, _txn_file_lock_resolve_receiver) =
             tikv_util::worker::dummy_scheduler();
         let txn_file_lock_resolve_scheduler =
@@ -182,7 +175,6 @@ impl Simulator for NodeCluster {
             coprocessor_host,
             importer,
             cm,
-            resource_controller,
             HealthController::default(),
             AutoSplitController::default(),
             CollectorRegHandle::new_for_test(),
