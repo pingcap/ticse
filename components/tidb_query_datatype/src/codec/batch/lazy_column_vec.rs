@@ -1,8 +1,12 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::ops::{Index, IndexMut, Range, RangeFrom, RangeTo};
+use std::{
+    ops::{Index, IndexMut, Range, RangeFrom, RangeTo},
+    sync::Arc,
+};
 
+use tikv_alloc::{MemoryCharge, MemoryTracker};
 use tipb::FieldType;
 
 use super::LazyBatchColumn;
@@ -12,7 +16,7 @@ use crate::{
 };
 
 /// Stores multiple `LazyBatchColumn`s. Each column has an equal length.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct LazyBatchColumnVec {
     /// Multiple lazy batch columns. Each column is either decoded, or not
     /// decoded.
@@ -25,6 +29,24 @@ pub struct LazyBatchColumnVec {
     /// exchange the common handle keys when needed, e.g. for index lookup
     /// to lookup table rows.
     extra_common_handle_keys: Option<Vec<Vec<u8>>>,
+
+    memory_tracker: Option<Arc<MemoryTracker>>,
+    memory_charge: Option<MemoryCharge>,
+    logical_rows_bytes: usize,
+}
+
+impl Clone for LazyBatchColumnVec {
+    fn clone(&self) -> Self {
+        let mut cloned = Self {
+            columns: self.columns.clone(),
+            extra_common_handle_keys: self.extra_common_handle_keys.clone(),
+            memory_tracker: self.memory_tracker.clone(),
+            memory_charge: None,
+            logical_rows_bytes: self.logical_rows_bytes,
+        };
+        cloned.refresh_memory_charge();
+        cloned
+    }
 }
 
 impl From<Vec<LazyBatchColumn>> for LazyBatchColumnVec {
@@ -33,6 +55,9 @@ impl From<Vec<LazyBatchColumn>> for LazyBatchColumnVec {
         LazyBatchColumnVec {
             columns,
             extra_common_handle_keys: None,
+            memory_tracker: None,
+            memory_charge: None,
+            logical_rows_bytes: 0,
         }
     }
 }
@@ -43,6 +68,9 @@ impl From<Vec<VectorValue>> for LazyBatchColumnVec {
         LazyBatchColumnVec {
             columns: columns.into_iter().map(LazyBatchColumn::from).collect(),
             extra_common_handle_keys: None,
+            memory_tracker: None,
+            memory_charge: None,
+            logical_rows_bytes: 0,
         }
     }
 }
@@ -58,6 +86,9 @@ impl LazyBatchColumnVec {
         Self {
             columns: Vec::new(),
             extra_common_handle_keys: None,
+            memory_tracker: None,
+            memory_charge: None,
+            logical_rows_bytes: 0,
         }
     }
 
@@ -76,6 +107,9 @@ impl LazyBatchColumnVec {
                 .extra_common_handle_keys
                 .as_ref()
                 .map(|_| Vec::with_capacity(capacity)),
+            memory_tracker: None,
+            memory_charge: None,
+            logical_rows_bytes: 0,
         }
     }
 
@@ -92,6 +126,9 @@ impl LazyBatchColumnVec {
         Self {
             columns,
             extra_common_handle_keys: None,
+            memory_tracker: None,
+            memory_charge: None,
+            logical_rows_bytes: 0,
         }
     }
 
@@ -103,6 +140,59 @@ impl LazyBatchColumnVec {
         LazyBatchColumnVec {
             columns,
             extra_common_handle_keys,
+            memory_tracker: None,
+            memory_charge: None,
+            logical_rows_bytes: 0,
+        }
+    }
+
+    /// Starts tracking this owner, including the logical row-index backing
+    /// that is consumed alongside the columns by batch executors.
+    pub fn track_memory(&mut self, tracker: Arc<MemoryTracker>, logical_rows_capacity: usize) {
+        if !super::copr_memory_tracking_enabled() {
+            return;
+        }
+        self.memory_tracker = Some(tracker);
+        self.logical_rows_bytes =
+            logical_rows_capacity.saturating_mul(std::mem::size_of::<usize>());
+        self.refresh_memory_charge();
+    }
+
+    /// Refreshes the tracked estimate after decoded columns or other backing
+    /// buffers have changed capacity.
+    pub fn refresh_memory_charge(&mut self) {
+        let Some(tracker) = self.memory_tracker.clone() else {
+            return;
+        };
+        let mut bytes = self
+            .columns
+            .capacity()
+            .saturating_mul(std::mem::size_of::<LazyBatchColumn>())
+            .saturating_add(self.logical_rows_bytes);
+        let mut unsupported = false;
+        for column in &self.columns {
+            if let Some(size) = column.estimated_heap_size() {
+                bytes = bytes.saturating_add(size);
+            } else {
+                unsupported = true;
+            }
+        }
+        if let Some(keys) = &self.extra_common_handle_keys {
+            bytes = bytes.saturating_add(
+                keys.capacity()
+                    .saturating_mul(std::mem::size_of::<Vec<u8>>()),
+            );
+            for key in keys {
+                bytes = bytes.saturating_add(key.capacity());
+            }
+        }
+        if unsupported {
+            super::COPR_MEMORY_UNSUPPORTED_COLUMNS
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        match &mut self.memory_charge {
+            Some(charge) => charge.resize(bytes as u64),
+            None => self.memory_charge = Some(tracker.charge(bytes as u64)),
         }
     }
 

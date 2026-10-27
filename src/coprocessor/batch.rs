@@ -191,10 +191,17 @@ fn attach_batch_responses(
         .fold(response.data.capacity(), |capacity, batch_response| {
             capacity.saturating_add(batch_response.data.capacity())
         });
-    match node {
+    let mut response = match node {
         Some(node) => node.trace_guard(response, retained_capacity),
         None => response.into(),
+    };
+    if tidb_query_datatype::codec::batch::copr_memory_tracking_enabled() {
+        response.retrack(
+            &tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY,
+            retained_capacity,
+        );
     }
+    response
 }
 
 #[cfg(test)]

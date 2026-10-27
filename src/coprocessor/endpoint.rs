@@ -852,11 +852,15 @@ impl<E: Engine> Endpoint<E> {
         resource_tag_factory: ResourceTagFactory,
         security_mgr: Arc<SecurityManager>,
     ) -> Self {
+        tidb_query_datatype::codec::batch::set_copr_memory_tracking_enabled(
+            cfg.coprocessor_memory_tracking_enabled,
+        );
         let semaphore = read_pool
             .uses_coprocessor_concurrency_limiter()
             .then(|| Arc::new(Semaphore::new(cfg.end_point_max_concurrency)));
         let memory_quota = Arc::new(MemoryQuota::new(cfg.end_point_memory_quota.0 as _));
         register_coprocessor_memory_quota_metrics(memory_quota.clone());
+        register_coprocessor_tracked_memory_metrics();
         let status_addr = if cfg.advertise_status_addr.is_empty() {
             cfg.status_addr.clone()
         } else {

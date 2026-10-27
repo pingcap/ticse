@@ -158,7 +158,12 @@ impl MemoryTrace {
     ) -> MemoryTraceGuard<T> {
         self.trace(TraceEvent::Add(size));
         let node = Some(self.clone());
-        MemoryTraceGuard { item, size, node }
+        MemoryTraceGuard {
+            item,
+            size,
+            node,
+            memory_charge: None,
+        }
     }
 
     pub fn snapshot(&self) -> MemoryTraceSnapshot {
@@ -241,6 +246,7 @@ pub struct MemoryTraceGuard<T: Default> {
     item: T,
     size: usize,
     node: Option<Arc<MemoryTrace>>,
+    memory_charge: Option<crate::MemoryCharge>,
 }
 
 impl<T: Default> MemoryTraceGuard<T> {
@@ -258,6 +264,7 @@ impl<T: Default> MemoryTraceGuard<T> {
             item: f(item),
             size: self.size,
             node: self.node.take(),
+            memory_charge: self.memory_charge.take(),
         }
     }
 
@@ -265,6 +272,7 @@ impl<T: Default> MemoryTraceGuard<T> {
         if let Some(node) = self.node.take() {
             node.trace(TraceEvent::Sub(self.size));
         }
+        self.memory_charge.take();
         std::mem::take(&mut self.item)
     }
 
@@ -278,6 +286,16 @@ impl<T: Default> MemoryTraceGuard<T> {
                 node.trace(TraceEvent::Sub(self.size - size));
             }
             self.size = size;
+        }
+    }
+
+    /// Adds or resizes an independent current-memory charge owned by this
+    /// guard. The charge follows the guarded item through `map` and is
+    /// released when the item is consumed or the guard is dropped.
+    pub fn retrack(&mut self, tracker: &Arc<crate::MemoryTracker>, size: usize) {
+        match &mut self.memory_charge {
+            Some(charge) => charge.resize(size as u64),
+            None => self.memory_charge = Some(tracker.charge(size as u64)),
         }
     }
 }
@@ -296,6 +314,7 @@ impl<T: Default> From<T> for MemoryTraceGuard<T> {
             item,
             size: 0,
             node: None,
+            memory_charge: None,
         }
     }
 }

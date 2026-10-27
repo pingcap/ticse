@@ -255,6 +255,10 @@ pub struct Config {
     // Deprecated for next-gen
     pub snap_max_write_bytes_per_sec: ReadableSize,
     pub end_point_memory_quota: ReadableSize,
+    /// Tracks estimated current capacity for covered coprocessor batch and
+    /// response owners. This does not alter query behavior or memory limits.
+    #[online_config(skip)]
+    pub coprocessor_memory_tracking_enabled: bool,
     /// Test knob that delays completed coprocessor responses for one keyspace.
     /// Leave unset to disable it. The delay keeps requests and their responses
     /// in flight and can exhaust read-pool capacity when enabled under load.
@@ -392,6 +396,7 @@ impl Default for Config {
             end_point_max_concurrency: cmp::max(cpu_num as usize, MIN_ENDPOINT_MAX_CONCURRENCY),
             snap_max_write_bytes_per_sec: ReadableSize(DEFAULT_SNAP_MAX_BYTES_PER_SEC),
             end_point_memory_quota: *DEFAULT_ENDPOINT_MEMORY_QUOTA,
+            coprocessor_memory_tracking_enabled: true,
             coprocessor_response_hold_keyspace_id: None,
             coprocessor_response_hold_ms: 0,
             snap_max_total_size: ReadableSize(0),

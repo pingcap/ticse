@@ -314,6 +314,11 @@ fn handle_qe_response(
 
     match result {
         Ok((sel_resp, range)) => {
+            let _output_charge = tidb_query_datatype::codec::batch::copr_memory_tracking_enabled()
+                .then(|| {
+                    tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY
+                        .charge(sel_resp.compute_size() as u64)
+                });
             let mut resp = Response::default();
             if let Some(range) = range {
                 resp.mut_range().set_start(range.lower_inclusive);
