@@ -36,6 +36,7 @@ fn preprocess_split(
     engines: &Engines,
     fsm: &mut PeerFsm,
     entry: &eraftpb::Entry,
+    scenario: &str,
 ) -> (rfengine::WriteBatch, ApplyMsgs) {
     let (peer_sender, _) = crate::raft_router_peer_channel(0);
     let router = RaftRouter::new(peer_sender, tikv_util::mpsc::unbounded().0);
@@ -58,14 +59,59 @@ fn preprocess_split(
             router: &router,
         },
     };
-    assert!(matches!(
-        PreprocessRef::from_peer(&mut fsm.peer).preprocess_committed_entry(&mut context, entry),
-        PreprocessResult::Ok
-            | PreprocessResult::Rejected {
-                report_err: None,
-                ..
+    let result =
+        PreprocessRef::from_peer(&mut fsm.peer).preprocess_committed_entry(&mut context, entry);
+    let expected_restore_replay = get_preprocess_cmd(entry)
+        .and_then(|request| {
+            if !request.has_custom_request() {
+                return None;
             }
-    ));
+            rlog::CustomRaftLog::new_from_data(request.get_custom_request().get_data())
+                .get_change_set()
+                .ok()
+        })
+        .filter(|change| change.has_restore_shard())
+        .is_some_and(|change| {
+            // After metadata publication but before the control cursor, restore's
+            // retained old-version ChangeSet is rejected with an explicit epoch
+            // error. Accept that exact replay outcome only after durable metadata
+            // proves the restore; every other reported error still fails below.
+            let peer_id = fsm.peer.peer_id();
+            let Some(metadata) = load_engine_meta(&engines.raft, 1, peer_id) else {
+                return false;
+            };
+            let Some(local) = load_last_peer_state(&engines.raft, peer_id) else {
+                return false;
+            };
+            metadata.ver == change.shard_ver + 1
+                && metadata.seq >= entry.index
+                && metadata.data_sequence >= entry.index
+                && metadata.range.outer_start.as_ref()
+                    == change.get_restore_shard().get_outer_start()
+                && metadata.range.outer_end.as_ref() == change.get_restore_shard().get_outer_end()
+                && local.get_state() == kvproto::raft_serverpb::PeerState::Normal
+                && local.get_region().get_region_epoch().get_version() == metadata.ver
+                && matches!(
+                    &result,
+                    PreprocessResult::Rejected {
+                        reason: RejectedReason::EpochNotMatch,
+                        report_err: Some(crate::Error::EpochNotMatch(_, _)),
+                    }
+                )
+        });
+    assert!(
+        matches!(
+            &result,
+            PreprocessResult::Ok
+                | PreprocessResult::Rejected {
+                    report_err: None,
+                    ..
+                }
+        ) || expected_restore_replay,
+        "{}: unexpected preprocess result {:?}",
+        scenario,
+        result
+    );
     // In the online path, PeerStorage::handle_raft_ready follows preprocessing
     // in this same IO batch. Restore changes ShardMeta.ver there, so the final
     // Ready state must also be written under the new version before publishing
@@ -128,7 +174,7 @@ fn test_witness_topology_crash_child() {
         tikv_util::worker::dummy_scheduler().0,
     )
     .unwrap();
-    let (batch, _) = preprocess_split(&engines, &mut fsm, &entry);
+    let (batch, _) = preprocess_split(&engines, &mut fsm, &entry, &format!("split/{phase}/child"));
     if phase != "before-metadata" {
         engines.raft.write(batch).unwrap();
     }
@@ -213,7 +259,8 @@ fn test_witness_split_recovers_metadata_control_order_after_crash() {
         let mut applier = Applier::new_from_peer(&fsm);
         if cursor.applied_index < 6 {
             let entry = raft.get_raft_entry(1, 6).unwrap();
-            let (batch, messages) = preprocess_split(&engines, &mut fsm, &entry);
+            let (batch, messages) =
+                preprocess_split(&engines, &mut fsm, &entry, &format!("split/{phase}/replay"));
             if !batch.is_empty() {
                 raft.write(batch).unwrap();
             }
@@ -291,7 +338,8 @@ fn control_entry(
         }
         "restore" => {
             let mut change = source.unwrap().1.clone();
-            let snapshot = change.take_snapshot();
+            let mut snapshot = change.take_snapshot();
+            snapshot.mut_schema_meta().set_restore_version(1);
             change.clear_parent();
             change.set_restore_shard(snapshot);
             let mut builder = rlog::CustomBuilder::new();
@@ -402,7 +450,7 @@ fn seed_control_fixture(engines: &Engines, operation: &str) -> (PeerFsm, eraftpb
         let prepare = control_entry(&source, "prepare", 6, None);
         seed_control_entry(engines, &source, &prepare, 5);
         let mut peer = control_fsm(engines, 1);
-        let (batch, _) = preprocess_split(engines, &mut peer, &prepare);
+        let (batch, _) = preprocess_split(engines, &mut peer, &prepare, "seed/prepare");
         engines.raft.write(batch).unwrap();
         drop(peer);
         source = load_last_peer_state(&engines.raft, 1)
@@ -507,7 +555,12 @@ fn test_witness_merge_restore_crash_child() {
     let (engines, directory) = crate::store::tests::new_test_engines();
     std::fs::write(marker, directory.path().to_str().unwrap()).unwrap();
     let (mut peer, entry) = seed_control_fixture(&engines, &operation);
-    let (batch, _) = preprocess_split(&engines, &mut peer, &entry);
+    let (batch, _) = preprocess_split(
+        &engines,
+        &mut peer,
+        &entry,
+        &format!("{operation}/{phase}/child"),
+    );
     if phase == "after-apply" {
         engines.raft.apply(&batch);
     } else if phase != "before-metadata" {
@@ -608,7 +661,9 @@ fn test_witness_merge_restore_recovers_control_and_source_lifecycle_after_crash(
             );
             assert!(
                 load_peer_raft_state(&raft, subject, expected_version).is_some(),
-                "{operation}/{phase}: missing versioned Ready state after reopen"
+                "{}/{}: missing versioned Ready state after reopen",
+                operation,
+                phase
             );
             let cursor = load_witness_apply_state(&raft, subject).unwrap().unwrap();
             assert_eq!(
@@ -652,7 +707,12 @@ fn test_witness_merge_restore_recovers_control_and_source_lifecycle_after_crash(
             let mut applier = Applier::new_from_peer(&fsm);
             if cursor.applied_index < action_index {
                 let entry = raft.get_raft_entry(subject, action_index).unwrap();
-                let (batch, messages) = preprocess_split(&engines, &mut fsm, &entry);
+                let (batch, messages) = preprocess_split(
+                    &engines,
+                    &mut fsm,
+                    &entry,
+                    &format!("{operation}/{phase}/replay"),
+                );
                 if !batch.is_empty() {
                     raft.write(batch).unwrap();
                 }
