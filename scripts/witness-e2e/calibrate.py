@@ -8,6 +8,7 @@ import argparse
 import datetime as dt
 import json
 from pathlib import Path
+import re
 
 from compare import (
     MATCHED_DATA_FIELDS,
@@ -26,21 +27,22 @@ from witness_profile import shape
 
 
 MATCHED_IDENTITY_FIELDS = ("shape", "tikv_sha", "pd_sha", "images", "monitor_images",
-                           "pool", "pool_id", "slo_policy_sha256")
+                           "pool", "pool_id", "harness_sha256", "slo_policy_sha256")
 MATCHED_DENSITY_FIELDS = ("schema_version", "table", "seed", "rows", "value_bytes",
                           "payload_bytes", "key_range")
 MATCHED_STEADY_FIELDS = ("schema_version", "seed", "rows", "payload_bytes", "seconds",
                          "interval", "concurrency", "write_percent")
 SOURCE_IDENTITY_FIELDS = ("shape", "tikv_sha", "pd_sha", "images", "monitor_images",
-                          "pool", "pool_id", "slo_policy_sha256")
+                          "pool", "pool_id", "harness_sha256", "slo_policy_sha256")
 
 
 def stage(directory: Path, policy, policy_sha):
     directory = directory.resolve()
     identity = load(directory, "identity.json")
     if (identity.get("density_mode") != "high" or identity.get("full_region_limit") is not None
-            or identity.get("slo_policy_sha256") != policy_sha):
-        raise RuntimeError("calibration requires a high-density run bound to the exact SLO policy")
+            or identity.get("slo_policy_sha256") != policy_sha
+            or not re.fullmatch(r"[0-9a-f]{64}", str(identity.get("harness_sha256") or ""))):
+        raise RuntimeError("calibration requires a high-density run bound to the exact SLO policy and harness sources")
     if list(directory.glob("node-fault*.json")):
         raise RuntimeError("high-density calibration refuses fault evidence")
     environment = load(directory, "environment.json")

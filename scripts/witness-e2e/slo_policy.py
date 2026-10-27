@@ -48,6 +48,7 @@ CALIBRATION_SOURCE_FIELDS = {
     "monitor_images",
     "pool",
     "pool_id",
+    "harness_sha256",
     "slo_policy_sha256",
 }
 
@@ -108,6 +109,8 @@ def load_calibration(path: Path):
         raise ValueError("Full Region calibration policy identity is inconsistent")
     if source.get("shape") != evidence.get("shape"):
         raise ValueError("Full Region calibration shape identity is inconsistent")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(source.get("harness_sha256") or "")):
+        raise ValueError("Full Region calibration has no harness SHA-256")
     if (not isinstance(evidence.get("runtime_tikv_image"), str)
             or "sha256:" not in evidence["runtime_tikv_image"]):
         raise ValueError("Full Region calibration has no runtime TiKV digest")

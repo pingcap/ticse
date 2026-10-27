@@ -70,6 +70,7 @@ def write_calibration(directory,args,shape_name,limit=10):
         'source_identity':{'shape':shape_name,'tikv_sha':args.tikv_sha,'pd_sha':args.pd_sha,
                            'images':images,'monitor_images':monitors,
                            'pool':'ksyun-benchbot','pool_id':240005,
+                           'harness_sha256':render.harness_sha256(),
                            'slo_policy_sha256':policy_sha},
         'shape':shape_name,'runtime_tikv_image':'docker-pullable://tikv@sha256:'+'e'*64,
         'status':'bracketed','sustainable_full_peer_count_lower_bound':limit,
@@ -291,6 +292,7 @@ class GroupedProfileTests(unittest.TestCase):
                 _,identity=render.render(args)
             self.assertEqual(identity['slo_policy_sha256'],hashlib.sha256(
                 args.slo_policy.read_bytes()).hexdigest())
+            self.assertEqual(identity['harness_sha256'],render.harness_sha256())
 
     def test_low_density_requires_source_bound_calibration_and_rejects_manual_limit(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -914,6 +916,8 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual([stage['passed'] for stage in result['stages']],[True,True,False])
             self.assertIn('throughput below policy',result['stages'][-1]['violations'])
             self.assertEqual(result['source_identity']['shape'],'2:2:1')
+            self.assertEqual(result['source_identity']['harness_sha256'],
+                             render.harness_sha256())
             self.assertEqual(result['source_identity']['slo_policy_sha256'],
                              result['policy_sha256'])
             self.assertEqual(result['stages'][0]['mounted_filesystems_by_role']['witness'][

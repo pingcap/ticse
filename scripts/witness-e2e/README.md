@@ -357,7 +357,8 @@ python3 scripts/witness-e2e/calibrate.py \
 ```
 
 The analyzer requires isolated DFS/run identities, identical source/runtime
-image/data/workload/volume evidence and strictly increasing per-Full peer counts.
+image/data/workload/volume evidence, the same combined SHA-256 of the executable
+harness sources, and strictly increasing per-Full peer counts.
 Every high-density stage also validates and retains the per-role mounted
 data/Raft `statfs` capacity and sampled minimum available space.
 It rejects any fault artifact and pass-after-fail sequence. It reports a
@@ -365,8 +366,8 @@ It rejects any fault artifact and pass-after-fail sequence. It reports a
 stage fails the pre-bound policy; otherwise it reports only a lower bound or an
 incomplete calibration. Render each grouped low-density run with
 `--full-region-calibration "$PRIVATE_REPORT/calibration.json"`. The renderer
-verifies and freezes the artifact SHA, source/image/pool identity, runtime TiKV
-digest and policy SHA, and derives K from the bracket; a hand-written
+verifies and freezes the artifact SHA, source/image/pool/harness identity,
+runtime TiKV digest and policy SHA, and derives K from the bracket; a hand-written
 `--full-region-limit` is rejected. Discovery then rejects a low-density run
 whose actual TiKV digest differs from the calibration runtime.
 

@@ -55,7 +55,7 @@ KCI 渠道；不能据此推断本次 KCE/benchbot/local-path 的实际 SKU、�
 
 **高密：仅稳态与极限，不注入故障。** 用 `--density-mode high`，并在 render 时用 `--slo-policy` 冻结严格校验后的策略文件 SHA；逐级增加 R，观察 Full 的 RSS/CPU/IO/心跳与前台 P99 是否达到预先定义 SLO。当前没有已证明的 Store max-Region 硬 cap；`K` 是本次相同 source/spec/workload 下的可持续每 Full peer 数，不是 split 请求 key 数或一个 owner 的数量。先固定总数据 D 与全局负载、只改变逻辑 Region 分区数以隔离 metadata 密度；若另做固定每 Region 数据/负载的联合扩展，必须独立标明两个轴都在增加。每级 warmup/观察时长一致，记录 sampled peak 的采样间隔和漏峰风险。每个密度级使用独立 run/DFS namespace；`calibrate.py` 仅在一个通过级和严格更高的失败级共同形成 bracket 时输出 `calibrated_full_region_limit`。没有失败级只记 lower bound，失败后更高一级又通过则拒绝非单调证据。失败级也保留原始证据，不再自动增资源。
 
-**低密：满足 N−1 后才故障。** 组内补 Full 要求 `R <= (n-1)*K`，即故障前每 Full 平均至多 `(n-1)*K/n`：n=2 为 50%K，n=3 为 2/3K；实际每 Full 也不能超 K。render 必须传入 `--full-region-calibration` 指向同 shape 独立高密测试产生的 bracketed artifact；工具校验并冻结 artifact/source/image/pool/policy SHA 和校准时的 runtime TiKV digest 后从中导出 K，拒绝手填 `--full-region-limit`。低密 discovery 的实际 TiKV digest 必须等于该校准 digest。低密配置 `max-store-down-time=1s`，高密为 1h；两臂同阶段保持相同调度参数。
+**低密：满足 N−1 后才故障。** 组内补 Full 要求 `R <= (n-1)*K`，即故障前每 Full 平均至多 `(n-1)*K/n`：n=2 为 50%K，n=3 为 2/3K；实际每 Full 也不能超 K。render 必须传入 `--full-region-calibration` 指向同 shape 独立高密测试产生的 bracketed artifact；工具校验并冻结 artifact/source/image/pool/policy SHA、render/run/calibrate/compare 等可执行 harness 源码的联合 SHA，以及校准时的 runtime TiKV digest 后从中导出 K，拒绝手填 `--full-region-limit`。低密 discovery 的实际 TiKV digest 必须等于该校准 digest。低密配置 `max-store-down-time=1s`，高密为 1h；两臂同阶段保持相同调度参数。
 
 单 W 没有其他 Log Store 可供异节点补 W，只做原节点/原卷重启与全 Region 控制水位检查。增加备用 W 才能测替换，备用规格和时间费用必须另计。高密模式在故障入口及进程/网络原语处拒绝 suspend/isolate/restart。
 

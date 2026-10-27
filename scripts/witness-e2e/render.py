@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,26 @@ from witness_profile import SHAPES, resources, shape
 POOL = "ksyun-benchbot"
 POOL_ID = 240005
 RMS = "ksyun-ii"
+HARNESS_SOURCE_FILES = (
+    "calibrate.py",
+    "compare.py",
+    "render.py",
+    "run.py",
+    "slo_policy.py",
+    "witness_profile.py",
+)
+
+
+def harness_sha256() -> str:
+    """Bind calibration and execution to the exact local harness semantics."""
+    digest = hashlib.sha256()
+    root = Path(__file__).resolve().parent
+    for name in HARNESS_SOURCE_FILES:
+        digest.update(name.encode())
+        digest.update(b"\0")
+        digest.update((root / name).read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
 
 
 def image(value: str) -> tuple[str, str]:
@@ -62,6 +83,7 @@ def node(name: str, img: str, cpu: str, memory: str, command: list[str], **extra
 
 
 def render(args) -> tuple[dict, dict]:
+    harness_source_sha256 = harness_sha256()
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", args.run_id):
         raise ValueError("run-id must be a short DNS label, unique to this run")
     for name in ("tikv_sha", "pd_sha"):
@@ -110,7 +132,8 @@ def render(args) -> tuple[dict, dict]:
                   ("tikv", "pd", "tidb", "worker", "client", "minio")}
         expected_source = {"shape": profile["name"], "tikv_sha": args.tikv_sha,
                            "pd_sha": args.pd_sha, "images": images,
-                           "monitor_images": monitor_images, "pool": POOL, "pool_id": POOL_ID}
+                           "monitor_images": monitor_images, "pool": POOL, "pool_id": POOL_ID,
+                           "harness_sha256": harness_source_sha256}
         source = calibration["source_identity"]
         if any(source.get(key) != value for key, value in expected_source.items()):
             raise ValueError("Full Region calibration source differs from this low-density run")
@@ -244,6 +267,7 @@ def render(args) -> tuple[dict, dict]:
                 "full_region_calibration_policy_sha256": calibration_policy_sha256,
                 "full_region_calibration_runtime_tikv_image": calibration_runtime_tikv_image,
                 "resource_envelope": reservation, "cluster_names": reservation["clusters"], "run_id": args.run_id, "pool": POOL, "pool_id": POOL_ID,
+                "harness_sha256": harness_source_sha256,
                 "priority": manifest.get("priority", 50),
                 "rms": RMS, "tikv_sha": args.tikv_sha, "pd_sha": args.pd_sha,
                 "images": {k: getattr(args, k + "_image") for k in
