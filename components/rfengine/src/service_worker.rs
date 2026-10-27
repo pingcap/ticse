@@ -95,6 +95,7 @@ pub(crate) enum ServiceTask {
         wb: Arc<Vec<PeerBatch>>,
         asynchronous: Option<IoStage>,
         compaction: Option<IoStage>,
+        force_async_sync: bool,
     },
     RecoveryCredits {
         epoch_id: u32,
@@ -303,8 +304,9 @@ impl ServiceWorker {
                     wb,
                     asynchronous,
                     compaction,
+                    force_async_sync,
                 } => {
-                    self.handle_write(wb, asynchronous, compaction);
+                    self.handle_write(wb, asynchronous, compaction, force_async_sync);
                 }
                 ServiceTask::RecoveryCredits {
                     epoch_id,
@@ -420,6 +422,7 @@ impl ServiceWorker {
         wb: Arc<Vec<PeerBatch>>,
         mut asynchronous: Option<IoStage>,
         compaction: Option<IoStage>,
+        force_async_sync: bool,
     ) {
         let async_wal_sync_success_at_millis = self.async_wal_sync_success_at_millis.clone();
         if let Some(wal_writer) = &mut self.async_wal_writer {
@@ -441,7 +444,7 @@ impl ServiceWorker {
             } else {
                 self.bytes_since_last_sync += file_off - old_file_off;
             }
-            if self.bytes_since_last_sync > ASYNC_WRITER_SYNC_SIZE {
+            if force_async_sync || self.bytes_since_last_sync > ASYNC_WRITER_SYNC_SIZE {
                 wal_writer.file().sync_data().unwrap();
                 for stage in std::mem::take(&mut self.pending_async_io) {
                     stage.complete();

@@ -659,6 +659,21 @@ Invariant:
   credit. Lifecycle readiness alone still cannot release ownership: capacity
   rollover and complete clear-copy durability are required. The Store must durably clear its
   owner marker with reserved control IO before releasing the original bundle.
+  The complete expected marker image must match durable MANIFEST state; an
+  applied-only marker cannot authorize release. Capture final usage-counter
+  bytes from persistence, after the producer's same-size placeholder backfill.
+- Prepared owner reclamation atomically rolls all unused device claims into a
+  complete next plan while retaining the exact isolated Store-0 clear. Its
+  67-byte encoded batch includes full WAL framing and independent future
+  compaction credits; no unrelated batch can coalesce into it. The clear forces
+  async sync even without subsequent traffic. A skipped/failed configured copy
+  never reports durable clear. The runtime privately retains the next claim
+  across dropped/incomplete handles; only all-copy durability permits transfer
+  or release. Dropping a completed handle deliberately releases that next plan,
+  so a later owner must acquire its complete quote before accepting new work.
+  Session sealing quiesces further owned Ready IO through this short clear
+  transition. Restart discards RAM capabilities and recovers the durable marker
+  and usage; callbacks from earlier engine generations cannot submit the clear.
 
 ## Service worker: concurrency and task flow
 

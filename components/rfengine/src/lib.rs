@@ -58,7 +58,10 @@ pub use io_budget::{
 use iterator::*;
 pub use log_batch::RaftLogOp;
 use metrics::*;
-pub use reclamation::{OwnerIoSession, OwnerIoToken, ReclamationBarrier, ReclamationProof};
+pub use reclamation::{
+    DRAIN_OWNER_STATE_KEY, OwnerIoSession, OwnerIoToken, PendingReclamation, ReclamationBarrier,
+    ReclamationProof,
+};
 use thiserror::Error as ThisError;
 use tikv_util::errors::IoError;
 pub use utils::*;

@@ -595,6 +595,13 @@ impl Drop for MaintenanceLease {
 }
 
 impl WriteReservation {
+    pub(crate) fn take_all(&mut self) -> Self {
+        Self {
+            budget: self.budget.clone(),
+            charges: std::mem::take(&mut self.charges),
+        }
+    }
+
     /// Restores an unstarted partition without changing the ledger's total P.
     pub(crate) fn merge(&mut self, mut other: Self) -> Result<(), BudgetError> {
         if !Arc::ptr_eq(&self.budget, &other.budget) {

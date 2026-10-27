@@ -165,6 +165,7 @@ impl RfEngineCore {
                         wb: wb_vec,
                         asynchronous: None,
                         compaction: None,
+                        force_async_sync: false,
                     });
                 }
             },
@@ -187,6 +188,11 @@ impl RfEngineCore {
         end_offset: u64, // u64::MAX means replay all the chunk
         full_restore: bool,
     ) -> Result<()> {
+        if self.io_runtime.is_some() {
+            return Err(Error::Other(
+                "external WAL replay requires a separate restoration engine".to_owned(),
+            ));
+        }
         let mut it = WalIterator::new_from_reader(reader, epoch_id, 0);
         it.iterate_batch(|data, offset| {
             // `offset` is the data read position after `data` be read.

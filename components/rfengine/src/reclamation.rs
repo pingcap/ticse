@@ -11,9 +11,14 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
+use bytes::Bytes;
 use uuid::Uuid;
 
-use crate::{Error, Result};
+use crate::{Error, Result, WriteBatch, budgeted_io::ClearCompletion, io_budget::OwnerIoBundle};
+
+/// Store-0 durable owner record. Only an isolated tombstone for this key may
+/// use the prepared clear protocol; ordinary metadata batches cannot coalesce.
+pub const DRAIN_OWNER_STATE_KEY: &[u8] = b"\x0ewitness-drain-v1";
 
 #[derive(Debug, Default)]
 struct SessionState {
@@ -23,6 +28,7 @@ struct SessionState {
     unobserved_io: bool,
     maximum_epoch: Option<u32>,
     affected_peers: HashSet<u64>,
+    expected_marker: Option<Bytes>,
 }
 
 #[derive(Debug)]
@@ -49,6 +55,7 @@ pub struct OwnerIoSession {
 pub struct OwnerIoToken {
     session: Arc<Session>,
     attached: bool,
+    marker_expected: bool,
 }
 
 /// A snapshot of an owner's actual IO generation. It deliberately accepts no
@@ -68,6 +75,111 @@ pub struct ReclamationProof {
     revision: u64,
 }
 
+/// Opaque completion of the isolated owner clear. The runtime retains its
+/// private next-plan claim even if this handle is dropped before durability.
+/// Only all configured synchronous and asynchronous WAL copies can unlock it.
+pub struct PendingReclamation {
+    state: Arc<PendingReclamationState>,
+}
+
+pub(crate) struct PendingReclamationState {
+    engine_generation: Uuid,
+    runtime: Uuid,
+    owner: Uuid,
+    next: Mutex<Option<OwnerIoBundle>>,
+    clear: Mutex<Option<WriteBatch>>,
+    completion: Arc<ClearCompletion>,
+}
+
+impl std::fmt::Debug for PendingReclamation {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("PendingReclamation")
+            .field("owner", &self.state.owner)
+            .field("durable", &self.is_durable())
+            .field("failed", &self.is_failed())
+            .finish()
+    }
+}
+
+impl PendingReclamationState {
+    pub(crate) fn new(
+        generation: Uuid,
+        runtime: Uuid,
+        owner: Uuid,
+        next: OwnerIoBundle,
+        clear: WriteBatch,
+        completion: Arc<ClearCompletion>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            engine_generation: generation,
+            runtime,
+            owner,
+            next: Mutex::new(Some(next)),
+            clear: Mutex::new(Some(clear)),
+            completion,
+        })
+    }
+
+    pub(crate) fn handle(self: &Arc<Self>) -> PendingReclamation {
+        PendingReclamation {
+            state: self.clone(),
+        }
+    }
+    pub(crate) fn finished(&self) -> bool {
+        self.next.lock().unwrap().is_none()
+    }
+}
+
+impl PendingReclamation {
+    /// Identity of the durable owner whose isolated clear is in progress.
+    pub fn owner_id(&self) -> Uuid {
+        self.state.owner
+    }
+    /// True only after all configured clear WAL copies have successfully
+    /// synced.
+    pub fn is_durable(&self) -> bool {
+        self.state.completion.is_durable()
+    }
+    /// An uncertain or skipped clear copy requires recovery; it cannot release
+    /// the private next-plan claim through this handle.
+    pub fn is_failed(&self) -> bool {
+        self.state.completion.is_failed()
+    }
+    /// Transfers the complete next physical plan only after durable clear.
+    /// A stale/duplicate handle cannot return the plan twice.
+    pub fn finish(self) -> std::result::Result<OwnerIoBundle, Self> {
+        let next = if self.is_durable() {
+            self.state.next.lock().unwrap().take()
+        } else {
+            None
+        };
+        match next {
+            Some(next) => Ok(next),
+            None => Err(self),
+        }
+    }
+    pub(crate) fn take_clear(&self, generation: Uuid, runtime: Uuid) -> Result<Option<WriteBatch>> {
+        if self.state.engine_generation != generation || self.state.runtime != runtime {
+            return Err(Error::Other(
+                "clear callback belongs to another engine generation".to_owned(),
+            ));
+        }
+        Ok(self.state.clear.lock().unwrap().take())
+    }
+    pub(crate) fn fail(&self) {
+        self.state.completion.fail();
+    }
+}
+
+impl Drop for PendingReclamation {
+    fn drop(&mut self) {
+        if self.is_durable() {
+            drop(self.state.next.lock().unwrap().take());
+        }
+        // Before durability the engine's private map retains the full claim.
+    }
+}
+
 /// Facts published only after a durable MANIFEST and physical GC retries.
 /// Retained live tails are not counted as reclaimed; statfs prices them later.
 #[derive(Debug, Default)]
@@ -75,6 +187,7 @@ struct RetirementState {
     durable_epoch: u32,
     scan_complete: bool,
     pending_peers: HashSet<u64>,
+    marker: Option<Bytes>,
 }
 
 #[derive(Debug)]
@@ -147,6 +260,7 @@ impl OwnerIoRegistry {
         epoch: u32,
         scan_complete: bool,
         pending_peers: HashSet<u64>,
+        marker: Option<Bytes>,
     ) {
         let mut state = self.retirement.lock().unwrap();
         assert!(epoch >= state.durable_epoch);
@@ -154,6 +268,7 @@ impl OwnerIoRegistry {
             durable_epoch: epoch,
             scan_complete,
             pending_peers,
+            marker,
         };
     }
 
@@ -180,6 +295,45 @@ impl OwnerIoRegistry {
             && state.affected_peers.is_disjoint(&retirement.pending_peers)
     }
 
+    /// Runs only pure ledger/projector accounting under the final revision
+    /// check. Success seals this owner before the caller can publish a clear.
+    pub(crate) fn prepare_retirement<T>(
+        &self,
+        barrier: &ReclamationBarrier,
+        prepare: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<T>> {
+        if barrier.session.engine_generation != self.generation {
+            return Ok(None);
+        }
+        let mut state = barrier.session.state.lock().unwrap();
+        if state.revision != barrier.revision
+            || state.pending != 0
+            || state.sealed
+            || state.unobserved_io
+        {
+            return Ok(None);
+        }
+        let Some(epoch) = state.maximum_epoch else {
+            return Ok(None);
+        };
+        let retirement = self.retirement.lock().unwrap();
+        if !retirement.scan_complete
+            || retirement.durable_epoch < epoch
+            || !state.affected_peers.is_disjoint(&retirement.pending_peers)
+        {
+            return Ok(None);
+        }
+        // In-memory apply can run ahead of WAL persistence. The complete
+        // expected marker image must exist in the durable MANIFEST, not merely
+        // in RfEngine::get_state, before this transition can seal ownership.
+        if state.expected_marker.is_none() || state.expected_marker != retirement.marker {
+            return Ok(None);
+        }
+        let result = prepare()?;
+        state.sealed = true;
+        Ok(Some(result))
+    }
+
     pub(crate) fn try_proof(&self, barrier: &ReclamationBarrier) -> Option<ReclamationProof> {
         if barrier.session.engine_generation != self.generation {
             return None;
@@ -198,7 +352,24 @@ impl OwnerIoRegistry {
     }
 }
 
+impl ReclamationBarrier {
+    pub(crate) fn identity(&self) -> (Uuid, Uuid, u64) {
+        (
+            self.session.engine_generation,
+            self.session.owner,
+            self.session.peer_id,
+        )
+    }
+}
+
 impl OwnerIoSession {
+    pub(crate) fn initialize_marker(&self, marker: Option<Bytes>) {
+        let mut state = self.inner.state.lock().unwrap();
+        if state.expected_marker.is_none() {
+            state.expected_marker = marker;
+        }
+    }
+
     pub(crate) fn revision(&self) -> u64 {
         self.inner.state.lock().unwrap().revision
     }
@@ -237,6 +408,7 @@ impl OwnerIoSession {
         Ok(OwnerIoToken {
             session: self.inner.clone(),
             attached: false,
+            marker_expected: false,
         })
     }
 
@@ -286,16 +458,30 @@ impl OwnerIoToken {
         self.attached = true;
     }
 
-    pub(crate) fn observe_ready(&self, wb: &crate::WriteBatch) {
+    pub(crate) fn observe_ready(&mut self, wb: &crate::WriteBatch) {
         let mut state = self.session.state.lock().unwrap();
+        self.marker_expected = wb
+            .peers
+            .get(&0)
+            .and_then(|peer| peer.states.get(DRAIN_OWNER_STATE_KEY))
+            .is_some_and(|marker| !marker.is_empty());
         state
             .affected_peers
             .extend(wb.peers.keys().copied().filter(|peer| *peer != 0));
     }
 
-    pub(crate) fn observe_epoch(&self, epoch: u32) {
+    pub(crate) fn observe_epoch(&self, epoch: u32, marker: Option<&Bytes>) {
         let mut state = self.session.state.lock().unwrap();
         state.maximum_epoch = Some(state.maximum_epoch.map_or(epoch, |old| old.max(epoch)));
+        if self.marker_expected {
+            if let Some(marker) = marker.filter(|marker| !marker.is_empty()) {
+                // fund_write sees a fixed-size placeholder; persistence sees
+                // the final same-length usage counters in the actual WB.
+                state.expected_marker = Some(marker.clone());
+            } else {
+                state.unobserved_io = true;
+            }
+        }
     }
 
     pub(crate) fn complete(mut self) {
@@ -374,18 +560,18 @@ mod tests {
         let owner = engine.register_at(Uuid::new_v4(), 7, 10).unwrap();
         let barrier = owner.capture_barrier().unwrap();
         assert!(!engine.backing_retired(&barrier));
-        engine.observe_manifest(9, true, HashSet::new());
+        engine.observe_manifest(9, true, HashSet::new(), None);
         assert!(!engine.backing_retired(&barrier));
-        engine.observe_manifest(10, false, HashSet::new());
+        engine.observe_manifest(10, false, HashSet::new(), None);
         assert!(!engine.backing_retired(&barrier));
-        engine.observe_manifest(10, true, [8].iter().copied().collect());
+        engine.observe_manifest(10, true, [8].iter().copied().collect(), None);
         assert!(
             engine.backing_retired(&barrier),
             "another peer's failed unlink cannot freeze the namespace"
         );
-        engine.observe_manifest(10, true, [7].iter().copied().collect());
+        engine.observe_manifest(10, true, [7].iter().copied().collect(), None);
         assert!(!engine.backing_retired(&barrier));
-        engine.observe_manifest(10, true, HashSet::new());
+        engine.observe_manifest(10, true, HashSet::new(), None);
         assert!(engine.backing_retired(&barrier));
         // Lifecycle alone is not a prepaid clear/next-owner capacity proof.
         assert!(engine.try_proof(&barrier).is_none());
@@ -395,18 +581,18 @@ mod tests {
     fn test_new_owner_io_preserves_old_physical_epoch_after_tail_overwrite() {
         let engine = OwnerIoRegistry::new();
         let owner = engine.register_at(Uuid::new_v4(), 7, 5).unwrap();
-        engine.observe_manifest(5, true, HashSet::new());
+        engine.observe_manifest(5, true, HashSet::new(), None);
         let old = owner.capture_barrier().unwrap();
         assert!(engine.backing_retired(&old));
         let mut io = owner.begin_write().unwrap();
         io.attach();
-        io.observe_epoch(6);
-        io.observe_epoch(4); // Lower logical tail cannot erase old physical debt.
+        io.observe_epoch(6, None);
+        io.observe_epoch(4, None); // Lower logical tail cannot erase old physical debt.
         io.complete();
         assert!(!engine.backing_retired(&old));
         let latest = owner.capture_barrier().unwrap();
         assert!(!engine.backing_retired(&latest));
-        engine.observe_manifest(6, true, HashSet::new());
+        engine.observe_manifest(6, true, HashSet::new(), None);
         assert!(engine.backing_retired(&latest));
     }
 
@@ -419,17 +605,17 @@ mod tests {
         let mut wb = crate::WriteBatch::new();
         wb.set_state(8, 8, 0, b"child", b"metadata");
         io.observe_ready(&wb);
-        io.observe_epoch(4);
+        io.observe_epoch(4, None);
         io.attach();
         io.complete();
         let barrier = owner.capture_barrier().unwrap();
-        engine.observe_manifest(4, true, [8].iter().copied().collect());
+        engine.observe_manifest(4, true, [8].iter().copied().collect(), None);
         assert!(!engine.backing_retired(&barrier));
-        engine.observe_manifest(4, true, HashSet::new());
+        engine.observe_manifest(4, true, HashSet::new(), None);
         assert!(engine.backing_retired(&barrier));
         let restarted = OwnerIoRegistry::new();
         let recovered = restarted.register_at(identity, 7, 4).unwrap();
-        restarted.observe_manifest(4, true, HashSet::new());
+        restarted.observe_manifest(4, true, HashSet::new(), None);
         assert!(!restarted.backing_retired(&barrier));
         assert!(restarted.backing_retired(&recovered.capture_barrier().unwrap()));
     }

@@ -6,7 +6,10 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+    },
 };
 
 use bytes::Bytes;
@@ -25,6 +28,35 @@ pub(crate) struct PreparedIo {
     pub(crate) peer_images: u64,
     pub(crate) state_shapes: BTreeMap<(u64, Bytes), u64>,
     pub(crate) ticket: WriteReservation,
+    pub(crate) clear: Option<Arc<ClearCompletion>>,
+    pub(crate) owner_marker_len: Option<u64>,
+}
+
+/// Durability of the isolated owner-clear record, separate from its future
+/// engine-owned compaction. A skipped WAL copy cannot report successful clear.
+#[derive(Debug, Default)]
+pub(crate) struct ClearCompletion(AtomicU8);
+
+impl ClearCompletion {
+    pub(crate) fn is_durable(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 1
+    }
+    pub(crate) fn is_failed(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 2
+    }
+    pub(crate) fn fail(&self) {
+        let _ = self
+            .0
+            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
+    }
+    fn complete(&self, success: bool) {
+        let _ = self.0.compare_exchange(
+            0,
+            if success { 1 } else { 2 },
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
 }
 
 struct CompletionState {
@@ -33,6 +65,9 @@ struct CompletionState {
     pending: Vec<WriteReservation>,
     started: Vec<StartedWrite>,
     owners: Vec<OwnerIoToken>,
+    wal_remaining: u8,
+    wal_failed: bool,
+    clear: Option<Arc<ClearCompletion>>,
 }
 
 struct Completion {
@@ -45,6 +80,7 @@ pub(crate) struct IoStage {
     completion: Arc<Completion>,
     begun: bool,
     finished: bool,
+    wal: bool,
 }
 
 impl std::fmt::Debug for IoStage {
@@ -74,11 +110,15 @@ impl BatchIoStages {
         Self::with_paths(funding, owners, true, secondary, asynchronous, true)
     }
 
-    pub(crate) fn observe_epoch(&self, epoch: u32) {
+    pub(crate) fn observe_epoch(&self, epoch: u32, wb: &[crate::write_batch::PeerBatch]) {
         if let Some(compaction) = &self.compaction {
             let state = compaction.completion.state.lock().unwrap();
             for owner in &state.owners {
-                owner.observe_epoch(epoch);
+                let marker = wb
+                    .iter()
+                    .find(|peer| peer.peer_id == 0)
+                    .and_then(|peer| peer.states.get(crate::reclamation::DRAIN_OWNER_STATE_KEY));
+                owner.observe_epoch(epoch, marker);
             }
         }
     }
@@ -109,6 +149,15 @@ impl BatchIoStages {
         assert!(funding.iter().all(|ticket| ticket.runtime == runtime));
         let count =
             u8::from(primary) + u8::from(secondary) + u8::from(asynchronous) + u8::from(compaction);
+        let clear = funding.iter().find_map(|funding| funding.clear.clone());
+        assert!(
+            funding
+                .iter()
+                .filter_map(|funding| funding.clear.as_ref())
+                .all(|signal| clear
+                    .as_ref()
+                    .is_some_and(|clear| Arc::ptr_eq(clear, signal)))
+        );
         let completion = Arc::new(Completion {
             state: Mutex::new(CompletionState {
                 remaining: count,
@@ -116,18 +165,22 @@ impl BatchIoStages {
                 pending: funding.into_iter().map(|funding| funding.ticket).collect(),
                 started: Vec::new(),
                 owners,
+                wal_remaining: u8::from(primary) + u8::from(secondary) + u8::from(asynchronous),
+                wal_failed: false,
+                clear,
             }),
         });
-        let stage = || IoStage {
+        let stage = |wal| IoStage {
             completion: completion.clone(),
             begun: false,
             finished: false,
+            wal,
         };
         Self {
-            primary: primary.then(stage),
-            secondary: secondary.then(stage),
-            asynchronous: asynchronous.then(stage),
-            compaction: compaction.then(stage),
+            primary: primary.then(|| stage(true)),
+            secondary: secondary.then(|| stage(true)),
+            asynchronous: asynchronous.then(|| stage(true)),
+            compaction: compaction.then(|| stage(false)),
         }
     }
 }
@@ -150,22 +203,34 @@ impl IoStage {
     /// Completes only after this path's required data/directory sync succeeded.
     pub(crate) fn complete(mut self) {
         assert!(self.begun);
-        self.finish(true);
+        self.finish(true, false);
     }
 
     /// A disabled double writer may prove that its queued message never starts
     /// IO. This is cancellation, not a successful Raft acknowledgement.
     pub(crate) fn cancel_without_io(mut self) {
         assert!(!self.begun);
-        self.finish(true);
+        self.finish(true, true);
     }
 
-    fn finish(&mut self, success: bool) {
+    fn finish(&mut self, success: bool, cancelled: bool) {
         assert!(!self.finished);
         self.finished = true;
         let outcome = {
             let mut state = self.completion.state.lock().unwrap();
             state.failed |= !success;
+            if self.wal {
+                state.wal_failed |= !success || cancelled;
+                state.wal_remaining -= 1;
+                if let Some(clear) = &state.clear {
+                    if state.wal_failed {
+                        clear.fail();
+                    }
+                    if state.wal_remaining == 0 {
+                        clear.complete(!state.wal_failed);
+                    }
+                }
+            }
             state.remaining -= 1;
             if state.remaining != 0 {
                 None
@@ -198,7 +263,7 @@ impl IoStage {
 impl Drop for IoStage {
     fn drop(&mut self) {
         if !self.finished {
-            self.finish(false);
+            self.finish(false, false);
         }
     }
 }
@@ -244,6 +309,8 @@ mod tests {
                 peer_images: 0,
                 state_shapes: BTreeMap::new(),
                 ticket,
+                clear: None,
+                owner_marker_len: None,
             }],
             vec![],
             true,
@@ -302,5 +369,62 @@ mod tests {
         drop(stages);
         assert_eq!(budget.available_bytes(1).unwrap(), 1000);
         assert_eq!(budget.available_bytes(2).unwrap(), 1000);
+    }
+    fn clear_stages() -> (Arc<DiskBudget>, BatchIoStages, Arc<ClearCompletion>) {
+        let (budget, stages) = stages();
+        let completion = Arc::new(ClearCompletion::default());
+        stages
+            .primary
+            .as_ref()
+            .unwrap()
+            .completion
+            .state
+            .lock()
+            .unwrap()
+            .clear = Some(completion.clone());
+        (budget, stages, completion)
+    }
+
+    #[test]
+    fn test_clear_latch_waits_every_wal_copy_but_future_compaction_keeps_its_ticket() {
+        let (budget, mut stages, clear) = clear_stages();
+        let mut primary = stages.primary.take().unwrap();
+        primary.begin();
+        primary.complete();
+        assert!(!clear.is_durable());
+        let mut secondary = stages.secondary.take().unwrap();
+        secondary.begin();
+        secondary.complete();
+        assert!(!clear.is_durable());
+        let mut asynchronous = stages.asynchronous.take().unwrap();
+        asynchronous.begin();
+        asynchronous.complete();
+        assert!(clear.is_durable());
+        assert_eq!(
+            budget.available_bytes(1).unwrap(),
+            700,
+            "future compaction still owns the full pending scope"
+        );
+        let mut future = stages.compaction.take().unwrap();
+        future.begin();
+        future.complete();
+    }
+
+    #[test]
+    fn test_skipped_or_dropped_wal_copy_cannot_report_durable_clear() {
+        let (_, mut stages, clear) = clear_stages();
+        stages.secondary.take().unwrap().cancel_without_io();
+        let mut primary = stages.primary.take().unwrap();
+        primary.begin();
+        primary.complete();
+        let mut asynchronous = stages.asynchronous.take().unwrap();
+        asynchronous.begin();
+        asynchronous.complete();
+        assert!(clear.is_failed());
+        assert!(!clear.is_durable());
+        let (_, stages, dropped) = clear_stages();
+        drop(stages);
+        assert!(dropped.is_failed());
+        assert!(!dropped.is_durable());
     }
 }

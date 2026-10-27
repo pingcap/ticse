@@ -136,6 +136,8 @@ impl RecoveryIoPlan {
                 peer_images: 0,
                 state_shapes: Default::default(),
                 ticket,
+                clear: None,
+                owner_marker_len: None,
             };
             epochs.insert(epoch, BatchIoStages::recovery(funding, dir != wal_dir));
         }

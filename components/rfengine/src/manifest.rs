@@ -281,6 +281,10 @@ impl Manifest {
                 self.epoch_id,
                 !self.orphan_scan_needed,
                 self.pending_deletions.keys().map(|path| path.0).collect(),
+                self.peers
+                    .get(&0)
+                    .and_then(|peer| peer.states.get(crate::reclamation::DRAIN_OWNER_STATE_KEY))
+                    .cloned(),
             );
         }
     }

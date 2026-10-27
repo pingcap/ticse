@@ -6,7 +6,7 @@
 //! uncompressed data, filesystem allocation units and complete Ready counts.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -17,10 +17,13 @@ use uuid::Uuid;
 
 use crate::{
     WriteBatch,
-    budgeted_io::{BatchIoStages, IoStage, PreparedIo},
+    budgeted_io::{BatchIoStages, ClearCompletion, IoStage, PreparedIo},
     disk_budget::{BudgetError, DeviceCharge, DeviceId, DeviceLimit, DiskBudget, WriteReservation},
     io_metadata::MetadataProjection,
-    reclamation::{OwnerIoSession, OwnerIoToken},
+    reclamation::{
+        DRAIN_OWNER_STATE_KEY, OwnerIoRegistry, OwnerIoSession, OwnerIoToken, PendingReclamation,
+        PendingReclamationState, ReclamationBarrier,
+    },
     utils::filesystem_allocation_unit,
 };
 
@@ -658,6 +661,7 @@ pub(crate) struct IoRuntime {
     pub(crate) admission_headroom: u64,
     maximum_encoded_batch: u64,
     owner_generation: Mutex<Option<Uuid>>,
+    pending_clear: Mutex<HashMap<Uuid, Arc<PendingReclamationState>>>,
 }
 
 impl std::fmt::Debug for IoRuntime {
@@ -693,6 +697,7 @@ impl IoRuntime {
             admission_headroom,
             maximum_encoded_batch,
             owner_generation: Mutex::new(None),
+            pending_clear: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -719,6 +724,14 @@ impl IoRuntime {
             .layout
             .quote_owner(remaining)?
             .reserve(&self.budget, 0)?;
+        self.initialize_backend(&mut bundle)?;
+        bundle.quote.limits = limits;
+        bundle.usage = used;
+        bundle.runtime = Arc::downgrade(self);
+        Ok(bundle)
+    }
+
+    fn initialize_backend(&self, bundle: &mut OwnerIoBundle) -> Result<(), BudgetError> {
         let rotations = bundle.quote.backend_rotations;
         let backend = self.layout.quote(
             OwnerIoLimits {
@@ -735,10 +748,139 @@ impl IoRuntime {
             rotations,
             last_revision: None,
         });
-        bundle.quote.limits = limits;
-        bundle.usage = used;
-        bundle.runtime = Arc::downgrade(self);
-        Ok(bundle)
+        Ok(())
+    }
+
+    /// Builds only the fixed isolated Store-0 tombstone. Pure atomic rollover
+    /// follows the final backend generation/revision check, never caller
+    /// ranges.
+    pub(crate) fn prepare_reclamation(
+        self: &Arc<Self>,
+        registry: &OwnerIoRegistry,
+        barrier: &ReclamationBarrier,
+        owner: &mut OwnerIoBundle,
+        marker_present: bool,
+    ) -> crate::Result<Option<PendingReclamation>> {
+        self.prepare_reclamation_with_sampler(registry, barrier, owner, marker_present, || {
+            self.layout.refresh_space(&self.budget);
+        })
+    }
+
+    fn prepare_reclamation_with_sampler(
+        self: &Arc<Self>,
+        registry: &OwnerIoRegistry,
+        barrier: &ReclamationBarrier,
+        owner: &mut OwnerIoBundle,
+        marker_present: bool,
+        sample: impl FnOnce(),
+    ) -> crate::Result<Option<PendingReclamation>> {
+        let (generation, owner_id, peer_id) = barrier.identity();
+        if *self.owner_generation.lock().unwrap() != Some(generation)
+            || owner
+                .runtime
+                .upgrade()
+                .is_none_or(|runtime| runtime.identity != self.identity)
+            || owner
+                .owner
+                .is_some_and(|owner| owner != (owner_id, peer_id))
+        {
+            return Err(
+                BudgetError::Invalid("reclamation belongs to another owner generation").into(),
+            );
+        }
+        if let Some(pending) = self.pending_clear.lock().unwrap().get(&owner_id) {
+            return Ok(Some(pending.handle()));
+        }
+        if !marker_present {
+            return Err(crate::Error::Other(
+                "durable Store drain marker is missing".to_owned(),
+            ));
+        }
+        if !registry.backing_retired(barrier) {
+            return Ok(None);
+        }
+        let fence = self.budget.require_fresh_sample();
+        sample();
+        let mut clear = WriteBatch::new();
+        clear.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, b"");
+        assert_eq!(clear.estimated_size(), 67);
+        let (mut limits, files) = self.footprint(&clear)?;
+        limits.manifest_growth_bytes = 0;
+        let clear_quote = self.layout.quote(limits, 0)?;
+        let next_quote = self.layout.quote_owner(owner.quote.limits)?;
+        let completion = Arc::new(ClearCompletion::default());
+        let prepared = registry.prepare_retirement(barrier, || {
+            let mut state = self.state.lock().unwrap();
+            state
+                .projection
+                .project_and_fund(&clear, files, |_, _, growth| {
+                    if growth != 0 {
+                        return Err(BudgetError::Invalid("owner clear expanded metadata"));
+                    }
+                    let backend = owner
+                        .backend
+                        .as_mut()
+                        .ok_or(BudgetError::Invalid("owner backend plan missing"))?;
+                    let backend_before = backend.reservation.charges().to_vec();
+                    // Recombining partitions never changes global P. Only the
+                    // following rollover mutates the per-device ledger, atomically.
+                    owner.reservation.merge(backend.reservation.take_all())?;
+                    let mut original = owner.reservation.take_all();
+                    let next = match original.rollover(
+                        &next_quote.charges(),
+                        &clear_quote.charges(),
+                        &fence,
+                    ) {
+                        Ok(next) => next,
+                        Err(error) => {
+                            backend.reservation = original
+                                .split(&backend_before)
+                                .expect("unchanged original owner backend partition");
+                            owner.reservation = original;
+                            return Err(error);
+                        }
+                    };
+                    let mut next = OwnerIoBundle {
+                        quote: next_quote,
+                        reservation: next,
+                        runtime: Arc::downgrade(self),
+                        usage: OwnerIoUsage::default(),
+                        backend: None,
+                        owner: None,
+                    };
+                    self.initialize_backend(&mut next)
+                        .expect("complete next quote contains its backend plan");
+                    Ok((next, original.take_all()))
+                })
+                .map_err(crate::Error::from)
+        })?;
+        let Some((next, ticket)) = prepared else {
+            return Ok(None);
+        };
+        clear.io_funding.push(PreparedIo {
+            runtime: self.identity,
+            encoded_bytes: limits.uncompressed_bytes,
+            log_entries: 0,
+            peer_images: 1,
+            state_shapes: Default::default(),
+            ticket,
+            clear: Some(completion.clone()),
+            owner_marker_len: None,
+        });
+        owner.owner = Some((owner_id, peer_id));
+        let pending = PendingReclamationState::new(
+            generation,
+            self.identity,
+            owner_id,
+            next,
+            clear,
+            completion,
+        );
+        let result = pending.handle();
+        let mut map = self.pending_clear.lock().unwrap();
+        map.retain(|_, pending| !pending.finished());
+        assert!(map.insert(owner_id, pending).is_none());
+        Ok(Some(result))
     }
 
     /// Extracts one prepaid finite rotation round. It does not reserve new
@@ -802,6 +944,8 @@ impl IoRuntime {
                 peer_images: 0,
                 state_shapes: Default::default(),
                 ticket,
+                clear: None,
+                owner_marker_len: None,
             };
             let copies = BatchIoStages::sealing(
                 prepared(round.split(&wal)?),
@@ -840,6 +984,16 @@ impl IoRuntime {
         wb: &mut WriteBatch,
         headroom: u64,
     ) -> Result<(), BudgetError> {
+        if wb
+            .peers
+            .get(&0)
+            .and_then(|peer| peer.states.get(DRAIN_OWNER_STATE_KEY))
+            .is_some_and(|marker| !marker.is_empty())
+        {
+            return Err(BudgetError::Invalid(
+                "Store drain marker requires an owner IO token",
+            ));
+        }
         let (limits, _) = self.footprint(wb)?;
         let mut bundle = self
             .layout
@@ -878,6 +1032,19 @@ impl IoRuntime {
                 ));
             }
             Some((owner_id, peer_id))
+        } else {
+            None
+        };
+        let owner_marker_len = if token.is_some() {
+            let marker = wb
+                .peers
+                .get(&0)
+                .and_then(|peer| peer.states.get(DRAIN_OWNER_STATE_KEY))
+                .filter(|marker| !marker.is_empty())
+                .ok_or(BudgetError::Invalid(
+                    "owner Ready must carry its durable marker",
+                ))?;
+            Some(marker.len() as u64)
         } else {
             None
         };
@@ -974,17 +1141,20 @@ impl IoRuntime {
                             })
                             .collect::<BTreeMap<_, _>>(),
                         ticket,
+                        clear: None,
+                        owner_marker_len,
                     },
                     usage,
                 ))
             })?;
         state.window_bound = next_window;
+        drop(state);
         owner.usage = prepared.1;
         if token_identity.is_some() {
             owner.owner = token_identity;
         }
         wb.io_funding.push(prepared.0);
-        if let Some(token) = token {
+        if let Some(mut token) = token {
             token.observe_ready(wb);
             wb.attach_owner_io(token);
         }
@@ -992,6 +1162,54 @@ impl IoRuntime {
     }
 
     pub(crate) fn validate(&self, wb: &WriteBatch) -> Result<(), BudgetError> {
+        if wb
+            .peers
+            .get(&0)
+            .and_then(|peer| peer.states.get(DRAIN_OWNER_STATE_KEY))
+            .is_some_and(|marker| !marker.is_empty())
+            && !wb
+                .io_funding
+                .iter()
+                .any(|funding| funding.owner_marker_len.is_some())
+        {
+            return Err(BudgetError::Invalid(
+                "Store drain marker lost its owner IO token",
+            ));
+        }
+        if wb.io_funding.iter().any(|funding| funding.clear.is_some()) {
+            let isolated = wb.io_funding.len() == 1
+                && wb.peers.len() == 1
+                && wb.peers.get(&0).is_some_and(|peer| {
+                    peer.region_id == 0
+                        && peer.keyspace_id == 0
+                        && peer.truncated_idx == 0
+                        && peer.raft_logs.is_empty()
+                        && peer.states.len() == 1
+                        && peer
+                            .states
+                            .get(DRAIN_OWNER_STATE_KEY)
+                            .is_some_and(|value| value.is_empty())
+                });
+            if !isolated {
+                return Err(BudgetError::Invalid(
+                    "owner clear must remain an isolated fixed-shape batch",
+                ));
+            }
+        }
+        for funding in &wb.io_funding {
+            if let Some(length) = funding.owner_marker_len {
+                if wb
+                    .peers
+                    .get(&0)
+                    .and_then(|peer| peer.states.get(DRAIN_OWNER_STATE_KEY))
+                    .is_none_or(|marker| marker.len() as u64 != length)
+                {
+                    return Err(BudgetError::Invalid(
+                        "owner marker changed shape after funding",
+                    ));
+                }
+            }
+        }
         let (actual, _) = self.footprint(wb)?;
         let mut bytes = 0u64;
         let mut entries = 0u64;
@@ -1260,7 +1478,7 @@ mod tests {
     fn state_batch() -> WriteBatch {
         let mut wb = WriteBatch::new();
         wb.set_state(7, 7, 0, b"metadata", &[5; 128]);
-        wb.set_state(0, 0, 0, b"owner-marker", &[0; 128]);
+        wb.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, &[0; 128]);
         wb
     }
 
@@ -1282,7 +1500,11 @@ mod tests {
         assert_eq!(usage.ready_batches, 1);
         assert_eq!(usage.uncompressed_bytes, wb.estimated_size() as u64);
         runtime.validate(&wb).unwrap();
-        wb.set_state(0, 0, 0, b"owner-marker", &[9; 128]);
+        wb.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, &[9; 128]);
+        runtime.validate(&wb).unwrap();
+        wb.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, &[9; 127]);
+        runtime.validate(&wb).unwrap_err();
+        wb.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, &[9; 128]);
         runtime.validate(&wb).unwrap();
         // A different retained key cannot hide under the same byte/count sum.
         wb.peers.get_mut(&7).unwrap().meta.remove_state(b"metadata");
@@ -1354,6 +1576,7 @@ mod tests {
         let first = runtime();
         let second = runtime();
         let mut wb = state_batch();
+        wb.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, b"");
         first.prepare_internal(&mut wb, 0).unwrap();
         first.validate(&wb).unwrap();
         second.validate(&wb).unwrap_err();
@@ -1365,6 +1588,7 @@ mod tests {
     fn test_merging_prepaid_batches_preserves_every_state_shape() {
         let runtime = runtime();
         let mut first = state_batch();
+        first.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, b"");
         let mut second = WriteBatch::new();
         second.set_state(8, 8, 0, b"split-child", &[6; 256]);
         runtime.prepare_internal(&mut first, 0).unwrap();
@@ -1416,7 +1640,9 @@ mod tests {
             },
         )
         .unwrap();
-        engine.write(state_batch()).unwrap_err();
+        let mut wb = WriteBatch::new();
+        wb.set_state(7, 7, 0, b"metadata", b"data");
+        engine.write(wb).unwrap_err();
         assert!(engine.get_state(7, b"metadata").is_none());
         engine.stop_worker(true);
     }
@@ -1639,7 +1865,7 @@ mod tests {
         // A new control-only Ready dirties the new epoch, yet its original
         // quota includes another seal without any unrelated business write.
         let mut control = state_batch();
-        control.set_state(0, 0, 0, b"owner-marker", &[8; 128]);
+        control.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, &[8; 128]);
         owner
             .fund_write(&mut control, session.begin_write().unwrap())
             .unwrap();
@@ -1714,5 +1940,417 @@ mod tests {
         );
         drop(funded);
         drop(window);
+    }
+    fn restored_runtime() -> (
+        Arc<IoRuntime>,
+        crate::reclamation::OwnerIoRegistry,
+        OwnerIoSession,
+    ) {
+        let layout = Arc::new(independent_layout());
+        let budget = layout.new_budget(100).unwrap();
+        assert!(budget.finish_sample(
+            budget.begin_sample(),
+            &[Some(1 << 34), Some(1 << 34), Some(1 << 34)]
+        ));
+        let projection = MetadataProjection::from_snapshot([(
+            0,
+            vec![(bytes::Bytes::copy_from_slice(DRAIN_OWNER_STATE_KEY), 128)],
+            0,
+        )])
+        .unwrap();
+        let runtime = IoRuntime::new(layout, budget, projection, 0, 255 << 20, 0).unwrap();
+        let registry = crate::reclamation::OwnerIoRegistry::new();
+        runtime
+            .bind_owner_generation(registry.generation())
+            .unwrap();
+        let session = registry.register_at(Uuid::new_v4(), 7, 1).unwrap();
+        session.initialize_marker(Some(bytes::Bytes::from(vec![3; 128])));
+        registry.observe_manifest(
+            1,
+            true,
+            Default::default(),
+            Some(bytes::Bytes::from(vec![3; 128])),
+        );
+        (runtime, registry, session)
+    }
+
+    #[test]
+    fn test_failed_clear_rollover_keeps_original_usage_projection_and_both_partitions() {
+        let (runtime, registry, session) = restored_runtime();
+        let mut owner = runtime
+            .reserve_owner(limits(), OwnerIoUsage::default())
+            .unwrap();
+        let business = owner.reservation.charges().to_vec();
+        let backend = owner
+            .backend
+            .as_ref()
+            .unwrap()
+            .reservation
+            .charges()
+            .to_vec();
+        let image = runtime.state.lock().unwrap().projection.image_bound();
+        let barrier = session.capture_barrier().unwrap();
+        runtime
+            .prepare_reclamation_with_sampler(&registry, &barrier, &mut owner, true, || {
+                assert!(runtime.budget.finish_sample(
+                    runtime.budget.begin_sample(),
+                    &[Some(100), Some(100), Some(100)]
+                ));
+            })
+            .unwrap_err();
+        assert_eq!(owner.reservation.charges(), business.as_slice());
+        assert_eq!(
+            owner.backend.as_ref().unwrap().reservation.charges(),
+            backend.as_slice()
+        );
+        assert_eq!(owner.usage(), OwnerIoUsage::default());
+        assert_eq!(
+            runtime.state.lock().unwrap().projection.image_bound(),
+            image
+        );
+        assert!(runtime.pending_clear.lock().unwrap().is_empty());
+        drop(session.begin_write().unwrap()); // Failure did not seal the owner.
+    }
+
+    #[test]
+    fn test_pending_clear_rolls_at_low_space_and_drop_keeps_next_claim() {
+        let (runtime, registry, session) = restored_runtime();
+        let original = limits();
+        let mut owner = runtime
+            .reserve_owner(original, OwnerIoUsage::default())
+            .unwrap();
+        let next = runtime.layout.quote_owner(original).unwrap();
+        let mut clear = WriteBatch::new();
+        clear.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, b"");
+        let (mut cost, _) = runtime.footprint(&clear).unwrap();
+        cost.manifest_growth_bytes = 0;
+        let clear_cost = runtime.layout.quote(cost, 0).unwrap();
+        let image = runtime.state.lock().unwrap().window_bound;
+        let mut free = [100u64; 3];
+        for charge in next
+            .charges()
+            .into_iter()
+            .chain(clear_cost.charges())
+            .chain([runtime.layout.data.charge(image, 1).unwrap()])
+        {
+            free[(charge.device - 1) as usize] += charge.bytes;
+        }
+        let observe = || {
+            assert!(
+                runtime
+                    .budget
+                    .finish_sample(runtime.budget.begin_sample(), &free.map(Some))
+            );
+        };
+        observe();
+        runtime
+            .layout
+            .quote_owner(original)
+            .unwrap()
+            .reserve(&runtime.budget, 0)
+            .unwrap_err();
+        let barrier = session.capture_barrier().unwrap();
+        let pending = runtime
+            .prepare_reclamation_with_sampler(&registry, &barrier, &mut owner, true, observe)
+            .unwrap()
+            .unwrap();
+        session.begin_write().unwrap_err();
+        assert!(!pending.is_durable());
+        let pending = pending.finish().unwrap_err();
+        drop(pending);
+        assert_eq!(runtime.budget.available_bytes(1).unwrap(), 100);
+        assert_eq!(runtime.pending_clear.lock().unwrap().len(), 1);
+        let pending = runtime.pending_clear.lock().unwrap()[&session.owner_id()].handle();
+        assert!(!pending.is_durable());
+        assert!(!pending.is_failed());
+        // A handle can neither expose the clear for a different incarnation,
+        // nor claim the next plan before the isolated clear has synced.
+        match pending.take_clear(Uuid::new_v4(), runtime.identity()) {
+            Err(_) => {}
+            Ok(_) => panic!("foreign clear callback was accepted"),
+        }
+        assert!(!runtime.pending_clear.lock().unwrap()[&session.owner_id()].finished());
+    }
+
+    #[test]
+    fn test_isolated_clear_syncs_all_copies_without_more_business() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = tempfile::tempdir().unwrap();
+        let secondary = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::new(64 << 20);
+        cfg.wal_sync_dir = primary.path().to_str().unwrap().to_owned();
+        cfg.wal_secondary_dir = secondary.path().to_str().unwrap().to_owned();
+        let engine = crate::RfEngine::open_with_io_budget(
+            dir.path(),
+            &cfg,
+            None,
+            None,
+            crate::IoAdmissionConfig {
+                minimum_free: 0,
+                admission_headroom: 0,
+            },
+        )
+        .unwrap();
+        let session = engine.register_owner_io(Uuid::new_v4(), 7).unwrap();
+        let mut owner = engine
+            .reserve_owner_io(limits(), OwnerIoUsage::default())
+            .unwrap();
+        let mut wb = state_batch();
+        wb.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, &[0; 128]);
+        owner
+            .fund_write(&mut wb, session.begin_write().unwrap())
+            .unwrap();
+        // Same-size counter backfill must become the expected durable image,
+        // rather than the placeholder observed by the funding operation.
+        wb.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, &[3; 128]);
+        engine.write(wb).unwrap();
+        futures::executor::block_on(engine.seal_owner_io(&mut owner, &session).unwrap())
+            .unwrap()
+            .unwrap();
+        let barrier = session.capture_barrier().unwrap();
+        let pending = engine
+            .prepare_owner_reclamation(&barrier, &mut owner)
+            .unwrap()
+            .unwrap();
+        assert!(!pending.is_durable());
+        assert!(engine.get_state(0, DRAIN_OWNER_STATE_KEY).is_some());
+        drop(pending); // The runtime still owns the full private next claim.
+        let pending = engine
+            .prepare_owner_reclamation(&barrier, &mut owner)
+            .unwrap()
+            .unwrap();
+        engine.persist_owner_clear(&pending).unwrap();
+        assert!(crate::test_util::try_wait(|| pending.is_durable(), 5));
+        assert!(engine.get_state(0, DRAIN_OWNER_STATE_KEY).is_none());
+        session.begin_write().unwrap_err();
+        let duplicate = engine
+            .prepare_owner_reclamation(&barrier, &mut owner)
+            .unwrap()
+            .unwrap();
+        let mut next = pending.finish().unwrap();
+        duplicate.finish().unwrap_err();
+        assert_eq!(next.usage(), OwnerIoUsage::default());
+        assert_eq!(next.limits().ready_batches, limits().ready_batches);
+        let later = engine.register_owner_io(Uuid::new_v4(), 8).unwrap();
+        let mut later_batch = WriteBatch::new();
+        later_batch.set_state(8, 8, 0, b"metadata", &[5; 128]);
+        later_batch.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, &[4; 128]);
+        owner
+            .fund_write(&mut later_batch, later.begin_write().unwrap())
+            .unwrap_err();
+        next.fund_write(&mut later_batch, later.begin_write().unwrap())
+            .unwrap();
+        engine.write(later_batch).unwrap();
+        engine.stop_worker(true);
+    }
+
+    #[test]
+    fn test_restart_before_clear_keeps_marker_and_rejects_old_clear_callback() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::Config::new(64 << 20);
+        let identity = Uuid::new_v4();
+        let pending;
+        {
+            let engine = crate::RfEngine::open_with_io_budget(
+                dir.path(),
+                &cfg,
+                None,
+                None,
+                crate::IoAdmissionConfig {
+                    minimum_free: 0,
+                    admission_headroom: 0,
+                },
+            )
+            .unwrap();
+            let session = engine.register_owner_io(identity, 7).unwrap();
+            let mut owner = engine
+                .reserve_owner_io(limits(), OwnerIoUsage::default())
+                .unwrap();
+            let mut wb = state_batch();
+            wb.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, &[3; 128]);
+            owner
+                .fund_write(&mut wb, session.begin_write().unwrap())
+                .unwrap();
+            engine.write(wb).unwrap();
+            futures::executor::block_on(engine.seal_owner_io(&mut owner, &session).unwrap())
+                .unwrap()
+                .unwrap();
+            pending = engine
+                .prepare_owner_reclamation(&session.capture_barrier().unwrap(), &mut owner)
+                .unwrap()
+                .unwrap();
+            engine.stop_worker(true);
+        }
+        let reopened = crate::RfEngine::open_with_io_budget(
+            dir.path(),
+            &cfg,
+            None,
+            None,
+            crate::IoAdmissionConfig {
+                minimum_free: 0,
+                admission_headroom: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            reopened
+                .get_state(0, DRAIN_OWNER_STATE_KEY)
+                .unwrap()
+                .as_ref(),
+            &[3; 128]
+        );
+        reopened.persist_owner_clear(&pending).unwrap_err();
+        assert!(!pending.is_durable());
+        let recovered = reopened.register_owner_io(identity, 7).unwrap();
+        assert!(recovered.capture_barrier().is_some());
+        reopened.stop_worker(true);
+    }
+    #[test]
+    fn test_applied_only_marker_cannot_authorize_public_reclamation() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::Config::new(64 << 20);
+        let engine = crate::RfEngine::open_with_io_budget(
+            dir.path(),
+            &cfg,
+            None,
+            None,
+            crate::IoAdmissionConfig {
+                minimum_free: 0,
+                admission_headroom: 0,
+            },
+        )
+        .unwrap();
+        let session = engine.register_owner_io(Uuid::new_v4(), 7).unwrap();
+        let mut owner = engine
+            .reserve_owner_io(limits(), OwnerIoUsage::default())
+            .unwrap();
+        let mut applied = state_batch();
+        owner
+            .fund_write(&mut applied, session.begin_write().unwrap())
+            .unwrap();
+        engine.apply(&applied); // Deliberately not persisted to any WAL.
+        let (_, owners, funding) = applied.into_io_parts();
+        // Simulate an erroneous early IO callback: the independent durable
+        // MANIFEST-marker fence must still prevent public owner reclamation.
+        for token in owners {
+            token.complete();
+        }
+        drop(funding);
+        futures::executor::block_on(engine.seal_owner_io(&mut owner, &session).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(engine.get_state(0, DRAIN_OWNER_STATE_KEY).is_some());
+        let barrier = session.capture_barrier().unwrap();
+        assert!(engine.owner_io.backing_retired(&barrier));
+        assert!(
+            engine
+                .prepare_owner_reclamation(&barrier, &mut owner)
+                .unwrap()
+                .is_none(),
+            "an in-memory marker is not a durable owner record"
+        );
+        drop(session.begin_write().unwrap());
+        engine.stop_worker(true);
+    }
+
+    #[test]
+    fn test_modified_or_failed_clear_stays_private_and_cannot_release_next_plan() {
+        let (runtime, registry, session) = restored_runtime();
+        let mut owner = runtime
+            .reserve_owner(limits(), OwnerIoUsage::default())
+            .unwrap();
+        let barrier = session.capture_barrier().unwrap();
+        let pending = runtime
+            .prepare_reclamation_with_sampler(&registry, &barrier, &mut owner, true, || {
+                assert!(runtime.budget.finish_sample(
+                    runtime.budget.begin_sample(),
+                    &[Some(1 << 34), Some(1 << 34), Some(1 << 34)]
+                ));
+            })
+            .unwrap()
+            .unwrap();
+        let mut clear = pending
+            .take_clear(registry.generation(), runtime.identity())
+            .unwrap()
+            .unwrap();
+        runtime.validate(&clear).unwrap();
+        clear
+            .peers
+            .get_mut(&0)
+            .unwrap()
+            .meta
+            .remove_state(DRAIN_OWNER_STATE_KEY);
+        clear.set_state(0, 0, 0, b"\x0ewitness-drain-v2", b"");
+        assert_eq!(clear.estimated_size(), 67);
+        runtime.validate(&clear).unwrap_err();
+        clear.set_state(0, 0, 0, b"other-key", b"");
+        runtime.validate(&clear).unwrap_err();
+        pending.fail();
+        assert!(pending.is_failed());
+        let pending = pending.finish().unwrap_err();
+        drop(pending);
+        assert!(!runtime.pending_clear.lock().unwrap()[&session.owner_id()].finished());
+    }
+
+    #[test]
+    fn test_drop_after_durable_clear_releases_plan_and_restart_has_no_owner_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::Config::new(64 << 20);
+        {
+            let engine = crate::RfEngine::open_with_io_budget(
+                dir.path(),
+                &cfg,
+                None,
+                None,
+                crate::IoAdmissionConfig {
+                    minimum_free: 0,
+                    admission_headroom: 0,
+                },
+            )
+            .unwrap();
+            let session = engine.register_owner_io(Uuid::new_v4(), 7).unwrap();
+            let mut owner = engine
+                .reserve_owner_io(limits(), OwnerIoUsage::default())
+                .unwrap();
+            let mut wb = state_batch();
+            owner
+                .fund_write(&mut wb, session.begin_write().unwrap())
+                .unwrap();
+            engine.write(wb).unwrap();
+            futures::executor::block_on(engine.seal_owner_io(&mut owner, &session).unwrap())
+                .unwrap()
+                .unwrap();
+            let pending = engine
+                .prepare_owner_reclamation(&session.capture_barrier().unwrap(), &mut owner)
+                .unwrap()
+                .unwrap();
+            engine.persist_owner_clear(&pending).unwrap();
+            assert!(crate::test_util::try_wait(|| pending.is_durable(), 5));
+            let runtime = engine.io_runtime.as_ref().unwrap();
+            let retained = runtime.pending_clear.lock().unwrap()[&session.owner_id()].clone();
+            drop(pending);
+            assert!(retained.finished());
+            engine.stop_worker(true);
+        }
+        let reopened = crate::RfEngine::open_with_io_budget(
+            dir.path(),
+            &cfg,
+            None,
+            None,
+            crate::IoAdmissionConfig {
+                minimum_free: 0,
+                admission_headroom: 0,
+            },
+        )
+        .unwrap();
+        assert!(reopened.get_state(0, DRAIN_OWNER_STATE_KEY).is_none());
+        let fake = reopened.register_owner_io(Uuid::new_v4(), 7).unwrap();
+        let mut owner = reopened
+            .reserve_owner_io(limits(), OwnerIoUsage::default())
+            .unwrap();
+        reopened
+            .prepare_owner_reclamation(&fake.capture_barrier().unwrap(), &mut owner)
+            .unwrap_err();
+        reopened.stop_worker(true);
     }
 }

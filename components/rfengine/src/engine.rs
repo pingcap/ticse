@@ -50,7 +50,10 @@ use crate::{
     manifest::{Manifest, manifest_path, persist_change_set},
     metrics::*,
     peers::RaftPeers,
-    reclamation::{OwnerIoRegistry, OwnerIoSession, ReclamationBarrier, ReclamationProof},
+    reclamation::{
+        DRAIN_OWNER_STATE_KEY, OwnerIoRegistry, OwnerIoSession, PendingReclamation,
+        ReclamationBarrier, ReclamationProof,
+    },
     service_worker::{DfsWorkerStatus, ServiceTask, ServiceWorker, WalProgress},
     write_batch::{PeerBatch, WriteBatch},
     *,
@@ -570,12 +573,56 @@ impl RfEngineCore {
     /// Re-registration of the same owner returns its existing IO generation.
     pub fn register_owner_io(&self, owner_id: uuid::Uuid, peer_id: u64) -> Result<OwnerIoSession> {
         let writer = self.writer.lock().unwrap();
-        self.owner_io
-            .register_at(owner_id, peer_id, writer.get_epoch_id())
+        let session = self
+            .owner_io
+            .register_at(owner_id, peer_id, writer.get_epoch_id())?;
+        session.initialize_marker(self.get_state(0, DRAIN_OWNER_STATE_KEY));
+        Ok(session)
     }
 
-    /// Asks the backend to certify the complete owner IO generation. Until all
-    /// local writers participate in the certificate this remains fail closed.
+    /// Atomically seals a quiescent owner, rolls unused physical credit into a
+    /// complete next plan, and retains an isolated prepaid owner-clear batch.
+    /// This is an IO-worker operation: fresh sampling runs outside ledger
+    /// locks. Additional owner Ready batches must wait until this
+    /// transition finishes.
+    pub fn prepare_owner_reclamation(
+        &self,
+        barrier: &ReclamationBarrier,
+        owner: &mut OwnerIoBundle,
+    ) -> Result<Option<PendingReclamation>> {
+        let runtime = self
+            .io_runtime
+            .as_ref()
+            .ok_or_else(|| Error::Other("physical IO admission is not enabled".to_owned()))?;
+        runtime.prepare_reclamation(
+            &self.owner_io,
+            barrier,
+            owner,
+            self.get_state(0, DRAIN_OWNER_STATE_KEY).is_some(),
+        )
+    }
+
+    /// Submits exactly the backend's isolated clear; coalescing unrelated
+    /// metadata or logs is forbidden. Success here is the ordinary first-copy
+    /// response; only PendingReclamation::is_durable/finish observes all
+    /// copies.
+    pub fn persist_owner_clear(&self, pending: &PendingReclamation) -> Result<()> {
+        let runtime = self
+            .io_runtime
+            .as_ref()
+            .ok_or_else(|| Error::Other("physical IO admission is not enabled".to_owned()))?;
+        if let Some(clear) = pending.take_clear(self.owner_io.generation(), runtime.identity())? {
+            if let Err(error) = self.write(clear) {
+                pending.fail();
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Legacy lifecycle-only probe. It cannot transfer capacity or authorize
+    /// owner clear and remains fail closed. Use prepare_owner_reclamation for
+    /// the isolated, all-copy-durable clear protocol.
     pub fn try_reclamation_proof(&self, barrier: &ReclamationBarrier) -> Option<ReclamationProof> {
         if !self.owner_io.backing_retired(barrier) {
             return None;
@@ -623,6 +670,7 @@ impl RfEngineCore {
         if let Some(runtime) = &self.io_runtime {
             runtime.validate(&wb)?;
         }
+        let force_async_sync = wb.io_funding.iter().any(|funding| funding.clear.is_some());
         let (peers, owners, funding) = wb.into_io_parts();
         let mut io = BatchIoStages::new(
             funding,
@@ -645,7 +693,7 @@ impl RfEngineCore {
             io.primary.take(),
             io.secondary.take(),
         )?;
-        io.observe_epoch(epoch_id);
+        io.observe_epoch(epoch_id, &wb);
         if rotated {
             self.last_rotate_time
                 .store(now_unix_millis(), Ordering::SeqCst);
@@ -661,6 +709,7 @@ impl RfEngineCore {
             wb,
             asynchronous: io.asynchronous.take(),
             compaction: io.compaction.take(),
+            force_async_sync,
         });
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         let write_size = if rotated {
