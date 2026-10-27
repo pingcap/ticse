@@ -1021,18 +1021,22 @@ impl Config {
     /// A W response must reach the leader before the recovery reserve could be
     /// consumed by its in-flight Append window and queued business proposals.
     pub fn validate_witness_pressure(&self) -> Result<()> {
-        let minimum = self
+        let Some(inflight) = self
+            .raft_max_size_per_msg
+            .0
+            .max(self.raft_entry_max_size.0)
+            .checked_mul(self.witness_max_inflight_msgs as u64)
+        else {
+            return Err(box_err!("witness in-flight byte bound overflow"));
+        };
+        let Some(minimum) = self
             .witness_uncommitted_size_limit
             .0
-            .checked_add(
-                self.raft_max_size_per_msg
-                    .0
-                    .max(self.raft_entry_max_size.0)
-                    .checked_mul(self.witness_max_inflight_msgs as u64)
-                    .ok_or_else(|| box_err!("witness in-flight byte bound overflow"))?,
-            )
+            .checked_add(inflight)
             .and_then(|bytes| bytes.checked_add(self.raft_entry_max_size.0))
-            .ok_or_else(|| box_err!("witness control reserve overflow"))?;
+        else {
+            return Err(box_err!("witness control reserve overflow"));
+        };
         if self.witness_max_inflight_msgs == 0
             || self.witness_max_inflight_msgs > self.raft_max_inflight_msgs
             || self.witness_uncommitted_size_limit.0 < self.raft_entry_max_size.0

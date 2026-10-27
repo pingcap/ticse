@@ -33,7 +33,6 @@ struct Session {
 #[derive(Default)]
 struct RemotePressure {
     request: u64,
-    report: Option<WitnessLogPressure>,
     critical: bool,
     critical_report: Option<WitnessLogPressure>,
 }
@@ -275,7 +274,6 @@ impl WitnessPressure {
         }
         self.flush_pending |=
             pressure.critical || report.get_level() != WitnessLogPressureLevel::PressureNormal;
-        pressure.report = Some(report.clone());
         true
     }
 
