@@ -66,6 +66,19 @@ fn preprocess_split(
                 ..
             }
     ));
+    // In the online path, PeerStorage::handle_raft_ready follows preprocessing
+    // in this same IO batch. Restore changes ShardMeta.ver there, so the final
+    // Ready state must also be written under the new version before publishing
+    // the batch. Stopping after preprocessing alone is not a durable boundary.
+    let store = fsm.peer.get_store();
+    let mut raft_state = store.raft_state;
+    raft_state.last_preprocessed_index = entry.index;
+    write_raft_state(
+        context.raft_wb,
+        fsm.peer.peer_id(),
+        store.shard_meta.as_ref().unwrap(),
+        &raft_state,
+    );
     (batch, messages)
 }
 
@@ -592,6 +605,10 @@ fn test_witness_merge_restore_recovers_control_and_source_lifecycle_after_crash(
                 local.get_region().get_region_epoch().get_version(),
                 expected_version,
                 "{operation}/{phase}"
+            );
+            assert!(
+                load_peer_raft_state(&raft, subject, expected_version).is_some(),
+                "{operation}/{phase}: missing versioned Ready state after reopen"
             );
             let cursor = load_witness_apply_state(&raft, subject).unwrap().unwrap();
             assert_eq!(
