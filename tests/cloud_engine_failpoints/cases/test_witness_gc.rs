@@ -13,11 +13,10 @@ use super::FailpointGuard;
 
 #[test]
 fn test_witness_gc_waits_for_metadata_io_before_truncating() {
-    // Keep absolute free space above the control-entry reserve so this test
-    // isolates percentage-based retention. The mocked device is 100 GiB with
-    // 11 GiB free, or 89% used.
-    let low_watermark =
-        FailpointGuard::new().cfg("mock_disk_space_stats", "return(107374182400,11811160064)");
+    // Establish the initial pressure session below the pre-flush band. A new
+    // witness starts fail-closed until it reports one normal sample.
+    let setup_watermark =
+        FailpointGuard::new().cfg("mock_disk_space_stats", "return(107374182400,17179869184)");
     let mut cluster = new_node_cluster(0, 3);
     cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(20);
     let pd = cluster.pd_client.clone();
@@ -28,6 +27,12 @@ fn test_witness_gc_waits_for_metadata_io_before_truncating() {
     for i in 0..16 {
         cluster.must_put(format!("key-{i}").as_bytes(), b"before-flush");
     }
+    drop(setup_watermark);
+    // Keep absolute free space above the control-entry reserve so this test
+    // isolates percentage-based retention. The mocked device is 100 GiB with
+    // 11 GiB free, or 89% used.
+    let low_watermark =
+        FailpointGuard::new().cfg("mock_disk_space_stats", "return(107374182400,11811160064)");
     let committed = cluster.raft_state(1, 1).unwrap().get_commit();
     let started = Instant::now();
     while load_witness_apply_state(&cluster.get_raft_engine(2), 2)
