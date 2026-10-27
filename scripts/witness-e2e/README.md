@@ -38,10 +38,35 @@ feature branch and publishes
 Leave `update_daily_run_image=false`; do not overwrite shared daily tags.
 Record the run URL and build source SHA. The worker must use the same source.
 
-PD's ordinary `PD Docker Image` workflow only builds an image. Publish the PD
-branch image through an authorized build workflow/registry project; do not use a
-master image in place of the companion PR. Supply that image's full source-SHA
-tag. TiDB must also have an immutable source-SHA tag. Client and MinIO images may use full source-SHA tags or sha256 digests.
+PD's ordinary `PD Docker Image` workflow only builds an image. The scoped
+`Witness PD companion image` workflow publishes only
+`hub.pingcap.net/sunxiaoguang/serverless/pd:pd-logonly-<full-PD-SHA>-amd64`.
+It fixes the source repository to `jiadebin/pd`, verifies the requested commit
+against public open draft PR 11370's head/ancestry, and builds only the binaries.
+The PD Dockerfile's ordinary default `make` target also runs tests, so this
+workflow uses the reviewed `Dockerfile.pd` with explicit `make ... build`.
+Go and Alpine base images are pinned to domestic digests. Registry credentials
+exist only in the publication step, use password-stdin and a private temporary
+Docker config, and never enter build args or artifacts. Existing image tags
+are not overwritten. All publication jobs share one concurrency key.
+
+Dispatch only after the parent task confirms the companion PD tests passed.
+Manual `workflow_dispatch` accepts an exact `pd_sha`. When GitHub does not yet
+register a workflow that exists only in a draft branch, the same workflow can
+be triggered by deliberately pushing the reviewed harness commit to the exact
+branch `codex/witness-pd-image-<40-character-PD-SHA>`. This fallback derives the
+SHA only from that branch name and applies the same PR/ancestry checks. Ordinary
+feature-branch pushes do not build images. Neither trigger changes daily tags.
+No image build is triggered merely by adding this code.
+
+`monitor-images.json` and `dependency-images.json` contain existing domestic
+digests verified by anonymous registry metadata reads. The latter deliberately
+labels its TiDB reference `tidb_baseline_only`: final witness routing acceptance
+requires a TiDB image containing the companion client-go witness-leader patch.
+Do not use that earlier TiDB image as final compatibility evidence. All component
+images may retain an original `tag@sha256:digest` reference without dropping its
+digest. Client/MinIO dependencies and the four zero-replica monitors are also
+pinned by digest.
 The controller needs Python 3.11+; the client image needs Python 3 and PyMySQL; component images need `sh` and
 `pidof`. The generated run identity freezes these image references. Discovery
 requires matching TiKV/PD binary commit hashes and records runtime image digests.
@@ -70,14 +95,14 @@ python3 scripts/witness-e2e/render.py \
   --tikv-image "$TIKV_IMAGE" --worker-image "$TIKV_IMAGE" \
   --pd-image "$PD_IMAGE" --tidb-image "$TIDB_IMAGE" \
   --client-image "$CLIENT_IMAGE" --minio-image "$MINIO_IMAGE" \
-  --monitor-images /private/tmp/witness-monitor-images.json \
+  --monitor-images scripts/witness-e2e/monitor-images.json \
   --state-url '/debug/witness-e2e/regions/{region_id}' \
   --output /private/tmp/witness-20261027-a
 ```
 
 The `--monitor-images` input is a JSON map with exactly four keys:
 `prometheus`, `grafana`, `initializer`, `reloader`. Pin each to a domestic
-Harbor full-SHA tag or sha256 digest even though replicas are zero, so the
+domestic full-SHA tag or sha256 digest even though replicas are zero, so the
 manifest does not inherit RMS's mutable monitoring defaults. The operator's
 `TidbMonitorSpec.Replicas` is a pointer; `getMonitorStatefulSetSkeleton` defaults
 only a nil pointer and preserves explicit zero. Sources:
@@ -247,3 +272,16 @@ test. It never deletes by a
 broad label selector, changes other testbeds, changes node scheduling, or
 restarts a node's container runtime. A four-hour testbed lease bounds resource
 lifetime if the controller is lost. Do not renew it automatically.
+
+## Offline validation after draft submission
+
+```bash
+/opt/homebrew/bin/python3.12 scripts/witness-e2e/test_harness.py
+```
+
+The standard-library fixture suite renders real private manifests, checks
+capability/label/PVC/monitor and total-CPU invariants, exercises mocked
+create/adopt/cleanup failures and owner fencing, checks nullable Full data
+readiness through the actual recovery method, verifies exact-SHA PD source
+selection, and checks that CI secrets stay out of build inputs. It creates no
+remote resources and does not dispatch a workflow.

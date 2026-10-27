@@ -1,0 +1,6 @@
+{
+  "prometheus": "registry-mirror.pingcap.net/prom/prometheus@sha256:3002935850ea69a59816825d4cb718fafcdb9b124e4e6153ebc6894627525f7f",
+  "grafana": "registry-mirror.pingcap.net/grafana/grafana@sha256:b43abed8a2b8c5a4055c3729d77ae11c9646c4b9feefb5c136b7c67dcdad21c0",
+  "initializer": "hub.pingcap.net/mahjonp/monitoring@sha256:15cc76f0a673602dbbdba1102ae1bad2f6a2db33474aa86cb671d656ee527188",
+  "reloader": "hub.pingcap.net/qa/tidb-monitor-reloader@sha256:8c3ad087c70ca654a6c5820941c393c15ecb1cec307b384a942f96db273576fb"
+}

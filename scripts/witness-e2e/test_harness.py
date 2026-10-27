@@ -27,6 +27,7 @@ def module(name, file):
 
 render = module('witness_render', 'render.py')
 run = module('witness_run', 'run.py')
+pd_source = module('witness_pd_source', 'verify_pd_source.py')
 SHA = 'a' * 40
 PD_SHA = 'b' * 40
 IMAGE = 'hub.pingcap.net/example/tikv:' + SHA + '-amd64'
@@ -106,6 +107,22 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(total, 6.5)
             self.assertEqual(total+identity['sdk_cpu_budget'],7)
             self.assertEqual({spec['tikv']['config']['dfs']['s3-endpoint'] for spec in [full,logs]}, {'http://minio:9000'})
+
+    def test_immutable_domestic_references_round_trip_without_losing_digest(self):
+        examples=[
+            'hub-zot.pingcap.net/mirrors/tidbx/tidb:release-nextgen-202603@sha256:'+'d'*64,
+            'registry-mirror.pingcap.net/prom/prometheus@sha256:'+'d'*64,
+            'hub.pingcap.net/example/pd:pd-logonly-'+PD_SHA+'-amd64',
+        ]
+        examples.extend(json.loads((SOURCE/'monitor-images.json').read_text()).values())
+        examples.extend(json.loads((SOURCE/'dependency-images.json').read_text()).values())
+        for reference in examples:
+            with self.subTest(reference=reference):
+                base,version=render.image(reference)
+                self.assertEqual(base+':'+version,reference)
+        for reference in ['registry-mirror.pingcap.net.evil/image@sha256:'+'d'*64,
+                          'hub.pingcap.net/x:tag@sha256:bad', 'hub.pingcap.net/x:latest']:
+            with self.assertRaises(ValueError):render.image(reference)
 
     def test_mutable_images_and_missing_secrets_rejected(self):
         for image in ['hub.pingcap.net/example/image:latest','385595570414.dkr.ecr.us-west-2.amazonaws.com/x:'+SHA]:
@@ -269,6 +286,77 @@ class RuntimeTests(unittest.TestCase):
             with mock.patch.object(exp,'table_regions',return_value=[100]), mock.patch.object(exp,'region',return_value=region), mock.patch.object(exp,'compatible',return_value=True), mock.patch.object(exp,'local',side_effect=local), mock.patch.object(exp,'wait',side_effect=wait), mock.patch.object(exp,'log_cursor',return_value={}), mock.patch.object(exp,'isolate',side_effect=['f-policy','l-policy']), mock.patch.object(exp,'unisolate'), mock.patch.object(exp,'suspend'), mock.patch.object(exp,'restore_faults'), mock.patch.object(exp,'sql',side_effect=[[],checksum,checksum,[]]), mock.patch.object(exp,'record'), mock.patch.object(exp,'recovery_logs'):
                 exp.recovery(snapshot=False,pd_down=False)
             self.assertGreaterEqual(len(f_calls),6)
+
+
+class PdImageSourceTests(unittest.TestCase):
+    def pull(self):
+        return {'number':11370,'state':'open','draft':True,'base':{'ref':'master'},
+                'head':{'sha':PD_SHA,'repo':{'full_name':'jiadebin/pd','private':False}}}
+
+    def test_only_exact_dedicated_push_branch_derives_sha(self):
+        self.assertEqual(pd_source.resolve_sha('push','refs/heads/codex/witness-pd-image-'+PD_SHA,''),PD_SHA)
+        self.assertEqual(pd_source.resolve_sha('workflow_dispatch','refs/heads/codex/log-peer-foundation',PD_SHA),PD_SHA)
+        for event,ref,override in [
+            ('push','refs/heads/cloud-engine',''),
+            ('push','refs/heads/codex/witness-pd-image-'+PD_SHA+'-extra',''),
+            ('push','refs/heads/codex/witness-pd-image-'+PD_SHA,SHA),
+            ('pull_request','refs/pull/6381/merge',PD_SHA),
+        ]:
+            with self.assertRaises(ValueError):pd_source.resolve_sha(event,ref,override)
+
+    def test_public_draft_head_and_ancestor_are_accepted(self):
+        api=mock.Mock(return_value=self.pull())
+        value=pd_source.verify(PD_SHA,api)
+        self.assertEqual(value['image'],'hub.pingcap.net/sunxiaoguang/serverless/pd:pd-logonly-'+PD_SHA+'-amd64')
+        api.assert_called_once_with('repos/tikv/pd/pulls/11370')
+        api=mock.Mock(side_effect=[self.pull(),{'status':'ahead','merge_base_commit':{'sha':SHA}}])
+        self.assertEqual(pd_source.verify(SHA,api)['pr_head_sha'],PD_SHA)
+        self.assertEqual(api.call_args.args[0],'repos/jiadebin/pd/compare/'+SHA+'...'+PD_SHA)
+
+    def test_source_verification_rejects_invalid_inputs_before_api(self):
+        for sha in ['master','HEAD','a'*39,'A'*40,'a'*40+';echo unsafe']:
+            api=mock.Mock()
+            with self.assertRaises(ValueError):pd_source.verify(sha,api)
+            api.assert_not_called()
+
+    def test_private_closed_non_draft_or_wrong_repository_fails(self):
+        examples=[]
+        value=self.pull();value['head']['repo']['private']=True;examples.append(value)
+        value=self.pull();value['head']['repo']['full_name']='other/pd';examples.append(value)
+        value=self.pull();value['state']='closed';examples.append(value)
+        value=self.pull();value['draft']=False;examples.append(value)
+        value=self.pull();value['base']['ref']='release-nextgen-202603';examples.append(value)
+        for value in examples:
+            with self.assertRaises(ValueError):pd_source.verify(PD_SHA,lambda _:value)
+
+    def test_unrelated_or_descendant_commit_fails(self):
+        for comparison in [{'status':'behind','merge_base_commit':{'sha':PD_SHA}},
+                           {'status':'diverged','merge_base_commit':{'sha':'d'*40}},
+                           {'status':'ahead','merge_base_commit':{'sha':'d'*40}}]:
+            api=mock.Mock(side_effect=[self.pull(),comparison])
+            with self.assertRaises(ValueError):pd_source.verify(SHA,api)
+
+    def test_workflow_separates_credentials_from_build_and_pins_actions(self):
+        workflow=(SOURCE.parents[1]/'.github/workflows/witness-pd-image.yml').read_text()
+        self.assertIn("- 'codex/witness-pd-image-*'",workflow)
+        self.assertNotIn('pull_request:',workflow)
+        self.assertNotIn('schedule:',workflow)
+        self.assertIn('repository: jiadebin/pd',workflow)
+        uses=re.findall(r'uses:\s+(\S+)',workflow)
+        self.assertTrue(uses)
+        self.assertTrue(all(re.fullmatch(r'actions/checkout@[0-9a-f]{40}',item) for item in uses))
+        build=workflow.split('- name: Build only the companion PD binaries',1)[1].split('- name: Publish',1)[0]
+        self.assertNotIn('HARBOR_TOKEN',build)
+        self.assertNotIn('GH_TOKEN',build)
+        self.assertIn('--password-stdin',workflow)
+        self.assertIn('refusing to overwrite',workflow)
+        self.assertIn('group: witness-pd-image-publication',workflow)
+        dockerfile=(SOURCE/'Dockerfile.pd').read_text()
+        self.assertIn('make DASHBOARD=0 SWAGGER=0 build',dockerfile)
+        self.assertNotIn('ARG GITHUB_TOKEN',dockerfile)
+        self.assertNotIn('ARG HARBOR',dockerfile)
+        for line in dockerfile.splitlines():
+            if line.startswith('FROM '):self.assertRegex(line,r'@sha256:[0-9a-f]{64}')
 
 
 if __name__=='__main__':
