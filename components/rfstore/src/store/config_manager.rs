@@ -137,6 +137,12 @@ impl ConfigManager for RfstoreConfigManager {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, error).into());
         }
 
+        if self.config.value().store_capability == crate::store::StoreCapability::LogOnly {
+            let mut candidate = self.config.value().clone();
+            candidate.update(change.clone())?;
+            candidate.validate_witness_wire_limits()?;
+        }
+
         if let Some(v) = change.get("local_file_gc_timeout") {
             let timeout = ReadableDuration::from(v.clone());
             if timeout < self.initial_local_file_gc_timeout {

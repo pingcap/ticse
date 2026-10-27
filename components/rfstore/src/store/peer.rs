@@ -758,6 +758,10 @@ impl Peer {
         read_scheduler: Scheduler<crate::store::worker::ReadTask>,
     ) -> Result<Peer> {
         cfg.store_capability.check_peer(&peer)?;
+        if peer.get_is_witness() || region.get_peers().iter().any(|peer| peer.get_is_witness()) {
+            cfg.validate_witness_wire_limits()
+                .map_err(|error| Error::Other(box_err!("{}", error)))?;
+        }
         let peer_id = peer.get_id();
         if peer_id == raft::INVALID_ID {
             return Err(box_err!("invalid peer id"));
@@ -1626,6 +1630,18 @@ impl Peer {
         if !self.is_leader() {
             return;
         }
+        let contains_witness = self
+            .region()
+            .get_peers()
+            .iter()
+            .any(|peer| peer.get_is_witness());
+        self.raft_group.raft.r.max_msg_size = if contains_witness {
+            cfg.raft_max_size_per_msg
+                .0
+                .min(super::witness_pressure::MAX_APPEND_DATA_BYTES)
+        } else {
+            cfg.raft_max_size_per_msg.0
+        };
         let witnesses: Vec<_> = self
             .region()
             .get_peers()
@@ -1634,9 +1650,10 @@ impl Peer {
             .map(|peer| peer.get_id())
             .collect();
         for peer in witnesses {
-            self.raft_group
-                .raft
-                .adjust_max_inflight_msgs(peer, cfg.witness_max_inflight_msgs);
+            self.raft_group.raft.adjust_max_inflight_msgs(
+                peer,
+                super::witness_pressure::MAX_INFLIGHT_APPEND_MESSAGES,
+            );
         }
     }
 
@@ -4767,6 +4784,14 @@ impl Peer {
         change_peers: &[ChangePeerRequest],
         cc: &impl ConfChangeI,
     ) -> Result<()> {
+        if change_peers.iter().any(|change| {
+            change.get_change_type() != ConfChangeType::RemoveNode
+                && change.get_peer().get_is_witness()
+        }) {
+            ctx.cfg
+                .validate_witness_wire_limits()
+                .map_err(|error| Error::Other(box_err!("{}", error)))?;
+        }
         // Check whether current joint state can handle this request
         let mut after_progress = self.check_joint_state(cc)?;
         let current_progress = self.raft_group.status().progress.unwrap().clone();
@@ -5613,6 +5638,18 @@ impl Peer {
         // Internal paths (for example merge's pessimistic lock proposal) and
         // coprocessor rewrites also reach this common admission point. Neither
         // may bypass pressure just because it skipped the PeerMsgHandler guard.
+        if self
+            .region()
+            .get_peers()
+            .iter()
+            .any(|peer| peer.get_is_witness())
+            && super::witness_pressure::needs_resource_admission(&req)
+        {
+            raft_ctx
+                .cfg
+                .validate_witness_wire_limits()
+                .map_err(|error| Error::Other(box_err!("{}", error)))?;
+        }
         if self.witness_blocks_business(&raft_ctx.cfg, &req) {
             super::metrics::WITNESS_PRESSURE_WRITE_REJECTIONS.inc();
             return Err(Error::WitnessLogPressure);
@@ -5640,7 +5677,21 @@ impl Peer {
             req.write_to_bytes()?
         };
 
-        if data.len() as u64 > raft_ctx.cfg.raft_entry_max_size.0 {
+        let entry_limit = if self
+            .region()
+            .get_peers()
+            .iter()
+            .any(|peer| peer.get_is_witness())
+        {
+            raft_ctx
+                .cfg
+                .raft_entry_max_size
+                .0
+                .min(super::witness_pressure::MAX_APPEND_DATA_BYTES)
+        } else {
+            raft_ctx.cfg.raft_entry_max_size.0
+        };
+        if data.len() as u64 > entry_limit {
             error!(
                 "entry is too large";
                 "tag" => self.tag(),
@@ -6337,7 +6388,7 @@ impl Peer {
                     self.raft_group.raft.adjust_max_inflight_msgs(
                         p.get_id(),
                         if p.get_is_witness() {
-                            ctx.cfg.witness_max_inflight_msgs
+                            super::witness_pressure::MAX_INFLIGHT_APPEND_MESSAGES
                         } else {
                             raft_max_inflight_msgs
                         },
@@ -6346,7 +6397,19 @@ impl Peer {
             }
             self.raft_max_inflight_msgs = raft_max_inflight_msgs;
         }
-        self.raft_group.raft.r.max_msg_size = ctx.cfg.raft_max_size_per_msg.0;
+        self.raft_group.raft.r.max_msg_size = if self
+            .region()
+            .get_peers()
+            .iter()
+            .any(|peer| peer.get_is_witness())
+        {
+            ctx.cfg
+                .raft_max_size_per_msg
+                .0
+                .min(super::witness_pressure::MAX_APPEND_DATA_BYTES)
+        } else {
+            ctx.cfg.raft_max_size_per_msg.0
+        };
         self.max_apply_unpersisted_log_limit = ctx.cfg.max_apply_unpersisted_log_limit;
         if self
             .raft_group

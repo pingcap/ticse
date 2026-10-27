@@ -1928,6 +1928,12 @@ impl<'a> PeerMsgHandler<'a> {
             .find(|p| p.get_id() == self.peer.peer_id() && p.get_store_id() == self.ctx.store_id())
             .ok_or_else(|| crate::Error::Other(box_err!("snapshot does not contain local peer")))?;
         self.ctx.cfg.store_capability.check_peer(target)?;
+        if region.get_peers().iter().any(|peer| peer.get_is_witness()) {
+            self.ctx
+                .cfg
+                .validate_witness_wire_limits()
+                .map_err(|error| Error::Other(box_err!("{}", error)))?;
+        }
         if target.get_is_witness() != self.peer.peer.get_is_witness() {
             return Err(box_err!("snapshot attempts to switch peer capability"));
         }

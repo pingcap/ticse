@@ -20,6 +20,8 @@ use super::{Config, CustomRaftLog, CustomRaftLogType};
 /// Local configuration may lower Full admission, never enlarge W's promise.
 pub const MAX_UNCOMMITTED_BUSINESS_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_UNCOMMITTED_BUSINESS_ENTRIES: u64 = 1024;
+pub const MAX_INFLIGHT_APPEND_MESSAGES: usize = 1;
+pub const MAX_APPEND_DATA_BYTES: u64 = MAX_UNCOMMITTED_BUSINESS_BYTES;
 
 /// Filesystem observation returned by the existing async read worker. Unknown
 /// usage/space is explicit, and never releases an established critical state.
@@ -642,7 +644,7 @@ mod tests {
     #[test]
     fn test_witness_pressure_reserves_control_entries_and_validates_byte_bounds() {
         let cfg = Config::default();
-        cfg.validate_witness_pressure().unwrap();
+        cfg.validate_witness_wire_limits().unwrap();
         let mut invalid = cfg.clone();
         invalid.witness_uncommitted_entry_limit = 0;
         assert!(invalid.validate_witness_pressure().is_err());
@@ -661,11 +663,11 @@ mod tests {
                         .max(invalid.raft_entry_max_size.0)
                 + invalid.raft_entry_max_size.0,
         );
-        assert!(invalid.validate_witness_pressure().is_err());
+        assert!(invalid.validate_witness_wire_limits().is_err());
         invalid.witness_control_reserve.0 += 1;
-        invalid.validate_witness_pressure().unwrap();
+        invalid.validate_witness_wire_limits().unwrap();
         invalid.raft_entry_max_size.0 *= 2;
-        assert!(invalid.validate_witness_pressure().is_err());
+        assert!(invalid.validate_witness_wire_limits().is_err());
 
         let mut request = RaftCmdRequest::default();
         request.mut_requests().push(Default::default());

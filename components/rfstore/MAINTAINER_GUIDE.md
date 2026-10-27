@@ -1563,7 +1563,12 @@ Per-Region admission reuses raft-rs `uncommitted_size` and the actual
 `last_index - committed` count (which survives term changes). Protocol v2 caps
 business admission in contains-W groups at 256 MiB/1024 entries; three-Full
 groups bypass this witness gate. W quotes must cover the shared ceilings,
-not a different local Full limit. Admission also bounds the W-specific Append window and validates recovery headroom against maximum message/entry
+not a different local Full limit. V2 fixes the W Append window at one message
+and bounds contains-W message/entry data to 256 MiB. Peer creation/restart,
+new W membership and snapshot targets validate this envelope. An unsupported
+online generic size cannot enlarge an active W group's transport; new allocating
+proposals fail closed until configuration is corrected. No-W 3F transport keeps
+its generic sizes. Admission also bounds the W-specific Append window and validates recovery headroom against maximum message/entry
 bytes. Filesystem sampling runs on the async read worker across rlog and all
 sync WAL disks. Received bytes are only subtracted from incremental pressure
 after their Ready persistence boundary. These Region budgets do not constitute
