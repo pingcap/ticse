@@ -102,6 +102,10 @@ pub(crate) enum ServiceTask {
         compaction: IoStage,
     },
     RecoveryBarrier,
+    SealBarrier {
+        target_epoch: u32,
+        callback: tokio::sync::oneshot::Sender<Result<()>>,
+    },
     Backup(BackupTask),
     Truncates(Vec<Vec<RaftLogBlock>>),
     Upload(NotifyOnDrop),
@@ -126,6 +130,7 @@ impl fmt::Debug for ServiceTask {
             ServiceTask::Write { .. } => write!(f, "ServiceTask::Write"),
             ServiceTask::RecoveryCredits { .. } => write!(f, "ServiceTask::RecoveryCredits"),
             ServiceTask::RecoveryBarrier => write!(f, "ServiceTask::RecoveryBarrier"),
+            ServiceTask::SealBarrier { .. } => write!(f, "ServiceTask::SealBarrier"),
             ServiceTask::Backup(_) => write!(f, "ServiceTask::Backup"),
             ServiceTask::Truncates(_) => write!(f, "ServiceTask::Truncates"),
             ServiceTask::Upload(_) => write!(f, "ServiceTask::Upload"),
@@ -317,6 +322,24 @@ impl ServiceWorker {
                             epoch_id,
                             io: compaction,
                         });
+                }
+                ServiceTask::SealBarrier {
+                    target_epoch,
+                    callback,
+                } => {
+                    if let Some(writer) = &self.async_wal_writer {
+                        writer.file().sync_all().unwrap();
+                    }
+                    for stage in std::mem::take(&mut self.pending_async_io) {
+                        stage.complete();
+                    }
+                    for stage in std::mem::take(&mut self.recovery_async_io) {
+                        stage.complete();
+                    }
+                    self.compact_worker_handle.try_send(CompactTask::Barrier {
+                        target_epoch,
+                        callback,
+                    });
                 }
                 ServiceTask::RecoveryBarrier => {
                     if let Some(writer) = &self.async_wal_writer {

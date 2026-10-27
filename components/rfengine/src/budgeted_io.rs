@@ -56,7 +56,7 @@ impl std::fmt::Debug for IoStage {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub(crate) struct BatchIoStages {
     pub(crate) primary: Option<IoStage>,
     pub(crate) secondary: Option<IoStage>,
@@ -72,6 +72,10 @@ impl BatchIoStages {
         asynchronous: bool,
     ) -> Self {
         Self::with_paths(funding, owners, true, secondary, asynchronous, true)
+    }
+
+    pub(crate) fn sealing(funding: PreparedIo, secondary: bool, asynchronous: bool) -> Self {
+        Self::with_paths(vec![funding], vec![], true, secondary, asynchronous, false)
     }
 
     pub(crate) fn recovery(funding: PreparedIo, asynchronous: bool) -> Self {
