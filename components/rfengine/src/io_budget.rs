@@ -418,8 +418,12 @@ impl LocalIoLayout {
             .checked_add(limits.uncompressed_bytes / 255)
             .and_then(|size| size.checked_add(overhead))
             .ok_or(BudgetError::Invalid("WAL bound overflow"))?;
+        // Ready scopes round independently on each filesystem. A single
+        // aggregate rounding would underprice many tiny batches.
+        let partition_rounding = batches.saturating_sub(1);
         let allocations = batches
             .checked_mul(2)
+            .and_then(|count| count.checked_add(partition_rounding))
             .ok_or(BudgetError::Invalid("WAL allocation bound overflow"))?;
         let primary = self.primary.charge(wal, allocations)?;
         let secondary = self
@@ -457,6 +461,7 @@ impl LocalIoLayout {
             rlog_bytes,
             files
                 .checked_mul(2)
+                .and_then(|count| count.checked_add(partition_rounding))
                 .ok_or(BudgetError::Invalid("rlog allocation overflow"))?,
         )?;
         // Protobuf peer/file/state wrappers plus the full state bytes. The
@@ -475,7 +480,12 @@ impl LocalIoLayout {
                     .and_then(|metadata| bytes.checked_add(metadata))
             })
             .ok_or(BudgetError::Invalid("manifest append bound overflow"))?;
-        let manifest = self.data.charge(manifest_bytes, batches)?;
+        let manifest = self.data.charge(
+            manifest_bytes,
+            batches
+                .checked_add(partition_rounding)
+                .ok_or(BudgetError::Invalid("manifest allocation overflow"))?,
+        )?;
         let manifest_growth = self.data.charge(
             limits.manifest_growth_bytes,
             if limits.manifest_growth_bytes == 0 {
@@ -1019,7 +1029,9 @@ mod tests {
         layout.quote_owner(small).unwrap_err();
         small = limits();
         small.ready_batches = 0;
-        layout.quote_owner(small).unwrap_err();
+        let seal = layout.quote_owner(small).unwrap();
+        assert_eq!(seal.limits.ready_batches, 0);
+        assert!(seal.primary.bytes > 0 && seal.manifest.bytes > 0);
     }
 
     #[test]
@@ -1271,5 +1283,38 @@ mod tests {
         drop(state);
         assert!(engine.get_state(7, b"historical").is_none());
         engine.stop_worker(true);
+    }
+    #[test]
+    fn test_exact_owner_plan_funds_every_tiny_ready_independent_rounding() {
+        let runtime = runtime();
+        let batch_bytes = state_batch().estimated_size() as u64;
+        let original = OwnerIoLimits {
+            uncompressed_bytes: batch_bytes * 128,
+            log_entries: 0,
+            peer_images: 2,
+            ready_batches: 128,
+            manifest_growth_bytes: 4096,
+        };
+        let mut bundle = runtime
+            .reserve_owner(original, OwnerIoUsage::default())
+            .unwrap();
+        let registry = crate::reclamation::OwnerIoRegistry::new();
+        let session = registry.register(Uuid::new_v4(), 7).unwrap();
+        let mut batches = Vec::new();
+        for _ in 0..128 {
+            let mut wb = state_batch();
+            bundle
+                .fund_write(&mut wb, session.begin_write().unwrap())
+                .unwrap();
+            batches.push(wb);
+        }
+        assert_eq!(
+            bundle.usage().uncompressed_bytes,
+            original.uncompressed_bytes
+        );
+        assert_eq!(bundle.usage().ready_batches, original.ready_batches);
+        bundle
+            .fund_write(&mut state_batch(), session.begin_write().unwrap())
+            .unwrap_err();
     }
 }
