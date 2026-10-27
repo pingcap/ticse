@@ -35,6 +35,13 @@ fn full_fixture(witness: bool) -> (PeerFsm, RaftContext, tempfile::TempDir) {
     witness.matched = 0;
     witness.recent_active = true;
     let context = crate::store::tests::new_test_raft_ctx(engines, None);
+    // Store startup installs the local reader before peers process Ready/role
+    // transitions; lease renewal must observe the same registration here.
+    context
+        .global
+        .readers
+        .pin()
+        .insert(region.get_id(), ReadDelegate::from_peer(&fsm.peer));
     (fsm, context, directory)
 }
 
