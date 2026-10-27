@@ -10,13 +10,14 @@ use bytes::{Buf, BufMut, Bytes};
 use kvproto::raft_serverpb::RegionLocalState;
 use raft_proto::eraftpb;
 
-use crate::{PeerMeta, log_batch::RaftLogOp, reclamation::OwnerIoToken};
+use crate::{PeerMeta, budgeted_io::PreparedIo, log_batch::RaftLogOp, reclamation::OwnerIoToken};
 
 /// `WriteBatch` contains multiple regions' `RegionBatch`.
 #[derive(Default)]
 pub struct WriteBatch {
     pub(crate) peers: HashMap<u64, PeerBatch>,
     owner_io: Vec<OwnerIoToken>,
+    pub(crate) io_funding: Vec<PreparedIo>,
 }
 
 impl WriteBatch {
@@ -24,6 +25,7 @@ impl WriteBatch {
         Self {
             peers: Default::default(),
             owner_io: Vec::new(),
+            io_funding: Vec::new(),
         }
     }
 
@@ -131,6 +133,7 @@ impl WriteBatch {
     pub fn reset(&mut self) {
         self.peers.clear();
         self.owner_io.clear();
+        self.io_funding.clear();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -154,6 +157,7 @@ impl WriteBatch {
 
     pub fn merge_write_batch(&mut self, other: WriteBatch) {
         self.owner_io.extend(other.owner_io);
+        self.io_funding.extend(other.io_funding);
         for (_, peer_batch) in other.peers {
             self.merge_peer(peer_batch);
         }
@@ -187,6 +191,14 @@ impl WriteBatch {
 
     pub fn estimated_size(&self) -> usize {
         self.peers.values().map(|b| b.encoded_len()).sum()
+    }
+
+    pub(crate) fn into_io_parts(self) -> (Vec<PeerBatch>, Vec<OwnerIoToken>, Vec<PreparedIo>) {
+        (
+            self.peers.into_values().collect(),
+            self.owner_io,
+            self.io_funding,
+        )
     }
 
     /// Convert `WriteBatch` into a vector of `PeerBatch` to make the iteration

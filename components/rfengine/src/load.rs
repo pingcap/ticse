@@ -63,6 +63,7 @@ impl RfEngineCore {
                     epoch_id: epoch - 1,
                     cache_wb_for_compact: false,
                     require_snapshot: false,
+                    asynchronous: None,
                 });
             }
             let (sync_offset, async_offset) =
@@ -149,7 +150,11 @@ impl RfEngineCore {
                 });
                 if let Some(wb) = wb {
                     let wb_vec = Arc::new(wb.into_vector());
-                    self.try_send_task(ServiceTask::Write { wb: wb_vec });
+                    self.try_send_task(ServiceTask::Write {
+                        wb: wb_vec,
+                        asynchronous: None,
+                        compaction: None,
+                    });
                 }
             },
         )?;

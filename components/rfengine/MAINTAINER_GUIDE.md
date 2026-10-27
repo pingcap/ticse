@@ -615,6 +615,13 @@ Rationale:
 Invariant:
 
 - GC only occurs after a successful MANIFEST update.
+- A prepaid batch keeps its complete multi-device claim pending through both
+  sync writers, async `fdatasync`, and the output epoch's durable MANIFEST.
+  Queued tasks own non-clonable completion stages, including after a cache miss.
+  A skipped writer cancels only its unused stage; uncertain started IO records
+  write debt and invalidates samples. A budgeted compaction cannot retry a spent
+  scope after a partial output. IO routing alone does not enable admission:
+  producer and startup reservations must be installed before accepting traffic.
 - Drain-owner IO uses an engine-issued session and monotonic write revision.
   WriteBatch merging preserves its tokens. A later write invalidates an older
   barrier; old engine incarnations cannot release a restarted owner. Proof

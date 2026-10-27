@@ -59,6 +59,7 @@ macro_rules! try_force_stop_err {
 }
 
 use crate::{
+    budgeted_io::IoStage,
     compact::SubCompactionPool,
     manifest::{Manifest, PeerFile},
     metrics::{RFENGINE_BACKUP_COUNTER, RFENGINE_BACKUP_DURATION_HISTOGRAM},
@@ -290,6 +291,8 @@ pub(crate) struct CompactWorker {
     cached_write_batches: VecDeque<CachedWriteBatch>,
     // the write batch for the current epoch.
     current_batch: CachedWriteBatch,
+    io_by_epoch: HashMap<u32, Vec<IoStage>>,
+    budgeted_epochs: std::collections::HashSet<u32>,
 }
 
 #[derive(Default)]
@@ -354,6 +357,8 @@ impl CompactWorker {
             compaction_batch_size: cfg.compaction_batch_size,
             cached_write_batches: VecDeque::new(),
             current_batch: CachedWriteBatch::default(),
+            io_by_epoch: HashMap::new(),
+            budgeted_epochs: std::collections::HashSet::new(),
         }
     }
 
@@ -361,7 +366,13 @@ impl CompactWorker {
         while let Ok(task) = self.task_rx.recv() {
             try_force_stop!(self);
             match task {
-                CompactTask::Write { wb } => self.handle_write(&wb),
+                CompactTask::Write { epoch_id, wb, io } => {
+                    if let Some(io) = io {
+                        self.budgeted_epochs.insert(epoch_id);
+                        self.io_by_epoch.entry(epoch_id).or_default().push(io);
+                    }
+                    self.handle_write(&wb);
+                }
                 CompactTask::Rotate {
                     epoch_id,
                     cache_wb_for_compact,
@@ -390,6 +401,15 @@ impl CompactWorker {
                 Ok(_) => break,
                 Err(Error::CompactWorkerForceStop) => return,
                 Err(err) => {
+                    if self.budgeted_epochs.contains(&epoch_id) {
+                        // The failed output may have allocated partial files.
+                        // Repeated writes need a fresh, reclaimed funding scope;
+                        // retrying this spent scope would bypass reservations.
+                        panic!(
+                            "{}: budgeted compaction {} requires recovery after uncertain IO: {:?}",
+                            engine_id, epoch_id, err
+                        );
+                    }
                     error!(
                         "{}: failed to compact epoch {} retry_times: {}, {:?}",
                         engine_id,
@@ -463,6 +483,14 @@ impl CompactWorker {
             if let Error::CompactWorkerForceStop = err {
                 return;
             }
+            if self.budgeted_epochs.contains(&compact_epoch) {
+                // No retry may start after the first uncertain output. Its
+                // reservation already became physical write debt.
+                panic!(
+                    "{}: budgeted compaction {} requires recovery after uncertain IO: {:?}",
+                    engine_id, compact_epoch, err
+                );
+            }
             error!(
                 "{}: failed to compact epoch {} {:?}",
                 engine_id, compact_epoch, err
@@ -519,6 +547,10 @@ impl CompactWorker {
         let peer_count = peer_batches.len();
         let sub_batches =
             build_sub_batches_for_compaction(peer_batches, self.compaction_batch_size);
+        let mut io = self.io_by_epoch.remove(&epoch_id).unwrap_or_default();
+        for stage in &mut io {
+            stage.begin();
+        }
         let mut result = self.sub_compaction_pool.compact_epoch(
             self.dir.as_path(),
             self.rate_limiter.clone(),
@@ -536,6 +568,10 @@ impl CompactWorker {
 
         try_force_stop_err!(self);
         self.manifest.handle_compaction(change_set)?;
+        for stage in io {
+            stage.complete();
+        }
+        self.budgeted_epochs.remove(&epoch_id);
 
         fail::fail_point!("rfengine::compact_after_manifest_persist");
 
@@ -1042,7 +1078,9 @@ pub(crate) enum CompactTask {
     },
     // async write batch used for compaction.
     Write {
+        epoch_id: u32,
         wb: Arc<Vec<PeerBatch>>,
+        io: Option<IoStage>,
     },
     PrepareSnapshot(SnapshotRequestToken),
     Close,

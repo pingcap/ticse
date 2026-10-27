@@ -196,6 +196,12 @@ impl OwnerIoToken {
     pub(crate) fn attach(&mut self) {
         self.attached = true;
     }
+
+    pub(crate) fn complete(mut self) {
+        // Only the backend's complete multi-path/maintenance obligation may
+        // settle an attached token. This does not certify old backing GC.
+        self.attached = false;
+    }
 }
 
 impl Drop for OwnerIoToken {
