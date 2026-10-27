@@ -13,7 +13,11 @@ use super::FailpointGuard;
 
 #[test]
 fn test_witness_gc_waits_for_metadata_io_before_truncating() {
-    let low_watermark = FailpointGuard::new().cfg("mock_disk_space_stats", "return(100,11)");
+    // Keep absolute free space above the control-entry reserve so this test
+    // isolates percentage-based retention. The mocked device is 100 GiB with
+    // 11 GiB free, or 89% used.
+    let low_watermark =
+        FailpointGuard::new().cfg("mock_disk_space_stats", "return(107374182400,11811160064)");
     let mut cluster = new_node_cluster(0, 3);
     cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(20);
     let pd = cluster.pd_client.clone();
@@ -74,7 +78,8 @@ fn test_witness_gc_waits_for_metadata_io_before_truncating() {
         previous_truncated
     );
     drop(low_watermark);
-    let _high_watermark = FailpointGuard::new().cfg("mock_disk_space_stats", "return(100,10)");
+    let _high_watermark =
+        FailpointGuard::new().cfg("mock_disk_space_stats", "return(107374182400,10737418240)");
     cluster.wait_log_truncated(2, 2, committed);
     let truncated = cluster.truncated_state(2, 2).unwrap().get_index();
     cluster.stop_node(2);
