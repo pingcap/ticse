@@ -752,9 +752,9 @@ pub struct WitnessE2eRegionEpoch {
 }
 
 /// Read-only local evidence for witness recovery experiments. Nullable cursors
-/// distinguish unavailable data progress from the witness control state machine.
-/// Role and term must be collected on the live Peer FSM, never inferred from PD
-/// or the durable vote record.
+/// distinguish unavailable data progress from the witness control state
+/// machine. Role and term must be collected on the live Peer FSM, never
+/// inferred from PD or the durable vote record.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct WitnessE2eRegionState {
     pub schema_version: u32,

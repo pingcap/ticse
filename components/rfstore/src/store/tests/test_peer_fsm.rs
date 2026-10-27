@@ -1992,6 +1992,158 @@ fn test_cold_heartbeat_reports_only_pd_down_peers() {
 }
 
 #[test]
+fn test_recovery_heartbeat_distinguishes_unknown_current_and_historical_sizes() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let mut worker = LazyWorker::new("recovery-status-pd");
+    let (sender, receiver) = tikv_util::mpsc::unbounded();
+    assert!(worker.start(CapturePdTaskRunner { sender }));
+    let (mut full, mut full_context, _full_directory) = build_test_env(TestConfig {
+        pd_scheduler: Some(worker.scheduler()),
+    });
+    full.peer.raft_group.raft.state = Leader;
+    full.peer.raft_group.raft.term = full.peer.get_store().applied_index_term();
+    let heartbeat = |fsm: &mut PeerFsm, context: &RaftContext| {
+        fsm.peer.heartbeat_pd(context, false);
+        let PdTask::Heartbeat(task) = receiver.recv_timeout(TASK_RECV_TIMEOUT).unwrap() else {
+            panic!("expected recovery heartbeat");
+        };
+        task
+    };
+    let unknown = heartbeat(&mut full, &full_context);
+    assert_eq!(
+        unknown.recovery_status.get_size_source(),
+        kvproto::pdpb::RegionSizeSource::SIZE_UNKNOWN
+    );
+    assert!(unknown.recovery_status.get_data_service_ready());
+    assert_eq!(unknown.approximate_size, 0);
+
+    // The first real Shard sample makes even an empty Region explicitly known.
+    PeerMsgHandler::new(&mut full, &mut full_context).on_split_region_check_tick();
+    let current = heartbeat(&mut full, &full_context);
+    assert_eq!(
+        current.recovery_status.get_size_source(),
+        kvproto::pdpb::RegionSizeSource::SIZE_CURRENT
+    );
+    assert!(current.approximate_size > 0);
+    full.peer.peer_stat.approximate_size = 123;
+    full.peer.peer_stat.approximate_keys = 29;
+    let mut change = kvengine::new_change_set(
+        full.region_id(),
+        full.peer.region().get_region_epoch().get_version(),
+    );
+    change.mut_flush().set_version(RAFT_INIT_LOG_INDEX + 1);
+    full.peer.attach_region_size(&mut change);
+
+    let (mut witness, mut witness_context, _witness_directory) =
+        build_witness_test_env(TestConfig {
+            pd_scheduler: Some(worker.scheduler()),
+        });
+    witness_context
+        .global
+        .engines
+        .kv
+        .remove_shard(witness.region_id());
+    witness.peer.raft_group.raft.state = Leader;
+    witness.peer.raft_group.raft.term = witness.peer.get_store().applied_index_term();
+    let unknown = heartbeat(&mut witness, &witness_context);
+    assert_eq!(
+        unknown.recovery_status.get_state(),
+        kvproto::pdpb::RegionRecoveryState::RECOVERING_LEADER
+    );
+    assert_eq!(
+        unknown.recovery_status.get_size_source(),
+        kvproto::pdpb::RegionSizeSource::SIZE_UNKNOWN
+    );
+    assert!(!unknown.recovery_status.get_data_service_ready());
+
+    // Only committed ChangeSet preprocessing publishes the Full observation.
+    let mut builder = CustomBuilder::new();
+    builder.set_change_set(&change);
+    let mut entry = Entry::default();
+    entry.set_index(RAFT_INIT_LOG_INDEX + 1);
+    entry.set_term(witness.peer.term());
+    {
+        let mut context = PreprocessContext::from_raft_context(&mut witness_context);
+        assert!(matches!(
+            PreprocessRef::from_peer(&mut witness.peer).preprocess_change_set(
+                &mut context,
+                &entry,
+                &builder.build()
+            ),
+            PreprocessResult::Ok
+        ));
+        let batch = std::mem::take(context.raft_wb);
+        context.raft.write(batch).unwrap();
+    }
+    let metadata =
+        load_engine_meta(&witness_context.global.engines.raft, 1, witness.peer_id()).unwrap();
+    witness.peer.mut_store().shard_meta = Some(metadata);
+    assert!(
+        witness_context
+            .global
+            .engines
+            .kv
+            .get_shard(witness.region_id())
+            .is_none()
+    );
+    let historical = heartbeat(&mut witness, &witness_context);
+    assert_eq!(
+        historical.recovery_status.get_size_source(),
+        kvproto::pdpb::RegionSizeSource::SIZE_HISTORICAL
+    );
+    assert!(!historical.recovery_status.get_data_service_ready());
+    assert_eq!(historical.approximate_size, 123);
+    assert_eq!(historical.approximate_keys, 29);
+
+    // Starting a real typed recovery probe reports its target and session.
+    let last = witness.peer.get_store().last_index();
+    witness.peer.raft_group.raft.leader_id = witness.peer_id();
+    witness
+        .peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(2)
+        .unwrap()
+        .matched = last;
+    witness
+        .peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(2)
+        .unwrap()
+        .recent_active = true;
+    witness
+        .peer
+        .maybe_transfer_witness_leader(&witness_context.cfg);
+    let recovering = heartbeat(&mut witness, &witness_context);
+    assert_eq!(recovering.recovery_status.get_target_peer_id(), 2);
+    assert_eq!(recovering.recovery_status.get_session_id().len(), 16);
+
+    // Range changes invalidate an inherited sample, and stale sessions disappear.
+    let mut region = witness.peer.region().clone();
+    region.mut_region_epoch().version += 1;
+    witness.peer.mut_store().set_region(region);
+    let changed = heartbeat(&mut witness, &witness_context);
+    assert_eq!(
+        changed.recovery_status.get_size_source(),
+        kvproto::pdpb::RegionSizeSource::SIZE_UNKNOWN
+    );
+    assert_eq!(changed.recovery_status.get_target_peer_id(), 0);
+    assert!(changed.recovery_status.get_session_id().is_empty());
+    assert_eq!(changed.approximate_size, 0);
+    full.peer.mut_store().snap_state = SnapState::Applying;
+    assert!(
+        !heartbeat(&mut full, &full_context)
+            .recovery_status
+            .get_data_service_ready()
+    );
+    mark_shutdown();
+}
+
+#[test]
 fn test_region_meta_change_heartbeats_before_entering_cold() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
@@ -2814,7 +2966,16 @@ fn test_reject_merge_when_pending_encryption_meta_change() {
         source_region.set_region_epoch(target_region.get_region_epoch().clone());
         source_region.set_peers(target_region.get_peers().to_vec().into());
 
+        let mut baseline = initial_change_set(
+            source_region.get_id(),
+            source_region.get_region_epoch().get_version(),
+        )
+        .change_set;
+        baseline.mut_snapshot().set_outer_start(b"k00000".to_vec());
+        baseline.mut_snapshot().set_outer_end(b"k00001".to_vec());
         let mut cm = CommitMergeRequest::default();
+        cm.set_commit(RAFT_INIT_LOG_INDEX);
+        cm.set_source_meta(baseline.write_to_bytes().unwrap());
         cm.set_source(source_region);
 
         let mut admin_req = AdminRequest::default();
@@ -3891,6 +4052,63 @@ fn test_check_merge_proposal(#[case] cmd_type: AdminCmdType, #[case] is_sibling:
         err_str
     );
     // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[rstest]
+#[case::complete("complete")]
+#[case::no_snapshot("no_snapshot")]
+#[case::has_parent("has_parent")]
+#[case::behind_prepare("behind_prepare")]
+#[case::sequence_behind_data("sequence_behind_data")]
+#[case::wrong_region("wrong_region")]
+#[case::wrong_version("wrong_version")]
+fn test_commit_merge_requires_complete_persisted_baseline(#[case] case: &str) {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut context, _directory) = build_test_env(TestConfig::default());
+    let mut target = fsm.peer.region().clone();
+    target.set_start_key(encode_bytes(b"k00001"));
+    target.set_end_key(encode_bytes(b"k00002"));
+    fsm.peer.mut_store().set_region(target.clone());
+    let mut source = target.clone();
+    source.set_id(3);
+    source.set_start_key(encode_bytes(b"k00000"));
+    source.set_end_key(encode_bytes(b"k00001"));
+    let mut baseline = initial_change_set(3, source.get_region_epoch().get_version()).change_set;
+    baseline.mut_snapshot().set_outer_start(b"k00000".to_vec());
+    baseline.mut_snapshot().set_outer_end(b"k00001".to_vec());
+    match case {
+        "complete" => {}
+        "no_snapshot" => baseline.clear_snapshot(),
+        "has_parent" => baseline.set_parent(initial_change_set(9, 1).change_set),
+        "behind_prepare" => baseline
+            .mut_snapshot()
+            .set_data_sequence(RAFT_INIT_LOG_INDEX - 1),
+        "sequence_behind_data" => baseline.set_sequence(RAFT_INIT_LOG_INDEX - 1),
+        "wrong_region" => baseline.set_shard_id(4),
+        "wrong_version" => baseline.set_shard_ver(source.get_region_epoch().get_version() + 1),
+        _ => unreachable!(),
+    }
+    let mut request = RaftCmdRequest::default();
+    request
+        .mut_admin_request()
+        .set_cmd_type(AdminCmdType::CommitMerge);
+    let commit = request.mut_admin_request().mut_commit_merge();
+    commit.set_source(source);
+    commit.set_commit(RAFT_INIT_LOG_INDEX);
+    commit.set_source_meta(baseline.write_to_bytes().unwrap());
+    let result = PeerMsgHandler::new(&mut fsm, &mut context).check_merge_proposal(&request, None);
+    if case == "complete" {
+        result.unwrap();
+    } else {
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("complete persisted baseline")
+        );
+    }
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
 }

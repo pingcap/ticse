@@ -4326,11 +4326,16 @@ impl StatusServer {
                 callback: Box::new(callback),
             },
         );
-        Ok(match tokio::time::timeout(Duration::from_secs(3), response).await {
-            Ok(Ok(state)) => json_response(StatusCode::OK, &state),
-            Ok(Err(_)) => make_response(StatusCode::NOT_FOUND, "local Region peer not found"),
-            Err(_) => make_response(StatusCode::SERVICE_UNAVAILABLE, "local Region peer did not respond"),
-        })
+        Ok(
+            match tokio::time::timeout(Duration::from_secs(3), response).await {
+                Ok(Ok(state)) => json_response(StatusCode::OK, &state),
+                Ok(Err(_)) => make_response(StatusCode::NOT_FOUND, "local Region peer not found"),
+                Err(_) => make_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "local Region peer did not respond",
+                ),
+            },
+        )
     }
 
     async fn handle_sync_region(

@@ -25,6 +25,7 @@ pub mod preprocess;
 pub mod read;
 pub mod read_queue;
 pub mod recover;
+mod recovery_status;
 pub mod rlog;
 pub mod snapshot;
 pub mod state;

@@ -77,7 +77,7 @@ use tracker::GLOBAL_TRACKERS;
 use txn_types::{Key, WriteBatchFlags};
 use uuid::Uuid;
 
-use super::*;
+use super::{recovery_status::RegionSize, *};
 use crate::{
     RaftRouter,
     errors::*,
@@ -375,6 +375,8 @@ pub struct ConsistencyState {
 /// Statistics about raft peer.
 #[derive(Default, Clone)]
 pub struct PeerStat {
+    /// Range version for which the size fields were explicitly sampled.
+    pub size_region_version: Option<u64>,
     pub written_bytes: u64,
     pub written_keys: u64,
     pub approximate_size: u64,
@@ -2347,24 +2349,16 @@ impl Peer {
                 create_time: buckets.create_time,
             }
         });
-        // If the number of columnar tables in the shard is greater than
-        // MAX_COLUMNAR_TABLES_IN_SHARD, set the approximate keys to (table_count *
-        // 100_000) to avoid pd scheduling merge region.
-        // NOTE: as a side effect, if the table count is greater than
-        // MAX_COLUMNAR_TABLES_IN_SHARD, the approximate keys is inaccurate.
-        let approximate_keys = self
-            .raft_group
-            .store()
-            .shard_meta
-            .as_ref()
-            .map(|shard_meta| {
-                if shard_meta.columnar_table_ids.len() > LARGE_NUM_COLUMNAR_TABLES_IN_SHARD {
-                    estimated_entries_by_table_count(shard_meta.columnar_table_ids.len())
-                } else {
-                    self.peer_stat.approximate_keys
-                }
-            })
-            .unwrap_or(self.peer_stat.approximate_keys);
+        let has_data_shard = ctx
+            .global
+            .engines
+            .kv
+            .get_shard_with_ver(
+                self.region_id(),
+                self.region().get_region_epoch().get_version(),
+            )
+            .is_ok();
+        let (size, recovery_status) = self.region_heartbeat_size(has_data_shard);
         let down_peers = if self.cold_state() != ColdPeerState::Regular {
             self.collect_cold_down_peers(&ctx.global.cold_store_liveness)
         } else {
@@ -2378,12 +2372,13 @@ impl Peer {
             pending_peers: self.collect_pending_peers(),
             written_bytes: self.peer_stat.written_bytes,
             written_keys: self.peer_stat.written_keys,
-            approximate_size: self.peer_stat.approximate_size,
-            approximate_keys,
-            approximate_kv_size: self.peer_stat.approximate_kv_size,
-            approximate_ia_kv_size: self.peer_stat.approximate_ia_kv_size,
-            approximate_columnar_size: self.peer_stat.approximate_columnar_size,
-            approximate_columnar_kv_size: self.peer_stat.approximate_columnar_kv_size,
+            approximate_size: size.approximate_size,
+            approximate_keys: size.approximate_keys,
+            approximate_kv_size: size.approximate_kv_size,
+            approximate_ia_kv_size: size.approximate_ia_kv_size,
+            approximate_columnar_size: size.approximate_columnar_size,
+            approximate_columnar_kv_size: size.approximate_columnar_kv_size,
+            recovery_status,
             replication_status: None,
             bucket_stat,
         });
@@ -2397,6 +2392,86 @@ impl Peer {
             return;
         }
         fail_point!("schedule_check_split");
+    }
+
+    fn sampled_region_size(&self) -> Option<RegionSize> {
+        let mut size = RegionSize::sampled(self.region(), &self.peer_stat)?;
+        // Preserve the existing PD anti-merge estimate for columnar-heavy Regions.
+        if let Some(meta) = self.get_store().shard_meta.as_ref() {
+            if meta.columnar_table_ids.len() > LARGE_NUM_COLUMNAR_TABLES_IN_SHARD {
+                size.approximate_keys =
+                    estimated_entries_by_table_count(meta.columnar_table_ids.len());
+            }
+        }
+        Some(size)
+    }
+
+    /// Replicate the last reliable size using existing ShardMeta properties.
+    /// Witnesses cannot originate these observations or treat a default zero as
+    /// a sample. The normal ChangeSet commit/preprocess path owns persistence.
+    pub fn attach_region_size(&self, change: &mut kvenginepb::ChangeSet) {
+        if self.is_data_leader() {
+            if let Some(size) = self.sampled_region_size() {
+                size.attach(self.region(), change);
+            }
+        }
+    }
+
+    fn region_heartbeat_size(
+        &self,
+        has_data_shard: bool,
+    ) -> (RegionSize, pdpb::RegionRecoveryStatus) {
+        let mut status = pdpb::RegionRecoveryStatus::default();
+        let size = if self.is_witness() {
+            status.set_state(if self.is_leader() {
+                pdpb::RegionRecoveryState::RECOVERING_LEADER
+            } else {
+                pdpb::RegionRecoveryState::NORMAL
+            });
+            status.set_data_service_ready(false);
+            if let Some(recovery) = self.witness_recovery.as_ref().filter(|recovery| {
+                recovery.term == self.term() && recovery.epoch == *self.region().get_region_epoch()
+            }) {
+                status.set_target_peer_id(recovery.target);
+                status.set_session_id(recovery.session_id.as_bytes().to_vec());
+            }
+            let historical = self
+                .get_store()
+                .shard_meta
+                .as_ref()
+                .and_then(|meta| RegionSize::historical(self.region(), meta));
+            status.set_size_source(if historical.is_some() {
+                pdpb::RegionSizeSource::SIZE_HISTORICAL
+            } else {
+                pdpb::RegionSizeSource::SIZE_UNKNOWN
+            });
+            historical
+        } else {
+            status.set_state(pdpb::RegionRecoveryState::NORMAL);
+            status.set_data_service_ready(
+                self.is_data_leader()
+                    && self.is_initialized()
+                    && has_data_shard
+                    && !self.pending_remove
+                    && !self.is_applying_snapshot()
+                    && !self.has_pending_snapshot()
+                    && self.encryption_paused_index.is_none()
+                    && self.prepare_merge_fence == 0
+                    && self.ready_to_handle_read(),
+            );
+            let current = if has_data_shard {
+                self.sampled_region_size()
+            } else {
+                None
+            };
+            status.set_size_source(if current.is_some() {
+                pdpb::RegionSizeSource::SIZE_CURRENT
+            } else {
+                pdpb::RegionSizeSource::SIZE_UNKNOWN
+            });
+            current
+        };
+        (size.unwrap_or_default(), status)
     }
 
     fn prepare_raft_message(&self) -> RaftMessage {
@@ -3371,7 +3446,9 @@ impl PreprocessRef<'_> {
                     // Child metadata, initial log state and its independent
                     // control cursor are one durable creation boundary.
                     ctx.raft_wb.set_state(
-                        new_peer_id, new_region.get_id(), keyspace_id,
+                        new_peer_id,
+                        new_region.get_id(),
+                        keyspace_id,
                         rfengine::WITNESS_APPLY_STATE_KEY,
                         &RaftApplyState::new(RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM).marshal(),
                     );
@@ -4338,15 +4415,30 @@ impl Peer {
         let needs_protocol = self.get_store().engines.kv.get_dfs().immutable_gc_enabled()
             || self.region().get_peers().iter().any(|p| p.get_is_witness())
             || change_peers.iter().any(|cp| cp.get_peer().get_is_witness());
-        if needs_protocol && change_peers.iter().any(|cp| cp.get_change_type() != ConfChangeType::RemoveNode) {
+        if needs_protocol
+            && change_peers
+                .iter()
+                .any(|cp| cp.get_change_type() != ConfChangeType::RemoveNode)
+        {
             for peer in self.region().get_peers().iter().chain(
-                change_peers.iter().filter(|cp| cp.get_change_type() != ConfChangeType::RemoveNode).map(|cp| cp.get_peer()),
+                change_peers
+                    .iter()
+                    .filter(|cp| cp.get_change_type() != ConfChangeType::RemoveNode)
+                    .map(|cp| cp.get_peer()),
             ) {
-                let removed = change_peers.iter().any(|cp| cp.get_change_type() == ConfChangeType::RemoveNode && cp.get_peer().get_id() == peer.get_id());
+                let removed = change_peers.iter().any(|cp| {
+                    cp.get_change_type() == ConfChangeType::RemoveNode
+                        && cp.get_peer().get_id() == peer.get_id()
+                });
                 if !removed && peer.get_store_id() != ctx.store_id() {
-                    ctx.global.store_capabilities.check_protocol(peer, &ctx.global.pd_scheduler)?;
+                    ctx.global
+                        .store_capabilities
+                        .check_protocol(peer, &ctx.global.pd_scheduler)?;
                 }
             }
+            ctx.global
+                .store_capabilities
+                .check_controller(self.region(), &ctx.global.pd_scheduler)?;
         }
 
         // Check whether this request is valid

@@ -2628,6 +2628,7 @@ impl<'a> PeerMsgHandler<'a> {
             self.peer.peer_stat.approximate_columnar_kv_size = estimated_columnar_kv_size;
 
             self.adjust_peer_stat_for_storage_class(shard.as_ref());
+            self.peer.peer_stat.size_region_version = Some(shard.ver);
 
             if self
                 .fsm
@@ -3522,7 +3523,8 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_change_set(cs, cb);
     }
 
-    fn propose_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {
+    fn propose_change_set(&mut self, mut cs: kvenginepb::ChangeSet, cb: Callback) {
+        self.peer.attach_region_size(&mut cs);
         let tag = self.peer.tag();
         let mut req = self.new_raft_cmd_request();
         let mut builder = CustomBuilder::new();
@@ -5432,7 +5434,6 @@ mod tests {
     }
 }
 
-
 impl super::WitnessE2eRegionState {
     fn from_peer(peer: &super::Peer, has_data_shard: bool) -> Self {
         let store = peer.get_store();
@@ -5481,6 +5482,9 @@ mod witness_e2e_diagnostic_tests {
 
     #[test]
     fn test_witness_diagnostics_read_volatile_role_and_term() {
+        tikv_util::thread_group::set_properties(Some(
+            tikv_util::thread_group::GroupProperties::default(),
+        ));
         let (engines, _directory) = crate::store::tests::new_test_engines();
         engines.kv.remove_shard(1);
         let mut region = crate::store::initial_region(1, 1, 1);
@@ -5488,7 +5492,14 @@ mod witness_e2e_diagnostic_tests {
         let mut batch = rfengine::WriteBatch::new();
         crate::store::write_peer_state(&mut batch, 1, &region, PeerState::Normal, None);
         engines.raft.write(batch).unwrap();
-        let mut fsm = PeerFsm::create(1, &crate::store::Config::default(), engines.clone(), &region, tikv_util::worker::dummy_scheduler().0).unwrap();
+        let mut fsm = PeerFsm::create(
+            1,
+            &crate::store::Config::default(),
+            engines.clone(),
+            &region,
+            tikv_util::worker::dummy_scheduler().0,
+        )
+        .unwrap();
         let persisted = crate::store::load_last_raft_state(&engines.raft, 1).unwrap();
 
         // The live role/term intentionally differ from the durable vote record.
@@ -5503,11 +5514,17 @@ mod witness_e2e_diagnostic_tests {
         assert_eq!(state.applied_index, None);
         assert!(state.control_applied_index.is_some());
         assert!(!state.has_data_shard);
-        assert_eq!(crate::store::load_last_raft_state(&engines.raft, 1).unwrap().term, persisted.term);
+        assert_eq!(
+            crate::store::load_last_raft_state(&engines.raft, 1)
+                .unwrap()
+                .term,
+            persisted.term
+        );
         fsm.peer.raft_group.raft.r.state = raft::StateRole::Follower;
         fsm.peer.raft_group.raft.term += 1;
         let state = super::super::WitnessE2eRegionState::from_peer(&fsm.peer, false);
         assert_eq!(state.raft_role, "Follower");
         assert_eq!(state.term, persisted.term + 3);
+        tikv_util::thread_group::mark_shutdown();
     }
 }
