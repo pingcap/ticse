@@ -3802,7 +3802,7 @@ impl<'a> PeerMsgHandler<'a> {
             // Filesystem observation stays on the async read worker. A fresh
             // sample from this or an earlier tick may authorize reclaiming the
             // optional checkpointed prefix; it never defines the SafeMax.
-            self.peer.schedule_witness_pressure_sample(self.ctx);
+            self.fsm.peer.schedule_witness_pressure_sample(&*self.ctx);
             let disk_requires_gc = self
                 .peer
                 .witness_pressure
