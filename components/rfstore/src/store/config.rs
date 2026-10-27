@@ -583,6 +583,14 @@ pub struct Config {
     /// still the persisted ShardMeta/control SafeMax.
     #[online_config(skip)]
     pub witness_raft_disk_gc_high_watermark: u64,
+    /// Deterministic Raft-device `(capacity, available)` for tests that do not
+    /// exercise disk pressure. This keeps unrelated witness tests independent
+    /// of the host running them; production builds always sample the device.
+    #[cfg(any(test, feature = "testexport"))]
+    #[doc(hidden)]
+    #[serde(skip)]
+    #[online_config(skip)]
+    pub witness_disk_stats_for_test: Option<(u64, u64)>,
 
     // When the approximate size of raft log entries exceed this value,
     // gc will be forced trigger.
@@ -926,6 +934,8 @@ impl Default for Config {
             witness_control_reserve: ReadableSize::gb(1),
             witness_pressure_sample_interval: ReadableDuration::secs(1),
             witness_raft_disk_gc_high_watermark: 90,
+            #[cfg(any(test, feature = "testexport"))]
+            witness_disk_stats_for_test: Some((ReadableSize::gb(100).0, ReadableSize::gb(100).0)),
             raft_log_gc_size_limit: Some(ReadableSize::mb(32)),
             raft_log_gc_tick_interval: ReadableDuration::secs(3),
             // Enlarged to 16k. NextGen currently lacks entry cache eviction, so memory

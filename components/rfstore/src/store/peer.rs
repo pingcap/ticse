@@ -1875,6 +1875,8 @@ impl Peer {
         let task = super::worker::ReadTask::WitnessResources {
             peer_id,
             checkpoint_index,
+            #[cfg(any(test, feature = "testexport"))]
+            disk_stats_for_test: ctx.cfg.witness_disk_stats_for_test,
             callback: Box::new(move |usage, available, used_percent| {
                 router.send_casual_msg(
                     region_id,

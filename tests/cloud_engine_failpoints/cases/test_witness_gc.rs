@@ -18,6 +18,9 @@ fn test_witness_gc_waits_for_metadata_io_before_truncating() {
     let setup_watermark =
         FailpointGuard::new().cfg("mock_disk_space_stats", "return(107374182400,17179869184)");
     let mut cluster = new_node_cluster(0, 3);
+    // This test validates real sampling semantics through the scoped failpoint
+    // instead of the healthy-disk default used by unrelated test clusters.
+    cluster.cfg.raft_store.witness_disk_stats_for_test = None;
     cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(20);
     let pd = cluster.pd_client.clone();
     pd.disable_default_operator();

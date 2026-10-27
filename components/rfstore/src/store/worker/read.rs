@@ -16,6 +16,8 @@ pub enum ReadTask {
     WitnessResources {
         peer_id: u64,
         checkpoint_index: u64,
+        #[cfg(any(test, feature = "testexport"))]
+        disk_stats_for_test: Option<(u64, u64)>,
         callback:
             Box<dyn FnOnce(Option<rfengine::RetainedLogUsage>, Option<u64>, Option<u64>) + Send>,
     },
@@ -90,6 +92,7 @@ where
         &self,
         peer_id: u64,
         checkpoint_index: u64,
+        #[cfg(any(test, feature = "testexport"))] disk_stats_for_test: Option<(u64, u64)>,
     ) -> (Option<rfengine::RetainedLogUsage>, Option<u64>, Option<u64>) {
         fail_point!("witness_resource_sample_unknown", |_| (None, None, None));
         let usage = self
@@ -105,17 +108,21 @@ where
             .chain(self.raft_engine.sync_wal_dirs());
         let samples = directories
             .map(|path| {
-                tikv_util::sys::disk::get_disks_stats(&[path.to_path_buf()]).and_then(
-                    |(capacity, available)| {
-                        if capacity == 0 || available > capacity {
-                            return Err(std::io::Error::other("invalid raft disk capacity sample"));
-                        }
-                        let used = capacity - available;
-                        let used_percent =
-                            (u128::from(used) * 100).div_ceil(u128::from(capacity)) as u64;
-                        Ok((available, used_percent.min(100)))
-                    },
-                )
+                #[cfg(any(test, feature = "testexport"))]
+                let disk_stats = disk_stats_for_test.map(Ok).unwrap_or_else(|| {
+                    tikv_util::sys::disk::get_disks_stats(&[path.to_path_buf()])
+                });
+                #[cfg(not(any(test, feature = "testexport")))]
+                let disk_stats = tikv_util::sys::disk::get_disks_stats(&[path.to_path_buf()]);
+                disk_stats.and_then(|(capacity, available)| {
+                    if capacity == 0 || available > capacity {
+                        return Err(std::io::Error::other("invalid raft disk capacity sample"));
+                    }
+                    let used = capacity - available;
+                    let used_percent =
+                        (u128::from(used) * 100).div_ceil(u128::from(capacity)) as u64;
+                    Ok((available, used_percent.min(100)))
+                })
             })
             .collect::<std::io::Result<Vec<_>>>()
             .ok();
@@ -147,10 +154,16 @@ where
             ReadTask::WitnessResources {
                 peer_id,
                 checkpoint_index,
+                #[cfg(any(test, feature = "testexport"))]
+                disk_stats_for_test,
                 callback,
             } => {
-                let (usage, available, used_percent) =
-                    self.witness_resources(peer_id, checkpoint_index);
+                let (usage, available, used_percent) = self.witness_resources(
+                    peer_id,
+                    checkpoint_index,
+                    #[cfg(any(test, feature = "testexport"))]
+                    disk_stats_for_test,
+                );
                 callback(usage, available, used_percent);
             }
             ReadTask::FetchLogs {
