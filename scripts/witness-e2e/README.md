@@ -98,7 +98,9 @@ labels the previous TiDB reference `tidb_baseline_only`; `tidb_witness` pins the
 published a5d/04e companion image and its independently verified digest.
 Do not use that earlier TiDB image as final compatibility evidence. All component
 images may retain an original `tag@sha256:digest` reference without dropping its
-digest. Client/MinIO dependencies and the four zero-replica monitors are also
+digest. Tagged digest references put only the repository in `baseImage` and the
+complete `tag@sha256:digest` in `version`, as required by TCMS validation.
+Client/MinIO dependencies and the four zero-replica monitors are also
 pinned by digest.
 The controller needs Python 3.11+; the client runs Python 3.8 with its installed PyMySQL package; component images need `sh` and
 `pidof`. The generated run identity freezes these image references. Discovery

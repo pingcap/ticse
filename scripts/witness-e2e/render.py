@@ -31,6 +31,11 @@ def image(value: str) -> tuple[str, str]:
             raise ValueError("invalid image digest")
         if not reference or reference.endswith(("/", ":")):
             raise ValueError("invalid image repository reference")
+        repository, separator, tag = reference.rpartition(":")
+        if separator and "/" not in tag:
+            # TCMS rejects a tag in baseImage. Keep the complete digest in
+            # version so the operator still rejoins the exact pinned image.
+            return repository, tag + "@" + digest
         return reference + "@sha256", digest.removeprefix("sha256:")
     repository, separator, version = value.rpartition(":")
     if not separator or "/" in version:
