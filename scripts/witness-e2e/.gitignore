@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.env
+kubeconfig*
+identity.json
+environment.json
+testbed.json

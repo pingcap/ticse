@@ -1,0 +1,249 @@
+# Isolated witness tests on ksyun-benchbot
+
+This directory contains the deployment and experiment draft for the LogOnly
+witness feature. Push this code to its draft PR before building images,
+allocating a testbed, or running any validation. No execution result is claimed
+by adding these scripts.
+
+The bounded profile requests 6.5 application CPUs, leaving approximately 0.5 CPU
+for test-infra helpers. RMS creates one TidbMonitor per TidbCluster even when
+monitoring is omitted, so this profile explicitly sets both monitors to zero
+replicas and disables their persistence. Three Full Stores use 1 CPU / 4 GiB each; two Log Stores
+use 0.5 CPU / 1 GiB each. It is a functional deployment check, not a hardware or
+performance SLO acceptance test. Full replicas use separate fast-disk data PVCs
+and local-path Raft PVCs. Log Stores do not consume fast disks. Do not increase
+resources automatically when the shared pool is busy.
+
+## Verified infrastructure entry points
+
+- RMS alias: `ksyun-ii`; RMS API: `http://10.2.12.58:30007/api/v1`.
+- Resource pool: `ksyun-benchbot`, pool ID `240005`.
+- Existing CLI configuration: `TCCTL_CONFIG`, default `~/.tcctl.yml`. Never overwrite this shared CLI configuration.
+- Allocate with `tcctl testbed create --background --rms ksyun-ii` and the
+  rendered manifest. Use only the returned namespace-scoped kubeconfig.
+- The resource pool's available CPU, disks and placement change over time.
+  Recheck read-only `/resource-pool/ksyun-benchbot/vcore-usages` and
+  `/resource-pool/status` before allocation. An empty `tcctl testbed list`
+  is not proof that the pool is empty; check HTTP errors and owner filtering.
+- Reference conversation: `Raft IO fairness PR - test report`
+  (`01a17892-63be-7c71-8229-8a09e5947179`). Its testbed, kubeconfig, credentials,
+  data and result journals are not inputs to this experiment. Reuse the
+  operational method, not its running resources.
+
+## Freeze and publish the binaries
+
+TiKV's existing `.github/workflows/cd.yml` accepts `workflow_dispatch` on the
+feature branch and publishes
+`hub.pingcap.net/sunxiaoguang/serverless/tikv:<full-source-SHA>-amd64`.
+Leave `update_daily_run_image=false`; do not overwrite shared daily tags.
+Record the run URL and build source SHA. The worker must use the same source.
+
+PD's ordinary `PD Docker Image` workflow only builds an image. Publish the PD
+branch image through an authorized build workflow/registry project; do not use a
+master image in place of the companion PR. Supply that image's full source-SHA
+tag. TiDB must also have an immutable source-SHA tag. Client and MinIO images may use full source-SHA tags or sha256 digests.
+The controller needs Python 3.11+; the client image needs Python 3 and PyMySQL; component images need `sh` and
+`pidof`. The generated run identity freezes these image references. Discovery
+requires matching TiKV/PD binary commit hashes and records runtime image digests.
+
+Prefer the domestic Harbor. Earlier runs in this pool experienced overseas ECR
+401s and stuck image-pull queues. Never restart a shared node runtime or borrow
+another testbed's registry secret to work around image pulls.
+
+## Render a private manifest
+
+Set all credentials in the current environment. Read them from the existing
+approved credential workflow; never put them in committed source, command-line
+arguments or chat output. This experiment has its own MinIO instance, bucket
+and DFS prefix. It does not touch an existing S3 bucket configuration.
+
+```bash
+export TCCTL_CONFIG="$HOME/.tcctl.yml"
+export WITNESS_S3_KEY_ID='...'
+export WITNESS_S3_SECRET_KEY='...'
+export WITNESS_SQL_USER=root
+export WITNESS_SQL_PASSWORD='' # explicitly empty only for this isolated fixture
+
+python3 scripts/witness-e2e/render.py \
+  --run-id witness-20261027-a \
+  --tikv-sha "$TIKV_SHA" --pd-sha "$PD_SHA" \
+  --tikv-image "$TIKV_IMAGE" --worker-image "$TIKV_IMAGE" \
+  --pd-image "$PD_IMAGE" --tidb-image "$TIDB_IMAGE" \
+  --client-image "$CLIENT_IMAGE" --minio-image "$MINIO_IMAGE" \
+  --monitor-images /private/tmp/witness-monitor-images.json \
+  --state-url '/debug/witness-e2e/regions/{region_id}' \
+  --output /private/tmp/witness-20261027-a
+```
+
+The `--monitor-images` input is a JSON map with exactly four keys:
+`prometheus`, `grafana`, `initializer`, `reloader`. Pin each to a domestic
+Harbor full-SHA tag or sha256 digest even though replicas are zero, so the
+manifest does not inherit RMS's mutable monitoring defaults. The operator's
+`TidbMonitorSpec.Replicas` is a pointer; `getMonitorStatefulSetSkeleton` defaults
+only a nil pointer and preserves explicit zero. Sources:
+[operator schema](https://github.com/pingcap/tidb-operator/blob/release-1.6/pkg/apis/pingcap/v1alpha1/tidbmonitor_types.go),
+[operator controller](https://github.com/pingcap/tidb-operator/blob/release-1.6/pkg/monitor/monitor/util.go).
+Discovery verifies zero replicas on the actual CRs and sums actual Pod CPU
+requests, including implicit SDK/discovery Pods, rejecting totals above 7.
+
+The renderer creates a mode-0700 directory and mode-0600 manifest containing
+runtime DFS credentials. Do not commit or upload that manifest. It creates
+nothing remotely. The profile uses two heterogeneous `TIDB_CLUSTER` resources:
+`tc` owns PD, TiDB and three Full TiKV Stores; `logs` joins `tc` with two
+LogOnly Stores. `store-class` labels are placement hints; immutable
+`cse-store-capability` is advertised from TiKV's local configuration.
+
+After the draft PR contains this harness and all required protocol changes:
+
+```bash
+python3 scripts/witness-e2e/run.py create \
+  --directory /private/tmp/witness-20261027-a \
+  --published-pr https://github.com/tidbcloud/cloud-storage-engine/pull/6381
+```
+
+`--background` submits a TCMS one-shot; it does not write a kubeconfig. The
+controller captures the returned execution URL (including stderr) into a
+private log, journals the execution ID immediately, polls its unique testbed
+assignment, verifies pool ID/name plus the unique run prefix, and then runs
+`tcctl testbed get -p <execution-id>` inside the private run directory. Its
+`.env`, `output` and `kubeconfig.yml` never land in the source tree.
+
+If submission or allocation is interrupted, resume the existing journal:
+
+```bash
+python3 scripts/witness-e2e/run.py adopt --directory "$RUN_DIR"
+```
+
+`create` rejects an existing allocation journal; it never silently submits a
+second testbed. A known assignment is journaled before waiting for readiness,
+so a failed deployment can be reclaimed even without a kubeconfig/owner marker.
+
+Save the resulting namespace, exact kubeconfig, owner ConfigMap UID, both
+source SHAs, image digests and run ID. Every operation verifies the RMS pool,
+namespace prefix, owner UID and provenance before touching resources. Never
+substitute a preexisting namespace when allocation fails.
+
+## Diagnostic evidence contract
+
+`--state-url` is parameterized because the diagnostic endpoint is being added
+with the protocol implementation. The HTTP GET runs through the client Pod and
+must read local state without contacting PD. A missing endpoint or field fails
+the experiment rather than being treated as recovery success.
+
+Expected response schema version 1:
+
+```json
+{
+  "schema_version": 1,
+  "store_id": 10,
+  "peer_id": 20,
+  "region_id": 30,
+  "is_witness": true,
+  "raft_role": "Follower",
+  "term": 8,
+  "last_index": 100,
+  "persisted_index": 100,
+  "commit_index": 100,
+  "applied_index": null,
+  "control_applied_index": 100,
+  "data_persisted_log_index": 80,
+  "truncated_index": 80,
+  "has_data_shard": false
+}
+```
+
+`applied_index` for F is its real ordered data apply cursor. W's `applied_index` is `null`; its control cursor
+must be separately identified, not reported as data apply. The read-only
+handler must query the current peer FSM for volatile Raft role and term;
+reading only durable rfengine state cannot establish temporary leadership.
+The operator normally writes TiKV's main log to its log PVC, not container
+stdout. The renderer fixes the main log path and the runner records its inode
+and byte offset before fault injection; only newly appended structured events
+are accepted. Rotation during the window fails rather than falling back to
+old events. Capture exact-Region JSON log events `witness becomes temporary raft leader`
+and `witness transfers leadership to recovered full voter`, including `tag`
+(`store_id:region_id:version`), term and target peer. The script requires these
+post-injection events, not just the eventual existence of a Full leader.
+
+## Execute the functional cases
+
+Run each command only after draft submission. Keep the same `--directory` for
+this run, and do not reuse an earlier run's journals.
+
+```bash
+python3 scripts/witness-e2e/run.py discover --directory "$RUN_DIR"
+python3 scripts/witness-e2e/run.py placement --directory "$RUN_DIR"
+python3 scripts/witness-e2e/run.py smoke --directory "$RUN_DIR"
+python3 scripts/witness-e2e/run.py recover-log --directory "$RUN_DIR" --pd-down
+python3 scripts/witness-e2e/run.py recover-snapshot --directory "$RUN_DIR" --pd-down
+python3 scripts/witness-e2e/run.py restart --directory "$RUN_DIR"
+python3 scripts/witness-e2e/run.py split-merge --directory "$RUN_DIR"
+WITNESS_TIKV_CONFIG_PATH=/path/to/generated/config.toml \
+  python3 scripts/witness-e2e/run.py gc --directory "$RUN_DIR"
+python3 scripts/witness-e2e/run.py collect --directory "$RUN_DIR"
+```
+
+The recovery sequence deliberately uses real network faults:
+
+1. Establish compatible 2F1W placement and cache Region/peer identities.
+2. Isolate the Full follower, leaving status port 20180 reachable.
+3. Commit SQL writes through L+W, then prove that W covers the acknowledged
+   commit and F's local log is behind. If the network plugin does not actually
+   block log delivery, fail the fixture.
+4. For snapshot recovery, flush the table and wait until W's truncated index
+   exceeds F's last index. Do not force progress metadata or remove log files
+   behind raftstore's back.
+5. Isolate and SIGSTOP the original leader; optionally SIGSTOP all PD processes
+   and prove the PD API is unavailable. Restore F's network only after L is
+   inert. W must win an election to repair F; the script never transfers to W.
+6. Require F to become leader in a newer term with ordered apply past the
+   acknowledged commit. Require W election and typed-transfer events. Snapshot
+   recovery additionally requires F to install the real truncated boundary.
+7. Restore faults, then check the exact SQL checksum and a fresh committed
+   write. A `finally` block restores the injected faults. The journal also
+   records suspended processes and policies for cleanup after script restart.
+
+Stopping all PD processes also stops SQL TSO allocation. Therefore SQL writes
+are checked before the outage and after PD returns. During the outage the
+experiment proves local Raft election, durable-log/data recovery and handoff;
+it does not claim that a SQL client can allocate new timestamps without PD.
+A separate direct-Raft client is required to prove user-command read/write
+availability during that window.
+
+The split/merge case exercises the real SQL split and PD merge operator, then
+verifies every child/merged Region retains compatible 2F1W placement. This
+must fail until witness topology semantics are implemented; removing W from
+the Region to make the operation succeed is not an acceptable substitute.
+
+The GC case runs two actual DFS GC processes concurrently with committed SQL
+writes and restarts W. The collectors have separate run-owned working
+directories, so they do not race on the CLI's `dfsgc.progress` file. Its config must resolve to this run's MinIO instance,
+bucket and prefix. It is a functional smoke case. It does **not** replace the
+required deterministic tests for delayed GC marking/deletion, re-publication
+of marked objects and crash at the precise protection/persistence boundary.
+Those failpoint/remote integration cases must be reported separately; this
+script never labels the complete GC safety matrix as passed from SQL survival
+alone.
+
+## Evidence and cleanup
+
+`events.jsonl` and `windows.csv` attach UTC timestamps, source SHAs, namespace,
+run ID, scenario, local role and cursor samples to each window. They are
+functional observations, not sampled latency histograms. `discovery.json`
+records pod UIDs, hosts, runtime digests and Store declarations. Collection
+saves logs, PVC metadata and redacted Pod metadata, not Kubernetes Secrets or
+unredacted runtime configurations.
+
+```bash
+python3 scripts/witness-e2e/run.py cleanup --directory "$RUN_DIR"
+```
+
+Cleanup restores only faults recorded by this run, collects evidence, and
+sends the same exact-name RMS DELETE used by tcctl after assignment/owner
+checks, and waits for RMS to acknowledge absence. It does not trust an older
+CLI's zero exit code or owner-filtered empty list as deletion proof. Failed
+allocations with a verified assignment can also be deleted without running a
+test. It never deletes by a
+broad label selector, changes other testbeds, changes node scheduling, or
+restarts a node's container runtime. A four-hour testbed lease bounds resource
+lifetime if the controller is lost. Do not renew it automatically.
