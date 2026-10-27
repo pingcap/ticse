@@ -111,9 +111,8 @@ where
                             return Err(std::io::Error::other("invalid raft disk capacity sample"));
                         }
                         let used = capacity - available;
-                        let used_percent = ((u128::from(used) * 100 + u128::from(capacity) - 1)
-                            / u128::from(capacity))
-                            as u64;
+                        let used_percent =
+                            (u128::from(used) * 100).div_ceil(u128::from(capacity)) as u64;
                         Ok((available, used_percent.min(100)))
                     },
                 )
