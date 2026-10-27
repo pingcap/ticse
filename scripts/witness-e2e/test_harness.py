@@ -273,6 +273,21 @@ class RuntimeTests(unittest.TestCase):
                 exp.cleanup()
             self.assertTrue(all(call.args[0]!='DELETE' for call in api.call_args_list))
 
+    def test_metric_artifacts_bind_store_source_and_redact_credentials(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp=self.setup_exp(Path(raw))
+            with mock.patch.dict(os.environ, {'WITNESS_S3_SECRET_KEY':'fixture-secret'}), mock.patch.object(exp,'http',return_value='process_resident_memory_bytes 123\nfixture-secret'), mock.patch.object(exp,'record') as record:
+                exp.capture_metrics('before-log-recovery')
+            folder=next((exp.directory/'artifacts'/'metrics').iterdir())
+            self.assertNotIn('fixture-secret',(folder/'2.prom').read_text())
+            self.assertIn('process_resident_memory_bytes 123',(folder/'2.prom').read_text())
+            proof=json.loads((folder/'identity.json').read_text())
+            self.assertEqual(proof['source_sha'],exp.identity['tikv_sha'])
+            self.assertEqual(proof['stores']['2']['pod'],'logs-tikv-0')
+            self.assertEqual(record.call_args.args[0],'metrics-snapshot')
+            with self.assertRaisesRegex(ValueError,'unsafe'):
+                exp.capture_metrics('../foreign')
+
     def test_full_snapshot_missing_data_is_not_ready_not_typeerror(self):
         with tempfile.TemporaryDirectory() as raw:
             exp=self.setup_exp(Path(raw))
@@ -295,7 +310,7 @@ class RuntimeTests(unittest.TestCase):
                     if result:return result
                 raise AssertionError(message)
             checksum=[{'n':4,'checksum':'1000'}]
-            with mock.patch.object(exp,'table_regions',return_value=[100]), mock.patch.object(exp,'region',return_value=region), mock.patch.object(exp,'compatible',return_value=True), mock.patch.object(exp,'local',side_effect=local), mock.patch.object(exp,'wait',side_effect=wait), mock.patch.object(exp,'log_cursor',return_value={}), mock.patch.object(exp,'isolate',side_effect=['f-policy','l-policy']), mock.patch.object(exp,'unisolate'), mock.patch.object(exp,'suspend'), mock.patch.object(exp,'restore_faults'), mock.patch.object(exp,'sql',side_effect=[[],checksum,checksum,[]]), mock.patch.object(exp,'record'), mock.patch.object(exp,'recovery_logs'):
+            with mock.patch.object(exp,'table_regions',return_value=[100]), mock.patch.object(exp,'region',return_value=region), mock.patch.object(exp,'compatible',return_value=True), mock.patch.object(exp,'local',side_effect=local), mock.patch.object(exp,'wait',side_effect=wait), mock.patch.object(exp,'log_cursor',return_value={}), mock.patch.object(exp,'isolate',side_effect=['f-policy','l-policy']), mock.patch.object(exp,'unisolate'), mock.patch.object(exp,'suspend'), mock.patch.object(exp,'restore_faults'), mock.patch.object(exp,'sql',side_effect=[[],checksum,checksum,[]]), mock.patch.object(exp,'record'), mock.patch.object(exp,'capture_metrics'), mock.patch.object(exp,'recovery_logs'):
                 exp.recovery(snapshot=False,pd_down=False)
             self.assertGreaterEqual(len(f_calls),6)
 
