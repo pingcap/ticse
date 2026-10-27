@@ -197,6 +197,10 @@ The current test-infra `TiDBClusterComponentSpec` has no component-level node
 selector or instance-SKU field, so this manifest cannot itself reserve a smaller
 physical W host. The runtime node inventory is evidence of what the pool actually
 assigned, not a promise that it will assign heterogeneous machines.
+That public model also does not explicitly declare the affinity/storageVolumes
+extensions present in the stored TCMS plan. Discovery therefore verifies actual
+host separation, PVC/PV/StorageClass and distinct data/Raft devices and fails
+closed if the live provider silently drops an extension.
 
 After the draft PR contains this harness and all required protocol changes:
 

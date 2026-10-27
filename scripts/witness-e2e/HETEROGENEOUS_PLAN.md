@@ -23,7 +23,13 @@ discovery 会把每个 Store 角色绑定到实际 Kubernetes node，并保存 i
 `verified`；同规格标记 `not-demonstrated`，缺 capacity/RBAC 证据标记
 `unverified`。这份证据仍不等于独占租户或账单价格。
 
-RMS 的 raw spec 支持此异构布局、replicas、requests/limits、独立 storageVolumes 与 affinity；这证明模板可以表达，不证明已经调度成功。现有 `legacy` 3F2W 功能形状仍独立保留。
+TCMS plan 会原样保存此异构布局、replicas、requests/limits、storageVolumes 与
+affinity 字段，但当前公开 test-infra `main` 的 component model 没有显式声明
+storageVolumes、affinity 或 node selector。因此 plan JSON 只证明模板被保存，不能
+证明 live RMS/provider 会把扩展字段下发给 TiDBCluster。实际 deployment 必须通过
+discovery 验证全部 Store 的不同 host、PVC/PV/StorageClass 和 data/Raft 不同 device；
+任一字段被静默丢弃都会使测量失败并走 owned cleanup。现有 `legacy` 3F2W 功能形状
+仍独立保留。
 
 ## 请求规格与调度器口径
 
@@ -119,6 +125,6 @@ included/excluded 类目；每条 SKU 行项目必须满足数量乘单价等于
 ## 模板依据
 
 - [RMS TiDBCluster model](https://github.com/pingcap/test-infra/blob/main/common/model/resource/tidbcluster.go)：heterogeneous `cluster.name`、replicas/maxReplicas、显式资源请求。
-- [RMS TiDBCluster builder](https://github.com/pingcap/test-infra/blob/main/sdk/resource/impl/k8s/tidbcluster.go)：raw spec、独立卷、移除未声明 PD/TiDB；实际部署仍须验证 operator/affinity/volume 结果。
+- [RMS TiDBCluster builder](https://github.com/pingcap/test-infra/blob/main/sdk/resource/impl/k8s/tidbcluster.go)：实际部署仍须验证 provider 是否保留 operator/affinity/volume 扩展，不能从 TCMS 保存的 raw plan 推断下发成功。
 - [TCMS simulator](https://github.com/pingcap/test-infra/blob/main/services/simulator/resource/testbed.go)：每容器 CPU ceil、synthetic monitor/SDK 与 fast-disk 单位；不提供实际 IOPS/KSyun SKU。
 - [RMS statistics](https://github.com/pingcap/test-infra/blob/main/services/rms/service/resource/statistics.go) 与 [TPS priority](https://github.com/pingcap/test-infra/blob/main/services/tps/pkg/schedulers/priority.go)：live occupation 扣减、同池高优先级阻塞。
