@@ -2,6 +2,7 @@
 
 use std::time::{Duration, Instant};
 
+use keys::{raw_end_key, raw_start_key};
 use kvproto::metapb::Region;
 use pd_client::PdClient;
 use rfstore::{
@@ -135,10 +136,10 @@ fn test_restore_shard_fences_stale_normal_flush_completion() {
     let mut restore = baseline;
     let snapshot = restore.take_snapshot();
     restore.set_restore_shard(snapshot);
-    restore
-        .mut_restore_shard()
-        .mut_schema_meta()
-        .set_restore_version(1);
+    let restore_shard = restore.mut_restore_shard();
+    restore_shard.set_outer_start(raw_start_key(&region));
+    restore_shard.set_outer_end(raw_end_key(&region));
+    restore_shard.mut_schema_meta().set_restore_version(1);
     let (sender, receiver) = std::sync::mpsc::channel();
     let callback = Callback::write(Box::new(move |response| {
         sender.send(response.response).unwrap();
