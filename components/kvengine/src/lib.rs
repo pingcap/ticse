@@ -29,6 +29,7 @@ pub mod dfs;
 pub mod engine;
 mod error;
 pub mod flush;
+pub mod flush_debt;
 pub mod ia;
 pub mod limiter;
 pub mod meta;

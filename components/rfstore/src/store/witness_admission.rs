@@ -37,8 +37,10 @@ pub struct WitnessMetadataAdmission {
 }
 
 impl WitnessMetadataAdmission {
-    /// Capture all queued and current state batches in IO order while holding
-    /// Store admission serialization. The closure copies their state overlays
+    /// Capture all not-yet-engine-applied state batches in IO order while
+    /// holding Store admission serialization. Already-applied IO tasks are
+    /// visible in rfengine and must not overlay an older value over its newer
+    /// in-memory state. The closure copies the unapplied state overlays
     /// with `WriteBatch::copy_states_to`; an empty closure is valid only when
     /// the complete Store queue is empty. Keep the returned guard alive through
     /// admission, step and publication of the corresponding prepaid Ready.

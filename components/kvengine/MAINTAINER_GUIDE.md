@@ -414,6 +414,14 @@ Memtable storage invariants:
 - Ensures the new shard owns a clean data boundary.
 - Initial flush uses a dedicated ChangeSet type and sets shard metadata.
 
+Normal-flush metadata can be quoted from row/key/property bounds through
+`flush_debt::NormalFlushDebt`: L0 file boundaries come from disjoint key
+partitions, with at most one additional combined non-WRITE L0. The quote uses
+the builder's canonical property filter and does not count SST payload bytes
+as metadata. Skiplist submitted counters do not cover txn-file iterator rows;
+missing txn summaries are Unknown. This component excludes initial-flush file
+inventory, pending generations, and full checkpoint/IO copies.
+
 ### 7.3 Flush Scheduling
 
 - Background flush worker consumes FlushMsg events.

@@ -227,6 +227,11 @@ impl SkipListExt {
         max_ts
     }
 
+    /// Whether flush iterators include rows outside the skiplist counters.
+    pub fn has_txn_files(&self) -> bool {
+        !self.txn_files.is_empty()
+    }
+
     pub fn get_txn_files(&self) -> Vec<TxnFile> {
         self.txn_files.clone()
     }

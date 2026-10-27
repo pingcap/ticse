@@ -1,0 +1,142 @@
+// Copyright 2026 PingCAP, Inc.
+
+//! Conservative metadata debt for one normal flush. This does not describe
+//! initial-flush inventories, pending task queues, or a complete checkpoint.
+//! Full witness admission must account for those separately before accepting
+//! IO.
+
+use bytes::Bytes;
+use kvenginepb::Properties;
+use tikv_util::box_err;
+
+use crate::{
+    Error, NUM_CFS, Result, TXN_FILE_REF, is_property_need_flush,
+    table::{SnapVersion, memtable::CfTable},
+    util::TxnFileRefPropertyHelper,
+};
+
+// L0Create has uint64 id (11), uint32 size (6), and two bytes fields (6
+// each, before their payload). Its repeated-message wrapper needs at most 6.
+const L0_CREATE_WRAPPER_BYTES: u64 = 35;
+// ChangeSet shard/id/sequence (3*11), its Flush wrapper (6), Flush version
+// and max_ts (2*11), and Properties wrapper (6) need at most 67 bytes.
+const FLUSH_WRAPPER_BYTES: u64 = 128;
+
+/// An upper bound for one normal-flush metadata command. It is neither the SST
+/// data size nor an owner IO reservation; WAL copies and complete ShardMeta
+/// rewrites still require separate accounting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NormalFlushDebt {
+    /// Maximum encoded ChangeSet bytes, including a later Raft sequence.
+    pub change_set_bytes: u64,
+    /// Maximum created L0 files, including the combined non-WRITE L0.
+    pub l0_files: u64,
+    /// Upper bound for the filtered, canonically rebuilt Properties message.
+    pub properties_bytes: u64,
+}
+
+impl NormalFlushDebt {
+    /// Quote from independently proven upper bounds. `entries` includes every
+    /// CF/version that could reach the flush iterator; `key_bytes` includes
+    /// their complete inner keys. Ref-log bytes are not txn-file row bounds.
+    pub fn from_row_bounds(entries: u64, key_bytes: u64, properties_bytes: u64) -> Result<Self> {
+        let l0_files = entries.checked_add(1).ok_or_else(overflow)?;
+        let change_set_bytes = l0_files
+            .checked_mul(L0_CREATE_WRAPPER_BYTES)
+            .and_then(|bytes| bytes.checked_add(key_bytes.checked_mul(2)?))
+            .and_then(|bytes| bytes.checked_add(properties_bytes))
+            .and_then(|bytes| bytes.checked_add(FLUSH_WRAPPER_BYTES))
+            .ok_or_else(overflow)?;
+        Ok(Self {
+            change_set_bytes,
+            l0_files,
+            properties_bytes,
+        })
+    }
+
+    /// Capture a sealed normal memtable while holding its Full apply/debt
+    /// barrier. Submitted counters conservatively include overwritten/deleted
+    /// rows and values; using submitted bytes for key bytes may overquote.
+    ///
+    /// Txn files need their own row/key summary. Return Unknown/error even for
+    /// a zero-size txn file rather than mistaking skiplist counters for the
+    /// merged flush iterator. No key resolution, file loading or DFS IO runs.
+    pub fn capture_immutable(memtable: &CfTable) -> Result<Self> {
+        if !memtable.get_snap_version().is_not_zero() {
+            return Err(box_err!(
+                "normal flush debt requires an immutable generation"
+            ));
+        }
+        if (0..NUM_CFS).any(|cf| memtable.get_cf(cf).has_txn_files()) {
+            return Err(box_err!(
+                "normal flush debt needs txn-file row/key summaries"
+            ));
+        }
+        let properties = match memtable.get_properties() {
+            Some(properties) => {
+                filter_normal_flush_properties(properties, memtable.get_snap_version())?
+            }
+            None => Properties::default(),
+        };
+        Self::from_row_bounds(
+            memtable.skip_list_entries() as u64,
+            memtable.skip_list_size() as u64,
+            properties_bound(&properties)?,
+        )
+    }
+}
+
+// Rebuild exactly the properties used by normal flush. Both the real builder
+// and the admission quote use this path; TXN_FILE_REF normalization is not
+// assumed to preserve the incoming property's byte length.
+pub(crate) fn filter_normal_flush_properties(
+    properties: Properties,
+    version: SnapVersion,
+) -> Result<Properties> {
+    if properties.keys.len() != properties.values.len() {
+        return Err(box_err!(
+            "normal flush properties have mismatched key/value counts"
+        ));
+    }
+    let mut filtered = Properties::default();
+    for (key, mut value) in properties.keys.into_iter().zip(properties.values) {
+        if is_property_need_flush(&key) {
+            if key == TXN_FILE_REF {
+                let mut refs = TxnFileRefPropertyHelper::from_property(Some(Bytes::from(value)))?;
+                refs.clear_finished_txn_file_lock(version);
+                value = refs.marshall();
+            }
+            filtered.mut_keys().push(key);
+            filtered.mut_values().push(value);
+        }
+    }
+    Ok(filtered)
+}
+
+fn properties_bound(properties: &Properties) -> Result<u64> {
+    properties
+        .keys
+        .iter()
+        .zip(&properties.values)
+        .try_fold(0u64, |bytes, (key, value)| {
+            // Each key/value is a repeated bytes/string field: one-byte tag
+            // plus at most five length-prefix bytes. Unknown fields were
+            // discarded by the canonical filtering above.
+            if key.len() > u32::MAX as usize || value.len() > u32::MAX as usize {
+                return Err(overflow());
+            }
+            bytes
+                .checked_add(key.len() as u64)
+                .and_then(|bytes| bytes.checked_add(value.len() as u64))
+                .and_then(|bytes| bytes.checked_add(12))
+                .ok_or_else(overflow)
+        })
+}
+
+fn overflow() -> Error {
+    box_err!("normal flush metadata debt overflow")
+}
+
+#[cfg(test)]
+#[path = "tests/test_flush_debt.rs"]
+mod tests;
