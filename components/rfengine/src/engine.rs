@@ -2266,7 +2266,8 @@ mod tests {
         init_wal_files(tmp_dir.path(), Some(&wal_sync_dir), None, epoch_rotate_len).unwrap();
         check_files();
 
-        // wal_secondary_dir is created no matter if wal_sync_dir is provided.
+        // Every secondary slot is precreated without truncating existing
+        // contents, whether or not a separate primary sync path is configured.
         let wal_secondary_dir = tmp_dir.path().join("wal_secondary_dir");
         init_wal_files(
             tmp_dir.path(),
@@ -2275,8 +2276,22 @@ mod tests {
             epoch_rotate_len,
         )
         .unwrap();
-        assert!(wal_secondary_dir.exists());
-        fs::remove_dir(wal_secondary_dir.as_path()).unwrap();
+        check_file_exists(&wal_secondary_dir);
+        write_files(&wal_secondary_dir);
+        init_wal_files(
+            tmp_dir.path(),
+            Some(&wal_sync_dir),
+            Some(&wal_secondary_dir),
+            epoch_rotate_len,
+        )
+        .unwrap();
+        for idx in 0..epoch_rotate_len {
+            assert_eq!(
+                fs::read_to_string(wal_file_path(&wal_secondary_dir, idx)).unwrap(),
+                file_contents[idx]
+            );
+        }
+        fs::remove_dir_all(wal_secondary_dir.as_path()).unwrap();
         init_wal_files(
             tmp_dir.path(),
             None,
@@ -2284,7 +2299,7 @@ mod tests {
             epoch_rotate_len,
         )
         .unwrap();
-        assert!(wal_secondary_dir.exists());
+        check_file_exists(&wal_secondary_dir);
     }
 
     #[test]
