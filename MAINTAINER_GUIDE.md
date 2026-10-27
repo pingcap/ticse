@@ -475,7 +475,9 @@ Why this matters:
 - The read pool improves tail latency under load.
 
 Transactional point gets normally execute API checks, snapshot acquisition, and
-synchronous value reads in the gRPC request future. Setting
+synchronous value reads in the gRPC request future when the snapshot is ready
+on its first poll. If snapshot acquisition waits, value reading and storage
+statistics continue on the unified read pool. Setting
 `storage.enable-get-in-read-pool` to true online moves the entire storage-side
 task to the unified read pool. Each request loads the setting once before
 choosing its executor. Keyspace fairness takes precedence: when the keyspace
