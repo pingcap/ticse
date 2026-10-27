@@ -67,9 +67,25 @@ W Raft 请求先大于 Full，是为了预留集中 peer 的日志空间；20GiB
 | 3:3:1 | 9.5 | 14 | 36340MiB | 7 |
 | 3:3:3 | 12 | 16 | 46580MiB | 9 |
 
+按当前冻结 manifest，2:2:1 相对 2:2:2 的静态请求差额为：实际 Pod CPU
+`7.5 vs 9`（-16.7%），TCMS 调度 CPU `12 vs 13`（-7.7%），TCMS RAM
+`28148MiB vs 34292MiB`（-6144MiB，-17.9%），fast-disk 单位 `5 vs 6`
+（-16.7%）。TiKV main data PVC 合计 `85GiB vs 120GiB`（-35GiB，-29.2%），
+独立 Raft PVC 合计 `40GiB vs 30GiB`（+10GiB，+33.3%），两类 PVC 合计
+`125GiB vs 150GiB`（-25GiB，-16.7%）。这些只是调度/容量请求差额；没有
+运行时使用量、底层 SKU、独占关系和账单证据时，不能换算成已实现的货币节省。
+
 以 manifest 重新计算 preflight，不能沿用 legacy 的 7 CPU / 11.5 CPU 常量，也不能通过降低 fractional CPU requests 绕过 TCMS 向上取整。公平对照顺序运行并彻底清理，不能同时占用两组资源。真正提交前还须 TCMS dryrun 与 fresh RMS/TPS/priority 预检；这些新形状目前未获执行。
 
-2026-10-27 10:42 UTC 的只读 preflight：按 RMS total 减 non-testbed 和全部 testbed occupation 后，free CPU **34.879**、memory1615702089984B、fastDisk10；2:2:1 调度口径需要 CPU12、memory29515317248B、fastDisk5，容量项满足。相同资源池仍有 priority100 的 execution8189855 PENDING，而本 run priority50；preflight 因此拒绝提交，没有创建新 execution。TCMS pool metadata 不持久化 fastDisk，不能把其零字段当 RMS 的实际零盘；vcore 汇总也不能替代 occupation 扣减。
+2026-10-27 12:59 UTC 使用最新 harness/policy SHA 重新生成了独立的 2:2:1 与
+2:2:2 高密私有目录，均未带 node selector。只读 preflight 按 RMS total 减
+non-testbed 和全部 testbed occupation 后，free CPU **63.979**、
+memory1678583095552B、fastDisk10；2:2:1 需要 CPU12、memory29515317248B、
+fastDisk5，2:2:2 需要 CPU13、memory35957768192B、fastDisk6，容量项均满足。
+相同资源池仍有 priority100 的 execution8189855 PENDING，而两个 run 均为
+priority50；preflight 因此拒绝提交。两目录都没有 allocation journal、kubeconfig
+或 namespace。TCMS pool metadata 不持久化 fastDisk，不能把其零字段当 RMS 的
+实际零盘；vcore 汇总也不能替代 occupation 扣减。
 
 现有 RMS 聚合接口及 TCMS pool metadata 未提供可核实的 KEC 小实例 SKU、真实地域/账单、StorageClass IOPS 或卷强制配额。没有借用别的 namespace/kubeconfig/credentials 查询。不得把 `local-path` 的 5GiB request、PVC status.capacity 或较小 Pod request 当成实际 5GiB 限额、独立 EBS SKU 或降本证据。
 
