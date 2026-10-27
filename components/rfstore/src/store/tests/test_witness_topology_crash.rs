@@ -772,9 +772,14 @@ fn test_witness_merge_restore_recovers_control_and_source_lifecycle_after_crash(
                 assert_eq!(meta.id, subject);
                 assert_eq!(meta.ver, 2);
                 assert!(meta.seq >= action_index && meta.data_sequence >= action_index);
-                let mut raft_context =
-                    crate::store::tests::new_test_raft_ctx(engines.clone(), None);
-                raft_context
+                let raft_context = crate::store::tests::new_test_raft_ctx(engines.clone(), None);
+                let store_meta = std::sync::Arc::new(std::sync::Mutex::new(StoreMeta::new(16)));
+                let mut store_context = crate::store::store_fsm::StoreContext::new(
+                    raft_context,
+                    store_meta,
+                    Default::default(),
+                );
+                store_context
                     .store_meta
                     .lock()
                     .unwrap()
@@ -788,12 +793,12 @@ fn test_witness_merge_restore_recovers_control_and_source_lifecycle_after_crash(
                     bucket_stat: None,
                     encryption_paused_index: None,
                 };
-                fsm.peer.post_apply(&mut raft_context, &applied);
-                raft.write(std::mem::take(&mut raft_context.raft_wb))
+                fsm.peer.post_apply(&mut store_context.raft_ctx, &applied);
+                raft.write(std::mem::take(&mut store_context.raft_ctx.raft_wb))
                     .unwrap();
                 assert_eq!(fsm.peer.get_store().applied_index(), action_index);
                 assert_eq!(
-                    raft_context
+                    store_context
                         .store_meta
                         .lock()
                         .unwrap()
