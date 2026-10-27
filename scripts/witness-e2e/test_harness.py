@@ -1034,7 +1034,9 @@ class RuntimeTests(unittest.TestCase):
     def test_metric_artifacts_bind_store_source_and_redact_credentials(self):
         with tempfile.TemporaryDirectory() as raw:
             exp=self.setup_exp(Path(raw))
-            with mock.patch.dict(os.environ, {'WITNESS_S3_SECRET_KEY':'fixture-secret'}), mock.patch.object(exp,'http',return_value='process_resident_memory_bytes 123\nfixture-secret'), mock.patch.object(exp,'record') as record:
+            metrics='\n'.join(f'{name} {123 if name=="process_resident_memory_bytes" else 0}'
+                              for name in run.STEADY_RUNTIME_METRICS)+'\nfixture-secret'
+            with mock.patch.dict(os.environ, {'WITNESS_S3_SECRET_KEY':'fixture-secret'}), mock.patch.object(exp,'http',return_value=metrics), mock.patch.object(exp,'record') as record:
                 exp.capture_metrics('before-log-recovery')
             folder=next((exp.directory/'artifacts'/'metrics').iterdir())
             self.assertNotIn('fixture-secret',(folder/'2.prom').read_text())

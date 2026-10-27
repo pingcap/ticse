@@ -436,8 +436,28 @@ def summarize_runtime_usage(steady, stores):
             None if count == 0 else value["total_average_cpu_cores"] / count)
         value["mean_per_store_peak_rss_bytes"] = (
             None if count == 0 else value["sum_per_store_peak_rss_bytes"] / count)
-    if runtime.get("by_role") != roles:
+    declared = runtime.get("by_role")
+    if not isinstance(declared, dict) or set(declared) != set(roles):
         raise RuntimeError("steady runtime role summary differs from per-Store evidence")
+    exact_fields = ("store_count", "max_witness_peer_count")
+    numeric_fields = ("total_average_cpu_cores", "mean_average_cpu_cores_per_store",
+                      "sum_per_store_peak_rss_bytes", "mean_per_store_peak_rss_bytes")
+    for role, expected in roles.items():
+        actual = declared.get(role)
+        if (not isinstance(actual, dict)
+                or any(actual.get(field) != expected[field] for field in exact_fields)
+                or set(actual.get("counter_deltas", {})) != set(RUNTIME_COUNTER_FIELDS)):
+            raise RuntimeError("steady runtime role summary differs from per-Store evidence")
+        for field in numeric_fields:
+            left, right = actual.get(field), expected[field]
+            if ((left is None) != (right is None)
+                    or (left is not None and not math.isclose(
+                        finite_number(left, field), right, rel_tol=1e-12, abs_tol=1e-12))):
+                raise RuntimeError("steady runtime role summary differs from per-Store evidence")
+        for name in RUNTIME_COUNTER_FIELDS:
+            if not math.isclose(finite_number(actual["counter_deltas"][name], name + " delta"),
+                                expected["counter_deltas"][name], rel_tol=1e-12, abs_tol=1e-12):
+                raise RuntimeError("steady runtime role summary differs from per-Store evidence")
     return roles
 
 
