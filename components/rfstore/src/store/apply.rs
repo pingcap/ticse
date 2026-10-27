@@ -2903,6 +2903,15 @@ impl Applier {
         let region_id = self.region_id();
         let peer_id = self.id();
         let apply_generation = self.apply_generation;
+        // Only Full's existing background preparation may scan content for a
+        // flush-debt quote. W keeps metadata/log-only behavior and never gains
+        // txn-file IO through this cache.
+        let prepare_flush_summary = !self.is_witness()
+            && self
+                .region
+                .get_peers()
+                .iter()
+                .any(|peer| peer.get_is_witness());
         let worker_pool = txn_chunk_manager.worker_pool().clone();
         let start = Instant::now();
         worker_pool.spawn_blocking(move || {
@@ -2939,6 +2948,14 @@ impl Applier {
                         tag, err, txn_file_ref, entry_index
                     )
                 });
+            if prepare_flush_summary {
+                if let Err(err) = txn_file.prepare_flush_summary() {
+                    // Do not publish a partial/zero quote or change ordinary
+                    // data apply. Admission remains Unknown on this file.
+                    warn!("txn-file flush summary is unavailable";
+                        "tag" => %tag, "entry_index" => entry_index, "error" => ?err);
+                }
+            }
             fail_point!("after_load_local_txn_files");
             router.send(
                 region_id,
@@ -4474,9 +4491,23 @@ mod tests {
             context: ProposalContext::ENCRYPTED.to_vec().into(),
             ..Default::default()
         };
+        // Nonexistent chunks make accidental W preparation/download visible:
+        // txn-file business entries must stay opaque on the log-only path.
+        let mut txn_builder = crate::store::rlog::CustomBuilder::new();
+        txn_builder.set_txn_file(&test_util::new_test_txn_file_ref(vec![u64::MAX]));
+        let mut txn_request = RaftCmdRequest::default();
+        txn_request.mut_header().set_region_id(1);
+        txn_request.set_custom_request(txn_builder.build());
+        let txn_entry = Entry {
+            index: 8,
+            term: 1,
+            data: txn_request.write_to_bytes().unwrap().into(),
+            context: ProposalContext::PRE_PROCESS.to_vec().into(),
+            ..Default::default()
+        };
         let apply = MsgApply {
             term: 1,
-            entries: vec![normal_data_entry, encrypted_data_entry],
+            entries: vec![normal_data_entry, encrypted_data_entry, txn_entry],
             new_role: None,
             cbs: vec![],
             bucket_meta: None,
@@ -4484,7 +4515,9 @@ mod tests {
 
         applier.handle_apply(&mut ctx, apply);
 
-        assert_eq!(applier.apply_state, RaftApplyState::new(7, 1));
+        assert_eq!(applier.apply_state, RaftApplyState::new(8, 1));
+        assert!(applier.prepared_txn_files.entries.is_empty());
+        assert!(applier.paused_apply_queue.paused_sequences.is_empty());
         assert_eq!(shard.get_write_sequence(), initial_sequence);
         assert!(applier.metrics.written_keys == 0 && applier.metrics.written_bytes == 0);
     }

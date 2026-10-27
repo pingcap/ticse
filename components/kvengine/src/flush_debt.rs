@@ -58,19 +58,27 @@ impl NormalFlushDebt {
     /// barrier. Submitted counters conservatively include overwritten/deleted
     /// rows and values; using submitted bytes for key bytes may overquote.
     ///
-    /// Txn files need their own row/key summary. Return Unknown/error even for
-    /// a zero-size txn file rather than mistaking skiplist counters for the
-    /// merged flush iterator. No key resolution, file loading or DFS IO runs.
+    /// Txn files must already have content-validated row/full-key summaries
+    /// from Full background preparation. An unprepared file is Unknown even
+    /// when its estimated size is zero. No key resolution, scanning or IO runs.
     pub fn capture_immutable(memtable: &CfTable) -> Result<Self> {
         if !memtable.get_snap_version().is_not_zero() {
             return Err(box_err!(
                 "normal flush debt requires an immutable generation"
             ));
         }
-        if (0..NUM_CFS).any(|cf| memtable.get_cf(cf).has_txn_files()) {
-            return Err(box_err!(
-                "normal flush debt needs txn-file row/key summaries"
-            ));
+        let mut entries = memtable.skip_list_entries() as u64;
+        let mut key_bytes = memtable.skip_list_size() as u64;
+        for cf in 0..NUM_CFS {
+            for file in memtable.get_cf(cf).txn_files() {
+                let summary = file.flush_summary()?.ok_or_else(|| {
+                    box_err!("normal flush debt needs txn-file row/key summaries")
+                })?;
+                entries = entries.checked_add(summary.rows()).ok_or_else(overflow)?;
+                key_bytes = key_bytes
+                    .checked_add(summary.full_inner_key_bytes())
+                    .ok_or_else(overflow)?;
+            }
         }
         let properties = match memtable.get_properties() {
             Some(properties) => {
@@ -78,11 +86,7 @@ impl NormalFlushDebt {
             }
             None => Properties::default(),
         };
-        Self::from_row_bounds(
-            memtable.skip_list_entries() as u64,
-            memtable.skip_list_size() as u64,
-            properties_bound(&properties)?,
-        )
+        Self::from_row_bounds(entries, key_bytes, properties_bound(&properties)?)
     }
 }
 

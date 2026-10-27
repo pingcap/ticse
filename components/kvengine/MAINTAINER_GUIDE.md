@@ -419,8 +419,12 @@ Normal-flush metadata can be quoted from row/key/property bounds through
 partitions, with at most one additional combined non-WRITE L0. The quote uses
 the builder's canonical property filter and does not count SST payload bytes
 as metadata. Skiplist submitted counters do not cover txn-file iterator rows;
-missing txn summaries are Unknown. This component excludes initial-flush file
-inventory, pending generations, and full checkpoint/IO copies.
+Full background txn-file preparation validates whole chunks and caches rows
+plus complete inner-key bytes (including compressed prefixes, ignored operations,
+and range overlap). Admission only reads successful immutable caches: unprepared
+files and failed/overflowing scans remain Unknown, including zero-size estimates.
+W never loads or scans txn files for this quote. This component excludes
+initial-flush file inventory, pending generations, and full checkpoint/IO copies.
 
 ### 7.3 Flush Scheduling
 

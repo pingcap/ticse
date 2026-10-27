@@ -47,6 +47,11 @@ fn test_normal_flush_debt_covers_real_split_outputs_for_both_memtable_backends()
                 }
                 memtable.get_cf(cf).put_batch(&mut batch, None, cf);
             }
+            // Include an already prepared txn file: skiplist bytes do not
+            // contain its rows, shared key prefixes, or L0 boundary keys.
+            let txn = prepared_flush_debt_txn_file();
+            let summary = txn.flush_summary().unwrap().unwrap();
+            let memtable = memtable.add_write_cf_txn_files(&[txn]);
             memtable.set_snap_version(SnapVersion::from(8));
             memtable.seal();
             let mut properties = Properties::default();
@@ -60,6 +65,13 @@ fn test_normal_flush_debt_covers_real_split_outputs_for_both_memtable_backends()
             properties.mut_values().push(vec![0xff; 4096]);
             memtable.set_properties(properties);
             let debt = NormalFlushDebt::capture_immutable(&memtable).unwrap();
+            let expected = NormalFlushDebt::from_row_bounds(
+                memtable.skip_list_entries() as u64 + summary.rows(),
+                memtable.skip_list_size() as u64 + summary.full_inner_key_bytes(),
+                debt.properties_bytes,
+            )
+            .unwrap();
+            assert_eq!(debt, expected);
             let task = FlushTask {
                 id_ver: IdVer::new(1, 1),
                 range: ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
@@ -94,8 +106,43 @@ fn test_normal_flush_debt_covers_real_split_outputs_for_both_memtable_backends()
     mark_shutdown();
 }
 
+fn prepared_flush_debt_txn_file() -> TxnFile {
+    let mut builder = TxnChunkBuilder::new(9001, 512, None, TXN_FILE_FORMAT_V2);
+    for index in 0..32 {
+        let key = format!("txn-{}-{index:04}", "p".repeat(256));
+        builder.add_entry(
+            InnerKey::from_inner_buf(key.as_bytes()),
+            OP_PUT,
+            PessimisticAction::SkipCheck,
+            &[b'v'; 512],
+        );
+    }
+    let mut data = Vec::new();
+    builder.finish(&mut data);
+    let chunk = TxnChunk::new(
+        Arc::new(InMemFile::new(9001, data.into())),
+        BlockCache::None,
+        EncryptionState::Disabled,
+    )
+    .unwrap();
+    let txn = TxnFile::new(
+        TxnFileId::new(1, 1, 10),
+        vec![chunk],
+        TxnCtx::new(
+            UserMeta::new(10, 20).to_array().to_vec().into(),
+            Bytes::new(),
+            20,
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        ),
+    )
+    .unwrap();
+    txn.prepare_flush_summary().unwrap();
+    txn
+}
+
 #[test]
-fn test_normal_flush_debt_rejects_live_and_zero_size_txn_file_generations() {
+fn test_normal_flush_debt_rejects_live_and_unprepared_txn_file_generations() {
     let memtable = CfTable::new();
     NormalFlushDebt::capture_immutable(&memtable).unwrap_err();
     let txn = TxnFile::new(
@@ -111,11 +158,14 @@ fn test_normal_flush_debt_rejects_live_and_zero_size_txn_file_generations() {
     )
     .unwrap();
     assert_eq!(txn.size(), 0);
-    let memtable = memtable.add_write_cf_txn_files(&[txn]);
+    let memtable = memtable.add_write_cf_txn_files(std::slice::from_ref(&txn));
     memtable.set_snap_version(SnapVersion::from(8));
     memtable.seal();
     let error = NormalFlushDebt::capture_immutable(&memtable).unwrap_err();
     assert!(error.to_string().contains("txn-file row/key summaries"));
+    txn.prepare_flush_summary().unwrap();
+    let debt = NormalFlushDebt::capture_immutable(&memtable).unwrap();
+    assert_eq!(debt.l0_files, 1);
 }
 
 #[test]
