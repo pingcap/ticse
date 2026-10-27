@@ -1,0 +1,160 @@
+// Copyright 2026 PingCAP, Inc.
+
+use std::sync::{Arc, Barrier};
+
+use super::*;
+
+fn charge(device: u64, bytes: u64) -> DeviceCharge {
+    DeviceCharge { device, bytes }
+}
+fn budget() -> Arc<DiskBudget> {
+    DiskBudget::new(&[
+        DeviceLimit {
+            device: 1,
+            control_reserve: 100,
+        },
+        DeviceLimit {
+            device: 2,
+            control_reserve: 100,
+        },
+    ])
+    .unwrap()
+}
+fn sample(budget: &DiskBudget, first: Option<u64>, second: Option<u64>) {
+    let token = budget.begin_sample();
+    assert!(budget.finish_sample(token, &[first, second]));
+}
+
+#[test]
+fn test_multi_device_reservation_is_atomic_and_counts_duplicate_paths() {
+    let budget = budget();
+    assert!(matches!(
+        budget.try_reserve(&[charge(1, 1)], 0),
+        Err(BudgetError::UnknownSpace(1))
+    ));
+    sample(&budget, Some(1000), Some(200));
+    assert!(matches!(
+        budget.try_reserve(&[charge(1, 400), charge(2, 101)], 0),
+        Err(BudgetError::Exhausted(2))
+    ));
+    assert_eq!(budget.available_bytes(1).unwrap(), 1000);
+    let ticket = budget
+        .try_reserve(&[charge(1, 300), charge(1, 200), charge(2, 100)], 0)
+        .unwrap();
+    assert_eq!(budget.available_bytes(1).unwrap(), 500);
+    assert_eq!(budget.available_bytes(2).unwrap(), 100);
+    drop(ticket);
+    assert_eq!(budget.available_bytes(1).unwrap(), 1000);
+    assert_eq!(budget.available_bytes(2).unwrap(), 200);
+}
+
+#[test]
+fn test_sample_racing_queued_and_completed_io_never_refunds_writes() {
+    let budget = budget();
+    sample(&budget, Some(1000), Some(1000));
+    let write = budget.try_reserve(&[charge(1, 200)], 0).unwrap().begin_io();
+    let token = budget.begin_sample();
+    drop(write); // The write may have completed before statfs observed it.
+    assert!(budget.finish_sample(token, &[Some(800), Some(1000)]));
+    assert_eq!(budget.available_bytes(1).unwrap(), 600); // Conservative double charge.
+    sample(&budget, Some(800), Some(1000));
+    assert_eq!(budget.available_bytes(1).unwrap(), 800);
+    let queued = budget.try_reserve(&[charge(1, 100)], 0).unwrap();
+    sample(&budget, Some(800), Some(1000));
+    assert_eq!(budget.available_bytes(1).unwrap(), 700);
+    drop(queued);
+    assert_eq!(budget.available_bytes(1).unwrap(), 800);
+}
+
+#[test]
+fn test_stale_failed_and_foreign_samples_cannot_clear_pressure() {
+    let budget = budget();
+    sample(&budget, Some(200), Some(1000));
+    let old = budget.begin_sample();
+    let newest = budget.begin_sample();
+    assert!(budget.finish_sample(newest, &[None, Some(1000)]));
+    assert!(!budget.finish_sample(old, &[Some(10000), Some(10000)]));
+    assert!(matches!(
+        budget.available_bytes(1),
+        Err(BudgetError::UnknownSpace(1))
+    ));
+    let restarted = super::DiskBudget::new(&[
+        DeviceLimit {
+            device: 1,
+            control_reserve: 100,
+        },
+        DeviceLimit {
+            device: 2,
+            control_reserve: 100,
+        },
+    ])
+    .unwrap();
+    assert!(!restarted.finish_sample(budget.begin_sample(), &[Some(10000), Some(10000)]));
+    assert!(matches!(
+        restarted.available_bytes(1),
+        Err(BudgetError::UnknownSpace(1))
+    ));
+}
+
+#[test]
+fn test_split_transfers_credit_and_uncertain_io_does_not_cancel_debt() {
+    let budget = budget();
+    sample(&budget, Some(1000), Some(1000));
+    let mut owner = budget
+        .try_reserve(&[charge(1, 500), charge(2, 400)], 0)
+        .unwrap();
+    assert!(owner.split(&[charge(1, 200), charge(2, 401)]).is_err());
+    assert_eq!(budget.available_bytes(1).unwrap(), 500);
+    let io = owner
+        .split(&[charge(1, 200), charge(2, 100)])
+        .unwrap()
+        .begin_io();
+    drop(owner); // Cancels only unused drain-window bytes.
+    assert_eq!(budget.available_bytes(1).unwrap(), 800);
+    assert_eq!(budget.available_bytes(2).unwrap(), 900);
+    drop(io); // Includes an uncertain/failed IO outcome: keep the full bound.
+    assert_eq!(budget.available_bytes(1).unwrap(), 800);
+    assert_eq!(budget.available_bytes(2).unwrap(), 900);
+    sample(&budget, Some(850), Some(950));
+    assert_eq!(budget.available_bytes(1).unwrap(), 850);
+    assert_eq!(budget.available_bytes(2).unwrap(), 950);
+}
+
+#[test]
+fn test_concurrent_regions_cannot_spend_the_same_device_capacity() {
+    let budget = budget();
+    sample(&budget, Some(1000), Some(1000));
+    let barrier = Arc::new(Barrier::new(16));
+    let mut threads = Vec::new();
+    for _ in 0..16 {
+        let budget = budget.clone();
+        let barrier = barrier.clone();
+        threads.push(std::thread::spawn(move || {
+            barrier.wait();
+            budget
+                .try_reserve(&[charge(1, 200), charge(2, 200)], 100)
+                .ok()
+        }));
+    }
+    let tickets: Vec<_> = threads
+        .into_iter()
+        .filter_map(|thread| thread.join().unwrap())
+        .collect();
+    assert_eq!(tickets.len(), 4);
+    assert_eq!(budget.available_bytes(1).unwrap(), 200);
+    assert_eq!(budget.available_bytes(2).unwrap(), 200);
+    drop(tickets);
+    assert_eq!(budget.available_bytes(1).unwrap(), 1000);
+}
+
+#[test]
+fn test_invalid_charge_and_floor_do_not_mutate_pending_bytes() {
+    let budget = budget();
+    sample(&budget, Some(u64::MAX), Some(1000));
+    for charges in [vec![charge(99, 1)], vec![charge(1, u64::MAX), charge(1, 1)]] {
+        assert!(budget.try_reserve(&charges, 0).is_err());
+        assert_eq!(budget.available_bytes(1).unwrap(), u64::MAX);
+    }
+    assert!(budget.try_reserve(&[charge(1, 1)], u64::MAX).is_err());
+    assert_eq!(budget.available_bytes(1).unwrap(), u64::MAX);
+}

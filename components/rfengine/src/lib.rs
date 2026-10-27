@@ -23,6 +23,7 @@ pub use config_manager::RfEngineConfigManager;
 pub mod bg_service_worker;
 pub mod compact;
 pub mod dfs_worker;
+pub mod disk_budget;
 pub mod engine;
 pub mod iterator;
 pub mod load;
