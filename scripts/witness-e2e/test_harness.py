@@ -436,6 +436,7 @@ class TidbImageSourceTests(unittest.TestCase):
         self.assertNotIn('HARBOR_TOKEN',build)
         self.assertNotIn('GH_TOKEN',build)
         self.assertIn('EXPECTED_CLIENT_VERSION',build)
+        self.assertIn("DOCKER_BUILDKIT: '1'",build)
         self.assertIn('--password-stdin',workflow)
         self.assertIn('refusing to overwrite',workflow)
         self.assertIn('group: witness-tidb-image-publication',workflow)
@@ -454,6 +455,9 @@ class TidbImageSourceTests(unittest.TestCase):
         self.assertIn('vcs.modified=false',dockerfile)
         self.assertIn('github.com/jiadebin/client-go/v2',dockerfile)
         self.assertIn('RUN /tidb-server -V',dockerfile)
+        rules=(SOURCE/'Dockerfile.tidb.dockerignore').read_text().splitlines()
+        self.assertFalse([line for line in rules if line.strip() and not line.lstrip().startswith('#')],
+                         'the exact public tracked tree must stay available for the VCS stamp')
         self.assertNotIn('ARG GITHUB_TOKEN',dockerfile)
         self.assertNotIn('ARG HARBOR',dockerfile)
         for line in dockerfile.splitlines():
