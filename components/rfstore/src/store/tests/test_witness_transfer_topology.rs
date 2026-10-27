@@ -16,7 +16,9 @@ fn test_typed_witness_handoff_finishes_applied_joint_and_prepare_merge() {
     fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
     let last_index = fsm.peer.get_store().last_index();
     let term = fsm.peer.term();
-    fsm.peer.mut_store().set_applied_state(RaftApplyState::new(last_index, term));
+    fsm.peer
+        .mut_store()
+        .set_applied_state(RaftApplyState::new(last_index, term));
     fsm.peer.raft_group.raft.raft_log.committed = last_index;
     fsm.peer.pending_merge_state = Some(Default::default());
     assert!(fsm.peer.in_joint_state());
@@ -31,12 +33,17 @@ fn test_typed_witness_handoff_finishes_applied_joint_and_prepare_merge() {
     // A data-less leader must hand off so Full can finish flush/LeaveJoint.
     // These are already-applied control states, not pending admin entries.
     fsm.peer.maybe_transfer_witness_leader(&ctx.cfg);
-    let request = fsm.peer.raft_group.raft.msgs.iter()
+    let request = fsm
+        .peer
+        .raft_group
+        .raft
+        .msgs
+        .iter()
         .find(|message| message.get_msg_type() == MessageType::MsgTransferLeader)
         .expect("applied joint/PrepareMerge must permit a typed probe");
-    let mut reply = RecoveryTransfer::decode(
-        request.get_context(), RECOVERY_TRANSFER_LEADER_REQUEST_CTX,
-    ).unwrap();
+    let mut reply =
+        RecoveryTransfer::decode(request.get_context(), RECOVERY_TRANSFER_LEADER_REQUEST_CTX)
+            .unwrap();
     reply.persisted_index = last_index;
     reply.applied_index = last_index;
     let mut response = raft_proto::eraftpb::Message::default();
@@ -90,9 +97,9 @@ fn test_full_recovery_reply_waits_for_admin_prefix_but_allows_applied_merge() {
     request.set_context(probe.encode(RECOVERY_TRANSFER_LEADER_REQUEST_CTX));
     fsm.peer.execute_recovery_transfer(&request);
     let response = fsm.peer.raft_group.raft.msgs.pop().unwrap();
-    let ready = RecoveryTransfer::decode(
-        response.get_context(), RECOVERY_TRANSFER_LEADER_REPLY_CTX,
-    ).unwrap();
+    let ready =
+        RecoveryTransfer::decode(response.get_context(), RECOVERY_TRANSFER_LEADER_REPLY_CTX)
+            .unwrap();
     assert_eq!(ready.applied_index, applied);
     assert_eq!(ready.persisted_index, persisted);
     assert_eq!(ready.session_id, probe.session_id);
