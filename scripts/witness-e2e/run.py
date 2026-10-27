@@ -442,6 +442,9 @@ class Experiment:
         self.state["keyspace_id"] = self.pd("/pd/api/v2/keyspaces/witness_e2e")["id"]
         self.save("environment.json", self.state)
         self.save("discovery.json", {**self.state, "at": utc()})
+        if profile["group_size"]:
+            self.capture_volumes()
+            self.capture_storage("discovery")
 
     def worker_reader_evidence(self, pod):
         """Verify the real worker process used by copr, compaction and native BR."""
@@ -692,7 +695,7 @@ for path in /var/lib/tikv /var/lib/raft; do
   printf 'MOUNT %s\n' "$path"
   df -Pk "$path"
   stat -c 'DEVICE %d %n' "$path"
-  stat -f -c 'STATFS block_size=%S blocks=%b free=%f available=%a fsid=%i path=%n' "$path"
+  stat -f -c 'STATFS block_size=%S blocks=%b free=%f available=%a fsid=%i fs_type=%T path=%n' "$path"
 done
 du -sk /var/lib/tikv
 printf 'DATA_FILES device bytes blocks512 path\n'
@@ -717,7 +720,7 @@ done"""
                     mount = total["mounts"].setdefault(fields["path"], {})
                     block = int(fields["block_size"])
                     mount.update(capacity_bytes=block * int(fields["blocks"]),
-                                 available_bytes=block * int(fields["available"]), fsid=fields["fsid"])
+                                 available_bytes=block * int(fields["available"]), fsid=fields["fsid"], fs_type=fields.get("fs_type"))
                 elif re.fullmatch(r"[0-9]+\s+/var/lib/tikv", line):
                     total["du_bytes"] = int(line.split()[0]) * 1024
                 elif line.startswith("FILE "):
@@ -733,10 +736,19 @@ done"""
             config = self.http("http://" + store["status_address"].removeprefix("http://") + "/config")
             total["effective_log_file"] = {key: config.get("log", {}).get("file", {}).get(key)
                                            for key in ("filename", "max-size", "max-backups", "max-days")}
+            mounts = [total["mounts"].get(path, {}) for path in ("/var/lib/tikv", "/var/lib/raft")]
+            devices = [mount.get("device_id") for mount in mounts]
+            known = all(device is not None for device in devices) and all(mount.get("fs_type") for mount in mounts)
+            reliable = known and all("overlay" not in mount["fs_type"] for mount in mounts)
+            total["separation_verified"] = devices[0] != devices[1] if reliable else None
+            total["separation_scope"] = "distinct mounted filesystem device IDs; backing SKU/hierarchy still needs PV/device evidence"
             totals[store_id] = total
         self.save(str(relative / "identity.json"), {"at": utc(), "label": label, "stores": self.state["stores"],
                   "file_totals": totals,
                   "scope": "snapshots, not continuous peak guarantees; /proc/diskstats may include other tenants"})
+        if (self.identity.get("shape", "legacy") != "legacy"
+                and any(value["separation_verified"] is not True for value in totals.values())):
+            raise RuntimeError("data/Raft device separation is false or unknown; this run cannot support independent-disk cost conclusions")
         return {"path": str(relative), "stores": totals}
 
     def capture_volumes(self):
@@ -1347,10 +1359,16 @@ echo resumed'''
         pool = items[0].get("resourcePool", {})
         if pool.get("id") != self.identity["pool_id"] or pool.get("name") != self.identity["pool"]:
             raise RuntimeError("cleanup resource pool mismatch")
+        collection_error = None
         if self.state.get("owner_uid"):
             self.verify_owner()
             self.restore_faults()
-            self.collect()
+            try:
+                self.collect()
+            except Exception as error:
+                # An invalid disk observation must fail the measurement, but
+                # it must not strand a verified, run-owned allocation.
+                collection_error = str(error)
         elif self.suspended or self.policies:
             raise RuntimeError("unowned assignment unexpectedly has a fault journal")
         # Same exact-name DELETE as tcctl after stronger assignment checks.
@@ -1368,6 +1386,8 @@ echo resumed'''
                 raise RuntimeError("RMS deletion is still pending; journal retained, do not claim cleanup complete")
             time.sleep(5)
         self.record("testbed-deleted")
+        if collection_error:
+            raise RuntimeError("owned testbed deleted; artifact collection failed: " + collection_error)
 
 
 def main():

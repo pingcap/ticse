@@ -26,7 +26,7 @@ RMS 的 raw spec 支持此异构布局、replicas、requests/limits、独立 sto
 | 每 Full | 1 core | 4GiB | 20GiB，fast-disks | 5GiB，local-path | 待 PV/设备/账单证明 |
 | 单 W | 500m | 2GiB | **5GiB，local-path，仍必须挂载** | **20GiB，fast-disks** | 独立选型；不能假定随 data 盘缩小 |
 
-W Raft 请求先大于 Full，是为了预留集中 peer 的日志空间；20GiB 仍只是候选值。最终应按保留日志峰值、raw WAL/async backlog、metadata image、compaction 临时文件、unlink/dirsync 延迟和物理 owner reserve 重新定容量及 IOPS。独立 PVC 不自动证明独立物理设备，必须核对 mount device ID/FSID；相同设备的费用与物理压力不能重复计算。
+W Raft 请求先大于 Full，是为了预留集中 peer 的日志空间；20GiB 仍只是候选值。最终应按保留日志峰值、raw WAL/async backlog、metadata image、compaction 临时文件、unlink/dirsync 延迟和物理 owner reserve 重新定容量及 IOPS。独立 PVC 不自动证明独立物理设备，必须核对 mount device ID/FSID；相同设备的费用与物理压力不能重复计算。 Full/W 两臂都要求 data/Raft 的 mounted device ID 可读、非 overlay 且不同；同设备记 `separation_verified=false`，缺字段或 overlay 记 unknown。新形状在 discovery/首次观测即 gate，证据不完整不能继续独立盘成本结论。即使 device ID 不同，底层磁盘层级/物理 SKU 仍需 PV 与设备证据。
 
 比较形状的 Full/W 主日志均显式设置 `log.file.max-size=100`（配置单位 MB）、`max-backups=3`；active 文件与轮转文件都计入 main data 使用量。该保留策略不是整个 data 盘的硬容量预算。
 

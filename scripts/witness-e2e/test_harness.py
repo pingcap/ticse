@@ -336,10 +336,22 @@ class GroupedProfileTests(unittest.TestCase):
                 exp.restart_witness()
             self.assertEqual(sum(call.args[0][:2]==['delete','pod'] for call in kubectl.call_args_list),1)
 
+    def test_all_full_and_witness_devices_require_proven_separation(self):
+        for capability in ['full-v1','log-only-v1']:
+            for raft_device,filesystem,expected in [(7,'xfs',False),(8,'overlayfs',None),(None,'xfs',None)]:
+                with self.subTest(capability=capability,raft_device=raft_device,filesystem=filesystem),tempfile.TemporaryDirectory() as raw:
+                    exp,_=self.grouped(Path(raw));exp.state['stores']={'5':{**exp.state['stores']['5'],'capability':capability}}
+                    text=f'DEVICE 7 /var/lib/tikv\nSTATFS block_size=4096 blocks=100 free=90 available=80 fsid=1 fs_type=xfs path=/var/lib/tikv\n'
+                    if raft_device is not None:text+=f'DEVICE {raft_device} /var/lib/raft\nSTATFS block_size=4096 blocks=100 free=90 available=80 fsid=2 fs_type={filesystem} path=/var/lib/raft\n'
+                    with mock.patch.object(exp,'kubectl',return_value=text),mock.patch.object(exp,'http',return_value={}),self.assertRaisesRegex(RuntimeError,'separation'):
+                        exp.capture_storage('discovery')
+                    proof=json.loads(next((exp.directory/'artifacts'/'storage').glob('*/identity.json')).read_text())
+                    self.assertEqual(proof['file_totals']['5']['separation_verified'],expected)
+
     def test_data_file_samples_separate_request_capacity_and_log_bytes(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,_=self.grouped(Path(raw));exp.state['stores']={'5':exp.state['stores']['5']}
-            files='DEVICE 7 /var/lib/tikv\nSTATFS block_size=4096 blocks=2097152 free=100 available=90 fsid=1 path=/var/lib/tikv\n123 /var/lib/tikv\nFILE 7 100 1 /var/lib/tikv/log/tikv.log\nFILE 7 200 2 /var/lib/tikv/meta\n'
+            files='DEVICE 7 /var/lib/tikv\nSTATFS block_size=4096 blocks=2097152 free=100 available=90 fsid=1 fs_type=xfs path=/var/lib/tikv\nDEVICE 8 /var/lib/raft\nSTATFS block_size=4096 blocks=5242880 free=100 available=90 fsid=2 fs_type=xfs path=/var/lib/raft\n123 /var/lib/tikv\nFILE 7 100 1 /var/lib/tikv/log/tikv.log\nFILE 7 200 2 /var/lib/tikv/meta\n'
             with mock.patch.object(exp,'kubectl',return_value=files),mock.patch.object(exp,'http',return_value={'log':{'file':{'filename':'/var/lib/tikv/log/tikv.log','max-size':100,'max-backups':3}}}):
                 result=exp.capture_storage('steady')
             total=result['stores']['5']
@@ -350,6 +362,7 @@ class GroupedProfileTests(unittest.TestCase):
             self.assertEqual(total['mounts']['/var/lib/tikv']['capacity_bytes'],8*1024**3)
             self.assertEqual(total['du_bytes'],123*1024)
             self.assertEqual(total['quota_enforcement'],'unverified')
+            self.assertTrue(total['separation_verified'])
             with mock.patch.object(exp,'kubectl',return_value=json.dumps({'items':[{'metadata':{'name':'data-w'},'spec':{'storageClassName':'local-path','resources':{'requests':{'storage':'5Gi'}}},'status':{'capacity':{'storage':'5Gi'}}}]})):
                 catalog=exp.capture_volumes()
             self.assertEqual(catalog['pvcs'][0]['requested'],'5Gi')
@@ -473,6 +486,18 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(api.call_args_list[0].args[0], 'DELETE')
             self.assertIn(exp.state['namespace'],api.call_args_list[0].args[1])
             record.assert_called_once_with('testbed-deleted')
+
+    def test_cleanup_deletes_owned_testbed_even_when_disk_evidence_fails(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp=self.setup_exp(Path(raw));exp.state['owner_uid']='owned'
+            assigned={'name':exp.state['namespace'],'resourcePool':{'id':240005,'name':'ksyun-benchbot'}}
+            def rms(method,path):
+                if method=='DELETE':return {}
+                raise HTTPError(path,404,'Not Found',None,None)
+            with mock.patch.object(exp,'tcms',return_value={'data':[assigned]}),mock.patch.object(exp,'verify_owner'),mock.patch.object(exp,'restore_faults') as restore,mock.patch.object(exp,'collect',side_effect=RuntimeError('unproven device separation')),mock.patch.object(exp,'rms',side_effect=rms) as api,mock.patch.object(exp,'record'),self.assertRaisesRegex(RuntimeError,'owned testbed deleted; artifact'):
+                exp.cleanup()
+            restore.assert_called_once()
+            self.assertEqual(api.call_args_list[0].args[0],'DELETE')
 
     def test_cleanup_refuses_foreign_pool_and_http_errors(self):
         with tempfile.TemporaryDirectory() as raw:
