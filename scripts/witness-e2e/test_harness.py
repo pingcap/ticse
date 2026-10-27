@@ -78,6 +78,7 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(manifest['resourcePool'], 'ksyun-benchbot')
             self.assertEqual(identity['pool_id'], 240005)
             self.assertEqual(manifest['reclaimPolicy']['lease'], '4h')
+            self.assertEqual(manifest['creationRetryCnt'], 0)
             full = items['tc']['spec']; logs = items['logs']['spec']
             self.assertEqual(logs['cluster']['name'], 'tc')
             self.assertNotIn('pd', logs); self.assertNotIn('tidb', logs)
@@ -96,6 +97,8 @@ class ManifestTests(unittest.TestCase):
                 for name in ['prometheus','grafana','initializer','reloader']:
                     monitor=spec['monitor'][name]
                     self.assertEqual(monitor['baseImage'] + ':' + monitor['version'], DIGEST)
+                    self.assertEqual(monitor['requests'], {'cpu':'0','memory':'0'})
+                    self.assertEqual(monitor['limits'], monitor['requests'])
                 self.assertEqual(spec['tikv']['storageVolumes'][0]['mountPath'], '/var/lib/raft')
                 self.assertEqual(spec['tikv']['storageVolumes'][0]['storageClassName'], 'local-path')
                 self.assertTrue(spec['tikv']['config']['dfs']['immutable-gc'])

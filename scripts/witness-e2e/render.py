@@ -76,7 +76,9 @@ def render(args) -> tuple[dict, dict]:
     monitor = {"replicas": 0, "persistent": False}
     for name, value in monitor_images.items():
         repository, version = image(value)
-        monitor[name] = {"baseImage": repository, "version": version}
+        # TCMS resource estimation still prices default monitor containers
+        # even when replicas=0. Keep their absent workloads at zero resources.
+        monitor[name] = {"baseImage": repository, "version": version, **limits("0", "0")}
     # RMS creates a TidbMonitor for every TIDB_CLUSTER unconditionally. The
     # operator preserves explicit replicas=0 (it defaults only a nil pointer),
     # so neither tc nor logs may silently add a monitoring workload to 7 CPU.
@@ -159,7 +161,7 @@ def render(args) -> tuple[dict, dict]:
     items.append(node("benchtoolset", args.client_image, "250m", "512Mi",
                       ["tail", "-f", "/dev/null"]))
     manifest = {"generateName": "witness-e2e-" + args.run_id + "-", "resourcePool": POOL,
-                "creationWaitTimeout": "30m", "teardownWaitTimeout": "30m",
+                "creationWaitTimeout": "30m", "creationRetryCnt": 0, "teardownWaitTimeout": "30m",
                 "reclaimPolicy": {"lease": "4h", "locked": False}, "items": items}
     identity = {"schema_version": 1, "run_id": args.run_id, "pool": POOL, "pool_id": POOL_ID,
                 "rms": RMS, "tikv_sha": args.tikv_sha, "pd_sha": args.pd_sha,
