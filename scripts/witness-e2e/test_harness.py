@@ -288,6 +288,88 @@ class RuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'unsafe'):
                 exp.capture_metrics('../foreign')
 
+    def process_fixture(self, directory):
+        exp=self.setup_exp(directory)
+        exp.state['pods']={'tc-tikv-0':{'uid':'pod-uid'}}
+        pod={'metadata':{'uid':'pod-uid'},'status':{'containerStatuses':[{
+            'name':'tikv','containerID':'containerd://original','state':{'running':{'startedAt':'2026-10-27T00:00:00Z'}}}]}}
+        entry={'pod':'tc-tikv-0','container':'tikv','binary':'tikv-server','pid':'17','start_ticks':'12345',
+               'pod_uid':'pod-uid','container_id':'containerd://original'}
+        return exp,pod,entry
+
+    def test_fault_journal_pins_process_before_uncertain_stop_and_survives_restart(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,pod,entry=self.process_fixture(Path(raw))
+            def kube(args,**kwargs):
+                if args[:2]==['get','pod']:return json.dumps(pod)
+                if 'pidof' in args[7]:return '17\n12345\n'
+                self.assertEqual(args[-3:],['17','12345','tikv-server'])
+                self.assertIn('kill -STOP "$1"',args[7])
+                journal=json.loads((exp.directory/'environment.json').read_text())
+                self.assertEqual(journal['suspended'],[entry])
+                raise RuntimeError('uncertain exec response after SIGSTOP')
+            with mock.patch.object(exp,'kubectl',side_effect=kube),mock.patch.object(exp,'record'):
+                with self.assertRaisesRegex(RuntimeError,'uncertain'):
+                    exp.suspend('tc-tikv-0','tikv','tikv-server')
+            restored=run.Experiment(exp.directory)
+            self.assertEqual(restored.suspended,[entry])
+            def resume(args,**kwargs):
+                if args[:2]==['get','pod']:return json.dumps(pod)
+                self.assertEqual(args[-3:],['17','12345','tikv-server'])
+                self.assertNotIn('pidof',args[7])
+                self.assertLess(args[7].index('awk'),args[7].index('kill -CONT'))
+                return 'resumed\n'
+            with mock.patch.object(restored,'kubectl',side_effect=resume),mock.patch.object(restored,'record'):
+                restored.restore_faults()
+            self.assertEqual(restored.suspended,[])
+            self.assertEqual(json.loads((exp.directory/'environment.json').read_text())['suspended'],[])
+
+    def test_fault_cleanup_never_signals_a_replaced_container_or_reused_pid(self):
+        for replaced_container in [True,False]:
+            with self.subTest(replaced_container=replaced_container),tempfile.TemporaryDirectory() as raw:
+                exp,pod,entry=self.process_fixture(Path(raw));exp.suspended=[entry]
+                if replaced_container:
+                    pod['status']['containerStatuses'][0]['containerID']='containerd://replacement'
+                def kube(args,**kwargs):
+                    if args[:2]==['get','pod']:return json.dumps(pod)
+                    self.assertFalse(replaced_container,'replacement container must not receive exec')
+                    self.assertIn('echo pid-replaced; exit 0',args[7])
+                    self.assertLess(args[7].index('echo pid-replaced; exit 0'),args[7].index('kill -CONT'))
+                    self.assertNotIn('pidof',args[7])
+                    return 'pid-replaced\n'
+                with mock.patch.object(exp,'kubectl',side_effect=kube),mock.patch.object(exp,'record') as record:
+                    exp.restore_faults()
+                self.assertEqual(exp.suspended,[])
+                self.assertEqual(record.call_args.kwargs['outcome'],'container-replaced' if replaced_container else 'pid-replaced')
+
+    def test_fault_injection_rejects_multiple_pids_and_unpinned_journals(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,pod,entry=self.process_fixture(Path(raw))
+            def kube(args,**kwargs):
+                return json.dumps(pod) if args[:2]==['get','pod'] else '17 18\n12345\n'
+            with mock.patch.object(exp,'kubectl',side_effect=kube),mock.patch.object(exp,'record'):
+                with self.assertRaisesRegex(RuntimeError,'one exact'):
+                    exp.suspend('tc-tikv-0','tikv','tikv-server')
+            self.assertEqual(exp.suspended,[])
+            for invalid in [{**entry,'pid':'17; unsafe'},['tc-tikv-0','tikv','tikv-server']]:
+                exp.suspended=[invalid]
+                with mock.patch.object(exp,'kubectl') as request,self.assertRaisesRegex(RuntimeError,'fault cleanup failed'):
+                    exp.restore_faults()
+                request.assert_not_called()
+                self.assertEqual(exp.suspended,[invalid])
+
+    def test_pod_evidence_redacts_both_minio_root_credentials(self):
+        pod={'spec':{'containers':[{'env':[
+            {'name':'MINIO_ROOT_USER','value':'fixture-minio-key'},
+            {'name':'MINIO_ROOT_PASSWORD','value':'fixture-minio-password'},
+            {'name':'DFS_S3_KEY_ID','value':'fixture-dfs-key'},
+            {'name':'DFS_IMMUTABLE_GC','value':'true'}]}]}}
+        redacted=run.Experiment.redacted(pod)
+        text=json.dumps(redacted)
+        for private in ['fixture-minio-key','fixture-minio-password','fixture-dfs-key']:
+            self.assertNotIn(private,text)
+        self.assertEqual(redacted['spec']['containers'][0]['env'][-1]['value'],'true')
+
     def test_full_snapshot_missing_data_is_not_ready_not_typeerror(self):
         with tempfile.TemporaryDirectory() as raw:
             exp=self.setup_exp(Path(raw))

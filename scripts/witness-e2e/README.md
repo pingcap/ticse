@@ -260,6 +260,9 @@ The recovery sequence deliberately uses real network faults:
 7. Restore faults, then check the exact SQL checksum and a fresh committed
    write. A `finally` block restores the injected faults. The journal also
    records suspended processes and policies for cleanup after script restart.
+Process faults freeze the exact Pod UID, container ID, PID and Linux process
+start time before SIGSTOP. Cleanup sends SIGCONT only to that same process;
+it records a replaced container or reused PID without signaling the replacement.
 
 Stopping all PD processes also stops SQL TSO allocation. Therefore SQL writes
 are checked before the outage and after PD returns. During the outage the
@@ -311,6 +314,8 @@ functional observations, not sampled latency histograms. `discovery.json`
 records pod UIDs, hosts, runtime digests and Store declarations. Collection
 saves logs, PVC metadata and redacted Pod metadata, not Kubernetes Secrets or
 unredacted runtime configurations.
+Both MinIO root credentials, including its access-key ID, are redacted from Pod
+environment evidence.
 
 ```bash
 python3 scripts/witness-e2e/run.py cleanup --directory "$RUN_DIR"

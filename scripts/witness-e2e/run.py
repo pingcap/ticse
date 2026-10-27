@@ -103,7 +103,7 @@ class Experiment:
         self.state_file = directory / "environment.json"
         self.state = json.loads(self.state_file.read_text()) if self.state_file.exists() else {}
         self.phase_name = "setup"
-        self.suspended = [tuple(i) for i in self.state.get("suspended", [])]
+        self.suspended = list(self.state.get("suspended", []))
         self.policies = list(self.state.get("policies", []))
         self.database = "witness_e2e_" + self.identity["run_id"].replace("-", "_")
         if not re.fullmatch(r"witness_e2e_[a-z0-9_]+", self.database):
@@ -536,21 +536,69 @@ class Experiment:
     def suspend(self, pod, container, binary):
         if pod not in self.state["pods"] or binary not in ("pd-server", "tikv-server"):
             raise RuntimeError("refusing to suspend a process outside this run")
-        # pidof is resolved inside the exact run-owned container, never a host.
-        script = 'p=$(pidof "$1"); test -n "$p"; kill -STOP $p'
-        self.suspended.append((pod, container, binary))
+        identity = self.container_identity(pod, container)
+        # Resolve exactly one process, then pin Linux's process start time so
+        # a restarted container or reused PID can never receive the signal.
+        script = '''p=$(pidof "$1")
+case "$p" in ''|*[!0-9]*) exit 1;; esac
+printf '%s\\n' "$p"
+awk '{print $22}' "/proc/$p/stat"
+test "$(cat "/proc/$p/comm")" = "$1"'''
+        process = self.kubectl(["exec", pod, "-c", container, "--", "sh", "-ec", script, "sh", binary]).splitlines()
+        if len(process) != 2 or any(not re.fullmatch(r"[1-9][0-9]*", value) for value in process):
+            raise RuntimeError("cannot identify one exact run-owned process")
+        entry = {"pod": pod, "container": container, "binary": binary,
+                 "pid": process[0], "start_ticks": process[1], **identity}
+        if self.container_identity(pod, container) != identity:
+            raise RuntimeError("container changed before process suspension")
+        self.suspended.append(entry)
         self.save_faults()
-        self.kubectl(["exec", pod, "-c", container, "--", "sh", "-ec", script, "sh", binary])
-        self.record("suspend", pod=pod, binary=binary)
+        script = '''test "$(awk '{print $22}' "/proc/$1/stat")" = "$2"
+test "$(cat "/proc/$1/comm")" = "$3"
+kill -STOP "$1"'''
+        self.kubectl(["exec", pod, "-c", container, "--", "sh", "-ec", script, "sh",
+                      entry["pid"], entry["start_ticks"], binary])
+        self.record("suspend", **entry)
+
+    def container_identity(self, pod, container):
+        """Read the live identity of one inventoried, namespace-owned container."""
+        if pod not in self.state["pods"]:
+            raise RuntimeError("process pod is outside this run")
+        value = json.loads(self.kubectl(["get", "pod", pod, "-o", "json"]))
+        status = next((item for item in value.get("status", {}).get("containerStatuses", [])
+                       if item["name"] == container), None)
+        if not status or not status.get("containerID") or not status.get("state", {}).get("running"):
+            raise RuntimeError("cannot identify the live fault-injection container")
+        return {"pod_uid": value["metadata"]["uid"], "container_id": status["containerID"]}
+
+    def resume_process(self, entry):
+        """Resume only the journaled process, leaving any replacement untouched."""
+        if not isinstance(entry, dict) or entry.get("binary") not in ("pd-server", "tikv-server"):
+            raise RuntimeError("fault journal lacks an exact process identity")
+        if any(not re.fullmatch(r"[1-9][0-9]*", str(entry.get(key, ""))) for key in ("pid", "start_ticks")):
+            raise RuntimeError("fault journal has an invalid process identity")
+        identity = self.container_identity(entry["pod"], entry["container"])
+        if identity != {key: entry[key] for key in ("pod_uid", "container_id")}:
+            return "container-replaced"
+        script = '''if test ! -e "/proc/$1/stat"; then echo gone; exit 0; fi
+if test "$(awk '{print $22}' "/proc/$1/stat")" != "$2"; then echo pid-replaced; exit 0; fi
+test "$(cat "/proc/$1/comm")" = "$3"
+kill -CONT "$1"
+echo resumed'''
+        result = self.kubectl(["exec", entry["pod"], "-c", entry["container"], "--", "sh", "-ec",
+                               script, "sh", entry["pid"], entry["start_ticks"], entry["binary"]]).strip()
+        if result not in ("resumed", "gone", "pid-replaced"):
+            raise RuntimeError("process restoration did not return exact identity evidence")
+        return result
 
     def restore_faults(self):
         failures = []
-        for pod, container, binary in reversed(self.suspended[:]):
+        for entry in reversed(self.suspended[:]):
             try:
-                self.kubectl(["exec", pod, "-c", container, "--", "sh", "-ec",
-                              'p=$(pidof "$1"); test -n "$p"; kill -CONT $p', "sh", binary])
-                self.suspended.remove((pod, container, binary))
+                result = self.resume_process(entry)
+                self.suspended.remove(entry)
                 self.save_faults()
+                self.record("process-restored", outcome=result, **entry)
             except Exception as error:
                 failures.append(str(error))
         for name in self.policies[:]:
@@ -790,7 +838,7 @@ class Experiment:
             return [Experiment.redacted(item) for item in value]
         if isinstance(value, dict):
             result = {key: Experiment.redacted(item) for key, item in value.items()}
-            sensitive = re.compile(r"secret|password|token|access.?key|s3.?key", re.IGNORECASE)
+            sensitive = re.compile(r"secret|password|token|access.?key|s3.?key|minio_root_user", re.IGNORECASE)
             for key in result:
                 if sensitive.search(key):
                     result[key] = "[redacted]"
