@@ -4881,10 +4881,19 @@ impl BoundedDataSet for ShardRange {
 
 impl ShardRange {
     pub fn new(outer_start: &[u8], outer_end: &[u8]) -> Self {
-        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(outer_start).unwrap_or_default();
+        Self::from_bytes(
+            Bytes::from(outer_start.to_vec()),
+            Bytes::from(outer_end.to_vec()),
+        )
+    }
+
+    /// Creates a range from owned bounds and derives its keyspace ID.
+    pub(crate) fn from_bytes(outer_start: Bytes, outer_end: Bytes) -> Self {
+        let keyspace_id =
+            ApiV2::get_u32_keyspace_id_by_key(outer_start.as_ref()).unwrap_or_default();
         Self {
-            outer_start: Bytes::from(outer_start.to_vec()),
-            outer_end: Bytes::from(outer_end.to_vec()),
+            outer_start,
+            outer_end,
             keyspace_id,
         }
     }
