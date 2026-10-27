@@ -207,6 +207,7 @@ def render(args) -> tuple[dict, dict]:
     reservation = resources(manifest)
     identity = {"schema_version": 1, "shape": profile["name"], "density_mode": density_mode, "full_region_limit": full_region_limit,
                 "resource_envelope": reservation, "cluster_names": reservation["clusters"], "run_id": args.run_id, "pool": POOL, "pool_id": POOL_ID,
+                "priority": manifest.get("priority", 50),
                 "rms": RMS, "tikv_sha": args.tikv_sha, "pd_sha": args.pd_sha,
                 "images": {k: getattr(args, k + "_image") for k in
                            ("tikv", "pd", "tidb", "worker", "client", "minio")},

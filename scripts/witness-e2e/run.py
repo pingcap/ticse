@@ -227,13 +227,53 @@ class Experiment:
     def tcms(self, path):
         return self.api(self.identity.get("tcms_url", "https://tcms.pingcap.net"), "GET", path)
 
+    def priority_preflight(self):
+        """Reject a new default-priority run while the same pool owes higher-priority work."""
+        pool_id = self.identity["pool_id"]
+        priority = self.identity.get("priority", 50)
+        if (isinstance(pool_id, bool) or not isinstance(pool_id, int) or pool_id <= 0
+                or isinstance(priority, bool) or not isinstance(priority, int) or priority < 0):
+            raise RuntimeError("invalid run pool/priority identity")
+        path = ("/api/v1/plan-executions?status=PENDING&resource_pool_id="
+                + str(pool_id) + "&offset=0&count=500")
+        payload = self.tcms(path)
+        if (not isinstance(payload, dict) or isinstance(payload.get("total"), bool)
+                or not isinstance(payload.get("total"), int) or payload["total"] < 0
+                or not isinstance(payload.get("data"), list)
+                or payload["total"] != len(payload["data"])):
+            raise RuntimeError("incomplete pending-priority inventory; refusing allocation")
+        blockers = []
+        for value in payload["data"]:
+            if not isinstance(value, dict):
+                raise RuntimeError("invalid pending execution record")
+            execution_id = value.get("id")
+            candidate = value.get("priority")
+            if (value.get("status") != "PENDING" or value.get("resourcepoolID") != pool_id
+                    or isinstance(execution_id, bool) or not isinstance(execution_id, int) or execution_id <= 0
+                    or isinstance(candidate, bool) or not isinstance(candidate, int) or candidate < 0):
+                raise RuntimeError("invalid pending execution identity")
+            if candidate > priority:
+                blockers.append({"id": execution_id, "priority": candidate,
+                                 "plan": value.get("plan", {}).get("name") if isinstance(value.get("plan"), dict) else None})
+        evidence = {"at": utc(), "pool_id": pool_id, "priority": priority,
+                    "pending_count": payload["total"], "higher_priority": blockers}
+        self.save("priority-before.json", evidence)
+        if blockers:
+            raise RuntimeError("pool has higher-priority pending executions "
+                               + ",".join(str(value["id"]) for value in blockers)
+                               + "; refusing priority bypass")
+        return evidence
+
+    def preflight(self):
+        return {"capacity": self.pool_capacity(), "priority": self.priority_preflight()}
+
     def create(self, pr_url):
         allocation = self.directory / "allocation.json"
         if self.state or self.kubeconfig.exists() or allocation.exists():
             raise RuntimeError("run already submitted; use adopt, never create a second allocation")
         if not re.fullmatch(r"https://github.com/[^/]+/[^/]+/pull/[0-9]+", pr_url):
             raise ValueError("pass the draft PR containing this exact harness before creating resources")
-        self.pool_capacity()
+        self.preflight()
         self.identity["harness_pr"] = pr_url
         self.save("identity.json", self.identity)
         self.save("allocation.json", {"phase": "submission-started", "at": utc(),
@@ -1405,7 +1445,7 @@ def main():
     args = parser.parse_args()
     experiment = Experiment(args.directory)
     if args.command == "preflight":
-        print(json.dumps(experiment.pool_capacity(), sort_keys=True))
+        print(json.dumps(experiment.preflight(), sort_keys=True))
         return
     if args.command == "create":
         experiment.create(args.published_pr or "")

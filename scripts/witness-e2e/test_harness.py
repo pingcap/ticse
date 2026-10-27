@@ -403,6 +403,27 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(api.call_args_list,[mock.call('GET','/api/v1/resource-pool/status',{'resourcePool':'ksyun-benchbot'}),mock.call('GET','/api/v1/resource-pool/testbeds-resource',{'resourcePool':'ksyun-benchbot'})])
             self.assertNotIn('other-a',(output/'capacity-before.json').read_text())
 
+    def test_priority_preflight_fails_closed_before_submission(self):
+        with tempfile.TemporaryDirectory() as raw:
+            output,_,identity=initial(Path(raw));exp=run.Experiment(output)
+            self.assertEqual(identity['priority'],50)
+            clear={'total':1,'data':[{'id':11,'priority':50,'status':'PENDING',
+                'resourcepoolID':identity['pool_id'],'plan':{'name':'same-priority'}}]}
+            with mock.patch.object(exp,'tcms',return_value=clear):
+                evidence=exp.priority_preflight()
+            self.assertEqual(evidence['higher_priority'],[])
+            blocked={'total':2,'data':clear['data']+[{'id':12,'priority':100,'status':'PENDING',
+                'resourcepoolID':identity['pool_id'],'plan':{'name':'priority-work'}}]}
+            with mock.patch.object(exp,'pool_capacity',return_value={}),mock.patch.object(exp,'tcms',return_value=blocked),mock.patch.object(run.subprocess,'Popen') as popen,self.assertRaisesRegex(RuntimeError,'12'):
+                exp.create('https://github.com/tidbcloud/cloud-storage-engine/pull/6381')
+            popen.assert_not_called();self.assertFalse((output/'allocation.json').exists())
+            saved=json.loads((output/'priority-before.json').read_text())
+            self.assertEqual(saved['higher_priority'],[{'id':12,'priority':100,'plan':'priority-work'}])
+            for invalid in ({}, {'total':2,'data':clear['data']},
+                            {'total':1,'data':[{'id':True,'priority':100,'status':'PENDING','resourcepoolID':identity['pool_id']}]}):
+                with self.subTest(invalid=invalid),mock.patch.object(exp,'tcms',return_value=invalid),self.assertRaises(RuntimeError):
+                    exp.priority_preflight()
+
     def test_create_rejects_insufficient_or_invalid_accounting_without_submission(self):
         def resource(cpu=0,memory=0,disks=0):
             return {'cpu':{'core':cpu},'memory':{'byte':memory},'fastDisk':{'count':disks}}

@@ -191,10 +191,11 @@ python3 scripts/witness-e2e/run.py create \
   --published-pr https://github.com/tidbcloud/cloud-storage-engine/pull/6381
 ```
 
-`preflight` performs the same fail-closed live RMS/TPS capacity calculation as
-`create`, saves `capacity-before.json`, and never submits an execution. Run it
-again immediately before `create`; a passing sample is evidence for that point
-in time, not a reservation.
+`preflight` performs the same fail-closed live RMS/TPS capacity calculation and
+same-pool TCMS pending-priority check as `create`, saves `capacity-before.json`
+and `priority-before.json`, and never submits an execution. Run it again
+immediately before `create`; a passing sample is evidence for that point in
+time, not a reservation.
 
 `--background` submits a TCMS one-shot; it does not write a kubeconfig. The
 controller captures the returned execution URL (including stderr) into a
