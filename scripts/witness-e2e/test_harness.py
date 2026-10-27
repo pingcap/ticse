@@ -501,6 +501,7 @@ class PdImageSourceTests(unittest.TestCase):
         self.assertIn('group: witness-pd-image-publication',workflow)
         dockerfile=(SOURCE/'Dockerfile.pd').read_text()
         self.assertIn('make DASHBOARD=0 SWAGGER=0 build',dockerfile)
+        self.assertIn('FROM registry-mirror.pingcap.net/library/golang:1.27.3-alpine@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS builder',dockerfile)
         self.assertNotIn('ARG GITHUB_TOKEN',dockerfile)
         self.assertNotIn('ARG HARBOR',dockerfile)
         for line in dockerfile.splitlines():
