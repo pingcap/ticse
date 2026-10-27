@@ -1543,11 +1543,12 @@ current-term no-op; checkpoint recovery does not require that fence. Protocol v2
 business admission in contains-W groups at 256 MiB/1024 entries; three-Full
 groups bypass this witness gate. W quotes must cover the shared ceilings,
 not a different local Full limit. V2 fixes the W Append window at one message
-and bounds contains-W message/entry data to 256 MiB. Peer creation/restart,
-new W membership and snapshot targets validate this envelope. An unsupported
-online generic size cannot enlarge an active W group's transport; new allocating
-proposals fail closed until configuration is corrected. No-W 3F transport keeps
-its generic sizes. Admission also bounds the W-specific Append window and validates recovery headroom against maximum message/entry
+and bounds supported message/entry data to 128 MiB. Explicit Full/LogOnly
+profiles enforce this at startup and online updates, so a committed topology
+change cannot be stranded by an incompatible online size. Legacy no-W 3F keeps
+its generic sizes. Peer creation/restart, new W membership and snapshot targets
+also validate this envelope. Complete Ready/metadata projection must still fit
+the backend WAL bound; the payload ceiling alone is not that proof. Admission also bounds the W-specific Append window and validates recovery headroom against maximum message/entry
 bytes. Filesystem sampling runs on the async read worker across rlog and all
 sync WAL disks. Received bytes are only subtracted from incremental pressure
 after their Ready persistence boundary. These Region budgets do not constitute

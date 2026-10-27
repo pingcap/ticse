@@ -21,7 +21,9 @@ use super::{Config, CustomRaftLog, CustomRaftLogType};
 pub const MAX_UNCOMMITTED_BUSINESS_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_UNCOMMITTED_BUSINESS_ENTRIES: u64 = 1024;
 pub const MAX_INFLIGHT_APPEND_MESSAGES: usize = 1;
-pub const MAX_APPEND_DATA_BYTES: u64 = MAX_UNCOMMITTED_BUSINESS_BYTES;
+/// One supported packet/entry payload leaves framing space below RFEngine's
+/// complete 256MiB WAL-batch bound; metadata still needs an independent quote.
+pub const MAX_APPEND_DATA_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Filesystem observation returned by the existing async read worker. Unknown
 /// usage/space is explicit, and never releases an established critical state.
