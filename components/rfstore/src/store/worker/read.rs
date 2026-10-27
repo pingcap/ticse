@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use fail::fail_point;
 use raft::GetEntriesContext;
 use rfengine::RfEngine;
 use tikv_util::worker::Runnable;
