@@ -1055,6 +1055,13 @@ durability and retention implications.
 
 ## Observability and key metrics
 
+`RaftPeers::retained_log_usage` measures suffix pressure off the Raft FSM: it
+charges in-memory WAL payloads plus whole overlapping rlog files, including
+partially truncated files. Unlike `PeerStats::size`, it covers offloaded and
+restart-restored logs. Duplicate coverage is conservative. A missing peer/file
+is an unknown sample, never zero; this observation cannot authorize truncation.
+
+
 RfEngine exposes a focused set of metrics for operational health.
 These are the primary signals to watch during incidents.
 

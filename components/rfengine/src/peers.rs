@@ -14,7 +14,7 @@ use raft_proto::eraftpb::Entry;
 use tikv_util::{debug, defer, info, time::Instant};
 
 use crate::{
-    AsyncFetchInfo, Error, PeerStats, RAFT_STATE_KEY_BYTE, REGION_META_KEY_BYTE,
+    AsyncFetchInfo, Error, PeerStats, RAFT_STATE_KEY_BYTE, REGION_META_KEY_BYTE, RetainedLogUsage,
     TRUNCATE_ALL_INDEX, WriteBatch,
     bg_service_worker::fetch_entries_from_rlog,
     engine::PeerData,
@@ -336,6 +336,46 @@ impl RaftPeers {
             .unwrap_or_default()
     }
 
+    /// Sample retained-suffix pressure, including logs already offloaded to
+    /// rlog files. This performs filesystem metadata IO and must run on a read
+    /// or background worker, never on the Raft FSM. Failure is unknown usage,
+    /// not an empty suffix.
+    pub fn retained_log_usage(&self, peer_id: u64) -> crate::Result<RetainedLogUsage> {
+        let peers = self.peers.pin();
+        let data = peers
+            .get(&peer_id)
+            .ok_or_else(|| Error::Other(format!("missing peer {peer_id} for retained log sample")))?
+            .read()
+            .unwrap();
+        // Hold the peer read lock while taking the file-map snapshot: offload
+        // must not drop the in-memory entries between the two observations.
+        let files = self.peer_rlog_files.load_full();
+        let truncated = data.truncated_idx;
+        let mut usage = RetainedLogUsage {
+            bytes: (data.raft_logs.size() as u64)
+                .saturating_add((data.raft_logs.len() as u64).saturating_mul(32)),
+            last_index: data.raft_logs.last_index(),
+            truncated_index: truncated,
+        };
+        drop(data);
+        if truncated == TRUNCATE_ALL_INDEX {
+            return Ok(RetainedLogUsage::default());
+        }
+        if let Some(files) = files.get(&peer_id) {
+            for file in files.iter().filter(|file| file.last_index > truncated) {
+                let path = crate::utils::raft_log_file_name(
+                    &self.dir,
+                    peer_id,
+                    file.first_index,
+                    file.last_index,
+                );
+                usage.bytes = usage.bytes.saturating_add(std::fs::metadata(path)?.len());
+                usage.last_index = usage.last_index.max(file.last_index);
+            }
+        }
+        Ok(usage)
+    }
+
     /// Returns the log index up to which logs should be truncated for the given
     /// peer so that its total log usage (including in-memory and offloaded
     /// entries) is reduced below the specified size limit.
@@ -586,6 +626,35 @@ mod tests {
 
     use super::*;
     use crate::{RaftLogOp, WriteBatch, log_batch::RaftLogs, raft_state_key, region_state_key};
+
+    #[test]
+    fn test_retained_log_usage_counts_offloaded_files_and_missing_is_unknown() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = crate::manifest::PeerFile::new(1, 6, 9, 3);
+        let files = Arc::new(ArcSwap::from_pointee(HashMap::from([(
+            10,
+            VecDeque::from([file]),
+        )])));
+        let peers = RaftPeers::new(directory.path().to_path_buf(), files);
+        let mut batch = WriteBatch::new();
+        batch.set_state(10, 20, 0, &raft_state_key(1), b"seed");
+        batch.truncate_raft_log(10, 20, 0, 5);
+        peers.apply(&batch, 0);
+        let path = crate::utils::raft_log_file_name(directory.path(), 10, 6, 9);
+        std::fs::write(&path, [7; 128]).unwrap();
+        // A restarted/offloaded peer has no in-memory log payloads at all.
+        assert_eq!(peers.get_peer_stats(10).size, 0);
+        let sample = peers.retained_log_usage(10).unwrap();
+        assert_eq!(sample.bytes, 128);
+        assert_eq!(sample.last_index, 9);
+        assert_eq!(sample.truncated_index, 5);
+        std::fs::remove_file(&path).unwrap();
+        assert!(peers.retained_log_usage(10).is_err());
+        let mut batch = WriteBatch::new();
+        batch.truncate_raft_log(10, 20, 0, 9);
+        peers.apply(&batch, 0);
+        assert_eq!(peers.retained_log_usage(10).unwrap().bytes, 0);
+    }
 
     #[test]
     fn test_collect_obsolete_state_versions() {

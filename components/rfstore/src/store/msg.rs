@@ -756,6 +756,12 @@ pub struct WitnessE2eRegionState {
 ///
 /// These messages are not significant and can be dropped occasionally.
 pub enum CasualMessage {
+    WitnessResources {
+        peer_id: u64,
+        sample_id: u64,
+        received_bytes: u64,
+        sample: super::witness_pressure::WitnessResourceSample,
+    },
     /// Reads the current local Peer FSM without contacting PD or changing it.
     WitnessE2eRegionState {
         callback: Box<dyn FnOnce(WitnessE2eRegionState) + Send>,
@@ -824,6 +830,7 @@ pub enum CasualMessage {
 impl fmt::Debug for CasualMessage {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            CasualMessage::WitnessResources { .. } => write!(fmt, "witness resource sample"),
             CasualMessage::WitnessE2eRegionState { .. } => write!(fmt, "read witness region state"),
             CasualMessage::SplitRegion {
                 ref split_keys,

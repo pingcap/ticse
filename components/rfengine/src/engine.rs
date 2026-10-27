@@ -1289,6 +1289,17 @@ pub struct EngineDfsStats {
     pub requests: u64,
 }
 
+/// Conservative bytes charged to a peer's retained Raft suffix. In-memory
+/// payloads cover WAL-backed entries; complete overlapping rlog files cover
+/// offloaded entries, including partially truncated files. Overlap can be
+/// counted twice until compaction, which is safe for pressure admission.
+#[derive(Clone, Debug, Default)]
+pub struct RetainedLogUsage {
+    pub bytes: u64,
+    pub last_index: u64,
+    pub truncated_index: u64,
+}
+
 #[derive(Default, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]

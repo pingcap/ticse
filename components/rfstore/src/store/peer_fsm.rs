@@ -901,6 +901,18 @@ impl<'a> PeerMsgHandler<'a> {
             }
             CasualMessage::ClearFtsIndex => self.on_clear_fts_index(),
             CasualMessage::TriggerRefreshShardStates => self.on_trigger_refresh_shard_states(),
+            CasualMessage::WitnessResources {
+                peer_id,
+                sample_id,
+                received_bytes,
+                sample,
+            } => {
+                if self.peer.is_witness() && self.peer.peer_id() == peer_id {
+                    if let Some(state) = self.peer.witness_pressure.as_mut() {
+                        state.complete_sample(sample_id, received_bytes, sample);
+                    }
+                }
+            }
             CasualMessage::ForceSwitchMemTable {
                 current_size,
                 callback,
@@ -1651,6 +1663,13 @@ impl<'a> PeerMsgHandler<'a> {
             return Ok(());
         }
 
+        self.fsm.peer.adjust_witness_inflight(&self.ctx.cfg);
+        let pressure_flush = self.fsm.peer.on_witness_pressure(self.ctx, &msg);
+        if pressure_flush {
+            self.on_force_switch_mem_table(0, Callback::None);
+            super::metrics::WITNESS_PRESSURE_FLUSH_REQUESTS.inc();
+        }
+
         // If this peer is restarting, it may lose some logs, so it should update
         // the `last_leader_committed_idx` with the commited index of the first
         // `MsgAppend` or `MsgHeartbeat` message or the committed index in
@@ -2387,6 +2406,19 @@ impl<'a> PeerMsgHandler<'a> {
                 "err" => %e,
             );
             cb.invoke_with_response(new_error(e));
+            return;
+        }
+        if self.fsm.peer.witness_blocks_business(&self.ctx.cfg, &msg) {
+            super::metrics::WITNESS_PRESSURE_WRITE_REJECTIONS.inc();
+            let mut response = RaftCmdResponse::default();
+            response
+                .mut_header()
+                .mut_error()
+                .set_server_is_busy(new_server_is_busy(
+                    ServerIsBusyType::Raftstore,
+                    "witness retained-log pressure",
+                ));
+            cb.invoke_with_response(response);
             return;
         }
         if !msg.get_requests().is_empty() && msg.get_requests()[0].has_ingest_sst() {

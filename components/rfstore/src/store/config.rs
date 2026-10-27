@@ -556,6 +556,25 @@ pub struct Config {
     // When the entry exceed the max size, reject to propose it.
     pub raft_entry_max_size: ReadableSize,
 
+    /// Retained W log bytes that request a Full flush (not a GC override).
+    #[online_config(skip)]
+    pub witness_log_retention_soft_limit: ReadableSize,
+    /// Retained W log bytes that pause new business proposals.
+    #[online_config(skip)]
+    pub witness_log_retention_hard_limit: ReadableSize,
+    /// Per-W Append window. Its byte bound includes a maximum-sized entry.
+    #[online_config(skip)]
+    pub witness_max_inflight_msgs: usize,
+    /// Business admission ceiling; control proposals remain able to progress.
+    #[online_config(skip)]
+    pub witness_uncommitted_size_limit: ReadableSize,
+    /// Region-level recovery headroom. Store-wide physical credits are
+    /// separate.
+    #[online_config(skip)]
+    pub witness_control_reserve: ReadableSize,
+    #[online_config(skip)]
+    pub witness_pressure_sample_interval: ReadableDuration,
+
     // When the approximate size of raft log entries exceed this value,
     // gc will be forced trigger.
     pub raft_log_gc_size_limit: Option<ReadableSize>,
@@ -887,6 +906,12 @@ impl Default for Config {
             raft_max_size_per_msg: ReadableSize::mb(1),
             raft_max_inflight_msgs: 256,
             raft_entry_max_size: RAFT_ENTRY_MAX_SIZE_DEFAULT,
+            witness_log_retention_soft_limit: ReadableSize::mb(64),
+            witness_log_retention_hard_limit: ReadableSize::mb(128),
+            witness_max_inflight_msgs: 1,
+            witness_uncommitted_size_limit: ReadableSize::mb(256),
+            witness_control_reserve: ReadableSize::gb(1),
+            witness_pressure_sample_interval: ReadableDuration::secs(1),
             raft_log_gc_size_limit: Some(ReadableSize::mb(32)),
             raft_log_gc_tick_interval: ReadableDuration::secs(3),
             // Enlarged to 16k. NextGen currently lacks entry cache eviction, so memory
@@ -997,6 +1022,36 @@ impl Config {
 
     pub fn raft_log_gc_count_limit(&self) -> u64 {
         self.raft_log_gc_count_limit.unwrap()
+    }
+
+    /// A W response must reach the leader before the recovery reserve could be
+    /// consumed by its in-flight Append window and queued business proposals.
+    pub fn validate_witness_pressure(&self) -> Result<()> {
+        let minimum = self
+            .witness_uncommitted_size_limit
+            .0
+            .checked_add(
+                self.raft_max_size_per_msg
+                    .0
+                    .max(self.raft_entry_max_size.0)
+                    .checked_mul(self.witness_max_inflight_msgs as u64)
+                    .ok_or_else(|| box_err!("witness in-flight byte bound overflow"))?,
+            )
+            .and_then(|bytes| bytes.checked_add(self.raft_entry_max_size.0))
+            .ok_or_else(|| box_err!("witness control reserve overflow"))?;
+        if self.witness_max_inflight_msgs == 0
+            || self.witness_max_inflight_msgs > self.raft_max_inflight_msgs
+            || self.witness_uncommitted_size_limit.0 < self.raft_entry_max_size.0
+            || self.witness_log_retention_soft_limit.0 == 0
+            || self.witness_log_retention_soft_limit.0 >= self.witness_log_retention_hard_limit.0
+            || self.witness_control_reserve.0 <= minimum
+            || self.witness_pressure_sample_interval.0.is_zero()
+        {
+            return Err(box_err!(
+                "invalid witness pressure limits: control reserve must exceed uncommitted business bytes, the maximum-sized in-flight Append window and one control entry"
+            ));
+        }
+        Ok(())
     }
 
     pub fn raft_log_gc_size_limit(&self) -> ReadableSize {
@@ -1169,6 +1224,7 @@ impl Config {
                 "raftstore.txn-file-lock-active-resolve.concurrency should be >= 1"
             ));
         }
+        self.validate_witness_pressure()?;
         self.validate_cold_region()?;
 
         Self::validate_disk_hang_timeout(self.disk_hang_timeout)?;

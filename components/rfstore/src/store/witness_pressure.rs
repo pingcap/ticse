@@ -1,0 +1,560 @@
+// Copyright 2026 PingCAP, Inc.
+
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
+use collections::HashMap;
+use kvproto::{
+    metapb::RegionEpoch,
+    raft_cmdpb::{CmdType, RaftCmdRequest},
+    raft_serverpb::{WitnessLogPressure, WitnessLogPressureLevel},
+};
+use uuid::Uuid;
+
+use super::{Config, CustomRaftLog, CustomRaftLogType};
+
+/// Filesystem observation returned by the existing async read worker. Unknown
+/// usage/space is explicit, and never releases an established critical state.
+#[derive(Debug)]
+pub struct WitnessResourceSample {
+    pub usage: Option<rfengine::RetainedLogUsage>,
+    pub available: Option<u64>,
+}
+
+struct Session {
+    term: u64,
+    epoch: RegionEpoch,
+    id: Uuid,
+    request: u64,
+}
+
+#[derive(Default)]
+struct RemotePressure {
+    request: u64,
+    report: Option<WitnessLogPressure>,
+    critical: bool,
+    critical_report: Option<WitnessLogPressure>,
+}
+
+/// Region-scoped pressure admission. It reserves a bounded Raft window and
+/// excludes business proposals while retaining control/flush progress. Store
+/// physical-space credits are separate from this per-Region mechanism.
+#[derive(Default)]
+pub struct WitnessPressure {
+    session: Option<Session>,
+    remote: HashMap<u64, RemotePressure>,
+    received_request: Option<(u64, RegionEpoch, WitnessLogPressure)>,
+    sample: Option<WitnessResourceSample>,
+    sample_id: u64,
+    sampling: Option<Instant>,
+    sampled_at: Option<Instant>,
+    received_bytes: u64,
+    durable_received_bytes: u64,
+    ready_received_bytes: VecDeque<(u64, u64)>,
+    sampled_received_bytes: u64,
+    flush_pending: bool,
+    last_flush: Option<Instant>,
+}
+
+impl WitnessPressure {
+    fn session(&mut self, term: u64, epoch: &RegionEpoch) -> &mut Session {
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|session| session.term != term || &session.epoch != epoch)
+        {
+            self.session = Some(Session {
+                term,
+                epoch: epoch.clone(),
+                id: Uuid::new_v4(),
+                request: 0,
+            });
+            // A new term/session invalidates replies, never an outstanding
+            // critical condition. Only a trustworthy new report can release it.
+            for pressure in self.remote.values_mut() {
+                pressure.request = 0;
+            }
+        }
+        self.session.as_mut().unwrap()
+    }
+
+    pub fn request(&mut self, term: u64, epoch: &RegionEpoch) -> WitnessLogPressure {
+        let session = self.session(term, epoch);
+        session.request = session.request.saturating_add(1);
+        let mut request = WitnessLogPressure::default();
+        request.set_session_id(session.id.as_bytes().to_vec());
+        request.set_request_id(session.request);
+        request
+    }
+
+    pub fn receive_request(
+        &mut self,
+        term: u64,
+        epoch: &RegionEpoch,
+        request: &WitnessLogPressure,
+    ) {
+        if request.get_response()
+            || request.get_request_id() == 0
+            || Uuid::from_slice(request.get_session_id()).is_err()
+        {
+            return;
+        }
+        if let Some((old_term, old_epoch, old)) = &self.received_request {
+            if *old_term == term
+                && old_epoch == epoch
+                && old.get_session_id() == request.get_session_id()
+                && old.get_request_id() >= request.get_request_id()
+            {
+                return;
+            }
+        }
+        self.received_request = Some((term, epoch.clone(), request.clone()));
+    }
+
+    pub fn account_received_bytes(&mut self, bytes: u64) {
+        // Duplicated Append payloads may temporarily overestimate pressure.
+        // Only a fresh filesystem observation discards that conservative charge.
+        self.received_bytes = self.received_bytes.saturating_add(bytes);
+    }
+
+    pub fn record_ready(&mut self, number: u64) {
+        self.ready_received_bytes
+            .push_back((number, self.received_bytes));
+    }
+
+    pub fn record_persisted(&mut self, number: u64) {
+        while self
+            .ready_received_bytes
+            .front()
+            .is_some_and(|(ready, _)| *ready <= number)
+        {
+            self.durable_received_bytes = self.ready_received_bytes.pop_front().unwrap().1;
+        }
+    }
+
+    pub fn start_sample(&mut self, interval: Duration) -> Option<(u64, u64)> {
+        if self
+            .sampling
+            .is_some_and(|started| started.elapsed() < interval.saturating_mul(3))
+            || self
+                .sampled_at
+                .is_some_and(|sampled| sampled.elapsed() < interval)
+        {
+            return None;
+        }
+        self.sample_id = self.sample_id.saturating_add(1);
+        self.sampling = Some(Instant::now());
+        Some((self.sample_id, self.durable_received_bytes))
+    }
+
+    pub fn complete_sample(
+        &mut self,
+        sample_id: u64,
+        received_bytes: u64,
+        sample: WitnessResourceSample,
+    ) {
+        if sample_id != self.sample_id {
+            return;
+        }
+        self.sampling = None;
+        self.sampled_at = Some(Instant::now());
+        self.sampled_received_bytes = received_bytes;
+        self.sample = Some(sample);
+    }
+
+    pub fn sample_failed_to_schedule(&mut self) {
+        self.sampling = None;
+    }
+
+    pub fn response(
+        &self,
+        term: u64,
+        epoch: &RegionEpoch,
+        persisted: u64,
+        data_persisted: u64,
+        control_applied: u64,
+        cfg: &Config,
+    ) -> Option<WitnessLogPressure> {
+        let (request_term, request_epoch, request) = self.received_request.as_ref()?;
+        if *request_term != term || request_epoch != epoch {
+            return None;
+        }
+        let mut report = request.clone();
+        report.set_response(true);
+        report.set_persisted_index(persisted);
+        report.set_data_persisted_index(data_persisted);
+        report.set_control_applied_index(control_applied);
+        let sample = self.sample.as_ref().filter(|_| {
+            self.sampled_at.is_some_and(|sampled| {
+                sampled.elapsed() <= cfg.witness_pressure_sample_interval.0.saturating_mul(3)
+            })
+        });
+        let usage = sample.and_then(|sample| sample.usage.as_ref());
+        let available = sample.and_then(|sample| sample.available);
+        let retained = usage.map(|usage| {
+            usage.bytes.saturating_add(
+                self.received_bytes
+                    .saturating_sub(self.sampled_received_bytes),
+            )
+        });
+        report.set_retained_log_bytes(retained.unwrap_or_default());
+        report.set_truncated_index(usage.map_or(0, |usage| usage.truncated_index));
+        report.set_raft_disk_space_known(retained.is_some() && available.is_some());
+        report.set_raft_disk_available_bytes(available.unwrap_or_default());
+        report.set_level(
+            if !report.get_raft_disk_space_known()
+                || retained.is_some_and(|bytes| bytes >= cfg.witness_log_retention_hard_limit.0)
+                || available.is_some_and(|bytes| bytes <= cfg.witness_control_reserve.0)
+            {
+                WitnessLogPressureLevel::PressureCritical
+            } else if retained.is_some_and(|bytes| bytes >= cfg.witness_log_retention_soft_limit.0)
+                || available
+                    .is_some_and(|bytes| bytes <= cfg.witness_control_reserve.0.saturating_mul(2))
+            {
+                WitnessLogPressureLevel::PressureFlush
+            } else {
+                WitnessLogPressureLevel::PressureNormal
+            },
+        );
+        Some(report)
+    }
+
+    /// Accept only a fresh reply to this Full leader's term/epoch session.
+    /// The caller separately validates the sender against current membership.
+    pub fn receive_report(
+        &mut self,
+        peer_id: u64,
+        term: u64,
+        epoch: &RegionEpoch,
+        report: &WitnessLogPressure,
+        cfg: &Config,
+    ) -> bool {
+        let Some(session) = self.session.as_ref() else {
+            return false;
+        };
+        if !report.get_response()
+            || session.term != term
+            || &session.epoch != epoch
+            || report.get_session_id() != session.id.as_bytes()
+            || report.get_request_id() == 0
+            || report.get_request_id() > session.request
+        {
+            return false;
+        }
+        let pressure = self.remote.entry(peer_id).or_default();
+        if report.get_request_id() <= pressure.request {
+            return false;
+        }
+        pressure.request = report.get_request_id();
+        let unknown = !report.get_raft_disk_space_known();
+        if unknown || report.get_level() == WitnessLogPressureLevel::PressureCritical {
+            pressure.critical = true;
+            if pressure.critical_report.is_none() || !unknown {
+                pressure.critical_report = Some(report.clone());
+            }
+        } else if pressure.critical {
+            let actual_relief = pressure.critical_report.as_ref().is_some_and(|old| {
+                !old.get_raft_disk_space_known()
+                    || (report.get_truncated_index() >= old.get_truncated_index()
+                        && report.get_persisted_index() >= old.get_persisted_index()
+                        && (report.get_retained_log_bytes() < old.get_retained_log_bytes()
+                            || report.get_raft_disk_available_bytes()
+                                > old.get_raft_disk_available_bytes()))
+            });
+            if actual_relief
+                && report.get_level() == WitnessLogPressureLevel::PressureNormal
+                && report.get_retained_log_bytes() < cfg.witness_log_retention_soft_limit.0
+                && report.get_raft_disk_available_bytes()
+                    > cfg.witness_control_reserve.0.saturating_mul(2)
+            {
+                pressure.critical = false;
+                pressure.critical_report = None;
+            }
+        }
+        self.flush_pending |=
+            pressure.critical || report.get_level() != WitnessLogPressureLevel::PressureNormal;
+        pressure.report = Some(report.clone());
+        true
+    }
+
+    /// A replying W must implement the negotiated protocol. A missing payload
+    /// is unknown pressure, not an implicit normal report. An absent W sends
+    /// no ACK and therefore does not create this condition.
+    pub fn missing_report(&mut self, peer_id: u64, term: u64, epoch: &RegionEpoch) {
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|session| session.term != term || &session.epoch != epoch)
+        {
+            return;
+        }
+        let pressure = self.remote.entry(peer_id).or_default();
+        pressure.critical = true;
+        if pressure.critical_report.is_none() {
+            pressure.critical_report = Some(WitnessLogPressure::default());
+        }
+        self.flush_pending = true;
+    }
+
+    pub fn retain_peers(&mut self, peers: &[kvproto::metapb::Peer]) {
+        self.remote.retain(|id, _| {
+            peers
+                .iter()
+                .any(|peer| peer.get_is_witness() && peer.get_id() == *id)
+        });
+    }
+
+    pub fn blocks_business(&self) -> bool {
+        self.remote.values().any(|pressure| pressure.critical)
+    }
+
+    pub fn take_flush_request(&mut self, interval: Duration) -> bool {
+        if !self.flush_pending
+            || self
+                .last_flush
+                .is_some_and(|sent| sent.elapsed() < interval)
+        {
+            return false;
+        }
+        self.flush_pending = false;
+        self.last_flush = Some(Instant::now());
+        true
+    }
+}
+
+/// Separate business admission from the control entries required to commit a
+/// checkpoint, finish topology, or repair membership under storage pressure.
+pub fn is_business_request(request: &RaftCmdRequest) -> bool {
+    if request.has_admin_request() {
+        return false;
+    }
+    if request.has_custom_request() {
+        let data = request.get_custom_request().get_data();
+        if data.is_empty() {
+            return false;
+        }
+        let log = CustomRaftLog::new_from_data(data);
+        return match log.get_type() {
+            CustomRaftLogType::SwitchMemTable | CustomRaftLogType::TriggerTrimOverBound => false,
+            CustomRaftLogType::EngineMeta => match log.get_change_set() {
+                Ok(change) => change.has_ingest_files(),
+                Err(_) => true,
+            },
+            _ => true,
+        };
+    }
+    request.get_requests().iter().any(|request| {
+        !matches!(
+            request.get_cmd_type(),
+            CmdType::Get | CmdType::Snap | CmdType::ReadIndex
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use kvproto::{metapb::Peer, raft_cmdpb::AdminCmdType};
+    use protobuf::Message;
+    use tikv_util::config::ReadableSize;
+
+    use super::*;
+    use crate::store::CustomBuilder;
+
+    fn epoch() -> RegionEpoch {
+        let mut epoch = RegionEpoch::default();
+        epoch.set_conf_ver(3);
+        epoch.set_version(7);
+        epoch
+    }
+
+    fn report(
+        request: &WitnessLogPressure,
+        level: WitnessLogPressureLevel,
+        bytes: u64,
+        available: Option<u64>,
+    ) -> WitnessLogPressure {
+        let mut report = request.clone();
+        report.set_response(true);
+        report.set_level(level);
+        report.set_retained_log_bytes(bytes);
+        report.set_raft_disk_space_known(available.is_some());
+        report.set_raft_disk_available_bytes(available.unwrap_or_default());
+        report.set_persisted_index(11);
+        report.set_truncated_index(5);
+        report
+    }
+
+    #[test]
+    fn test_witness_pressure_requires_current_session_and_real_relief() {
+        let cfg = Config::default();
+        let epoch = epoch();
+        let mut state = WitnessPressure::default();
+        assert!(!state.blocks_business()); // An unreachable W cannot stop two healthy Full peers.
+        let request = state.request(9, &epoch);
+        state.missing_report(4, 9, &epoch);
+        assert!(state.blocks_business());
+        let critical = report(
+            &request,
+            WitnessLogPressureLevel::PressureCritical,
+            cfg.witness_log_retention_hard_limit.0,
+            Some(cfg.witness_control_reserve.0 * 4),
+        );
+        assert!(state.receive_report(4, 9, &epoch, &critical, &cfg));
+        assert!(state.blocks_business());
+        assert!(state.take_flush_request(Duration::ZERO));
+        assert!(!state.take_flush_request(Duration::ZERO));
+        let mut old_clear = report(
+            &request,
+            WitnessLogPressureLevel::PressureNormal,
+            0,
+            Some(cfg.witness_control_reserve.0 * 4),
+        );
+        assert!(!state.receive_report(4, 9, &epoch, &old_clear, &cfg));
+        assert!(state.blocks_business());
+
+        let next = state.request(10, &epoch);
+        assert!(state.blocks_business()); // A new term is not evidence of free space.
+        old_clear.set_request_id(next.get_request_id());
+        assert!(!state.receive_report(4, 10, &epoch, &old_clear, &cfg));
+        let unknown = report(&next, WitnessLogPressureLevel::PressureCritical, 0, None);
+        assert!(state.receive_report(4, 10, &epoch, &unknown, &cfg));
+        assert!(state.blocks_business());
+        let request = state.request(10, &epoch);
+        let clear = report(
+            &request,
+            WitnessLogPressureLevel::PressureNormal,
+            0,
+            Some(cfg.witness_control_reserve.0 * 4),
+        );
+        assert!(state.receive_report(4, 10, &epoch, &clear, &cfg));
+        assert!(!state.blocks_business());
+
+        let request = state.request(10, &epoch);
+        assert!(state.receive_report(
+            4,
+            10,
+            &epoch,
+            &report(&request, WitnessLogPressureLevel::PressureCritical, 0, None),
+            &cfg
+        ));
+        let mut witness = Peer::default();
+        witness.set_id(4);
+        witness.set_is_witness(true);
+        state.retain_peers(&[witness]);
+        assert!(state.blocks_business());
+        state.retain_peers(&[]); // Only committed removal releases this W's obligation.
+        assert!(!state.blocks_business());
+    }
+
+    #[test]
+    fn test_witness_pressure_sampling_never_forgets_an_unpersisted_append() {
+        let cfg = Config::default();
+        let epoch = epoch();
+        let mut leader = WitnessPressure::default();
+        let request = leader.request(9, &epoch);
+        let mut witness = WitnessPressure::default();
+        witness.receive_request(9, &epoch, &request);
+        witness.account_received_bytes(100);
+        witness.record_ready(1);
+        witness.account_received_bytes(200);
+        witness.record_ready(2);
+        witness.record_persisted(1);
+        let (sample_id, received) = witness.start_sample(Duration::ZERO).unwrap();
+        assert_eq!(received, 100);
+        witness.complete_sample(
+            sample_id,
+            received,
+            WitnessResourceSample {
+                usage: Some(rfengine::RetainedLogUsage {
+                    bytes: 100,
+                    last_index: 6,
+                    truncated_index: 5,
+                }),
+                available: Some(cfg.witness_control_reserve.0 * 4),
+            },
+        );
+        let response = witness.response(9, &epoch, 6, 5, 5, &cfg).unwrap();
+        assert_eq!(response.get_retained_log_bytes(), 300);
+        assert!(response.get_raft_disk_space_known());
+        witness.record_persisted(2);
+        let (new_id, received) = witness.start_sample(Duration::ZERO).unwrap();
+        assert_eq!(received, 300);
+        witness.complete_sample(
+            new_id,
+            received,
+            WitnessResourceSample {
+                usage: None,
+                available: None,
+            },
+        );
+        // A late successful callback from the old sample cannot clear unknown.
+        witness.complete_sample(
+            sample_id,
+            100,
+            WitnessResourceSample {
+                usage: Some(rfengine::RetainedLogUsage::default()),
+                available: Some(u64::MAX),
+            },
+        );
+        let response = witness.response(9, &epoch, 7, 5, 5, &cfg).unwrap();
+        assert!(!response.get_raft_disk_space_known());
+        assert_eq!(
+            response.get_level(),
+            WitnessLogPressureLevel::PressureCritical
+        );
+        assert!(witness.response(10, &epoch, 7, 5, 5, &cfg).is_none());
+    }
+
+    #[test]
+    fn test_witness_pressure_reserves_control_entries_and_validates_byte_bounds() {
+        let cfg = Config::default();
+        cfg.validate_witness_pressure().unwrap();
+        let mut invalid = cfg.clone();
+        invalid.witness_control_reserve = ReadableSize(
+            invalid.witness_uncommitted_size_limit.0
+                + invalid.witness_max_inflight_msgs as u64
+                    * invalid
+                        .raft_max_size_per_msg
+                        .0
+                        .max(invalid.raft_entry_max_size.0)
+                + invalid.raft_entry_max_size.0,
+        );
+        assert!(invalid.validate_witness_pressure().is_err());
+        invalid.witness_control_reserve.0 += 1;
+        invalid.validate_witness_pressure().unwrap();
+        invalid.raft_entry_max_size.0 *= 2;
+        assert!(invalid.validate_witness_pressure().is_err());
+
+        let mut request = RaftCmdRequest::default();
+        request.mut_requests().push(Default::default());
+        request.mut_requests()[0].set_cmd_type(CmdType::Put);
+        assert!(is_business_request(&request));
+        request.mut_requests()[0].set_cmd_type(CmdType::Get);
+        assert!(!is_business_request(&request));
+        request.clear_requests();
+        request
+            .mut_admin_request()
+            .set_cmd_type(AdminCmdType::ChangePeerV2);
+        assert!(!is_business_request(&request));
+        request.clear_admin_request();
+        let mut builder = CustomBuilder::new();
+        builder.set_switch_mem_table(0);
+        request.set_custom_request(builder.build());
+        assert!(!is_business_request(&request));
+        let mut change = kvengine::new_change_set(1, 1);
+        change.mut_initial_flush();
+        let mut builder = CustomBuilder::new();
+        builder.set_change_set(&change);
+        request.set_custom_request(builder.build());
+        assert!(!is_business_request(&request));
+        change.clear_initial_flush();
+        change.mut_ingest_files();
+        let mut builder = CustomBuilder::new();
+        builder.set_change_set(&change);
+        request.set_custom_request(builder.build());
+        assert!(is_business_request(&request));
+        assert!(!request.write_to_bytes().unwrap().is_empty());
+    }
+}

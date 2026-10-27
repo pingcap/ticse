@@ -77,7 +77,7 @@ use tracker::GLOBAL_TRACKERS;
 use txn_types::{Key, WriteBatchFlags};
 use uuid::Uuid;
 
-use super::{recovery_status::RegionSize, *};
+use super::{recovery_status::RegionSize, witness_pressure::WitnessPressure, *};
 use crate::{
     RaftRouter,
     errors::*,
@@ -689,6 +689,7 @@ pub(crate) struct Peer {
     pub lead_transferee: u64,
     // Allocated only while a witness leads; never restore leadership from disk.
     witness_recovery: Option<Box<WitnessRecovery>>,
+    pub(crate) witness_pressure: Option<Box<WitnessPressure>>,
 
     /// Record the shard meta sequence at the time of last buckets splitting. If
     /// the meta sequence changed, buckets will be refreshed.
@@ -857,6 +858,7 @@ impl Peer {
             need_campaign: false,
             lead_transferee: raft::INVALID_ID,
             witness_recovery: None,
+            witness_pressure: None,
             last_bucket_update_meta_sequence: 0,
             buckets: None,
             bucket_version: 0,
@@ -1606,11 +1608,203 @@ impl Peer {
     ) -> Vec<RaftMessage> {
         let mut raft_msgs = Vec::with_capacity(msgs.len());
         for msg in msgs {
-            if let Some(m) = self.build_raft_message(msg) {
-                raft_msgs.push(m);
+            if let Some(mut message) = self.build_raft_message(msg) {
+                self.attach_witness_pressure(_ctx, &mut message);
+                raft_msgs.push(message);
             }
         }
         raft_msgs
+    }
+
+    /// Keep the W Append window bounded before allowing a proposal or handling
+    /// an ACK that can release another batch. Full followers keep their normal
+    /// window, and the bound applies again after leadership/membership changes.
+    pub fn adjust_witness_inflight(&mut self, cfg: &Config) {
+        if !self.is_leader() {
+            return;
+        }
+        let witnesses: Vec<_> = self
+            .region()
+            .get_peers()
+            .iter()
+            .filter(|peer| peer.get_is_witness())
+            .map(|peer| peer.get_id())
+            .collect();
+        for peer in witnesses {
+            self.raft_group
+                .raft
+                .adjust_max_inflight_msgs(peer, cfg.witness_max_inflight_msgs);
+        }
+    }
+
+    fn attach_witness_pressure(&mut self, ctx: &RaftContext, message: &mut RaftMessage) {
+        let kind = message.get_message().get_msg_type();
+        let term = self.term();
+        let epoch = self.region().get_region_epoch().clone();
+        if self.is_data_leader()
+            && message.get_to_peer().get_is_witness()
+            && matches!(kind, MessageType::MsgAppend | MessageType::MsgHeartbeat)
+        {
+            let state = self.witness_pressure.get_or_insert_with(Default::default);
+            message.set_witness_log_pressure(state.request(term, &epoch));
+        } else if self.is_witness()
+            && matches!(
+                kind,
+                MessageType::MsgAppendResponse | MessageType::MsgHeartbeatResponse
+            )
+        {
+            if let Some(report) = self.witness_pressure.as_ref().and_then(|state| {
+                state.response(
+                    term,
+                    &epoch,
+                    self.raft_group.raft.raft_log.persisted,
+                    self.get_store()
+                        .data_persisted_log_index()
+                        .unwrap_or_default(),
+                    self.get_store().applied_index(),
+                    &ctx.cfg,
+                )
+            }) {
+                message.set_witness_log_pressure(report);
+            }
+        }
+    }
+
+    /// Consume application pressure independently of raft-rs, before stepping
+    /// its ACK. The outer membership/term/epoch fence is mandatory for both
+    /// directions, in addition to the Full leader's session/request fence.
+    pub fn on_witness_pressure(&mut self, ctx: &RaftContext, message: &RaftMessage) -> bool {
+        if message.get_region_epoch() != self.region().get_region_epoch()
+            || !self
+                .region()
+                .get_peers()
+                .iter()
+                .any(|peer| peer == message.get_from_peer())
+        {
+            return false;
+        }
+        let term = message.get_message().get_term();
+        let kind = message.get_message().get_msg_type();
+        let report = message.get_witness_log_pressure();
+        let epoch = self.region().get_region_epoch().clone();
+        if !message.has_witness_log_pressure() {
+            if self.is_data_leader()
+                && message.get_from_peer().get_is_witness()
+                && term == self.term()
+                && matches!(
+                    kind,
+                    MessageType::MsgAppendResponse | MessageType::MsgHeartbeatResponse
+                )
+            {
+                if let Some(state) = self.witness_pressure.as_mut() {
+                    state.missing_report(message.get_from_peer().get_id(), term, &epoch);
+                    return state.take_flush_request(ctx.cfg.witness_pressure_sample_interval.0);
+                }
+            }
+            return false;
+        }
+        if self.is_witness()
+            && !message.get_from_peer().get_is_witness()
+            && term >= self.term()
+            && !report.get_response()
+            && matches!(kind, MessageType::MsgAppend | MessageType::MsgHeartbeat)
+        {
+            let state = self.witness_pressure.get_or_insert_with(Default::default);
+            state.receive_request(term, &epoch, report);
+            state.account_received_bytes(
+                message
+                    .get_message()
+                    .get_entries()
+                    .iter()
+                    .map(|entry| u64::from(entry.compute_size()).saturating_add(32))
+                    .sum(),
+            );
+            false
+        } else if self.is_data_leader()
+            && message.get_from_peer().get_is_witness()
+            && term == self.term()
+            && report.get_response()
+            && matches!(
+                kind,
+                MessageType::MsgAppendResponse | MessageType::MsgHeartbeatResponse
+            )
+        {
+            let Some(state) = self.witness_pressure.as_mut() else {
+                return false;
+            };
+            if !state.receive_report(
+                message.get_from_peer().get_id(),
+                term,
+                &epoch,
+                report,
+                &ctx.cfg,
+            ) {
+                state.missing_report(message.get_from_peer().get_id(), term, &epoch);
+                return state.take_flush_request(ctx.cfg.witness_pressure_sample_interval.0);
+            }
+            super::metrics::WITNESS_RETAINED_LOG_BYTES
+                .observe(report.get_retained_log_bytes() as f64);
+            state.take_flush_request(ctx.cfg.witness_pressure_sample_interval.0)
+        } else {
+            false
+        }
+    }
+
+    fn schedule_witness_pressure_sample(&mut self, ctx: &RaftContext) {
+        let state = self.witness_pressure.get_or_insert_with(Default::default);
+        let Some((sample_id, received_bytes)) =
+            state.start_sample(ctx.cfg.witness_pressure_sample_interval.0)
+        else {
+            return;
+        };
+        let region_id = self.region_id;
+        let peer_id = self.peer_id();
+        let router = ctx.global.router.clone();
+        let task = super::worker::ReadTask::WitnessResources {
+            peer_id,
+            callback: Box::new(move |usage, available| {
+                let _ = router.send_casual_msg(
+                    region_id,
+                    CasualMessage::WitnessResources {
+                        peer_id,
+                        sample_id,
+                        received_bytes,
+                        sample: super::witness_pressure::WitnessResourceSample { usage, available },
+                    },
+                );
+            }),
+        };
+        if ctx.global.read_scheduler.schedule(task).is_err() {
+            self.witness_pressure
+                .as_mut()
+                .unwrap()
+                .sample_failed_to_schedule();
+        }
+    }
+
+    /// No timeout or role change releases remote critical pressure. Only a
+    /// trusted report or removal of that exact witness peer does so.
+    pub fn witness_blocks_business(&mut self, cfg: &Config, request: &RaftCmdRequest) -> bool {
+        if !self.is_data_leader() || !super::witness_pressure::is_business_request(request) {
+            return false;
+        }
+        let peers = self.raft_group.store().region().get_peers();
+        if !peers.iter().any(|peer| peer.get_is_witness()) {
+            return false;
+        }
+        if let Some(state) = self.witness_pressure.as_mut() {
+            state.retain_peers(peers);
+            if state.blocks_business() {
+                return true;
+            }
+        }
+        // Reuse raft-rs accounting rather than introducing a parallel byte
+        // ledger. Leave its global maximum unlimited so checkpoint/control
+        // entries remain admissible after business reaches its own ceiling.
+        (self.raft_group.raft.uncommitted_size() as u64)
+            .saturating_add(u64::from(request.compute_size()))
+            .saturating_add(64)
+            > cfg.witness_uncommitted_size_limit.0
     }
 
     fn drop_append_when_encryption_paused(&mut self, m: &eraftpb::Message, paused_index: u64) {
@@ -2636,6 +2830,11 @@ impl Peer {
                 return;
             }
         }
+        if self.is_witness() {
+            if let Some(state) = self.witness_pressure.as_mut() {
+                state.record_ready(ready.number());
+            }
+        }
         ctx.raft_wb_entry_trackers.push(trackers);
 
         if let Some(ss) = ready.ss() {
@@ -2674,6 +2873,15 @@ impl Peer {
             let pre_commit_index = self.raft_group.raft.raft_log.committed;
             self.raft_group.on_persist_ready(ready_number);
             self.mut_store().on_persist_ready(ready_number);
+            if self.is_witness() {
+                if let Some(state) = self.witness_pressure.as_mut() {
+                    state.record_persisted(ready_number);
+                    // The sampling baseline includes only Append bytes that
+                    // have crossed the Ready IO boundary. A newer in-memory
+                    // Append must remain charged until its own batch persists.
+                    self.schedule_witness_pressure_sample(ctx);
+                }
+            }
             self.report_persist_log_duration(pre_persist_index, &ctx.raft_metrics);
             self.report_commit_log_duration(pre_commit_index, &ctx.raft_metrics);
         }
@@ -4250,6 +4458,7 @@ impl Peer {
             return false;
         }
 
+        self.adjust_witness_inflight(&ctx.cfg);
         ctx.raft_metrics.propose.all.inc();
 
         let req_admin_cmd_type = if !req.has_admin_request() {
@@ -5923,14 +6132,20 @@ impl Peer {
     }
 
     pub fn adjust_cfg_if_changed(&mut self, ctx: &RaftContext) {
+        self.adjust_witness_inflight(&ctx.cfg);
         let raft_max_inflight_msgs = ctx.cfg.raft_max_inflight_msgs;
         if self.is_leader() && (raft_max_inflight_msgs != self.raft_max_inflight_msgs) {
             let peers: Vec<_> = self.region().get_peers().into();
             for p in peers {
                 if p != self.peer {
-                    self.raft_group
-                        .raft
-                        .adjust_max_inflight_msgs(p.get_id(), raft_max_inflight_msgs);
+                    self.raft_group.raft.adjust_max_inflight_msgs(
+                        p.get_id(),
+                        if p.get_is_witness() {
+                            ctx.cfg.witness_max_inflight_msgs
+                        } else {
+                            raft_max_inflight_msgs
+                        },
+                    );
                 }
             }
             self.raft_max_inflight_msgs = raft_max_inflight_msgs;
