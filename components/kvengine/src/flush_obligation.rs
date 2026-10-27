@@ -78,7 +78,7 @@ impl NormalFlushObligationLedger {
         initial_flush_incomplete: bool,
         generations: impl IntoIterator<Item = (SnapVersion, Option<NormalFlushDebt>)>,
     ) {
-        let mut generations = generations
+        let mut generations: HashMap<SnapVersion, GenerationObligation> = generations
             .into_iter()
             .map(|(snap_version, debt)| {
                 (

@@ -47,7 +47,7 @@ pub(crate) struct FlushTask {
     pub(crate) normal: Option<memtable::CfTable>,
     pub(crate) initial: Option<InitialFlush>,
     pub(crate) encryption_state: EncryptionState,
-    normal_flush_obligation: Option<Arc<Mutex<Option<NormalFlushObligation>>>>,
+    pub(crate) normal_flush_obligation: Option<Arc<Mutex<Option<NormalFlushObligation>>>>,
 }
 
 impl FlushTask {
