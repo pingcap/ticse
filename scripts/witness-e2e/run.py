@@ -520,9 +520,16 @@ class Experiment:
             # W may transfer before the polling interval. Require its durable
             # structured logs below even if the temporary role is not sampled.
             def recovered():
-                w_state = self.local(witness["store_id"], region_id)
+                self.local(witness["store_id"], region_id)
                 f_state = self.local(follower["store_id"], region_id)
-                return f_state if f_state["raft_role"] == "Leader" and f_state["applied_index"] >= expected and f_state["term"] > f0["term"] else None
+                applied_index = f_state["applied_index"]
+                if (f_state["raft_role"] == "Leader"
+                        and f_state["has_data_shard"]
+                        and applied_index is not None
+                        and applied_index >= expected
+                        and f_state["term"] > f0["term"]):
+                    return f_state
+                return None
             recovered_state = self.wait(recovered, "F did not recover and automatically become leader", timeout=120)
             self.record("full-recovered", **recovered_state)
             self.recovery_logs(witness["store_id"], region_id, follower["id"], snapshot, log_cursor)

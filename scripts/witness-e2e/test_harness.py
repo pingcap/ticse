@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+# Copyright 2026 PingCAP, Inc.
+"""Offline protocol/deployment contract checks: every external side effect is mocked."""
+import argparse
+import copy
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+from urllib.error import HTTPError
+
+sys.dont_write_bytecode = True
+SOURCE = Path(__file__).resolve().parent
+
+def module(name, file):
+    spec = importlib.util.spec_from_file_location(name, SOURCE / file)
+    value = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(value)
+    return value
+
+render = module('witness_render', 'render.py')
+run = module('witness_run', 'run.py')
+SHA = 'a' * 40
+PD_SHA = 'b' * 40
+IMAGE = 'hub.pingcap.net/example/tikv:' + SHA + '-amd64'
+DIGEST = 'hub.pingcap.net/example/base@sha256:' + 'c' * 64
+
+
+def config(directory):
+    pins = directory / 'monitor-images.json'
+    pins.write_text(json.dumps({k: DIGEST for k in ['prometheus', 'grafana', 'initializer', 'reloader']}))
+    return argparse.Namespace(run_id='offline-20261027', tikv_sha=SHA, pd_sha=PD_SHA,
+        tikv_image=IMAGE, worker_image=IMAGE, pd_image='hub.pingcap.net/example/pd:' + PD_SHA,
+        tidb_image=IMAGE, client_image=DIGEST, minio_image=DIGEST, monitor_images=pins,
+        state_url='/debug/witness-e2e/regions/{region_id}', output=directory / 'run')
+
+
+def initial(directory):
+    args = config(directory)
+    with mock.patch.dict(os.environ, {'WITNESS_S3_KEY_ID': 'fixture-key-id', 'WITNESS_S3_SECRET_KEY': 'fixture-secret'}):
+        manifest, identity = render.render(args)
+    args.output.mkdir(mode=0o700)
+    (args.output / 'identity.json').write_text(json.dumps(identity))
+    (args.output / 'testbed.json').write_text(json.dumps(manifest))
+    return args.output, manifest, identity
+
+
+def state_value(witness=True, **overrides):
+    value = dict(schema_version=1, store_id=2, peer_id=22, region_id=100,
+        is_witness=witness, raft_role='Follower', peer_role='Voter', term=5, leader_id=11,
+        last_index=100, persisted_index=100, commit_index=100,
+        applied_index=None if witness else 100, control_applied_index=100 if witness else None,
+        data_persisted_log_index=80, truncated_index=80, truncated_term=3, has_data_shard=not witness,
+        initialized=True, applying_snapshot=False, pending_merge=False, pending_conf_index=0,
+        region_epoch={'version':1,'conf_ver':3}, preprocessed_region_epoch={'version':1,'conf_ver':3})
+    value.update(overrides)
+    return value
+
+
+class ManifestTests(unittest.TestCase):
+    def test_render_capabilities_volumes_monitors_cpu(self):
+        with tempfile.TemporaryDirectory() as raw:
+            directory = Path(raw); args = config(directory)
+            with mock.patch.dict(os.environ, {'WITNESS_S3_KEY_ID':'fixture-key-id','WITNESS_S3_SECRET_KEY':'fixture-secret'}):
+                manifest, identity = render.render(args)
+            items = {i['name']: i for i in manifest['items']}
+            self.assertEqual(manifest['resourcePool'], 'ksyun-benchbot')
+            self.assertEqual(identity['pool_id'], 240005)
+            self.assertEqual(manifest['reclaimPolicy']['lease'], '4h')
+            full = items['tc']['spec']; logs = items['logs']['spec']
+            self.assertEqual(logs['cluster']['name'], 'tc')
+            self.assertNotIn('pd', logs); self.assertNotIn('tidb', logs)
+            self.assertEqual(full['tikv']['replicas'], 3); self.assertEqual(logs['tikv']['replicas'], 2)
+            self.assertEqual(full['tikv']['config']['raftstore']['store-capability'], 'full')
+            self.assertEqual(logs['tikv']['config']['raftstore']['store-capability'], 'log-only')
+            self.assertEqual(full['tikv']['config']['server']['labels']['store-class'], 'full')
+            self.assertEqual(logs['tikv']['config']['server']['labels']['store-class'], 'log')
+            self.assertEqual(full['tikv']['storageClassName'], 'fast-disks')
+            self.assertEqual(logs['tikv']['storageClassName'], 'local-path')
+            for spec in [full, logs]:
+                self.assertEqual(spec['monitor']['replicas'], 0)
+                self.assertFalse(spec['monitor']['persistent'])
+                for name in ['prometheus','grafana','initializer','reloader']:
+                    monitor=spec['monitor'][name]
+                    self.assertEqual(monitor['baseImage'] + ':' + monitor['version'], DIGEST)
+                self.assertEqual(spec['tikv']['storageVolumes'][0]['mountPath'], '/var/lib/raft')
+                self.assertEqual(spec['tikv']['storageVolumes'][0]['storageClassName'], 'local-path')
+                self.assertTrue(spec['tikv']['config']['dfs']['immutable-gc'])
+                self.assertEqual(spec['tikv']['config']['dfs']['s3-bucket'], identity['dfs_bucket'])
+            def cpu(v): return float(v[:-1])/1000 if str(v).endswith('m') else float(v)
+            total=0
+            for item in manifest['items']:
+                spec=item['spec']
+                if item['type']=='TIDB_CLUSTER':
+                    total += sum(c['replicas']*cpu(c['requests']['cpu']) for name,c in spec.items() if name in ['tikv','pd','tidb'])
+                else:
+                    self.assertIn('resources',spec['container'])
+                    total += cpu(spec['container']['resources']['requests']['cpu'])
+            self.assertEqual(total, 6.5)
+            self.assertEqual(total+identity['sdk_cpu_budget'],7)
+            self.assertEqual({spec['tikv']['config']['dfs']['s3-endpoint'] for spec in [full,logs]}, {'http://minio:9000'})
+
+    def test_mutable_images_and_missing_secrets_rejected(self):
+        for image in ['hub.pingcap.net/example/image:latest','385595570414.dkr.ecr.us-west-2.amazonaws.com/x:'+SHA]:
+            with self.assertRaises(ValueError): render.image(image)
+        with tempfile.TemporaryDirectory() as raw:
+            args=config(Path(raw))
+            with mock.patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(ValueError,'WITNESS_S3'):
+                render.render(args)
+
+    def test_renderer_cli_private_artifacts(self):
+        with tempfile.TemporaryDirectory() as raw:
+            args=config(Path(raw))
+            argv=[sys.executable,str(SOURCE/'render.py')]
+            for name,value in vars(args).items():
+                argv += ['--'+name.replace('_','-'), str(value)]
+            env=dict(os.environ, WITNESS_S3_KEY_ID='fixture-key-id',WITNESS_S3_SECRET_KEY='fixture-secret',PYTHONDONTWRITEBYTECODE='1')
+            p=subprocess.run(argv,capture_output=True,text=True,env=env,check=True)
+            self.assertNotIn('fixture-secret',p.stdout+p.stderr)
+            self.assertEqual(args.output.stat().st_mode & 0o777,0o700)
+            for name in ['identity.json','testbed.json']:
+                self.assertEqual((args.output/name).stat().st_mode & 0o777,0o600)
+
+
+class RuntimeTests(unittest.TestCase):
+    def setup_exp(self,directory):
+        output,manifest,identity=initial(directory);exp=run.Experiment(output)
+        exp.state={**{k:identity[k] for k in ['run_id','tikv_sha','pd_sha']}, 'namespace':'witness-e2e-offline-20261027-tps-123-1-x',
+            'execution_id':123,'assignment_verified':True,'stores':{'2':{'status_address':'log:20180','pod':'logs-tikv-0','capability':'log-only-v1'}}}
+        exp.save('environment.json',exp.state)
+        return exp
+
+    def test_local_diagnostic_null_apply_and_identity_guard(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp=self.setup_exp(Path(raw))
+            with mock.patch.object(exp,'http',return_value=state_value()), mock.patch.object(exp,'record'):
+                self.assertIsNone(exp.local(2,100)['applied_index'])
+            for bad in [state_value(store_id=3),state_value(has_data_shard=True),state_value(schema_version=2)]:
+                with mock.patch.object(exp,'http',return_value=bad),mock.patch.object(exp,'record'),self.assertRaises(RuntimeError):
+                    exp.local(2,100)
+            rust=(SOURCE.parents[1]/'components/rfstore/src/store/msg.rs').read_text()
+            fields=set(re.findall(r'pub (\w+):',rust[rust.index('pub struct WitnessE2eRegionState'):]))
+            self.assertTrue(set(run.STATE_FIELDS).issubset(fields))
+
+    def test_create_rejects_low_capacity_without_submission(self):
+        with tempfile.TemporaryDirectory() as raw:
+            output,_,_=initial(Path(raw));exp=run.Experiment(output)
+            with mock.patch.object(exp,'rms',return_value={'total':10,'used':4}),mock.patch.object(run.subprocess,'Popen') as popen,self.assertRaisesRegex(RuntimeError,'less than 7'):
+                exp.create('https://github.com/tidbcloud/cloud-storage-engine/pull/6381')
+            popen.assert_not_called();self.assertFalse((output/'allocation.json').exists())
+
+    def test_adopt_rejects_foreign_assignment_before_kubectl(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp=self.setup_exp(Path(raw));exp.state={}
+            exp.save('allocation.json',{'run_id':exp.identity['run_id'],'execution_id':123,'manifest_sha256':hashlib.sha256((exp.directory/'testbed.json').read_bytes()).hexdigest()})
+            foreign={'name':'other-run-tps-123','status':'READY','resourcePool':{'id':240005,'name':'ksyun-benchbot'}}
+            with mock.patch.object(exp,'tcms',return_value={'data':[foreign]}),mock.patch.object(exp,'kubectl') as kube,self.assertRaisesRegex(RuntimeError,'differs'):
+                exp.adopt()
+            kube.assert_not_called()
+
+    def test_adopt_generates_scoped_credentials_and_journals_owner(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp=self.setup_exp(Path(raw));exp.state={}
+            exp.save('allocation.json',{'run_id':exp.identity['run_id'],'manifest_sha256':hashlib.sha256((exp.directory/'testbed.json').read_bytes()).hexdigest()})
+            (exp.directory/'create.log').write_text('Hey, your testbed has submitted to TCMS: https://tcms.pingcap.net/dashboard/executions/plan/123')
+            namespace='witness-e2e-offline-20261027-tps-123-1-x'
+            assigned={'name':namespace,'status':'READY','resourcePool':{'id':240005,'name':'ksyun-benchbot'}}
+            def cmd(args,**kwargs):
+                if args[:3]==['tcctl','testbed','get']:
+                    self.assertIn('-p',args);self.assertIn('123',args)
+                    self.assertEqual(kwargs['cwd'],exp.directory)
+                    exp.kubeconfig.write_text('private fixture credential')
+                    return 'scoped credentials generated'
+                if args[0]=='kubectl':
+                    return json.dumps({'current-context':'fixture','contexts':[{'name':'fixture','context':{'namespace':namespace}}]})
+                raise AssertionError('unexpected command')
+            def kube(args,**kwargs):
+                if args[:2]==['create','-f']:
+                    return ''
+                if args[:2]==['get','configmap']:
+                    return json.dumps({'metadata':{'uid':'owner-uid'},'data':{k:exp.state[k] for k in run.IDENTITY_FIELDS}})
+                raise AssertionError('unexpected kubectl operation')
+            with mock.patch.object(exp,'tcms',return_value={'data':[assigned]}),mock.patch.object(exp,'rms',return_value={'name':namespace,'resourcepool':'ksyun-benchbot'}),mock.patch.object(exp,'kubectl',side_effect=kube),mock.patch.object(run,'command',side_effect=cmd):
+                exp.adopt()
+            journal=json.loads((exp.directory/'allocation.json').read_text())
+            self.assertEqual(journal['execution_id'],123)
+            self.assertEqual(journal['phase'],'owned')
+            self.assertEqual(exp.state['owner_uid'],'owner-uid')
+            self.assertEqual(exp.kubeconfig.stat().st_mode & 0o777,0o600)
+
+    def test_adopt_propagates_unauthorized_instead_of_empty_inventory(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp=self.setup_exp(Path(raw));exp.state={}
+            exp.save('allocation.json',{'run_id':exp.identity['run_id'],'execution_id':123,'manifest_sha256':hashlib.sha256((exp.directory/'testbed.json').read_bytes()).hexdigest()})
+            with mock.patch.object(exp,'tcms',side_effect=HTTPError('tcms',401,'Unauthorized',None,None)),mock.patch.object(run,'command') as cmd,self.assertRaises(HTTPError):
+                exp.adopt()
+            cmd.assert_not_called()
+
+    def test_adopt_fails_closed_on_ambiguous_execution(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp=self.setup_exp(Path(raw));exp.state={}
+            exp.save('allocation.json',{'run_id':exp.identity['run_id'],'manifest_sha256':hashlib.sha256((exp.directory/'testbed.json').read_bytes()).hexdigest()})
+            (exp.directory/'create.log').write_text('no execution URL returned')
+            with self.assertRaisesRegex(RuntimeError,'exactly one'):exp.adopt()
+
+    def test_cleanup_checks_assignment_and_waits_for_absence(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp=self.setup_exp(Path(raw))
+            good={'name':exp.state['namespace'],'resourcePool':{'id':240005,'name':'ksyun-benchbot'}}
+            def rms(method,path):
+                if method=='DELETE':return {}
+                raise HTTPError(path,404,'Not Found',None,None)
+            with mock.patch.object(exp,'tcms',return_value={'data':[good]}),mock.patch.object(exp,'rms',side_effect=rms) as api,mock.patch.object(exp,'record') as record:
+                exp.cleanup()
+            self.assertEqual(api.call_args_list[0].args[0], 'DELETE')
+            self.assertIn(exp.state['namespace'],api.call_args_list[0].args[1])
+            record.assert_called_once_with('testbed-deleted')
+
+    def test_cleanup_refuses_foreign_pool_and_http_errors(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp=self.setup_exp(Path(raw))
+            bad={'name':exp.state['namespace'],'resourcePool':{'id':999,'name':'other'}}
+            with mock.patch.object(exp,'tcms',return_value={'data':[bad]}),mock.patch.object(exp,'rms') as api,self.assertRaisesRegex(RuntimeError,'pool mismatch'):
+                exp.cleanup()
+            api.assert_not_called()
+            good={'name':exp.state['namespace'],'resourcePool':{'id':240005,'name':'ksyun-benchbot'}}
+            with mock.patch.object(exp,'tcms',return_value={'data':[good]}),mock.patch.object(exp,'rms',side_effect=HTTPError('rms',401,'Unauthorized',None,None)),mock.patch.object(exp,'record') as record,self.assertRaises(HTTPError):
+                exp.cleanup()
+            record.assert_not_called()
+
+    def test_cleanup_rejects_replaced_owner_uid_before_delete(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp=self.setup_exp(Path(raw));exp.state['owner_uid']='original'
+            assigned={'name':exp.state['namespace'],'resourcePool':{'id':240005,'name':'ksyun-benchbot'}}
+            marker={'metadata':{'uid':'replacement'},'data':{k:exp.state[k] for k in run.IDENTITY_FIELDS}}
+            with mock.patch.object(exp,'tcms',return_value={'data':[assigned]}),mock.patch.object(exp,'rms',return_value={'name':exp.state['namespace'],'resourcepool':'ksyun-benchbot'}) as api,mock.patch.object(exp,'kubectl',return_value=json.dumps(marker)),self.assertRaisesRegex(RuntimeError,'UID mismatch'):
+                exp.cleanup()
+            self.assertTrue(all(call.args[0]!='DELETE' for call in api.call_args_list))
+
+    def test_full_snapshot_missing_data_is_not_ready_not_typeerror(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp=self.setup_exp(Path(raw))
+            exp.state['stores'].update({'1':{'pod':'tc-tikv-0'},'3':{'pod':'tc-tikv-1'}})
+            exp.state['pd_pods']=['tc-pd-0']
+            region={'leader':{'id':11,'store_id':1},'peers':[{'id':11,'store_id':1},{'id':22,'store_id':2,'is_witness':True},{'id':33,'store_id':3}]}
+            f_calls=[]
+            def local(store_id,region_id):
+                if store_id==2:return state_value(truncated_index=10)
+                if store_id==1:return state_value(False,store_id=1,peer_id=11)
+                f_calls.append(None)
+                if len(f_calls)<=2:return state_value(False,store_id=3,peer_id=33,last_index=50,applied_index=50,truncated_index=10,data_persisted_log_index=40)
+                if len(f_calls)==3:return state_value(False,store_id=3,peer_id=33,raft_role='Leader',term=6,applied_index=None,has_data_shard=False)
+                if len(f_calls)==4:return state_value(False,store_id=3,peer_id=33,raft_role='Leader',term=6,applied_index=99)
+                if len(f_calls)==5:return state_value(False,store_id=3,peer_id=33,raft_role='Leader',term=5)
+                return state_value(False,store_id=3,peer_id=33,raft_role='Leader',term=6)
+            def wait(callback,message,timeout=120):
+                for _ in range(4):
+                    result=callback()
+                    if result:return result
+                raise AssertionError(message)
+            checksum=[{'n':4,'checksum':'1000'}]
+            with mock.patch.object(exp,'table_regions',return_value=[100]), mock.patch.object(exp,'region',return_value=region), mock.patch.object(exp,'compatible',return_value=True), mock.patch.object(exp,'local',side_effect=local), mock.patch.object(exp,'wait',side_effect=wait), mock.patch.object(exp,'log_cursor',return_value={}), mock.patch.object(exp,'isolate',side_effect=['f-policy','l-policy']), mock.patch.object(exp,'unisolate'), mock.patch.object(exp,'suspend'), mock.patch.object(exp,'restore_faults'), mock.patch.object(exp,'sql',side_effect=[[],checksum,checksum,[]]), mock.patch.object(exp,'record'), mock.patch.object(exp,'recovery_logs'):
+                exp.recovery(snapshot=False,pd_down=False)
+            self.assertGreaterEqual(len(f_calls),6)
+
+
+if __name__=='__main__':
+    unittest.main(verbosity=2)
