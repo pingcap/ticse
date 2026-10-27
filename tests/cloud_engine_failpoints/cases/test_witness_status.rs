@@ -1,7 +1,10 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use futures::executor::block_on;
 use hyper::{Body, Client, Request, StatusCode};
@@ -151,33 +154,61 @@ fn test_ingest_http_excludes_log_store_from_data_space_admission() {
         change.set_shard_id(fixture.region.get_id());
         change.set_shard_ver(fixture.region.get_region_epoch().get_version());
         change.mut_ingest_files().set_max_ts(1);
-        let request = Request::post(format!(
-            "http://{}/ingest_files?cluster_id={}",
-            fixture.cluster.status_addr(fixture.leader_node),
-            fixture.pd.get_cluster_id().unwrap(),
-        ))
-        .body(Body::from(change.write_to_bytes().unwrap()))
-        .unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let response = runtime.block_on(Client::new().request(request)).unwrap();
-        if full_follower {
-            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let request = Request::post(format!(
+                "http://{}/ingest_files?cluster_id={}",
+                fixture.cluster.status_addr(fixture.leader_node),
+                fixture.pd.get_cluster_id().unwrap(),
+            ))
+            .body(Body::from(change.write_to_bytes().unwrap()))
+            .unwrap();
+            let response = runtime.block_on(Client::new().request(request)).unwrap();
+            let status = response.status();
             let body = runtime
                 .block_on(hyper::body::to_bytes(response.into_body()))
                 .unwrap();
             let mut error = kvproto::errorpb::Error::default();
-            error.merge_from_bytes(&body).unwrap();
-            assert!(error.has_not_leader(), "{:?}", error);
+            if status != StatusCode::OK {
+                error
+                    .merge_from_bytes(&body)
+                    .unwrap_or_else(|decode_error| {
+                        panic!(
+                            "ingest HTTP {} returned invalid error body {:?}: {:?}",
+                            status, body, decode_error
+                        )
+                    });
+            }
+            if full_follower {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{:?}", error);
+                assert!(error.has_not_leader(), "{:?}", error);
+                assert!(
+                    error.get_message().contains("stats not ready"),
+                    "{:?}",
+                    error
+                );
+                break;
+            }
+            if status == StatusCode::OK {
+                break;
+            }
             assert!(
-                error.get_message().contains("stats not ready"),
-                "{:?}",
+                error.has_server_is_busy()
+                    && error.get_server_is_busy().get_reason() == "witness retained-log pressure",
+                "unexpected ingest HTTP {} error {:?}",
+                status,
                 error
             );
-        } else {
-            assert_eq!(response.status(), StatusCode::OK);
+            assert!(
+                Instant::now() < deadline,
+                "ingest pressure did not clear: {:?}",
+                error
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
         drop(guard);
         fixture.cluster.stop();

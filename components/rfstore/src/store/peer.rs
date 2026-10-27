@@ -1719,6 +1719,10 @@ impl Peer {
                     .map(|entry| u64::from(entry.compute_size()).saturating_add(32))
                     .sum(),
             );
+            // An idle Region has no persist callback to renew an expired or
+            // failed sample. Valid leader probes also drive the rate-limited
+            // sampler, retaining the durable-only Append accounting baseline.
+            self.schedule_witness_pressure_sample(ctx);
             false
         } else if self.is_data_leader()
             && message.get_from_peer().get_is_witness()
@@ -1732,15 +1736,21 @@ impl Peer {
             let Some(state) = self.witness_pressure.as_mut() else {
                 return false;
             };
-            if !state.receive_report(
+            match state.receive_report(
                 message.get_from_peer().get_id(),
                 term,
                 &epoch,
                 report,
                 &ctx.cfg,
             ) {
-                state.missing_report(message.get_from_peer().get_id(), term, &epoch);
-                return state.take_flush_request(ctx.cfg.witness_pressure_sample_interval.0);
+                super::witness_pressure::ReportStatus::Accepted => {}
+                // Append and Heartbeat acknowledgements can echo the same
+                // nonce. Consumed evidence is neither fresh nor missing.
+                super::witness_pressure::ReportStatus::Obsolete => return false,
+                super::witness_pressure::ReportStatus::Invalid => {
+                    state.missing_report(message.get_from_peer().get_id(), term, &epoch);
+                    return state.take_flush_request(ctx.cfg.witness_pressure_sample_interval.0);
+                }
             }
             super::metrics::WITNESS_RETAINED_LOG_BYTES
                 .observe(report.get_retained_log_bytes() as f64);

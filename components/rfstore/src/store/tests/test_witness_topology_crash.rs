@@ -83,7 +83,9 @@ fn preprocess_split(
             let Some(local) = load_last_peer_state(&engines.raft, peer_id) else {
                 return false;
             };
-            metadata.ver == change.shard_ver + 1
+            metadata.id == change.shard_id
+                && local.get_region().get_id() == change.shard_id
+                && metadata.ver == change.shard_ver + 1
                 && metadata.seq >= entry.index
                 && metadata.data_sequence >= entry.index
                 && metadata.range.outer_start.as_ref()
@@ -722,7 +724,13 @@ fn test_witness_merge_restore_recovers_control_and_source_lifecycle_after_crash(
                 }
                 context.exec_log_index = action_index;
                 context.exec_log_term = entry.term;
-                applier.handle_log_only_normal_entry(&mut context, &entry);
+                let result = applier.handle_log_only_normal_entry(&mut context, &entry);
+                if operation == "restore" && persisted {
+                    assert!(
+                        matches!(result, ApplyResult::None),
+                        "durable restore replay must not repeat a topology result"
+                    );
+                }
             }
             assert_eq!(
                 applier.region.get_region_epoch().get_version(),
@@ -751,6 +759,58 @@ fn test_witness_merge_restore_recovers_control_and_source_lifecycle_after_crash(
                     load_last_peer_state(&raft, 1).unwrap().get_state(),
                     PeerState::Tombstone
                 );
+            }
+            if operation == "restore" && persisted {
+                // This is the stale-epoch replay accepted by the helper above.
+                // Startup has already installed exactly the restored Region in
+                // the Peer FSM and RegionMap; the replay only acknowledges its
+                // missing control cursor and never repeats restore side effects.
+                let local = load_last_peer_state(&raft, subject).unwrap();
+                assert_eq!(fsm.peer.region(), local.get_region());
+                assert_eq!(&applier.region, local.get_region());
+                let meta = load_engine_meta(&raft, 1, subject).unwrap();
+                assert_eq!(meta.id, subject);
+                assert_eq!(meta.ver, 2);
+                assert!(meta.seq >= action_index && meta.data_sequence >= action_index);
+                let mut raft_context =
+                    crate::store::tests::new_test_raft_ctx(engines.clone(), None);
+                raft_context
+                    .store_meta
+                    .lock()
+                    .unwrap()
+                    .region_map
+                    .put(local.get_region().clone());
+                let applied = crate::store::MsgApplyResult {
+                    peer_id: fsm.peer.peer_id(),
+                    results: Default::default(),
+                    apply_state: applier.get_apply_state(),
+                    metrics: Default::default(),
+                    bucket_stat: None,
+                    encryption_paused_index: None,
+                };
+                fsm.peer.post_apply(&mut raft_context, &applied);
+                raft.write(std::mem::take(&mut raft_context.raft_wb))
+                    .unwrap();
+                assert_eq!(fsm.peer.get_store().applied_index(), action_index);
+                assert_eq!(
+                    raft_context
+                        .store_meta
+                        .lock()
+                        .unwrap()
+                        .region_map
+                        .get(subject),
+                    Some(fsm.peer.region())
+                );
+                assert_eq!(
+                    load_witness_apply_state(&raft, subject)
+                        .unwrap()
+                        .unwrap()
+                        .applied_index,
+                    action_index
+                );
+                let reopened = control_fsm(&engines, subject);
+                assert_eq!(reopened.peer.region(), local.get_region());
+                assert_eq!(reopened.peer.get_store().applied_index(), action_index);
             }
             assert!(engine.engine.get_shard(1).is_none());
             assert!(engine.engine.get_shard(2).is_none());
