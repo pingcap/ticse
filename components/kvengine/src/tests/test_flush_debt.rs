@@ -1,15 +1,21 @@
 // Copyright 2026 PingCAP, Inc.
 
+use std::sync::Arc;
+
 use protobuf::Message;
 use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
 
 use super::*;
 use crate::{
     EncryptionState, GLOBAL_SHARD_END_KEY, IdVer, MANUAL_MAJOR_COMPACTION, ShardRange, TERM_KEY,
+    UserMeta,
     flush::FlushTask,
     table::{
-        InnerKey, TxnCtx, TxnFile, TxnFileId,
+        InnerKey, OP_PUT, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunk, TxnChunkBuilder, TxnCtx,
+        TxnFile, TxnFileId,
+        file::InMemFile,
         memtable::{MemTableImplementation, WriteBatch},
+        sstable::BlockCache,
     },
 };
 

@@ -71,7 +71,7 @@ impl NormalFlushDebt {
         let mut key_bytes = memtable.skip_list_size() as u64;
         for cf in 0..NUM_CFS {
             for file in memtable.get_cf(cf).txn_files() {
-                let summary = file.flush_summary()?.ok_or_else(|| {
+                let summary = file.flush_summary()?.ok_or_else(|| -> Error {
                     box_err!("normal flush debt needs txn-file row/key summaries")
                 })?;
                 entries = entries.checked_add(summary.rows()).ok_or_else(overflow)?;

@@ -144,6 +144,30 @@ impl File for ControlledFile {
         buf.copy_from_slice(&self.read(offset, buf.len())?);
         Ok(())
     }
+
+    fn mmap(&self) -> Result<crate::table::file::MmapData> {
+        self.inner.mmap()
+    }
+
+    fn mmap2(&self) -> Result<Bytes> {
+        self.inner.mmap2()
+    }
+
+    async fn mmap_range(
+        &self,
+        offset: u64,
+        length: usize,
+    ) -> Result<(Bytes, crate::table::file::FileMmapGuard)> {
+        self.inner.mmap_range(offset, length).await
+    }
+
+    fn storage_class(&self) -> schema::schema::StorageClass {
+        self.inner.storage_class()
+    }
+
+    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
+    }
 }
 
 #[test]
