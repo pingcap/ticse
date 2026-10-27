@@ -35,6 +35,16 @@ PVC/PV/StorageClass 和 data/Raft 不同 device；任一字段被静默丢弃都
 所以真实提交前还需要资源池提供方给出权威的小规格 W 与 Full label 映射，不能猜值。
 现有 `legacy` 3F2W 功能形状仍独立保留。
 
+截至 2026-10-16，test-infra 仓库固化的逐机成本基线中，`ksyun-benchbot`
+列出的 11 台机器全部是同一金山云机型：72 逻辑 CPU、60 可调度 CPU、
+3366 CNY/月。2026-10-27 的 RMS 实时总量为 540 CPU，等于 9 台上述
+60-core 节点当前可用容量。现有证据没有更小 W 机型或可区分大小机的 label，
+因此不能为本池编造 selector，也不能把 0.5 CPU/2GiB 的 W Pod request 当成
+更便宜的物理节点。若高优先级队列清空但池配置不变，可先不带 selector 完成
+2:2:1/2:2:2 的功能和资源开销对照；报告必须把物理异构标为
+`not-demonstrated`、货币成本标为 `unmeasured`。只有资源池新增小规格节点并提供
+权威 label/SKU/价格后，才能运行 selector 版本并形成物理节点降本结论。
+
 ## 请求规格与调度器口径
 
 下面是当前 renderer 的开发对照请求，不是测得的硬件容量、IOPS 或报价：
@@ -132,3 +142,4 @@ included/excluded 类目；每条 SKU 行项目必须满足数量乘单价等于
 - [RMS TiDBCluster builder](https://github.com/pingcap/test-infra/blob/main/sdk/resource/impl/k8s/tidbcluster_client.go)：raw unstructured spec 合并、独立卷合并和组件移除；实际部署仍须验证最终 operator/affinity/nodeSelector/volume 结果。
 - [TCMS simulator](https://github.com/pingcap/test-infra/blob/main/services/simulator/resource/testbed.go)：每容器 CPU ceil、synthetic monitor/SDK 与 fast-disk 单位；不提供实际 IOPS/KSyun SKU。
 - [RMS statistics](https://github.com/pingcap/test-infra/blob/main/services/rms/service/resource/statistics.go) 与 [TPS priority](https://github.com/pingcap/test-infra/blob/main/services/tps/pkg/schedulers/priority.go)：live occupation 扣减、同池高优先级阻塞。
+- [ksyun-benchbot 逐机成本基线](https://github.com/pingcap/test-infra/blob/a4f61b33ef17aa7b336fb9c1d5862ee92ec5b6f9/docs/ksyun-baremetal-decommission/evidence/2026-10-16-ksyun-azure-hourly/node-cost-baseline.json)：当前池内节点机型、可调度 CPU 和月租证据；它是 2026-10-16 快照，运行时仍须重新核对实际 node label/capacity。

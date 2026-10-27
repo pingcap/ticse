@@ -204,6 +204,13 @@ then verifies the scheduled node labels, actual host separation,
 PVC/PV/StorageClass and distinct data/Raft devices. The live pool API does not
 advertise which instance-size labels are available, so do not invent selector
 values: obtain the pool's authoritative label/SKU mapping before allocation.
+The test-infra repository's 2026-10-16 node-cost baseline lists all eleven
+`ksyun-benchbot` nodes as the same KSYun model (72 logical / 60 allocatable CPU,
+CNY 3366 per month). With that pool configuration, run without selectors only
+to measure functional and resource-request differences: physical heterogeneity
+must remain `not-demonstrated` and monetary savings `unmeasured`. A selector run
+requires the pool owner to add or identify a smaller node class and provide its
+authoritative label and price.
 
 After the draft PR contains this harness and all required protocol changes:
 
