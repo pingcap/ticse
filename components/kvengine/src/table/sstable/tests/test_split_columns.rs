@@ -27,16 +27,16 @@ use super::{
     cache_item::DataBlockHandle,
     split_columns_block_builder::SplitColumnsBlockBuilder,
     split_columns_block_codec::{
-        BLOB_REF_WIRE_LEN, COLUMN_HAS_AUX, COLUMN_INLINE_VALUE, COLUMN_RANK_ENTRY_LEN,
-        COLUMN_VALUE_SHIFT, HEADER_BLOB_REFS_OFFSET, HEADER_COLUMN_AREA_OFFSET,
-        HEADER_COLUMN_DIRECTORY_OFFSET, HEADER_FLAGS_OFFSET, HEADER_KEY_END_WIDTH_OFFSET,
-        HEADER_MAGIC_OFFSET, HEADER_RAW_VALUE_OFFSET_WIDTH_OFFSET, HEADER_RAW_VALUES_OFFSET,
-        HEADER_ROW_AREA_OFFSET, HEADER_TABLE_DIRECTORY_OFFSET, HEADER_USER_META_MODE_OFFSET,
-        HEADER_USER_METAS_OFFSET, HEADER_VERSION_WIDTH_OFFSET, RANK_CHECKPOINT_STRIDE,
-        ROW_RANK_ENTRY_LEN, RecordKind, RowV2ColumnValueEncoding, SPLIT_COLUMNS_BLOCK_MAGIC,
-        SplitColumnsBlockView, TABLE_COLUMN_AREA_START_OFFSET, TABLE_COLUMN_COUNT_OFFSET,
-        TABLE_COLUMN_DIRECTORY_END_OFFSET, TABLE_COLUMN_DIRECTORY_START_OFFSET, TABLE_ENTRY_LEN,
-        TABLE_RESERVED_OFFSET, USER_META_FIXED, USER_META_OFFSETS16,
+        BLOB_REF_WIRE_LEN, BlockMode, COLUMN_HAS_AUX, COLUMN_INLINE_VALUE, COLUMN_RANK_ENTRY_LEN,
+        COLUMN_VALUE_SHIFT, HEADER_BLOB_REFS_OFFSET, HEADER_BLOCK_MODE_OFFSET, HEADER_FLAGS_OFFSET,
+        HEADER_KEY_END_WIDTH_OFFSET, HEADER_KEY_SUFFIXES_OFFSET, HEADER_MAGIC_OFFSET,
+        HEADER_MODE_PARAMETER_OFFSET, HEADER_MODE_SECTION_1_OFFSET, HEADER_MODE_SECTION_2_OFFSET,
+        HEADER_RAW_VALUE_OFFSET_WIDTH_OFFSET, HEADER_RAW_VALUES_OFFSET, HEADER_ROW_AREA_OFFSET,
+        HEADER_USER_META_MODE_OFFSET, HEADER_USER_METAS_OFFSET, HEADER_VERSION_WIDTH_OFFSET,
+        HYBRID_EXTERNAL_BASE_TOKEN, HYBRID_EXTERNAL_ESCAPE_TOKEN, HYBRID_REFERENCED_FLAG,
+        RANK_CHECKPOINT_STRIDE, ROW_RANK_ENTRY_LEN, RecordKind, RowV2ColumnValueEncoding,
+        RowV2MaterializationBuffer, SPLIT_COLUMNS_BLOCK_MAGIC, SplitColumnsBlockView,
+        USER_META_FIXED, USER_META_OFFSETS16,
     },
 };
 use crate::table::{
@@ -81,8 +81,39 @@ fn encode_row_v1_value(column_id: i64, value: &[u8]) -> Vec<u8> {
 
 fn build_block(rows: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     let mut builder = SplitColumnsBlockBuilder::new();
+    builder.enable_referenced_layout_for_test();
     for (key, value) in rows {
         builder.add_entry(key, Value::decode(value), None);
+    }
+    let mut block = Vec::new();
+    builder.finish_into(&mut block).unwrap();
+    block
+}
+
+fn build_block_with_default_layouts(rows: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let mut builder = SplitColumnsBlockBuilder::new();
+    for (key, value) in rows {
+        builder.add_entry(key, Value::decode(value), None);
+    }
+    let mut block = Vec::new();
+    builder.finish_into(&mut block).unwrap();
+    block
+}
+
+fn build_block_with_implicit_columns(rows: &[(Vec<u8>, Vec<u8>)], column_ids: &[u32]) -> Vec<u8> {
+    let mut builder = SplitColumnsBlockBuilder::new();
+    if !column_ids.is_empty() {
+        builder.force_implicit_columns_for_test(column_ids);
+    }
+    for (key, value) in rows {
+        builder.add_entry(key, Value::decode(value), None);
+    }
+    if column_ids.is_empty() {
+        builder.force_rows_only_for_test().unwrap();
+    } else {
+        builder
+            .prepare_finish(NO_COMPRESSION, 0, usize::MAX)
+            .unwrap();
     }
     let mut block = Vec::new();
     builder.finish_into(&mut block).unwrap();
@@ -171,6 +202,26 @@ fn build_split_sst(file_id: u64, rows: &[(Vec<u8>, Vec<u8>)]) -> SsTable {
     .unwrap()
 }
 
+fn build_sst_with_references(file_id: u64, rows: &[(Vec<u8>, Vec<u8>)]) -> SsTable {
+    let mut builder = BuilderImpl::<SplitColumnsBlockBuilder>::new_with_block_builder(
+        file_id,
+        64 * 1024,
+        NO_COMPRESSION,
+        0,
+        ChecksumType::Crc32c,
+        None,
+    );
+    builder.enable_referenced_layout_for_test();
+    for (key, value) in rows {
+        builder
+            .add_split_columns(InnerKey::from_inner_buf(key), &Value::decode(value), None)
+            .unwrap();
+    }
+    let mut bytes = Vec::with_capacity(builder.estimated_size());
+    builder.finish(0, &mut bytes).unwrap();
+    open_in_memory_sst(file_id, bytes)
+}
+
 fn build_sst<ConcreteBlockBuilder: BlockBuilder>(
     file_id: u64,
     rows: &[(Vec<u8>, Vec<u8>)],
@@ -246,7 +297,7 @@ fn rows_with_constant_column(count: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
     (0..count)
         .map(|index| {
             (
-                format!("k-{index:04}").into_bytes(),
+                encode_row_key(77, index as i64 + 1),
                 encoded_value(
                     0,
                     &[],
@@ -261,19 +312,152 @@ fn rows_with_constant_column(count: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         .collect()
 }
 
+fn mixed_column_value(row: usize, column_id: i64, length: usize) -> Vec<u8> {
+    let mut state = ((row as u64) << 32) | column_id as u64;
+    let mut bytes = Vec::with_capacity(length + 7);
+    while bytes.len() < length {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = state;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        bytes.extend_from_slice(&(value ^ (value >> 31)).to_le_bytes());
+    }
+    bytes.truncate(length);
+    bytes
+}
+
+fn rows_with_repeated_and_random_columns(count: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+    (0..count)
+        .map(|row| {
+            let mut columns = Vec::with_capacity(13);
+            if row % 11 != 0 {
+                let value = (row % 13 != 0).then(|| vec![b'R'; 96]);
+                columns.push(Column::new(1, ScalarValue::Bytes(value)));
+            }
+            columns.push(Column::new(2, ScalarValue::Bytes(Some(b"yes".to_vec()))));
+            columns.push(Column::new(
+                3,
+                ScalarValue::Bytes(Some(mixed_column_value(row, 3, 48))),
+            ));
+
+            let mut sparse_ids = (0..10)
+                .map(|slot| 100 + ((row * 17 + slot * 97) % 1000) as i64)
+                .collect::<Vec<_>>();
+            sparse_ids.sort_unstable();
+            for id in sparse_ids {
+                columns.push(Column::new(
+                    id,
+                    ScalarValue::Bytes(Some(mixed_column_value(row, id, 8))),
+                ));
+            }
+
+            let value = encode_row(columns);
+            (
+                encode_row_key(310, row as i64 + 1),
+                encoded_value(0, &[], row as u64 + 1, &value),
+            )
+        })
+        .collect()
+}
+
+fn rows_crossing_hybrid_ordinal_boundary(count: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+    (0..count)
+        .map(|row| {
+            let mut columns = Vec::with_capacity(3);
+            if row != 63 {
+                let repeated = (row != 64).then(|| {
+                    let variant = mixed_column_value(row, 1, 8)[0] % 16;
+                    vec![b'a' + variant; 96]
+                });
+                columns.push(Column::new(1, ScalarValue::Bytes(repeated)));
+            }
+            columns.push(Column::new(
+                2,
+                ScalarValue::Bytes(Some(mixed_column_value(row, 2, 48))),
+            ));
+            let sparse_id = 100 + ((row * 97) % 1000) as i64;
+            columns.push(Column::new(
+                sparse_id,
+                ScalarValue::Bytes(Some(mixed_column_value(row, sparse_id, 8))),
+            ));
+            let value = encode_row(columns);
+            (
+                encode_row_key(311, row as i64 + 1),
+                encoded_value(0, &[], row as u64 + 1, &value),
+            )
+        })
+        .collect()
+}
+
+fn rows_with_implicit_and_inline_columns() -> Vec<(Vec<u8>, Vec<u8>)> {
+    (0..130usize)
+        .map(|row| {
+            let mut columns = Vec::with_capacity(3);
+            match row % 5 {
+                0 | 3 => columns.push(Column::new(
+                    2,
+                    ScalarValue::Bytes(Some(vec![b'r', row as u8])),
+                )),
+                1 => columns.push(Column::new(2, ScalarValue::Bytes(None))),
+                _ => {}
+            }
+            match row {
+                63 | 127 => {}
+                64 | 128 => columns.push(Column::new(5, ScalarValue::Bytes(None))),
+                _ => columns.push(Column::new(
+                    5,
+                    ScalarValue::Bytes(Some(mixed_column_value(row, 5, 17 + row % 7))),
+                )),
+            }
+            match row % 3 {
+                0 => columns.push(Column::new(
+                    1000,
+                    ScalarValue::Bytes(Some(vec![row as u8; 7])),
+                )),
+                1 => columns.push(Column::new(1000, ScalarValue::Bytes(None))),
+                _ => {}
+            }
+            let value = encode_row(columns);
+            (
+                encode_row_key(313, row as i64 + 1),
+                encoded_value(
+                    0,
+                    if row.is_multiple_of(2) { b"m" } else { b"" },
+                    row as u64 + 1,
+                    &value,
+                ),
+            )
+        })
+        .collect()
+}
+
+fn hybrid_layout(block: &[u8]) -> (usize, usize) {
+    assert_eq!(block[HEADER_BLOCK_MODE_OFFSET], BlockMode::Hybrid as u8);
+    let parameter = LittleEndian::read_u32(&block[HEADER_MODE_PARAMETER_OFFSET..]);
+    (
+        ((parameter & !HYBRID_REFERENCED_FLAG) >> 8) as usize,
+        (parameter & 0xff) as usize,
+    )
+}
+
+fn assert_column_only_hybrid(block: &[u8]) {
+    let (column_count, row_end_width) = hybrid_layout(block);
+    assert!(column_count > 0);
+    assert_eq!(row_end_width, 0);
+}
+
+fn assert_row_only_hybrid(block: &[u8], expected_row_end_width: usize) {
+    let (column_count, row_end_width) = hybrid_layout(block);
+    assert_eq!(column_count, 0);
+    assert_eq!(row_end_width, expected_row_end_width);
+}
+
 fn column_value_encodings(block: &[u8]) -> Vec<RowV2ColumnValueEncoding> {
-    let table_directory = LittleEndian::read_u32(&block[HEADER_TABLE_DIRECTORY_OFFSET..]) as usize;
-    let column_directory =
-        LittleEndian::read_u32(&block[HEADER_COLUMN_DIRECTORY_OFFSET..]) as usize;
-    let column_count =
-        LittleEndian::read_u16(&block[table_directory + TABLE_COLUMN_COUNT_OFFSET..]) as usize;
-    let directory_start =
-        LittleEndian::read_u32(&block[table_directory + TABLE_COLUMN_DIRECTORY_START_OFFSET..])
-            as usize;
-    let directory_end =
-        LittleEndian::read_u32(&block[table_directory + TABLE_COLUMN_DIRECTORY_END_OFFSET..])
-            as usize;
-    let directory = &block[column_directory + directory_start..column_directory + directory_end];
+    assert_column_only_hybrid(block);
+    let column_directory = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_1_OFFSET..]) as usize;
+    let column_area = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_2_OFFSET..]) as usize;
+    let (column_count, _) = hybrid_layout(block);
+    let directory = &block[column_directory..column_area];
     let mut cursor = 0usize;
     let mut encodings = Vec::with_capacity(column_count);
     for _ in 0..column_count {
@@ -334,19 +518,9 @@ fn first_column_value_stream(
     );
     assert_eq!(column_value_encodings(block), vec![expected_encoding]);
 
-    let table_directory = LittleEndian::read_u32(&block[HEADER_TABLE_DIRECTORY_OFFSET..]) as usize;
-    let column_directory =
-        LittleEndian::read_u32(&block[HEADER_COLUMN_DIRECTORY_OFFSET..]) as usize;
-    let column_area = LittleEndian::read_u32(&block[HEADER_COLUMN_AREA_OFFSET..]) as usize;
-    let directory_start =
-        LittleEndian::read_u32(&block[table_directory + TABLE_COLUMN_DIRECTORY_START_OFFSET..])
-            as usize;
-    let directory_end =
-        LittleEndian::read_u32(&block[table_directory + TABLE_COLUMN_DIRECTORY_END_OFFSET..])
-            as usize;
-    let area_start =
-        LittleEndian::read_u32(&block[table_directory + TABLE_COLUMN_AREA_START_OFFSET..]) as usize;
-    let directory = &block[column_directory + directory_start..column_directory + directory_end];
+    let column_directory = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_1_OFFSET..]) as usize;
+    let column_area = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_2_OFFSET..]) as usize;
+    let directory = &block[column_directory..column_area];
     let mut cursor = 0;
     assert_eq!(read_var_u32(directory, &mut cursor), 1);
     let tag = directory[cursor];
@@ -363,7 +537,7 @@ fn first_column_value_stream(
         _ => panic!("expected an offset encoding"),
     };
     assert!(value_stream_len >= value_count * width);
-    (column_area + area_start, value_count, width)
+    (column_area, value_count, width)
 }
 
 struct FirstColumnBitmapLayout {
@@ -385,19 +559,9 @@ fn first_column_bitmap_layout(
         column_value_encodings(block),
         vec![RowV2ColumnValueEncoding::FixedWidth]
     );
-    let table_directory = LittleEndian::read_u32(&block[HEADER_TABLE_DIRECTORY_OFFSET..]) as usize;
-    let column_directory =
-        LittleEndian::read_u32(&block[HEADER_COLUMN_DIRECTORY_OFFSET..]) as usize;
-    let column_area = LittleEndian::read_u32(&block[HEADER_COLUMN_AREA_OFFSET..]) as usize;
-    let directory_start =
-        LittleEndian::read_u32(&block[table_directory + TABLE_COLUMN_DIRECTORY_START_OFFSET..])
-            as usize;
-    let directory_end =
-        LittleEndian::read_u32(&block[table_directory + TABLE_COLUMN_DIRECTORY_END_OFFSET..])
-            as usize;
-    let area_start =
-        LittleEndian::read_u32(&block[table_directory + TABLE_COLUMN_AREA_START_OFFSET..]) as usize;
-    let directory = &block[column_directory + directory_start..column_directory + directory_end];
+    let column_directory = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_1_OFFSET..]) as usize;
+    let column_area = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_2_OFFSET..]) as usize;
+    let directory = &block[column_directory..column_area];
     let mut cursor = 0;
     assert_eq!(read_var_u32(directory, &mut cursor), 1);
     let tag = directory[cursor];
@@ -415,7 +579,7 @@ fn first_column_bitmap_layout(
     let _value_len = read_var_u32(directory, &mut cursor);
     assert_eq!(cursor, directory.len());
     assert!(state_len.is_multiple_of(2));
-    let state_start = column_area + area_start;
+    let state_start = column_area;
     FirstColumnBitmapLayout {
         state_start,
         bitmap_bytes: state_len / 2,
@@ -496,6 +660,158 @@ fn split_reports_the_exact_finished_body_size() {
 }
 
 #[test]
+fn split_dense_to_mixed_raw_keeps_exact_and_monotone_size_accounting() {
+    let row = encode_row(vec![Column::new(
+        1,
+        ScalarValue::Bytes(Some(vec![b'x'; 64])),
+    )]);
+    let mut rows = (1..=64_i64)
+        .map(|handle| {
+            (
+                encode_row_key(90, handle),
+                encoded_value(0, &[], handle as u64, &row),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut builder = SplitColumnsBlockBuilder::new();
+    for (key, value) in &rows {
+        builder.add_entry(key, Value::decode(value), None);
+    }
+    let dense_soft_size = builder.estimated_size();
+    let mut dense_body = Vec::new();
+    builder.finish_into(&mut dense_body).unwrap();
+    assert_column_only_hybrid(&dense_body);
+    assert_eq!(builder.uncompressed_size(), dense_body.len());
+
+    rows.push((encode_row_key(91, 1), encoded_value(0, &[], 65, &row)));
+    let (key, value) = rows.last().unwrap();
+    builder.add_entry(key, Value::decode(value), None);
+    assert!(builder.estimated_size() >= dense_soft_size);
+    let mut mixed_body = Vec::new();
+    builder.finish_into(&mut mixed_body).unwrap();
+    assert_eq!(mixed_body[HEADER_BLOCK_MODE_OFFSET], BlockMode::Raw as u8);
+    assert_eq!(builder.uncompressed_size(), mixed_body.len());
+    assert!(builder.estimated_size() >= mixed_body.len());
+    assert_round_trip(&mixed_body, &rows);
+}
+
+#[test]
+fn split_keeps_fitting_column_layout_when_row_layout_exceeds_limit() {
+    let mut rows = Vec::new();
+    let mut builder = SplitColumnsBlockBuilder::new();
+    let mut row_builder = SplitColumnsBlockBuilder::new();
+    for index in 0..128_i64 {
+        let column_id = index % 3 + 1;
+        let row = encode_row(vec![Column::new(
+            column_id,
+            ScalarValue::Bytes(Some(vec![b'x'; 64])),
+        )]);
+        let key = encode_row_key(95, index + 1);
+        let value = encoded_value(0, &[], index as u64 + 1, &row);
+        builder.add_entry(&key, Value::decode(&value), None);
+        row_builder.add_entry(&key, Value::decode(&value), None);
+        rows.push((key, value));
+    }
+
+    let mut column_body = Vec::new();
+    builder.finish_into(&mut column_body).unwrap();
+    assert_column_only_hybrid(&column_body);
+    row_builder.force_rows_only_for_test().unwrap();
+    let mut row_body = Vec::new();
+    row_builder.finish_into(&mut row_body).unwrap();
+    assert!(row_body.len() > column_body.len());
+
+    builder
+        .prepare_finish(NO_COMPRESSION, 0, column_body.len())
+        .unwrap();
+    let mut selected_body = Vec::new();
+    builder.finish_into(&mut selected_body).unwrap();
+    assert!(selected_body.len() <= column_body.len());
+    assert_round_trip(&selected_body, &rows);
+}
+
+#[test]
+fn split_incremental_size_matches_every_finished_prefix() {
+    let mut builder = SplitColumnsBlockBuilder::new();
+    let mut rows = Vec::new();
+    let mut previous_estimate = 0;
+    let mut observed_raw = false;
+    let mut observed_column_only = false;
+    let mut observed_row_only = false;
+
+    for index in 0..=136usize {
+        let key = if index == 136 {
+            encode_row_key(96, 1)
+        } else {
+            encode_row_key(95, index as i64 + 1)
+        };
+        let value = if matches!(index, 17 | 79) {
+            encoded_value(0, &[], index as u64 + 1, b"opaque-value")
+        } else {
+            let mut columns = Vec::new();
+            if index % 5 != 0 {
+                let value = if index % 7 == 0 {
+                    None
+                } else if index % 3 == 0 {
+                    Some(b"repeated".to_vec())
+                } else {
+                    Some(format!("unique-{index:03}").into_bytes())
+                };
+                columns.push(Column::new(1, ScalarValue::Bytes(value)));
+            }
+            if index % 4 != 1 {
+                let value = (index % 6 != 0).then(|| vec![index as u8; index % 4 + 1]);
+                columns.push(Column::new(7, ScalarValue::Bytes(value)));
+            }
+            if (72..136).contains(&index) {
+                let value = (index % 9 != 0).then(|| vec![index as u8]);
+                columns.push(Column::new(1000 + index as i64, ScalarValue::Bytes(value)));
+            }
+            let user_meta: &[u8] = if index % 3 == 0 { b"m" } else { b"" };
+            encoded_value(0, user_meta, index as u64 + 1, &encode_row(columns))
+        };
+        builder.add_entry(&key, Value::decode(&value), None);
+        rows.push((key, value));
+
+        let mut body = Vec::new();
+        builder.finish_into(&mut body).unwrap();
+        assert_eq!(
+            builder.uncompressed_size(),
+            body.len(),
+            "finished size differs at row count {}",
+            rows.len()
+        );
+        let estimate = builder.estimated_size();
+        assert!(estimate >= body.len());
+        assert!(estimate >= previous_estimate);
+        previous_estimate = estimate;
+        match body[HEADER_BLOCK_MODE_OFFSET] {
+            mode if mode == BlockMode::Raw as u8 => observed_raw = true,
+            mode if mode == BlockMode::Hybrid as u8 => {
+                let (column_count, row_end_width) = hybrid_layout(&body);
+                match (column_count > 0, row_end_width > 0) {
+                    (true, false) => observed_column_only = true,
+                    (false, true) => observed_row_only = true,
+                    _ => panic!("unexpected Hybrid layout"),
+                }
+            }
+            _ => panic!("unknown block mode"),
+        }
+
+        if matches!(
+            rows.len(),
+            1 | 18 | 63 | 64 | 65 | 72 | 96 | 128 | 136 | 137
+        ) {
+            assert_round_trip(&body, &rows);
+        }
+    }
+
+    assert!(observed_raw);
+    assert!(observed_column_only);
+    assert!(observed_row_only);
+}
+
+#[test]
 fn split_sst_rotation_uses_64k_canonical_body_target() {
     const TARGET_BLOCK_SIZE: usize = 64 * 1024;
     let row = encode_row(vec![Column::new(
@@ -558,6 +874,52 @@ fn split_sst_rotation_uses_64k_canonical_body_target() {
     assert_eq!(collect_sst_rows(&table).len(), 20_000);
 }
 
+#[test]
+fn split_sst_cuts_dense_blocks_at_table_boundaries() {
+    let row = encode_row(vec![Column::new(
+        1,
+        ScalarValue::Bytes(Some(vec![b'x'; 64])),
+    )]);
+    let rows = [91_i64, 92_i64]
+        .iter()
+        .copied()
+        .flat_map(|table_id| {
+            (1..=32).map({
+                let row = row.clone();
+                move |handle| {
+                    (
+                        encode_row_key(table_id, handle),
+                        encoded_value(0, &[], handle as u64, &row),
+                    )
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    let table = open_in_memory_sst(
+        124,
+        build_split_sst_bytes(124, 1024, ChecksumType::Crc32c, &rows),
+    );
+    let index = table.load_index(false);
+    assert_eq!(index.num_blocks(), 2);
+
+    let mut block_buf = Vec::new();
+    let mut decryption_buf = Vec::new();
+    for block_index in 0..2 {
+        let body = table
+            .load_block(
+                &index,
+                block_index,
+                &mut block_buf,
+                &mut decryption_buf,
+                false,
+            )
+            .unwrap();
+        assert_column_only_hybrid(body.as_ref());
+        assert_eq!(SplitColumnsBlockView::open(body).unwrap().row_count(), 32);
+    }
+    assert_eq!(collect_sst_rows(&table).len(), rows.len());
+}
+
 fn collect_row(iter: &SplitColumnsBlockIterator) -> Vec<u8> {
     iter.value().get_value().to_vec()
 }
@@ -602,6 +964,402 @@ fn assert_split_point_get(table: &SsTable, key: &[u8], read_version: u64, expect
     assert_eq!(actual.version, expected_value.version);
     assert_eq!(actual.user_meta(), expected_value.user_meta());
     assert_eq!(actual.get_value(), expected_value.get_value());
+}
+
+#[test]
+fn split_hybrid_round_trip_preserves_absent_and_null_columns() {
+    let rows = rows_with_repeated_and_random_columns(191);
+    let default_body = build_block_with_default_layouts(&rows);
+    assert_row_only_hybrid(&default_body, 2);
+    let body = build_block(&rows);
+    let (column_count, row_end_width) = hybrid_layout(&body);
+    assert!(column_count > 0);
+    assert_eq!(row_end_width, 2);
+    assert_round_trip(&body, &rows);
+
+    let table = build_sst_with_references(126, &rows);
+    for index in [0, 1, 11, 13, 63, 64, 65, 127, 128, 190] {
+        assert_split_point_get(&table, &rows[index].0, u64::MAX, &rows[index].1);
+    }
+}
+
+#[test]
+fn split_implicit_mixed_rows_merge_inline_and_column_values() {
+    let rows = rows_with_implicit_and_inline_columns();
+    let block = build_block_with_implicit_columns(&rows, &[5]);
+    let (column_count, row_end_width) = hybrid_layout(&block);
+    assert_eq!(column_count, 1);
+    assert!(row_end_width > 0);
+    assert_eq!(
+        LittleEndian::read_u32(&block[HEADER_MODE_PARAMETER_OFFSET..]) & HYBRID_REFERENCED_FLAG,
+        0
+    );
+
+    // Row zero has three cells, but only IDs 2 and 1000 appear in its row
+    // record. ID 5 must be reconstructed from the column directory.
+    let row_ends_start = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_1_OFFSET..]) as usize;
+    let row_records_start = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_2_OFFSET..]) as usize;
+    let first_row_end = (0..row_end_width).fold(0usize, |end, plane| {
+        end | (usize::from(block[row_ends_start + plane * rows.len()]) << (8 * plane))
+    });
+    let first_record = &block[row_records_start..row_records_start + first_row_end];
+    let mut cursor = 0usize;
+    assert_eq!(read_var_u32(first_record, &mut cursor), 2);
+    let first_tag = read_var_u32(first_record, &mut cursor);
+    assert_eq!(first_tag, 2 << 1);
+    let first_len = read_var_u32(first_record, &mut cursor) as usize;
+    cursor += first_len;
+    let second_tag = read_var_u32(first_record, &mut cursor);
+    assert_eq!(second_tag, (1000 - 2) << 1);
+    let second_len = read_var_u32(first_record, &mut cursor) as usize;
+    cursor += second_len;
+    assert_eq!(cursor, first_record.len());
+
+    assert_round_trip(&block, &rows);
+    let view = SplitColumnsBlockView::open(Bytes::copy_from_slice(&block)).unwrap();
+    let mut output = Vec::new();
+    let mut materialization = RowV2MaterializationBuffer::default();
+    for row in [2, 62, 63, 64, 65, 126, 127, 128, 129, 0] {
+        let entry = view.row_entry(row).unwrap();
+        let user_meta = view.user_meta_for_entry(entry).unwrap();
+        view.encode_value_for_point_get(entry, user_meta, &mut output, &mut materialization)
+            .unwrap();
+        assert_eq!(output, rows[row].1, "point read row {row}");
+    }
+    let mut iter = open_block_iterator(Bytes::from(block));
+    for row in [2, 62, 63, 64, 65, 126, 127, 128, 129, 0] {
+        iter.seek(InnerKey::from_inner_buf(&rows[row].0));
+        assert!(iter.error().is_none(), "row {row}: {:?}", iter.error());
+        assert!(iter.key_equals(InnerKey::from_inner_buf(&rows[row].0)));
+        let mut encoded = Vec::new();
+        iter.encode_value_into(&mut encoded);
+        assert_eq!(encoded, rows[row].1, "row {row}");
+    }
+    iter.seek_to_last();
+    for (key, encoded) in rows.iter().rev() {
+        assert!(iter.key_equals(InnerKey::from_inner_buf(key)));
+        let mut actual = Vec::new();
+        iter.encode_value_into(&mut actual);
+        assert_eq!(actual, *encoded);
+        iter.prev();
+    }
+    assert!(matches!(iter.error(), Some(crate::table::Error::Eof)));
+}
+
+#[test]
+fn split_hybrid_scan_preserves_values_across_checkpoints_and_navigation() {
+    let rows = rows_with_implicit_and_inline_columns();
+    for selected in [&[][..], &[5][..], &[2, 1000][..], &[2, 5, 1000][..]] {
+        let block = build_block_with_implicit_columns(&rows, selected);
+        let mut iter = open_block_iterator(Bytes::from(block));
+
+        // Cover row-only and mixed Hybrid, including empty inline records.
+        // Reading every value keeps the available forward cursors active across
+        // both 64-row checkpoints.
+        iter.seek_to_first();
+        for (row, (_, encoded)) in rows.iter().enumerate() {
+            let expected = Value::decode(encoded);
+            assert_eq!(iter.value().get_value(), expected.get_value(), "row {row}");
+            iter.next();
+        }
+        assert!(matches!(iter.error(), Some(crate::table::Error::Eof)));
+
+        // Skipping a value or seeking backward must use random row positioning
+        // before the next sequential value can reuse a cursor.
+        for start in [62usize, 126] {
+            iter.seek(InnerKey::from_inner_buf(&rows[start].0));
+            assert_eq!(
+                iter.value().get_value(),
+                Value::decode(&rows[start].1).get_value()
+            );
+            iter.next();
+            iter.next();
+            assert_eq!(
+                iter.value().get_value(),
+                Value::decode(&rows[start + 2].1).get_value()
+            );
+            iter.prev();
+            assert_eq!(
+                iter.value().get_value(),
+                Value::decode(&rows[start + 1].1).get_value()
+            );
+            iter.next();
+            assert_eq!(
+                iter.value().get_value(),
+                Value::decode(&rows[start + 2].1).get_value()
+            );
+        }
+    }
+}
+
+#[test]
+fn split_hybrid_scan_rejects_trailing_record_bytes_and_clears_cursors() {
+    let rows = rows_with_implicit_and_inline_columns();
+    for selected in [&[][..], &[5][..]] {
+        let mut block = build_block_with_implicit_columns(&rows, selected);
+        let (_, row_end_width) = hybrid_layout(&block);
+        let ends_start = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_1_OFFSET..]) as usize;
+        let records_start = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_2_OFFSET..]) as usize;
+        let first_end = (0..row_end_width).fold(0usize, |end, plane| {
+            end | (usize::from(block[ends_start + plane * rows.len()]) << (8 * plane))
+        });
+        // Row one still has inline bytes, but claims to contain no cells.
+        block[records_start + first_end] = 0;
+        let view = SplitColumnsBlockView::open(Bytes::from(block)).unwrap();
+        let mut buffer = RowV2MaterializationBuffer::default();
+        view.materialize_row_for_entry(view.row_entry(0).unwrap(), &mut buffer)
+            .unwrap();
+        assert_eq!(buffer.value(), Value::decode(&rows[0].1).get_value());
+        view.materialize_row_for_entry(view.row_entry(1).unwrap(), &mut buffer)
+            .unwrap_err();
+        assert!(buffer.value().is_empty());
+        // A failed row must not leave a cursor eligible for the next read.
+        view.materialize_row_for_entry(view.row_entry(2).unwrap(), &mut buffer)
+            .unwrap();
+        assert_eq!(buffer.value(), Value::decode(&rows[2].1).get_value());
+    }
+}
+
+#[test]
+fn split_implicit_mixed_rows_reject_duplicate_column_id() {
+    let rows = rows_with_implicit_and_inline_columns();
+    let mut block = build_block_with_implicit_columns(&rows, &[5]);
+    let (column_count, row_end_width) = hybrid_layout(&block);
+    assert_eq!(column_count, 1);
+    assert!(row_end_width > 0);
+
+    let row_records_start = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_2_OFFSET..]) as usize;
+    assert_eq!(block[row_records_start], 2); // Two inline cells in row zero.
+    assert_eq!(block[row_records_start + 1], 2 << 1); // First ID is 2.
+    block[row_records_start + 1] = 5 << 1; // Duplicate the directory's ID 5.
+
+    let view = SplitColumnsBlockView::open(Bytes::from(block)).unwrap();
+    let mut materialization = RowV2MaterializationBuffer::default();
+    view.materialize_row_for_entry(view.row_entry(0).unwrap(), &mut materialization)
+        .unwrap_err();
+}
+
+#[test]
+fn split_implicit_mixed_rows_merge_multiple_columns() {
+    let rows = rows_with_implicit_and_inline_columns();
+    let block = build_block_with_implicit_columns(&rows, &[5, 1000]);
+    let (column_count, row_end_width) = hybrid_layout(&block);
+    assert_eq!(column_count, 2);
+    assert!(row_end_width > 0);
+    let records_start = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_2_OFFSET..]) as usize;
+    assert_eq!(block[records_start], 1, "only column 2 remains in row zero");
+    assert_eq!(block[records_start + 1], 2 << 1);
+
+    assert_round_trip(&block, &rows);
+    let view = SplitColumnsBlockView::open(Bytes::from(block)).unwrap();
+    let mut output = Vec::new();
+    let mut materialization = RowV2MaterializationBuffer::default();
+    for row in [0, 1, 2, 3, 63, 64, 65, 127, 128, 129] {
+        let entry = view.row_entry(row).unwrap();
+        let user_meta = view.user_meta_for_entry(entry).unwrap();
+        view.encode_value_for_point_get(entry, user_meta, &mut output, &mut materialization)
+            .unwrap();
+        assert_eq!(output, rows[row].1, "point read row {row}");
+    }
+}
+
+#[test]
+fn split_sst_selects_implicit_mixed_rows_with_compression() {
+    const FILE_ID: u64 = 315;
+    let rows = rows_with_repeated_and_random_columns(191);
+    let expected = rows
+        .iter()
+        .map(|(key, encoded)| {
+            let value = Value::decode(encoded);
+            (key.clone(), value.version, value.get_value().to_vec())
+        })
+        .collect::<Vec<_>>();
+
+    for (codec_name, compression_type, compression_level) in
+        [("LZ4", LZ4_COMPRESSION, 0), ("Zstd3", ZSTD_COMPRESSION, 3)]
+    {
+        // Use the ordinary SST builder, so layout selection follows the
+        // production write path rather than a forced test layout.
+        let bytes = build_split_sst_bytes_with_compression(
+            FILE_ID,
+            64 * 1024,
+            compression_type,
+            compression_level,
+            ChecksumType::Crc32c,
+            &rows,
+        );
+        let table = open_in_memory_sst(FILE_ID, bytes);
+        let index = table.load_index(false);
+        let mut block_buf = Vec::new();
+        let mut decryption_buf = Vec::new();
+        let mut saw_implicit_mixed = false;
+        for block_index in 0..index.num_blocks() {
+            let body = table
+                .load_block(
+                    &index,
+                    block_index,
+                    &mut block_buf,
+                    &mut decryption_buf,
+                    false,
+                )
+                .unwrap();
+            if body[HEADER_BLOCK_MODE_OFFSET] == BlockMode::Hybrid as u8 {
+                let parameter = LittleEndian::read_u32(&body[HEADER_MODE_PARAMETER_OFFSET..]);
+                let (column_count, row_end_width) = hybrid_layout(body.as_ref());
+                saw_implicit_mixed |= parameter & HYBRID_REFERENCED_FLAG == 0
+                    && column_count > 0
+                    && row_end_width > 0;
+            }
+        }
+        assert!(
+            saw_implicit_mixed,
+            "{} selected no implicit mixed block",
+            codec_name
+        );
+        assert_eq!(collect_sst_rows(&table), expected, "{codec_name} scan");
+        for (key, encoded) in &rows {
+            assert_split_point_get(&table, key, u64::MAX, encoded);
+        }
+    }
+}
+
+#[test]
+fn split_hybrid_incremental_size_matches_every_finished_prefix() {
+    // Column 1 has nonperiodic repeated values and reaches external ordinal
+    // 246 after the absent row 63 and explicit NULL row 64.
+    let rows = rows_crossing_hybrid_ordinal_boundary(260);
+    let mut builder = SplitColumnsBlockBuilder::new();
+    builder.enable_referenced_layout_for_test();
+    let mut previous_estimate = 0;
+    let mut saw_referenced_layout = false;
+
+    for (index, (key, value)) in rows.iter().enumerate() {
+        builder.add_entry(key, Value::decode(value), None);
+        let mut body = Vec::new();
+        builder.finish_into(&mut body).unwrap();
+        assert_eq!(
+            builder.uncompressed_size(),
+            body.len(),
+            "wrong projected body size after {} rows",
+            index + 1,
+        );
+        assert!(builder.estimated_size() >= body.len());
+        assert!(builder.estimated_size() >= previous_estimate);
+        previous_estimate = builder.estimated_size();
+        if body[HEADER_BLOCK_MODE_OFFSET] == BlockMode::Hybrid as u8 {
+            let (column_count, row_end_width) = hybrid_layout(&body);
+            saw_referenced_layout |= column_count > 0 && row_end_width > 0;
+        }
+        if matches!(index + 1, 249 | 260) {
+            let (column_count, row_end_width) = hybrid_layout(&body);
+            assert!(column_count > 0);
+            assert!(row_end_width > 0);
+        }
+        if matches!(
+            index + 1,
+            1 | 2 | 16 | 17 | 63 | 64 | 65 | 128 | 246 | 247 | 248 | 249 | 260
+        ) {
+            assert_round_trip(&body, &rows[..=index]);
+        }
+    }
+    assert!(
+        saw_referenced_layout,
+        "fixture never selected referenced layout"
+    );
+}
+
+#[test]
+fn split_hybrid_rejects_corrupt_row_end_and_external_references() {
+    let rows = rows_with_repeated_and_random_columns(191);
+    let block = build_block(&rows);
+    let (column_count, row_end_width) = hybrid_layout(&block);
+    assert!(column_count > 0);
+    let row_count = rows.len();
+    assert_eq!(row_end_width, 2);
+    let row_ends_start = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_1_OFFSET..]) as usize;
+    let records_start = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_2_OFFSET..]) as usize;
+    let first_row_end =
+        usize::from(block[row_ends_start]) | (usize::from(block[row_ends_start + row_count]) << 8);
+    let second_record = records_start + first_row_end;
+    assert_eq!(block[second_record + 1], 2, "first cell must be column 1");
+    assert_eq!(block[second_record + 2], HYBRID_EXTERNAL_BASE_TOKEN);
+
+    let mut empty_first_row = block.clone();
+    empty_first_row[row_ends_start] = 0;
+    empty_first_row[row_ends_start + row_count] = 0;
+    let view = SplitColumnsBlockView::open(Bytes::from(empty_first_row)).unwrap();
+    let mut materialization = RowV2MaterializationBuffer::default();
+    let error = view
+        .materialize_row_for_entry(view.row_entry(0).unwrap(), &mut materialization)
+        .unwrap_err();
+    assert!(error.to_string().contains("no referenced record"));
+
+    let mut missing_external_column = block.clone();
+    missing_external_column[second_record + 1] = 10; // Column ID 5 is not in the directory.
+    let view = SplitColumnsBlockView::open(Bytes::from(missing_external_column)).unwrap();
+    let mut materialization = RowV2MaterializationBuffer::default();
+    let error = view
+        .materialize_row_for_entry(view.row_entry(1).unwrap(), &mut materialization)
+        .unwrap_err();
+    assert!(error.to_string().contains("referenced column is missing"));
+
+    let mut invalid_ordinal = block;
+    invalid_ordinal[second_record + 2] = HYBRID_EXTERNAL_ESCAPE_TOKEN - 1;
+    let view = SplitColumnsBlockView::open(Bytes::from(invalid_ordinal)).unwrap();
+    let mut materialization = RowV2MaterializationBuffer::default();
+    let error = view
+        .materialize_row_for_entry(view.row_entry(1).unwrap(), &mut materialization)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("referenced ordinal is out of range")
+    );
+}
+
+#[test]
+fn split_hybrid_id_deltas_cross_varint_widths() {
+    // The first row crosses the packed row-tag ULEB boundaries at deltas
+    // 63/64 and 8191/8192. The repeated columns below cross the directory's
+    // plain ID-delta boundaries at 127/128 and 16383/16384.
+    let boundary_ids = [63_i64, 127, 8318, 16510];
+    let first = encode_row(
+        boundary_ids
+            .iter()
+            .copied()
+            .map(|id| Column::new(id, ScalarValue::Bytes(Some(mixed_column_value(0, id, 8)))))
+            .collect(),
+    );
+    let mut rows = vec![(encode_row_key(312, 1), encoded_value(0, &[], 1, &first))];
+    let repeated_ids = [1_i64, 128, 256, 16639, 33023];
+    for row in 1..280usize {
+        let mut columns = repeated_ids
+            .iter()
+            .copied()
+            .map(|id| {
+                Column::new(
+                    id,
+                    ScalarValue::Bytes(Some(vec![b'R' + (id % 5) as u8; 96])),
+                )
+            })
+            .collect::<Vec<_>>();
+        let sparse_id = 40000 + row as i64;
+        columns.push(Column::new(
+            sparse_id,
+            ScalarValue::Bytes(Some(mixed_column_value(row, sparse_id, 8))),
+        ));
+        let value = encode_row(columns);
+        rows.push((
+            encode_row_key(312, row as i64 + 1),
+            encoded_value(0, &[], row as u64 + 1, &value),
+        ));
+    }
+
+    let block = build_block(&rows);
+    let (column_count, row_end_width) = hybrid_layout(&block);
+    assert_eq!(column_count, repeated_ids.len());
+    assert!(row_end_width > 0);
+    assert_round_trip(&block, &rows);
 }
 
 #[test]
@@ -673,9 +1431,9 @@ fn split_sstable_point_get_encodes_selected_records_exactly() {
         encoded_value(BIT_BLOB_REF, b"blob", 47, &blob_bytes),
     ));
 
-    let body = build_block(&rows);
+    let dense_body = build_block_with_default_layouts(&rows[..dictionary_values.len()]);
     assert_eq!(
-        column_value_encodings(&body),
+        column_value_encodings(&dense_body),
         vec![
             RowV2ColumnValueEncoding::Dictionary,
             RowV2ColumnValueEncoding::Offset16,
@@ -685,8 +1443,15 @@ fn split_sstable_point_get_encodes_selected_records_exactly() {
             RowV2ColumnValueEncoding::NoValues,
         ]
     );
+    let dense_view = SplitColumnsBlockView::open(Bytes::from(dense_body)).unwrap();
+    assert_eq!(
+        dense_view.row_entry(0).unwrap().kind,
+        RecordKind::RowV2Columns
+    );
+    let body = build_block_with_default_layouts(&rows);
+    assert_eq!(body[HEADER_BLOCK_MODE_OFFSET], BlockMode::Raw as u8);
     let view = SplitColumnsBlockView::open(Bytes::from(body)).unwrap();
-    assert_eq!(view.row_entry(0).unwrap().kind, RecordKind::RowV2Columns);
+    assert_eq!(view.row_entry(0).unwrap().kind, RecordKind::RawValue);
     assert_eq!(
         view.row_entry(dictionary_values.len()).unwrap().kind,
         RecordKind::RawValue
@@ -923,13 +1688,58 @@ fn split_sstable_point_get_selects_old_versions_across_key_strides() {
 }
 
 #[test]
+fn split_hybrid_old_version_block_returns_exact_row_v2_values() {
+    let key = encode_row_key(313, 1);
+    let values = rows_with_repeated_and_random_columns(192)
+        .iter()
+        .enumerate()
+        .map(|(index, (_, encoded))| {
+            encoded_value(
+                0,
+                &[],
+                (192 - index) as u64,
+                Value::decode(encoded).get_value(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let rows = values
+        .iter()
+        .map(|value| (key.clone(), value.clone()))
+        .collect::<Vec<_>>();
+    let table = build_sst_with_references(127, &rows);
+
+    let old_index = table.load_old_index(false);
+    assert_eq!(old_index.num_blocks(), 1);
+    let mut block_buf = Vec::new();
+    let mut decryption_buf = Vec::new();
+    let old_block = table
+        .load_old_block(&old_index, 0, &mut block_buf, &mut decryption_buf, false)
+        .unwrap();
+    assert_eq!(old_block[HEADER_BLOCK_MODE_OFFSET], BlockMode::Hybrid as u8);
+
+    let mut newest = values[0].clone();
+    newest[0] |= BIT_HAS_OLD_VERSION;
+    assert_split_point_get(&table, &key, u64::MAX, &newest);
+    for version in [191u64, 129, 128, 127, 65, 64, 63, 1] {
+        assert_split_point_get(&table, &key, version, &values[(192 - version) as usize]);
+    }
+}
+
+#[test]
 fn split_sstable_point_get_fails_stop_on_corrupt_row_value() {
     let key = encode_row_key(204, 1);
     let row = encode_row(vec![Column::new(
         1,
-        ScalarValue::Bytes(Some(b"selected-row".to_vec())),
+        ScalarValue::Bytes(Some(vec![b'x'; 64])),
     )]);
-    let rows = vec![(key.clone(), encoded_value(0, b"meta", 9, &row))];
+    let rows = (1..=64)
+        .map(|handle| {
+            (
+                encode_row_key(204, handle),
+                encoded_value(0, b"meta", 9, &row),
+            )
+        })
+        .collect::<Vec<_>>();
     let mut bytes = build_split_sst_bytes(107, 64 * 1024, ChecksumType::None, rows.as_slice());
 
     // The four-byte block checksum precedes the Split body. Corrupt only the
@@ -941,8 +1751,9 @@ fn split_sstable_point_get_fails_stop_on_corrupt_row_value() {
             ..body_start + HEADER_MAGIC_OFFSET + SPLIT_COLUMNS_BLOCK_MAGIC.len()],
         SPLIT_COLUMNS_BLOCK_MAGIC
     );
+    assert_column_only_hybrid(&bytes[body_start..]);
     let column_directory =
-        LittleEndian::read_u32(&bytes[body_start + HEADER_COLUMN_DIRECTORY_OFFSET..]) as usize;
+        LittleEndian::read_u32(&bytes[body_start + HEADER_MODE_SECTION_1_OFFSET..]) as usize;
     let column_id = body_start + column_directory;
     assert_eq!(bytes[column_id], 1, "fixture column id must use one byte");
     bytes[column_id + 1] |= 1 << 7;
@@ -971,14 +1782,11 @@ fn split_sstable_point_get_fails_stop_on_corrupt_row_value() {
 
 #[test]
 fn split_sstable_point_get_columnized_rows_have_no_raw_length_slot() {
-    let key = encode_row_key(204, 2);
-    let row = encode_row(vec![Column::new(
-        1,
-        ScalarValue::Bytes(Some(b"reconstructed-row".to_vec())),
-    )]);
-    let rows = vec![(key.clone(), encoded_value(0, b"meta", 9, &row))];
+    let rows = rows_with_constant_column(64);
+    let key = rows[0].0.clone();
     let bytes = build_split_sst_bytes(108, 64 * 1024, ChecksumType::None, &rows);
     let body = &bytes[4..];
+    assert_column_only_hybrid(body);
     let (_, raw_count, raw_offset_width) = raw_value_offset_layout(body, rows.len());
     assert_eq!(raw_count, 0);
     assert!(matches!(raw_offset_width, 2 | 4));
@@ -995,7 +1803,7 @@ fn split_sstable_point_get_columnized_rows_have_no_raw_length_slot() {
         &mut owner,
         1,
     );
-    assert_eq!(value.get_value(), row);
+    assert_eq!(value.get_value(), Value::decode(&rows[0].1).get_value());
 }
 
 #[test]
@@ -1051,43 +1859,26 @@ fn split_sstable_outer_checksum_covers_rank_checkpoint() {
 
 #[test]
 fn split_trusts_in_range_nonzero_first_column_rank_without_checksum() {
-    let rows = vec![
-        (
-            encode_row_key(208, 1),
-            encoded_value(
-                0,
-                &[],
-                1,
-                &encode_row(vec![Column::new(1, ScalarValue::Bytes(None))]),
-            ),
-        ),
-        (
-            encode_row_key(208, 2),
-            encoded_value(
-                0,
-                &[],
-                2,
-                &encode_row(vec![Column::new(
-                    1,
-                    ScalarValue::Bytes(Some(1u64.to_le_bytes().to_vec())),
-                )]),
-            ),
-        ),
-        (
-            encode_row_key(208, 3),
-            encoded_value(
-                0,
-                &[],
-                3,
-                &encode_row(vec![Column::new(
-                    1,
-                    ScalarValue::Bytes(Some(2u64.to_le_bytes().to_vec())),
-                )]),
-            ),
-        ),
-    ];
+    let rows = (0..65usize)
+        .map(|index| {
+            let column = if index == 0 {
+                ScalarValue::Bytes(None)
+            } else {
+                ScalarValue::Bytes(Some((index as u64).to_le_bytes().to_vec()))
+            };
+            (
+                encode_row_key(208, index as i64 + 1),
+                encoded_value(
+                    0,
+                    &[],
+                    index as u64 + 1,
+                    &encode_row(vec![Column::new(1, column)]),
+                ),
+            )
+        })
+        .collect::<Vec<_>>();
     let mut bytes = build_split_sst_bytes(122, 64 * 1024, ChecksumType::None, &rows);
-    let checkpoint = first_column_rank_checkpoint(&bytes[4..], 0, 2);
+    let checkpoint = first_column_rank_checkpoint(&bytes[4..], 0, 64);
     let body = &mut bytes[4..];
     assert_eq!(LittleEndian::read_u32(&body[checkpoint..]), 0);
 
@@ -1267,7 +2058,7 @@ fn split_validates_only_the_selected_bitmap_rank_without_checksum() {
             )
         })
         .collect::<Vec<_>>();
-    let mut block = build_block(&rows);
+    let mut block = build_block_with_default_layouts(&rows);
     let layout = first_column_bitmap_layout(&block, 64);
     assert_eq!(layout.bitmap_bytes, 9);
 
@@ -1293,7 +2084,7 @@ fn split_validates_only_the_selected_bitmap_rank_without_checksum() {
 fn split_round_trips_columnized_rows_and_hot_metadata() {
     let rows: Vec<_> = (0..96)
         .map(|index| {
-            let key = format!("row-{index:03}").into_bytes();
+            let key = encode_row_key(80, index as i64 + 1);
             let row = encode_row(vec![
                 Column::new(1, ScalarValue::Bytes(Some(vec![b'a'; 48]))),
                 Column::new(
@@ -1312,7 +2103,7 @@ fn split_round_trips_columnized_rows_and_hot_metadata() {
             )
         })
         .collect();
-    let block = build_block(&rows);
+    let block = build_block_with_default_layouts(&rows);
     assert_round_trip(&block, &rows);
 
     let view = SplitColumnsBlockView::open(Bytes::from(block.clone())).unwrap();
@@ -1327,7 +2118,7 @@ fn split_round_trips_byte_plane_boundaries() {
     const BOUNDARIES: [usize; 7] = [0, 62, 63, 64, 126, 127, 128];
     let rows: Vec<_> = (0..129usize)
         .map(|index| {
-            let key = format!("boundary-key-{index:03}-{}", "x".repeat(index % 5)).into_bytes();
+            let key = encode_row_key(78, index as i64 + 1);
             let bytes = [3usize, 5, 8]
                 .iter()
                 .copied()
@@ -1349,7 +2140,7 @@ fn split_round_trips_byte_plane_boundaries() {
             )
         })
         .collect();
-    let block = build_block(&rows);
+    let block = build_block_with_default_layouts(&rows);
     assert_eq!(
         &block[HEADER_MAGIC_OFFSET..HEADER_MAGIC_OFFSET + SPLIT_COLUMNS_BLOCK_MAGIC.len()],
         SPLIT_COLUMNS_BLOCK_MAGIC
@@ -1415,7 +2206,7 @@ fn split_scans_and_seeks_across_rank_boundaries() {
             )
         })
         .collect();
-    let block = build_block(&rows);
+    let block = build_block_with_default_layouts(&rows);
     let mut iter = open_block_iterator(Bytes::from(block));
 
     iter.seek_to_first();
@@ -1483,7 +2274,7 @@ fn split_scans_across_state_and_offset_boundaries() {
             )
         })
         .collect();
-    let block = build_block(&rows);
+    let block = build_block_with_default_layouts(&rows);
     assert_eq!(
         column_value_encodings(&block),
         vec![
@@ -1508,7 +2299,7 @@ fn split_scans_across_state_and_offset_boundaries() {
 }
 
 #[test]
-fn split_scans_across_table_run_boundaries() {
+fn split_scans_a_mixed_table_raw_block() {
     let mut rows = Vec::new();
     for (table_id, marker, second_column_id) in [(83_i64, b'a', 7_i64), (84_i64, b'b', 9_i64)] {
         for handle in 0..6_i64 {
@@ -1528,7 +2319,11 @@ fn split_scans_across_table_run_boundaries() {
             ));
         }
     }
-    let block = build_block(&rows);
+    let block = build_block_with_default_layouts(&rows);
+    assert_eq!(block[HEADER_BLOCK_MODE_OFFSET], BlockMode::Raw as u8);
+    let view = SplitColumnsBlockView::open(Bytes::copy_from_slice(&block)).unwrap();
+    assert_eq!(view.row_entry(0).unwrap().kind, RecordKind::RawValue);
+    assert_eq!(view.row_entry(6).unwrap().kind, RecordKind::RawValue);
     let mut iter = open_block_iterator(Bytes::from(block));
 
     iter.seek_to_first();
@@ -1540,6 +2335,197 @@ fn split_scans_across_table_run_boundaries() {
         );
         iter.next();
     }
+}
+
+fn scattered_column_rows() -> Vec<(Vec<u8>, Vec<u8>)> {
+    (0..96usize)
+        .map(|index| {
+            let value = if index.is_multiple_of(7) {
+                ScalarValue::Bytes(None)
+            } else {
+                ScalarValue::Bytes(Some(vec![index as u8]))
+            };
+            (
+                encode_row_key(87, index as i64 + 1),
+                encoded_value(
+                    0,
+                    &[],
+                    index as u64 + 1,
+                    &encode_row(vec![Column::new(index as i64 + 1, value)]),
+                ),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn split_sparse_inline_round_trips_scattered_columns() {
+    let rows = scattered_column_rows();
+    let block = build_block_with_default_layouts(&rows);
+    assert_row_only_hybrid(&block, 2);
+    let directory = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_1_OFFSET..]) as usize;
+    let area = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_2_OFFSET..]) as usize;
+    let (_, row_end_width) = hybrid_layout(&block);
+    assert_eq!(area - directory, rows.len() * row_end_width);
+    assert_round_trip(&block, &rows);
+
+    let mut iter = open_block_iterator(Bytes::from(block));
+    for index in [63, 64, 95, 0, 65, 62] {
+        iter.seek(InnerKey::from_inner_buf(&rows[index].0));
+        assert!(iter.error().is_none(), "row {index}: {:?}", iter.error());
+        assert!(iter.key_equals(InnerKey::from_inner_buf(&rows[index].0)));
+        assert_eq!(
+            iter.value().get_value(),
+            Value::decode(&rows[index].1).get_value()
+        );
+    }
+    iter.seek_to_last();
+    for (key, encoded) in rows.iter().rev() {
+        assert!(iter.key_equals(InnerKey::from_inner_buf(key)));
+        assert_eq!(iter.value().get_value(), Value::decode(encoded).get_value());
+        iter.prev();
+    }
+    assert!(matches!(iter.error(), Some(crate::table::Error::Eof)));
+}
+
+#[test]
+fn split_sparse_inline_reads_four_byte_row_ends_across_64k() {
+    const ROW_COUNT: usize = 1024;
+    let rows = (0..ROW_COUNT)
+        .map(|index| {
+            let row = encode_row(vec![Column::new(
+                index as i64 + 1,
+                ScalarValue::Bytes(Some(vec![index as u8; 64])),
+            )]);
+            (
+                encode_row_key(87, index as i64 + 1),
+                encoded_value(0, &[], 1, &row),
+            )
+        })
+        .collect::<Vec<_>>();
+    // Build one logical block directly: a 64 KiB SST target would rotate it
+    // before the SparseInline record area crosses the 16-bit offset limit.
+    let block = build_block_with_default_layouts(&rows);
+    assert_row_only_hybrid(&block, 4);
+    let row_ends_start = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_1_OFFSET..]) as usize;
+    let records_start = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_2_OFFSET..]) as usize;
+    let key_suffixes_start = LittleEndian::read_u32(&block[HEADER_KEY_SUFFIXES_OFFSET..]) as usize;
+    let (_, row_end_width) = hybrid_layout(&block);
+    assert_eq!(records_start - row_ends_start, ROW_COUNT * row_end_width);
+    assert!(key_suffixes_start - records_start > u16::MAX as usize);
+
+    let encoded_end_or_len = |row: usize| {
+        (0..row_end_width).fold(0usize, |value, plane| {
+            value | (usize::from(block[row_ends_start + plane * ROW_COUNT + row]) << (plane * 8))
+        })
+    };
+    // Row 959 is a cumulative checkpoint. The next lengths cross 65,535
+    // between rows 963 and 964.
+    let mut end = encoded_end_or_len(959);
+    for row in 960..=963 {
+        end += encoded_end_or_len(row);
+    }
+    assert!(end <= u16::MAX as usize);
+    end += encoded_end_or_len(964);
+    assert!(end > u16::MAX as usize);
+
+    assert_round_trip(&block, &rows);
+    let mut iter = open_block_iterator(Bytes::from(block));
+    for index in [0, 63, 64, 255, 256, 511, 512, 963, 964, 1023] {
+        iter.seek(InnerKey::from_inner_buf(&rows[index].0));
+        assert!(iter.error().is_none(), "row {index}: {:?}", iter.error());
+        assert!(iter.key_equals(InnerKey::from_inner_buf(&rows[index].0)));
+        assert_eq!(
+            iter.value().get_value(),
+            Value::decode(&rows[index].1).get_value()
+        );
+        let mut encoded = Vec::new();
+        iter.encode_value_into(&mut encoded);
+        assert_eq!(encoded.as_slice(), rows[index].1.as_slice());
+    }
+}
+
+#[test]
+fn split_sparse_inline_rejects_invalid_row_ends_and_selected_records() {
+    let rows = scattered_column_rows();
+    let block = build_block_with_default_layouts(&rows);
+    assert_row_only_hybrid(&block, 2);
+    let directory = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_1_OFFSET..]) as usize;
+    let area = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_2_OFFSET..]) as usize;
+    let first_end =
+        usize::from(block[directory]) | (usize::from(block[directory + rows.len()]) << 8);
+    let second_len =
+        usize::from(block[directory + 1]) | (usize::from(block[directory + rows.len() + 1]) << 8);
+    assert_eq!(second_len, 4);
+    let second_record = area + first_end;
+
+    let mut bad_final_end = block.clone();
+    bad_final_end[directory + rows.len() - 1] -= 1;
+    SplitColumnsBlockView::open(Bytes::from(bad_final_end)).unwrap_err();
+
+    for (offset, replacement) in [
+        (0, 0),       // Count zero leaves trailing bytes.
+        (1, 0),       // Column ID delta zero is invalid.
+        (2, u8::MAX), // Value length exceeds the selected record.
+    ] {
+        let mut corrupted = block.clone();
+        corrupted[second_record + offset] = replacement;
+        let view = SplitColumnsBlockView::open(Bytes::from(corrupted)).unwrap();
+        let entry = view.row_entry(1).unwrap();
+        let mut materialization = RowV2MaterializationBuffer::default();
+        view.materialize_row_for_entry(entry, &mut materialization)
+            .unwrap_err();
+    }
+
+    let mut bad_varint = block;
+    bad_varint[second_record..second_record + 4].fill(0x80);
+    let view = SplitColumnsBlockView::open(Bytes::from(bad_varint)).unwrap();
+    let entry = view.row_entry(1).unwrap();
+    let mut materialization = RowV2MaterializationBuffer::default();
+    view.materialize_row_for_entry(entry, &mut materialization)
+        .unwrap_err();
+}
+
+#[test]
+fn split_sparse_inline_rejects_hidden_bytes_on_selected_raw_row() {
+    let mut rows = scattered_column_rows();
+    rows[1].1 = encoded_value(0, &[], 2, b"opaque");
+    let mut block = build_block_with_default_layouts(&rows);
+    assert_row_only_hybrid(&block, 2);
+    let directory = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_1_OFFSET..]) as usize;
+    assert_eq!(block[directory + 1], 0);
+    assert!(block[directory + 2] > 0);
+
+    // Move one byte of the next row's slice into this Raw row. The total area
+    // length stays valid, so validation occurs only when the Raw row is read.
+    block[directory + 1] = 1;
+    block[directory + 2] -= 1;
+    let view = SplitColumnsBlockView::open(Bytes::from(block)).unwrap();
+    assert_eq!(view.row_entry(0).unwrap().kind, RecordKind::RowV2Columns);
+    view.row_entry(1).unwrap_err();
+}
+
+#[test]
+fn split_raw_block_rejects_a_columnized_record_tag() {
+    let row = encode_row(vec![Column::new(
+        1,
+        ScalarValue::Bytes(Some(b"value".to_vec())),
+    )]);
+    let rows = vec![
+        (encode_row_key(93, 1), encoded_value(0, &[], 2, &row)),
+        (
+            encode_row_key(94, 1),
+            encoded_value(BIT_DELETE, &[], 1, &[]),
+        ),
+    ];
+    let mut block = build_block_with_default_layouts(&rows);
+    assert_eq!(block[HEADER_BLOCK_MODE_OFFSET], BlockMode::Raw as u8);
+    let row_area = LittleEndian::read_u32(&block[HEADER_ROW_AREA_OFFSET..]) as usize;
+    let key_width = usize::from(block[HEADER_KEY_END_WIDTH_OFFSET]);
+    let version_width = usize::from(block[HEADER_VERSION_WIDTH_OFFSET]);
+    let second_tag = row_area + rows.len() * (key_width + version_width) + 1;
+    block[second_tag] = (block[second_tag] & !0b11) | RecordKind::RowV2Columns as u8;
+    SplitColumnsBlockView::open(Bytes::from(block)).unwrap_err();
 }
 
 #[test]
@@ -1556,7 +2542,7 @@ fn split_navigation_recovers_after_reverse_and_eof() {
             )
         })
         .collect();
-    let block = build_block(&rows);
+    let block = build_block_with_default_layouts(&rows);
     let mut iter = open_block_iterator(Bytes::from(block));
 
     iter.seek(InnerKey::from_inner_buf(&rows[1].0));
@@ -1588,7 +2574,7 @@ fn split_navigation_recovers_after_reverse_and_eof() {
 }
 
 #[test]
-fn split_rejects_corrupt_hybrid_column_ends() {
+fn split_rejects_corrupt_dense_column_ends() {
     for (expected_encoding, base_len) in [
         (RowV2ColumnValueEncoding::Offset16, 3usize),
         (RowV2ColumnValueEncoding::Offset32, 600usize),
@@ -1603,7 +2589,7 @@ fn split_rejects_corrupt_hybrid_column_ends() {
                 )
             })
             .collect();
-        let block = build_block(&rows);
+        let block = build_block_with_default_layouts(&rows);
         let (stream_start, value_count, width) =
             first_column_value_stream(&block, expected_encoding);
         assert_eq!(value_count, rows.len());
@@ -1632,14 +2618,18 @@ fn split_columnizes_valid_row_v2_and_keeps_row_v1_raw_in_the_same_block() {
     let row_v1 = encode_row_v1_value(1, b"legacy-row");
     let row_v2 = encode_row(vec![Column::new(
         1,
-        ScalarValue::Bytes(Some(b"row-v2".to_vec())),
+        ScalarValue::Bytes(Some(vec![b'x'; 64])),
     )]);
-    let rows = vec![
-        (b"row-v1".to_vec(), encoded_value(0, &[], 2, &row_v1)),
-        (b"row-v2".to_vec(), encoded_value(0, &[], 1, &row_v2)),
-    ];
+    let mut rows = vec![(encode_row_key(86, 1), encoded_value(0, &[], 2, &row_v1))];
+    rows.extend((2..=65).map(|handle| {
+        (
+            encode_row_key(86, handle),
+            encoded_value(0, &[], 1, &row_v2),
+        )
+    }));
 
-    let block = build_block(&rows);
+    let block = build_block_with_default_layouts(&rows);
+    assert_column_only_hybrid(&block);
     let view = SplitColumnsBlockView::open(Bytes::from(block)).unwrap();
     assert_eq!(view.row_entry(0).unwrap().kind, RecordKind::RawValue);
     assert_eq!(view.row_entry(1).unwrap().kind, RecordKind::RowV2Columns);
@@ -1663,7 +2653,7 @@ fn split_keeps_row_v2_with_invalid_column_layout_as_raw_value() {
     let key = encode_row_key(209, 1);
     let encoded = encoded_value(0, b"meta", 7, &malformed);
     let rows = vec![(key.clone(), encoded.clone())];
-    let block = build_block(&rows);
+    let block = build_block_with_default_layouts(&rows);
     let view = SplitColumnsBlockView::open(Bytes::from(block)).unwrap();
     let entry = view.row_entry(0).unwrap();
     assert_eq!(entry.kind, RecordKind::RawValue);
@@ -1679,7 +2669,7 @@ fn split_keeps_row_v2_with_invalid_column_layout_as_raw_value() {
 }
 
 #[test]
-fn split_keeps_physical_table_runs_and_special_records_aligned() {
+fn split_mixed_table_raw_block_keeps_special_records_aligned() {
     let mut rows = Vec::new();
     for (table_id, marker) in [(11_i64, b'a'), (22_i64, b'b')] {
         for handle in 0..32_i64 {
@@ -1691,8 +2681,7 @@ fn split_keeps_physical_table_runs_and_special_records_aligned() {
             rows.push((key, encoded_value(0, &[], 100 + handle as u64, &row)));
         }
     }
-    // A tombstone and a blob reference occupy physical rows but never enter a
-    // column's value ordinal stream.
+    // A tombstone and a blob reference remain distinct record kinds in Raw mode.
     let tombstone_key = encode_row_key(22, 32);
     rows.push((tombstone_key, encoded_value(BIT_DELETE, &[], 999, &[])));
     let blob_key = encode_row_key(22, 33);
@@ -1704,7 +2693,11 @@ fn split_keeps_physical_table_runs_and_special_records_aligned() {
         encoded_value(BIT_BLOB_REF, &[], 1000, &blob_bytes),
     ));
 
-    let block = build_block(&rows);
+    let block = build_block_with_default_layouts(&rows);
+    assert_eq!(block[HEADER_BLOCK_MODE_OFFSET], BlockMode::Raw as u8);
+    let view = SplitColumnsBlockView::open(Bytes::copy_from_slice(&block)).unwrap();
+    assert_eq!(view.row_entry(0).unwrap().kind, RecordKind::RawValue);
+    assert_eq!(view.row_entry(32).unwrap().kind, RecordKind::RawValue);
     let mut iter = open_block_iterator(Bytes::from(block));
     iter.seek(InnerKey::from_inner_buf(&rows[32].0));
     assert_eq!(
@@ -1810,7 +2803,7 @@ fn split_user_metadata_offsets_are_partitioned() {
             ),
         ),
     ];
-    let block = build_block(&rows);
+    let block = build_block_with_default_layouts(&rows);
     assert_eq!(block[HEADER_USER_META_MODE_OFFSET], USER_META_OFFSETS16);
     let view = SplitColumnsBlockView::open(Bytes::from(block)).unwrap();
     for (row, expected) in rows.iter().enumerate() {
@@ -1854,7 +2847,7 @@ fn user_metadata_offsets16_layout(block: &[u8], row_count: usize) -> (usize, usi
 #[test]
 fn split_rejects_variable_user_metadata_final_offset_mismatch_on_open() {
     let rows = variable_user_metadata_rows();
-    let mut block = build_block(&rows);
+    let mut block = build_block_with_default_layouts(&rows);
     let (offsets_start, values_len) = user_metadata_offsets16_layout(&block, rows.len());
     let final_offset = offsets_start + (rows.len() - 1) * std::mem::size_of::<u16>();
     LittleEndian::write_u16(
@@ -1873,7 +2866,7 @@ fn split_rejects_variable_user_metadata_final_offset_mismatch_on_open() {
 #[test]
 fn split_validates_intermediate_user_metadata_offsets_lazily() {
     let rows = variable_user_metadata_rows();
-    let block = build_block(&rows);
+    let block = build_block_with_default_layouts(&rows);
     let (offsets_start, values_len) = user_metadata_offsets16_layout(&block, rows.len());
     let corrupt_offset = offsets_start + std::mem::size_of::<u16>();
 
@@ -1927,7 +2920,7 @@ fn split_fixed_user_metadata_uses_no_per_row_offsets() {
             )
         })
         .collect();
-    let block = build_block(&rows);
+    let block = build_block_with_default_layouts(&rows);
     assert_eq!(block[HEADER_USER_META_MODE_OFFSET], USER_META_FIXED);
     assert_round_trip(&block, &rows);
 }
@@ -1939,12 +2932,12 @@ fn split_rank_checkpoints_cover_exact_stride_boundaries() {
 
     for row_count in [63, 64, 65, 128] {
         let rows = rows_with_constant_column(row_count);
-        let block = build_block(&rows);
+        let block = build_block_with_default_layouts(&rows);
         assert_round_trip(&block, &rows);
 
         let row_area = LittleEndian::read_u32(&block[HEADER_ROW_AREA_OFFSET..]) as usize;
-        let table_directory =
-            LittleEndian::read_u32(&block[HEADER_TABLE_DIRECTORY_OFFSET..]) as usize;
+        let mode_directory =
+            LittleEndian::read_u32(&block[HEADER_MODE_SECTION_1_OFFSET..]) as usize;
         let key_width = usize::from(block[HEADER_KEY_END_WIDTH_OFFSET]);
         let version_width = usize::from(block[HEADER_VERSION_WIDTH_OFFSET]);
         let (raw_offsets_start, raw_count, raw_offset_width) =
@@ -1956,7 +2949,7 @@ fn split_rank_checkpoints_cover_exact_stride_boundaries() {
         let fixed_streams =
             row_count * (key_width + version_width + 1) + raw_count * raw_offset_width;
         assert_eq!(
-            table_directory - row_area - fixed_streams,
+            mode_directory - row_area - fixed_streams,
             row_count.div_ceil(RANK_CHECKPOINT_STRIDE) * ROW_RANK_ENTRY_LEN,
         );
     }
@@ -1969,7 +2962,7 @@ fn split_raw_value_offsets_support_sparse_ordinals_across_strides() {
     let mut columnized_rows = Vec::new();
     for index in 0..ROW_COUNT {
         let key = encode_row_key(208, index as i64 + 1);
-        let value = if matches!(index, 5 | 75 | 135) {
+        let value = if index % 3 == 2 {
             columnized_rows.push(index);
             encode_row(vec![Column::new(
                 1,
@@ -1981,7 +2974,7 @@ fn split_raw_value_offsets_support_sparse_ordinals_across_strides() {
         rows.push((key, encoded_value(0, &[], index as u64 + 1, &value)));
     }
 
-    let block = build_block(&rows);
+    let block = build_block_with_default_layouts(&rows);
     let (_, raw_count, raw_offset_width) = raw_value_offset_layout(&block, ROW_COUNT);
     assert_eq!(raw_count, ROW_COUNT - columnized_rows.len());
     assert_eq!(raw_offset_width, 2);
@@ -2017,7 +3010,7 @@ fn split_round_trips_empty_constant_and_old_version_links() {
                 ),
             ]);
             (
-                format!("old-{index:03}").into_bytes(),
+                encode_row_key(89, index as i64 + 1),
                 encoded_value(0, &[], 1000 + index as u64, &row),
                 500 + index as u64,
             )
@@ -2124,7 +3117,7 @@ fn split_selects_dictionary_for_small_raw_overhead_with_similarity_gain() {
             (key, encoded_value(0, &[], index as u64 + 1, &row))
         })
         .collect::<Vec<_>>();
-    let block = build_block(&rows);
+    let block = build_block_with_default_layouts(&rows);
     assert_eq!(
         column_value_encodings(&block),
         vec![RowV2ColumnValueEncoding::Dictionary]
@@ -2151,7 +3144,7 @@ fn split_keeps_sparse_random_repeats_in_the_base_stream() {
             (key, encoded_value(0, &[], index as u64 + 1, &row))
         })
         .collect::<Vec<_>>();
-    let block = build_block(&rows);
+    let block = build_block_with_default_layouts(&rows);
     assert_eq!(
         column_value_encodings(&block),
         vec![RowV2ColumnValueEncoding::FixedWidth]
@@ -2178,7 +3171,7 @@ fn split_selects_base_and_dictionary_independently_per_column() {
             (key, encoded_value(0, &[], index as u64 + 1, &row))
         })
         .collect::<Vec<_>>();
-    let block = build_block(&rows);
+    let block = build_block_with_default_layouts(&rows);
     assert_eq!(
         column_value_encodings(&block),
         vec![
@@ -2195,7 +3188,8 @@ fn split_rejects_bad_magic_unknown_flags_and_section_offsets() {
         1,
         ScalarValue::Bytes(Some(b"value".to_vec())),
     )]);
-    let block = build_block(&[(b"k".to_vec(), encoded_value(0, &[], 1, &row))]);
+    let block =
+        build_block_with_default_layouts(&[(b"k".to_vec(), encoded_value(0, &[], 1, &row))]);
 
     let mut bad_magic = block.clone();
     bad_magic[HEADER_MAGIC_OFFSET] ^= u8::MAX;
@@ -2209,29 +3203,40 @@ fn split_rejects_bad_magic_unknown_flags_and_section_offsets() {
     let mut bad_offsets = block;
     let row_area = LittleEndian::read_u32(&bad_offsets[HEADER_ROW_AREA_OFFSET..]);
     LittleEndian::write_u32(
-        &mut bad_offsets[HEADER_COLUMN_DIRECTORY_OFFSET..],
+        &mut bad_offsets[HEADER_MODE_SECTION_1_OFFSET..],
         row_area.saturating_sub(1),
     );
     let _error = SplitColumnsBlockView::open(Bytes::from(bad_offsets)).unwrap_err();
 }
 
 #[test]
-fn split_rejects_nonzero_table_reserved_bytes() {
+fn split_rejects_nonzero_mode_reserved_bytes_and_unknown_mode() {
     let row = encode_row(vec![Column::new(
         1,
         ScalarValue::Bytes(Some(b"value".to_vec())),
     )]);
-    let mut block = build_block(&[(b"k".to_vec(), encoded_value(0, &[], 1, &row))]);
-    let table_directory = LittleEndian::read_u32(&block[HEADER_TABLE_DIRECTORY_OFFSET..]) as usize;
-    LittleEndian::write_u16(&mut block[table_directory + TABLE_RESERVED_OFFSET..], 1);
+    let block = build_block_with_default_layouts(&[(
+        encode_row_key(88, 1),
+        encoded_value(0, &[], 1, &row),
+    )]);
+    let mut reserved = block.clone();
+    reserved[HEADER_BLOCK_MODE_OFFSET + 1] = 1;
+    SplitColumnsBlockView::open(Bytes::from(reserved)).unwrap_err();
 
-    let _error = SplitColumnsBlockView::open(Bytes::from(block)).unwrap_err();
-    assert_eq!(TABLE_ENTRY_LEN, 36);
+    for mode in [1, 2, 3, u8::MAX] {
+        let mut unknown_mode = block.clone();
+        unknown_mode[HEADER_BLOCK_MODE_OFFSET] = mode;
+        let error = SplitColumnsBlockView::open(Bytes::from(unknown_mode)).unwrap_err();
+        assert!(error.to_string().contains("unknown block mode"));
+    }
 }
 
 #[test]
 fn split_uses_one_body_magic() {
-    let block = build_block(&[(b"k".to_vec(), encoded_value(0, &[], 1, b"raw-value"))]);
+    let block = build_block_with_default_layouts(&[(
+        b"k".to_vec(),
+        encoded_value(0, &[], 1, b"raw-value"),
+    )]);
     assert_eq!(
         &block[HEADER_MAGIC_OFFSET..HEADER_MAGIC_OFFSET + SPLIT_COLUMNS_BLOCK_MAGIC.len()],
         SPLIT_COLUMNS_BLOCK_MAGIC
@@ -2322,4 +3327,659 @@ fn mixed_v1_and_split_inputs_rewrite_to_the_selected_output_format() {
     let v1_output = rewrite_tables::<BlockV1Builder>(104, &[v1, split]);
     assert_eq!(v1_output.data_block_format(), BlockFormat::BlockV1);
     assert_eq!(collect_sst_rows(&v1_output), expected);
+}
+
+fn sparse_benchmark_value(index: usize, column_id: i64) -> ScalarValue {
+    // Mix all row and column bits so column grouping does not create
+    // repeated byte lanes that unrealistically favor LZ4.
+    let mut value = ((index as u64) << 32) | column_id as u64;
+    value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^= value >> 31;
+    ScalarValue::Bytes(Some(value.to_le_bytes().to_vec()))
+}
+
+fn scattered_sparse_benchmark_rows(row_count: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+    (0..row_count)
+        .map(|index| {
+            let mut column_ids = (0..10)
+                .map(|slot| ((index * 17 + slot * 97) % 1000 + 1) as i64)
+                .collect::<Vec<_>>();
+            column_ids.sort_unstable();
+            let columns = column_ids
+                .into_iter()
+                .map(|column_id| Column::new(column_id, sparse_benchmark_value(index, column_id)))
+                .collect();
+            let row = encode_row(columns);
+            (
+                encode_row_key(301, index as i64 + 1),
+                encoded_value(0, &[], 1, &row),
+            )
+        })
+        .collect()
+}
+
+/// Run with `cargo test -p kvengine --lib benchmark_split_sst_formats
+/// --features testexport -- --ignored --nocapture` to compare complete LZ4 and
+/// Zstd3 SST files. Set `CSE_SPLIT_BENCH_CASE=mixed-repeated-random` to run
+/// only that case. The add loop includes block rotations; read samples reuse
+/// each opened SST with `BlockCache::None`. Set
+/// `CSE_SPLIT_BENCH_REPEAT16_VALUES` to a file of 1,024 consecutive 16-byte
+/// values to compare the exact input from the single-column ordering probe.
+#[test]
+#[ignore = "manual compressed SST size and read-time comparison"]
+fn benchmark_split_sst_formats() {
+    use std::time::{Duration, Instant};
+
+    const ROW_COUNT: usize = 1024;
+    const BLOCK_SIZE: usize = 64 * 1024;
+    const FILE_ID: u64 = 601;
+    const PROBE_COUNT: usize = 128;
+    const SAMPLES: usize = 5;
+    let case_filter = std::env::var("CSE_SPLIT_BENCH_CASE").ok();
+
+    fn build_v1(
+        rows: &[(Vec<u8>, Vec<u8>)],
+        compression_type: u8,
+        compression_level: i32,
+    ) -> (Vec<u8>, Duration, Duration) {
+        let mut builder = BuilderImpl::<BlockV1Builder>::new_with_block_builder(
+            FILE_ID,
+            BLOCK_SIZE,
+            compression_type,
+            compression_level,
+            ChecksumType::Crc32c,
+            None,
+        );
+        let add_start = Instant::now();
+        for (key, value) in rows {
+            builder
+                .add(InnerKey::from_inner_buf(key), &Value::decode(value), None)
+                .unwrap();
+        }
+        let add_time = add_start.elapsed();
+        let mut bytes = Vec::with_capacity(builder.estimated_size());
+        let finish_start = Instant::now();
+        builder.finish(0, &mut bytes).unwrap();
+        (bytes, add_time, finish_start.elapsed())
+    }
+
+    fn build_split(
+        rows: &[(Vec<u8>, Vec<u8>)],
+        compression_type: u8,
+        compression_level: i32,
+        referenced_layout_enabled: bool,
+        force_rows_only: bool,
+    ) -> (Vec<u8>, Duration, Duration) {
+        assert!(!(referenced_layout_enabled && force_rows_only));
+        let mut builder = BuilderImpl::<SplitColumnsBlockBuilder>::new_with_block_builder(
+            FILE_ID,
+            BLOCK_SIZE,
+            compression_type,
+            compression_level,
+            ChecksumType::Crc32c,
+            None,
+        );
+        if referenced_layout_enabled {
+            builder.enable_referenced_layout_for_test();
+        }
+        let add_start = Instant::now();
+        for (key, value) in rows {
+            builder
+                .add_split_columns(InnerKey::from_inner_buf(key), &Value::decode(value), None)
+                .unwrap();
+        }
+        if force_rows_only {
+            builder.force_rows_only_for_test().unwrap();
+        }
+        let add_time = add_start.elapsed();
+        let mut bytes = Vec::with_capacity(builder.estimated_size());
+        let finish_start = Instant::now();
+        builder.finish(0, &mut bytes).unwrap();
+        (bytes, add_time, finish_start.elapsed())
+    }
+
+    fn measure(
+        rows: &[(Vec<u8>, Vec<u8>)],
+        build: impl Fn(&[(Vec<u8>, Vec<u8>)]) -> (Vec<u8>, Duration, Duration),
+    ) -> (Vec<u8>, Duration, Duration) {
+        let warmup_bytes = build(rows).0;
+        let mut add_samples = Vec::with_capacity(SAMPLES);
+        let mut finish_samples = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            let (bytes, add_time, finish_time) = build(rows);
+            assert_eq!(bytes.len(), warmup_bytes.len());
+            add_samples.push(add_time);
+            finish_samples.push(finish_time);
+        }
+        add_samples.sort_unstable();
+        finish_samples.sort_unstable();
+        (
+            warmup_bytes,
+            add_samples[SAMPLES / 2],
+            finish_samples[SAMPLES / 2],
+        )
+    }
+
+    fn median_read(mut read: impl FnMut()) -> Duration {
+        read();
+        let mut samples = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            let start = Instant::now();
+            read();
+            samples.push(start.elapsed());
+        }
+        samples.sort_unstable();
+        samples[SAMPLES / 2]
+    }
+
+    fn measure_reads(
+        table: &SsTable,
+        rows: &[(Vec<u8>, Vec<u8>)],
+        expected_values: &[Vec<u8>],
+        probes: &[(usize, u64)],
+    ) -> (Duration, Duration) {
+        let point_get = median_read(|| {
+            let mut owner = Vec::new();
+            for &(index, key_hash) in probes {
+                let key = &rows[index].0;
+                owner.clear();
+                let value = table.get(
+                    InnerKey::from_inner_buf(key),
+                    u64::MAX,
+                    key_hash,
+                    &mut owner,
+                    1,
+                );
+                assert_eq!(value.get_value(), expected_values[index].as_slice());
+            }
+        });
+        let full_scan = median_read(|| {
+            let mut iter = table.new_iterator(false, false);
+            iter.rewind();
+            for (index, (key, _)) in rows.iter().enumerate() {
+                assert!(iter.valid());
+                assert_eq!(iter.key(), InnerKey::from_inner_buf(key));
+                assert_eq!(iter.value().get_value(), expected_values[index].as_slice());
+                iter.next();
+            }
+            assert!(!iter.valid());
+        });
+        (point_get, full_scan)
+    }
+
+    fn count_split_block_layouts(table: &SsTable) -> [usize; 4] {
+        // Raw, column-only Hybrid, row-only Hybrid, mixed Hybrid.
+        let mut counts = [0; 4];
+        let index = table.load_index(false);
+        let mut block_buf = Vec::new();
+        let mut decryption_buf = Vec::new();
+        for block_index in 0..index.num_blocks() {
+            let body = table
+                .load_block(
+                    &index,
+                    block_index,
+                    &mut block_buf,
+                    &mut decryption_buf,
+                    false,
+                )
+                .unwrap();
+            let layout = match body[HEADER_BLOCK_MODE_OFFSET] {
+                mode if mode == BlockMode::Raw as u8 => 0,
+                mode if mode == BlockMode::Hybrid as u8 => {
+                    let (column_count, row_end_width) = hybrid_layout(body.as_ref());
+                    match (column_count > 0, row_end_width > 0) {
+                        (true, false) => 1,
+                        (false, true) => 2,
+                        (true, true) => 3,
+                        (false, false) => panic!("Hybrid has no transformed section"),
+                    }
+                }
+                _ => panic!("unknown block mode"),
+            };
+            counts[layout] += 1;
+        }
+        counts
+    }
+
+    fn split_block_frames(table: &SsTable) -> Vec<(usize, usize, BlockMode)> {
+        let index = table.load_index(false);
+        let data_end = table.footer().data_len();
+        let mut block_buf = Vec::new();
+        let mut decryption_buf = Vec::new();
+        (0..index.num_blocks())
+            .map(|block_index| {
+                let start = index.get_block_addr(block_index).curr_off as usize;
+                let end = if block_index + 1 == index.num_blocks() {
+                    data_end
+                } else {
+                    index.get_block_addr(block_index + 1).curr_off as usize
+                };
+                let encoded_frame_len = end.checked_sub(start + 4).unwrap();
+                let body = table
+                    .load_block(
+                        &index,
+                        block_index,
+                        &mut block_buf,
+                        &mut decryption_buf,
+                        false,
+                    )
+                    .unwrap();
+                let view = SplitColumnsBlockView::open(body).unwrap();
+                (view.body_len(), encoded_frame_len, view.block_mode())
+            })
+            .collect()
+    }
+
+    let fixed = (0..ROW_COUNT)
+        .map(|index| {
+            let columns = (1..=10)
+                .map(|column_id| Column::new(column_id, sparse_benchmark_value(index, column_id)))
+                .collect();
+            let row = encode_row(columns);
+            (
+                encode_row_key(300, index as i64 + 1),
+                encoded_value(0, &[], 1, &row),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let scattered = scattered_sparse_benchmark_rows(ROW_COUNT);
+
+    let explicit_null =
+        (0..ROW_COUNT)
+            .map(|index| {
+                let mut columns = Vec::with_capacity(1000);
+                columns.extend((1..=10).map(|column_id| {
+                    Column::new(column_id, sparse_benchmark_value(index, column_id))
+                }));
+                columns.extend(
+                    (11..=1000).map(|column_id| Column::new(column_id, ScalarValue::Bytes(None))),
+                );
+                let row = encode_row(columns);
+                (
+                    encode_row_key(302, index as i64 + 1),
+                    encoded_value(0, &[], 1, &row),
+                )
+            })
+            .collect::<Vec<_>>();
+
+    let mixed_short_tables = (0..ROW_COUNT)
+        .map(|index| {
+            let table = index / 8;
+            let mut payload = vec![(table % 251) as u8; 64];
+            payload[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            let row = encode_row(vec![Column::new(1, ScalarValue::Bytes(Some(payload)))]);
+            (
+                encode_row_key(1000 + table as i64, (index % 8) as i64 + 1),
+                encoded_value(0, &[], 1, &row),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let repeated_random_16_values =
+        if let Some(path) = std::env::var_os("CSE_SPLIT_BENCH_REPEAT16_VALUES") {
+            let bytes = std::fs::read(path).unwrap();
+            assert_eq!(bytes.len(), ROW_COUNT * 16);
+            bytes
+                .chunks_exact(16)
+                .map(<[u8]>::to_vec)
+                .collect::<Vec<_>>()
+        } else {
+            // Keep the 16 repeated values evenly distributed, then shuffle their row order.
+            let values = (1..=16)
+                .map(|id| mixed_column_value(0, id, 16))
+                .collect::<Vec<_>>();
+            let mut value_ids = (0..ROW_COUNT).map(|index| index % 16).collect::<Vec<_>>();
+            let mut state = 0x0c5e_6245_u64;
+            for last in (1..ROW_COUNT).rev() {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                value_ids.swap(last, (state as usize) % (last + 1));
+            }
+            value_ids
+                .into_iter()
+                .map(|value_id| values[value_id].clone())
+                .collect::<Vec<_>>()
+        };
+    let repeated_random_16 = repeated_random_16_values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let row = encode_row(vec![Column::new(1, ScalarValue::Bytes(Some(value)))]);
+            (
+                encode_row_key(312, index as i64 + 1),
+                encoded_value(0, &[], 1, &row),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    for (name, rows) in [
+        ("fixed-column", fixed),
+        ("scattered-column", scattered),
+        ("explicit-NULL", explicit_null),
+        ("mixed-short-table", mixed_short_tables),
+        ("random-repeat-16-single-column", repeated_random_16),
+        (
+            "mixed-repeated-random",
+            rows_with_repeated_and_random_columns(ROW_COUNT),
+        ),
+    ] {
+        if case_filter.as_deref().is_some_and(|filter| filter != name) {
+            continue;
+        }
+        let expected_values = rows
+            .iter()
+            .map(|(_, value)| Value::decode(value).get_value().to_vec())
+            .collect::<Vec<_>>();
+        let probes = (0..PROBE_COUNT)
+            .map(|sample| {
+                let index = sample * rows.len() / PROBE_COUNT;
+                (index, farmhash::fingerprint64(&rows[index].0))
+            })
+            .collect::<Vec<_>>();
+
+        for (codec_name, compression_type, compression_level) in
+            [("LZ4", LZ4_COMPRESSION, 0), ("Zstd3", ZSTD_COMPRESSION, 3)]
+        {
+            let (v1_bytes, v1_add, v1_finish) = measure(&rows, |rows| {
+                build_v1(rows, compression_type, compression_level)
+            });
+            let v1_size = v1_bytes.len();
+            let v1_table = open_in_memory_sst(FILE_ID, v1_bytes);
+            let (v1_point, v1_scan) = measure_reads(&v1_table, &rows, &expected_values, &probes);
+            let v1_blocks = v1_table.load_index(false).num_blocks();
+
+            let (default_bytes, default_add, default_finish) = measure(&rows, |rows| {
+                build_split(rows, compression_type, compression_level, false, false)
+            });
+            let default_size = default_bytes.len();
+            let default_table = open_in_memory_sst(FILE_ID, default_bytes);
+            let (default_point, default_scan) =
+                measure_reads(&default_table, &rows, &expected_values, &probes);
+            let default_modes = count_split_block_layouts(&default_table);
+            let default_blocks: usize = default_modes.iter().sum();
+            if name == "random-repeat-16-single-column" {
+                assert_eq!(default_modes, [0, 1, 0, 0]);
+                let index = default_table.load_index(false);
+                let mut block_buf = Vec::new();
+                let mut decryption_buf = Vec::new();
+                let body = default_table
+                    .load_block(&index, 0, &mut block_buf, &mut decryption_buf, false)
+                    .unwrap();
+                assert_eq!(
+                    column_value_encodings(body.as_ref()),
+                    vec![RowV2ColumnValueEncoding::Dictionary]
+                );
+            }
+
+            let (referenced_bytes, referenced_add, referenced_finish) = measure(&rows, |rows| {
+                build_split(rows, compression_type, compression_level, true, false)
+            });
+            let referenced_size = referenced_bytes.len();
+            let referenced_table = open_in_memory_sst(FILE_ID, referenced_bytes);
+            let (referenced_point, referenced_scan) =
+                measure_reads(&referenced_table, &rows, &expected_values, &probes);
+            let referenced_modes = count_split_block_layouts(&referenced_table);
+            let referenced_blocks: usize = referenced_modes.iter().sum();
+            println!(
+                "{name}: rows={} {codec_name} SST bytes: BlockV1={v1_size}, SplitDefaultLayouts={default_size}, SplitWithReferences={referenced_size}; blocks: BlockV1={v1_blocks}, SplitDefaultLayouts={default_blocks}, SplitWithReferences={referenced_blocks}; median add: BlockV1={v1_add:?}, SplitDefaultLayouts={default_add:?}, SplitWithReferences={referenced_add:?}; median finish: BlockV1={v1_finish:?}, SplitDefaultLayouts={default_finish:?}, SplitWithReferences={referenced_finish:?}; median 128 point gets: BlockV1={v1_point:?}, SplitDefaultLayouts={default_point:?}, SplitWithReferences={referenced_point:?}; median full scan: BlockV1={v1_scan:?}, SplitDefaultLayouts={default_scan:?}, SplitWithReferences={referenced_scan:?}; Split layouts [Raw, column-only Hybrid, row-only Hybrid, mixed Hybrid]: default={default_modes:?}, with_references={referenced_modes:?}",
+                rows.len(),
+            );
+            if name == "random-repeat-16-single-column" {
+                let (row_only_bytes, ..) =
+                    build_split(&rows, compression_type, compression_level, false, true);
+                let row_only_size = row_only_bytes.len();
+                let row_only_table = open_in_memory_sst(FILE_ID, row_only_bytes);
+                assert_eq!(count_split_block_layouts(&row_only_table), [0, 0, 1, 0]);
+                measure_reads(&row_only_table, &rows, &expected_values, &probes);
+                println!("{name}: {codec_name} forced row-only Hybrid SST bytes={row_only_size}");
+            }
+            if name == "mixed-repeated-random" {
+                println!(
+                    "{name} {codec_name} block frames (uncompressed_body_len, encoded_frame_len, mode): SplitDefaultLayouts={:?}; SplitWithReferences={:?}",
+                    split_block_frames(&default_table),
+                    split_block_frames(&referenced_table),
+                );
+            }
+        }
+    }
+}
+
+/// Compare complete SSTs for the scattered 10-of-1000 fixture used by
+/// `benchmark_split_sst_formats`, including the test-forced column layout.
+#[test]
+#[ignore = "manual sparse forced-column SST comparison"]
+fn benchmark_scattered_sparse_forced_columns() {
+    const FILE_ID: u64 = 601;
+    const BLOCK_SIZE: usize = 64 * 1024;
+    let rows = scattered_sparse_benchmark_rows(1024);
+    let expected = rows
+        .iter()
+        .map(|(key, value)| {
+            let value = Value::decode(value);
+            (key.clone(), value.version, value.get_value().to_vec())
+        })
+        .collect::<Vec<_>>();
+
+    fn split_layouts(table: &SsTable) -> [usize; 4] {
+        // Raw, column-only Hybrid, row-only Hybrid, mixed Hybrid.
+        let mut layouts = [0; 4];
+        let index = table.load_index(false);
+        let mut block_buf = Vec::new();
+        let mut decryption_buf = Vec::new();
+        for block_index in 0..index.num_blocks() {
+            let body = table
+                .load_block(
+                    &index,
+                    block_index,
+                    &mut block_buf,
+                    &mut decryption_buf,
+                    false,
+                )
+                .unwrap();
+            let layout = match body[HEADER_BLOCK_MODE_OFFSET] {
+                mode if mode == BlockMode::Raw as u8 => 0,
+                mode if mode == BlockMode::Hybrid as u8 => {
+                    let (column_count, row_end_width) = hybrid_layout(body.as_ref());
+                    match (column_count > 0, row_end_width > 0) {
+                        (true, false) => 1,
+                        (false, true) => 2,
+                        (true, true) => 3,
+                        (false, false) => panic!("Hybrid has no transformed section"),
+                    }
+                }
+                _ => panic!("unknown block mode"),
+            };
+            layouts[layout] += 1;
+        }
+        layouts
+    }
+
+    for (codec_name, compression_type, compression_level) in
+        [("LZ4", LZ4_COMPRESSION, 0), ("Zstd3", ZSTD_COMPRESSION, 3)]
+    {
+        let mut v1_builder = BuilderImpl::<BlockV1Builder>::new_with_block_builder(
+            FILE_ID,
+            BLOCK_SIZE,
+            compression_type,
+            compression_level,
+            ChecksumType::Crc32c,
+            None,
+        );
+        for (key, value) in &rows {
+            v1_builder
+                .add(InnerKey::from_inner_buf(key), &Value::decode(value), None)
+                .unwrap();
+        }
+        let mut v1_bytes = Vec::with_capacity(v1_builder.estimated_size());
+        v1_builder.finish(0, &mut v1_bytes).unwrap();
+        let v1_size = v1_bytes.len();
+        let v1_table = open_in_memory_sst(FILE_ID, v1_bytes);
+        assert_eq!(collect_sst_rows(&v1_table), expected);
+        let v1_blocks = v1_table.load_index(false).num_blocks();
+
+        let auto_bytes = build_split_sst_bytes_with_compression(
+            FILE_ID,
+            BLOCK_SIZE,
+            compression_type,
+            compression_level,
+            ChecksumType::Crc32c,
+            &rows,
+        );
+        let auto_size = auto_bytes.len();
+        let auto_table = open_in_memory_sst(FILE_ID, auto_bytes);
+        assert_eq!(collect_sst_rows(&auto_table), expected);
+        let auto_layouts = split_layouts(&auto_table);
+
+        let mut forced_builder = BuilderImpl::<SplitColumnsBlockBuilder>::new_with_block_builder(
+            FILE_ID,
+            BLOCK_SIZE,
+            compression_type,
+            compression_level,
+            ChecksumType::Crc32c,
+            None,
+        );
+        forced_builder.force_columns_only_for_test();
+        for (key, value) in &rows {
+            forced_builder
+                .add_split_columns(InnerKey::from_inner_buf(key), &Value::decode(value), None)
+                .unwrap();
+        }
+        let mut forced_bytes = Vec::with_capacity(forced_builder.estimated_size());
+        forced_builder.finish(0, &mut forced_bytes).unwrap();
+        let forced_size = forced_bytes.len();
+        let forced_table = open_in_memory_sst(FILE_ID, forced_bytes);
+        assert_eq!(collect_sst_rows(&forced_table), expected);
+        let forced_layouts = split_layouts(&forced_table);
+        assert_eq!(forced_layouts, [0, forced_layouts[1], 0, 0]);
+        assert!(forced_layouts[1] > 0);
+
+        println!(
+            "scattered-10-of-1000 {codec_name}: rows={} logical_input_bytes={} BlockV1={v1_size}B/{v1_blocks}blocks AutoSplit={auto_size}B/{auto_layouts:?} ForcedColumns={forced_size}B/{forced_layouts:?}",
+            rows.len(),
+            rows.iter()
+                .map(|(key, value)| key.len() + value.len())
+                .sum::<usize>(),
+        );
+    }
+}
+
+/// Compare row reconstruction after opening the same uncompressed block.
+/// This excludes SST lookup, block decompression, and block-view opening.
+#[test]
+#[ignore = "manual hot-block RowV2 reconstruction comparison"]
+fn benchmark_split_hot_block_row_reads() {
+    use std::time::{Duration, Instant};
+
+    const ROWS: usize = 191;
+    const ROUNDS: usize = 30;
+    const SAMPLES: usize = 7;
+
+    fn median(mut run: impl FnMut()) -> Duration {
+        run();
+        let mut samples = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            let start = Instant::now();
+            run();
+            samples.push(start.elapsed());
+        }
+        samples.sort_unstable();
+        samples[SAMPLES / 2]
+    }
+
+    fn measure(view: &SplitColumnsBlockView, rows: &[(Vec<u8>, Vec<u8>)]) -> [Duration; 4] {
+        let entries = (0..rows.len())
+            .map(|row| view.row_entry(row).unwrap())
+            .collect::<Vec<_>>();
+        let user_metas = entries
+            .iter()
+            .map(|&entry| view.user_meta_for_entry(entry).unwrap())
+            .collect::<Vec<_>>();
+        let expected_rows = rows
+            .iter()
+            .map(|(_, encoded)| Value::decode(encoded).get_value().to_vec())
+            .collect::<Vec<_>>();
+
+        // Check complete Value bytes for point reads and RowV2 bytes for scans
+        // outside the timed loop.
+        let mut output = Vec::new();
+        let mut buffer = RowV2MaterializationBuffer::default();
+        for (row, &entry) in entries.iter().enumerate() {
+            view.encode_value_for_point_get(entry, user_metas[row], &mut output, &mut buffer)
+                .unwrap();
+            assert_eq!(output.as_slice(), rows[row].1.as_slice());
+            view.materialize_row_for_entry(entry, &mut buffer).unwrap();
+            assert_eq!(buffer.value(), expected_rows[row].as_slice());
+        }
+
+        let point_fresh = median(|| {
+            for _ in 0..ROUNDS {
+                for (&entry, &user_meta) in entries.iter().zip(&user_metas) {
+                    let mut output = Vec::new();
+                    let mut buffer = RowV2MaterializationBuffer::default();
+                    view.encode_value_for_point_get(entry, user_meta, &mut output, &mut buffer)
+                        .unwrap();
+                    std::hint::black_box(output.as_slice());
+                }
+            }
+        });
+        let point_reuse = median(|| {
+            let mut output = Vec::new();
+            let mut buffer = RowV2MaterializationBuffer::default();
+            for _ in 0..ROUNDS {
+                for (&entry, &user_meta) in entries.iter().zip(&user_metas) {
+                    view.encode_value_for_point_get(entry, user_meta, &mut output, &mut buffer)
+                        .unwrap();
+                    std::hint::black_box(output.as_slice());
+                }
+            }
+        });
+        let scan_fresh = median(|| {
+            for _ in 0..ROUNDS {
+                for &entry in &entries {
+                    let mut buffer = RowV2MaterializationBuffer::default();
+                    view.materialize_row_for_entry(entry, &mut buffer).unwrap();
+                    std::hint::black_box(buffer.value());
+                }
+            }
+        });
+        let scan_reuse = median(|| {
+            let mut buffer = RowV2MaterializationBuffer::default();
+            for _ in 0..ROUNDS {
+                for &entry in &entries {
+                    view.materialize_row_for_entry(entry, &mut buffer).unwrap();
+                    std::hint::black_box(buffer.value());
+                }
+            }
+        });
+        [point_fresh, point_reuse, scan_fresh, scan_reuse]
+    }
+
+    let rows = rows_with_repeated_and_random_columns(ROWS);
+    let mut default_builder = SplitColumnsBlockBuilder::new();
+    for (key, value) in &rows {
+        default_builder.add_entry(key, Value::decode(value), None);
+    }
+    let mut default_body = Vec::new();
+    default_builder.finish_into(&mut default_body).unwrap();
+    let referenced_body = build_block(&rows);
+    let (column_count, row_end_width) = hybrid_layout(&referenced_body);
+    assert!(column_count > 0);
+    assert!(row_end_width > 0);
+
+    for (name, body) in [
+        ("SplitDefaultLayouts", default_body),
+        ("SplitWithReferences", referenced_body),
+    ] {
+        let body_bytes = body.len();
+        let view = SplitColumnsBlockView::open(Bytes::from(body)).unwrap();
+        let [point_fresh, point_reuse, scan_fresh, scan_reuse] = measure(&view, &rows);
+        println!(
+            "{name}: mode={:?}, rows={ROWS}, body_bytes={body_bytes}, rounds={ROUNDS}, median point_fresh={point_fresh:?}, point_reuse={point_reuse:?}, scan_fresh={scan_fresh:?}, scan_reuse={scan_reuse:?}",
+            view.block_mode(),
+        );
+    }
 }

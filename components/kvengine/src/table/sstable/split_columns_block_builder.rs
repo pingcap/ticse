@@ -5,7 +5,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     convert::TryFrom,
     ops::Bound::{Excluded, Included, Unbounded},
 };
@@ -19,29 +19,30 @@ use tidb_query_datatype::codec::{
 
 use super::{
     BlockFormat,
-    builder::{BlockAdmission, BlockBuilder, BuilderImpl, EntrySlice, key_diff_idx},
+    builder::{
+        BlockAdmission, BlockBuilder, BuilderImpl, EntrySlice, encode_block_body, key_diff_idx,
+    },
     split_columns_block_codec::{
-        BLOB_REF_WIRE_LEN, COLUMN_HAS_AUX, COLUMN_INLINE_VALUE, COLUMN_RANK_ENTRY_LEN,
+        BLOB_REF_WIRE_LEN, BlockMode, COLUMN_HAS_AUX, COLUMN_INLINE_VALUE, COLUMN_RANK_ENTRY_LEN,
         COLUMN_VALUE_SHIFT, HAS_BLOB_REFS_FLAG, HAS_COLUMNS_FLAG, HAS_OLD_VERSIONS_FLAG,
-        HAS_USER_METAS_FLAG, HEADER_BLOB_REFS_OFFSET, HEADER_BODY_LEN_OFFSET,
-        HEADER_COLUMN_AREA_OFFSET, HEADER_COLUMN_DIRECTORY_OFFSET, HEADER_COMMON_PREFIX_LEN_OFFSET,
-        HEADER_FLAGS_OFFSET, HEADER_KEY_END_WIDTH_OFFSET, HEADER_KEY_SUFFIXES_OFFSET, HEADER_LEN,
-        HEADER_MAGIC_OFFSET, HEADER_OLD_VERSIONS_OFFSET, HEADER_RAW_VALUE_OFFSET_WIDTH_OFFSET,
-        HEADER_RAW_VALUES_OFFSET, HEADER_ROW_AREA_OFFSET, HEADER_ROW_COUNT_OFFSET,
-        HEADER_TABLE_COUNT_OFFSET, HEADER_TABLE_DIRECTORY_OFFSET, HEADER_USER_META_MODE_OFFSET,
+        HAS_USER_METAS_FLAG, HEADER_BLOB_REFS_OFFSET, HEADER_BLOCK_MODE_OFFSET,
+        HEADER_BODY_LEN_OFFSET, HEADER_COMMON_PREFIX_LEN_OFFSET, HEADER_FLAGS_OFFSET,
+        HEADER_KEY_END_WIDTH_OFFSET, HEADER_KEY_SUFFIXES_OFFSET, HEADER_LEN, HEADER_MAGIC_OFFSET,
+        HEADER_MODE_PARAMETER_OFFSET, HEADER_MODE_SECTION_1_OFFSET, HEADER_MODE_SECTION_2_OFFSET,
+        HEADER_OLD_VERSIONS_OFFSET, HEADER_RAW_VALUE_OFFSET_WIDTH_OFFSET, HEADER_RAW_VALUES_OFFSET,
+        HEADER_ROW_AREA_OFFSET, HEADER_ROW_COUNT_OFFSET, HEADER_USER_META_MODE_OFFSET,
         HEADER_USER_METAS_OFFSET, HEADER_VERSION_BASE_OFFSET, HEADER_VERSION_WIDTH_OFFSET,
-        KNOWN_META_BITS, MAX_COLUMN_STATE_CELLS, MAX_COLUMNIZED_INPUT_BYTES,
-        RANK_CHECKPOINT_STRIDE, ROW_RANK_ENTRY_LEN, ROW_TAG_HAS_OLD_VERSION, RecordKind,
-        RowV2CellState as CellState, RowV2ColumnStateEncoding as StateEncoding,
-        RowV2ColumnValueEncoding as ValueEncoding, SPLIT_COLUMNS_BLOCK_MAGIC,
-        TABLE_COLUMN_AREA_END_OFFSET, TABLE_COLUMN_AREA_START_OFFSET, TABLE_COLUMN_COUNT_OFFSET,
-        TABLE_COLUMN_DIRECTORY_END_OFFSET, TABLE_COLUMN_DIRECTORY_START_OFFSET, TABLE_ENTRY_LEN,
-        TABLE_FIRST_ROW_OFFSET, TABLE_ID_OFFSET, TABLE_ROW_COUNT_OFFSET, USER_META_FIXED,
-        USER_META_NONE, USER_META_OFFSETS16, USER_META_OFFSETS32, append_column_rank_checkpoint,
-        append_row_rank_checkpoint, packed_width, put_packed, put_var_u32,
+        HYBRID_EXTERNAL_BASE_TOKEN, HYBRID_EXTERNAL_ESCAPE_TOKEN, HYBRID_INLINE_MAX_LEN,
+        HYBRID_LONG_INLINE_TOKEN, HYBRID_REFERENCED_FLAG, KNOWN_META_BITS, MAX_COLUMN_STATE_CELLS,
+        MAX_COLUMNIZED_INPUT_BYTES, RANK_CHECKPOINT_STRIDE, ROW_RANK_ENTRY_LEN,
+        ROW_TAG_HAS_OLD_VERSION, RecordKind, RowV2CellState as CellState,
+        RowV2ColumnStateEncoding as StateEncoding, RowV2ColumnValueEncoding as ValueEncoding,
+        SPLIT_COLUMNS_BLOCK_MAGIC, USER_META_FIXED, USER_META_NONE, USER_META_OFFSETS16,
+        USER_META_OFFSETS32, append_column_rank_checkpoint, append_row_rank_checkpoint,
+        packed_width, put_packed, put_var_u32,
     },
 };
-use crate::table::{Error, Result, VALUE_VERSION_LEN, Value, blobtable::BlobRef};
+use crate::table::{Error, NO_COMPRESSION, Result, VALUE_VERSION_LEN, Value, blobtable::BlobRef};
 
 // Block V1 historically sized the serialized BlobRef payload with
 // `size_of::<BlobRef>()`. On 64-bit targets that produced four trailing zero
@@ -57,9 +58,15 @@ struct CellSpan {
     value_len: u32,
 }
 
-#[derive(Default)]
 struct ColumnInput<'a> {
+    id: u32,
+    layout: ColumnEncodingLayout,
     states: Vec<CellState>,
+    values: Vec<&'a [u8]>,
+}
+
+struct HybridColumnInput<'a> {
+    layout: ColumnEncodingLayout,
     values: Vec<&'a [u8]>,
 }
 
@@ -67,7 +74,7 @@ struct ColumnInput<'a> {
 struct PreparedSplitEntry<'a> {
     kind: RecordKind,
     blob: Option<BlobRef>,
-    table_id: i64,
+    table_id: Option<i64>,
     row_v2_cells: Option<&'a [CellSpan]>,
     value: &'a [u8],
     input_value_len: usize,
@@ -153,6 +160,13 @@ const OVERLAP_MATCH_BYTES: usize = 32;
 const OVERLAP_ANCHOR_BYTES: usize = 4;
 const OVERLAP_SAMPLE_BYTES: usize = OVERLAP_SEARCH_BYTES + OVERLAP_MATCH_BYTES - 1;
 const END_CHECKPOINT_STRIDE: usize = 64;
+// Minimum size improvement for admission estimates and encoded finalists.
+const MIN_TRANSFORM_SAVINGS_BYTES: usize = 32;
+// Tokens 65..254 carry the ordinal directly; 255 carries a ULEB ordinal.
+const HYBRID_SHORT_EXTERNAL_ORDINALS: usize =
+    (HYBRID_EXTERNAL_ESCAPE_TOKEN - HYBRID_EXTERNAL_BASE_TOKEN) as usize;
+// Preserve a useful columnized block when the next table would make it Raw.
+const TABLE_BOUNDARY_CUT_TARGET_DIVISOR: usize = 4;
 
 struct OverlapSample {
     bytes: Vec<u8>,
@@ -280,9 +294,12 @@ fn next_periodic_suffix_len(
 
 #[derive(Default)]
 struct ColumnSizeStats {
+    payload_sizes: ColumnSerializedSizes,
     value_count: usize,
     null_count: usize,
     total_value_bytes: usize,
+    hybrid_inline_value_bytes: usize,
+    hybrid_choice: HybridColumnChoice,
     fixed_value_width: Option<usize>,
     mixed_value_widths: bool,
     // Map values are stable slots into this vector. Slots survive the
@@ -413,6 +430,7 @@ struct ProjectedColumnStats {
     value_count: usize,
     null_count: usize,
     total_value_bytes: usize,
+    hybrid_inline_value_bytes: usize,
     fixed_value_width: Option<usize>,
     mixed_value_widths: bool,
     distinct_value_count: usize,
@@ -431,6 +449,17 @@ impl ColumnSizeStats {
         row: &[u8],
         projected: ProjectedColumnStats,
     ) -> Result<()> {
+        if cell.state == CellState::Null {
+            self.null_count = self
+                .null_count
+                .checked_add(1)
+                .ok_or(Error::InvalidFileSize)?;
+            return if self.null_count == projected.null_count {
+                Ok(())
+            } else {
+                Err(Error::InvalidFileSize)
+            };
+        }
         match cell.state {
             CellState::Value => {
                 let value = cell.value(row)?;
@@ -476,12 +505,13 @@ impl ColumnSizeStats {
                     self.last_value = Some(OverlapSample::new(value));
                 }
             }
-            CellState::Null => {}
+            CellState::Null => unreachable!("handled above"),
             CellState::Absent => {}
         }
         self.value_count = projected.value_count;
         self.null_count = projected.null_count;
         self.total_value_bytes = projected.total_value_bytes;
+        self.hybrid_inline_value_bytes = projected.hybrid_inline_value_bytes;
         self.fixed_value_width = projected.fixed_value_width;
         self.mixed_value_widths = projected.mixed_value_widths;
         self.distinct_value_bytes = projected.distinct_value_bytes;
@@ -499,11 +529,16 @@ impl ColumnSizeStats {
         Ok(())
     }
 
-    fn projected(&self, cell: Option<(&CellSpan, &[u8])>) -> Result<ProjectedColumnStats> {
+    fn projected(
+        &self,
+        cell: Option<(&CellSpan, &[u8])>,
+        referenced_layout_enabled: bool,
+    ) -> Result<ProjectedColumnStats> {
         let mut stats = ProjectedColumnStats {
             value_count: self.value_count,
             null_count: self.null_count,
             total_value_bytes: self.total_value_bytes,
+            hybrid_inline_value_bytes: self.hybrid_inline_value_bytes,
             fixed_value_width: self.fixed_value_width,
             mixed_value_widths: self.mixed_value_widths,
             distinct_value_count: self.distinct_values.len(),
@@ -534,6 +569,12 @@ impl ColumnSizeStats {
                     .total_value_bytes
                     .checked_add(value.len())
                     .ok_or(Error::InvalidFileSize)?;
+                if referenced_layout_enabled {
+                    stats.hybrid_inline_value_bytes = stats
+                        .hybrid_inline_value_bytes
+                        .checked_add(hybrid_inline_value_len(value.len())?)
+                        .ok_or(Error::InvalidFileSize)?;
+                }
                 if let Some(previous) = &self.last_value {
                     stats.base_overlap = stats
                         .base_overlap
@@ -1043,93 +1084,113 @@ fn encode_column(
     })
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct TableRun {
-    id: i64,
-    first_row: usize,
+struct BlockSizeModel {
+    table_id: Option<i64>,
     row_count: usize,
-}
-
-struct RunSizeModel {
-    table: TableRun,
     row_v2_input_bytes: usize,
     row_v2_cell_count: usize,
     raw_value_count: usize,
     non_row_v2_raw_value_count: usize,
     columns: BTreeMap<u32, ColumnSizeStats>,
-    raw_fallback: bool,
-    layout_directory_size: usize,
-    layout_column_area_size: usize,
-    layout_raw_row_v2_size: usize,
+    // Column value metadata and sorted ID deltas do not change when an
+    // unrelated row is appended. Bitmap costs are added from the mixed count.
+    column_payload_sizes: ColumnSerializedSizes,
+    pure_columns: usize,
+    // Mixed/unknown table keys or column resource caps permanently select Raw
+    // for this block; reset starts a new model.
+    raw_only: bool,
+    sparse_record_size: usize,
+    hybrid_inline_record_size: usize,
+    hybrid_state: HybridSizeState,
+    hybrid_selected_ids: BTreeSet<u32>,
 }
 
 #[derive(Clone, Copy, Default)]
-struct RunSerializedSizes {
+struct ColumnSerializedSizes {
     directory: usize,
     column_area: usize,
-    raw_row_v2: usize,
+}
+
+impl ColumnSerializedSizes {
+    fn add(&mut self, other: Self) -> Result<()> {
+        add_size(&mut self.directory, other.directory)?;
+        add_size(&mut self.column_area, other.column_area)
+    }
+
+    fn replace(&mut self, old: Self, new: Self) -> Result<()> {
+        self.directory = self
+            .directory
+            .checked_sub(old.directory)
+            .and_then(|size| size.checked_add(new.directory))
+            .ok_or(Error::InvalidFileSize)?;
+        self.column_area = self
+            .column_area
+            .checked_sub(old.column_area)
+            .and_then(|size| size.checked_add(new.column_area))
+            .ok_or(Error::InvalidFileSize)?;
+        Ok(())
+    }
+
+    fn scaled(self, count: usize) -> Result<Self> {
+        Ok(Self {
+            directory: self
+                .directory
+                .checked_mul(count)
+                .ok_or(Error::InvalidFileSize)?,
+            column_area: self
+                .column_area
+                .checked_mul(count)
+                .ok_or(Error::InvalidFileSize)?,
+        })
+    }
 }
 
 struct ProjectedCellStats {
     id: u32,
     stats: ProjectedColumnStats,
+    payload_sizes: ColumnSerializedSizes,
+    hybrid_choice: HybridColumnChoice,
 }
 
-struct ProjectedRunSize {
-    serialized: RunSerializedSizes,
-    raw_fallback: bool,
+struct ProjectedBlockSize {
+    serialized: ColumnSerializedSizes,
+    payload: ColumnSerializedSizes,
+    pure_columns: usize,
+    raw_only: bool,
     columnized: bool,
 }
 
-impl RunSerializedSizes {
-    fn add_to(
-        self,
-        directory: &mut usize,
-        column_area: &mut usize,
-        raw_row_v2: &mut usize,
-    ) -> Result<()> {
-        add_size(directory, self.directory)?;
-        add_size(column_area, self.column_area)?;
-        add_size(raw_row_v2, self.raw_row_v2)
-    }
-}
-
-impl RunSizeModel {
-    fn new(id: i64, first_row: usize) -> Self {
+impl BlockSizeModel {
+    fn new(table_id: Option<i64>) -> Self {
         Self {
-            table: TableRun {
-                id,
-                first_row,
-                row_count: 0,
-            },
+            table_id,
+            row_count: 0,
             row_v2_input_bytes: 0,
             row_v2_cell_count: 0,
             raw_value_count: 0,
             non_row_v2_raw_value_count: 0,
             columns: BTreeMap::new(),
-            raw_fallback: false,
-            layout_directory_size: 0,
-            layout_column_area_size: 0,
-            layout_raw_row_v2_size: 0,
-        }
-    }
-
-    fn serialized_sizes(&self) -> RunSerializedSizes {
-        RunSerializedSizes {
-            directory: self.layout_directory_size,
-            column_area: self.layout_column_area_size,
-            raw_row_v2: self.layout_raw_row_v2_size,
+            column_payload_sizes: ColumnSerializedSizes::default(),
+            pure_columns: 0,
+            raw_only: false,
+            sparse_record_size: 0,
+            hybrid_inline_record_size: 0,
+            hybrid_state: HybridSizeState::default(),
+            hybrid_selected_ids: BTreeSet::new(),
         }
     }
 
     fn add_row(
         &mut self,
         entry: &PreparedSplitEntry<'_>,
-        projection: ProjectedRunSize,
+        projection: ProjectedBlockSize,
         projected_cells: &[ProjectedCellStats],
+        sparse_record_size: usize,
+        hybrid_inline_record_size: usize,
+        hybrid_state: HybridSizeState,
+        referenced_layout_enabled: bool,
     ) -> Result<()> {
-        self.table.row_count = self
-            .table
+        self.row_count = self
             .row_count
             .checked_add(1)
             .ok_or(Error::InvalidFileSize)?;
@@ -1155,15 +1216,44 @@ impl RunSizeModel {
                 .row_v2_cell_count
                 .checked_add(cells.len())
                 .ok_or(Error::InvalidFileSize)?;
+            self.sparse_record_size = self
+                .sparse_record_size
+                .checked_add(sparse_record_size)
+                .ok_or(Error::InvalidFileSize)?;
+            self.hybrid_inline_record_size = self
+                .hybrid_inline_record_size
+                .checked_add(hybrid_inline_record_size)
+                .ok_or(Error::InvalidFileSize)?;
         }
-        if projection.raw_fallback {
-            self.raw_fallback = true;
+        if projection.raw_only {
+            self.raw_only = true;
             self.columns.clear();
-        } else if !self.raw_fallback {
+            self.column_payload_sizes = ColumnSerializedSizes::default();
+            self.pure_columns = 0;
+            self.hybrid_state = HybridSizeState::default();
+            self.hybrid_selected_ids.clear();
+        } else if !self.raw_only {
             if cells.len() != projected_cells.len() {
                 return Err(Error::InvalidFileSize);
             }
-            for (cell, projected) in cells.iter().zip(projected_cells) {
+            if referenced_layout_enabled {
+                for projected in projected_cells {
+                    let was_selected = self
+                        .columns
+                        .get(&projected.id)
+                        .is_some_and(|column| column.hybrid_choice.selected());
+                    let is_selected = projected.hybrid_choice.selected();
+                    if was_selected != is_selected {
+                        if is_selected {
+                            self.hybrid_selected_ids.insert(projected.id);
+                        } else {
+                            self.hybrid_selected_ids.remove(&projected.id);
+                        }
+                    }
+                }
+            }
+            self.hybrid_state = hybrid_state;
+            let checked_id = |cell: &CellSpan, projected: &ProjectedCellStats| -> Result<u32> {
                 if cell.id == 0 {
                     return Err(Error::Other(
                         "Split RowV2 column id must be positive".to_owned(),
@@ -1172,16 +1262,40 @@ impl RunSizeModel {
                 if cell.id != projected.id {
                     return Err(Error::InvalidFileSize);
                 }
-                self.columns.entry(cell.id).or_default().apply_projected(
-                    cell,
-                    entry.value,
-                    projected.stats,
-                )?;
+                Ok(cell.id)
+            };
+            // Rows that contain exactly the same sorted IDs as the existing
+            // columns can update them in order instead of searching the tree
+            // once per cell. Rows with missing or new IDs keep the entry path.
+            let aligned = self.columns.len() == cells.len()
+                && self
+                    .columns
+                    .keys()
+                    .copied()
+                    .eq(cells.iter().map(|cell| cell.id));
+            if aligned {
+                for (column, (cell, projected)) in self
+                    .columns
+                    .values_mut()
+                    .zip(cells.iter().zip(projected_cells))
+                {
+                    checked_id(cell, projected)?;
+                    column.apply_projected(cell, entry.value, projected.stats)?;
+                    column.payload_sizes = projected.payload_sizes;
+                    column.hybrid_choice = projected.hybrid_choice;
+                }
+            } else {
+                for (cell, projected) in cells.iter().zip(projected_cells) {
+                    let id = checked_id(cell, projected)?;
+                    let column = self.columns.entry(id).or_default();
+                    column.apply_projected(cell, entry.value, projected.stats)?;
+                    column.payload_sizes = projected.payload_sizes;
+                    column.hybrid_choice = projected.hybrid_choice;
+                }
             }
+            self.column_payload_sizes = projection.payload;
+            self.pure_columns = projection.pure_columns;
         }
-        self.layout_directory_size = projection.serialized.directory;
-        self.layout_column_area_size = projection.serialized.column_area;
-        self.layout_raw_row_v2_size = projection.serialized.raw_row_v2;
         Ok(())
     }
 }
@@ -1196,86 +1310,410 @@ fn var_u32_len(value: u32) -> usize {
     }
 }
 
+fn var_u64_len(value: u64) -> usize {
+    let bits = 64 - value.leading_zeros() as usize;
+    bits.max(1).div_ceil(7)
+}
+
+fn put_var_u64(output: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        output.push((value as u8 & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    output.push(value as u8);
+}
+
+fn sparse_record_len(cells: &[CellSpan]) -> Result<usize> {
+    let count = u32::try_from(cells.len()).map_err(|_| Error::InvalidFileSize)?;
+    let mut len = var_u32_len(count);
+    let mut previous_id = 0u32;
+    for cell in cells {
+        let delta = cell
+            .id
+            .checked_sub(previous_id)
+            .ok_or(Error::InvalidFileSize)?;
+        if delta == 0 {
+            return Err(Error::InvalidFileSize);
+        }
+        let tag = (u64::from(delta) << 1) | u64::from(cell.state == CellState::Null);
+        add_size(&mut len, var_u64_len(tag))?;
+        if cell.state == CellState::Value {
+            add_size(&mut len, var_u32_len(cell.value_len))?;
+            add_size(&mut len, cell.value_len as usize)?;
+        }
+        previous_id = cell.id;
+    }
+    Ok(len)
+}
+
+fn hybrid_inline_value_len(value_len: usize) -> Result<usize> {
+    let mut size = value_len.checked_add(1).ok_or(Error::InvalidFileSize)?;
+    if value_len > usize::from(HYBRID_INLINE_MAX_LEN) {
+        let len = u32::try_from(value_len).map_err(|_| Error::InvalidFileSize)?;
+        add_size(&mut size, var_u32_len(len))?;
+    }
+    Ok(size)
+}
+
+fn hybrid_inline_record_len(cells: &[CellSpan]) -> Result<usize> {
+    let count = u32::try_from(cells.len()).map_err(|_| Error::InvalidFileSize)?;
+    let mut len = var_u32_len(count);
+    let mut previous_id = 0u32;
+    for cell in cells {
+        let delta = cell
+            .id
+            .checked_sub(previous_id)
+            .filter(|delta| *delta != 0)
+            .ok_or(Error::InvalidFileSize)?;
+        let tag = (u64::from(delta) << 1) | u64::from(cell.state == CellState::Null);
+        add_size(&mut len, var_u64_len(tag))?;
+        if cell.state == CellState::Value {
+            add_size(&mut len, hybrid_inline_value_len(cell.value_len as usize)?)?;
+        }
+        previous_id = cell.id;
+    }
+    Ok(len)
+}
+
+fn hybrid_external_token_len(count: usize, constant: bool) -> Result<usize> {
+    if constant {
+        return Ok(count);
+    }
+    let short_count = count.min(HYBRID_SHORT_EXTERNAL_ORDINALS);
+    let two_byte_ordinal_count = count
+        .min(1 << 14)
+        .saturating_sub(HYBRID_SHORT_EXTERNAL_ORDINALS);
+    let three_byte_ordinal_count = count.saturating_sub(1 << 14);
+    checked_sum(&[
+        short_count,
+        two_byte_ordinal_count
+            .checked_mul(3)
+            .ok_or(Error::InvalidFileSize)?,
+        three_byte_ordinal_count
+            .checked_mul(4)
+            .ok_or(Error::InvalidFileSize)?,
+    ])
+}
+
+fn append_sparse_record(output: &mut Vec<u8>, value: &[u8], cells: &[CellSpan]) -> Result<()> {
+    put_var_u32(
+        output,
+        u32::try_from(cells.len()).map_err(|_| Error::InvalidFileSize)?,
+    );
+    let mut previous_id = 0u32;
+    for cell in cells {
+        let delta = cell
+            .id
+            .checked_sub(previous_id)
+            .ok_or(Error::InvalidFileSize)?;
+        if delta == 0 {
+            return Err(Error::InvalidFileSize);
+        }
+        let tag = (u64::from(delta) << 1) | u64::from(cell.state == CellState::Null);
+        put_var_u64(output, tag);
+        if cell.state == CellState::Value {
+            put_var_u32(output, cell.value_len);
+            output.extend_from_slice(cell.value(value)?);
+        }
+        previous_id = cell.id;
+    }
+    Ok(())
+}
+
+fn append_hybrid_record<'a>(
+    output: &mut Vec<u8>,
+    row: &'a [u8],
+    cells: &[CellSpan],
+    columns: &mut BTreeMap<u32, HybridColumnInput<'a>>,
+) -> Result<()> {
+    put_var_u32(
+        output,
+        u32::try_from(cells.len()).map_err(|_| Error::InvalidFileSize)?,
+    );
+    let mut previous_id = 0u32;
+    for cell in cells {
+        let delta = cell
+            .id
+            .checked_sub(previous_id)
+            .filter(|delta| *delta != 0)
+            .ok_or(Error::InvalidFileSize)?;
+        let tag = (u64::from(delta) << 1) | u64::from(cell.state == CellState::Null);
+        put_var_u64(output, tag);
+        if cell.state == CellState::Value {
+            let value = cell.value(row)?;
+            if let Some(column) = columns.get_mut(&cell.id) {
+                let ordinal = if column.layout.value_encoding == ValueEncoding::Constant {
+                    0
+                } else {
+                    column.values.len()
+                };
+                if ordinal < HYBRID_SHORT_EXTERNAL_ORDINALS {
+                    output.push(HYBRID_EXTERNAL_BASE_TOKEN + ordinal as u8);
+                } else {
+                    output.push(HYBRID_EXTERNAL_ESCAPE_TOKEN);
+                    put_var_u32(
+                        output,
+                        u32::try_from(ordinal).map_err(|_| Error::InvalidFileSize)?,
+                    );
+                }
+                column.values.push(value);
+            } else if value.len() <= usize::from(HYBRID_INLINE_MAX_LEN) {
+                output.push(value.len() as u8);
+                output.extend_from_slice(value);
+            } else {
+                output.push(HYBRID_LONG_INLINE_TOKEN);
+                put_var_u32(
+                    output,
+                    u32::try_from(value.len()).map_err(|_| Error::InvalidFileSize)?,
+                );
+                output.extend_from_slice(value);
+            }
+        }
+        previous_id = cell.id;
+    }
+    Ok(())
+}
+
 fn add_size(size: &mut usize, amount: usize) -> Result<()> {
     *size = size.checked_add(amount).ok_or(Error::InvalidFileSize)?;
     Ok(())
 }
 
-fn add_column_layout_size(
-    directory_size: &mut usize,
-    column_area_size: &mut usize,
-    id_delta: u32,
-    layout: ColumnEncodingLayout,
-) -> Result<()> {
-    add_size(directory_size, var_u32_len(id_delta))?;
-    add_size(directory_size, 1)?;
-    add_size(directory_size, var_u32_len(layout.value_count))?;
+fn column_layout_sizes(layout: ColumnEncodingLayout) -> Result<ColumnSerializedSizes> {
+    let mut sizes = ColumnSerializedSizes {
+        directory: 1 + var_u32_len(layout.value_count),
+        column_area: 0,
+    };
     if layout.aux != 0 {
-        add_size(directory_size, var_u32_len(layout.aux))?;
-    }
-    if layout.state_encoding == StateEncoding::Bitmaps {
-        let state_len = u32::try_from(layout.state_len).map_err(|_| Error::InvalidFileSize)?;
-        add_size(directory_size, var_u32_len(state_len))?;
-        add_size(column_area_size, layout.state_len)?;
-        let ranks_len = u32::try_from(layout.ranks_len).map_err(|_| Error::InvalidFileSize)?;
-        add_size(directory_size, var_u32_len(ranks_len))?;
-        add_size(column_area_size, layout.ranks_len)?;
+        add_size(&mut sizes.directory, var_u32_len(layout.aux))?;
     }
     if let Some(inline_value_len) = layout.inline_value_len {
         let len = u32::try_from(inline_value_len).map_err(|_| Error::InvalidFileSize)?;
-        add_size(directory_size, var_u32_len(len))?;
-        add_size(directory_size, inline_value_len)?;
+        add_size(&mut sizes.directory, var_u32_len(len))?;
+        add_size(&mut sizes.directory, inline_value_len)?;
     } else if layout.value_count != 0 {
         let values_len = u32::try_from(layout.values_len).map_err(|_| Error::InvalidFileSize)?;
-        add_size(directory_size, var_u32_len(values_len))?;
-        add_size(column_area_size, layout.values_len)?;
+        add_size(&mut sizes.directory, var_u32_len(values_len))?;
+        add_size(&mut sizes.column_area, layout.values_len)?;
     }
-    Ok(())
+    Ok(sizes)
 }
 
-struct RunSizeProjection<'a, 'value> {
-    run: Option<&'a RunSizeModel>,
+#[derive(Clone, Copy, Default)]
+struct HybridColumnChoice {
+    layout: Option<ColumnEncodingLayout>,
+    sizes: ColumnSerializedSizes,
+    inline_value_bytes: usize,
+    token_bytes: usize,
+}
+
+impl HybridColumnChoice {
+    fn selected(self) -> bool {
+        self.layout.is_some()
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct HybridSizeState {
+    payload: ColumnSerializedSizes,
+    id_delta_bytes: usize,
+    inline_value_bytes: usize,
+    external_token_bytes: usize,
+    column_count: usize,
+}
+
+impl HybridSizeState {
+    fn replace_choice(&mut self, old: HybridColumnChoice, new: HybridColumnChoice) -> Result<()> {
+        self.payload.replace(old.sizes, new.sizes)?;
+        self.inline_value_bytes = self
+            .inline_value_bytes
+            .checked_sub(old.inline_value_bytes)
+            .and_then(|size| size.checked_add(new.inline_value_bytes))
+            .ok_or(Error::InvalidFileSize)?;
+        self.external_token_bytes = self
+            .external_token_bytes
+            .checked_sub(old.token_bytes)
+            .and_then(|size| size.checked_add(new.token_bytes))
+            .ok_or(Error::InvalidFileSize)?;
+        self.column_count = self
+            .column_count
+            .checked_sub(usize::from(old.selected()))
+            .and_then(|count| count.checked_add(usize::from(new.selected())))
+            .ok_or(Error::InvalidFileSize)?;
+        Ok(())
+    }
+
+    fn replace_id_delta(&mut self, old: usize, new: usize) -> Result<()> {
+        self.id_delta_bytes = self
+            .id_delta_bytes
+            .checked_sub(old)
+            .and_then(|size| size.checked_add(new))
+            .ok_or(Error::InvalidFileSize)?;
+        Ok(())
+    }
+
+    fn directory_size(self) -> Result<usize> {
+        self.payload
+            .directory
+            .checked_add(self.id_delta_bytes)
+            .ok_or(Error::InvalidFileSize)
+    }
+
+    fn row_record_size(self, all_inline_record_size: usize) -> Result<usize> {
+        all_inline_record_size
+            .checked_sub(self.inline_value_bytes)
+            .and_then(|size| size.checked_add(self.external_token_bytes))
+            .ok_or(Error::InvalidFileSize)
+    }
+}
+
+fn hybrid_column_choice(id: u32, stats: ProjectedColumnStats) -> Result<HybridColumnChoice> {
+    // A one-byte uncompressed saving on a unique fixed-width value does not
+    // justify another read-time lookup. Require actual repetition first.
+    if stats.value_count == 0 || stats.distinct_value_count == stats.value_count {
+        return Ok(HybridColumnChoice::default());
+    }
+    let layout = stats.encoding_layout(stats.value_count)?;
+    if layout.state_encoding != StateEncoding::AllValue {
+        return Err(Error::InvalidFileSize);
+    }
+    let sizes = column_layout_sizes(layout)?;
+    let token_bytes = hybrid_external_token_len(
+        stats.value_count,
+        layout.value_encoding == ValueEncoding::Constant,
+    )?;
+    // Use the worst possible ID-delta width for this column so its choice is
+    // independent of neighboring choices. The full directory cost still uses
+    // the actual deltas between selected column IDs.
+    let external_bytes = checked_sum(&[
+        sizes.directory,
+        sizes.column_area,
+        token_bytes,
+        var_u32_len(id),
+    ])?;
+    if external_bytes >= stats.hybrid_inline_value_bytes {
+        return Ok(HybridColumnChoice::default());
+    }
+    Ok(HybridColumnChoice {
+        layout: Some(layout),
+        sizes,
+        inline_value_bytes: stats.hybrid_inline_value_bytes,
+        token_bytes,
+    })
+}
+
+fn project_hybrid_columns(
+    model: Option<&BlockSizeModel>,
+    cells: &mut [ProjectedCellStats],
+) -> Result<HybridSizeState> {
+    let mut state = model.map_or(HybridSizeState::default(), |model| model.hybrid_state);
+    let empty = BTreeSet::new();
+    let selected_ids = model.map_or(&empty, |model| &model.hybrid_selected_ids);
+    let mut added = BTreeSet::new();
+    let mut removed = BTreeSet::new();
+    for cell in cells {
+        let old = model
+            .and_then(|model| model.columns.get(&cell.id))
+            .map_or(HybridColumnChoice::default(), |column| column.hybrid_choice);
+        let new = hybrid_column_choice(cell.id, cell.stats)?;
+        state.replace_choice(old, new)?;
+        cell.hybrid_choice = new;
+        if old.selected() == new.selected() {
+            continue;
+        }
+        let old_predecessor = selected_ids
+            .range(..cell.id)
+            .rev()
+            .find(|id| !removed.contains(*id))
+            .copied()
+            .unwrap_or(0);
+        let inserted_predecessor = added.range(..cell.id).next_back().copied().unwrap_or(0);
+        let predecessor = old_predecessor.max(inserted_predecessor);
+        let successor = selected_ids
+            .range((Excluded(cell.id), Unbounded))
+            .next()
+            .copied();
+        let gap = successor.map_or(0, |next| var_u32_len(next - predecessor));
+        let left = var_u32_len(cell.id - predecessor);
+        let right = successor.map_or(0, |next| var_u32_len(next - cell.id));
+        if new.selected() {
+            state.replace_id_delta(gap, left + right)?;
+            added.insert(cell.id);
+        } else {
+            state.replace_id_delta(left + right, gap)?;
+            removed.insert(cell.id);
+        }
+    }
+    Ok(state)
+}
+
+fn bitmap_state_sizes(row_count: usize) -> Result<ColumnSerializedSizes> {
+    let state_len = row_count
+        .div_ceil(8)
+        .checked_mul(2)
+        .ok_or(Error::InvalidFileSize)?;
+    let ranks_len = row_count
+        .div_ceil(RANK_CHECKPOINT_STRIDE)
+        .checked_mul(COLUMN_RANK_ENTRY_LEN)
+        .ok_or(Error::InvalidFileSize)?;
+    Ok(ColumnSerializedSizes {
+        directory: var_u32_len(u32::try_from(state_len).map_err(|_| Error::InvalidFileSize)?)
+            + var_u32_len(u32::try_from(ranks_len).map_err(|_| Error::InvalidFileSize)?),
+        column_area: state_len
+            .checked_add(ranks_len)
+            .ok_or(Error::InvalidFileSize)?,
+    })
+}
+
+struct BlockSizeProjection<'a, 'value> {
+    model: Option<&'a BlockSizeModel>,
     entry: Option<&'a PreparedSplitEntry<'value>>,
+    referenced_layout_enabled: bool,
 }
 
-struct RunProjectionContext {
+struct BlockProjectionContext {
     physical_row_count: usize,
-    row_v2_input_bytes: usize,
     has_columns: bool,
-    resource_fallback: bool,
+    raw_only: bool,
 }
 
-impl RunSizeProjection<'_, '_> {
-    fn project(&self, projected_cells: &mut Vec<ProjectedCellStats>) -> Result<ProjectedRunSize> {
+impl BlockSizeProjection<'_, '_> {
+    fn project(&self, projected_cells: &mut Vec<ProjectedCellStats>) -> Result<ProjectedBlockSize> {
         projected_cells.clear();
-        let mut sizes = RunSerializedSizes::default();
         let context = self.context()?;
-        if context.resource_fallback || !context.has_columns {
-            sizes.raw_row_v2 = context.row_v2_input_bytes;
-            return Ok(ProjectedRunSize {
-                serialized: sizes,
-                raw_fallback: context.resource_fallback,
+        if context.raw_only || !context.has_columns {
+            return Ok(ProjectedBlockSize {
+                serialized: ColumnSerializedSizes::default(),
+                payload: ColumnSerializedSizes::default(),
+                pure_columns: 0,
+                raw_only: context.raw_only,
                 columnized: false,
             });
         }
         projected_cells.reserve(self.pending_cells().len());
-        self.add_layout_size(
-            context.physical_row_count,
-            &mut sizes.directory,
-            &mut sizes.column_area,
-            projected_cells,
-        )?;
-        Ok(ProjectedRunSize {
-            serialized: sizes,
-            raw_fallback: false,
+        let (payload, column_count, pure_columns) =
+            self.project_column_payload(context.physical_row_count, projected_cells)?;
+        // A column that was ever absent or mixed cannot become all-Value or
+        // all-NULL later. Only cells in this row can remain pure, so untouched
+        // columns need no individual layout projection.
+        let mixed_columns = column_count
+            .checked_sub(pure_columns)
+            .ok_or(Error::InvalidFileSize)?;
+        let mut serialized = payload;
+        serialized.add(bitmap_state_sizes(context.physical_row_count)?.scaled(mixed_columns)?)?;
+        Ok(ProjectedBlockSize {
+            serialized,
+            payload,
+            pure_columns,
+            raw_only: false,
             columnized: true,
         })
     }
 
-    fn context(&self) -> Result<RunProjectionContext> {
+    fn context(&self) -> Result<BlockProjectionContext> {
         let physical_row_count = self
-            .run
-            .map_or(0, |run| run.table.row_count)
+            .model
+            .map_or(0, |model| model.row_count)
             .checked_add(usize::from(self.entry.is_some()))
             .ok_or(Error::InvalidFileSize)?;
         let pending = self
@@ -1283,16 +1721,22 @@ impl RunSizeProjection<'_, '_> {
             .filter(|entry| entry.row_v2_cells.is_some())
             .map_or(0, |entry| entry.input_value_len);
         let row_v2_input_bytes = self
-            .run
-            .map_or(0, |run| run.row_v2_input_bytes)
+            .model
+            .map_or(0, |model| model.row_v2_input_bytes)
             .checked_add(pending)
             .ok_or(Error::InvalidFileSize)?;
-        if self.run.is_some_and(|run| run.raw_fallback) {
-            return Ok(RunProjectionContext {
+        let table_not_eligible = self.model.is_some_and(|model| model.table_id.is_none())
+            || self.entry.is_some_and(|entry| {
+                entry.table_id.is_none()
+                    || self
+                        .model
+                        .is_some_and(|model| model.table_id != entry.table_id)
+            });
+        if table_not_eligible || self.model.is_some_and(|model| model.raw_only) {
+            return Ok(BlockProjectionContext {
                 physical_row_count,
-                row_v2_input_bytes,
                 has_columns: false,
-                resource_fallback: true,
+                raw_only: true,
             });
         }
         let pending = self
@@ -1300,11 +1744,11 @@ impl RunSizeProjection<'_, '_> {
             .and_then(|entry| entry.row_v2_cells)
             .map_or(0, <[CellSpan]>::len);
         let row_v2_cell_count = self
-            .run
-            .map_or(0, |run| run.row_v2_cell_count)
+            .model
+            .map_or(0, |model| model.row_v2_cell_count)
             .checked_add(pending)
             .ok_or(Error::InvalidFileSize)?;
-        let existing_column_count = self.run.map_or(0, |run| run.columns.len());
+        let existing_column_count = self.model.map_or(0, |model| model.columns.len());
         let pending_column_count = self.pending_cells().len();
         let column_count_upper_bound = existing_column_count
             .checked_add(pending_column_count)
@@ -1320,16 +1764,15 @@ impl RunSizeProjection<'_, '_> {
         let matrix_size = physical_row_count
             .checked_mul(column_count)
             .ok_or(Error::InvalidFileSize)?;
-        let resource_fallback = physical_row_count > u16::MAX as usize
+        let raw_only = physical_row_count > u16::MAX as usize
             || column_count > u16::MAX as usize
             || row_v2_input_bytes > MAX_COLUMNIZED_INPUT_BYTES
             || row_v2_cell_count > MAX_COLUMN_STATE_CELLS
             || matrix_size > MAX_COLUMN_STATE_CELLS;
-        Ok(RunProjectionContext {
+        Ok(BlockProjectionContext {
             physical_row_count,
-            row_v2_input_bytes,
             has_columns: column_count != 0,
-            resource_fallback,
+            raw_only,
         })
     }
 
@@ -1341,7 +1784,7 @@ impl RunSizeProjection<'_, '_> {
 
     fn merged_column_count(&self) -> Result<usize> {
         let empty_columns = BTreeMap::new();
-        let columns = self.run.map_or(&empty_columns, |run| &run.columns);
+        let columns = self.model.map_or(&empty_columns, |model| &model.columns);
         let mut existing = columns.keys().copied().peekable();
         let mut pending = self.pending_cells().iter().map(|cell| cell.id).peekable();
         let mut count = 0usize;
@@ -1370,80 +1813,132 @@ impl RunSizeProjection<'_, '_> {
         Ok(count)
     }
 
-    fn add_layout_size(
+    fn project_column_payload(
         &self,
         rows: usize,
-        directory_size: &mut usize,
-        column_area_size: &mut usize,
         projected_cells: &mut Vec<ProjectedCellStats>,
-    ) -> Result<()> {
+    ) -> Result<(ColumnSerializedSizes, usize, usize)> {
         let empty_columns = BTreeMap::new();
-        let columns = self.run.map_or(&empty_columns, |run| &run.columns);
+        let columns = self.model.map_or(&empty_columns, |model| &model.columns);
+        let mut payload = self
+            .model
+            .map_or(ColumnSerializedSizes::default(), |model| {
+                model.column_payload_sizes
+            });
+        let mut column_count = columns.len();
+        let mut pure_columns = if self.entry.is_none() {
+            self.model.map_or(0, |model| model.pure_columns)
+        } else {
+            0
+        };
         let empty_stats = ColumnSizeStats::default();
-        let mut existing = columns.iter().peekable();
-        let mut pending = self.pending_cells().iter().peekable();
-        let mut previous_id = 0u32;
-        while existing.peek().is_some() || pending.peek().is_some() {
-            let existing_id = existing.peek().map(|(id, _)| **id);
-            let pending_id = pending.peek().map(|cell| cell.id);
-            let id = match (existing_id, pending_id) {
-                (Some(existing), Some(pending)) => existing.min(pending),
-                (Some(existing), None) => existing,
-                (None, Some(pending)) => pending,
-                (None, None) => unreachable!(),
-            };
-            let stats = if existing_id == Some(id) {
-                existing.next().expect("peeked").1
-            } else {
-                &empty_stats
-            };
-            let cell = if pending_id == Some(id) {
-                Some(pending.next().expect("peeked"))
-            } else {
-                None
-            };
-            let projected = stats.projected(cell.map(|cell| {
-                (
-                    cell,
-                    self.entry.expect("pending cell belongs to an entry").value,
-                )
-            }))?;
-            let layout = projected.encoding_layout(rows)?;
-            if cell.is_some() {
-                projected_cells.push(ProjectedCellStats {
-                    id,
-                    stats: projected,
-                });
-            }
-            let id_delta = id.checked_sub(previous_id).ok_or(Error::InvalidFileSize)?;
-            if id == 0 || id_delta == 0 {
+        let value = self.entry.map_or(&[][..], |entry| entry.value);
+        let mut previous_pending_id = 0u32;
+        let mut previous_new_id = 0u32;
+        // Column IDs and RowV2 cell IDs are both sorted. A complete match is
+        // common for fixed layouts and avoids a tree search for every cell.
+        let aligned = columns.len() == self.pending_cells().len()
+            && columns
+                .keys()
+                .copied()
+                .eq(self.pending_cells().iter().map(|cell| cell.id));
+        let mut aligned_columns = aligned.then(|| columns.values());
+        for cell in self.pending_cells() {
+            if cell.id == 0 || cell.id <= previous_pending_id {
                 return Err(Error::InvalidFileSize);
             }
-            add_column_layout_size(directory_size, column_area_size, id_delta, layout)?;
-            previous_id = id;
+            previous_pending_id = cell.id;
+            let existing = if let Some(columns) = aligned_columns.as_mut() {
+                columns.next()
+            } else {
+                columns.get(&cell.id)
+            };
+            let stats = existing.unwrap_or(&empty_stats);
+            let projected = stats.projected(Some((cell, value)), self.referenced_layout_enabled)?;
+            let (state_encoding, new_sizes) = if existing.is_some() && cell.state == CellState::Null
+            {
+                // An explicit NULL changes only the row state; its value
+                // encoding and payload directory bytes are unchanged.
+                let state = if projected.null_count == rows {
+                    StateEncoding::AllNull
+                } else {
+                    StateEncoding::Bitmaps
+                };
+                (state, stats.payload_sizes)
+            } else {
+                let layout = projected.encoding_layout(rows)?;
+                (layout.state_encoding, column_layout_sizes(layout)?)
+            };
+            if state_encoding != StateEncoding::Bitmaps {
+                pure_columns = pure_columns.checked_add(1).ok_or(Error::InvalidFileSize)?;
+            }
+            if existing.is_some() {
+                if cell.state != CellState::Null {
+                    payload.replace(stats.payload_sizes, new_sizes)?;
+                }
+            } else {
+                payload.add(new_sizes)?;
+                column_count = column_count.checked_add(1).ok_or(Error::InvalidFileSize)?;
+                let previous_existing_id = columns
+                    .range(..cell.id)
+                    .next_back()
+                    .map_or(0, |(&id, _)| id);
+                let previous_id = previous_existing_id.max(previous_new_id);
+                let next_existing_id = columns
+                    .range((Excluded(cell.id), Unbounded))
+                    .next()
+                    .map(|(&id, _)| id);
+                // Inserting one ID replaces only the delta to its successor.
+                let old_gap = next_existing_id.map_or(0, |next| var_u32_len(next - previous_id));
+                let new_gap = var_u32_len(cell.id - previous_id)
+                    + next_existing_id.map_or(0, |next| var_u32_len(next - cell.id));
+                payload.replace(
+                    ColumnSerializedSizes {
+                        directory: old_gap,
+                        column_area: 0,
+                    },
+                    ColumnSerializedSizes {
+                        directory: new_gap,
+                        column_area: 0,
+                    },
+                )?;
+                previous_new_id = cell.id;
+            }
+            projected_cells.push(ProjectedCellStats {
+                id: cell.id,
+                stats: projected,
+                payload_sizes: new_sizes,
+                hybrid_choice: HybridColumnChoice::default(),
+            });
         }
-        Ok(())
+        Ok((payload, column_count, pure_columns))
     }
 }
 
 struct ProspectiveBodySize {
     body: usize,
-    active_run: ProjectedRunSize,
+    layout: Option<HybridLayout>,
+    projected_block: ProjectedBlockSize,
+    pending_sparse_record_size: usize,
+    pending_hybrid_inline_record_size: usize,
+    hybrid_state: HybridSizeState,
 }
 
-struct EncodedRun {
-    table: TableRun,
-    columns: Vec<EncodedColumn>,
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum HybridLayout {
+    ColumnsOnly,
+    RowsOnly,
+    Referenced,
+    ImplicitMixed,
 }
 
-#[derive(Clone, Copy)]
-struct TableDirectoryEntry {
-    table: TableRun,
-    column_count: usize,
-    directory_start: usize,
-    directory_end: usize,
-    area_start: usize,
-    area_end: usize,
+fn hybrid_mode_parameter(column_count: usize, row_end_width: usize) -> Result<u32> {
+    let count = u32::try_from(column_count).map_err(|_| Error::InvalidFileSize)?;
+    let width = u32::try_from(row_end_width).map_err(|_| Error::InvalidFileSize)?;
+    count
+        .checked_mul(1 << 8)
+        .and_then(|parameter| parameter.checked_add(width))
+        .ok_or(Error::InvalidFileSize)
 }
 
 #[derive(Default)]
@@ -1458,7 +1953,8 @@ pub(super) struct SplitColumnsBlockBuilder {
     row_v2: Vec<bool>,
     row_v2_scratch: Vec<CellSpan>,
     projected_cells_scratch: Vec<ProjectedCellStats>,
-    size_runs: Vec<RunSizeModel>,
+    size_model: Option<BlockSizeModel>,
+    layout: Option<HybridLayout>,
     total_key_size: usize,
     total_user_meta_size: usize,
     first_user_meta_len: usize,
@@ -1468,15 +1964,58 @@ pub(super) struct SplitColumnsBlockBuilder {
     raw_value_size: usize,
     blob_count: usize,
     old_version_count: usize,
-    closed_run_directory_size: usize,
-    closed_run_column_area_size: usize,
-    closed_run_raw_row_v2_size: usize,
     estimated_body_size: usize,
+    soft_estimated_size: usize,
     common_prefix_len: usize,
     error: Option<Error>,
+    prepared_encoded_body: Option<Vec<u8>>,
+    referenced_layout_enabled: bool,
+    implicit_selected_ids: Vec<u32>,
+    #[cfg(test)]
+    force_columns_only_for_test: bool,
+    #[cfg(test)]
+    force_implicit_columns_for_test: Option<Vec<u32>>,
 }
 
 impl SplitColumnsBlockBuilder {
+    #[cfg(test)]
+    pub(super) fn force_columns_only_for_test(&mut self) {
+        assert!(self.is_empty(), "force column layout before adding rows");
+        self.force_columns_only_for_test = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn enable_referenced_layout_for_test(&mut self) {
+        assert!(
+            self.is_empty(),
+            "enable referenced layout before adding rows"
+        );
+        self.referenced_layout_enabled = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn force_implicit_columns_for_test(&mut self, ids: &[u32]) {
+        assert!(self.is_empty(), "force implicit columns before adding rows");
+        assert!(!ids.is_empty(), "select at least one implicit column");
+        let mut ids = ids.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        self.force_implicit_columns_for_test = Some(ids);
+    }
+
+    /// Re-encodes the pending test block as row-only Hybrid for a size
+    /// comparison.
+    #[cfg(test)]
+    pub(super) fn force_rows_only_for_test(&mut self) -> Result<()> {
+        assert!(!self.is_empty());
+        self.layout = Some(HybridLayout::RowsOnly);
+        let mut body = Vec::new();
+        self.finish_body_into(&mut body)?;
+        self.estimated_body_size = body.len();
+        self.soft_estimated_size = self.soft_estimated_size.max(body.len());
+        Ok(())
+    }
+
     fn row_count(&self) -> usize {
         self.keys.length()
     }
@@ -1496,7 +2035,7 @@ impl SplitColumnsBlockBuilder {
             && prepare_row_v2(value.get_value(), row_v2_scratch);
         let table_id = check_record_key(key)
             .and_then(|()| decode_table_id(key))
-            .unwrap_or(i64::MIN);
+            .ok();
         Ok(PreparedSplitEntry {
             kind,
             blob,
@@ -1522,6 +2061,19 @@ impl SplitColumnsBlockBuilder {
         let result = (|| {
             let entry = Self::prepare_entry(key, &value, blob_ref, &mut row_v2_scratch)?;
             let prospective = self.body_size(Some((key, &entry)), &mut projected_cells_scratch)?;
+            // Keep a useful single-table column block when the next table
+            // would otherwise turn all of its rows into Raw values.
+            let crosses_table = self
+                .size_model
+                .as_ref()
+                .is_some_and(|model| model.table_id.is_some() && model.table_id != entry.table_id);
+            if allow_rotate
+                && crosses_table
+                && self.layout.is_some()
+                && self.estimated_body_size > target_block_size / TABLE_BOUNDARY_CUT_TARGET_DIVISOR
+            {
+                return Ok(BlockAdmission::Rotate);
+            }
             if allow_rotate && !self.is_empty() && prospective.body > target_block_size {
                 return Ok(BlockAdmission::Rotate);
             }
@@ -1551,7 +2103,15 @@ impl SplitColumnsBlockBuilder {
                 "Split entry does not match its prepared state".to_owned(),
             ));
         }
-        self.record_size_model(key, &entry, prospective.active_run, projected_cells)?;
+        self.record_size_model(
+            key,
+            &entry,
+            prospective.projected_block,
+            projected_cells,
+            prospective.pending_sparse_record_size,
+            prospective.pending_hybrid_inline_record_size,
+            prospective.hybrid_state,
+        )?;
         self.keys.append(key);
         self.user_metas.append(value.user_meta());
         self.values.append(if entry.kind == RecordKind::RawValue {
@@ -1566,6 +2126,8 @@ impl SplitColumnsBlockBuilder {
         self.row_v2.push(entry.row_v2_cells.is_some());
         self.common_prefix_len = key_diff_idx(self.first_key(), self.last_key());
         self.estimated_body_size = prospective.body;
+        self.soft_estimated_size = self.soft_estimated_size.max(prospective.body);
+        self.layout = prospective.layout;
         Ok(())
     }
 
@@ -1619,11 +2181,17 @@ impl SplitColumnsBlockBuilder {
         if row_count == 0 {
             return Ok(ProspectiveBodySize {
                 body: 0,
-                active_run: ProjectedRunSize {
-                    serialized: RunSerializedSizes::default(),
-                    raw_fallback: false,
+                layout: None,
+                projected_block: ProjectedBlockSize {
+                    serialized: ColumnSerializedSizes::default(),
+                    payload: ColumnSerializedSizes::default(),
+                    pure_columns: 0,
+                    raw_only: false,
                     columnized: false,
                 },
+                pending_sparse_record_size: 0,
+                pending_hybrid_inline_record_size: 0,
+                hybrid_state: HybridSizeState::default(),
             });
         }
         u32::try_from(row_count).map_err(|_| Error::InvalidFileSize)?;
@@ -1694,95 +2262,62 @@ impl SplitColumnsBlockBuilder {
             .checked_add(user_meta_offsets_size)
             .ok_or(Error::InvalidFileSize)?;
 
-        let mut column_directory_size = 0usize;
-        let mut column_area_size = 0usize;
-        let mut raw_row_v2_size = 0usize;
-        let pending_in_last_run = pending.is_some_and(|(_, entry)| {
-            self.size_runs
-                .last()
-                .is_some_and(|run| run.table.id == entry.table_id)
-        });
-        add_size(&mut column_directory_size, self.closed_run_directory_size)?;
-        add_size(&mut column_area_size, self.closed_run_column_area_size)?;
-        add_size(&mut raw_row_v2_size, self.closed_run_raw_row_v2_size)?;
-        let mut active_run = ProjectedRunSize {
-            serialized: RunSerializedSizes::default(),
-            raw_fallback: false,
-            columnized: false,
+        let current_model = self.size_model.as_ref();
+        let projected_block = BlockSizeProjection {
+            model: current_model,
+            entry: pending.map(|(_, entry)| entry),
+            referenced_layout_enabled: self.referenced_layout_enabled,
+        }
+        .project(projected_cells)?;
+        let hybrid_state = if projected_block.raw_only || !self.referenced_layout_enabled {
+            HybridSizeState::default()
+        } else {
+            project_hybrid_columns(current_model, projected_cells)?
         };
-        if let Some(run) = self.size_runs.last() {
-            let entry = pending_in_last_run.then(|| pending.expect("pending entry").1);
-            active_run = if let Some(entry) = entry {
-                RunSizeProjection {
-                    run: Some(run),
-                    entry: Some(entry),
-                }
-                .project(projected_cells)?
-            } else {
-                ProjectedRunSize {
-                    serialized: run.serialized_sizes(),
-                    raw_fallback: run.raw_fallback,
-                    columnized: !run.raw_fallback && !run.columns.is_empty(),
-                }
-            };
-            active_run.serialized.add_to(
-                &mut column_directory_size,
-                &mut column_area_size,
-                &mut raw_row_v2_size,
-            )?;
-        }
-        let mut table_count = self.size_runs.len();
-        if pending.is_some() && !pending_in_last_run {
-            active_run = RunSizeProjection {
-                run: None,
-                entry: pending.map(|(_, entry)| entry),
-            }
-            .project(projected_cells)?;
-            active_run.serialized.add_to(
-                &mut column_directory_size,
-                &mut column_area_size,
-                &mut raw_row_v2_size,
-            )?;
-            table_count = table_count.checked_add(1).ok_or(Error::InvalidFileSize)?;
-        }
-        u32::try_from(table_count).map_err(|_| Error::InvalidFileSize)?;
-
-        let pending_raw_value_size = pending.map_or(0, |(_, entry)| {
-            usize::from(entry.kind == RecordKind::RawValue && entry.row_v2_cells.is_none())
-                * entry.input_value_len
+        let pending_row_v2_bytes = pending.map_or(0, |(_, entry)| {
+            usize::from(entry.row_v2_cells.is_some()) * entry.input_value_len
         });
-        let raw_value_size = self
-            .raw_value_size
-            .checked_add(pending_raw_value_size)
-            .and_then(|size| size.checked_add(raw_row_v2_size))
+        let row_v2_bytes = current_model
+            .map_or(0, |model| model.row_v2_input_bytes)
+            .checked_add(pending_row_v2_bytes)
             .ok_or(Error::InvalidFileSize)?;
-        let mut raw_value_count = 0usize;
-        for (index, run) in self.size_runs.iter().enumerate() {
-            let columnized = if index + 1 == self.size_runs.len() && pending_in_last_run {
-                active_run.columnized
-            } else {
-                !run.raw_fallback && !run.columns.is_empty()
-            };
-            raw_value_count = raw_value_count
-                .checked_add(if columnized {
-                    run.non_row_v2_raw_value_count
-                } else {
-                    run.raw_value_count
-                })
-                .ok_or(Error::InvalidFileSize)?;
-        }
-        if let Some((_, entry)) = pending {
-            let pending_is_raw = entry.kind == RecordKind::RawValue
-                && (!active_run.columnized || entry.row_v2_cells.is_none());
-            raw_value_count = raw_value_count
-                .checked_add(usize::from(pending_is_raw))
-                .ok_or(Error::InvalidFileSize)?;
-        }
-        let raw_value_size_u32 =
-            u32::try_from(raw_value_size).map_err(|_| Error::InvalidFileSize)?;
-        let raw_value_offset_width = packed_width(u64::from(raw_value_size_u32), &[2, 4]);
-        let raw_value_offsets_size = raw_value_count
-            .checked_mul(raw_value_offset_width)
+        let non_row_v2_raw_bytes = self
+            .raw_value_size
+            .checked_add(pending.map_or(0, |(_, entry)| {
+                usize::from(entry.kind == RecordKind::RawValue && entry.row_v2_cells.is_none())
+                    * entry.input_value_len
+            }))
+            .ok_or(Error::InvalidFileSize)?;
+        let raw_value_bytes = non_row_v2_raw_bytes
+            .checked_add(row_v2_bytes)
+            .ok_or(Error::InvalidFileSize)?;
+        let raw_value_count = current_model
+            .map_or(0, |model| model.raw_value_count)
+            .checked_add(usize::from(
+                pending.is_some_and(|(_, entry)| entry.kind == RecordKind::RawValue),
+            ))
+            .ok_or(Error::InvalidFileSize)?;
+        let non_row_v2_raw_count = current_model
+            .map_or(0, |model| model.non_row_v2_raw_value_count)
+            .checked_add(usize::from(pending.is_some_and(|(_, entry)| {
+                entry.kind == RecordKind::RawValue && entry.row_v2_cells.is_none()
+            })))
+            .ok_or(Error::InvalidFileSize)?;
+        let pending_sparse_record_size = match pending.and_then(|(_, entry)| entry.row_v2_cells) {
+            Some(cells) => sparse_record_len(cells)?,
+            None => 0,
+        };
+        let pending_hybrid_inline_record_size = if self.referenced_layout_enabled {
+            match pending.and_then(|(_, entry)| entry.row_v2_cells) {
+                Some(cells) => hybrid_inline_record_len(cells)?,
+                None => 0,
+            }
+        } else {
+            0
+        };
+        let sparse_record_size = current_model
+            .map_or(0, |model| model.sparse_record_size)
+            .checked_add(pending_sparse_record_size)
             .ok_or(Error::InvalidFileSize)?;
         let blob_count = self
             .blob_count
@@ -1802,7 +2337,7 @@ impl SplitColumnsBlockBuilder {
             .checked_mul(ROW_RANK_ENTRY_LEN)
             .ok_or(Error::InvalidFileSize)?;
 
-        let mut body_size = HEADER_LEN;
+        let mut shared_size = HEADER_LEN;
         for section_size in [
             common_prefix_len,
             row_count
@@ -1811,26 +2346,106 @@ impl SplitColumnsBlockBuilder {
             row_count
                 .checked_mul(version_width)
                 .ok_or(Error::InvalidFileSize)?,
-            raw_value_offsets_size,
             row_count,
             rank_checkpoint_size,
-            table_count
-                .checked_mul(TABLE_ENTRY_LEN)
-                .ok_or(Error::InvalidFileSize)?,
-            column_directory_size,
-            column_area_size,
             key_suffix_size,
             old_arena_size,
             user_meta_arena_size,
-            raw_value_size,
             blob_arena_size,
         ] {
-            add_size(&mut body_size, section_size)?;
+            add_size(&mut shared_size, section_size)?;
         }
+        let body_for = |value_count: usize,
+                        value_bytes: usize,
+                        mode_directory: usize,
+                        mode_area: usize|
+         -> Result<usize> {
+            let value_bytes_u32 = u32::try_from(value_bytes).map_err(|_| Error::InvalidFileSize)?;
+            let width = packed_width(u64::from(value_bytes_u32), &[2, 4]);
+            let offsets = value_count
+                .checked_mul(width)
+                .ok_or(Error::InvalidFileSize)?;
+            checked_sum(&[shared_size, offsets, value_bytes, mode_directory, mode_area])
+        };
+        let raw_body = body_for(raw_value_count, raw_value_bytes, 0, 0)?;
+        #[cfg(test)]
+        let force_columns_only = self.force_columns_only_for_test;
+        #[cfg(not(test))]
+        let force_columns_only = false;
+        let mut transformed = None;
+        if !projected_block.raw_only {
+            if projected_block.columnized {
+                let dense_body = body_for(
+                    non_row_v2_raw_count,
+                    non_row_v2_raw_bytes,
+                    projected_block.serialized.directory,
+                    projected_block.serialized.column_area,
+                )?;
+                transformed = Some((HybridLayout::ColumnsOnly, dense_body));
+            }
+            if row_v2_bytes != 0 && !force_columns_only {
+                let sparse_bytes_u32 =
+                    u32::try_from(sparse_record_size).map_err(|_| Error::InvalidFileSize)?;
+                let sparse_width = packed_width(u64::from(sparse_bytes_u32), &[2, 4]);
+                let sparse_ends_size = row_count
+                    .checked_mul(sparse_width)
+                    .ok_or(Error::InvalidFileSize)?;
+                let sparse_body = body_for(
+                    non_row_v2_raw_count,
+                    non_row_v2_raw_bytes,
+                    sparse_ends_size,
+                    sparse_record_size,
+                )?;
+                if transformed.is_none_or(|(_, best_size)| sparse_body < best_size) {
+                    transformed = Some((HybridLayout::RowsOnly, sparse_body));
+                }
+                if self.referenced_layout_enabled && hybrid_state.column_count != 0 {
+                    let inline_record_size = current_model
+                        .map_or(0, |model| model.hybrid_inline_record_size)
+                        .checked_add(pending_hybrid_inline_record_size)
+                        .ok_or(Error::InvalidFileSize)?;
+                    let record_size = hybrid_state.row_record_size(inline_record_size)?;
+                    let record_size_u32 =
+                        u32::try_from(record_size).map_err(|_| Error::InvalidFileSize)?;
+                    let row_end_width = packed_width(u64::from(record_size_u32), &[2, 4]);
+                    let row_ends_size = row_count
+                        .checked_mul(row_end_width)
+                        .ok_or(Error::InvalidFileSize)?;
+                    let hybrid_body = body_for(
+                        non_row_v2_raw_count,
+                        non_row_v2_raw_bytes,
+                        row_ends_size
+                            .checked_add(hybrid_state.directory_size()?)
+                            .ok_or(Error::InvalidFileSize)?,
+                        record_size
+                            .checked_add(hybrid_state.payload.column_area)
+                            .ok_or(Error::InvalidFileSize)?,
+                    )?;
+                    if transformed.is_none_or(|(_, best_size)| hybrid_body < best_size) {
+                        transformed = Some((HybridLayout::Referenced, hybrid_body));
+                    }
+                }
+            }
+        }
+        let (layout, body_size) = match transformed {
+            Some((layout, transformed_body))
+                if force_columns_only
+                    || transformed_body
+                        .checked_add(MIN_TRANSFORM_SAVINGS_BYTES)
+                        .is_some_and(|size| size <= raw_body) =>
+            {
+                (Some(layout), transformed_body)
+            }
+            _ => (None, raw_body),
+        };
         u32::try_from(body_size).map_err(|_| Error::InvalidFileSize)?;
         Ok(ProspectiveBodySize {
             body: body_size,
-            active_run,
+            layout,
+            projected_block,
+            pending_sparse_record_size,
+            pending_hybrid_inline_record_size,
+            hybrid_state,
         })
     }
 
@@ -1838,36 +2453,25 @@ impl SplitColumnsBlockBuilder {
         &mut self,
         key: &[u8],
         entry: &PreparedSplitEntry<'_>,
-        active_run: ProjectedRunSize,
+        projected_block: ProjectedBlockSize,
         projected_cells: &[ProjectedCellStats],
+        pending_sparse_record_size: usize,
+        pending_hybrid_inline_record_size: usize,
+        hybrid_state: HybridSizeState,
     ) -> Result<()> {
         let row = self.row_count();
-        if self
-            .size_runs
-            .last()
-            .is_none_or(|run| run.table.id != entry.table_id)
-        {
-            if let Some(run) = self.size_runs.last() {
-                let serialized_sizes = run.serialized_sizes();
-                self.closed_run_directory_size = self
-                    .closed_run_directory_size
-                    .checked_add(serialized_sizes.directory)
-                    .ok_or(Error::InvalidFileSize)?;
-                self.closed_run_column_area_size = self
-                    .closed_run_column_area_size
-                    .checked_add(serialized_sizes.column_area)
-                    .ok_or(Error::InvalidFileSize)?;
-                self.closed_run_raw_row_v2_size = self
-                    .closed_run_raw_row_v2_size
-                    .checked_add(serialized_sizes.raw_row_v2)
-                    .ok_or(Error::InvalidFileSize)?;
-            }
-            self.size_runs.push(RunSizeModel::new(entry.table_id, row));
-        }
-        self.size_runs
-            .last_mut()
-            .expect("run inserted above")
-            .add_row(entry, active_run, projected_cells)?;
+        let model = self
+            .size_model
+            .get_or_insert_with(|| BlockSizeModel::new(entry.table_id));
+        model.add_row(
+            entry,
+            projected_block,
+            projected_cells,
+            pending_sparse_record_size,
+            pending_hybrid_inline_record_size,
+            hybrid_state,
+            self.referenced_layout_enabled,
+        )?;
         self.total_key_size = self
             .total_key_size
             .checked_add(key.len())
@@ -1901,90 +2505,522 @@ impl SplitColumnsBlockBuilder {
         Ok(())
     }
 
-    fn encode_runs(&self) -> Result<Vec<EncodedRun>> {
-        let mut encoded_runs = Vec::with_capacity(self.size_runs.len());
-        for size_run in &self.size_runs {
-            let table = size_run.table;
-            if size_run.raw_fallback || size_run.columns.is_empty() {
-                encoded_runs.push(EncodedRun {
-                    table,
-                    columns: Vec::new(),
-                });
+    /// Parses each original row once and routes its cells to the selected
+    /// columns or the inline row record. `None` selects every column and
+    /// omits row records.
+    fn encode_column_sections(
+        &self,
+        row_kinds: &[RecordKind],
+        selected: Option<&[u32]>,
+        section_1: &mut Vec<u8>,
+        section_2: &mut Vec<u8>,
+    ) -> Result<u32> {
+        let model = self.size_model.as_ref().ok_or(Error::InvalidFileSize)?;
+        let row_count = model.row_count;
+        if model.raw_only || model.columns.is_empty() {
+            return Err(Error::InvalidFileSize);
+        }
+        if selected.is_some_and(<[u32]>::is_empty) {
+            return Err(Error::InvalidFileSize);
+        }
+        let has_row_records = selected.is_some();
+        let mut selected_ids = selected.unwrap_or(&[]).iter().copied().peekable();
+        let mut inputs = Vec::with_capacity(selected.map_or(model.columns.len(), <[u32]>::len));
+        for (&id, stats) in &model.columns {
+            if has_row_records {
+                match selected_ids.peek().copied() {
+                    Some(selected_id) if selected_id < id => return Err(Error::InvalidFileSize),
+                    Some(selected_id) if selected_id == id => {
+                        selected_ids.next();
+                    }
+                    _ => continue,
+                }
+            }
+            let layout = stats.projected(None, false)?.encoding_layout(row_count)?;
+            inputs.push(ColumnInput {
+                id,
+                layout,
+                states: vec![CellState::Absent; row_count],
+                values: Vec::with_capacity(layout.value_count as usize),
+            });
+        }
+        if selected_ids.next().is_some() {
+            return Err(Error::InvalidFileSize);
+        }
+
+        let mut ends = Vec::with_capacity(if has_row_records { row_count } else { 0 });
+        let mut cells = Vec::new();
+        for (row, kind) in row_kinds.iter().enumerate() {
+            if *kind == RecordKind::RowV2Columns {
+                let value = self.values.get_entry(row);
+                if !prepare_row_v2(value, &mut cells) {
+                    return Err(Error::InvalidFileSize);
+                }
+                // Both ID streams are sorted. Compact the remaining inline
+                // cells in place while collecting column values in row order.
+                let mut column_index = 0;
+                let mut inline_count = 0;
+                for index in 0..cells.len() {
+                    let cell = cells[index];
+                    while column_index < inputs.len() && inputs[column_index].id < cell.id {
+                        column_index += 1;
+                    }
+                    if column_index < inputs.len() && inputs[column_index].id == cell.id {
+                        let column = &mut inputs[column_index];
+                        column.states[row] = cell.state;
+                        if cell.state == CellState::Value {
+                            column.values.push(cell.value(value)?);
+                        }
+                    } else {
+                        cells[inline_count] = cell;
+                        inline_count += 1;
+                    }
+                }
+                if has_row_records {
+                    append_sparse_record(section_2, value, &cells[..inline_count])?;
+                } else if inline_count != 0 {
+                    return Err(Error::InvalidFileSize);
+                }
+            }
+            if has_row_records {
+                ends.push(u32::try_from(section_2.len()).map_err(|_| Error::InvalidFileSize)?);
+            }
+        }
+        let row_end_width = if has_row_records {
+            let width = packed_width(section_2.len() as u64, &[2, 4]);
+            encode_bounded_ends_byte_planes(section_1, &ends, width)?;
+            width
+        } else {
+            0
+        };
+        let columns = inputs
+            .into_iter()
+            .map(|input| encode_column(input.id, &input.states, &input.values, input.layout))
+            .collect::<Result<Vec<_>>>()?;
+        encode_column_run(&columns, section_1, section_2)?;
+        hybrid_mode_parameter(columns.len(), row_end_width)
+    }
+
+    fn encode_hybrid_sections(
+        &self,
+        row_kinds: &[RecordKind],
+        section_1: &mut Vec<u8>,
+        section_2: &mut Vec<u8>,
+    ) -> Result<u32> {
+        let model = self.size_model.as_ref().ok_or(Error::InvalidFileSize)?;
+        let selection = model.hybrid_state;
+        if selection.column_count == 0 || selection.column_count != model.hybrid_selected_ids.len()
+        {
+            return Err(Error::InvalidFileSize);
+        }
+        let mut columns = BTreeMap::new();
+        for &id in &model.hybrid_selected_ids {
+            let layout = model
+                .columns
+                .get(&id)
+                .and_then(|column| column.hybrid_choice.layout)
+                .ok_or(Error::InvalidFileSize)?;
+            columns.insert(
+                id,
+                HybridColumnInput {
+                    layout,
+                    values: Vec::with_capacity(layout.value_count as usize),
+                },
+            );
+        }
+        let mut ends = Vec::with_capacity(row_kinds.len());
+        let mut cells = Vec::new();
+        for (row, kind) in row_kinds.iter().enumerate() {
+            if *kind == RecordKind::RowV2Columns {
+                let value = self.values.get_entry(row);
+                if !prepare_row_v2(value, &mut cells) {
+                    return Err(Error::InvalidFileSize);
+                }
+                append_hybrid_record(section_2, value, &cells, &mut columns)?;
+            }
+            ends.push(u32::try_from(section_2.len()).map_err(|_| Error::InvalidFileSize)?);
+        }
+        let row_record_len = section_2.len();
+        let expected_record_len = selection.row_record_size(model.hybrid_inline_record_size)?;
+        if row_record_len != expected_record_len {
+            return Err(Error::InvalidFileSize);
+        }
+        let row_end_width = packed_width(row_record_len as u64, &[2, 4]);
+        encode_bounded_ends_byte_planes(section_1, &ends, row_end_width)?;
+        let mut encoded_columns = Vec::with_capacity(columns.len());
+        for (id, column) in columns {
+            let states = vec![CellState::Value; column.values.len()];
+            encoded_columns.push(encode_column(id, &states, &column.values, column.layout)?);
+        }
+        let mut column_area = Vec::new();
+        encode_column_run(&encoded_columns, section_1, &mut column_area)?;
+        let directory_size = selection.directory_size()?;
+        let expected_section_1_len = row_kinds
+            .len()
+            .checked_mul(row_end_width)
+            .and_then(|size| size.checked_add(directory_size))
+            .ok_or(Error::InvalidFileSize)?;
+        if section_1.len() != expected_section_1_len
+            || column_area.len() != selection.payload.column_area
+        {
+            return Err(Error::InvalidFileSize);
+        }
+        section_2.extend_from_slice(&column_area);
+        hybrid_mode_parameter(selection.column_count, row_end_width)
+    }
+
+    // Return the original raw-size selection and additional (ID, absent count)
+    // overlap candidates, ordered by their potential gain.
+    // Overlap only justifies a trial; it is not a compressed-size estimate.
+    fn implicit_column_choices(&self, compression_tp: u8) -> Result<(Vec<u32>, Vec<(u32, usize)>)> {
+        let model = self.size_model.as_ref().ok_or(Error::InvalidFileSize)?;
+        let eligible_rows = self.row_v2.iter().filter(|&&row| row).count();
+        let mut row_savings = HashMap::<u32, usize>::default();
+        let mut cells = Vec::new();
+        for row in 0..self.row_count() {
+            if !self.row_v2[row] {
                 continue;
             }
-            let layouts = size_run
-                .columns
-                .iter()
-                .map(|(&id, stats)| {
-                    Ok((id, stats.projected(None)?.encoding_layout(table.row_count)?))
-                })
-                .collect::<Result<BTreeMap<_, _>>>()?;
-            let mut inputs = layouts
-                .iter()
-                .map(|(&id, layout)| {
-                    (
-                        id,
-                        ColumnInput {
-                            states: vec![CellState::Absent; table.row_count],
-                            values: Vec::with_capacity(layout.value_count as usize),
-                        },
-                    )
-                })
-                .collect::<BTreeMap<_, _>>();
-            for local_row in 0..table.row_count {
-                let row = table
-                    .first_row
-                    .checked_add(local_row)
+            if !prepare_row_v2(self.values.get_entry(row), &mut cells) {
+                return Err(Error::InvalidFileSize);
+            }
+            let count = u32::try_from(cells.len()).map_err(|_| Error::InvalidFileSize)?;
+            let count_saving = var_u32_len(count) - var_u32_len(count - 1);
+            for (index, cell) in cells.iter().enumerate() {
+                let previous_id = if index == 0 { 0 } else { cells[index - 1].id };
+                let delta = cell.id - previous_id;
+                let tag = (u64::from(delta) << 1) | u64::from(cell.state == CellState::Null);
+                let mut saved = var_u64_len(tag)
+                    .checked_add(count_saving)
                     .ok_or(Error::InvalidFileSize)?;
-                if self.kinds.get(row) != Some(&RecordKind::RawValue)
-                    || !self.row_v2.get(row).copied().unwrap_or(false)
-                {
+                if cell.state == CellState::Value {
+                    saved = checked_sum(&[
+                        saved,
+                        var_u32_len(cell.value_len),
+                        cell.value_len as usize,
+                    ])?;
+                }
+                if let Some(next) = cells.get(index + 1) {
+                    let next_null = u64::from(next.state == CellState::Null);
+                    let old_tag = (u64::from(next.id - cell.id) << 1) | next_null;
+                    let new_tag = (u64::from(next.id - previous_id) << 1) | next_null;
+                    saved = saved
+                        .checked_add(var_u64_len(old_tag))
+                        .ok_or(Error::InvalidFileSize)?
+                        .saturating_sub(var_u64_len(new_tag));
+                }
+                let total = row_savings.entry(cell.id).or_default();
+                add_size(total, saved)?;
+            }
+        }
+
+        let mut choices = Vec::new();
+        let mut grouping_choices = Vec::new();
+        for (&id, stats) in &model.columns {
+            let projected = stats.projected(None, false)?;
+            let layout = projected.encoding_layout(model.row_count)?;
+            let sizes = column_layout_sizes(layout)?;
+            let mut column_bytes = checked_sum(&[
+                var_u32_len(id),
+                sizes.directory,
+                sizes.column_area,
+                layout.state_len,
+                layout.ranks_len,
+            ])?;
+            if layout.state_encoding == StateEncoding::Bitmaps {
+                column_bytes = checked_sum(&[
+                    column_bytes,
+                    var_u32_len(
+                        u32::try_from(layout.state_len).map_err(|_| Error::InvalidFileSize)?,
+                    ),
+                    var_u32_len(
+                        u32::try_from(layout.ranks_len).map_err(|_| Error::InvalidFileSize)?,
+                    ),
+                ])?;
+            }
+            let saved = row_savings.get(&id).copied().unwrap_or(0);
+            let (candidates, priority) = if saved > column_bytes {
+                (&mut choices, saved - column_bytes)
+            } else if compression_tp != NO_COMPRESSION {
+                // Only count overlap in bytes still present after value encoding.
+                // Dictionary/constant encoding has already removed repeated values.
+                let overlap = match layout.value_encoding {
+                    ValueEncoding::FixedWidth
+                    | ValueEncoding::Offset16
+                    | ValueEncoding::Offset32 => projected.base_overlap,
+                    ValueEncoding::Dictionary => projected.dictionary_overlap,
+                    ValueEncoding::Constant | ValueEncoding::NoValues => 0,
+                };
+                let potential = overlap.saturating_sub(column_bytes - saved);
+                if potential == 0 {
                     continue;
                 }
-                let value = self.values.get_entry(row);
-                let row_v2 = RowSlice::from_bytes(value).map_err(|_| Error::InvalidFileSize)?;
-                let mut visitor_error = None;
-                row_v2
-                    .for_each_column(|id, value| {
-                        if visitor_error.is_some() {
-                            return;
-                        }
-                        let Some(column) = inputs.get_mut(&id) else {
-                            visitor_error = Some(Error::InvalidFileSize);
-                            return;
-                        };
-                        let Some(state) = column.states.get_mut(local_row) else {
-                            visitor_error = Some(Error::InvalidFileSize);
-                            return;
-                        };
-                        if *state != CellState::Absent {
-                            visitor_error = Some(Error::InvalidFileSize);
-                            return;
-                        }
-                        match value {
-                            Some(value) => {
-                                *state = CellState::Value;
-                                column.values.push(value);
-                            }
-                            None => *state = CellState::Null,
-                        }
-                    })
-                    .map_err(|_| Error::InvalidFileSize)?;
-                if let Some(error) = visitor_error {
-                    return Err(error);
+                (&mut grouping_choices, potential)
+            } else {
+                continue;
+            };
+            let present = projected
+                .value_count
+                .checked_add(projected.null_count)
+                .ok_or(Error::InvalidFileSize)?;
+            let absent = eligible_rows
+                .checked_sub(present)
+                .ok_or(Error::InvalidFileSize)?;
+            candidates.push((id, priority, absent));
+        }
+        for choices in [&mut choices, &mut grouping_choices] {
+            choices.sort_unstable_by(|left, right| {
+                right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0))
+            });
+        }
+        let mut selected = Vec::new();
+        self.extend_implicit_columns(
+            &mut selected,
+            choices.into_iter().map(|(id, _, absent)| (id, absent)),
+        )?;
+        Ok((
+            selected,
+            grouping_choices
+                .into_iter()
+                .map(|(id, _, absent)| (id, absent))
+                .collect(),
+        ))
+    }
+
+    // Both lists are disjoint: additional candidates were excluded by raw size.
+    // Apply the budget to the complete set, including the previous winner.
+    fn extend_implicit_columns(
+        &self,
+        selected: &mut Vec<u32>,
+        candidates: impl Iterator<Item = (u32, usize)>,
+    ) -> Result<()> {
+        let model = self.size_model.as_ref().ok_or(Error::InvalidFileSize)?;
+        let mut empty_probes = 0usize;
+        if !selected.is_empty() {
+            let eligible_rows = self.row_v2.iter().filter(|&&row| row).count();
+            for &id in selected.iter() {
+                let stats = model.columns.get(&id).ok_or(Error::InvalidFileSize)?;
+                let present = stats
+                    .value_count
+                    .checked_add(stats.null_count)
+                    .ok_or(Error::InvalidFileSize)?;
+                let absent = eligible_rows
+                    .checked_sub(present)
+                    .ok_or(Error::InvalidFileSize)?;
+                empty_probes = empty_probes
+                    .checked_add(absent)
+                    .ok_or(Error::InvalidFileSize)?;
+            }
+        }
+        for (id, absent) in candidates {
+            let next_probes = empty_probes
+                .checked_add(absent)
+                .ok_or(Error::InvalidFileSize)?;
+            let next_state_cells = model
+                .row_count
+                .checked_mul(selected.len() + 1)
+                .ok_or(Error::InvalidFileSize)?;
+            if next_probes > model.row_v2_cell_count || next_state_cells > MAX_COLUMN_STATE_CELLS {
+                continue;
+            }
+            selected.push(id);
+            empty_probes = next_probes;
+        }
+        selected.sort_unstable();
+        Ok(())
+    }
+
+    fn encode_layout_candidate(
+        &mut self,
+        layout: Option<HybridLayout>,
+        implicit_ids: &[u32],
+        compression_tp: u8,
+        compression_lvl: i32,
+        max_uncompressed_size: usize,
+    ) -> Result<Option<(usize, Vec<u8>)>> {
+        self.layout = layout;
+        self.implicit_selected_ids.clear();
+        self.implicit_selected_ids.extend_from_slice(implicit_ids);
+        let mut body = Vec::new();
+        self.finish_body_into(&mut body)?;
+        if body.len() > max_uncompressed_size {
+            return Ok(None);
+        }
+        let mut encoded = Vec::new();
+        encode_block_body(&body, compression_tp, compression_lvl, &mut encoded)?;
+        Ok(Some((body.len(), encoded)))
+    }
+
+    fn choose_final_layout(
+        &mut self,
+        compression_tp: u8,
+        compression_lvl: i32,
+        max_uncompressed_size: usize,
+    ) -> Result<()> {
+        self.prepared_encoded_body = None;
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        #[cfg(test)]
+        if let Some(ids) = self.force_implicit_columns_for_test.clone() {
+            let (size, encoded) = self
+                .encode_layout_candidate(
+                    Some(HybridLayout::ImplicitMixed),
+                    &ids,
+                    compression_tp,
+                    compression_lvl,
+                    max_uncompressed_size,
+                )?
+                .ok_or(Error::InvalidFileSize)?;
+            self.estimated_body_size = size;
+            self.soft_estimated_size = self.soft_estimated_size.max(size);
+            self.prepared_encoded_body = Some(encoded);
+            return Ok(());
+        }
+        #[cfg(test)]
+        if self.force_columns_only_for_test {
+            return Ok(());
+        }
+        if self.referenced_layout_enabled
+            || self
+                .size_model
+                .as_ref()
+                .is_none_or(|model| model.raw_only || model.columns.is_empty())
+        {
+            return Ok(());
+        }
+        let (selected, grouping_choices) = self.implicit_column_choices(compression_tp)?;
+        let original_layout = self.layout;
+        let model = self.size_model.as_ref().ok_or(Error::InvalidFileSize)?;
+        let column_count = model.columns.len();
+        let eligible_rows = self.row_v2.iter().filter(|&&row| row).count();
+        let all_absent = model.columns.values().try_fold(0usize, |sum, stats| {
+            let present = stats
+                .value_count
+                .checked_add(stats.null_count)
+                .ok_or(Error::InvalidFileSize)?;
+            sum.checked_add(
+                eligible_rows
+                    .checked_sub(present)
+                    .ok_or(Error::InvalidFileSize)?,
+            )
+            .ok_or(Error::InvalidFileSize)
+        })?;
+        let mut baseline_layout = if matches!(original_layout, Some(HybridLayout::ColumnsOnly))
+            && all_absent > model.row_v2_cell_count
+        {
+            Some(HybridLayout::RowsOnly)
+        } else {
+            original_layout
+        };
+        let candidate_layout = if selected.is_empty() {
+            None
+        } else if selected.len() == column_count {
+            Some(HybridLayout::ColumnsOnly)
+        } else {
+            Some(HybridLayout::ImplicitMixed)
+        };
+        if candidate_layout.is_none()
+            && baseline_layout == original_layout
+            && (grouping_choices.is_empty() || baseline_layout == Some(HybridLayout::ColumnsOnly))
+        {
+            return Ok(());
+        }
+        if matches!(
+            (baseline_layout, candidate_layout),
+            (
+                Some(HybridLayout::ColumnsOnly),
+                Some(HybridLayout::ColumnsOnly)
+            )
+        ) {
+            return Ok(());
+        }
+        let baseline = self.encode_layout_candidate(
+            baseline_layout,
+            &[],
+            compression_tp,
+            compression_lvl,
+            max_uncompressed_size,
+        )?;
+        let (baseline_size, baseline_encoded) = if let Some(encoded) = baseline {
+            encoded
+        } else {
+            // The row layout can exceed the hard limit even when the original
+            // column layout fits. Keep the already valid original layout.
+            baseline_layout = original_layout;
+            self.encode_layout_candidate(
+                baseline_layout,
+                &[],
+                compression_tp,
+                compression_lvl,
+                max_uncompressed_size,
+            )?
+            .ok_or(Error::InvalidFileSize)?
+        };
+        let mut chosen_size = baseline_size;
+        let mut chosen_encoded = baseline_encoded;
+        if let Some(candidate_layout) = candidate_layout {
+            if let Some((candidate_size, candidate_encoded)) = self.encode_layout_candidate(
+                Some(candidate_layout),
+                &selected,
+                compression_tp,
+                compression_lvl,
+                max_uncompressed_size,
+            )? {
+                if candidate_encoded
+                    .len()
+                    .checked_add(MIN_TRANSFORM_SAVINGS_BYTES)
+                    .is_some_and(|size| size <= chosen_encoded.len())
+                {
+                    chosen_size = candidate_size;
+                    chosen_encoded = candidate_encoded;
+                } else {
+                    self.layout = baseline_layout;
+                    self.implicit_selected_ids.clear();
+                }
+            } else {
+                self.layout = baseline_layout;
+                self.implicit_selected_ids.clear();
+            }
+        }
+        if !grouping_choices.is_empty() && self.layout != Some(HybridLayout::ColumnsOnly) {
+            let previous_layout = self.layout;
+            let previous_ids = self.implicit_selected_ids.clone();
+            let mut extended = previous_ids.clone();
+            self.extend_implicit_columns(&mut extended, grouping_choices.into_iter())?;
+            if extended.len() > previous_ids.len() {
+                let layout = if extended.len() == column_count {
+                    HybridLayout::ColumnsOnly
+                } else {
+                    HybridLayout::ImplicitMixed
+                };
+                // Preserve the original selector's compressed winner. An overlap
+                // guess must never discard a compression win already measured.
+                let candidate = self.encode_layout_candidate(
+                    Some(layout),
+                    &extended,
+                    compression_tp,
+                    compression_lvl,
+                    max_uncompressed_size,
+                )?;
+                if let Some((size, encoded)) = candidate.filter(|(_, encoded)| {
+                    encoded
+                        .len()
+                        .checked_add(MIN_TRANSFORM_SAVINGS_BYTES)
+                        .is_some_and(|size| size <= chosen_encoded.len())
+                }) {
+                    chosen_size = size;
+                    chosen_encoded = encoded;
+                } else {
+                    self.layout = previous_layout;
+                    self.implicit_selected_ids = previous_ids;
                 }
             }
-            let mut columns = Vec::with_capacity(inputs.len());
-            for (id, input) in inputs {
-                let layout = *layouts.get(&id).ok_or(Error::InvalidFileSize)?;
-                columns.push(encode_column(id, &input.states, &input.values, layout)?);
-            }
-            // Split is a format choice, not a per-run size probe. Once
-            // selected, every admitted RowV2 run is transposed so the outer
-            // LZ4/Zstd codec can observe adjacent values from the same column.
-            encoded_runs.push(EncodedRun { table, columns });
         }
-        Ok(encoded_runs)
+        self.estimated_body_size = chosen_size;
+        self.soft_estimated_size = self.soft_estimated_size.max(chosen_size);
+        self.prepared_encoded_body = Some(chosen_encoded);
+        Ok(())
     }
 
     fn finish_body_into(&self, body: &mut Vec<u8>) -> Result<()> {
@@ -1994,19 +3030,17 @@ impl SplitColumnsBlockBuilder {
                 "cannot finish an empty Split block".to_owned(),
             ));
         }
-        let runs = self.encode_runs()?;
+        let layout = self.layout;
+        let mode = if layout.is_some() {
+            BlockMode::Hybrid
+        } else {
+            BlockMode::Raw
+        };
         let mut row_kinds = self.kinds.clone();
-        for run in &runs {
-            if !run.columns.is_empty() {
-                let row_end = run
-                    .table
-                    .first_row
-                    .checked_add(run.table.row_count)
-                    .ok_or(Error::InvalidFileSize)?;
-                for row in run.table.first_row..row_end {
-                    if row_kinds[row] == RecordKind::RawValue && self.row_v2[row] {
-                        row_kinds[row] = RecordKind::RowV2Columns;
-                    }
+        if mode != BlockMode::Raw {
+            for (row, kind) in row_kinds.iter_mut().enumerate() {
+                if *kind == RecordKind::RawValue && self.row_v2[row] {
+                    *kind = RecordKind::RowV2Columns;
                 }
             }
         }
@@ -2027,22 +3061,46 @@ impl SplitColumnsBlockBuilder {
             }
         }
 
-        let mut column_directory = Vec::new();
-        let mut column_area = Vec::new();
-        let mut table_entries = Vec::with_capacity(runs.len());
-        for run in &runs {
-            let directory_start = column_directory.len();
-            let area_start = column_area.len();
-            encode_column_run(&run.columns, &mut column_directory, &mut column_area)?;
-            table_entries.push(TableDirectoryEntry {
-                table: run.table,
-                column_count: run.columns.len(),
-                directory_start,
-                directory_end: column_directory.len(),
-                area_start,
-                area_end: column_area.len(),
-            });
-        }
+        let mut mode_section_1 = Vec::new();
+        let mut mode_section_2 = Vec::new();
+        let mode_parameter = match layout {
+            None => 0,
+            Some(HybridLayout::ColumnsOnly) => self.encode_column_sections(
+                &row_kinds,
+                None,
+                &mut mode_section_1,
+                &mut mode_section_2,
+            )?,
+            Some(HybridLayout::RowsOnly) => {
+                let mut ends = Vec::with_capacity(row_count);
+                let mut cells = Vec::new();
+                for row in 0..row_count {
+                    if row_kinds[row] == RecordKind::RowV2Columns {
+                        let value = self.values.get_entry(row);
+                        if !prepare_row_v2(value, &mut cells) {
+                            return Err(Error::InvalidFileSize);
+                        }
+                        append_sparse_record(&mut mode_section_2, value, &cells)?;
+                    }
+                    ends.push(
+                        u32::try_from(mode_section_2.len()).map_err(|_| Error::InvalidFileSize)?,
+                    );
+                }
+                let width = packed_width(mode_section_2.len() as u64, &[2, 4]);
+                encode_bounded_ends_byte_planes(&mut mode_section_1, &ends, width)?;
+                width as u32
+            }
+            Some(HybridLayout::Referenced) => {
+                self.encode_hybrid_sections(&row_kinds, &mut mode_section_1, &mut mode_section_2)?
+                    | HYBRID_REFERENCED_FLAG
+            }
+            Some(HybridLayout::ImplicitMixed) => self.encode_column_sections(
+                &row_kinds,
+                Some(&self.implicit_selected_ids),
+                &mut mode_section_1,
+                &mut mode_section_2,
+            )?,
+        };
 
         let common_prefix = &self.keys.get_entry(0)[..self.common_prefix_len];
         let mut key_suffixes = Vec::new();
@@ -2163,7 +3221,7 @@ impl SplitColumnsBlockBuilder {
         user_arena.extend_from_slice(&user_values);
 
         let row_area_offset = HEADER_LEN + common_prefix.len();
-        let table_offset = checked_sum(&[
+        let mode_section_1_offset = checked_sum(&[
             row_area_offset,
             key_ends.len(),
             version_deltas.len(),
@@ -2171,19 +3229,11 @@ impl SplitColumnsBlockBuilder {
             raw_value_offsets.len(),
             rank_entries.len(),
         ])?;
-        let column_offset = table_offset
-            .checked_add(
-                table_entries
-                    .len()
-                    .checked_mul(TABLE_ENTRY_LEN)
-                    .ok_or(Error::InvalidFileSize)?,
-            )
+        let mode_section_2_offset = mode_section_1_offset
+            .checked_add(mode_section_1.len())
             .ok_or(Error::InvalidFileSize)?;
-        let column_area_offset = column_offset
-            .checked_add(column_directory.len())
-            .ok_or(Error::InvalidFileSize)?;
-        let key_offset = column_area_offset
-            .checked_add(column_area.len())
+        let key_offset = mode_section_2_offset
+            .checked_add(mode_section_2.len())
             .ok_or(Error::InvalidFileSize)?;
         let old_offset = key_offset
             .checked_add(key_suffixes.len())
@@ -2202,9 +3252,8 @@ impl SplitColumnsBlockBuilder {
             .ok_or(Error::InvalidFileSize)?;
         for value in [
             row_area_offset,
-            table_offset,
-            column_offset,
-            column_area_offset,
+            mode_section_1_offset,
+            mode_section_2_offset,
             key_offset,
             old_offset,
             user_offset,
@@ -2225,7 +3274,7 @@ impl SplitColumnsBlockBuilder {
         let header = &mut body[body_start..body_start + HEADER_LEN];
         header[HEADER_MAGIC_OFFSET..HEADER_MAGIC_OFFSET + SPLIT_COLUMNS_BLOCK_MAGIC.len()]
             .copy_from_slice(SPLIT_COLUMNS_BLOCK_MAGIC);
-        let flags = if runs.iter().any(|run| !run.columns.is_empty()) {
+        let flags = if mode != BlockMode::Raw {
             HAS_COLUMNS_FLAG
         } else {
             0
@@ -2247,10 +3296,8 @@ impl SplitColumnsBlockBuilder {
             &mut header[HEADER_ROW_COUNT_OFFSET..],
             u32::try_from(row_count).map_err(|_| Error::InvalidFileSize)?,
         );
-        LittleEndian::write_u32(
-            &mut header[HEADER_TABLE_COUNT_OFFSET..],
-            u32::try_from(table_entries.len()).map_err(|_| Error::InvalidFileSize)?,
-        );
+        header[HEADER_BLOCK_MODE_OFFSET] = mode as u8;
+        LittleEndian::write_u32(&mut header[HEADER_MODE_PARAMETER_OFFSET..], mode_parameter);
         LittleEndian::write_u32(
             &mut header[HEADER_COMMON_PREFIX_LEN_OFFSET..],
             u32::try_from(common_prefix.len()).map_err(|_| Error::InvalidFileSize)?,
@@ -2262,9 +3309,8 @@ impl SplitColumnsBlockBuilder {
         LittleEndian::write_u64(&mut header[HEADER_VERSION_BASE_OFFSET..], min_version);
         for (offset, value) in [
             (HEADER_ROW_AREA_OFFSET, row_area_offset),
-            (HEADER_TABLE_DIRECTORY_OFFSET, table_offset),
-            (HEADER_COLUMN_DIRECTORY_OFFSET, column_offset),
-            (HEADER_COLUMN_AREA_OFFSET, column_area_offset),
+            (HEADER_MODE_SECTION_1_OFFSET, mode_section_1_offset),
+            (HEADER_MODE_SECTION_2_OFFSET, mode_section_2_offset),
             (HEADER_KEY_SUFFIXES_OFFSET, key_offset),
             (HEADER_OLD_VERSIONS_OFFSET, old_offset),
             (HEADER_USER_METAS_OFFSET, user_offset),
@@ -2280,41 +3326,8 @@ impl SplitColumnsBlockBuilder {
         body.extend_from_slice(&tags);
         body.extend_from_slice(&raw_value_offsets);
         body.extend_from_slice(&rank_entries);
-        for table in &table_entries {
-            let mut entry = [0u8; TABLE_ENTRY_LEN];
-            LittleEndian::write_i64(&mut entry[TABLE_ID_OFFSET..], table.table.id);
-            LittleEndian::write_u32(
-                &mut entry[TABLE_FIRST_ROW_OFFSET..],
-                table.table.first_row as u32,
-            );
-            LittleEndian::write_u32(
-                &mut entry[TABLE_ROW_COUNT_OFFSET..],
-                table.table.row_count as u32,
-            );
-            LittleEndian::write_u16(
-                &mut entry[TABLE_COLUMN_COUNT_OFFSET..],
-                u16::try_from(table.column_count).map_err(|_| Error::InvalidFileSize)?,
-            );
-            LittleEndian::write_u32(
-                &mut entry[TABLE_COLUMN_DIRECTORY_START_OFFSET..],
-                table.directory_start as u32,
-            );
-            LittleEndian::write_u32(
-                &mut entry[TABLE_COLUMN_DIRECTORY_END_OFFSET..],
-                table.directory_end as u32,
-            );
-            LittleEndian::write_u32(
-                &mut entry[TABLE_COLUMN_AREA_START_OFFSET..],
-                table.area_start as u32,
-            );
-            LittleEndian::write_u32(
-                &mut entry[TABLE_COLUMN_AREA_END_OFFSET..],
-                table.area_end as u32,
-            );
-            body.extend_from_slice(&entry);
-        }
-        body.extend_from_slice(&column_directory);
-        body.extend_from_slice(&column_area);
+        body.extend_from_slice(&mode_section_1);
+        body.extend_from_slice(&mode_section_2);
         body.extend_from_slice(&key_suffixes);
         body.extend_from_slice(&old_arena);
         body.extend_from_slice(&user_arena);
@@ -2469,6 +3482,7 @@ impl BlockBuilder for SplitColumnsBlockBuilder {
                 *last = version;
                 self.old_version_count += 1;
                 self.estimated_body_size += VALUE_VERSION_LEN;
+                self.soft_estimated_size = self.soft_estimated_size.max(self.estimated_body_size);
             }
         }
     }
@@ -2478,7 +3492,20 @@ impl BlockBuilder for SplitColumnsBlockBuilder {
     }
 
     fn estimated_size(&self) -> usize {
-        self.estimated_body_size
+        self.soft_estimated_size
+    }
+
+    fn prepare_finish(
+        &mut self,
+        compression_tp: u8,
+        compression_lvl: i32,
+        max_uncompressed_size: usize,
+    ) -> Result<()> {
+        self.choose_final_layout(compression_tp, compression_lvl, max_uncompressed_size)
+    }
+
+    fn take_prepared_encoded_body(&mut self) -> Option<Vec<u8>> {
+        self.prepared_encoded_body.take()
     }
 
     fn finish_into(&self, output: &mut Vec<u8>) -> Result<()> {
@@ -2508,7 +3535,9 @@ impl BlockBuilder for SplitColumnsBlockBuilder {
         self.row_v2.clear();
         self.row_v2_scratch.clear();
         self.projected_cells_scratch.clear();
-        self.size_runs.clear();
+        self.size_model = None;
+        self.layout = None;
+        self.implicit_selected_ids.clear();
         self.total_key_size = 0;
         self.total_user_meta_size = 0;
         self.first_user_meta_len = 0;
@@ -2518,12 +3547,11 @@ impl BlockBuilder for SplitColumnsBlockBuilder {
         self.raw_value_size = 0;
         self.blob_count = 0;
         self.old_version_count = 0;
-        self.closed_run_directory_size = 0;
-        self.closed_run_column_area_size = 0;
-        self.closed_run_raw_row_v2_size = 0;
         self.estimated_body_size = 0;
+        self.soft_estimated_size = 0;
         self.common_prefix_len = 0;
         self.error = None;
+        self.prepared_encoded_body = None;
     }
 }
 

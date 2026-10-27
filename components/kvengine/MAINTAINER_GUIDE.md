@@ -706,16 +706,17 @@ disables only the Region-wide fallback, not the hot-span search.
 ### 10.4 SST Data-Block Formats
 
 - The versioned SST property `data_block_format = 2` selects
-  SplitColumnsBlock V1 for current and old-version sections. A missing property
-  means Block V1. Persisted IDs are immutable; an incompatible layout needs a
-  new ID, body magic, and compactor protocol.
+  SplitColumnsBlock for current and old-version sections. A missing property
+  means Block V1. The SplitColumnsBlock body is replaced in place under ID 2
+  and `SPLT`; older SplitColumnsBlock bytes are unsupported by this codec.
 - One SST uses one codec for both data sections, although the sections and
   indexes remain physically separate and different SSTs may use different
   formats. `SsTable` is the reader selection boundary: `new_iterator` selects
   scans and `get` selects point reads.
 - `kvengine.block-format` accepts `block` or `split-columns-block` and defaults
-  to `block` for rolling-upgrade and rollback safety. It is snapshotted in each
-  `FlushTask`, legacy restore job, or constructed `CompactionRequest`; one
+  to `block`. Split writers and readers must be deployed together because ID 2
+  and `SPLT` do not distinguish the previous layout. The setting is snapshotted
+  in each `FlushTask`, legacy restore job, or constructed `CompactionRequest`; one
   request preserves the same format through remote retry and local fallback,
   while pending scheduler work can create a fresh request from current config.
   The option applies only to WRITE_CF; LOCK_CF and EXTRA_CF stay on Block V1.
@@ -726,40 +727,58 @@ disables only the Region-wide fallback, not the hot-span search.
 - Bulk load and the cloud-worker `/write_sst` endpoint keep using the public
   Block V1 builder and do not follow `kvengine.block-format`; later row
   compaction may rewrite those SSTs into the selected format.
-- `BlockWriter<B>` owns compression, checksum, encryption, addressing, and
-  indexes for both codecs. It encodes one selected body exactly once.
-- Split V1 bodies start with `SPLT` and keep keys, row metadata, user metadata,
-  raw values, BlobRefs, old-version links, and column data in separate streams.
-  Byte-plane fixed-width fields and checkpoints every 64 rows keep access
-  bounded without interleaving unrelated values. Rank checkpoint payloads use
-  the same outer block-checksum contract as Block V1. Random access trusts the
-  selected checkpoint and scans only within its stride; readers still validate
-  exact checkpoint extents and derived locator ranges. Block open validates the
-  first row checkpoint but does not scan later row or column checkpoint payloads.
-  With `ChecksumType::None`, an in-range checkpoint corruption may therefore go
-  undetected, matching Block V1 offset semantics. The writer derives bitmaps,
-  rank checkpoints, and value counts from one state traversal and rejects any
-  layout or count drift before serialization. Table runs own contiguous column
-  areas whose directory entries store segment lengths.
+- `BlockWriter<B>` owns compression configuration, checksum, encryption,
+  addressing, and indexes for both codecs. The Split finalizer uses the shared
+  compressor to compare a baseline, a size-selected candidate, and at most one
+  overlap-driven extension. It hands the encoded winner to `BlockWriter` for
+  framing without recompressing it.
+- SplitColumnsBlock stores keys, row metadata, user metadata, raw values,
+  BlobRefs, and old-version links in separate streams. One header mode applies
+  to the whole block: Raw (tag 0) keeps original values, while Hybrid (tag 4)
+  has optional row-record and column sections. The selected column set defines
+  one layout: selecting no columns leaves all present cells in row records;
+  selecting every observed column omits the row-record section; selecting a
+  subset uses both sections. In Hybrid, each selected column ID is omitted from
+  every row record. Its column state identifies Absent, explicit NULL, or Value
+  for each row, and its non-NULL values remain in row order. Other present
+  cells stay inline in sorted row records. The reader merges the two ID
+  streams to reconstruct one row. A separate test-only referenced layout keeps
+  present IDs in row records and marks its different interpretation with a wire
+  flag.
+  No table ID or table-run directory is persisted. The writer selects Hybrid
+  only when all keys have the same recognized table-record prefix;
+  other blocks use Raw. The column representation is schema-blind.
+- Byte-plane fields and checkpoints every 64 rows bound selected-row access.
+  The block checksum covers checkpoint payloads; open validates structure and
+  selected rows are checked lazily. With `ChecksumType::None`, untouched row
+  payload corruption can go undetected until access. Decoder errors fail stop.
 - RawValue rows use a sparse cumulative-end stream to locate their payloads in
   the shared raw arena. Columnized RowV2 rows do not persist the original
   logical value length: readers derive the exact output length once from the
-  selected column states and value bytes. BlobRefs use their fixed wire width,
+  selected column states and row-record cells. BlobRefs use their fixed wire width,
   and tombstones have no payload; neither requires a generic per-row length or
   digest field.
 - RowV2 validation and encoded-cell traversal remain owned by `RowSlice`.
-  Eligible valid rows are transposed into schema-blind columns when their table
-  run has at least one column. Malformed, non-RowV2, and over-per-row-limit rows
-  fall back losslessly to `RawValue`; a table run with no columns also stays
-  raw, and a cumulative run resource-limit violation keeps every RowV2 row in
-  that run raw. Tombstones and BlobRefs are separate record kinds and never
-  enter column value ordinals.
+  Malformed, non-RowV2, and over-limit rows remain lossless `RawValue` rows.
+  Tombstones and BlobRefs are separate record kinds and never enter column
+  value ordinals.
 - Each column selects among its available value encodings using serialized cost
-  plus bounded-overhead overlap and periodicity heuristics; this is not a
-  raw-size-only Base-versus-Dictionary choice. Split checks the exact
-  prospective body before admitting a row and rotates only at a key boundary.
-  `estimated_size` and `uncompressed_size` therefore describe the selected
-  body; Block V1 keeps its historical retrospective rotation behavior.
+  plus bounded-overhead overlap and periodicity heuristics. Split projects
+  Raw, column-only Hybrid, and row-only Hybrid body sizes before admitting a
+  row and rotates only at a key boundary. At a table boundary it can close a
+  substantial transformed block; a mixed-table block instead uses Raw. At
+  finalization, a heuristic ranks columns by the exact row-record bytes saved
+  when removing each ID versus projected column bytes (using a conservative
+  directory ID width). It admits positive-saving columns while the total
+  absent-state probes stay within the count of present RowV2 cells. One resulting
+  candidate competes with the baseline using actual configured-codec body
+  sizes. With compression enabled, overlap in the encoded value representation
+  can justify one extension with previously excluded columns, within the same
+  probe/state budgets. Overlap is only a trial signal; each replacement must
+  save at least 32 encoded bytes, and rejected trials retain the previous
+  winner. This does not search all column subsets. `estimated_size` is a monotonic soft rotation estimate;
+  `uncompressed_size` is the exact selected body size. Block V1 keeps its
+  historical retrospective rotation behavior.
 - The public `Iterator` interface remains format-agnostic. Split reads scalar
   metadata without materializing a value and reconstructs only the selected
   RowV2 row, caching it until navigation. With cache filling enabled, the block
@@ -782,8 +801,9 @@ disables only the Region-wide fallback, not the hot-span search.
 
 Why:
 
-- Persisting the format keeps legacy and newer SSTs with different file-level
-  formats self-describing.
+- Persisting the format distinguishes Block V1 and Split SSTs, so each can
+  select its reader. Previous and redesigned Split bodies share ID 2 and
+  `SPLT` and cannot be distinguished by those markers.
 - Selecting readers at the SST boundary and writers at builder construction
   keeps concrete codecs out of higher-level L0 callers while sharing outer SST
   machinery.

@@ -6,6 +6,7 @@ mod test_commit_ts;
 mod test_engine_seek_region;
 mod test_engine_snapshot;
 mod test_remote_coprocessor;
+mod test_split_rpc_benchmark;
 mod test_stats;
 mod test_store;
 

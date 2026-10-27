@@ -517,15 +517,14 @@ impl BlockIterator for BlockV1Iterator {
 
 // The SplitColumnsBlock reader below uses fixed-width descriptors and persisted
 // rank checkpoints. It intentionally does not retain a parsed column vector:
-// opening validates the header and table-run directory without parsing rows or
-// columns.
+// opening validates the header and mode sections without parsing every row or
+// column.
 
 /// Iterator over one SplitColumnsBlock payload.
 ///
-/// Opening validates the fixed header, section extents, and table-run
-/// directory. Positioning checks the row descriptors and key-order neighborhood
-/// it touches, then borrows the selected key and user metadata without touching
-/// RowV2 columns.
+/// Opening validates the fixed header and section extents. Positioning checks
+/// the row descriptors and key-order neighborhood it touches, then borrows the
+/// selected key and user metadata without touching RowV2 columns.
 /// Raw values are borrowed directly; columnized RowV2 is reconstructed only by
 /// [`Self::value`] and cached until the next mutable navigation operation.
 pub(super) struct SplitColumnsBlockIterator {

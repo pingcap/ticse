@@ -462,8 +462,11 @@ impl<DataBlockBuilder: BlockBuilder> BuilderImpl<DataBlockBuilder> {
                     )?,
                     BlockAdmission::Rotate
                 ) {
-                    self.old_version_writer
-                        .finish_block(self.sst_fid, self.checksum_type)?;
+                    self.old_version_writer.finish_block(
+                        self.sst_fid,
+                        self.checksum_type,
+                        self.block_uncompressed_size_limit,
+                    )?;
                     if !matches!(
                         admit(
                             &mut self.old_version_writer.block_builder,
@@ -508,8 +511,11 @@ impl<DataBlockBuilder: BlockBuilder> BuilderImpl<DataBlockBuilder> {
                     )?,
                     BlockAdmission::Rotate
                 ) {
-                    self.current_writer
-                        .finish_block(self.sst_fid, self.checksum_type)?;
+                    self.current_writer.finish_block(
+                        self.sst_fid,
+                        self.checksum_type,
+                        self.block_uncompressed_size_limit,
+                    )?;
                     if !matches!(
                         admit(
                             &mut self.current_writer.block_builder,
@@ -525,8 +531,11 @@ impl<DataBlockBuilder: BlockBuilder> BuilderImpl<DataBlockBuilder> {
                     }
                 }
                 if self.old_version_writer.need_finish_block(self.block_size) {
-                    self.old_version_writer
-                        .finish_block(self.sst_fid, self.checksum_type)?;
+                    self.old_version_writer.finish_block(
+                        self.sst_fid,
+                        self.checksum_type,
+                        self.block_uncompressed_size_limit,
+                    )?;
                 }
                 self.kv_size += (key.len() + val.user_meta_len()) as u64
                     + value_blob_ref.map_or(val.value_len() as u64, |r| r.original_len as u64);
@@ -611,12 +620,18 @@ impl<DataBlockBuilder: BlockBuilder> BuilderImpl<DataBlockBuilder> {
         if !self.current_writer.is_empty() {
             self.biggest
                 .extend_from_slice(self.current_writer.last_key());
-            self.current_writer
-                .finish_block(self.sst_fid, self.checksum_type)?;
+            self.current_writer.finish_block(
+                self.sst_fid,
+                self.checksum_type,
+                self.block_uncompressed_size_limit,
+            )?;
         }
         if !self.old_version_writer.is_empty() {
-            self.old_version_writer
-                .finish_block(self.sst_fid, self.checksum_type)?;
+            self.old_version_writer.finish_block(
+                self.sst_fid,
+                self.checksum_type,
+                self.block_uncompressed_size_limit,
+            )?;
         }
         assert!(self.current_writer.block_keys.length() > 0);
         if let Some(encryption_key) = &self.encryption_key {
@@ -776,6 +791,34 @@ impl<DataBlockBuilder: BlockBuilder> BuilderImpl<DataBlockBuilder> {
 
     pub(super) fn get_total_blob_size(&self) -> u64 {
         self.total_blob_size
+    }
+}
+
+#[cfg(test)]
+impl BuilderImpl<SplitColumnsBlockBuilder> {
+    pub(super) fn force_columns_only_for_test(&mut self) {
+        self.current_writer
+            .block_builder
+            .force_columns_only_for_test();
+        self.old_version_writer
+            .block_builder
+            .force_columns_only_for_test();
+    }
+
+    pub(super) fn enable_referenced_layout_for_test(&mut self) {
+        self.current_writer
+            .block_builder
+            .enable_referenced_layout_for_test();
+        self.old_version_writer
+            .block_builder
+            .enable_referenced_layout_for_test();
+    }
+
+    /// Forces the pending single-block test SST to use row-only Hybrid.
+    pub(super) fn force_rows_only_for_test(&mut self) -> Result<()> {
+        assert!(self.current_writer.block_addrs.is_empty());
+        assert!(self.old_version_writer.is_empty());
+        self.current_writer.block_builder.force_rows_only_for_test()
     }
 }
 
@@ -1081,6 +1124,24 @@ pub(super) trait BlockBuilder: Send + Sized {
     /// persisted-size or hard-limit contract.
     fn estimated_size(&self) -> usize;
 
+    /// Selects the final body layout before the enclosing writer checks its
+    /// uncompressed size and serializes it. The default keeps the current
+    /// layout for formats that do not need a final selection step.
+    fn prepare_finish(
+        &mut self,
+        _compression_tp: u8,
+        _compression_lvl: i32,
+        _max_uncompressed_size: usize,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Takes a body already encoded with the writer's configured compression.
+    /// A builder may return one after comparing complete candidate bodies.
+    fn take_prepared_encoded_body(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Appends the complete uncompressed logical body without mutating the
     /// accumulated entry state.
     ///
@@ -1134,7 +1195,7 @@ impl<ConcreteBlockBuilder: BlockBuilder> Default for BlockWriter<ConcreteBlockBu
     }
 }
 
-fn encode_block_body(
+pub(super) fn encode_block_body(
     body: &[u8],
     compression_tp: u8,
     compression_lvl: i32,
@@ -1189,7 +1250,24 @@ impl<ConcreteBlockBuilder: BlockBuilder> BlockWriter<ConcreteBlockBuilder> {
     ///
     /// On error, this writer is invalid because its buffers and block metadata
     /// may have been partially updated. The caller must discard it.
-    fn finish_block(&mut self, sst_fid: u64, checksum_tp: ChecksumType) -> Result<()> {
+    fn finish_block(
+        &mut self,
+        sst_fid: u64,
+        checksum_tp: ChecksumType,
+        max_uncompressed_size: usize,
+    ) -> Result<()> {
+        self.block_builder.prepare_finish(
+            self.compression_tp,
+            self.compression_lvl,
+            max_uncompressed_size,
+        )?;
+        let prepared_size = self.block_builder.uncompressed_size();
+        if prepared_size > max_uncompressed_size {
+            return Err(Error::Other(format!(
+                "prepared block body exceeds uncompressed size limit: size {}, limit {}",
+                prepared_size, max_uncompressed_size
+            )));
+        }
         let block_addr = BlockAddress::new(
             sst_fid,
             u32::try_from(self.buf.len()).map_err(|_| Error::InvalidFileSize)?,
@@ -1197,38 +1275,42 @@ impl<ConcreteBlockBuilder: BlockBuilder> BlockWriter<ConcreteBlockBuilder> {
         let block_start = self.buf.len();
         self.buf.put_u32_le(0);
         let encoded_start = self.buf.len();
-        let result = if self.compression_tp == NO_COMPRESSION {
-            self.block_builder.finish_into(&mut self.buf)
+        if let Some(encoded_body) = self.block_builder.take_prepared_encoded_body() {
+            self.buf.extend_from_slice(&encoded_body);
         } else {
-            self.compression_buf.clear();
-            self.block_builder.finish_into(&mut self.compression_buf)
-        };
-        if let Err(error) = result {
-            self.buf.truncate(block_start);
-            return Err(error);
-        }
-        let body_len = if self.compression_tp == NO_COMPRESSION {
-            self.buf.len() - encoded_start
-        } else {
-            self.compression_buf.len()
-        };
-        if body_len != self.block_builder.uncompressed_size() {
-            self.buf.truncate(block_start);
-            return Err(Error::Other(format!(
-                "block body size changed during finalization: predicted {}, encoded {}",
-                self.block_builder.uncompressed_size(),
-                body_len
-            )));
-        }
-        if self.compression_tp != NO_COMPRESSION {
-            if let Err(error) = encode_block_body(
-                &self.compression_buf,
-                self.compression_tp,
-                self.compression_lvl,
-                &mut self.buf,
-            ) {
+            let result = if self.compression_tp == NO_COMPRESSION {
+                self.block_builder.finish_into(&mut self.buf)
+            } else {
+                self.compression_buf.clear();
+                self.block_builder.finish_into(&mut self.compression_buf)
+            };
+            if let Err(error) = result {
                 self.buf.truncate(block_start);
                 return Err(error);
+            }
+            let body_len = if self.compression_tp == NO_COMPRESSION {
+                self.buf.len() - encoded_start
+            } else {
+                self.compression_buf.len()
+            };
+            if body_len != self.block_builder.uncompressed_size() {
+                self.buf.truncate(block_start);
+                return Err(Error::Other(format!(
+                    "block body size changed during finalization: predicted {}, encoded {}",
+                    self.block_builder.uncompressed_size(),
+                    body_len
+                )));
+            }
+            if self.compression_tp != NO_COMPRESSION {
+                if let Err(error) = encode_block_body(
+                    &self.compression_buf,
+                    self.compression_tp,
+                    self.compression_lvl,
+                    &mut self.buf,
+                ) {
+                    self.buf.truncate(block_start);
+                    return Err(error);
+                }
             }
         }
         let checksum = checksum_tp.checksum(&self.buf[encoded_start..]);
@@ -1514,7 +1596,13 @@ mod tests {
         let sst_fid = 123;
         let checksum_type = ChecksumType::Crc32c;
 
-        builder.finish_block(sst_fid, checksum_type).unwrap();
+        builder
+            .finish_block(
+                sst_fid,
+                checksum_type,
+                DEFAULT_BLOCK_UNCOMPRESSED_SIZE_LIMIT,
+            )
+            .unwrap();
 
         // Check if the block has been reset
         assert!(builder.is_empty());
@@ -1540,7 +1628,13 @@ mod tests {
             }
 
             // Finish the block
-            builder.finish_block(123, ChecksumType::Crc32c).unwrap();
+            builder
+                .finish_block(
+                    123,
+                    ChecksumType::Crc32c,
+                    DEFAULT_BLOCK_UNCOMPRESSED_SIZE_LIMIT,
+                )
+                .unwrap();
         }
 
         // Clear the buffer before building the index

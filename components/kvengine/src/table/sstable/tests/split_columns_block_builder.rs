@@ -3,11 +3,21 @@
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::Bytes;
-use tidb_query_datatype::codec::table::encode_row_key;
+use tidb_query_datatype::{
+    codec::{
+        data_type::ScalarValue,
+        row::v2::encoder_for_test::{Column, RowEncoder},
+        table::encode_row_key,
+    },
+    expr::EvalContext,
+};
 
 use super::*;
-use crate::table::sstable::split_columns_block_codec::{
-    RowV2MaterializationBuffer, SplitColumnsBlockView,
+use crate::table::{
+    LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION,
+    sstable::split_columns_block_codec::{
+        BlockMode, RowV2MaterializationBuffer, SplitColumnsBlockView,
+    },
 };
 
 #[test]
@@ -132,8 +142,6 @@ fn test_row_v2_workspace_does_not_grow_with_block_cell_count() {
     }
 
     assert!(builder.error.is_none());
-    assert!(!builder.size_runs[0].raw_fallback);
-    assert_eq!(builder.size_runs[0].row_v2_cell_count, ROW_COUNT);
     assert_eq!(builder.row_v2_scratch.capacity(), cell_capacity);
     assert_eq!(
         builder.projected_cells_scratch.capacity(),
@@ -141,57 +149,417 @@ fn test_row_v2_workspace_does_not_grow_with_block_cell_count() {
     );
     assert!(builder.row_v2_scratch.is_empty());
     assert!(builder.projected_cells_scratch.is_empty());
+
+    let mut body = Vec::new();
+    builder.finish_into(&mut body).unwrap();
+    let parameter = LittleEndian::read_u32(&body[HEADER_MODE_PARAMETER_OFFSET..]);
+    let view = SplitColumnsBlockView::open(Bytes::from(body)).unwrap();
+    assert_eq!(view.row_count(), ROW_COUNT);
+    assert_eq!(view.block_mode(), BlockMode::Hybrid);
+    assert!(parameter >> 8 > 0);
+    assert_eq!(parameter & 0xff, 0);
 }
 
 #[test]
-fn test_raw_fallback_preserves_original_row_v2_bytes() {
+fn test_mixed_table_raw_mode_preserves_original_row_v2_bytes() {
     let row_with_value_bytes = [ROW_V2_VERSION, 0, 1, 0, 0, 0, 1, 1, 0, b'x'];
     let empty_row = [ROW_V2_VERSION, 0, 0, 0, 0, 0];
     let row_with_value = Value::new_with_version(&row_with_value_bytes, 2);
     let empty_row_value = Value::new_with_version(&empty_row, 1);
-    let first_run_key = encode_row_key(1, 1);
-    let fallback_run_key = encode_row_key(2, 1);
+    let first_table_key = encode_row_key(1, 1);
+    let second_table_key = encode_row_key(2, 1);
     let mut builder = SplitColumnsBlockBuilder::new();
 
-    // Keep one columnized run before the run that crosses the row-count
-    // workspace boundary.
-    builder.add_entry(&first_run_key, row_with_value, None);
-    builder.add_entry(&fallback_run_key, row_with_value, None);
-    for _ in 1..u16::MAX as usize {
-        builder.add_entry(&fallback_run_key, empty_row_value, None);
-    }
-    assert!(builder.error.is_none());
-    assert!(!builder.size_runs[1].raw_fallback);
-
-    // The next row makes the active run too large to columnize. Finish must
-    // write every original RowV2 byte in that run through the raw stream.
-    builder.add_entry(&fallback_run_key, empty_row_value, None);
-    assert!(builder.error.is_none());
-    assert!(builder.size_runs[1].raw_fallback);
-
-    // A later valid RowV2 row remains raw once the run has fallen back.
-    builder.add_entry(&fallback_run_key, row_with_value, None);
+    builder.add_entry(&first_table_key, row_with_value, None);
+    builder.add_entry(&second_table_key, empty_row_value, None);
+    builder.add_entry(&second_table_key, row_with_value, None);
     assert!(builder.error.is_none());
 
     let mut body = Vec::new();
     builder.finish_into(&mut body).unwrap();
     let view = SplitColumnsBlockView::open(Bytes::from(body)).unwrap();
-    assert_eq!(view.row_count(), u16::MAX as usize + 3);
+    assert_eq!(view.row_count(), 3);
+    assert_eq!(view.block_mode(), BlockMode::Raw);
 
-    let first = view.row_entry(0).unwrap();
-    assert_eq!(first.kind, RecordKind::RowV2Columns);
-    let mut materialization = RowV2MaterializationBuffer::default();
-    view.materialize_row_for_entry(first, &mut materialization)
-        .unwrap();
-    assert_eq!(materialization.value(), row_with_value_bytes);
-
-    let first_raw = view.row_entry(1).unwrap();
+    let first_raw = view.row_entry(0).unwrap();
     assert_eq!(first_raw.kind, RecordKind::RawValue);
     assert_eq!(view.raw_value(first_raw).unwrap(), row_with_value_bytes);
-    let empty_raw = view.row_entry(2).unwrap();
+    let empty_raw = view.row_entry(1).unwrap();
     assert_eq!(empty_raw.kind, RecordKind::RawValue);
     assert_eq!(view.raw_value(empty_raw).unwrap(), empty_row);
-    let last_raw = view.row_entry(view.row_count() - 1).unwrap();
+    let last_raw = view.row_entry(2).unwrap();
     assert_eq!(last_raw.kind, RecordKind::RawValue);
     assert_eq!(view.raw_value(last_raw).unwrap(), row_with_value_bytes);
+}
+
+const ORACLE_COLUMN_IDS: [u32; 4] = [1, 3, 7, 11];
+
+fn mixed_bits(mut value: u64) -> u64 {
+    value ^= value >> 30;
+    value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value ^= value >> 27;
+    value = value.wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+fn hybrid_selector_rows(shape: &str, prefix_len: usize, row_count: usize) -> Vec<Vec<u8>> {
+    (0..row_count)
+        .map(|row| {
+            let mut columns = Vec::new();
+            for (index, id) in ORACLE_COLUMN_IDS.iter().copied().enumerate() {
+                let seed = mixed_bits(((row as u64 + 1) << 8) | u64::from(id));
+                let present = match shape {
+                    "prefix_sparse" => index == 0 || seed.is_multiple_of(8),
+                    "sparse_unique" => {
+                        index == row % ORACLE_COLUMN_IDS.len() || seed.is_multiple_of(8)
+                    }
+                    _ => true,
+                };
+                if !present {
+                    continue;
+                }
+                let value = if shape == "null_majority" && !seed.is_multiple_of(4) {
+                    None
+                } else if shape == "prefix_sparse" && index == 0 {
+                    let prefix = b"account/clearing/broker/settlement/";
+                    let mut value = prefix
+                        .iter()
+                        .copied()
+                        .cycle()
+                        .take(prefix_len)
+                        .collect::<Vec<_>>();
+                    value.extend_from_slice(format!("{row:06}/").as_bytes());
+                    value.extend(std::iter::repeat_n(b'x', row % 17));
+                    Some(value)
+                } else {
+                    // Deterministic low-repeat printable bytes. The varying
+                    // lengths keep the column offset costs visible.
+                    let len = 12 + (seed as usize % 41);
+                    let value = (0..len)
+                        .map(|offset| {
+                            b'!' + (mixed_bits(seed.wrapping_add(offset as u64)) % 90) as u8
+                        })
+                        .collect();
+                    Some(value)
+                };
+                columns.push(Column::new(i64::from(id), ScalarValue::Bytes(value)));
+            }
+            let mut encoded = Vec::new();
+            encoded
+                .write_row(&mut EvalContext::default(), columns)
+                .unwrap();
+            encoded
+        })
+        .collect()
+}
+
+fn assert_hybrid_selector_rows(builder: &SplitColumnsBlockBuilder, rows: &[Vec<u8>]) {
+    let mut body = Vec::new();
+    builder.finish_body_into(&mut body).unwrap();
+    let view = SplitColumnsBlockView::open(Bytes::from(body)).unwrap();
+    let mut buffer = RowV2MaterializationBuffer::default();
+    for (index, expected) in rows.iter().enumerate() {
+        let entry = view.row_entry(index).unwrap();
+        if entry.kind == RecordKind::RawValue {
+            assert_eq!(view.raw_value(entry).unwrap(), expected);
+        } else {
+            assert_eq!(entry.kind, RecordKind::RowV2Columns);
+            view.materialize_row_for_entry(entry, &mut buffer).unwrap();
+            assert_eq!(buffer.value(), expected);
+        }
+    }
+}
+
+fn hybrid_selector_builder(rows: &[Vec<u8>]) -> SplitColumnsBlockBuilder {
+    let mut builder = SplitColumnsBlockBuilder::new();
+    for (index, row) in rows.iter().enumerate() {
+        builder.add_entry(
+            &encode_row_key(1, index as i64 + 1),
+            Value::new_with_version(row, 1),
+            None,
+        );
+    }
+    assert!(builder.error.is_none());
+    builder
+}
+
+fn assert_prepared_hybrid_body_matches_layout(
+    builder: &SplitColumnsBlockBuilder,
+    compression: u8,
+    level: i32,
+) {
+    let mut body = Vec::new();
+    builder.finish_body_into(&mut body).unwrap();
+    assert_eq!(body.len(), builder.estimated_body_size);
+    let mut encoded = Vec::new();
+    encode_block_body(&body, compression, level, &mut encoded).unwrap();
+    assert_eq!(
+        builder.prepared_encoded_body.as_deref(),
+        Some(encoded.as_slice())
+    );
+}
+
+#[test]
+fn test_hybrid_selector_accepts_compression_gain_despite_larger_plain_body() {
+    let rows = hybrid_selector_rows("prefix_sparse", 8, 128);
+    for (compression, level) in [(LZ4_COMPRESSION, 0), (ZSTD_COMPRESSION, 3)] {
+        let mut comparison = hybrid_selector_builder(&rows);
+        let (row_size, row_encoded) = comparison
+            .encode_layout_candidate(
+                Some(HybridLayout::RowsOnly),
+                &[],
+                compression,
+                level,
+                usize::MAX,
+            )
+            .unwrap()
+            .unwrap();
+        let (mixed_size, mixed_encoded) = comparison
+            .encode_layout_candidate(
+                Some(HybridLayout::ImplicitMixed),
+                &[1],
+                compression,
+                level,
+                usize::MAX,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(mixed_size > row_size);
+        assert!(mixed_encoded.len() + MIN_TRANSFORM_SAVINGS_BYTES <= row_encoded.len());
+
+        let mut builder = hybrid_selector_builder(&rows);
+        let (positive, grouping) = builder.implicit_column_choices(compression).unwrap();
+        assert!(positive.is_empty());
+        assert_eq!(grouping, vec![(1, 0)]);
+        builder
+            .choose_final_layout(compression, level, usize::MAX)
+            .unwrap();
+        assert!(matches!(builder.layout, Some(HybridLayout::ImplicitMixed)));
+        assert_eq!(builder.implicit_selected_ids, vec![1]);
+        assert_eq!(
+            builder.prepared_encoded_body.as_deref(),
+            Some(mixed_encoded.as_slice())
+        );
+        assert_prepared_hybrid_body_matches_layout(&builder, compression, level);
+        assert_hybrid_selector_rows(&builder, &rows);
+    }
+
+    let mut builder = hybrid_selector_builder(&rows);
+    let (positive, grouping) = builder.implicit_column_choices(NO_COMPRESSION).unwrap();
+    assert!(positive.is_empty());
+    assert!(grouping.is_empty());
+    builder
+        .choose_final_layout(NO_COMPRESSION, 0, usize::MAX)
+        .unwrap();
+    assert!(matches!(builder.layout, Some(HybridLayout::RowsOnly)));
+    assert!(builder.implicit_selected_ids.is_empty());
+    assert_hybrid_selector_rows(&builder, &rows);
+}
+
+#[test]
+fn test_hybrid_selector_preserves_winner_when_grouping_exceeds_size_limit() {
+    let rows = hybrid_selector_rows("prefix_sparse", 8, 128);
+    for (compression, level) in [(LZ4_COMPRESSION, 0), (ZSTD_COMPRESSION, 3)] {
+        let mut comparison = hybrid_selector_builder(&rows);
+        let (row_size, row_encoded) = comparison
+            .encode_layout_candidate(
+                Some(HybridLayout::RowsOnly),
+                &[],
+                compression,
+                level,
+                usize::MAX,
+            )
+            .unwrap()
+            .unwrap();
+        let (mixed_size, mixed_encoded) = comparison
+            .encode_layout_candidate(
+                Some(HybridLayout::ImplicitMixed),
+                &[1],
+                compression,
+                level,
+                usize::MAX,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(mixed_size > row_size);
+        assert!(mixed_encoded.len() + MIN_TRANSFORM_SAVINGS_BYTES <= row_encoded.len());
+
+        let mut builder = hybrid_selector_builder(&rows);
+        let (positive, grouping) = builder.implicit_column_choices(compression).unwrap();
+        assert!(positive.is_empty());
+        assert_eq!(grouping, vec![(1, 0)]);
+        builder
+            .choose_final_layout(compression, level, row_size)
+            .unwrap();
+        assert!(matches!(builder.layout, Some(HybridLayout::RowsOnly)));
+        assert!(builder.implicit_selected_ids.is_empty());
+        assert_eq!(
+            builder.prepared_encoded_body.as_deref(),
+            Some(row_encoded.as_slice())
+        );
+        assert_prepared_hybrid_body_matches_layout(&builder, compression, level);
+        assert_hybrid_selector_rows(&builder, &rows);
+    }
+}
+
+#[test]
+fn test_hybrid_selector_preserves_winner_without_sufficient_compression_gain() {
+    let rows = hybrid_selector_rows("prefix_sparse", 8, 8);
+    for (compression, level) in [(LZ4_COMPRESSION, 0), (ZSTD_COMPRESSION, 3)] {
+        let mut builder = hybrid_selector_builder(&rows);
+        let initial_layout = builder.layout;
+        let (positive, grouping) = builder.implicit_column_choices(compression).unwrap();
+        assert!(positive.is_empty());
+        assert!(!grouping.is_empty());
+        assert!(!matches!(initial_layout, Some(HybridLayout::ColumnsOnly)));
+
+        let mut comparison = hybrid_selector_builder(&rows);
+        let (_, baseline_encoded) = comparison
+            .encode_layout_candidate(initial_layout, &[], compression, level, usize::MAX)
+            .unwrap()
+            .unwrap();
+        let mut extended = Vec::new();
+        builder
+            .extend_implicit_columns(&mut extended, grouping.into_iter())
+            .unwrap();
+        assert!(!extended.is_empty());
+        let (_, candidate_encoded) = comparison
+            .encode_layout_candidate(
+                Some(HybridLayout::ImplicitMixed),
+                &extended,
+                compression,
+                level,
+                usize::MAX,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(candidate_encoded.len() + MIN_TRANSFORM_SAVINGS_BYTES > baseline_encoded.len());
+
+        builder
+            .choose_final_layout(compression, level, usize::MAX)
+            .unwrap();
+        assert!(builder.layout == initial_layout);
+        assert!(builder.implicit_selected_ids.is_empty());
+        assert_eq!(
+            builder.prepared_encoded_body.as_deref(),
+            Some(baseline_encoded.as_slice())
+        );
+        assert_prepared_hybrid_body_matches_layout(&builder, compression, level);
+        assert_hybrid_selector_rows(&builder, &rows);
+    }
+}
+
+/// Exhaustively measures tiny column sets; this is an offline selector oracle,
+/// not a timing benchmark or an assumption that the heuristic is optimal.
+#[test]
+#[ignore]
+fn oracle_hybrid_compressed_column_subsets() {
+    let mut counterexamples = 0;
+    for (shape, prefix_len) in [
+        ("prefix_sparse", 8),
+        ("prefix_sparse", 32),
+        ("prefix_sparse", 80),
+        ("dense_unique", 0),
+        ("null_majority", 0),
+        ("sparse_unique", 0),
+    ] {
+        for row_count in [32, 128, 256] {
+            let rows = hybrid_selector_rows(shape, prefix_len, row_count);
+            for (codec, compression, level) in
+                [("lz4", LZ4_COMPRESSION, 0), ("zstd3", ZSTD_COMPRESSION, 3)]
+            {
+                let mut builder = hybrid_selector_builder(&rows);
+                let (choices, grouping_choices) =
+                    builder.implicit_column_choices(compression).unwrap();
+                builder
+                    .choose_final_layout(compression, level, usize::MAX)
+                    .unwrap();
+                let chosen_layout = builder.layout;
+                let chosen_ids = builder.implicit_selected_ids.clone();
+                let chosen_mask = match chosen_layout {
+                    None => None,
+                    Some(HybridLayout::RowsOnly) => Some(0),
+                    Some(HybridLayout::ColumnsOnly) => {
+                        Some((1usize << ORACLE_COLUMN_IDS.len()) - 1)
+                    }
+                    Some(HybridLayout::ImplicitMixed) => Some(
+                        ORACLE_COLUMN_IDS
+                            .iter()
+                            .enumerate()
+                            .fold(0, |mask, (index, id)| {
+                                mask | (usize::from(chosen_ids.contains(id)) << index)
+                            }),
+                    ),
+                    Some(HybridLayout::Referenced) => unreachable!(),
+                };
+                let (_, chosen_encoded) = builder
+                    .encode_layout_candidate(
+                        chosen_layout,
+                        &chosen_ids,
+                        compression,
+                        level,
+                        usize::MAX,
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert_hybrid_selector_rows(&builder, &rows);
+
+                let (_, raw_encoded) = builder
+                    .encode_layout_candidate(None, &[], compression, level, usize::MAX)
+                    .unwrap()
+                    .unwrap();
+                assert_hybrid_selector_rows(&builder, &rows);
+                let mut best = (None, raw_encoded.len());
+                let mut candidates = Vec::new();
+                for mask in 0..(1usize << ORACLE_COLUMN_IDS.len()) {
+                    let ids = ORACLE_COLUMN_IDS
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, &id)| (mask & (1 << index) != 0).then_some(id))
+                        .collect::<Vec<_>>();
+                    let layout = if ids.is_empty() {
+                        HybridLayout::RowsOnly
+                    } else if ids.len() == ORACLE_COLUMN_IDS.len() {
+                        HybridLayout::ColumnsOnly
+                    } else {
+                        HybridLayout::ImplicitMixed
+                    };
+                    let (plain, encoded) = builder
+                        .encode_layout_candidate(Some(layout), &ids, compression, level, usize::MAX)
+                        .unwrap()
+                        .unwrap();
+                    assert_hybrid_selector_rows(&builder, &rows);
+                    candidates.push((plain, encoded.len()));
+                    if encoded.len() < best.1 {
+                        best = (Some(mask), encoded.len());
+                    }
+                }
+                println!(
+                    "ORACLE shape={shape} prefix={prefix_len} rows={row_count} codec={codec} \
+                     ids={ORACLE_COLUMN_IDS:?} choices={choices:?} grouping={grouping_choices:?} chosen={chosen_mask:?}/{} raw={} \
+                     best={:?}/{} regret={} candidates_plain_encoded={candidates:?}",
+                    chosen_encoded.len(),
+                    raw_encoded.len(),
+                    best.0,
+                    best.1,
+                    chosen_encoded.len() - best.1,
+                );
+                for (index, id) in ORACLE_COLUMN_IDS.iter().enumerate() {
+                    let singleton = candidates[1 << index];
+                    let raw_gain = candidates[0].0 as i64 - singleton.0 as i64;
+                    let compressed_gain = candidates[0].1 as i64 - singleton.1 as i64;
+                    if raw_gain <= 0 && compressed_gain > 0 {
+                        counterexamples += 1;
+                        println!(
+                            "COUNTEREXAMPLE shape={shape} prefix={prefix_len} rows={row_count} \
+                             codec={codec} column={id} raw_gain={raw_gain} \
+                             compressed_gain={compressed_gain} selected={}",
+                            choices.contains(id),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    println!("ORACLE nonpositive_raw_gain_compression_wins={counterexamples}");
 }
