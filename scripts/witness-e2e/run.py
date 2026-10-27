@@ -235,10 +235,125 @@ STEADY_WORKLOAD_SEED = "witness-steady-v1"
 DENSITY_SPLIT_BATCH = 256
 DENSITY_MAX_REGIONS = 10_000
 DENSITY_MAX_PAYLOAD_BYTES = 1024**3
+STEADY_RUNTIME_METRICS = (
+    "process_start_time_seconds",
+    "process_cpu_seconds_total",
+    "process_resident_memory_bytes",
+    "rfstore_witness_peer_count",
+    "rfstore_witness_log_only_applied_entries_total",
+    "rfstore_witness_pressure_write_rejections_total",
+    "rfstore_witness_pressure_flush_requests_total",
+)
+STEADY_COUNTER_METRICS = (
+    "rfstore_witness_log_only_applied_entries_total",
+    "rfstore_witness_pressure_write_rejections_total",
+    "rfstore_witness_pressure_flush_requests_total",
+)
 
 
 def utc() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def prometheus_scalars(text):
+    """Read exact, unlabelled process/store metrics without aggregating series."""
+    values = {}
+    expected = set(STEADY_RUNTIME_METRICS)
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split()
+        name = fields[0]
+        if name not in expected:
+            continue
+        if len(fields) != 2 or name in values:
+            raise RuntimeError("runtime metric is duplicated or not a scalar: " + name)
+        try:
+            value = float(fields[1])
+        except ValueError as error:
+            raise RuntimeError("runtime metric is not numeric: " + name) from error
+        if not math.isfinite(value) or value < 0:
+            raise RuntimeError("runtime metric is not finite and non-negative: " + name)
+        values[name] = value
+    missing = expected - set(values)
+    if missing:
+        raise RuntimeError("runtime metrics are missing: " + ", ".join(sorted(missing)))
+    return values
+
+
+def summarize_runtime_metrics(samples, stores):
+    """Summarize one continuous process window for every discovered Store."""
+    if not isinstance(samples, list) or not samples:
+        raise RuntimeError("steady workload has no runtime metric samples")
+    store_ids = set(stores)
+    if any(not isinstance(sample, dict) or set(sample.get("stores", {})) != store_ids
+           for sample in samples):
+        raise RuntimeError("runtime metric samples do not cover the exact Store inventory")
+    result = {}
+    for store_id in sorted(store_ids, key=int):
+        points = [sample["stores"][store_id] for sample in samples]
+        if any(not isinstance(point, dict) or set(point) != {"captured_monotonic_ns", "metrics"}
+               for point in points):
+            raise RuntimeError("runtime metric sample has an invalid Store entry")
+        timestamps = [point["captured_monotonic_ns"] for point in points]
+        if (any(isinstance(value, bool) or not isinstance(value, int) or value <= 0
+                for value in timestamps)
+                or any(right <= left for left, right in zip(timestamps, timestamps[1:]))):
+            raise RuntimeError("runtime metric sample timestamps are not strictly increasing")
+        metrics = [point["metrics"] for point in points]
+        if any(not isinstance(value, dict) or set(value) != set(STEADY_RUNTIME_METRICS)
+               for value in metrics):
+            raise RuntimeError("runtime metric sample has an invalid metric set")
+        starts = {value["process_start_time_seconds"] for value in metrics}
+        if len(starts) != 1:
+            raise RuntimeError("TiKV process restarted during the steady workload")
+        monotonic = ("process_cpu_seconds_total", *STEADY_COUNTER_METRICS)
+        for name in monotonic:
+            values = [value[name] for value in metrics]
+            if any(right < left for left, right in zip(values, values[1:])):
+                raise RuntimeError("runtime counter decreased during the steady workload: " + name)
+        elapsed = (timestamps[-1] - timestamps[0]) / 1_000_000_000
+        cpu = None if len(points) == 1 else (
+            metrics[-1]["process_cpu_seconds_total"] - metrics[0]["process_cpu_seconds_total"]
+        ) / elapsed
+        peer_counts = [value["rfstore_witness_peer_count"] for value in metrics]
+        if any(not value.is_integer() for value in peer_counts):
+            raise RuntimeError("witness peer count is not integral")
+        role = "witness" if stores[store_id]["capability"] == "log-only-v1" else "full"
+        if role == "full" and any(peer_counts):
+            raise RuntimeError("Full Store exported a non-zero witness peer count")
+        result[store_id] = {
+            "role": role,
+            "sample_count": len(points),
+            "sample_window_seconds": elapsed,
+            "process_start_time_seconds": metrics[0]["process_start_time_seconds"],
+            "average_cpu_cores": cpu,
+            "peak_rss_bytes": max(value["process_resident_memory_bytes"] for value in metrics),
+            "witness_peer_count_min": int(min(peer_counts)),
+            "witness_peer_count_max": int(max(peer_counts)),
+            "counter_deltas": {name: metrics[-1][name] - metrics[0][name]
+                               for name in STEADY_COUNTER_METRICS},
+        }
+    by_role = {}
+    for role in ("full", "witness"):
+        values = [value for value in result.values() if value["role"] == role]
+        cpu_values = [value["average_cpu_cores"] for value in values]
+        total_cpu = None if any(value is None for value in cpu_values) else sum(cpu_values)
+        total_rss = sum(value["peak_rss_bytes"] for value in values)
+        by_role[role] = {
+            "store_count": len(values),
+            "total_average_cpu_cores": total_cpu,
+            "mean_average_cpu_cores_per_store": None if total_cpu is None or not values else total_cpu / len(values),
+            "sum_per_store_peak_rss_bytes": total_rss,
+            "mean_per_store_peak_rss_bytes": None if not values else total_rss / len(values),
+            "max_witness_peer_count": max((value["witness_peer_count_max"] for value in values), default=0),
+            "counter_deltas": {name: sum(value["counter_deltas"][name] for value in values)
+                               for name in STEADY_COUNTER_METRICS},
+        }
+    return {"schema_version": 1, "sample_count": len(samples), "stores": result,
+            "by_role": by_role,
+            "scope": "process metrics over one uninterrupted steady window; RSS is sampled, not a continuous peak"}
 
 
 def command(args, *, input_data=None, timeout=120, cwd=None):
@@ -1132,11 +1247,12 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
         before = self.census()
         self.capture_volumes()
         peaks = {}
+        metric_samples = []
         samples = 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             workload = pool.submit(self.run_steady_workload, rows, seconds, concurrency, write_percent)
             while True:
-                self.capture_metrics("steady-workload")
+                metric_samples.append(self.capture_metrics("steady-workload"))
                 sample = self.capture_storage("steady-workload")
                 for store_id, values in sample["stores"].items():
                     peak = peaks.setdefault(store_id, {})
@@ -1164,6 +1280,7 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
         result = {"at": utc(), "density_membership_sha256": before["membership_sha256"],
                   "samples": samples, "sample_interval_seconds": interval,
                   "sampled_file_peaks": peaks, "workload": workload_result,
+                  "runtime_metrics": summarize_runtime_metrics(metric_samples, self.state["stores"]),
                   "data_before": data_before, "data_after": data_after,
                   "peak_scope": "sampled upper observations only; continuous peaks require external telemetry"}
         self.save("steady.json", result)
@@ -1748,13 +1865,18 @@ echo resumed'''
         relative = Path("artifacts") / "metrics" / (label + "-" + str(time.time_ns()))
         directory = self.directory / relative
         directory.mkdir(parents=True)
+        samples = {}
         for store_id, store in self.state["stores"].items():
             text = self.http("http://" + store["status_address"].removeprefix("http://") + "/metrics",
                              json_response=False)
+            samples[store_id] = {"captured_monotonic_ns": time.monotonic_ns(),
+                                 "metrics": prometheus_scalars(text)}
             (directory / (store_id + ".prom")).write_text(self.redact_text(text))
         self.save(str(relative / "identity.json"), {"at": utc(), "label": label,
-                  "source_sha": self.identity["tikv_sha"], "stores": self.state["stores"]})
+                  "source_sha": self.identity["tikv_sha"], "stores": self.state["stores"],
+                  "runtime_metrics": samples})
         self.record("metrics-snapshot", label=label, path=str(relative))
+        return {"path": str(relative), "stores": samples}
 
     def recovery(self, *, snapshot, pd_down):
         self.fault_preflight()

@@ -24,6 +24,11 @@ MATCHED_DATA_FIELDS = ("n", "payload_bytes", "checksum", "versions", "min_id", "
 MATCHED_STEADY_FIELDS = ("schema_version", "seed", "rows", "payload_bytes", "seconds",
                          "interval", "concurrency", "write_percent")
 FILE_PEAK_FIELDS = ("data_file_bytes", "data_allocated_bytes", "tikv_log_bytes")
+RUNTIME_COUNTER_FIELDS = (
+    "rfstore_witness_log_only_applied_entries_total",
+    "rfstore_witness_pressure_write_rejections_total",
+    "rfstore_witness_pressure_flush_requests_total",
+)
 
 
 def load(directory: Path, name: str):
@@ -385,6 +390,57 @@ def summarize_file_peaks(steady, stores):
     return roles
 
 
+def summarize_runtime_usage(steady, stores):
+    runtime = steady.get("runtime_metrics")
+    if (not isinstance(runtime, dict) or runtime.get("schema_version") != 1
+            or runtime.get("sample_count") != steady.get("samples")
+            or isinstance(runtime.get("sample_count"), bool) or runtime["sample_count"] < 2):
+        raise RuntimeError("steady runtime metrics require at least two matching samples")
+    values = runtime.get("stores")
+    if not isinstance(values, dict) or set(values) != set(stores):
+        raise RuntimeError("steady runtime metrics do not cover the exact Store inventory")
+    roles = {role: {"store_count": 0, "total_average_cpu_cores": 0,
+                    "sum_per_store_peak_rss_bytes": 0, "max_witness_peer_count": 0,
+                    "counter_deltas": {name: 0 for name in RUNTIME_COUNTER_FIELDS}}
+             for role in ("full", "witness")}
+    for store_id, value in values.items():
+        if not isinstance(value, dict):
+            raise RuntimeError("steady runtime Store entry is invalid")
+        role = "witness" if stores[store_id]["capability"] == "log-only-v1" else "full"
+        if (value.get("role") != role or value.get("sample_count") != runtime["sample_count"]
+                or finite_number(value.get("sample_window_seconds"),
+                                 "metric sample window", positive=True) <= 0):
+            raise RuntimeError("steady runtime Store role or window is invalid")
+        cpu = finite_number(value.get("average_cpu_cores"), "average CPU cores")
+        rss = finite_number(value.get("peak_rss_bytes"), "sampled peak RSS", positive=True)
+        finite_number(value.get("process_start_time_seconds"), "process start time", positive=True)
+        peer_min = value.get("witness_peer_count_min")
+        peer_max = value.get("witness_peer_count_max")
+        if (isinstance(peer_min, bool) or not isinstance(peer_min, int) or peer_min < 0
+                or isinstance(peer_max, bool) or not isinstance(peer_max, int) or peer_max < peer_min
+                or (role == "full" and peer_max != 0) or (role == "witness" and peer_min <= 0)):
+            raise RuntimeError("steady runtime witness peer count is inconsistent with Store capability")
+        counters = value.get("counter_deltas")
+        if not isinstance(counters, dict) or set(counters) != set(RUNTIME_COUNTER_FIELDS):
+            raise RuntimeError("steady runtime counter deltas are incomplete")
+        aggregate = roles[role]
+        aggregate["store_count"] += 1
+        aggregate["total_average_cpu_cores"] += cpu
+        aggregate["sum_per_store_peak_rss_bytes"] += rss
+        aggregate["max_witness_peer_count"] = max(aggregate["max_witness_peer_count"], peer_max)
+        for name in RUNTIME_COUNTER_FIELDS:
+            aggregate["counter_deltas"][name] += finite_number(counters[name], name + " delta")
+    for value in roles.values():
+        count = value["store_count"]
+        value["mean_average_cpu_cores_per_store"] = (
+            None if count == 0 else value["total_average_cpu_cores"] / count)
+        value["mean_per_store_peak_rss_bytes"] = (
+            None if count == 0 else value["sum_per_store_peak_rss_bytes"] / count)
+    if runtime.get("by_role") != roles:
+        raise RuntimeError("steady runtime role summary differs from per-Store evidence")
+    return roles
+
+
 def summarize_envelope(identity, environment):
     envelope = identity.get("resource_envelope")
     if not isinstance(envelope, dict):
@@ -542,6 +598,13 @@ def compare_runs(witness_directory: Path, control_directory: Path, pricing_path:
     file_comparison = {field: comparison(witness_peaks["all"][field],
                                          control_peaks["all"][field])
                        for field in FILE_PEAK_FIELDS}
+    witness_runtime = summarize_runtime_usage(witness_steady, witness_stores)
+    control_runtime = summarize_runtime_usage(control_steady, control_stores)
+    runtime_comparison = {}
+    for field in ("total_average_cpu_cores", "sum_per_store_peak_rss_bytes"):
+        witness_total = sum(witness_runtime[role][field] for role in ("full", "witness"))
+        control_total = sum(control_runtime[role][field] for role in ("full", "witness"))
+        runtime_comparison[field] = comparison(witness_total, control_total)
     witness_workload = witness_steady["workload"]
     control_workload = control_steady["workload"]
     latency = {}
@@ -578,6 +641,10 @@ def compare_runs(witness_directory: Path, control_directory: Path, pricing_path:
                                         "witness_by_role": witness_peaks,
                                         "control_by_role": control_peaks,
                                         "scope": "sampled /var/lib/tikv files only; not continuous or Raft-volume peaks"},
+            "runtime_process_usage": {"comparison": runtime_comparison,
+                                      "witness_by_role": witness_runtime,
+                                      "control_by_role": control_runtime,
+                                      "scope": "average process CPU over one uninterrupted window and sum of per-Store sampled RSS peaks"},
             "performance": {"throughput_ops_per_second": comparison(
                                 witness_workload["throughput_ops_per_second"],
                                 control_workload["throughput_ops_per_second"]),

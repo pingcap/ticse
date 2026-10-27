@@ -330,6 +330,11 @@ read/write throughput and P50/P95/P99 latency upper bounds from 1%-spaced
 logarithmic buckets. Both comparison arms must use identical duration,
 concurrency and write percentage. This is client-observed closed-loop latency,
 not an open-loop saturation SLO or a continuous resource-peak guarantee.
+Every metrics snapshot must cover all discovered Stores with the exact
+unlabelled process start/CPU/RSS and witness peer/applied/pressure counters.
+The steady result rejects a TiKV restart, counter rollback or missing sample;
+it derives per-Store average CPU over the uninterrupted window, sampled peak
+RSS and counter deltas, then aggregates them by Full/W role.
 
 `compare.py` accepts only the exact `2:2:1` / `2:2:2` or `3:3:1` / `3:3:3`
 pair. It fails closed unless both arms have distinct DFS namespaces, identical
@@ -337,7 +342,8 @@ source and image pins, the same runtime TiKV digest, data checksum, application
 and total Region counts, workload parameters, and completed discovery, density,
 steady and volume evidence. The report includes manifest and discovered CPU
 requests, requested/reported Store volume capacity, sampled main-data file peaks,
-and closed-loop throughput/latency deltas. Requested or reported PVC capacity is
+measured TiKV process CPU/RSS by role, and closed-loop throughput/latency deltas.
+Requested or reported PVC capacity is
 still not quota, physical SKU or billable capacity; sampled `/var/lib/tikv` files
 do not include Raft-volume files or prove continuous peaks.
 If both arms contain the corresponding immutable `node-fault-live-pd.json` or

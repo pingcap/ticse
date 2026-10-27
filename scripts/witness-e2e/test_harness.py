@@ -344,6 +344,40 @@ class GroupedProfileTests(unittest.TestCase):
         value.update(overrides)
         return value
 
+    def metric_snapshot(self, exp, ordinal=0):
+        values={}
+        for store_id,store in exp.state['stores'].items():
+            witness=store['capability']=='log-only-v1'
+            metrics={name:0.0 for name in run.STEADY_RUNTIME_METRICS}
+            metrics.update(process_start_time_seconds=100.0,
+                           process_cpu_seconds_total=float(ordinal),
+                           process_resident_memory_bytes=float((2 if witness else 4)*1024**3),
+                           rfstore_witness_peer_count=2.0 if witness else 0.0,
+                           rfstore_witness_log_only_applied_entries_total=float(ordinal*10 if witness else 0))
+            values[store_id]={'captured_monotonic_ns':(ordinal+1)*1_000_000_000+int(store_id),
+                              'metrics':metrics}
+        return {'path':f'artifacts/metrics/sample-{ordinal}','stores':values}
+
+    def test_runtime_metrics_are_exact_and_require_one_process_window(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw),'high')
+            text='\n'.join(f'{name} {index}' for index,name in enumerate(run.STEADY_RUNTIME_METRICS,1))
+            parsed=run.prometheus_scalars('# help\n'+text+'\nunrelated 9\n')
+            self.assertEqual(set(parsed),set(run.STEADY_RUNTIME_METRICS))
+            with self.assertRaisesRegex(RuntimeError,'missing'):
+                run.prometheus_scalars(text.rsplit('\n',1)[0])
+            first=self.metric_snapshot(exp,0);second=self.metric_snapshot(exp,1)
+            summary=run.summarize_runtime_metrics([first,second],exp.state['stores'])
+            self.assertEqual(summary['sample_count'],2)
+            self.assertEqual(summary['by_role']['witness']['store_count'],1)
+            self.assertEqual(summary['by_role']['witness']['max_witness_peer_count'],2)
+            self.assertEqual(summary['by_role']['witness']['counter_deltas'][
+                'rfstore_witness_log_only_applied_entries_total'],10)
+            restarted=copy.deepcopy(second)
+            restarted['stores']['5']['metrics']['process_start_time_seconds']=101
+            with self.assertRaisesRegex(RuntimeError,'restarted'):
+                run.summarize_runtime_metrics([first,restarted],exp.state['stores'])
+
     def rto_evidence(self):
         return {'schema_version':1,'token':'a'*24,'rows':[0,8],'complete':True,
                 'elapsed_seconds':2.5,'origin':'controller trigger precedes fault',
@@ -362,9 +396,10 @@ class GroupedProfileTests(unittest.TestCase):
             census={'membership_sha256':'stable','region_count':6,'peer_counts':{}}
             sample={'stores':{'1':{'data_file_bytes':10,'data_allocated_bytes':20,'tikv_log_bytes':30}}}
             workload=self.workload_result()
+            metric_sample=self.metric_snapshot(exp)
             with mock.patch.object(exp,'census',side_effect=[census,census]), \
                     mock.patch.object(exp,'capture_volumes') as volumes, \
-                    mock.patch.object(exp,'capture_metrics') as metrics, \
+                    mock.patch.object(exp,'capture_metrics',return_value=metric_sample) as metrics, \
                     mock.patch.object(exp,'capture_storage',return_value=sample) as storage, \
                     mock.patch.object(exp,'run_steady_workload',return_value=workload) as runner, \
                     mock.patch.object(exp,'sql',side_effect=[[{'n':'16','payload_bytes':'128','versions':'0'}],
@@ -374,6 +409,7 @@ class GroupedProfileTests(unittest.TestCase):
             volumes.assert_called_once();metrics.assert_called_once_with('steady-workload')
             storage.assert_called_once_with('steady-workload');runner.assert_called_once_with(16,1,2,20)
             self.assertEqual(result['samples'],1)
+            self.assertEqual(result['runtime_metrics']['sample_count'],1)
             self.assertEqual(result['sampled_file_peaks']['1']['tikv_log_bytes'],30)
             self.assertEqual(result['data_after']['versions'],workload['writes'])
             self.assertEqual(json.loads((exp.directory/'steady.json').read_text())['workload'],workload)
@@ -670,6 +706,27 @@ class ComparisonTests(unittest.TestCase):
                 'sampled_file_peaks':peaks,'workload':workload,
                 'data_before':{'n':16,'payload_bytes':128,'versions':0},
                 'data_after':{'n':16,'payload_bytes':128,'versions':10}}
+        metric_samples=[]
+        for sample_index in range(4):
+            values={}
+            for store_index,(store_id,store) in enumerate(stores.items(),1):
+                witness=store['capability']=='log-only-v1'
+                cpu_rate=.05 if witness else .1
+                counters={name:0.0 for name in run.STEADY_COUNTER_METRICS}
+                counters['rfstore_witness_log_only_applied_entries_total']=(
+                    float(sample_index*10) if witness else 0.0)
+                metrics={
+                    'process_start_time_seconds':100.0,
+                    'process_cpu_seconds_total':sample_index*15*cpu_rate,
+                    'process_resident_memory_bytes':float(500 if witness else 1000),
+                    'rfstore_witness_peer_count':float(peer_counts[store_id] if witness else 0),
+                    **counters,
+                }
+                values[store_id]={'captured_monotonic_ns':
+                                  (sample_index*15+1)*1_000_000_000+store_index,
+                                  'metrics':metrics}
+            metric_samples.append({'stores':values})
+        steady['runtime_metrics']=run.summarize_runtime_metrics(metric_samples,stores)
         for name,value in [('density-intent.json',density_intent),('density.json',density),
                            ('steady-intent.json',steady_intent),('steady.json',steady)]:
             (directory/name).write_text(json.dumps(value))
@@ -728,6 +785,12 @@ class ComparisonTests(unittest.TestCase):
                              10*1024**3)
             self.assertEqual(result['sampled_main_data_peaks']['comparison']['data_file_bytes']['witness'],410)
             self.assertIn('not continuous',result['sampled_main_data_peaks']['scope'])
+            self.assertEqual(result['runtime_process_usage']['witness_by_role']['witness'][
+                'max_witness_peer_count'],6)
+            self.assertAlmostEqual(result['runtime_process_usage']['comparison'][
+                'total_average_cpu_cores']['witness'],.45)
+            self.assertAlmostEqual(result['runtime_process_usage']['comparison'][
+                'total_average_cpu_cores']['control'],.6)
 
     def test_comparison_includes_matched_live_pd_and_pd_down_rto(self):
         with tempfile.TemporaryDirectory() as raw:
