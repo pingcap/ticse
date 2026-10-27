@@ -10,6 +10,7 @@ import csv
 import hashlib
 import datetime as dt
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -164,8 +165,48 @@ class Experiment:
             text = response.read()
             return json.loads(text) if text else None
 
-    def rms(self, method, path):
-        return self.api(self.identity.get("rms_url", "http://10.2.12.58:30007"), method, path)
+    def rms(self, method, path, body=None):
+        return self.api(self.identity.get("rms_url", "http://10.2.12.58:30007"), method, path, body)
+
+    def pool_capacity(self):
+        """Use TPS's live capacity minus non-testbed and every testbed occupation."""
+        body = {"resourcePool": self.identity["pool"]}
+        status = self.rms("GET", "/api/v1/resource-pool/status", body)
+        occupations = self.rms("GET", "/api/v1/resource-pool/testbeds-resource", body)
+        fields = {"cpu": "core", "memory": "byte", "fastDisk": "count"}
+
+        def resource(value):
+            # Go omits zero scalar fields, but always emits the resource objects.
+            if not isinstance(value, dict) or any(not isinstance(value.get(key), dict) for key in fields):
+                raise RuntimeError("incomplete RMS resource accounting; refusing allocation")
+            result = {key: value[key].get(field, 0) for key, field in fields.items()}
+            if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0
+                   for v in result.values()):
+                raise RuntimeError("invalid RMS resource accounting; refusing allocation")
+            return result
+
+        if not isinstance(status, dict) or not isinstance(occupations, dict):
+            raise RuntimeError("missing RMS resource accounting; refusing allocation")
+        total = resource(status.get("totalResource"))
+        non_testbed = resource(status.get("nonTestbedOccupation"))
+        testbeds = occupations.get("testbedsOccupation")
+        if not isinstance(testbeds, dict):
+            raise RuntimeError("missing RMS testbed occupations; refusing allocation")
+        occupied = {key: 0 for key in fields}
+        for value in testbeds.values():
+            for key, amount in resource(value).items():
+                occupied[key] += amount
+        free = {key: total[key] - non_testbed[key] - occupied[key] for key in fields}
+        # TCMS rounds each fractional container CPU up, then adds two synthetic
+        # monitors and the SDK. Actual Pods remain bounded by discovery at 7 CPU.
+        required = {"cpu": 11.5, "memory": 25076 * 1024**2, "fastDisk": 3}
+        evidence = {"at": utc(), "total": total, "non_testbed": non_testbed,
+                    "testbed_count": len(testbeds), "testbed_occupation": occupied,
+                    "free": free, "scheduler_request": required}
+        self.save("capacity-before.json", evidence)
+        if any(not math.isfinite(free[key]) or free[key] < amount for key, amount in required.items()):
+            raise RuntimeError("pool lacks the simulated 11.5 CPU / 25076 MiB / 3 fast disks; refusing allocation or preemption")
+        return evidence
 
     def tcms(self, path):
         return self.api(self.identity.get("tcms_url", "https://tcms.pingcap.net"), "GET", path)
@@ -176,10 +217,7 @@ class Experiment:
             raise RuntimeError("run already submitted; use adopt, never create a second allocation")
         if not re.fullmatch(r"https://github.com/[^/]+/[^/]+/pull/[0-9]+", pr_url):
             raise ValueError("pass the draft PR containing this exact harness before creating resources")
-        capacity = self.rms("GET", "/api/v1/resource-pool/ksyun-benchbot/vcore-usages")
-        self.save("capacity-before.json", {"at": utc(), **capacity})
-        if capacity.get("total", 0) - capacity.get("used", 0) < 7:
-            raise RuntimeError("pool has less than 7 free vCPUs; refusing to allocate or preempt other tests")
+        self.pool_capacity()
         self.identity["harness_pr"] = pr_url
         self.save("identity.json", self.identity)
         self.save("allocation.json", {"phase": "submission-started", "at": utc(),

@@ -24,9 +24,20 @@ resources automatically when the shared pool is busy.
 - Allocate with `tcctl testbed create --background --rms ksyun-ii` and the
   rendered manifest. Use only the returned namespace-scoped kubeconfig.
 - The resource pool's available CPU, disks and placement change over time.
-  Recheck read-only `/resource-pool/ksyun-benchbot/vcore-usages` and
-  `/resource-pool/status` before allocation. An empty `tcctl testbed list`
-  is not proof that the pool is empty; check HTTP errors and owner filtering.
+  Before allocation the controller calls `/resource-pool/status` and
+  `/resource-pool/testbeds-resource`, both GET requests with JSON body
+  `{"resourcePool":"ksyun-benchbot"}`. It follows TPS: total capacity minus
+  non-testbed occupation and every testbed's occupation. Missing or invalid
+  accounting fails closed. The vcore-usages summary alone can overstate free
+  resources. TCMS's persisted pool metadata only stores CPU/memory; its zero
+  fastDisk field does not describe live RMS disk capacity.
+- The simulated scheduler request is 11.5 CPU / 25076 MiB / 3 fast disks: TCMS
+  rounds fractional container CPUs up and accounts for two synthetic monitors
+  and the SDK. All three resources must be free immediately before submission.
+  Actual Pod requests must still total at most 7 CPU at discovery. Passing
+  capacity checks does not bypass higher-priority jobs or promise allocation.
+  An empty `tcctl testbed list` is not proof that the pool is empty; check HTTP
+  errors and owner filtering. Keep the original priority and resource shape.
 - Reference conversation: `Raft IO fairness PR - test report`
   (`01a17892-63be-7c71-8229-8a09e5947179`). Its testbed, kubeconfig, credentials,
   data and result journals are not inputs to this experiment. Reuse the

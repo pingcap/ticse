@@ -193,12 +193,36 @@ class RuntimeTests(unittest.TestCase):
             fields=set(re.findall(r'pub (\w+):',rust[rust.index('pub struct WitnessE2eRegionState'):]))
             self.assertTrue(set(run.STATE_FIELDS).issubset(fields))
 
-    def test_create_rejects_low_capacity_without_submission(self):
+    def test_pool_capacity_subtracts_all_occupations_with_get_json(self):
         with tempfile.TemporaryDirectory() as raw:
             output,_,_=initial(Path(raw));exp=run.Experiment(output)
-            with mock.patch.object(exp,'rms',return_value={'total':10,'used':4}),mock.patch.object(run.subprocess,'Popen') as popen,self.assertRaisesRegex(RuntimeError,'less than 7'):
-                exp.create('https://github.com/tidbcloud/cloud-storage-engine/pull/6381')
-            popen.assert_not_called();self.assertFalse((output/'allocation.json').exists())
+            def resource(cpu, memory=0, disks=0):
+                return {'cpu':{'core':cpu},'memory':{'byte':memory},'fastDisk':{'count':disks}}
+            status={'totalResource':resource(30,32*1024**3,8),'nonTestbedOccupation':resource(1.5,1024**3,1)}
+            occupations={'testbedsOccupation':{'other-a':resource(10,1024**3,2),'other-b':resource(7,1024**3,2)}}
+            with mock.patch.object(exp,'rms',side_effect=[status,occupations]) as api:
+                result=exp.pool_capacity()
+            self.assertEqual(result['free'],{'cpu':11.5,'memory':29*1024**3,'fastDisk':3})
+            self.assertEqual(result['testbed_count'],2)
+            self.assertEqual(api.call_args_list,[mock.call('GET','/api/v1/resource-pool/status',{'resourcePool':'ksyun-benchbot'}),mock.call('GET','/api/v1/resource-pool/testbeds-resource',{'resourcePool':'ksyun-benchbot'})])
+            self.assertNotIn('other-a',(output/'capacity-before.json').read_text())
+
+    def test_create_rejects_insufficient_or_invalid_accounting_without_submission(self):
+        def resource(cpu=0,memory=0,disks=0):
+            return {'cpu':{'core':cpu},'memory':{'byte':memory},'fastDisk':{'count':disks}}
+        status={'totalResource':resource(30,32*1024**3,8),'nonTestbedOccupation':resource()}
+        for occupation in [resource(19),resource(disks=6),resource(memory=10*1024**3),{},resource(float('nan')),resource(-1),resource(True)]:
+            with self.subTest(occupation=occupation),tempfile.TemporaryDirectory() as raw:
+                output,_,_=initial(Path(raw));exp=run.Experiment(output)
+                with mock.patch.object(exp,'rms',side_effect=[status,{'testbedsOccupation':{'other':occupation}}]),mock.patch.object(run.subprocess,'Popen') as popen,self.assertRaises(RuntimeError):
+                    exp.create('https://github.com/tidbcloud/cloud-storage-engine/pull/6381')
+                popen.assert_not_called();self.assertFalse((output/'allocation.json').exists())
+        for replies in [[{},{}],[status,{}],[status,{'testbedsOccupation':None}],[status,RuntimeError('RMS unavailable')]]:
+            with self.subTest(replies=replies),tempfile.TemporaryDirectory() as raw:
+                output,_,_=initial(Path(raw));exp=run.Experiment(output)
+                with mock.patch.object(exp,'rms',side_effect=replies),mock.patch.object(run.subprocess,'Popen') as popen,self.assertRaises(RuntimeError):
+                    exp.create('https://github.com/tidbcloud/cloud-storage-engine/pull/6381')
+                popen.assert_not_called();self.assertFalse((output/'allocation.json').exists())
 
     def test_adopt_rejects_foreign_assignment_before_kubectl(self):
         with tempfile.TemporaryDirectory() as raw:
