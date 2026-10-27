@@ -225,11 +225,7 @@ fn recover_lagging_full_voter_without_pd(fixed_stores: bool) {
     use raft::eraftpb::MessageType;
     use rfstore::store::{ColdRegionPolicy, load_witness_apply_state};
     use test_raftstore::{new_region_leader_cmd, new_status_request};
-    use tikv_util::{
-        HandyRwLock,
-        config::{ReadableDuration, ReadableSize},
-        store::new_witness_peer,
-    };
+    use tikv_util::{HandyRwLock, config::ReadableDuration, store::new_witness_peer};
 
     let mut cluster = new_node_cluster(0, 3);
     cluster.cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(20);
@@ -411,7 +407,11 @@ fn recover_full_voter_from_snapshot_without_pd(fixed_stores: bool) {
         rlog::CustomBuilder,
     };
     use test_raftstore::{new_region_leader_cmd, new_status_request};
-    use tikv_util::{HandyRwLock, config::ReadableDuration, store::new_witness_peer};
+    use tikv_util::{
+        HandyRwLock,
+        config::{ReadableDuration, ReadableSize},
+        store::new_witness_peer,
+    };
 
     let (_dfs_dir, _oss, mut dfs_config) =
         test_cloud_server::oss::prepare_dfs("witness-snapshot-gc");
