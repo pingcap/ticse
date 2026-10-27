@@ -282,6 +282,10 @@ make_static_metric! {
         cpu_fallback_unified_not_busy,
         // CPU fallback is skipped because the region CPU is not hot enough.
         cpu_fallback_region_not_busy,
+        // CPU fallback is skipped because the hot span itself is not busy.
+        cpu_fallback_span_not_busy,
+        // CPU fallback is suppressed by the cooldown for the same Region and range.
+        cpu_top_fallback_suppressed_repeat,
         // CPU fallback is blocked because gRPC poll threads are busy.
         cpu_fallback_grpc_busy,
         // Load-base split admin command succeeds.
@@ -292,12 +296,14 @@ make_static_metric! {
         empty_hottest_key_range,
         // The top hot CPU region could not be split.
         unable_to_split_cpu_top,
-        // CPU fallback selected a current Region bucket boundary.
+        // CPU fallback selected a current bucket boundary inside the hot span.
         fallback_bucket,
-        // CPU fallback selected a current WRITE SST start key.
+        // CPU fallback selected a current WRITE SST start key inside the hot span.
         fallback_sst,
-        // CPU fallback selected a current WRITE SST block start key.
+        // CPU fallback selected a current WRITE SST block start key inside the hot span.
         fallback_block,
+        // CPU fallback selected a Region-wide last-resort key outside the hot span.
+        fallback_last_resort,
         // CPU fallback could not find a usable split boundary.
         fallback_no_candidate,
         // CPU fallback could not load the selected SST's current index.

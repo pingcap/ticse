@@ -1209,7 +1209,13 @@ Flow stats reporting.
   10ms scan cannot consume the fallback slot when 990ms of point CPU made the
   Region look busy. Each detect round replaces or clears the stored scan span
   and its CPU together, so a vanished scan cannot be dispatched from a stale
-  recorder. The raw tuple cannot
+  recorder. Dispatch starts a cooldown of `2 * detect_times` seconds for the
+  exact Region/range pair, retaining at most eight ranges per Region. A
+  suppressed candidate does not consume the round's fallback slot. The
+  cooldown also covers failed PD lookups, busy split checks, and a surviving
+  child with the same Region ID and range after a split. Losing load fit clears
+  that Region's entries; configuration or read-pool-size changes clear all of
+  them. The raw tuple cannot
   distinguish an API v1 empty-key point from a fully unbounded scan;
   `(empty, empty)` keeps the unbounded-scan meaning, so that point is outside
   this fallback guarantee. The peer rejects other point ranges again, then
