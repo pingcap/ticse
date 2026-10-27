@@ -99,7 +99,11 @@ pub(crate) fn filter_normal_flush_properties(
         ));
     }
     let mut filtered = Properties::default();
-    for (key, mut value) in properties.keys.into_iter().zip(properties.values) {
+    for (key, mut value) in properties
+        .keys
+        .into_iter()
+        .zip(properties.values.into_iter())
+    {
         if is_property_need_flush(&key) {
             if key == TXN_FILE_REF {
                 let mut refs = TxnFileRefPropertyHelper::from_property(Some(Bytes::from(value)))?;
