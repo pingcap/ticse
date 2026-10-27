@@ -21,6 +21,7 @@ pub use config::{Config as RfEngineConfig, WAL_BATCH_SIZE_LIMIT};
 pub use config_manager::RfEngineConfigManager;
 
 pub mod bg_service_worker;
+mod budgeted_io;
 pub mod compact;
 pub mod dfs_worker;
 pub mod disk_budget;

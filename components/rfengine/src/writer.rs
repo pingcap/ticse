@@ -27,7 +27,7 @@ use tikv_util::{
     warn,
 };
 
-use crate::{config::Config, load::wal_exists, write_batch::PeerBatch, *};
+use crate::{budgeted_io::IoStage, config::Config, load::wal_exists, write_batch::PeerBatch, *};
 
 pub(crate) const EPOCH_SNAPSHOT_LEN: u32 = 8;
 
@@ -473,6 +473,7 @@ impl WalWriter {
         &mut self,
         wb: &[PeerBatch],
         request_rotate: bool,
+        mut io: Option<IoStage>,
     ) -> Result<(u32, u64, bool)> {
         for peer_batch in wb {
             self.append_region_data(peer_batch);
@@ -488,7 +489,17 @@ impl WalWriter {
             );
             return Err(Error::MaxBatchSizeExceeded);
         }
-        self.flush(request_rotate)
+        if let Some(stage) = &mut io {
+            stage.begin();
+        }
+        let result = self.flush(request_rotate)?;
+        if let Some(stage) = io {
+            // Direct sync writes are durable already; explicitly sync also
+            // covers CLI/buffered writers and rotation metadata in this scope.
+            self.file().sync_data()?;
+            stage.complete();
+        }
+        Ok(result)
     }
 
     fn find_largest_region(&self, wb: &[PeerBatch]) -> u64 {
@@ -602,11 +613,16 @@ impl WalWriterExt {
         &mut self,
         wb: Arc<Vec<PeerBatch>>,
         request_rotate: bool,
+        primary_io: Option<IoStage>,
+        secondary_io: Option<IoStage>,
     ) -> Result<(u32, u64, bool)> {
         match self {
-            WalWriterExt::SingleWriter(writer) => writer.write_batch(wb.as_slice(), request_rotate),
+            WalWriterExt::SingleWriter(writer) => {
+                assert!(secondary_io.is_none());
+                writer.write_batch(wb.as_slice(), request_rotate, primary_io)
+            }
             WalWriterExt::DoubleWriter(double_writer) => {
-                double_writer.write_batch(wb, request_rotate)
+                double_writer.write_batch(wb, request_rotate, primary_io, secondary_io)
             }
         }
     }
@@ -754,8 +770,11 @@ impl DoubleWriter {
         &mut self,
         wb: Arc<Vec<PeerBatch>>,
         request_rotate: bool,
+        primary_io: Option<IoStage>,
+        secondary_io: Option<IoStage>,
     ) -> Result<(u32, u64, bool)> {
         let (tx, rx) = tikv_util::mpsc::bounded(2);
+        let mut io = IntoIterator::into_iter([primary_io, secondary_io]);
         self.total_size
             .fetch_add(write_batch_size(&wb), Ordering::SeqCst);
         for sender in &self.senders {
@@ -764,6 +783,7 @@ impl DoubleWriter {
                     wb: wb.clone(),
                     res_tx: tx.clone(),
                     request_rotate,
+                    io: io.next().unwrap(),
                 })
                 .unwrap();
         }
@@ -816,6 +836,7 @@ pub(crate) enum DoubleWriterMessage {
         wb: Arc<Vec<PeerBatch>>,
         res_tx: Sender<Result<(u32, u64, bool)>>,
         request_rotate: bool,
+        io: Option<IoStage>,
     },
     OpenFile {
         epoch_id: u32,
@@ -853,8 +874,12 @@ impl DoubleWriterWorker {
                     wb,
                     res_tx,
                     request_rotate,
+                    io,
                 } => {
                     if !self.healthy {
+                        if let Some(io) = io {
+                            io.cancel_without_io();
+                        }
                         continue;
                     }
                     let fall_behind_size =
@@ -868,10 +893,13 @@ impl DoubleWriterWorker {
                             dir_str
                         );
                         RFENGINE_DOUBLE_WRITE_HEALTHY_GAUGE.set(0);
+                        if let Some(io) = io {
+                            io.cancel_without_io();
+                        }
                         continue;
                     }
                     self.handled_size += write_batch_size(&wb);
-                    let _ = res_tx.send(self.writer.write_batch(&wb, request_rotate));
+                    let _ = res_tx.send(self.writer.write_batch(&wb, request_rotate, io));
                 }
                 DoubleWriterMessage::OpenFile {
                     epoch_id,

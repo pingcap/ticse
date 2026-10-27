@@ -42,6 +42,7 @@ use tikv_util::{
 };
 
 use crate::{
+    budgeted_io::BatchIoStages,
     config::Config,
     log_batch::{RaftLogBlock, RaftLogs},
     manifest::{Manifest, manifest_path, persist_change_set},
@@ -430,7 +431,14 @@ impl RfEngineCore {
     /// accurate but ok to be used as metrics.
     pub fn persist(&self, wb: WriteBatch) -> Result<usize> {
         let timer = Instant::now();
-        let wb = Arc::new(wb.into_vector());
+        let (peers, owners, funding) = wb.into_io_parts();
+        let mut io = BatchIoStages::new(
+            funding,
+            owners,
+            self.wal_secondary_dir.is_some(),
+            self.is_async_wal_enabled(),
+        );
+        let wb = Arc::new(peers);
         let mut writer = self.writer.lock().unwrap();
         let old_file_off = writer.get_file_off();
         let last_rotation = self.last_rotate_time.load(Ordering::SeqCst);
@@ -439,7 +447,12 @@ impl RfEngineCore {
         let need_rotate = self.force_rotation_interval.is_some_and(|interval| {
             self.lightweight.load(Ordering::SeqCst) && last_rotation_gap > interval
         });
-        let (epoch_id, file_off, rotated) = writer.write_batch(wb.clone(), need_rotate)?;
+        let (epoch_id, file_off, rotated) = writer.write_batch(
+            wb.clone(),
+            need_rotate,
+            io.primary.take(),
+            io.secondary.take(),
+        )?;
         if rotated {
             self.last_rotate_time
                 .store(now_unix_millis(), Ordering::SeqCst);
@@ -448,9 +461,14 @@ impl RfEngineCore {
                 epoch_id: epoch_id - 1,
                 cache_wb_for_compact: true,
                 require_snapshot: need_rotate,
+                asynchronous: io.asynchronous.take(),
             });
         }
-        self.try_send_task(ServiceTask::Write { wb });
+        self.try_send_task(ServiceTask::Write {
+            wb,
+            asynchronous: io.asynchronous.take(),
+            compaction: io.compaction.take(),
+        });
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         let write_size = if rotated {
             file_off
