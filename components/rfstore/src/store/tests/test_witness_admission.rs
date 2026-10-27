@@ -326,10 +326,31 @@ fn test_witness_admission_snapshot_charges_historical_state_tombstones() {
     );
     assert_eq!(engines.raft.get_state(1, &pending_key), None);
     assert_eq!(projection.batch().get_state(1, &pending_key), Some(&[][..]));
+    // ShardMeta properties are a map; serialization order is not semantic.
+    let property_map = |metadata: &ShardMeta| {
+        let properties = metadata.get_properties_pb();
+        properties
+            .get_keys()
+            .iter()
+            .cloned()
+            .zip(properties.get_values().iter().cloned())
+            .collect::<BTreeMap<_, _>>()
+    };
     assert_eq!(
-        projection.metadata().marshal(),
-        baseline.metadata().marshal()
+        property_map(projection.metadata()),
+        property_map(baseline.metadata())
     );
+    assert_eq!(projection.region(), baseline.region());
+    assert_eq!(projection.metadata().seq, baseline.metadata().seq);
+    assert_eq!(
+        projection.metadata().data_sequence,
+        baseline.metadata().data_sequence
+    );
+    let mut projected = projection.metadata().to_change_set();
+    let mut expected = baseline.metadata().to_change_set();
+    projected.mut_snapshot().clear_properties();
+    expected.mut_snapshot().clear_properties();
+    assert_eq!(projected, expected);
     assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
     mark_shutdown();
 }

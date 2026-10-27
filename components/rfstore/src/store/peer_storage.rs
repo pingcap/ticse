@@ -1156,6 +1156,15 @@ impl PeerStorage {
     }
 
     pub(crate) fn get_encryption_state(&self) -> EncryptionState {
+        // W persists opaque encryption properties for Full recovery, but never
+        // opens the data files. Rebuilding it must not resolve keys either.
+        if self.region.get_peers().iter().any(|peer| {
+            peer.get_id() == self.peer_id
+                && peer.get_store_id() == self.store_id
+                && peer.get_is_witness()
+        }) {
+            return EncryptionState::Disabled;
+        }
         let Some(meta) = self.shard_meta.as_ref() else {
             return EncryptionState::Disabled;
         };
