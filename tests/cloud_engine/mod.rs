@@ -23,6 +23,7 @@ use test_pd_client::TestPdClient;
 use tidb_query_common::util::convert_to_prefix_next;
 use tikv_util::{codec::bytes::encode_bytes, info};
 use tokio::runtime::Runtime;
+mod auto_sql_cpu_quota;
 mod backup;
 mod builtin_dfs;
 mod cdc;

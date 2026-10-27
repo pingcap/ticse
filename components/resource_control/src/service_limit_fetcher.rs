@@ -183,8 +183,8 @@ impl ServiceLimitFetcher {
     }
 
     pub fn register_keyspace(&self, keyspace_id: u32) {
-        // Registration is called from the coprocessor admission path. Avoid a
-        // write lock on every request once the keyspace is known.
+        // Registration is called from legacy coprocessor admission and fair
+        // read-pool scheduling. Avoid a write lock once the keyspace is known.
         if self.known_keyspaces.contains(&keyspace_id) {
             return;
         }
@@ -590,6 +590,8 @@ impl ServiceLimitFetcher {
             "[ServiceLimitFetcher] remove keyspace";
             "keyspace_id" => keyspace_id,
         );
+        // Live reads register at ingress and fair admission, including a
+        // resumed request after its previously known quota was removed.
         self.known_keyspaces.remove(&keyspace_id);
         self.last_quota_us.remove(&keyspace_id);
         self.last_log_at.remove(&keyspace_id);
@@ -795,6 +797,56 @@ mod tests {
         let fetcher =
             ServiceLimitFetcher::new_for_test(Arc::new(NoopPdClient), manager.clone(), config);
         (manager, fetcher)
+    }
+
+    #[test]
+    fn test_auto_sql_read_registration_discovers_and_restores_quota() {
+        let mut config = service_limit_config();
+        config.enabled = true;
+        config.auto_sql_cpu.enabled = true;
+        let manager = Arc::new(CpuThrottleManager::new(
+            config.clone(),
+            100_000,
+            HashMap::new(),
+        ));
+        let fetcher =
+            ServiceLimitFetcher::new_for_test(Arc::new(NoopPdClient), manager.clone(), config);
+        let read_limiter = crate::ReadLimiter::new(crate::Config {
+            enabled: true,
+            ..Default::default()
+        });
+        read_limiter.set_cpu_throttle_manager(manager.clone());
+        read_limiter.set_service_limit_fetcher(fetcher.clone());
+
+        // No config quota seeds this tenant. Automatic
+        // accounting cannot enforce a parent until ingress registers discovery.
+        assert!(!fetcher.known_keyspaces.contains(&7));
+        assert!(manager.keyspace_available(7).is_none());
+        assert!(!manager.consume_query_cpu(7, Some(&[7; 32]), 1));
+        read_limiter.register_keyspace_for_service_limit(7);
+        read_limiter.register_keyspace_for_service_limit(7);
+        assert!(fetcher.known_keyspaces.contains(&7));
+        assert_eq!(fetcher.known_keyspaces.len(), 1);
+        let generation = fetcher.config_generation();
+        fetcher.apply_quotas(HashMap::from([(7, 100.0)]), generation);
+        let capacity = manager.keyspace_available(7).unwrap();
+        assert!(manager.consume_query_cpu(7, Some(&[7; 32]), capacity + 10_000_000));
+        assert!(manager.query_cpu_retry_at(7, None).is_some());
+
+        // Removal releases an automatic quota. The same limiter can
+        // re-register from a resumed poll, without constructing another
+        // requester or relying on a newly spawned request.
+        fetcher.remove_keyspace(7, generation);
+        assert!(!fetcher.known_keyspaces.contains(&7));
+        assert!(manager.query_cpu_retry_at(7, None).is_none());
+        read_limiter.register_keyspace_for_service_limit(7);
+        read_limiter.register_keyspace_for_service_limit(7);
+        assert!(fetcher.known_keyspaces.contains(&7));
+        assert_eq!(fetcher.known_keyspaces.len(), 1);
+        fetcher.apply_quotas(HashMap::from([(7, 100.0)]), generation);
+        let capacity = manager.keyspace_available(7).unwrap();
+        assert!(manager.consume_query_cpu(7, Some(&[7; 32]), capacity + 10_000_000));
+        assert!(manager.query_cpu_retry_at(7, None).is_some());
     }
 
     #[test]

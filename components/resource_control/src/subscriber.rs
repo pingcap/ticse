@@ -276,6 +276,7 @@ impl ReadSubscriberData {
                     // Only update global ratio, preserve existing keyspace ratios
                     // The keyspace ratios will be updated when we receive Keyspace usages
                     manager.update_global_ratio(read_pool_cpu_ratio);
+                    manager.maintain_auto_sql_cpu();
                     manager.adjust_refill_rates();
                 }
             }

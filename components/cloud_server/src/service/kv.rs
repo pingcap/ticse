@@ -1617,7 +1617,11 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                         GrpcTypeKind::kv_get,
                     );
                 } else {
-                    batcher.as_mut().unwrap().add_get_request(req, id);
+                    let sql_digest = storage.sql_digest(req.get_context());
+                    batcher
+                        .as_mut()
+                        .unwrap()
+                        .add_get_request(req, id, sql_digest);
                 }
             } else {
                 let begin_instant = Instant::now();

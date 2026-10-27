@@ -4,6 +4,7 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
+    convert::TryInto,
     fmt,
     future::Future,
     pin::Pin,
@@ -40,6 +41,7 @@ use tikv_util::{
         YatpPoolBuilder,
     },
 };
+use tipb::ResourceGroupTag;
 use tracker::{PoolTaskMetrics, TrackedFuture, with_tls_tracker};
 use yatp::{
     metrics::MULTILEVEL_LEVEL_ELAPSED, pool::Remote, queue::Extras, task::future::TaskCell,
@@ -86,6 +88,7 @@ fn set_yatp_task_metadata_if_fair(
     extras: &mut Extras,
     keyspace_fairness_enabled: bool,
     keyspace_id: u32,
+    sql_digest: Option<[u8; 32]>,
     fair_cpu_admission: Option<yatp_pool::FairCpuAdmissionMetadata>,
 ) {
     if keyspace_fairness_enabled {
@@ -93,6 +96,7 @@ fn set_yatp_task_metadata_if_fair(
             extras,
             &yatp_pool::TaskMetadata {
                 keyspace_id,
+                sql_digest,
                 fair_cpu_admission,
             },
         );
@@ -306,17 +310,26 @@ pub enum FairCpuTaskType {
     KvBatchGetCommand = 5,
     KvScan = 6,
     KvScanLock = 7,
+    OtherRead = 8,
 }
 
 /// Optional scheduling behavior attached to one read-pool task.
 #[derive(Default)]
 pub struct ReadPoolTaskOptions {
+    sql_digest: Option<[u8; 32]>,
     poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
     fair_cpu_admission: Option<yatp_pool::FairCpuAdmissionMetadata>,
     poll_tracker_observer: Option<Box<dyn YatpPollEventTracker + Send>>,
 }
 
 impl ReadPoolTaskOptions {
+    /// Retains the upstream SQL fingerprint through queueing and yields so
+    /// automatic accounting can activate during an already running request.
+    pub fn with_sql_digest(mut self, sql_digest: Option<[u8; 32]>) -> Self {
+        self.sql_digest = sql_digest;
+        self
+    }
+
     /// Observes CPU time consumed by each poll.
     pub fn with_poll_cpu_recorder(
         mut self,
@@ -352,14 +365,21 @@ impl ReadPoolTaskOptions {
 struct FairGlobalCpuPermit {
     manager: Arc<CpuThrottleManager>,
     read_limiter: ReadLimiter,
+    keyspace_id: u32,
+    sql_digest: Option<[u8; 32]>,
 }
 
 impl FairCpuPermit for FairGlobalCpuPermit {
     fn consume(&mut self, cpu_delta_us: u64) -> FairCpuBudgetAction {
         let has_debt = self.manager.consume_fair_global_cpu(cpu_delta_us);
+        let query_has_debt = self.manager.consume_query_cpu(
+            self.keyspace_id,
+            self.sql_digest.as_ref(),
+            cpu_delta_us,
+        );
         // Keep actual usage and debt observable in dry-run mode without
         // enforcing the simulated debt on the running task.
-        if has_debt && !self.read_limiter.is_dry_run() {
+        if (has_debt || query_has_debt) && !self.read_limiter.is_dry_run() {
             FairCpuBudgetAction::YieldToScheduler
         } else {
             FairCpuBudgetAction::Continue
@@ -390,6 +410,30 @@ impl FairGlobalCpuAdmissionController {
 }
 
 impl FairQueueAdmissionController for FairGlobalCpuAdmissionController {
+    fn has_query_limits(&self, _keyspace_id: u32) -> bool {
+        self.manager.auto_sql_cpu_enabled()
+    }
+
+    fn limited_sql_digest(&self, keyspace_id: u32) -> Option<[u8; 32]> {
+        self.manager.limited_sql_digest(keyspace_id)
+    }
+
+    fn precheck_query(
+        &self,
+        keyspace_id: u32,
+        sql_digest: Option<[u8; 32]>,
+    ) -> FairQueueAdmissionResult {
+        match self
+            .manager
+            .query_cpu_retry_at(keyspace_id, sql_digest.as_ref())
+        {
+            Some(retry_at) if !self.read_limiter.is_dry_run() => {
+                FairQueueAdmissionResult::Pending { retry_at }
+            }
+            _ => FairQueueAdmissionResult::Ready,
+        }
+    }
+
     fn precheck(&self) -> FairQueueAdmissionResult {
         // Refill and publish the bucket state even in dry-run mode, but never
         // block queue admission there.
@@ -408,16 +452,25 @@ impl FairQueueAdmissionController for FairGlobalCpuAdmissionController {
 
     fn admit(
         &self,
-        _keyspace_id: u32,
+        keyspace_id: u32,
+        sql_digest: Option<[u8; 32]>,
         _task_type: u8,
         deadline: Option<StdInstant>,
     ) -> FairAdmitOutcome {
         if deadline.is_some_and(|deadline| StdInstant::now() >= deadline) {
             return FairAdmitOutcome::Bypassed;
         }
+        if self.manager.auto_sql_cpu_enabled() {
+            // PD may forget this tenant after a transient quota removal. An
+            // already admitted request can keep yielding without new ingress.
+            self.read_limiter
+                .register_keyspace_for_service_limit(keyspace_id);
+        }
         FairAdmitOutcome::Admitted(Box::new(FairGlobalCpuPermit {
             manager: self.manager.clone(),
             read_limiter: self.read_limiter.clone(),
+            keyspace_id,
+            sql_digest,
         }))
     }
 }
@@ -1160,6 +1213,34 @@ pub enum ReadPoolHandle {
 }
 
 impl ReadPoolHandle {
+    /// Whether automatic SQL CPU accounting requires local request execution.
+    /// Remote workers do not share the node's parent and digest budgets.
+    pub fn auto_sql_cpu_enabled(&self) -> bool {
+        matches!(self, Self::Yatp {
+            fair_global_cpu_admission_controller: Some(controller), ..
+        } if controller.manager.auto_sql_cpu_enabled())
+    }
+
+    /// Extracts a stable SQL fingerprint only when automatic CPU accounting is
+    /// enabled. Missing, malformed and non-32-byte digests remain unclassified.
+    /// Extraction also runs for cold tenants: existing work must keep its
+    /// identity if the tenant becomes hot before that request completes.
+    pub fn sql_digest(&self, context: &kvproto::kvrpcpb::Context) -> Option<[u8; 32]> {
+        let Self::Yatp {
+            fair_global_cpu_admission_controller: Some(controller),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if !controller.manager.auto_sql_cpu_enabled() {
+            return None;
+        }
+        let tag = protobuf::parse_from_bytes::<ResourceGroupTag>(context.get_resource_group_tag())
+            .ok()?;
+        tag.get_sql_digest().try_into().ok()
+    }
+
     pub fn spawn<F>(
         &self,
         f: F,
@@ -1192,6 +1273,7 @@ impl ReadPoolHandle {
         F: Future<Output = ()> + Send + 'static,
     {
         let ReadPoolTaskOptions {
+            sql_digest,
             poll_cpu_recorder,
             fair_cpu_admission,
             poll_tracker_observer,
@@ -1221,6 +1303,7 @@ impl ReadPoolHandle {
                 remote,
                 keyspace_fair_queue,
                 fair_global_cpu_admission_enabled,
+                fair_global_cpu_admission_controller,
                 fairness_use_wall_time,
                 fairness_slice_precharge_us,
                 fairness_max_time_slice_us,
@@ -1294,6 +1377,20 @@ impl ReadPoolHandle {
                         fairness_max_time_slice_us.load(Ordering::Relaxed),
                     );
                     if *fair_global_cpu_admission_enabled {
+                        if let Some(controller) = fair_global_cpu_admission_controller
+                            .as_ref()
+                            .filter(|controller| {
+                                fair_cpu_admission.is_some()
+                                    && controller.manager.auto_sql_cpu_enabled()
+                            })
+                        {
+                            // Fair requests skip legacy DAG admission. Register
+                            // once before scheduling so new KV-only tenants can
+                            // discover their PD quota without repeated queue checks.
+                            controller
+                                .read_limiter
+                                .register_keyspace_for_service_limit(keyspace_id);
+                        }
                         fair_cpu_admission
                     } else {
                         None
@@ -1305,6 +1402,7 @@ impl ReadPoolHandle {
                     &mut extras,
                     keyspace_fair_queue.is_some(),
                     keyspace_id,
+                    sql_digest,
                     fair_cpu_admission,
                 );
                 let task_cell = TaskCell::new(
@@ -1714,6 +1812,59 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
         config,
         fair_global_cpu_admission_controller,
     )
+}
+
+/// Builds a fair test pool with exactly one physical worker. A completed task
+/// can serve as a barrier for earlier eligible work at the same queue level
+/// within its keyspace.
+#[cfg(test)]
+pub fn build_single_worker_auto_sql_test_pool<E: Engine>(
+    engine: E,
+    read_limiter: ReadLimiter,
+) -> ReadPool {
+    let config = UnifiedReadPoolConfig {
+        min_thread_count: 1,
+        max_thread_count: 1,
+        keyspace_fairness: crate::config::FairnessConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let name = get_unified_read_pool_name();
+    let mut builder = YatpPoolBuilder::new(yatp_pool::DefaultTicker);
+    let engine = Arc::new(Mutex::new(engine));
+    builder
+        .name_prefix(&name)
+        .stack_size(config.stack_size.0 as usize)
+        .thread_count(1, 1, 1)
+        .after_start(move || {
+            set_tls_engine(engine.lock().unwrap().clone());
+            set_io_type(IoType::ForegroundRead);
+        })
+        .before_stop(|| unsafe {
+            destroy_tls_engine::<E>();
+        });
+    let manager = read_limiter.get_cpu_throttle_manager().unwrap();
+    let controller = Arc::new(FairGlobalCpuAdmissionController::new(manager, read_limiter));
+    finish_yatp_read_pool(builder, &name, &config, Some(controller))
+}
+
+/// Drives actual discovery with measured-CPU samples for integration-style
+/// unit tests. Fixtures use short windows and sufficient parent burst capacity.
+#[cfg(test)]
+pub fn seed_auto_sql_target(manager: &CpuThrottleManager, keyspace_id: u32, digest: [u8; 32]) {
+    assert!(manager.auto_sql_cpu_enabled());
+    let deadline = StdInstant::now() + Duration::from_secs(5);
+    loop {
+        manager.maintain_auto_sql_cpu();
+        if manager.limited_sql_digest(keyspace_id) == Some(digest) {
+            return;
+        }
+        assert!(StdInstant::now() < deadline, "SQL digest was not selected");
+        manager.consume_query_cpu(keyspace_id, Some(&digest), 1_000);
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn finish_yatp_read_pool<T: PoolTicker>(
@@ -2329,8 +2480,9 @@ mod tests {
     use api_version::api_v2::DEFAULT_KEYSPACE_ID;
     use futures::{channel::oneshot, executor::block_on};
     use kvproto::pdpb::QueryKind;
+    use protobuf::Message;
     use raftstore::store::{ReadStats, WriteStats};
-    use tikv_util::task_reschedule::DEFAULT_MAX_TIME_SLICE_US;
+    use tikv_util::{config::ReadableDuration, task_reschedule::DEFAULT_MAX_TIME_SLICE_US};
     use tracker::{
         GLOBAL_TRACKERS, RequestInfo, Tracker, TrackerToken, clear_tls_tracker_token,
         set_tls_tracker_token,
@@ -2462,6 +2614,51 @@ mod tests {
                 ..
             } => keyspace_fair_queue.get_fairness_recorder(),
             _ => unreachable!(),
+        }
+    }
+
+    const AUTO_SQL_TEST_DIGEST: [u8; 32] = [7; 32];
+
+    fn auto_sql_test_read_pool() -> (ReadPool, Arc<CpuThrottleManager>) {
+        let read_limiter = ReadLimiter::new(resource_control::Config {
+            enabled: true,
+            ..Default::default()
+        });
+        let cpu_config = resource_control::CpuThrottleConfig {
+            enabled: true,
+            refill_interval_ms: 3_600_000,
+            burst_window_ms: 3_600_000,
+            auto_sql_cpu: resource_control::AutoSqlCpuSettings {
+                enabled: true,
+                window: ReadableDuration::millis(100),
+                min_cpu_time: ReadableDuration::millis(1),
+                cooldown_windows: 60,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let manager = Arc::new(CpuThrottleManager::new(
+            cpu_config,
+            10_000_000,
+            [(42, 1_000_000)].iter().copied().collect(),
+        ));
+        read_limiter.set_cpu_throttle_manager(manager.clone());
+        let pool = build_single_worker_auto_sql_test_pool(
+            TestEngineBuilder::new().build().unwrap(),
+            read_limiter,
+        );
+        seed_auto_sql_target(&manager, 42, AUTO_SQL_TEST_DIGEST);
+        // Retain a small positive child balance so an actual CPU poll exhausts
+        // only the child. Slow refill keeps its debt visible across scheduler
+        // pauses while leaving ample parent and global capacity.
+        assert!(!manager.consume_query_cpu(42, Some(&AUTO_SQL_TEST_DIGEST), 799_000));
+        (pool, manager)
+    }
+
+    fn burn_auto_sql_test_cpu() {
+        let timer = ThreadTime::now();
+        while timer.elapsed() < Duration::from_millis(5) {
+            std::hint::black_box(());
         }
     }
 
@@ -4432,6 +4629,7 @@ mod tests {
 
         let mut permit = match controller.admit(
             KEYSPACE_ID,
+            None,
             TASK_TYPE,
             Some(StdInstant::now() + Duration::from_secs(5)),
         ) {
@@ -4464,6 +4662,7 @@ mod tests {
 
         let mut permit = match controller.admit(
             KEYSPACE_ID,
+            None,
             TASK_TYPE,
             Some(StdInstant::now() + Duration::from_secs(5)),
         ) {
@@ -4496,13 +4695,529 @@ mod tests {
         assert_eq!(admission.deadline, None);
 
         let mut permit =
-            match controller.admit(KEYSPACE_ID, admission.task_type, admission.deadline) {
+            match controller.admit(KEYSPACE_ID, None, admission.task_type, admission.deadline) {
                 FairAdmitOutcome::Admitted(permit) => permit,
                 FairAdmitOutcome::Bypassed => panic!("fair global cpu admission should admit"),
             };
         assert_eq!(manager.global_available(), 1_000_000);
         assert_eq!(permit.consume(100), FairCpuBudgetAction::Continue);
         assert_eq!(manager.global_available(), 999_900);
+    }
+
+    #[test]
+    fn test_auto_sql_permit_charges_both_levels_without_blocking_sibling_digest() {
+        let read_limiter = ReadLimiter::new(resource_control::Config {
+            enabled: true,
+            ..Default::default()
+        });
+        let cpu_config = resource_control::CpuThrottleConfig {
+            enabled: true,
+            refill_interval_ms: 60_000,
+            burst_window_ms: 60_000,
+            auto_sql_cpu: resource_control::AutoSqlCpuSettings {
+                enabled: true,
+                window: ReadableDuration::millis(10),
+                min_cpu_time: ReadableDuration::millis(1),
+                cooldown_windows: 60,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let manager = Arc::new(CpuThrottleManager::new(
+            cpu_config,
+            10_000_000,
+            [(42, 1_000_000)].iter().copied().collect(),
+        ));
+        seed_auto_sql_target(&manager, 42, AUTO_SQL_TEST_DIGEST);
+        read_limiter.set_cpu_throttle_manager(manager.clone());
+        let controller = FairGlobalCpuAdmissionController::new(manager.clone(), read_limiter);
+        let mut batch = match controller.admit(
+            42,
+            Some(AUTO_SQL_TEST_DIGEST),
+            FairCpuTaskType::DagSelect as u8,
+            None,
+        ) {
+            FairAdmitOutcome::Admitted(permit) => permit,
+            FairAdmitOutcome::Bypassed => panic!("live task must be metered"),
+        };
+        assert_eq!(
+            batch.consume(810_000),
+            FairCpuBudgetAction::YieldToScheduler
+        );
+        assert!(matches!(
+            controller.precheck(),
+            FairQueueAdmissionResult::Ready
+        ));
+        assert!(matches!(
+            controller.precheck_query(42, Some(AUTO_SQL_TEST_DIGEST)),
+            FairQueueAdmissionResult::Pending { .. }
+        ));
+        assert!(matches!(
+            controller.precheck_query(42, None),
+            FairQueueAdmissionResult::Ready
+        ));
+        let mut sibling = match controller.admit(42, None, FairCpuTaskType::KvGet as u8, None) {
+            FairAdmitOutcome::Admitted(permit) => permit,
+            FairAdmitOutcome::Bypassed => panic!("untagged work must charge the parent"),
+        };
+        assert_eq!(
+            sibling.consume(200_000),
+            FairCpuBudgetAction::YieldToScheduler
+        );
+        assert!(matches!(
+            controller.precheck_query(42, None),
+            FairQueueAdmissionResult::Pending { .. }
+        ));
+        assert!(matches!(
+            controller.precheck_query(43, None),
+            FairQueueAdmissionResult::Ready
+        ));
+        assert_eq!(manager.global_available(), 8_990_000);
+    }
+
+    #[test]
+    fn test_auto_sql_real_pool_accounts_poll_tail_and_isolates_rescheduled_work() {
+        let (pool, manager) = auto_sql_test_read_pool();
+        let handle = pool.handle();
+        let (resumed_tx, resumed_rx) = mpsc::channel();
+        handle
+            .spawn_with_options(
+                async move {
+                    // No explicit CPU checkpoint: dispatch-tail accounting alone
+                    // must stop this task from being admitted a second time.
+                    burn_auto_sql_test_cpu();
+                    yatp::task::future::yield_to_scheduler().await;
+                    resumed_tx.send(()).unwrap();
+                },
+                // Fixed level zero makes the yielded task precede the sibling
+                // marker without digest gating, avoiding a timing-only check.
+                CommandPri::High,
+                42,
+                1,
+                ReadPoolTaskOptions::default()
+                    .with_sql_digest(Some(AUTO_SQL_TEST_DIGEST))
+                    .with_fair_cpu_admission(FairCpuTaskType::DagSelect, None),
+            )
+            .unwrap();
+        wait_until(Duration::from_secs(5), || {
+            manager
+                .query_cpu_retry_at(42, Some(&AUTO_SQL_TEST_DIGEST))
+                .is_some()
+        });
+        assert!(manager.query_cpu_retry_at(42, None).is_none());
+        assert!(manager.global_available() < 10_000_000);
+        assert!(manager.fair_global_cpu_dispatch_retry_at().is_none());
+
+        // New runnable work must wake the parked executor even while the
+        // exhausted digest retains a task with a much later refill deadline.
+        let (marker_tx, marker_rx) = mpsc::channel();
+        for (task_id, keyspace_id) in [(2, 42), (3, 43)] {
+            let marker_tx = marker_tx.clone();
+            handle
+                .spawn_with_options(
+                    async move {
+                        marker_tx.send(keyspace_id).unwrap();
+                    },
+                    CommandPri::High,
+                    keyspace_id,
+                    task_id,
+                    ReadPoolTaskOptions::default()
+                        .with_fair_cpu_admission(FairCpuTaskType::KvGet, None),
+                )
+                .unwrap();
+        }
+        let mut completed = [
+            marker_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            marker_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        ];
+        completed.sort_unstable();
+        assert_eq!(completed, [42, 43]);
+        assert!(
+            resumed_rx.try_recv().is_err(),
+            "rescheduling lost the exhausted SQL digest"
+        );
+
+        // A quota increase retains usage but gives the child enough capacity
+        // to continue. A fresh submission also wakes any pending queue timer.
+        manager.update_keyspace_quota(42, 100_000_000);
+        handle.spawn(async {}, CommandPri::Normal, 43, 4).unwrap();
+        resumed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn test_auto_sql_existing_controller_recovers_after_parent_quota_removal() {
+        let config = resource_control::CpuThrottleConfig {
+            enabled: true,
+            refill_interval_ms: 60_000,
+            burst_window_ms: 60_000,
+            auto_sql_cpu: resource_control::AutoSqlCpuSettings {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let manager = Arc::new(CpuThrottleManager::new(
+            config,
+            100_000,
+            [(42, 1_000)].iter().copied().collect(),
+        ));
+        let read_limiter = ReadLimiter::new(resource_control::Config {
+            enabled: true,
+            ..Default::default()
+        });
+        read_limiter.set_cpu_throttle_manager(manager.clone());
+        let controller = FairGlobalCpuAdmissionController::new(manager.clone(), read_limiter);
+        let admit = || match controller.admit(42, Some([7; 32]), 1, None) {
+            FairAdmitOutcome::Admitted(permit) => permit,
+            FairAdmitOutcome::Bypassed => panic!("live automatic read must be metered"),
+        };
+        assert_eq!(
+            admit().consume(10_001),
+            FairCpuBudgetAction::YieldToScheduler
+        );
+
+        // Reuse the same controller across successive polls, with no new
+        // spawn. Unknown quota releases the old parent and its simulated debt.
+        manager.remove_keyspace(42);
+        assert!(matches!(
+            controller.precheck_query(42, Some([7; 32])),
+            FairQueueAdmissionResult::Ready
+        ));
+        assert_eq!(admit().consume(10_001), FairCpuBudgetAction::Continue);
+
+        // The fetcher's removal/register/recovery test covers PD discovery.
+        // Here a recovered quota must apply to this existing admission path.
+        manager.update_keyspace_quota(42, 1_000);
+        assert_eq!(
+            admit().consume(10_001),
+            FairCpuBudgetAction::YieldToScheduler
+        );
+        assert!(matches!(
+            controller.precheck_query(42, Some([7; 32])),
+            FairQueueAdmissionResult::Pending { .. }
+        ));
+    }
+
+    #[test]
+    fn test_auto_sql_real_pool_activates_for_inflight_digest_and_preserves_siblings() {
+        const KEYSPACE: u32 = 42;
+        const DIGEST_A: [u8; 32] = [0x11; 32];
+        const DIGEST_B: [u8; 32] = [0x22; 32];
+        let window = Duration::from_millis(100);
+        let cpu_config = resource_control::CpuThrottleConfig {
+            enabled: true,
+            refill_interval_ms: 60_000,
+            burst_window_ms: 60_000,
+            auto_sql_cpu: resource_control::AutoSqlCpuSettings {
+                enabled: true,
+                window: ReadableDuration(window),
+                min_cpu_time: ReadableDuration::micros(1),
+                // Keep the target stable across a slow CPU poll on loaded CI.
+                cooldown_windows: 60,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let manager = Arc::new(CpuThrottleManager::new(
+            cpu_config,
+            10_000_000,
+            [(KEYSPACE, 1_000_000)].iter().copied().collect(),
+        ));
+        let read_limiter = ReadLimiter::new(resource_control::Config {
+            enabled: true,
+            ..Default::default()
+        });
+        read_limiter.set_cpu_throttle_manager(manager.clone());
+        let pool = build_single_worker_auto_sql_test_pool(
+            TestEngineBuilder::new().build().unwrap(),
+            read_limiter,
+        );
+        let handle = pool.handle();
+        let options = |digest, task_type| {
+            ReadPoolTaskOptions::default()
+                .with_sql_digest(Some(digest))
+                .with_fair_cpu_admission(task_type, None)
+        };
+        let (started_tx, started_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        let (resumed_tx, resumed_rx) = mpsc::channel();
+        let (abort, registration) = futures::future::AbortHandle::new_pair();
+        let cleanup_manager = manager.clone();
+        let _cleanup = tikv_util::DeferContext::new(move || {
+            cleanup_manager.remove_keyspace(KEYSPACE);
+            abort.abort();
+        });
+
+        // Admit the long request while cold. Its original metadata must still
+        // identify A after other requests activate automatic accounting.
+        handle
+            .spawn_with_options(
+                async move {
+                    let _ = futures::future::Abortable::new(
+                        async move {
+                            let _ = started_tx.send(());
+                            if resume_rx.await.is_err() {
+                                return;
+                            }
+                            {
+                                let timer = ThreadTime::now();
+                                while timer.elapsed() < Duration::from_millis(85) {
+                                    std::hint::black_box(());
+                                }
+                            }
+                            // Only the measured poll tail charges this CPU.
+                            yatp::task::future::yield_to_scheduler().await;
+                            let _ = resumed_tx.send(());
+                        },
+                        registration,
+                    )
+                    .await;
+                },
+                CommandPri::High,
+                KEYSPACE,
+                1,
+                options(DIGEST_A, FairCpuTaskType::DagSelect),
+            )
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(manager.limited_sql_digest(KEYSPACE), None);
+
+        // Real DAG and BatchGet dispatch tails contribute to the same digest.
+        // One window activates observation; the following window selects A.
+        for (task_id, task_type) in [
+            (2, FairCpuTaskType::DagSelect),
+            (3, FairCpuTaskType::KvBatchGet),
+        ] {
+            let (finished_tx, finished_rx) = mpsc::channel();
+            handle
+                .spawn_with_options(
+                    async move {
+                        burn_auto_sql_test_cpu();
+                        let _ = finished_tx.send(());
+                    },
+                    CommandPri::High,
+                    KEYSPACE,
+                    task_id,
+                    options(DIGEST_A, task_type),
+                )
+                .unwrap();
+            finished_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            // The response is sent inside the poll. A subsequent dispatch on
+            // this single worker confirms that its CPU tail has also settled.
+            let (settled_tx, settled_rx) = mpsc::channel();
+            handle
+                .spawn(
+                    async move {
+                        let _ = settled_tx.send(());
+                    },
+                    CommandPri::High,
+                    KEYSPACE,
+                    task_id + 10,
+                )
+                .unwrap();
+            settled_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            thread::sleep(window + Duration::from_millis(10));
+            manager.maintain_auto_sql_cpu();
+        }
+        assert_eq!(manager.limited_sql_digest(KEYSPACE), Some(DIGEST_A));
+
+        // Clamp the parent to 100ms and A to 80ms. The already admitted task's
+        // next poll exhausts only A, retaining room for a sibling query.
+        manager.update_keyspace_quota(KEYSPACE, 100_000);
+        resume_tx.send(()).unwrap();
+        wait_until(Duration::from_secs(5), || {
+            manager
+                .query_cpu_retry_at(KEYSPACE, Some(&DIGEST_A))
+                .is_some()
+        });
+        assert!(manager.query_cpu_retry_at(KEYSPACE, None).is_none());
+        assert!(manager.fair_global_cpu_dispatch_retry_at().is_none());
+
+        let (marker_tx, marker_rx) = mpsc::channel();
+        for (task_id, keyspace_id) in [(4, KEYSPACE), (5, KEYSPACE + 1)] {
+            let marker_tx = marker_tx.clone();
+            handle
+                .spawn_with_options(
+                    async move {
+                        let _ = marker_tx.send(keyspace_id);
+                    },
+                    CommandPri::High,
+                    keyspace_id,
+                    task_id,
+                    options(DIGEST_B, FairCpuTaskType::KvBatchGet),
+                )
+                .unwrap();
+        }
+        let mut completed = [
+            marker_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            marker_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        ];
+        completed.sort_unstable();
+        assert_eq!(completed, [KEYSPACE, KEYSPACE + 1]);
+        // Fixed level zero puts the requeued A before its sibling marker if
+        // either digest propagation or the dynamic lane gate is missing.
+        assert!(resumed_rx.try_recv().is_err());
+
+        // Removing a finite parent releases the automatic target. No fresh
+        // submission wakes the worker: its pending retry must refresh lanes.
+        manager.remove_keyspace(KEYSPACE);
+        assert_eq!(manager.limited_sql_digest(KEYSPACE), None);
+        resumed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn test_auto_sql_real_pool_deadline_releases_capacity_while_global_gate_is_blocked() {
+        let (pool, manager) = auto_sql_test_read_pool();
+        let handle = pool.handle();
+        handle.set_max_tasks_per_keyspace(1);
+        let limiter = yatp_keyspace_task_limiter(&handle);
+
+        // All three budgets stay exhausted beyond the deadline. Timeout cleanup
+        // must wake the worker independently and release the tenant's only slot.
+        assert!(manager.consume_fair_global_cpu(10_000_001));
+        assert!(manager.consume_query_cpu(42, Some(&AUTO_SQL_TEST_DIGEST), 1_000_001));
+        let global_debt = manager.global_debt();
+        let request_deadline = StdInstant::now() + Duration::from_millis(50);
+        let (finished_tx, finished_rx) = mpsc::channel();
+        handle
+            .spawn_with_options(
+                async move {
+                    let _ = finished_tx.send((
+                        StdInstant::now() >= request_deadline,
+                        yatp_pool::is_fair_cpu_dispatch_active(),
+                    ));
+                },
+                CommandPri::Normal,
+                42,
+                1,
+                ReadPoolTaskOptions::default()
+                    .with_sql_digest(Some(AUTO_SQL_TEST_DIGEST))
+                    .with_fair_cpu_admission(FairCpuTaskType::DagSelect, Some(request_deadline)),
+            )
+            .unwrap();
+        assert_eq!(
+            finished_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (true, false)
+        );
+        wait_until(Duration::from_secs(5), || limiter.task_count(42) == 0);
+        assert_eq!(manager.global_debt(), global_debt);
+        assert!(manager.fair_global_cpu_dispatch_retry_at().is_some());
+        assert!(manager.query_cpu_retry_at(42, None).is_some());
+        assert!(
+            manager
+                .query_cpu_retry_at(42, Some(&AUTO_SQL_TEST_DIGEST))
+                .is_some()
+        );
+
+        // A second expired task can acquire the same slot while the global
+        // gate remains closed. This also catches a leaked task-count permit.
+        let (second_tx, second_rx) = mpsc::channel();
+        handle
+            .spawn_with_options(
+                async move {
+                    let _ = second_tx.send(());
+                },
+                CommandPri::Normal,
+                42,
+                2,
+                ReadPoolTaskOptions::default()
+                    .with_fair_cpu_admission(FairCpuTaskType::OtherRead, Some(StdInstant::now())),
+            )
+            .unwrap();
+        second_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        wait_until(Duration::from_secs(5), || limiter.task_count(42) == 0);
+    }
+
+    #[test]
+    fn test_auto_sql_real_pool_charges_cpu_tail_when_poll_is_cancelled() {
+        let (pool, manager) = auto_sql_test_read_pool();
+        let handle = pool.handle();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let (abort, registration) = futures::future::AbortHandle::new_pair();
+        let cleanup_abort = abort.clone();
+        let cleanup_release = release_tx.clone();
+        let _cleanup = tikv_util::DeferContext::new(move || {
+            cleanup_abort.abort();
+            let _ = cleanup_release.send(());
+        });
+        let operation = futures::future::poll_fn(move |_| {
+            burn_auto_sql_test_cpu();
+            let _ = started_tx.send(());
+            // Synchronize cancellation inside the executing poll, so the
+            // Abortable completes before this dispatch's guard settles CPU.
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            Poll::<()>::Pending
+        });
+        handle
+            .spawn_with_options(
+                async move {
+                    let result = futures::future::Abortable::new(operation, registration).await;
+                    let _ = finished_tx.send(result.is_err());
+                },
+                CommandPri::Normal,
+                42,
+                1,
+                ReadPoolTaskOptions::default()
+                    .with_sql_digest(Some(AUTO_SQL_TEST_DIGEST))
+                    .with_fair_cpu_admission(FairCpuTaskType::DagSelect, None),
+            )
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        abort.abort();
+        release_tx.send(()).unwrap();
+        assert!(finished_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        wait_until(Duration::from_secs(5), || {
+            manager
+                .query_cpu_retry_at(42, Some(&AUTO_SQL_TEST_DIGEST))
+                .is_some()
+        });
+        assert!(manager.query_cpu_retry_at(42, None).is_none());
+        assert!(manager.global_available() < 10_000_000);
+    }
+
+    #[test]
+    fn test_auto_sql_digest_ignores_resource_group_and_rejects_malformed_tags() {
+        for enabled in [false, true] {
+            let mut resource_config = resource_control::Config::default();
+            resource_config.enabled = true;
+            resource_config.cpu_throttle.enabled = true;
+            resource_config.cpu_throttle.auto_sql_cpu.enabled = enabled;
+            let manager = Arc::new(CpuThrottleManager::new(
+                resource_config.to_cpu_throttle_config(),
+                10_000,
+                Default::default(),
+            ));
+            let read_limiter = ReadLimiter::new(resource_config);
+            read_limiter.set_cpu_throttle_manager(manager);
+            let pool = build_single_worker_auto_sql_test_pool(
+                TestEngineBuilder::new().build().unwrap(),
+                read_limiter,
+            );
+            let handle = pool.handle();
+            assert_eq!(handle.auto_sql_cpu_enabled(), enabled);
+            let mut context = kvproto::kvrpcpb::Context::default();
+            context.set_keyspace_id(42);
+            context
+                .mut_resource_control_context()
+                .set_resource_group_name("batch".into());
+            let mut tag = ResourceGroupTag::default();
+            tag.set_sql_digest(vec![0x11; 32]);
+            context.set_resource_group_tag(tag.write_to_bytes().unwrap());
+            assert_eq!(handle.sql_digest(&context), enabled.then_some([0x11; 32]));
+            context
+                .mut_resource_control_context()
+                .clear_resource_group_name();
+            assert_eq!(handle.sql_digest(&context), enabled.then_some([0x11; 32]));
+            context.set_resource_group_tag(vec![0xff]);
+            assert_eq!(handle.sql_digest(&context), None);
+            for len in [0, 31, 33] {
+                tag.set_sql_digest(vec![0x11; len]);
+                context.set_resource_group_tag(tag.write_to_bytes().unwrap());
+                assert_eq!(handle.sql_digest(&context), None);
+            }
+        }
     }
 
     #[test]
@@ -4514,6 +5229,7 @@ mod tests {
         assert_eq!(FairCpuTaskType::KvBatchGetCommand as u8, 5);
         assert_eq!(FairCpuTaskType::KvScan as u8, 6);
         assert_eq!(FairCpuTaskType::KvScanLock as u8, 7);
+        assert_eq!(FairCpuTaskType::OtherRead as u8, 8);
     }
 
     #[test]
@@ -4522,7 +5238,12 @@ mod tests {
         let controller = FairGlobalCpuAdmissionController::new(manager, read_limiter);
 
         assert!(matches!(
-            controller.admit(1, FairCpuTaskType::DagSelect as u8, Some(StdInstant::now())),
+            controller.admit(
+                1,
+                None,
+                FairCpuTaskType::DagSelect as u8,
+                Some(StdInstant::now())
+            ),
             FairAdmitOutcome::Bypassed
         ));
     }
@@ -4867,10 +5588,10 @@ mod tests {
     #[test]
     fn test_non_fair_yatp_task_metadata_is_empty() {
         let mut extras = Extras::new_multilevel(1, None);
-        set_yatp_task_metadata_if_fair(&mut extras, false, 42, None);
+        set_yatp_task_metadata_if_fair(&mut extras, false, 42, None, None);
         assert!(extras.metadata().is_empty());
 
-        set_yatp_task_metadata_if_fair(&mut extras, true, 42, None);
+        set_yatp_task_metadata_if_fair(&mut extras, true, 42, None, None);
         assert_eq!(extras.metadata(), 42u32.to_be_bytes());
     }
 

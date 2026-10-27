@@ -533,6 +533,17 @@ Keyspace fairness and admission:
   sustainable refill quantum is based on `refill-interval`. Retry paths must
   use the exhausted bucket's absolute next-refill deadline so waiters on the
   same bucket naturally share a timer boundary.
+- Automatic SQL isolation adds a measured-CPU parent/digest ledger to fair
+  read admission. The outer fairness identity remains the keyspace; a blocked
+  digest must not block eligible siblings or other keyspaces. Cold requests
+  retain immutable SQL digests and batches preserve `(keyspace, digest)`;
+  detailed digest accounting exists only under tenant CPU pressure. Each
+  priority level partitions work by the limited digest versus other SQL,
+  rebuilding queues when the target changes. All reads charge the tenant
+  parent once. Automatic mode executes coprocessor work locally until remote
+  workers share the budget contract. Expired requests bypass CPU gates for
+  cleanup; handler futures must check their deadline before every poll. See
+  [automatic SQL CPU quotas](doc/features/auto-sql-cpu-quota.md).
 - `ObserveReadPoolTaskFuture` installs a poll-scoped cooperative-reschedule
   context whenever keyspace fairness is enabled. This rollout policy is kept at
   the read-pool boundary; read-path helpers inspect only whether the context

@@ -260,7 +260,7 @@ fn low_priority_dag_quota_us(global_cpu_us: u64, ratio: f64, enabled: bool) -> u
     (global_cpu_us as f64 * ratio).floor() as u64
 }
 
-fn refill_rate_to_capacity(
+pub(crate) fn refill_rate_to_capacity(
     refill_rate_us: u64,
     refill_interval_ms: u64,
     burst_window_ms: u64,
@@ -695,6 +695,8 @@ pub struct CpuTokenBucket {
     /// `refill` is also called by fair read-pool admission before every pop
     /// attempt, so keep the no-refill fast path lock-free.
     last_refill_elapsed_ms: AtomicU64,
+    #[cfg(test)]
+    elapsed_ms_for_test: Mutex<Option<u64>>,
     /// Whether this bucket is enabled
     enabled: AtomicBool,
     /// Window ID and allocated tokens for per-interval burst limiting. These
@@ -730,6 +732,8 @@ impl CpuTokenBucket {
             metric_cpu_per_token_q: AtomicU64::new(FAIR_CHARGE_SCALE_ONE),
             refill_interval,
             last_refill_elapsed_ms: AtomicU64::new(0),
+            #[cfg(test)]
+            elapsed_ms_for_test: Mutex::new(None),
             enabled: AtomicBool::new(true),
             interval_allocation: Mutex::new(IntervalAllocationWindow {
                 window_id: 0,
@@ -741,8 +745,18 @@ impl CpuTokenBucket {
     }
 
     fn elapsed_since_start_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(elapsed_ms) = *self.elapsed_ms_for_test.lock().unwrap() {
+            return elapsed_ms;
+        }
         let elapsed_ms = self.start_instant.elapsed().as_millis();
         elapsed_ms.min(u128::from(u64::MAX)) as u64
+    }
+
+    /// Freezes this bucket's refill clock independently of other tests.
+    #[cfg(test)]
+    pub fn set_elapsed_ms_for_test(&self, elapsed_ms: u64) {
+        *self.elapsed_ms_for_test.lock().unwrap() = Some(elapsed_ms);
     }
 
     fn capacity_as_i64(&self) -> i64 {
@@ -830,7 +844,7 @@ impl CpuTokenBucket {
     /// Production admission never resets a bucket this way. The manager only
     /// calls it from `reset_fair_global_cpu_after_dry_run` after the fair gate
     /// has explicitly registered its dry-run reset hook.
-    fn reset_to_capacity(&self) {
+    pub(crate) fn reset_to_capacity(&self) {
         let now_ms = self.elapsed_since_start_ms();
         let interval_ms = self.refill_interval.as_millis().max(1) as u64;
         self.last_refill_elapsed_ms.store(now_ms, Ordering::Release);
@@ -1712,6 +1726,8 @@ impl Drop for CpuTokenHandle {
 /// CPU throttle manager
 /// Manages global and per-keyspace token buckets
 pub struct CpuThrottleManager {
+    /// Pressure-triggered accounting and a temporary dominant-digest cap.
+    auto_sql_cpu_limits: crate::auto_sql::AutoSqlCpuLimits,
     /// Global token bucket
     global_bucket: Arc<CpuTokenBucket>,
     /// Whether the keyspace-fair read pool owns global CPU accounting.
@@ -2067,6 +2083,11 @@ impl CpuThrottleManager {
         }
 
         CpuThrottleManager {
+            auto_sql_cpu_limits: crate::auto_sql::AutoSqlCpuLimits::new(
+                config.auto_sql_cpu.clone(),
+                refill_interval_ms,
+                burst_window_ms,
+            ),
             global_bucket,
             fair_global_cpu_gate_registered: AtomicBool::new(false),
             fair_charge_state: AtomicU64::new(pack_fair_charge_state(FAIR_CHARGE_SCALE_ONE, 0)),
@@ -2396,6 +2417,75 @@ impl CpuThrottleManager {
         Ok((handle, false))
     }
 
+    /// Whether read requests must retain their upstream SQL digest.
+    pub fn auto_sql_cpu_enabled(&self) -> bool {
+        self.auto_sql_cpu_limits.enabled()
+    }
+
+    /// Current exact SQL digest selected for a tenant's automatic child cap.
+    pub fn limited_sql_digest(&self, keyspace_id: u32) -> Option<[u8; 32]> {
+        self.auto_sql_cpu_limits.target_digest(keyspace_id)
+    }
+
+    /// Advances observation/cooldown windows and evicts idle automatic state,
+    /// including tenants that stopped submitting requests entirely.
+    pub fn maintain_auto_sql_cpu(&self) {
+        self.auto_sql_cpu_limits.maintain(Instant::now());
+    }
+
+    fn query_parent_quota_us(&self, keyspace_id: u32) -> Option<u64> {
+        self.tenant_cap_quota_us().or_else(|| {
+            self.keyspace_buckets
+                .get(&keyspace_id)
+                .map(|bucket| bucket.base_refill_rate())
+        })
+    }
+
+    fn synchronize_query_cpu_quota(&self, keyspace_id: u32) {
+        // Call only after dropping keyspace DashMap guards. Admission takes
+        // the ledger lock before reading the quota map, so reversing that
+        // order here would deadlock concurrent quota updates and dispatch.
+        self.auto_sql_cpu_limits.synchronize_quota(
+            keyspace_id,
+            || self.query_parent_quota_us(keyspace_id),
+            Instant::now(),
+        );
+    }
+
+    /// Checks the measured tenant parent and any selected exact-digest child.
+    /// Unknown, zero or unlimited quotas bypass automatic accounting until a
+    /// usable finite quota is discovered. CPU is charged after execution.
+    pub fn query_cpu_retry_at(
+        &self,
+        keyspace_id: u32,
+        sql_digest: Option<&[u8; 32]>,
+    ) -> Option<Instant> {
+        self.auto_sql_cpu_limits.retry_at(
+            keyspace_id,
+            sql_digest,
+            || self.query_parent_quota_us(keyspace_id),
+            Instant::now(),
+        )
+    }
+
+    /// Charges a measured, unscaled checkpoint or tail once to the tenant and
+    /// its selected digest. Unknown tags count toward aggregate CPU only.
+    /// The caller also charges the global controller, including final tails.
+    pub fn consume_query_cpu(
+        &self,
+        keyspace_id: u32,
+        sql_digest: Option<&[u8; 32]>,
+        cpu_us: u64,
+    ) -> bool {
+        self.auto_sql_cpu_limits.observe_cpu(
+            keyspace_id,
+            sql_digest,
+            cpu_us,
+            || self.query_parent_quota_us(keyspace_id),
+            Instant::now(),
+        )
+    }
+
     /// Returns the next retry deadline when fair read-pool dispatch is blocked.
     /// `None` means the global bucket currently has positive tokens.
     pub fn fair_global_cpu_dispatch_retry_at(&self) -> Option<Instant> {
@@ -2663,6 +2753,7 @@ impl CpuThrottleManager {
             return;
         }
         self.global_bucket.reset_to_capacity();
+        self.auto_sql_cpu_limits.reset_after_dry_run();
         update_global_bucket_metrics(&self.global_bucket);
     }
 
@@ -3570,6 +3661,12 @@ impl CpuThrottleManager {
             CPU_THROTTLE_TENANT_CAP_QUOTA_US.set(0);
             CPU_THROTTLE_TENANT_CAP_RATIO.set(ratio);
         }
+        // Automatic reads can use the uniform cap without ever creating a
+        // legacy keyspace bucket. Reconcile all tracked tenants, including
+        // when disabling the cap leaves their parent unknown.
+        for keyspace_id in self.auto_sql_cpu_limits.keyspace_ids() {
+            self.synchronize_query_cpu_quota(keyspace_id);
+        }
     }
 
     /// Update idle TTL for auto-created tenant cap keyspaces (hot update).
@@ -3782,6 +3879,7 @@ impl CpuThrottleManager {
             .with_label_values(&[keyspace_label])
             .set(clamp_gauge_value(bucket.current_refill_rate()));
         inflight_state.update_inflight_metrics(inflight_us, capacity_us);
+        self.synchronize_query_cpu_quota(keyspace_id);
     }
 
     /// Add or update keyspace bucket.
@@ -3880,6 +3978,7 @@ impl CpuThrottleManager {
         self.keyspace_quotas.remove(&keyspace_id);
         self.burst_usage_tracker.remove_keyspace(keyspace_id);
         self.keyspace_inflight_states.remove(&keyspace_id);
+        self.synchronize_query_cpu_quota(keyspace_id);
 
         let keyspace_label = keyspace_label(keyspace_id);
         let keyspace_label = keyspace_label.as_ref();
@@ -3968,6 +4067,121 @@ mod tests {
     use super::*;
 
     const REFILL_INTERVAL_MATRIX_MS: [u64; 6] = [100, 50, 20, 10, 5, 1];
+
+    fn auto_sql_config() -> CpuThrottleConfig {
+        let mut config = CpuThrottleConfig::default();
+        config.enabled = true;
+        config.refill_interval_ms = 100;
+        config.burst_window_ms = 100;
+        config.auto_sql_cpu.enabled = true;
+        config
+    }
+
+    /// Keep manager calls deterministic without changing their production
+    /// clock: a ledger never moves backward from this explicit future instant.
+    fn freeze_query_ledger(manager: &CpuThrottleManager, keyspace_id: u32) -> Instant {
+        let now = Instant::now() + Duration::from_secs(60);
+        assert!(
+            manager
+                .auto_sql_cpu_limits
+                .retry_at(
+                    keyspace_id,
+                    None,
+                    || manager.query_parent_quota_us(keyspace_id),
+                    now
+                )
+                .is_none()
+        );
+        now
+    }
+
+    #[test]
+    fn test_auto_sql_parent_follows_pd_discovery_removal_without_charging_global_twice() {
+        let manager = CpuThrottleManager::new(auto_sql_config(), 10_000, Default::default());
+        assert!(manager.auto_sql_cpu_enabled());
+        assert!(manager.query_cpu_retry_at(1, None).is_none());
+        assert!(!manager.consume_query_cpu(1, Some(&[1; 32]), 20_000));
+        assert!(manager.update_keyspace_quota_for_pd_service_limit(1, 1_000));
+        freeze_query_ledger(&manager, 1);
+        assert!(manager.consume_query_cpu(1, Some(&[1; 32]), 1_001));
+        assert!(manager.query_cpu_retry_at(1, None).is_some());
+        assert_eq!(manager.global_available(), 10_000);
+
+        // Unknown quota explicitly releases automatic state. Rediscovery
+        // restores one measured parent, including for unclassified work.
+        assert!(manager.remove_keyspace_for_pd_service_limit(1));
+        assert!(manager.query_cpu_retry_at(1, None).is_none());
+        assert!(manager.auto_sql_cpu_limits.keyspace_ids().is_empty());
+        assert!(manager.update_keyspace_quota_for_pd_service_limit(1, 2_000));
+        freeze_query_ledger(&manager, 1);
+        assert!(!manager.consume_query_cpu(1, None, 1_999));
+        assert!(manager.consume_query_cpu(1, Some(&[2; 32]), 1));
+        assert!(manager.query_cpu_retry_at(1, None).is_some());
+        assert!(manager.query_cpu_retry_at(2, None).is_none());
+        assert_eq!(manager.global_available(), 10_000);
+    }
+
+    #[test]
+    fn test_auto_sql_manager_quota_updates_settle_before_next_admission() {
+        for use_pd in [false, true] {
+            let manager = CpuThrottleManager::new(auto_sql_config(), 10_000, [(1, 1_000)].into());
+            let now = freeze_query_ledger(&manager, 1);
+            assert!(manager.consume_query_cpu(1, None, 1_001));
+            if use_pd {
+                assert!(manager.update_keyspace_quota_for_pd_service_limit(1, 500));
+            } else {
+                manager.update_config_keyspace_quotas([(1, 500)].into());
+            }
+            // No admission reads the updated quota before this refill. The
+            // manager must already have synchronized the ledger's new rate.
+            manager
+                .auto_sql_cpu_limits
+                .maintain(now + Duration::from_millis(100));
+            assert!(!manager.consume_query_cpu(1, None, 498));
+            assert!(manager.consume_query_cpu(1, Some(&[1; 32]), 1));
+            manager.update_keyspace_quota(1, 2_000);
+            manager
+                .auto_sql_cpu_limits
+                .maintain(now + Duration::from_millis(200));
+            assert!(!manager.consume_query_cpu(1, None, 1_999));
+            assert!(manager.consume_query_cpu(1, Some(&[2; 32]), 1));
+        }
+    }
+
+    #[test]
+    fn test_auto_sql_uniform_cap_without_legacy_bucket_and_dry_run_reset() {
+        let mut config = auto_sql_config();
+        config.tenant_max_cpu_ratio = 0.5;
+        config.enforce_global_limit = true;
+        config.enable_pd_service_limit = false;
+        let manager = CpuThrottleManager::new(config, 10_000, Default::default());
+        let initial_quota = manager.tenant_cap_quota_us().unwrap();
+        let now = freeze_query_ledger(&manager, 1);
+        assert!(manager.consume_query_cpu(1, None, initial_quota + 1));
+        assert_eq!(manager.keyspace_available(1), None);
+
+        manager.update_tenant_max_cpu_ratio(0.25);
+        let lower_quota = manager.tenant_cap_quota_us().unwrap();
+        manager
+            .auto_sql_cpu_limits
+            .maintain(now + Duration::from_millis(100));
+        assert!(!manager.consume_query_cpu(1, None, lower_quota - 2));
+        assert!(manager.consume_query_cpu(1, Some(&[1; 32]), 1));
+        assert!(manager.query_cpu_retry_at(1, None).is_some());
+        assert_eq!(manager.keyspace_available(1), None);
+
+        manager.register_fair_global_cpu_gate();
+        manager.reset_fair_global_cpu_after_dry_run();
+        assert!(manager.query_cpu_retry_at(1, None).is_none());
+        manager.update_tenant_max_cpu_ratio(0.0);
+        assert!(manager.auto_sql_cpu_limits.keyspace_ids().is_empty());
+        assert!(manager.query_cpu_retry_at(1, None).is_none());
+        manager.update_tenant_max_cpu_ratio(0.25);
+        freeze_query_ledger(&manager, 1);
+        assert!(!manager.consume_query_cpu(1, None, lower_quota - 1));
+        assert!(manager.consume_query_cpu(1, None, 1));
+        assert_eq!(manager.keyspace_available(1), None);
+    }
 
     /// Preserve the explicit 100ms interval used by the fixed microsecond
     /// quotas in legacy behavior tests. Production defaults and their capacity

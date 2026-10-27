@@ -148,6 +148,10 @@ pub struct CpuThrottleConfig {
 
     /// Whether PD values override config quotas when enabled
     pub pd_override_config: bool,
+
+    // TOML serialization requires nested tables after all scalar fields.
+    /// Automatic node-local SQL discovery and fractional tenant CPU caps.
+    pub auto_sql_cpu: crate::AutoSqlCpuSettings,
 }
 
 impl Default for CpuThrottleConfig {
@@ -345,6 +349,7 @@ impl CpuThrottleConfig {
 
     /// Validate configuration
     pub fn validate(&self) -> Result<(), String> {
+        self.auto_sql_cpu.validate()?;
         if self.high_watermark <= self.low_watermark {
             return Err(format!(
                 "high_watermark ({}) must be greater than low_watermark ({})",

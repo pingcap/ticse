@@ -13,6 +13,96 @@ use tikv_util::{
 
 use crate::{ResourceEvent, ResourcePublisher, SeverityThreshold, limiter::MAX_WAIT_TIME};
 
+/// Startup policy for node-local discovery and throttling of a dominant SQL
+/// digest. Cold tenants retain aggregate accounting but no digest counters.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct AutoSqlCpuSettings {
+    /// Opt-in discovery; changing any automatic setting requires restart.
+    pub enabled: bool,
+    /// Length of each utilization, discovery and cooldown window.
+    pub window: ReadableDuration,
+    /// Aggregate CPU/quota utilization that starts a discovery window.
+    pub high_watermark: f64,
+    /// Utilization below which consecutive quiet windows can release a cap.
+    pub low_watermark: f64,
+    /// Required fraction of all tenant read CPU attributable to one digest.
+    pub dominance_ratio: f64,
+    /// Sustainable child quota as a fraction of the tenant's parent quota.
+    pub max_ratio: f64,
+    /// Consecutive low-utilization windows without child pressure to exit.
+    pub cooldown_windows: u32,
+    /// Minimum conservative CPU attributed to the selected digest per window.
+    pub min_cpu_time: ReadableDuration,
+    /// Maximum heavy-hitter candidates retained by each observing tenant.
+    pub max_digests: usize,
+    /// Maximum tracked tenants, including cold aggregate-only ledgers.
+    pub max_tenants: usize,
+    /// Inactivity required to evict a debt-free aggregate ledger.
+    pub idle_ttl: ReadableDuration,
+}
+
+impl Default for AutoSqlCpuSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            window: ReadableDuration::secs(1),
+            high_watermark: 0.9,
+            low_watermark: 0.5,
+            dominance_ratio: 0.6,
+            max_ratio: 0.8,
+            cooldown_windows: 5,
+            min_cpu_time: ReadableDuration::millis(10),
+            max_digests: 64,
+            max_tenants: 1024,
+            idle_ttl: ReadableDuration::minutes(10),
+        }
+    }
+}
+
+impl AutoSqlCpuSettings {
+    /// Rejects ambiguous dominance, oscillating thresholds and unbounded state.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if !(self.high_watermark.is_finite()
+            && self.low_watermark.is_finite()
+            && self.max_ratio.is_finite()
+            && 0.0 < self.low_watermark
+            && self.low_watermark < self.max_ratio
+            && self.max_ratio < self.high_watermark
+            && self.high_watermark <= 1.0)
+        {
+            return Err(
+                "auto-sql-cpu requires 0 < low-watermark < max-ratio < high-watermark <= 1".into(),
+            );
+        }
+        if !(self.dominance_ratio.is_finite()
+            && 0.5 < self.dominance_ratio
+            && self.dominance_ratio <= 1.0)
+        {
+            return Err("auto-sql-cpu.dominance-ratio must be in (0.5, 1]".into());
+        }
+        if self.window.0 < Duration::from_millis(10)
+            || self.window.0 > Duration::from_secs(60)
+            || self.min_cpu_time.0.is_zero()
+            || self.min_cpu_time.0 > self.window.0
+            || self.cooldown_windows == 0
+            || self.cooldown_windows > 60
+        {
+            return Err("auto-sql-cpu requires a 10ms..=60s window, positive min-cpu-time no larger than the window, and 1..=60 cooldown-windows".into());
+        }
+        if !(2..=1024).contains(&self.max_digests)
+            || !(1..=65536).contains(&self.max_tenants)
+            || self.idle_ttl.0 < self.window.0 * self.cooldown_windows
+        {
+            return Err("auto-sql-cpu requires 2..=1024 max-digests, 1..=65536 max-tenants, and idle-ttl >= window * cooldown-windows".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -59,6 +149,10 @@ pub struct CpuThrottleSettings {
     pub pd_service_limit_consecutive_404: u64,
     pub pd_service_limit_update_threshold: f64,
     pub pd_override_config: bool,
+    // TOML serialization requires nested tables after all scalar fields.
+    /// Automatic discovery is opt-in and its policy is fixed at startup.
+    #[online_config(skip)]
+    pub auto_sql_cpu: AutoSqlCpuSettings,
 }
 
 impl Default for CpuThrottleSettings {
@@ -95,6 +189,7 @@ impl Default for CpuThrottleSettings {
             pd_service_limit_consecutive_404: 3,
             pd_service_limit_update_threshold: 0.01,
             pd_override_config: true,
+            auto_sql_cpu: AutoSqlCpuSettings::default(),
         }
     }
 }
@@ -205,6 +300,7 @@ impl Config {
 
     /// Check whether the configuration is legal.
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        self.cpu_throttle.auto_sql_cpu.validate()?;
         if self.read_enabled && self.cpu_throttle.enabled {
             warn!(
                 "legacy read limiter and CPU throttle are both enabled; requests may be throttled by both mechanisms"
@@ -457,6 +553,7 @@ impl Config {
             pd_service_limit_consecutive_404: self.cpu_throttle.pd_service_limit_consecutive_404,
             pd_service_limit_update_threshold: self.cpu_throttle.pd_service_limit_update_threshold,
             pd_override_config: self.cpu_throttle.pd_override_config,
+            auto_sql_cpu: self.cpu_throttle.auto_sql_cpu.clone(),
         }
     }
 }
@@ -523,6 +620,81 @@ mod tests {
 
     impl ResourcePublisher for NoopPublisher {
         fn publish(&self, _event: ResourceEvent) {}
+    }
+
+    #[test]
+    fn test_auto_sql_cpu_policy_rejects_oscillating_or_unbounded_settings() {
+        let valid = AutoSqlCpuSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        valid.validate().unwrap();
+        for max_ratio in [0.7, 0.8] {
+            let settings = AutoSqlCpuSettings {
+                max_ratio,
+                ..valid.clone()
+            };
+            settings.validate().unwrap();
+        }
+        for ratio in [f64::NAN, f64::INFINITY, 0.0, 0.5, 0.9, 1.0] {
+            let settings = AutoSqlCpuSettings {
+                max_ratio: ratio,
+                ..valid.clone()
+            };
+            assert!(settings.validate().is_err(), "max_ratio={ratio}");
+        }
+        for dominance_ratio in [f64::NAN, 0.0, 0.5, 1.1] {
+            let settings = AutoSqlCpuSettings {
+                dominance_ratio,
+                ..valid.clone()
+            };
+            assert!(settings.validate().is_err());
+        }
+        for settings in [
+            AutoSqlCpuSettings {
+                window: ReadableDuration::millis(0),
+                ..valid.clone()
+            },
+            AutoSqlCpuSettings {
+                min_cpu_time: ReadableDuration::secs(2),
+                ..valid.clone()
+            },
+            AutoSqlCpuSettings {
+                cooldown_windows: 0,
+                ..valid.clone()
+            },
+            AutoSqlCpuSettings {
+                max_digests: 1,
+                ..valid.clone()
+            },
+            AutoSqlCpuSettings {
+                max_tenants: 0,
+                ..valid.clone()
+            },
+            AutoSqlCpuSettings {
+                idle_ttl: ReadableDuration::secs(1),
+                ..valid.clone()
+            },
+        ] {
+            assert!(settings.validate().is_err(), "{settings:?}");
+        }
+    }
+
+    #[test]
+    fn test_auto_sql_cpu_settings_roundtrip_and_require_restart() {
+        let mut config = Config::default();
+        config.cpu_throttle.auto_sql_cpu.enabled = true;
+        config.cpu_throttle.auto_sql_cpu.max_ratio = 0.7;
+        let encoded = serde_json::to_string(&config).unwrap();
+        let decoded: Config = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, config);
+        assert_eq!(
+            config.to_cpu_throttle_config().auto_sql_cpu,
+            config.cpu_throttle.auto_sql_cpu
+        );
+        let mut updated = config.clone();
+        updated.cpu_throttle.auto_sql_cpu.enabled = false;
+        assert!(config.diff(&updated).is_empty());
     }
 
     #[test]

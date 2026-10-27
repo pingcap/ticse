@@ -1,5 +1,6 @@
 // Copyright 2025 PingCAP, Inc.
 
+mod auto_sql;
 mod collector;
 mod config;
 mod controller;
@@ -19,7 +20,7 @@ mod usage;
 mod util;
 
 pub use collector::{ResourceCollector, ThreadCollector};
-pub use config::{Config, ConfigManager};
+pub use config::{AutoSqlCpuSettings, Config, ConfigManager};
 pub use controller::ResourceController;
 pub use cpu_config::CpuThrottleConfig;
 pub use cpu_throttle::{CpuThrottleManager, CpuTokenBucket, CpuTokenHandle, ThrottleError};

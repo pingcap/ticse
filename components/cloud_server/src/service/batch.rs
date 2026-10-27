@@ -31,21 +31,24 @@ pub const MAX_QUEUE_SIZE_PER_WORKER: usize = 16;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct GetBatchKey {
     keyspace_id: u32,
+    sql_digest: Option<[u8; 32]>,
     region_id: Option<u64>,
 }
 
 impl GetBatchKey {
-    fn new(req: &GetRequest, partition_by_region: bool) -> Self {
+    fn new(req: &GetRequest, sql_digest: Option<[u8; 32]>, partition_by_region: bool) -> Self {
         let ctx = req.get_context();
         Self {
             keyspace_id: ctx.get_keyspace_id(),
+            sql_digest,
             region_id: partition_by_region.then(|| ctx.get_region_id()),
         }
     }
 
-    fn matches(self, req: &GetRequest) -> bool {
+    fn matches(self, req: &GetRequest, sql_digest: Option<[u8; 32]>) -> bool {
         let ctx = req.get_context();
         ctx.get_keyspace_id() == self.keyspace_id
+            && sql_digest == self.sql_digest
             && self
                 .region_id
                 .is_none_or(|region_id| ctx.get_region_id() == region_id)
@@ -69,8 +72,14 @@ impl PendingGetBatch {
         }
     }
 
-    fn push(&mut self, req: GetRequest, id: u64, tracker: TrackerToken) {
-        debug_assert!(self.key.matches(&req));
+    fn push(
+        &mut self,
+        req: GetRequest,
+        id: u64,
+        sql_digest: Option<[u8; 32]>,
+        tracker: TrackerToken,
+    ) {
+        debug_assert!(self.key.matches(&req, sql_digest));
         self.gets.push(req);
         self.ids.push(id);
         self.trackers.push(tracker);
@@ -105,19 +114,21 @@ impl ReqBatcher {
         req.get_context().get_priority() == CommandPri::Normal
     }
 
-    pub fn add_get_request(&mut self, req: GetRequest, id: u64) {
+    /// Adds a Get using the stable digest resolved by the read pool.
+    /// Cold digests remain distinct so later accounting cannot merge SQLs.
+    pub fn add_get_request(&mut self, req: GetRequest, id: u64, sql_digest: Option<[u8; 32]>) {
         let tracker = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo::new(
             req.get_context(),
             RequestType::KvBatchGetCommand,
             req.get_version(),
         )));
-        let key = GetBatchKey::new(&req, self.partition_by_region);
+        let key = GetBatchKey::new(&req, sql_digest, self.partition_by_region);
         let batch_size = self.batch_size;
         let batch = self
             .get_batches
             .entry(key)
             .or_insert_with(|| PendingGetBatch::new(key, batch_size));
-        batch.push(req, id, tracker);
+        batch.push(req, id, sql_digest, tracker);
         if batch.len() >= self.batch_size {
             self.ready_get_batches
                 .push(self.get_batches.remove(&key).unwrap());
@@ -156,7 +167,9 @@ fn dispatch_get_batch<E: Engine, L: LockManager, F: KvFormat>(
     begin_instant: Instant,
 ) {
     debug_assert!(
-        batch.gets.iter().all(|req| batch.key.matches(req)),
+        batch.gets.iter().all(|req| batch
+            .key
+            .matches(req, storage.sql_digest(req.get_context()))),
         "a scheduled Get batch must match its batching key"
     );
     future_batch_get_command(
@@ -372,9 +385,9 @@ mod tests {
         const KEYSPACE_B: u32 = 22;
         let mut batcher = ReqBatcher::new(2, false);
 
-        batcher.add_get_request(new_get_request(KEYSPACE_A, 1), 1);
-        batcher.add_get_request(new_get_request(KEYSPACE_B, 1), 2);
-        batcher.add_get_request(new_get_request(KEYSPACE_A, 2), 3);
+        batcher.add_get_request(new_get_request(KEYSPACE_A, 1), 1, None);
+        batcher.add_get_request(new_get_request(KEYSPACE_B, 1), 2, None);
+        batcher.add_get_request(new_get_request(KEYSPACE_A, 2), 3, None);
 
         assert_eq!(batcher.ready_get_batches.len(), 1);
         let ready_batch = &batcher.ready_get_batches[0];
@@ -390,10 +403,12 @@ mod tests {
 
         let keyspace_a = GetBatchKey {
             keyspace_id: KEYSPACE_A,
+            sql_digest: None,
             region_id: None,
         };
         let keyspace_b = GetBatchKey {
             keyspace_id: KEYSPACE_B,
+            sql_digest: None,
             region_id: None,
         };
         assert!(!batcher.get_batches.contains_key(&keyspace_a));
@@ -416,9 +431,9 @@ mod tests {
         const REGION_B: u64 = 202;
         let mut batcher = ReqBatcher::new(2, true);
 
-        batcher.add_get_request(new_get_request(KEYSPACE_ID, REGION_A), 1);
-        batcher.add_get_request(new_get_request(KEYSPACE_ID, REGION_B), 2);
-        batcher.add_get_request(new_get_request(KEYSPACE_ID, REGION_A), 3);
+        batcher.add_get_request(new_get_request(KEYSPACE_ID, REGION_A), 1, None);
+        batcher.add_get_request(new_get_request(KEYSPACE_ID, REGION_B), 2, None);
+        batcher.add_get_request(new_get_request(KEYSPACE_ID, REGION_A), 3, None);
 
         assert_eq!(batcher.ready_get_batches.len(), 1);
         let ready_batch = &batcher.ready_get_batches[0];
@@ -428,15 +443,58 @@ mod tests {
 
         let region_a = GetBatchKey {
             keyspace_id: KEYSPACE_ID,
+            sql_digest: None,
             region_id: Some(REGION_A),
         };
         let region_b = GetBatchKey {
             keyspace_id: KEYSPACE_ID,
+            sql_digest: None,
             region_id: Some(REGION_B),
         };
         assert!(!batcher.get_batches.contains_key(&region_a));
         assert_eq!(batcher.get_batches.get(&region_b).unwrap().ids, vec![2]);
 
         remove_trackers(&batcher);
+    }
+
+    #[test]
+    fn test_req_batcher_preserves_digest_identity_with_and_without_region_partitioning() {
+        const KEYSPACE_ID: u32 = 11;
+        const REGION_ID: u64 = 101;
+        let digest_a = Some([0x11; 32]);
+        let digest_b = Some([0x22; 32]);
+        for partition_by_region in [false, true] {
+            let mut batcher = ReqBatcher::new(2, partition_by_region);
+            for (id, digest) in [
+                (1, digest_a),
+                (2, digest_b),
+                (3, None),
+                (4, digest_a),
+                (5, None),
+            ] {
+                batcher.add_get_request(new_get_request(KEYSPACE_ID, REGION_ID), id, digest);
+            }
+
+            // The resolved identity is independent of whether a digest is
+            // currently hot. Only identical digests can coalesce.
+            let key = |sql_digest| GetBatchKey {
+                keyspace_id: KEYSPACE_ID,
+                sql_digest,
+                region_id: partition_by_region.then_some(REGION_ID),
+            };
+            assert_eq!(batcher.ready_get_batches.len(), 2);
+            for (digest, ids) in [(digest_a, vec![1, 4]), (None, vec![3, 5])] {
+                let ready = batcher
+                    .ready_get_batches
+                    .iter()
+                    .find(|batch| batch.key == key(digest))
+                    .unwrap();
+                assert_eq!(ready.ids, ids);
+                assert!(!ready.key.matches(&ready.gets[0], digest_b));
+            }
+            assert_eq!(batcher.get_batches.len(), 1);
+            assert_eq!(batcher.get_batches[&key(digest_b)].ids, vec![2]);
+            remove_trackers(&batcher);
+        }
     }
 }

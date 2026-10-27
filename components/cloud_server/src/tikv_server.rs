@@ -318,6 +318,13 @@ impl TikvServer {
     pub fn get_txn_ext(&self, region_id: u64) -> Option<std::sync::Arc<TxnExt>> {
         self.raft_kv.as_ref()?.get_txn_ext(region_id)
     }
+
+    /// Returns the node's CPU controller for deterministic admission tests.
+    pub fn get_cpu_throttle_manager(&mut self) -> Option<Arc<CpuThrottleManager>> {
+        self.resource_controller
+            .get_read_limiter()?
+            .get_cpu_throttle_manager()
+    }
 }
 
 impl TikvServer {
