@@ -1,8 +1,10 @@
 # Heterogeneous Full / LogOnly Stores
 
 This prototype keeps Full peers on data-capable nodes and LogOnly witness peers
-on cheaper nodes without a user data disk. A LogOnly Store can temporarily lead
-Raft for recovery, but never creates a user Shard or becomes a Full peer.
+on cheaper nodes without a user data Shard. A LogOnly Store still needs a small
+data volume for process-local metadata and bounded logs. A LogOnly Store can
+temporarily lead Raft for recovery, but never creates a user Shard or becomes a
+Full peer.
 
 ## Configuration and metadata
 
@@ -68,6 +70,13 @@ Log Store sizing must still cover complete Raft payloads, fsync, retained logs,
 control metadata and recovery bursts. This change does not provide an optimized
 minimal server runtime or production CPU/memory/RTO sizing. Existing prototype
 limits on witness topology operations and peripheral compatibility still apply.
+The isolated test profile requests a 5 GiB (`5Gi`) data PVC and keeps the Raft
+PVC separate. Kubernetes startup accepts a LogOnly data mount with at least
+4 GiB visible capacity so filesystem formatting does not reject that request.
+This is only a mount sanity floor: a PVC request, reported capacity or successful
+startup does not prove a provider-enforced quota, suitable IOPS, peak headroom or
+a billable 5 GiB disk SKU. Production sizing must use measured peak usage and the
+storage provider's actual minimum volume size.
 
 ## Validation
 
