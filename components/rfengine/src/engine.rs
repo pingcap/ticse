@@ -535,16 +535,13 @@ impl RfEngineCore {
         let round = runtime.prepare_seal_round(owner, session)?;
         let mut writer = self.writer.lock().unwrap();
         let target_epoch = writer.get_epoch_id();
-        let empty = Arc::new(Vec::new());
         for mut seal in round {
-            let (epoch_id, _, rotated) = writer.write_batch(
-                empty.clone(),
-                true,
-                seal.copies.primary.take(),
-                seal.copies.secondary.take(),
-            )?;
+            let (epoch_id, _, rotated) =
+                writer.seal_epoch(seal.copies.primary.take(), seal.copies.secondary.take())?;
             assert!(rotated);
             self.current_epoch_id.store(epoch_id, Ordering::SeqCst);
+            self.last_rotate_time
+                .store(now_unix_millis(), Ordering::SeqCst);
             self.try_send_task(ServiceTask::Rotate {
                 epoch_id: epoch_id - 1,
                 cache_wb_for_compact: true,
@@ -1225,6 +1222,9 @@ pub(crate) fn init_wal_files(
         if !wal_secondary_dir.exists() {
             create_dir_all(wal_secondary_dir)?;
         }
+        // Every future rotation reuses a durably named slot on both sync
+        // paths. Creating a secondary name on the writer thread has no dirsync.
+        open_wal_files(wal_secondary_dir, epoch_rotate_len)?;
     }
     if wal_sync_dir.is_none() {
         return Ok(());

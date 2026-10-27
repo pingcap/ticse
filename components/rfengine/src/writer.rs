@@ -502,6 +502,24 @@ impl WalWriter {
         Ok(result)
     }
 
+    /// Seals an epoch with only the next file header/EOF. A decoded empty
+    /// batch is an iterator terminator and must never precede future records.
+    fn seal_epoch(&mut self, mut io: Option<IoStage>) -> Result<(u32, u64, bool)> {
+        assert!(self.writer_type != WriterType::Async);
+        while !self.safe_to_rotate() {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        if let Some(stage) = &mut io {
+            stage.begin();
+        }
+        self.rotate()?;
+        self.file().sync_all()?;
+        if let Some(stage) = io {
+            stage.complete();
+        }
+        Ok((self.epoch_id, self.file_off, true))
+    }
+
     fn find_largest_region(&self, wb: &[PeerBatch]) -> u64 {
         wb.iter()
             .max_by_key(|batch| batch.encoded_len())
@@ -622,7 +640,23 @@ impl WalWriterExt {
                 writer.write_batch(wb.as_slice(), request_rotate, primary_io)
             }
             WalWriterExt::DoubleWriter(double_writer) => {
-                double_writer.write_batch(wb, request_rotate, primary_io, secondary_io)
+                double_writer.write_batch(wb, request_rotate, primary_io, secondary_io, false)
+            }
+        }
+    }
+
+    pub(crate) fn seal_epoch(
+        &mut self,
+        primary: Option<IoStage>,
+        secondary: Option<IoStage>,
+    ) -> Result<(u32, u64, bool)> {
+        match self {
+            Self::SingleWriter(writer) => {
+                assert!(secondary.is_none());
+                writer.seal_epoch(primary)
+            }
+            Self::DoubleWriter(writer) => {
+                writer.write_batch(Arc::new(Vec::new()), true, primary, secondary, true)
             }
         }
     }
@@ -791,6 +825,7 @@ impl DoubleWriter {
         request_rotate: bool,
         primary_io: Option<IoStage>,
         secondary_io: Option<IoStage>,
+        seal_only: bool,
     ) -> Result<(u32, u64, bool)> {
         let (tx, rx) = tikv_util::mpsc::bounded(2);
         let mut io = IntoIterator::into_iter([primary_io, secondary_io]);
@@ -803,6 +838,7 @@ impl DoubleWriter {
                     res_tx: tx.clone(),
                     request_rotate,
                     io: io.next().unwrap(),
+                    seal_only,
                 })
                 .unwrap();
         }
@@ -856,6 +892,7 @@ pub(crate) enum DoubleWriterMessage {
         res_tx: Sender<Result<(u32, u64, bool)>>,
         request_rotate: bool,
         io: Option<IoStage>,
+        seal_only: bool,
     },
     Sync {
         result: Sender<Result<()>>,
@@ -897,6 +934,7 @@ impl DoubleWriterWorker {
                     res_tx,
                     request_rotate,
                     io,
+                    seal_only,
                 } => {
                     if !self.healthy {
                         if let Some(io) = io {
@@ -921,7 +959,12 @@ impl DoubleWriterWorker {
                         continue;
                     }
                     self.handled_size += write_batch_size(&wb);
-                    let _ = res_tx.send(self.writer.write_batch(&wb, request_rotate, io));
+                    let result = if seal_only {
+                        self.writer.seal_epoch(io)
+                    } else {
+                        self.writer.write_batch(&wb, request_rotate, io)
+                    };
+                    let _ = res_tx.send(result);
                 }
                 DoubleWriterMessage::Sync { result } => {
                     let _ = result.send(self.writer.file().sync_all().map_err(Into::into));

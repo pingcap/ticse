@@ -2353,4 +2353,67 @@ mod tests {
             .unwrap_err();
         reopened.stop_worker(true);
     }
+    #[test]
+    fn test_header_only_seal_replays_following_normal_writes_after_restart() {
+        for double in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let primary = tempfile::tempdir().unwrap();
+            let secondary = tempfile::tempdir().unwrap();
+            let mut cfg = crate::config::Config::new(64 << 20);
+            if double {
+                cfg.wal_sync_dir = primary.path().to_str().unwrap().to_owned();
+                cfg.wal_secondary_dir = secondary.path().to_str().unwrap().to_owned();
+            }
+            {
+                let engine = crate::RfEngine::open_with_io_budget(
+                    dir.path(),
+                    &cfg,
+                    None,
+                    None,
+                    crate::IoAdmissionConfig {
+                        minimum_free: 0,
+                        admission_headroom: 0,
+                    },
+                )
+                .unwrap();
+                if double {
+                    for slot in 0..cfg.epoch_rotate_len {
+                        assert!(secondary.path().join(format!("{}.wal", slot)).exists());
+                    }
+                }
+                let session = engine.register_owner_io(Uuid::new_v4(), 7).unwrap();
+                let mut owner = engine
+                    .reserve_owner_io(limits(), OwnerIoUsage::default())
+                    .unwrap();
+                let mut owned = state_batch();
+                owner
+                    .fund_write(&mut owned, session.begin_write().unwrap())
+                    .unwrap();
+                engine.write(owned).unwrap();
+                futures::executor::block_on(engine.seal_owner_io(&mut owner, &session).unwrap())
+                    .unwrap()
+                    .unwrap();
+                let mut after = WriteBatch::new();
+                after.set_state(9, 9, 0, b"after-seal", b"must-survive");
+                engine.write(after).unwrap();
+                engine.stop_worker(true);
+            }
+            let reopened = crate::RfEngine::open_with_io_budget(
+                dir.path(),
+                &cfg,
+                None,
+                None,
+                crate::IoAdmissionConfig {
+                    minimum_free: 0,
+                    admission_headroom: 0,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                reopened.get_state(9, b"after-seal").unwrap().as_ref(),
+                b"must-survive"
+            );
+            reopened.stop_worker(true);
+        }
+    }
 }
