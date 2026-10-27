@@ -651,8 +651,13 @@ Invariant:
 - Drain-owner IO uses an engine-issued session and monotonic write revision.
   WriteBatch merging preserves its tokens. A later write invalidates an older
   barrier; old engine incarnations cannot release a restarted owner. Proof
-  generation remains closed until every local writer and maintenance stage
-  supplies completion/reclamation evidence. The Store must durably clear its
+  generation captures the existing WAL epoch and every later actual persisted
+  epoch, rather than trusting a caller's shortened log index after overwrite.
+  Durable MANIFEST publication also publishes peer-scoped physical deletion
+  debt; an unrelated peer's failed unlink does not freeze this owner. Retained
+  live control tails become actual occupied baseline bytes, never a reclaimed
+  credit. Lifecycle readiness alone still cannot release ownership: capacity
+  rollover and complete clear-copy durability are required. The Store must durably clear its
   owner marker with reserved control IO before releasing the original bundle.
 
 ## Service worker: concurrency and task flow

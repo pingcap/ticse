@@ -167,7 +167,7 @@ pub struct RfEngineCore {
     pub(crate) service_worker_handle: Mutex<Option<JoinHandle<()>>>,
 
     /// Engine-owned identity for Store drain IO and reclamation callbacks.
-    pub(crate) owner_io: OwnerIoRegistry,
+    pub(crate) owner_io: Arc<OwnerIoRegistry>,
     pub(crate) io_runtime: Option<Arc<IoRuntime>>,
     pub(crate) recovery_io: std::collections::HashMap<u32, BatchIoStages>,
 
@@ -368,7 +368,7 @@ impl RfEngineCore {
             task_sender: service_tx,
             service_worker_handle: Mutex::new(None),
             engine_id,
-            owner_io: OwnerIoRegistry::new(),
+            owner_io: Arc::new(OwnerIoRegistry::new()),
             io_runtime,
             recovery_io,
             lightweight: Arc::new(AtomicBool::new(cfg.lightweight_backup)),
@@ -388,6 +388,8 @@ impl RfEngineCore {
         if let Some(runtime) = &en.io_runtime {
             runtime.bind_owner_generation(en.owner_io.generation())?;
         }
+        manifest.owner_io = Some(en.owner_io.clone());
+        manifest.publish_reclamation_facts();
         let async_epoch_offset = en.load(&manifest)?;
         if cfg.disable_compaction {
             return Ok(en);
@@ -567,12 +569,17 @@ impl RfEngineCore {
     /// Registers the durable Store drain owner in this engine incarnation.
     /// Re-registration of the same owner returns its existing IO generation.
     pub fn register_owner_io(&self, owner_id: uuid::Uuid, peer_id: u64) -> Result<OwnerIoSession> {
-        self.owner_io.register(owner_id, peer_id)
+        let writer = self.writer.lock().unwrap();
+        self.owner_io
+            .register_at(owner_id, peer_id, writer.get_epoch_id())
     }
 
     /// Asks the backend to certify the complete owner IO generation. Until all
     /// local writers participate in the certificate this remains fail closed.
     pub fn try_reclamation_proof(&self, barrier: &ReclamationBarrier) -> Option<ReclamationProof> {
+        if !self.owner_io.backing_retired(barrier) {
+            return None;
+        }
         self.owner_io.try_proof(barrier)
     }
 
@@ -638,6 +645,7 @@ impl RfEngineCore {
             io.primary.take(),
             io.secondary.take(),
         )?;
+        io.observe_epoch(epoch_id);
         if rotated {
             self.last_rotate_time
                 .store(now_unix_millis(), Ordering::SeqCst);

@@ -377,6 +377,7 @@ impl CompactWorker {
                     target_epoch,
                     callback,
                 } => {
+                    self.manifest.refresh_reclamation_facts();
                     let result = if self.manifest.epoch_id >= target_epoch {
                         Ok(())
                     } else {

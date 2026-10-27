@@ -985,6 +985,7 @@ impl IoRuntime {
         }
         wb.io_funding.push(prepared.0);
         if let Some(token) = token {
+            token.observe_ready(wb);
             wb.attach_owner_io(token);
         }
         Ok(owner.usage)
@@ -1601,6 +1602,9 @@ mod tests {
             .reserve_owner_io(original, OwnerIoUsage::default())
             .unwrap();
         let mut first = state_batch();
+        let mut live_control = crate::test_util::make_log_data(10, 128);
+        live_control.set_context(vec![0x20].into());
+        first.append_raft_log(7, 7, 0, &live_control);
         owner
             .fund_write(&mut first, session.begin_write().unwrap())
             .unwrap();
@@ -1616,7 +1620,22 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst)
                 >= target
         );
-        assert!(session.capture_barrier().is_some());
+        let retired = session.capture_barrier().unwrap();
+        assert!(engine.owner_io.backing_retired(&retired));
+        assert!(
+            !engine
+                .peers
+                .peer_rlog_files
+                .load()
+                .get(&7)
+                .unwrap()
+                .is_empty(),
+            "a persisted live control tail remains baseline occupancy, not reclaimed bytes"
+        );
+        assert!(
+            engine.try_reclamation_proof(&retired).is_none(),
+            "clear/rollover is not wired yet"
+        );
         // A new control-only Ready dirties the new epoch, yet its original
         // quota includes another seal without any unrelated business write.
         let mut control = state_batch();

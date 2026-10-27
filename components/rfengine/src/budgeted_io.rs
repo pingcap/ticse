@@ -74,6 +74,15 @@ impl BatchIoStages {
         Self::with_paths(funding, owners, true, secondary, asynchronous, true)
     }
 
+    pub(crate) fn observe_epoch(&self, epoch: u32) {
+        if let Some(compaction) = &self.compaction {
+            let state = compaction.completion.state.lock().unwrap();
+            for owner in &state.owners {
+                owner.observe_epoch(epoch);
+            }
+        }
+    }
+
     pub(crate) fn sealing(funding: PreparedIo, secondary: bool, asynchronous: bool) -> Self {
         Self::with_paths(vec![funding], vec![], true, secondary, asynchronous, false)
     }

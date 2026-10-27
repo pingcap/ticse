@@ -26,6 +26,7 @@ use crate::{
     io_metadata::MetadataProjection,
     metrics::RFENGINE_RLOG_GC_SIZE,
     raft_log_file_name,
+    reclamation::OwnerIoRegistry,
     utils::{filesystem_allocation_unit, parse_raft_log_file_name},
     writer::EPOCH_SNAPSHOT_LEN,
 };
@@ -48,6 +49,7 @@ pub(crate) struct Manifest {
     orphan_scan_needed: bool,
     pub(crate) maintenance_window: Option<Arc<MaintenanceWindow>>,
     pub(crate) io_runtime: Option<Arc<IoRuntime>>,
+    pub(crate) owner_io: Option<Arc<OwnerIoRegistry>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -143,6 +145,7 @@ impl Manifest {
             orphan_scan_needed: true,
             maintenance_window: None,
             io_runtime: None,
+            owner_io: None,
         };
         manifest.init()?;
         Ok(manifest)
@@ -261,7 +264,25 @@ impl Manifest {
                 ),
             }
         }
+        self.publish_reclamation_facts();
         Ok(())
+    }
+
+    /// Retry retired paths even when no new business arrives. A pending unlink
+    /// remains scoped to its affected peers and never becomes a reclaimed byte.
+    pub(crate) fn refresh_reclamation_facts(&mut self) {
+        self.retry_pending_deletions();
+        self.publish_reclamation_facts();
+    }
+
+    pub(crate) fn publish_reclamation_facts(&self) {
+        if let Some(owner_io) = &self.owner_io {
+            owner_io.observe_manifest(
+                self.epoch_id,
+                !self.orphan_scan_needed,
+                self.pending_deletions.keys().map(|path| path.0).collect(),
+            );
+        }
     }
 
     fn persist_change_set(&mut self, cs: rfenginepb::ChangeSet) -> io::Result<()> {
@@ -802,6 +823,10 @@ mod tests {
     fn test_failed_rlog_unlink_retries_after_metadata_pruning() {
         let dir = tempfile::tempdir().unwrap();
         let mut manifest = Manifest::open(dir.path(), Arc::new(AtomicU64::new(1))).unwrap();
+        let registry = Arc::new(OwnerIoRegistry::new());
+        let owner = registry.register_at(uuid::Uuid::new_v4(), 7, 1).unwrap();
+        let barrier = owner.capture_barrier().unwrap();
+        manifest.owner_io = Some(registry.clone());
         let id = (7, 1, 10);
         let path = raft_log_file_name(dir.path(), id.0, id.1, id.2);
         // A directory at the exact path deterministically makes unlink fail,
@@ -818,11 +843,16 @@ mod tests {
         assert!(manifest.peers[&id.0].files.is_empty());
         assert!(manifest.pending_deletions.contains_key(&id));
         assert!(path.exists());
+        assert!(
+            !registry.backing_retired(&barrier),
+            "metadata pruning is not a physical retirement proof"
+        );
         fs::remove_dir(&path).unwrap();
         fs::write(&path, b"obsolete").unwrap();
-        manifest.truncate_files(&[]);
+        manifest.refresh_reclamation_facts();
         assert!(manifest.pending_deletions.is_empty());
         assert!(!path.exists());
+        assert!(registry.backing_retired(&barrier));
     }
 
     #[test]
