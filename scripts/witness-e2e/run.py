@@ -280,7 +280,7 @@ class Experiment:
 
     def remote(self, script, value):
         return self.kubectl(["exec", "-i", self.state["client_pod"], "-c", "benchtoolset", "--",
-                             "python3", "-c", script], input_data=json.dumps(value))
+                             "python3.8", "-c", script], input_data=json.dumps(value))
 
     def http(self, url, method="GET", body=None, timeout=10, json_response=True):
         text = self.remote(HTTP_SCRIPT, {"url": url, "method": method,

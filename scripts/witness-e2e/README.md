@@ -100,7 +100,7 @@ Do not use that earlier TiDB image as final compatibility evidence. All componen
 images may retain an original `tag@sha256:digest` reference without dropping its
 digest. Client/MinIO dependencies and the four zero-replica monitors are also
 pinned by digest.
-The controller needs Python 3.11+; the client image needs Python 3 and PyMySQL; component images need `sh` and
+The controller needs Python 3.11+; the client runs Python 3.8 with its installed PyMySQL package; component images need `sh` and
 `pidof`. The generated run identity freezes these image references. Discovery
 requires matching TiKV/PD binary commit hashes and records runtime image digests.
 
