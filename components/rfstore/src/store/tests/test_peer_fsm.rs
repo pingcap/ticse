@@ -2013,17 +2013,21 @@ fn test_recovery_heartbeat_distinguishes_unknown_current_and_historical_sizes() 
     let unknown = heartbeat(&mut full, &full_context);
     assert_eq!(
         unknown.recovery_status.get_size_source(),
-        kvproto::pdpb::RegionSizeSource::SIZE_UNKNOWN
+        kvproto::pdpb::RegionSizeSource::SizeUnknown
     );
     assert!(unknown.recovery_status.get_data_service_ready());
     assert_eq!(unknown.approximate_size, 0);
 
     // The first real Shard sample makes even an empty Region explicitly known.
-    PeerMsgHandler::new(&mut full, &mut full_context).on_split_region_check_tick();
+    full_context.cfg.split_region_check_tick_interval = ReadableDuration::millis(1);
+    full.ticker
+        .update_peer_ticker(&full_context.cfg, full.region_id());
+    full.ticker.schedule(PEER_TICK_SPLIT_CHECK);
+    tick_peer(&mut full, &mut full_context);
     let current = heartbeat(&mut full, &full_context);
     assert_eq!(
         current.recovery_status.get_size_source(),
-        kvproto::pdpb::RegionSizeSource::SIZE_CURRENT
+        kvproto::pdpb::RegionSizeSource::SizeCurrent
     );
     assert!(current.approximate_size > 0);
     full.peer.peer_stat.approximate_size = 123;
@@ -2049,11 +2053,11 @@ fn test_recovery_heartbeat_distinguishes_unknown_current_and_historical_sizes() 
     let unknown = heartbeat(&mut witness, &witness_context);
     assert_eq!(
         unknown.recovery_status.get_state(),
-        kvproto::pdpb::RegionRecoveryState::RECOVERING_LEADER
+        kvproto::pdpb::RegionRecoveryState::RecoveringLeader
     );
     assert_eq!(
         unknown.recovery_status.get_size_source(),
-        kvproto::pdpb::RegionSizeSource::SIZE_UNKNOWN
+        kvproto::pdpb::RegionSizeSource::SizeUnknown
     );
     assert!(!unknown.recovery_status.get_data_service_ready());
 
@@ -2090,7 +2094,7 @@ fn test_recovery_heartbeat_distinguishes_unknown_current_and_historical_sizes() 
     let historical = heartbeat(&mut witness, &witness_context);
     assert_eq!(
         historical.recovery_status.get_size_source(),
-        kvproto::pdpb::RegionSizeSource::SIZE_HISTORICAL
+        kvproto::pdpb::RegionSizeSource::SizeHistorical
     );
     assert!(!historical.recovery_status.get_data_service_ready());
     assert_eq!(historical.approximate_size, 123);
@@ -2129,7 +2133,7 @@ fn test_recovery_heartbeat_distinguishes_unknown_current_and_historical_sizes() 
     let changed = heartbeat(&mut witness, &witness_context);
     assert_eq!(
         changed.recovery_status.get_size_source(),
-        kvproto::pdpb::RegionSizeSource::SIZE_UNKNOWN
+        kvproto::pdpb::RegionSizeSource::SizeUnknown
     );
     assert_eq!(changed.recovery_status.get_target_peer_id(), 0);
     assert!(changed.recovery_status.get_session_id().is_empty());

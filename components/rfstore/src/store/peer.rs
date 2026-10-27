@@ -2354,7 +2354,7 @@ impl Peer {
             .engines
             .kv
             .get_shard_with_ver(
-                self.region_id(),
+                self.region_id,
                 self.region().get_region_epoch().get_version(),
             )
             .is_ok();
@@ -2424,9 +2424,9 @@ impl Peer {
         let mut status = pdpb::RegionRecoveryStatus::default();
         let size = if self.is_witness() {
             status.set_state(if self.is_leader() {
-                pdpb::RegionRecoveryState::RECOVERING_LEADER
+                pdpb::RegionRecoveryState::RecoveringLeader
             } else {
-                pdpb::RegionRecoveryState::NORMAL
+                pdpb::RegionRecoveryState::Normal
             });
             status.set_data_service_ready(false);
             if let Some(recovery) = self.witness_recovery.as_ref().filter(|recovery| {
@@ -2441,13 +2441,13 @@ impl Peer {
                 .as_ref()
                 .and_then(|meta| RegionSize::historical(self.region(), meta));
             status.set_size_source(if historical.is_some() {
-                pdpb::RegionSizeSource::SIZE_HISTORICAL
+                pdpb::RegionSizeSource::SizeHistorical
             } else {
-                pdpb::RegionSizeSource::SIZE_UNKNOWN
+                pdpb::RegionSizeSource::SizeUnknown
             });
             historical
         } else {
-            status.set_state(pdpb::RegionRecoveryState::NORMAL);
+            status.set_state(pdpb::RegionRecoveryState::Normal);
             status.set_data_service_ready(
                 self.is_data_leader()
                     && self.is_initialized()
@@ -2465,9 +2465,9 @@ impl Peer {
                 None
             };
             status.set_size_source(if current.is_some() {
-                pdpb::RegionSizeSource::SIZE_CURRENT
+                pdpb::RegionSizeSource::SizeCurrent
             } else {
-                pdpb::RegionSizeSource::SIZE_UNKNOWN
+                pdpb::RegionSizeSource::SizeUnknown
             });
             current
         };
