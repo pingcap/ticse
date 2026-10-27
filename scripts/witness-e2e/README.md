@@ -8,7 +8,9 @@ by adding these scripts.
 The bounded profile requests 6.5 application CPUs, leaving approximately 0.5 CPU
 for test-infra helpers. RMS creates one TidbMonitor per TidbCluster even when
 monitoring is omitted, so this profile explicitly sets both monitors to zero
-replicas and disables their persistence. Three Full Stores use 1 CPU / 4 GiB each; two Log Stores
+replicas, disables their persistence and sets all four monitor containers' CPU
+and memory requests/limits to zero. TCMS otherwise estimates its default monitor
+resources even though no monitor Pod should run. Three Full Stores use 1 CPU / 4 GiB each; two Log Stores
 use 0.5 CPU / 2 GiB each. It is a functional deployment check, not a hardware or
 performance SLO acceptance test. Full replicas use separate fast-disk data PVCs
 and local-path Raft PVCs. Log Stores do not consume fast disks. Do not increase
@@ -177,6 +179,8 @@ python3 scripts/witness-e2e/run.py adopt --directory "$RUN_DIR"
 `create` rejects an existing allocation journal; it never silently submits a
 second testbed. A known assignment is journaled before waiting for readiness,
 so a failed deployment can be reclaimed even without a kubeconfig/owner marker.
+The manifest disables automatic creation retries, so a failed attempt cannot
+allocate an additional testbed outside this journal.
 
 Save the resulting namespace, exact kubeconfig, owner ConfigMap UID, both
 source SHAs, image digests and run ID. Every operation verifies the RMS pool,
