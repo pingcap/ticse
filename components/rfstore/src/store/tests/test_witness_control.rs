@@ -333,12 +333,37 @@ fn test_witness_wire_envelope_is_checked_before_peer_creation_or_restart() {
     let (engines, _directory) = crate::store::tests::new_test_engines();
     let original = load_last_peer_state(&engines.raft, 1).unwrap();
     let mut config = Config::default();
-    config.raft_max_size_per_msg = tikv_util::config::ReadableSize::mb(512);
-    config.raft_entry_max_size = tikv_util::config::ReadableSize::mb(512);
+    config.raft_max_size_per_msg = tikv_util::config::ReadableSize::mb(160);
+    config.raft_worker_max_batch_size = tikv_util::config::ReadableSize::mb(1);
     // Generic 3F settings do not invalidate an unused W policy. Introducing W
     // requires its supported envelope before PeerStorage or a user shard mutates.
     config.validate_witness_pressure().unwrap();
     assert!(config.validate_witness_wire_limits().is_err());
+    config
+        .validate(
+            tikv_util::config::ReadableSize::mb(96),
+            Some(960_000),
+            false,
+            tikv_util::config::ReadableSize::mb(96),
+        )
+        .unwrap();
+    for mode in [StoreCapability::Full, StoreCapability::LogOnly] {
+        config.store_capability = mode;
+        let error = config
+            .validate(
+                tikv_util::config::ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                tikv_util::config::ReadableSize::mb(96),
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("requires message/entry"),
+            "{}",
+            error
+        );
+    }
+    config.store_capability = StoreCapability::Legacy;
     let region = original.get_region().clone();
     let full = PeerFsm::create(
         1,

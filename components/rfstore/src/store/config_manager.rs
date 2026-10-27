@@ -137,7 +137,7 @@ impl ConfigManager for RfstoreConfigManager {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, error).into());
         }
 
-        if self.config.value().store_capability == crate::store::StoreCapability::LogOnly {
+        if self.config.value().store_capability != crate::store::StoreCapability::Legacy {
             let mut candidate = self.config.value().clone();
             candidate.update(change.clone())?;
             candidate.validate_witness_wire_limits()?;
@@ -594,5 +594,43 @@ mod tests {
         assert_eq!(limiter.configured_concurrency(), 1);
 
         apply_pool.shutdown();
+    }
+
+    #[test]
+    fn test_explicit_profiles_reject_large_online_wire_sizes_before_publish() {
+        for mode in [
+            crate::store::StoreCapability::Legacy,
+            crate::store::StoreCapability::Full,
+            crate::store::StoreCapability::LogOnly,
+        ] {
+            let (mut manager, _limiter, pool) = build_manager(1);
+            manager.config.update(|config| {
+                config.store_capability = mode;
+                config.raft_worker_max_batch_size = ReadableSize::mb(1);
+            });
+            let before = manager.get_config();
+            let mut proposed = before.clone();
+            proposed.raft_max_size_per_msg = ReadableSize::mb(160);
+            let update = before.diff(&proposed);
+            if mode == crate::store::StoreCapability::Legacy {
+                manager.dispatch(update).unwrap();
+                assert_eq!(
+                    manager.get_config().raft_max_size_per_msg,
+                    ReadableSize::mb(160)
+                );
+            } else {
+                let error = manager.dispatch(update).unwrap_err();
+                assert!(
+                    error.to_string().contains("requires message/entry"),
+                    "{}",
+                    error
+                );
+                assert_eq!(
+                    manager.get_config().raft_max_size_per_msg,
+                    before.raft_max_size_per_msg
+                );
+            }
+            pool.shutdown();
+        }
     }
 }

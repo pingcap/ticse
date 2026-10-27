@@ -1066,7 +1066,7 @@ impl Config {
             || self.witness_uncommitted_size_limit.0 < self.raft_entry_max_size.0
         {
             return Err(box_err!(
-                "region with witness requires message/entry <=256MiB and entry <= configured business limit"
+                "region with witness requires message/entry <=128MiB and entry <= configured business limit"
             ));
         }
         let Some(minimum) = self
@@ -1256,7 +1256,7 @@ impl Config {
             ));
         }
         self.validate_witness_pressure()?;
-        if self.store_capability == super::StoreCapability::LogOnly {
+        if self.store_capability != super::StoreCapability::Legacy {
             self.validate_witness_wire_limits()?;
         }
         self.validate_cold_region()?;
