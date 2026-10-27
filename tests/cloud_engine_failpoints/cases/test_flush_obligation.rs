@@ -12,6 +12,7 @@ use test_raftstore::{new_request, sleep_ms};
 use test_rfstore::{
     Cluster, NodeCluster, Simulator, must_get_equal, must_get_none, new_node_cluster,
 };
+use tikv_util::HandyRwLock;
 
 use super::{FailpointGuard, cfg_notify_once};
 
