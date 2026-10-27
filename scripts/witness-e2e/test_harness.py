@@ -497,6 +497,13 @@ class PdImageSourceTests(unittest.TestCase):
         self.assertNotIn('HARBOR_TOKEN',build)
         self.assertNotIn('GH_TOKEN',build)
         self.assertIn('--password-stdin',workflow)
+        runtime=workflow.split('- name: Verify final image exact binary revision',1)[1].split('- name: Publish',1)[0]
+        self.assertIn('--pull=never --network none --platform linux/amd64',runtime)
+        self.assertIn('"$PD_IMAGE" --version',runtime)
+        self.assertIn('test "$actual_sha" = "$PD_SHA"',runtime)
+        self.assertIn('--entrypoint sha256sum "$PD_IMAGE" /pd-server',runtime)
+        self.assertNotIn('HARBOR_TOKEN',runtime)
+        self.assertNotIn('GH_TOKEN',runtime)
         self.assertIn('check_companion_image_absent.py',workflow)
         self.assertIn('group: witness-pd-image-publication',workflow)
         dockerfile=(SOURCE/'Dockerfile.pd').read_text()
