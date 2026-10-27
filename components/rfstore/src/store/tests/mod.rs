@@ -139,7 +139,10 @@ impl Transport for MockTransport {
 }
 
 // Initializes a `PeerFsm` instance for testing purposes.
-fn new_test_peer_fsm(engines: Engines, region: &metapb::Region) -> Result<PeerFsm, crate::Error> {
+pub(crate) fn new_test_peer_fsm(
+    engines: Engines,
+    region: &metapb::Region,
+) -> Result<PeerFsm, crate::Error> {
     let read_worker = tikv_util::worker::Worker::new("test-read-worker");
     let read_scheduler = read_worker.start(
         "test-read-worker",
@@ -155,7 +158,7 @@ fn new_test_peer_fsm(engines: Engines, region: &metapb::Region) -> Result<PeerFs
 }
 
 // Builds a `RaftContext` for testing.
-fn new_test_raft_ctx(
+pub(crate) fn new_test_raft_ctx(
     engines: Engines,
     pd_scheduler: Option<tikv_util::worker::Scheduler<PdTask>>,
 ) -> RaftContext {
@@ -212,7 +215,6 @@ fn new_test_raft_ctx(
     }
 
     let trans = MockTransport::new();
-    let trans_idle = MockTransport::new();
     let schema_worker = LazyWorker::new("test-schema-worker");
 
     let global_ctx: GlobalContext = GlobalContext {
@@ -224,7 +226,6 @@ fn new_test_raft_ctx(
         cold_store_liveness: Arc::default(),
         store_capabilities: Arc::default(),
         trans: Box::new(trans),
-        trans_idle: Box::new(trans_idle),
         pd_scheduler,
         gc_scheduler: gc_worker.scheduler(),
         schema_scheduler: schema_worker.scheduler(),
@@ -243,5 +244,5 @@ fn new_test_raft_ctx(
             completed_apply_peers_count: Some(0),
         })),
     };
-    RaftContext::new(global_ctx, WorkerType::Main)
+    RaftContext::new(global_ctx)
 }

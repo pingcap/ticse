@@ -173,14 +173,13 @@ TIKV_COMPOSE_IMAGE_CONTEXT ?= $(BIN_PATH)/compose-tikv-image
 # https://internals.rust-lang.org/t/evaluating-pipelined-rustc-compilation/10199/68
 export CARGO_BUILD_PIPELINING=true
 
-# Compiler gave us the following error message when using a specific version of gcc on
-# aarch64 architecture and TIKV_FRAME_POINTER=1:
-#     .../atomic.rs: undefined reference to __aarch64_xxx
-# This is a temporary workaround.
+# All supported aarch64 Linux CPUs have LSE atomics. Use them directly to avoid
+# LL/SC retry loops when shared reference counts are contended. Keep outline
+# atomics disabled to avoid __aarch64_* linker errors with older GCC versions.
 # See: https://github.com/rust-lang/rust/issues/93166
 #      https://bugzilla.redhat.com/show_bug.cgi?id=1830472
 ifeq ($(TIKV_BUILD_RUSTC_TARGET),aarch64-unknown-linux-gnu)
-export RUSTFLAGS := $(RUSTFLAGS) -Ctarget-feature=-outline-atomics
+export RUSTFLAGS := $(RUSTFLAGS) -Ctarget-feature=+lse,-outline-atomics
 endif
 
 # Almost all the rules in this Makefile are PHONY
@@ -608,6 +607,7 @@ test-cloud-engine-integration: pre-test
 	cargo nextest run -P ci -p tests \
 		--test cloud_engine \
 		--test cloud_engine_failpoints \
+		--test resource_metering_kvengine \
 		--test-threads=4
 
 coverage-report: pre-coverage-report test-with-coverage post-coverage-report
@@ -629,7 +629,7 @@ collect-unit-coverage-data:
 
 collect-integration-coverage-data:
 	cargo llvm-cov nextest -P coverage -p tests \
-		--test cloud_engine --test cloud_engine_failpoints \
+		--test cloud_engine --test cloud_engine_failpoints --test resource_metering_kvengine \
 		--test-threads=4 \
 		--no-report
 
@@ -644,4 +644,8 @@ post-coverage-report:
 	cargo llvm-cov report --html --output-dir $(COVERAGE_OUTPUT_DIR)/
 	cargo llvm-cov report --lcov --output-path $(COVERAGE_OUTPUT_DIR)/lcov.info
 test-cloud-engine-integration-with-nextest:
-	cargo nextest run -P ci -p tests --test cloud_engine --test cloud_engine_failpoints -j 2
+	cargo nextest run -P ci -p tests \
+		--test cloud_engine \
+		--test cloud_engine_failpoints \
+		--test resource_metering_kvengine \
+		-j 2

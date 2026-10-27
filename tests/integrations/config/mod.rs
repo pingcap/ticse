@@ -21,8 +21,8 @@ use tikv::{
         lock_manager::Config as PessimisticTxnConfig,
     },
     storage::config::{
-        BlockCacheConfig, Config as StorageConfig, FlowControlConfig, IoRateLimitConfig,
-        MaxTsConfig,
+        BlockCacheConfig, Config as StorageConfig, FlowControlConfig, IoCapacityConfig,
+        IoRateLimitConfig, MaxTsConfig,
     },
 };
 use tikv_util::config::{AbsoluteOrPercentSize, LogFormat, ReadableDuration, ReadableSize};
@@ -116,6 +116,7 @@ fn test_serde_custom_tikv_config() {
         heavy_load_threshold: 25,
         heavy_load_wait_duration: Some(ReadableDuration::millis(2)),
         enable_request_batch: false,
+        enable_txn_protocol_admission: true,
         enable_index_lookup_pushdown: false,
         background_thread_count: 999,
         end_point_slow_log_threshold: ReadableDuration::secs(1),
@@ -264,7 +265,6 @@ fn test_serde_custom_tikv_config() {
         unreachable_backoff: ReadableDuration::secs(111),
         check_peers_availability_interval: ReadableDuration::secs(30),
         ia_kv_size_discount: 0.0,
-        idle_worker_tick_slow: true,
         enable_kv_engine_meta_diff: true,
         kv_engine_meta_diff_rewrite_percent: 20,
         raft_worker_max_batch_size: ReadableSize::mb(1),
@@ -668,6 +668,7 @@ fn test_serde_custom_tikv_config() {
         range_scan_max_time_slice_us: 3000,
         batch_get_fairness_checkpoint_keys: 32,
         cloud_store_fair_cpu_checkpoint_entries: 512,
+        read_through_lock_cache_size: ReadableSize::mb(1),
         scheduler_concurrency: 123,
         scheduler_worker_pool_size: 1,
         scheduler_low_priority_worker_pool_size: None,
@@ -712,6 +713,7 @@ fn test_serde_custom_tikv_config() {
             high_pri_pool_ratio: 0.8,
             memory_allocator: Some(String::from("nodump")),
         },
+        io_capacity: IoCapacityConfig { enabled: false },
         io_rate_limit: IoRateLimitConfig {
             max_bytes_per_sec: ReadableSize::mb(1000),
             mode: IoRateLimitMode::AllIo,
@@ -730,6 +732,7 @@ fn test_serde_custom_tikv_config() {
         },
         background_error_recovery_window: ReadableDuration::hours(1),
         low_space_threshold: AbsoluteOrPercentSize::Percent(10.),
+        low_space_threshold_max: ReadableSize::gb(400),
         txn_status_cache_capacity: 1000,
         max_ts: MaxTsConfig {
             max_drift: ReadableDuration::secs(333),

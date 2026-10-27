@@ -41,6 +41,7 @@ mod major_compaction;
 mod merge;
 mod merged_engine;
 mod native_backup;
+mod remote_compaction_service;
 mod replica_read;
 mod rfengine;
 mod rfengine_online_config;

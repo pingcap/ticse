@@ -777,12 +777,9 @@ This transport is implemented by `RaftClient` and `ServerTransport`.
 It forwards `send`, `need_flush`, and `flush` to `RaftClient`.
 rfstore owns a boxed Transport and calls these methods.
 
-Two transports are created.
-- `trans` for normal traffic.
-- `trans_idle` for idle or lower priority traffic.
-
-The separation helps rfstore differentiate workloads.
-It also provides independent RaftClient instances for scheduling.
+One transport is shared by the main, auxiliary, and IO workers through
+cloned `ServerTransport` handles. All peers use the same `RaftClient` batching
+and connection management, including Cold heartbeat traffic.
 
 ### Address resolver
 `PdStoreAddrResolver` resolves store ids to addresses using PD.
@@ -1285,6 +1282,28 @@ Design note.
 ## Observability and metrics
 Observability is built into each layer.
 cloud_server emits metrics and logs for critical paths.
+
+### Cloud volume capacity observation
+
+The default-on, restart-only observer maps DATA/Raft paths to devices, queries the
+selected cloud provider, and publishes capacity and specification-change facts.
+It has no limiter dependency; instance budgets and cross-volume coordination
+remain outside its scope. See [the observer](src/io_capacity.rs) and
+[provider contracts](../cloud/src/io_capacity.rs).
+Cloud workers reuse this observer for their local `data_dir`, without Raft paths.
+
+- Match volumes through unique stable serials/IDs. Missing or ambiguous mappings
+  prevent snapshot replacement; kernel device names are not authoritative.
+- Normalize kernel-declared partitions to their parent disk before reading serials
+  and merging roles. Keep the original filesystem `st_dev`; do not traverse stacked devices.
+- Modification-query failure preserves newly fetched capacity, clears old
+  transition facts, and publishes modification state as `unknown`. The round
+  stays partial; the last-success timestamp advances only for a complete round.
+- Keep provider semantics: AWS reports original/target capacity; Aliyun reports
+  processing state only. Unknown dimensions stay absent and burst stays separate
+  from sustained capacity.
+- Query stages have bounded timeouts. The observer owns outcome metrics and
+  refresh/backoff scheduling; detailed errors stay in logs.
 
 Key metric groups.
 - Shared `tikv_server_is_busy_total{type}` counts busy responses constructed for clients

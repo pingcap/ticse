@@ -128,6 +128,123 @@ fn check_chunk_datum_count(chunks: &[Chunk], datum_limit: usize) {
 }
 
 #[rstest]
+#[case::off_without_ia(false, false)]
+#[case::on_without_ia(true, false)]
+#[case::off_with_ia(false, true)]
+#[case::on_with_ia(true, true)]
+fn test_http_worker_fairness_request_routes(#[case] fairness: bool, #[case] ia: bool) {
+    let product = ProductTable::new();
+    let mut options = TikvWorkerOptions {
+        threads_cnt: 1,
+        ..Default::default()
+    };
+    options.coprocessor_fairness.enabled = fairness;
+    options.ia_segment_size = IA_SEGMENT_SIZE;
+    if !ia {
+        options.disable_ia();
+    }
+    let mut test = DagTest::with_worker_options(&product, options);
+    test.insert_rows(1000);
+    test.perform_major_compaction();
+    let start_ts = test.get_ts();
+    let ranges = vec![test.get_key_range(10, 20)];
+    let region_id = test
+        .fetch_snapshot(start_ts.into_inner(), ranges.clone())
+        .ctx
+        .region_id;
+    if ia {
+        // Analyze does not run DAG prefetch. Cold IA reads below therefore occur
+        // during fair execution, exercising the actual DFS/IA async IO path.
+        let node = test.cluster.get_nodes()[0];
+        let shard = test
+            .cluster
+            .get_kvengine(node)
+            .get_shard(region_id)
+            .unwrap();
+        let storage_class: StorageClassSpec = StorageClass::Ia.into();
+        shard.set_property(STORAGE_CLASS_KEY, &storage_class.marshal());
+    }
+    let snapshot = test.fetch_snapshot(start_ts.into_inner(), ranges.clone());
+    let mut columns = tipb::AnalyzeColumnsReq::default();
+    columns.set_columns_info(product.columns_info().into());
+    let mut analyze = tipb::AnalyzeReq::default();
+    analyze.set_tp(tipb::AnalyzeType::TypeColumn);
+    analyze.set_col_req(columns);
+    let dag = DagSelect::from(&product)
+        .key_ranges(ranges.clone())
+        .start_ts(start_ts)
+        .build();
+    for (tp, data) in [
+        (REQ_TYPE_ANALYZE, analyze.write_to_bytes().unwrap()),
+        (
+            REQ_TYPE_CHECKSUM,
+            tipb::ChecksumRequest::default().write_to_bytes().unwrap(),
+        ),
+        (REQ_TYPE_DAG, dag.get_data().to_vec()),
+    ] {
+        let mut req = Request::default();
+        req.set_tp(tp);
+        req.set_data(data);
+        req.set_start_ts(start_ts.into_inner());
+        req.set_ranges(ranges.clone().into());
+        let (status, _, body) = test.execute_http(&snapshot, req, true);
+        assert_eq!(
+            status,
+            http::StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let mut response = coppb::Response::default();
+        response.merge_from_bytes(&body).unwrap();
+        assert!(!response.has_region_error(), "{:?}", response);
+        assert!(response.get_other_error().is_empty(), "{:?}", response);
+        assert!(!response.get_data().is_empty());
+        let details = response.get_exec_details_v2();
+        assert_eq!(details.has_read_pool_task_details(), fairness);
+        if ia && tp == REQ_TYPE_ANALYZE {
+            assert!(
+                details
+                    .get_scan_detail_v2()
+                    .get_ia_remote_read_segment_count()
+                    > 0
+            );
+            assert!(
+                details
+                    .get_scan_detail_v2()
+                    .get_ia_remote_read_segment_bytes()
+                    > 0
+            );
+        }
+        if tp == REQ_TYPE_DAG {
+            let mut select = tipb::SelectResponse::default();
+            select.merge_from_bytes(response.get_data()).unwrap();
+            assert_eq!(
+                DagChunkSpliter::new(select.take_chunks().into(), 3).count(),
+                11
+            );
+        }
+    }
+    // Invalid request types retain both protobuf and plain-text error mappings.
+    let mut invalid = Request::default();
+    invalid.set_tp(-1);
+    for accept_pb in [false, true] {
+        let (status, headers, body) = test.execute_http(&snapshot, invalid.clone(), accept_pb);
+        assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
+        if accept_pb {
+            assert_eq!(
+                headers[http::header::CONTENT_TYPE],
+                tikv_util::http::CONTENT_TYPE_PROTOBUF
+            );
+            let mut response = coppb::Response::default();
+            response.merge_from_bytes(&body).unwrap();
+            assert!(response.get_other_error().contains("unsupported tp"));
+        } else {
+            assert!(String::from_utf8_lossy(&body).contains("unsupported tp"));
+        }
+    }
+}
+
+#[rstest]
 #[case(false)]
 #[case::ia(true)]
 fn test_basic(#[case] enable_ia: bool) {
@@ -172,12 +289,91 @@ fn test_analyze(#[case] enable_ia: bool) {
     req.set_tp(REQ_TYPE_ANALYZE);
     req.set_data(analyze_req.write_to_bytes().unwrap());
 
-    let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
+    let snapshot =
+        dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges.clone());
 
-    match dag_test.execute(snapshot, req) {
+    match dag_test.execute(snapshot, req.clone()) {
         Ok(_) => info!("Analyze Ok."),
         Err(e) => panic!("Analyze failed: {:?}!", e),
     }
+
+    // A tiny rate keeps a row with probability 2^-52, so it exercises empty
+    // samples without a random assertion. Histogram rows come only from the
+    // rows selected for NDV: Bernoulli sampling keeps each at
+    // sample_rate / ndv_rate, and the reservoir sees only those rows.
+    analyze_req.set_tp(tipb::AnalyzeType::TypeFullSampling);
+    // One step below 1 still uses the sampled path, but it skips a row only
+    // with probability 2^-52. Thus all rows are selected.
+    let all_rows_rate = 1.0 - f64::EPSILON;
+    for (ndv_rate, sample_rate, sample_size) in [
+        (all_rows_rate, all_rows_rate, 0),
+        (f64::MIN_POSITIVE, f64::MIN_POSITIVE, 0),
+        (0.5, f64::MIN_POSITIVE, 0),
+        (0.5, 0.5, 0),
+        (0.5, 0.0, 5),
+    ] {
+        let col_req = analyze_req.mut_col_req();
+        col_req.set_ndv_rate(ndv_rate);
+        col_req.set_sample_rate(sample_rate);
+        col_req.set_sample_size(sample_size);
+        col_req.set_sketch_size(1000);
+        req.set_data(analyze_req.write_to_bytes().unwrap());
+        let snapshot =
+            dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges.clone());
+        let resp = dag_test.execute(snapshot, req.clone()).unwrap();
+        let mut analyze_resp = tipb::AnalyzeColumnsResp::default();
+        analyze_resp.merge_from_bytes(resp.get_data()).unwrap();
+        let collector = analyze_resp.get_row_collector();
+        assert_eq!(collector.get_count(), 11);
+        assert!(collector.has_ndv_sample_count());
+        let selected = collector.get_ndv_sample_count();
+        if ndv_rate == f64::MIN_POSITIVE {
+            assert_eq!(selected, 0);
+        }
+        if ndv_rate == all_rows_rate {
+            assert_eq!(selected, 11);
+        }
+        // A ratio of 1 keeps every selected row, and a tiny one keeps none.
+        let histogram_rows = if sample_size > 0 {
+            selected.min(sample_size)
+        } else if sample_rate >= ndv_rate {
+            selected
+        } else {
+            0
+        };
+        assert_eq!(collector.get_samples().len(), histogram_rows as usize);
+        assert_eq!(
+            collector.get_fm_sketch()[0].get_hashset().len(),
+            selected as usize
+        );
+        assert!(collector.get_fm_sketch()[0].get_multi_hashset().is_empty());
+        // Every row has count 0, so a second selected row makes its hash repeated.
+        let counts = &collector.get_fm_sketch()[2];
+        assert_eq!(counts.get_hashset().len(), usize::from(selected == 1));
+        assert_eq!(counts.get_multi_hashset().len(), usize::from(selected > 1));
+        // Sizes describe all visible rows.
+        assert_eq!(
+            collector.get_total_size()[0],
+            if selected == 0 { 0 } else { 88 }
+        );
+    }
+
+    // A rate of 1 selects every row, so it is the same as no rate.
+    let col_req = analyze_req.mut_col_req();
+    col_req.set_ndv_rate(1.0);
+    col_req.set_sample_rate(1.0);
+    col_req.set_sample_size(0);
+    req.set_data(analyze_req.write_to_bytes().unwrap());
+    let snapshot =
+        dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges.clone());
+    let resp = dag_test.execute(snapshot, req.clone()).unwrap();
+    let mut analyze_resp = tipb::AnalyzeColumnsResp::default();
+    analyze_resp.merge_from_bytes(resp.get_data()).unwrap();
+    let collector = analyze_resp.get_row_collector();
+    assert!(!collector.has_ndv_sample_count());
+    assert_eq!(collector.get_count(), 11);
+    assert_eq!(collector.get_samples().len(), 11);
+    assert_eq!(collector.get_total_size()[0], 88);
     dag_test.check_ia();
 }
 
@@ -214,11 +410,14 @@ fn test_checksum(#[case] enable_ia: bool) {
     dag_test.check_ia();
 }
 
-#[test]
-fn test_ia_prefetch_on_yatp() {
+#[rstest]
+#[case(false)]
+#[case(true)]
+fn test_ia_prefetch_on_yatp(#[case] prepare_on_caller: bool) {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
     dag_test.setup_ia(true);
+    dag_test.snap_ctx.prepare_on_caller = prepare_on_caller;
     dag_test.insert_rows(1000);
     dag_test.perform_major_compaction();
 
@@ -250,6 +449,7 @@ fn test_ia_prefetch_on_yatp() {
         .expect("first IA prefetch on Yatp timed out")
         .unwrap()
         .unwrap()
+        .0
         .unwrap();
     assert!(first_cache_hit < 1.0);
 
@@ -271,6 +471,7 @@ fn test_ia_prefetch_on_yatp() {
         .expect("second IA prefetch on Yatp timed out")
         .unwrap()
         .unwrap()
+        .0
         .unwrap();
     assert_eq!(second_cache_hit, 1.0);
 
@@ -430,7 +631,7 @@ fn test_non_ia_region_prefetch_skips_ia_remote_read_charge_when_worker_ia_enable
     );
 
     let charged_bytes_before = dag_test.ia_remote_read_total_bytes_consumed();
-    let cache_hit = dag_test
+    let (cache_hit, _prefetched) = dag_test
         .ctx
         .rt
         .block_on(tikv::coprocessor::prefetch_ia_remote_segments(
@@ -482,7 +683,7 @@ fn test_ia_region_prefetch_charges_ia_remote_read_after_snapshot_round_trip() {
     let snap_access = dag_test.get_snap_access(start_ts, vec![key_range.clone()]);
     assert!(snap_access.from_ia_region());
     let charged_bytes_before = dag_test.ia_remote_read_total_bytes_consumed();
-    let cache_hit = dag_test
+    let (cache_hit, _prefetched) = dag_test
         .ctx
         .rt
         .block_on(tikv::coprocessor::prefetch_ia_remote_segments(
@@ -2585,6 +2786,10 @@ pub(crate) struct DagTest<'a> {
 
 impl<'a> DagTest<'a> {
     pub fn new(table: &'a ProductTable) -> Self {
+        Self::with_worker_options(table, TikvWorkerOptions::default())
+    }
+
+    fn with_worker_options(table: &'a ProductTable, worker_options: TikvWorkerOptions) -> Self {
         let node_id = alloc_node_id();
 
         let (ctx, dfs_cfg) = DagTestContext::new();
@@ -2599,7 +2804,7 @@ impl<'a> DagTest<'a> {
         })
         .pd(pd)
         .build();
-        cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+        cluster.start_tikv_workers(alloc_node_id_vec(1), worker_options);
 
         let mut client = cluster.new_client_opt(ClusterClientOptions {
             txn_file_max_chunk_size: Some(1024),
@@ -2632,6 +2837,7 @@ impl<'a> DagTest<'a> {
             txn_chunk_manager,
             ia_ctx: IaCtx::Disabled(cluster.get_kvengine(node_id).transition_limiter()),
             prepare_type: PrepareType::All,
+            prepare_on_caller: false,
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024 * 1024),
             columnar_meta_cache: ColumnarMetaCache::default(),
@@ -2831,6 +3037,49 @@ impl<'a> DagTest<'a> {
         resp
     }
 
+    // Reusable HTTP fixture: the supplied request and serialized snapshot run
+    // through CloudWorker's actual limiter, snapshot and execution boundaries.
+    fn execute_http(
+        &self,
+        snapshot: &DagTestSnapshot,
+        mut req: Request,
+        accept_protobuf: bool,
+    ) -> (http::StatusCode, http::HeaderMap, bytes::Bytes) {
+        req.set_context(snapshot.ctx.clone());
+        // The legacy snapshot fixture returns only routing metadata. Real HTTP
+        // remote requests also carry the request tenant explicitly.
+        req.mut_context().set_keyspace_id(KEYSPACE_ID);
+        req.mut_context().set_api_version(ApiVersion::V2);
+        req.mut_context().set_max_execution_duration_ms(30_000);
+        req.mut_context()
+            .set_resource_group_tag(b"worker-fairness-test".to_vec());
+        let body = tikv::coprocessor::remote_dispatcher::encode_remote_cop_request(
+            &req.write_to_bytes().unwrap(),
+            &snapshot.memtable_rows,
+            &snapshot.cs,
+        );
+        self.ctx.rt.block_on(async {
+            let mut builder = http::Request::post(format!(
+                "http://{}/coprocessor",
+                self.cluster.tikv_worker_endpoints()[0]
+            ));
+            if accept_protobuf {
+                builder =
+                    builder.header(http::header::ACCEPT, tikv_util::http::CONTENT_TYPE_PROTOBUF);
+            }
+            let response = hyper::Client::new()
+                .request(builder.body(hyper::Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            let (parts, body) = response.into_parts();
+            (
+                parts.status,
+                parts.headers,
+                hyper::body::to_bytes(body).await.unwrap(),
+            )
+        })
+    }
+
     pub fn execute(
         &self,
         snapshot: DagTestSnapshot,
@@ -2857,8 +3106,9 @@ impl<'a> DagTest<'a> {
                     .await
                     .map_err(|e| CopError::Other(format!("Failed to construct snapshot: {}", e)))?;
 
+                    let mut prefetched_segments = Vec::new();
                     if self.snap_ctx.ia_ctx.is_enabled() {
-                        tikv::coprocessor::prefetch_ia_remote_segments(
+                        prefetched_segments = tikv::coprocessor::prefetch_ia_remote_segments(
                             &tag,
                             &self.snap_ctx,
                             &snap_access,
@@ -2866,7 +3116,8 @@ impl<'a> DagTest<'a> {
                             Deadline::from_now(Duration::from_secs(60)),
                         )
                         .await
-                        .unwrap();
+                        .unwrap()
+                        .1;
                     }
 
                     let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
@@ -2877,6 +3128,7 @@ impl<'a> DagTest<'a> {
                         req, None, self.max_handle_duration, u64::MAX, snap
                     )
                     .await;
+                    drop(prefetched_segments);
                     drop(mem_limiter_guard);
                     res.map(|mut result| result.response.consume())
                 })

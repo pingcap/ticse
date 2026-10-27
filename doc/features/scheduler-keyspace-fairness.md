@@ -37,24 +37,26 @@ The read pool keeps its own configuration, workers and virtual-time ledger.
 
 ## Execution contract
 
-`SchedulerPool::spawn` carries the keyspace, priority and command ID into the
+`SchedulerPool::spawn` carries the keyspace and command ID into the
 YATP task metadata. Normal request execution uses the keyspace corrected by
 the scheduler's latch construction from API V2 keys. Internal callbacks without
 a tenant context retain the default keyspace; tenant continuations retain their
 command context. The metadata survives async waits and wakeups.
 
-The pool reuses `YatpKeyspaceFairQueue`, with a multilevel queue inside each
-keyspace, and `KeyspaceFairnessRecorder`, shared with the read pool. Every poll
-is charged, including internal work and work after a pipelined RPC response.
-Async snapshot, flow-control and raft waits between polls are excluded. No read
-CPU controller or per-keyspace task cap is installed. Existing scheduler
+The pool reuses `YatpKeyspaceFairQueue`, with a FIFO queue inside each keyspace,
+and `KeyspaceFairnessRecorder`, shared with the read pool. Yielded or woken task
+slices join the tail of their keyspace's queue. Commands are not demoted by
+accumulated execution time, since they retain scheduler latches across yields.
+Every poll is charged, including internal work and work after a pipelined RPC
+response. Async snapshot, flow-control and raft waits between polls are excluded.
+No read CPU controller or per-keyspace task cap is installed. Existing scheduler
 write-byte backpressure and flow control continue to bound write resources.
 
-High priority affects ordering within the selected keyspace, not ordering
-between keyspaces. Internal `force_spawn` work remains accepted. Pool TLS engine
-initialization, IO tagging, task tracking, statistics flushing and scaling use
-the existing scheduler/FuturePool lifecycle. Submissions periodically maintain
-the queue to remove inactive keyspace groups.
+Command priority does not reorder ready task slices. Its existing flow-control
+exemptions remain in effect, and internal `force_spawn` work remains accepted.
+Pool TLS engine initialization, IO tagging, task tracking, statistics flushing
+and scaling use the existing scheduler/FuturePool lifecycle. Submissions
+periodically maintain the queue to remove inactive keyspace groups.
 
 Both read and write commands select asynchronous execution for local snapshots
 when cooperative safe points are active. Otherwise the synchronous fast path

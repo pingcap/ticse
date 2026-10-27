@@ -144,6 +144,10 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
                 .read_reschedule()
                 .set_cloud_store_fair_cpu_checkpoint_entries(v.into());
         }
+        if let Some(v) = change.remove("read_through_lock_cache_size") {
+            self.runtime_config
+                .set_read_through_lock_cache_size(v.into());
+        }
         if let Some(v) = change.remove("enable_get_in_read_pool") {
             self.runtime_config.set_enable_get_in_read_pool(v.into());
         }

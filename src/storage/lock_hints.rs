@@ -11,6 +11,9 @@ use kvproto::kvrpcpb::{Context, RequestOrigin};
 const CONFIGURABLE_ORIGINS: &[(&str, RequestOrigin)] = &[
     ("unknown", RequestOrigin::RequestOriginUnknown),
     ("tidb", RequestOrigin::RequestOriginTiDb),
+    ("ticdc", RequestOrigin::RequestOriginTiCdc),
+    ("br", RequestOrigin::RequestOriginBr),
+    ("tiflash", RequestOrigin::RequestOriginTiFlash),
 ];
 
 fn parse_origin(name: &str) -> Option<RequestOrigin> {
@@ -212,6 +215,23 @@ mod tests {
                 "{rules}"
             );
         }
+        for (name, origin) in [
+            ("ticdc", RequestOrigin::RequestOriginTiCdc),
+            ("br", RequestOrigin::RequestOriginBr),
+            ("tiflash", RequestOrigin::RequestOriginTiFlash),
+        ] {
+            let policy = AllowedOrigins::parse(name).unwrap();
+            assert!(policy.allows(origin), "{}", name);
+            assert!(!policy.allows(RequestOrigin::RequestOriginTiDb), "{}", name);
+
+            let policy = AllowedOrigins::parse(&format!("*,!{name}")).unwrap();
+            assert!(!policy.allows(origin), "{}", name);
+            assert!(policy.allows(RequestOrigin::RequestOriginTiDb), "{}", name);
+
+            let defaults = LockHintConfig::default().snapshot();
+            assert!(!defaults.committed.allows(origin), "{}", name);
+            assert!(defaults.resolved.allows(origin), "{}", name);
+        }
         for rules in [
             "tidb,",
             ",",
@@ -219,8 +239,8 @@ mod tests {
             "!!tidb",
             "ti db",
             "tidb*",
-            "ticdc",
-            "*,!tiflash",
+            "tidbx",
+            "*,!tiflashx",
         ] {
             AllowedOrigins::parse(rules).unwrap_err();
         }

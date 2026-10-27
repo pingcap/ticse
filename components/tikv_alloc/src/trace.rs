@@ -244,6 +244,11 @@ pub struct MemoryTraceGuard<T: Default> {
 }
 
 impl<T: Default> MemoryTraceGuard<T> {
+    /// Returns the node this guard traces memory against, if any.
+    pub fn trace_node(&self) -> Option<Arc<MemoryTrace>> {
+        self.node.clone()
+    }
+
     pub fn map<F, U: Default>(mut self, f: F) -> MemoryTraceGuard<U>
     where
         F: FnOnce(T) -> U,

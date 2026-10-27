@@ -620,6 +620,8 @@ impl ObjectStorageService {
             tokio::time::sleep(Duration::from_millis(delay)).await;
         }
         let res = if let Ok(mut file) = File::open(&file_path) {
+            // Allow cancellation tests to hold a real DFS response in flight.
+            fail::fail_point!("mock_s3_before_get_object");
             ctx.do_delay().await;
 
             let file_len = file.metadata().context("metadata")?.len();

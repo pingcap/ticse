@@ -37,7 +37,7 @@ use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use health_controller::HealthController;
 use kvengine::{
-    IoContext, KvEngineConfig,
+    KvEngineConfig,
     config_manager::KvEngineConfigManager,
     dfs::Dfs,
     ia::util::IaConfig,
@@ -153,6 +153,12 @@ const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
 const BLACKLIST_KEYSPACE_FILE: &str = "blacklist_keyspace.json";
 const WHITELIST_KEYSPACE_FILE: &str = "whitelist_keyspace.json";
 pub type CloudServerTransport = ServerTransport<RaftRouter, resolve::PdStoreAddrResolver>;
+
+fn config_for_logging(config: &TikvConfig) -> TikvConfig {
+    let mut log_config = config.clone();
+    log_config.dfs = config.dfs.redacted_for_logging();
+    log_config
+}
 
 /// Startup-fixed compatibility runtime for admission mechanisms that predate
 /// read-pool keyspace fairness.
@@ -436,6 +442,25 @@ impl TikvServer {
             master_key,
             security_mgr.clone(),
         );
+        let mut io_capacity_data_paths = vec![Self::kv_engine_path(&config)];
+        io_capacity_data_paths.extend(config.kvengine.extra_dirs.iter().map(PathBuf::from));
+        let mut io_capacity_raft_paths = vec![PathBuf::from(&config.raft_store.raftdb_path)];
+        io_capacity_raft_paths.extend(
+            [
+                &config.rfengine.wal_sync_dir,
+                &config.rfengine.wal_secondary_dir,
+            ]
+            .iter()
+            .copied()
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from),
+        );
+        let _ = crate::spawn_io_capacity_observer(
+            dfs.get_runtime(),
+            config.storage.io_capacity.enabled,
+            io_capacity_data_paths,
+            io_capacity_raft_paths,
+        );
         if config.raft_store.cold_region.policy != ColdRegionPolicy::Disabled {
             let max_leader_lease = config.raft_store.raft_store_max_leader_lease.0;
             let delay = max_leader_lease.saturating_sub(engine_init_instant.elapsed());
@@ -681,9 +706,10 @@ impl TikvServer {
         // Init memory related settings.
         config.memory.init();
 
+        let log_config = config_for_logging(&config);
         info!(
             "using config";
-            "config" => serde_json::to_string(&config).unwrap(),
+            "config" => serde_json::to_string(&log_config).unwrap(),
         );
         if config.panic_when_unexpected_key_or_data {
             info!("panic-when-unexpected-key-or-data is on");
@@ -961,6 +987,7 @@ impl TikvServer {
             resource_metering::init_recorder(
                 self.config.resource_metering.precision.as_millis(),
                 self.config.resource_metering.enable_network_io_collection,
+                self.config.resource_metering.enable_detailed_io_collection,
             );
         self.to_stop.push(recorder_worker);
         let (reporter_notifier, data_sink_reg_handle, reporter_worker) =
@@ -1128,8 +1155,7 @@ impl TikvServer {
             self.legacy_admission.coprocessor_quota_limiter.clone(),
             self.legacy_admission.overload_protector.clone(),
         );
-        copr.set_read_reschedule_config(storage.get_read_reschedule_config());
-        copr.set_lock_hint_config(storage.get_runtime_config().lock_hints().clone());
+        copr.set_storage_runtime_config(storage.get_runtime_config());
         coprocessor::register_keyspace_cpu_metric();
         let kvengine_config: Arc<VersionTrack<KvEngineConfig>> =
             Arc::new(VersionTrack::new(self.config.kvengine.clone()));
@@ -1166,6 +1192,7 @@ impl TikvServer {
             Box::new(ServerConfigManager::new(
                 server_config.clone(),
                 server.get_grpc_mem_quota().clone(),
+                server.txn_protocol_admission_config(),
                 copr_config_manager,
             )),
         );
@@ -1201,7 +1228,6 @@ impl TikvServer {
         } else {
             Box::new(server.transport())
         };
-        let transport_idle = Box::new(server.transport_idle());
         let split_config_manager =
             SplitConfigManager::new(Arc::new(VersionTrack::new(self.config.split.clone())));
         cfg_controller.register(
@@ -1217,7 +1243,6 @@ impl TikvServer {
         node.start(
             self.raw_engines.clone(),
             transport,
-            transport_idle,
             pd_worker,
             txn_file_lock_resolve_scheduler,
             store_meta.clone(),
@@ -1687,11 +1712,8 @@ impl TikvServer {
         kv_opts.vector_index_build_options = conf.kvengine.vector_index_build_options;
         kv_opts.fts_build_options = conf.kvengine.fts_build_options;
 
-        kv_opts.low_space_threshold = conf
-            .storage
-            .low_space_threshold
-            .as_disks_size(&kv_opts.local_dirs)
-            .ctx("get_disks_stats")?;
+        kv_opts.low_space_threshold = conf.storage.low_space_threshold;
+        kv_opts.low_space_threshold_max = conf.storage.low_space_threshold_max;
         kv_opts.file_ttl = conf.kvengine.file_ttl;
 
         let opts = Arc::new(kv_opts);
@@ -2319,6 +2341,34 @@ impl Stop for Arc<resource_control::ServiceLimitFetcher> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_startup_config_json_redacts_dfs_credentials() {
+        let mut config = TikvConfig::default();
+        config.dfs.s3_key_id = "server-s3-id-6503".to_string();
+        config.dfs.s3_secret_key = "server-s3-secret-6503".to_string();
+        config.dfs.s3_bucket = "server-bucket".to_string();
+        config.dfs.azure.connection_string = "server-azure-connection-6503".to_string();
+        config.dfs.azure.account_key = "server-azure-key-6503".to_string();
+
+        let log_json = serde_json::to_string(&config_for_logging(&config)).unwrap();
+        let original_json = serde_json::to_string(&config).unwrap();
+        for credential in [
+            &config.dfs.s3_key_id,
+            &config.dfs.s3_secret_key,
+            &config.dfs.azure.connection_string,
+            &config.dfs.azure.account_key,
+        ] {
+            assert!(!log_json.contains(credential));
+            assert!(original_json.contains(credential));
+        }
+        let logged: serde_json::Value = serde_json::from_str(&log_json).unwrap();
+        assert_eq!(logged["dfs"]["s3-key-id"], "[REDACTED]");
+        assert_eq!(logged["dfs"]["s3-secret-key"], "[REDACTED]");
+        assert_eq!(logged["dfs"]["azure"]["connection-string"], "[REDACTED]");
+        assert_eq!(logged["dfs"]["azure"]["account-key"], "[REDACTED]");
+        assert_eq!(logged["dfs"]["s3-bucket"], "server-bucket");
+    }
 
     #[test]
     fn test_legacy_admission_runtime_available_without_fairness() {
