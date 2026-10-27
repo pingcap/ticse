@@ -6,22 +6,31 @@
 //! uncompressed data, filesystem allocation units and complete Ready counts.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs::File,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
 };
 
 use uuid::Uuid;
 
 use crate::{
+    WriteBatch,
+    budgeted_io::PreparedIo,
     disk_budget::{BudgetError, DeviceCharge, DeviceId, DeviceLimit, DiskBudget, WriteReservation},
+    io_metadata::MetadataProjection,
+    reclamation::OwnerIoToken,
     utils::filesystem_allocation_unit,
 };
 
+/// Complete uncompressed Ready limit in physical admission mode. Its LZ4
+/// worst-case block plus framing remains below the iterator's 256 MiB limit.
+/// Producers must apply this to the projected complete batch before Raft step.
+pub const MAX_PREPAID_WAL_BATCH_SIZE: u64 = 255 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
-struct Destination {
+pub(crate) struct Destination {
     path: PathBuf,
     device: DeviceId,
     allocation_unit: u64,
@@ -44,7 +53,7 @@ impl Destination {
         })
     }
 
-    fn charge(&self, bytes: u64, allocations: u64) -> Result<DeviceCharge, BudgetError> {
+    pub(crate) fn charge(&self, bytes: u64, allocations: u64) -> Result<DeviceCharge, BudgetError> {
         let overhead = self
             .allocation_unit
             .checked_mul(allocations)
@@ -67,7 +76,7 @@ impl Destination {
 #[derive(Debug)]
 pub struct LocalIoLayout {
     identity: Uuid,
-    data: Destination,
+    pub(crate) data: Destination,
     primary: Destination,
     secondary: Option<Destination>,
     asynchronous: Option<Destination>,
@@ -118,6 +127,8 @@ pub struct OwnerIoQuote {
 pub struct OwnerIoBundle {
     quote: OwnerIoQuote,
     reservation: WriteReservation,
+    runtime: Weak<IoRuntime>,
+    usage: OwnerIoUsage,
 }
 
 impl LocalIoLayout {
@@ -223,15 +234,179 @@ impl LocalIoLayout {
         budget.finish_sample(attempt, &observations)
     }
 
+    pub(crate) fn footprint(
+        &self,
+        wb: &WriteBatch,
+    ) -> Result<(OwnerIoLimits, Vec<(u64, u64)>), BudgetError> {
+        let encoded = wb.estimated_size() as u64;
+        let mut entries = 0u64;
+        let mut files = Vec::with_capacity(wb.len());
+        let mut growth = 0u64;
+        for (&peer_id, peer) in &wb.peers {
+            entries = entries
+                .checked_add(peer.raft_logs.len() as u64)
+                .ok_or(BudgetError::Invalid("entry count overflow"))?;
+            let mut count = 0u64;
+            let mut current = 0u64;
+            for log in &peer.raft_logs {
+                let bytes = (log.encoded_len() as u64)
+                    .checked_add(4)
+                    .ok_or(BudgetError::Invalid("rlog payload overflow"))?;
+                if current != 0
+                    && current
+                        .checked_add(bytes)
+                        .is_none_or(|size| size > self.rlog_file_size)
+                {
+                    count += 1;
+                    current = 0;
+                }
+                current = current
+                    .checked_add(bytes)
+                    .ok_or(BudgetError::Invalid("rlog file bound overflow"))?;
+            }
+            if current != 0 {
+                count += 1;
+            }
+            files.push((peer_id, count));
+            growth = growth
+                .checked_add(128)
+                .and_then(|bytes| {
+                    count
+                        .checked_mul(96)
+                        .and_then(|files| bytes.checked_add(files))
+                })
+                .ok_or(BudgetError::Invalid("peer metadata growth overflow"))?;
+            for (key, value) in &peer.states {
+                if !value.is_empty() {
+                    growth = growth
+                        .checked_add(key.len() as u64)
+                        .and_then(|bytes| bytes.checked_add(value.len() as u64))
+                        .and_then(|bytes| bytes.checked_add(18))
+                        .ok_or(BudgetError::Invalid("state metadata growth overflow"))?;
+                }
+            }
+        }
+        Ok((
+            OwnerIoLimits {
+                uncompressed_bytes: encoded,
+                log_entries: entries,
+                peer_images: (wb.len() as u64).max(1),
+                ready_batches: 1,
+                manifest_growth_bytes: growth,
+            },
+            files,
+        ))
+    }
+
+    /// Covers full reused slots, migration/secondary recopy and header repair.
+    /// Valid-prefix offsets alone do not bound a whole-file copy.
+    pub(crate) fn bootstrap_charges(
+        &self,
+        slots: usize,
+        include_copies: bool,
+    ) -> crate::Result<Vec<DeviceCharge>> {
+        let destinations = std::iter::once(&self.data)
+            .chain(std::iter::once(&self.primary))
+            .chain(self.secondary.iter())
+            .collect::<Vec<_>>();
+        let mut copied = 0u64;
+        if include_copies {
+            for slot in 0..slots {
+                let mut maximum = 0u64;
+                for destination in &destinations {
+                    match destination.path.join(format!("{}.wal", slot)).metadata() {
+                        Ok(metadata) => maximum = maximum.max(metadata.len()),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                copied = copied
+                    .checked_add(maximum)
+                    .ok_or(BudgetError::Invalid("bootstrap WAL copy overflow"))?;
+            }
+        }
+        // An interrupted main-to-sync migration can be followed by a repair
+        // from a faster secondary, rewriting the same destination twice.
+        copied = copied
+            .checked_mul(2)
+            .ok_or(BudgetError::Invalid("bootstrap copy peak overflow"))?;
+        let headers = (slots as u64)
+            .checked_add(2)
+            .and_then(|slots| slots.checked_mul(8192))
+            .ok_or(BudgetError::Invalid("bootstrap header overflow"))?;
+        // The same physical device is deliberately charged for each WAL role.
+        let mut charges = std::iter::once(&self.primary)
+            .chain(self.secondary.iter())
+            .chain(self.asynchronous.iter())
+            .map(|destination| {
+                destination.charge(
+                    copied
+                        .checked_add(headers)
+                        .ok_or(BudgetError::Invalid("bootstrap write overflow"))?,
+                    slots as u64 + 4,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        charges.push(self.data.charge(8192, slots as u64 + 4)?);
+        Ok(charges)
+    }
+
+    /// Durably finishes bootstrap mutations on every configured path before
+    /// replacing their conservative ticket with a fresh space observation.
+    pub(crate) fn sync_bootstrap(&self, slots: usize) -> std::io::Result<()> {
+        let mut paths = HashSet::new();
+        for destination in std::iter::once(&self.data)
+            .chain(std::iter::once(&self.primary))
+            .chain(self.secondary.iter())
+        {
+            if !paths.insert(&destination.path) {
+                continue;
+            }
+            for slot in 0..slots {
+                let path = destination.path.join(format!("{}.wal", slot));
+                match File::open(path) {
+                    Ok(file) => file.sync_all()?,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            file_system::sync_dir(&destination.path)?;
+        }
+        if let Ok(file) = File::open(self.data.path.join("MANIFEST")) {
+            file.sync_all()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn recovery_charges(
+        &self,
+        limits: OwnerIoLimits,
+    ) -> Result<Vec<DeviceCharge>, BudgetError> {
+        let quote = self.quote(limits, 0)?;
+        Ok(quote
+            .asynchronous
+            .into_iter()
+            .chain([quote.rlog, quote.manifest])
+            .collect())
+    }
+
     /// Quotes every local copy from independent uncompressed and metadata
     /// bounds. All arithmetic is checked before mutating a ledger.
     pub fn quote_owner(&self, limits: OwnerIoLimits) -> Result<OwnerIoQuote, BudgetError> {
-        if limits.ready_batches == 0 || limits.peer_images == 0 {
+        self.quote(limits, self.barrier_rotations)
+    }
+
+    pub(crate) fn quote(
+        &self,
+        limits: OwnerIoLimits,
+        rotations: u64,
+    ) -> Result<OwnerIoQuote, BudgetError> {
+        if (limits.ready_batches == 0 && rotations == 0) || limits.peer_images == 0 {
             return Err(BudgetError::Invalid("empty owner Ready bound"));
         }
         let batches = limits
             .ready_batches
-            .checked_add(self.barrier_rotations)
+            .checked_add(rotations)
             .ok_or(BudgetError::Invalid("Ready bound overflow"))?;
         // LZ4_compressBound(n) = n + n/255 + 16. Sum it over bounded
         // batches, including framing, alignment, EOF and a rotation header.
@@ -345,6 +520,8 @@ impl OwnerIoQuote {
         Ok(OwnerIoBundle {
             quote: self,
             reservation,
+            runtime: Weak::new(),
+            usage: OwnerIoUsage::default(),
         })
     }
 }
@@ -369,6 +546,345 @@ impl OwnerIoBundle {
     /// Rejects a bundle quoted for different configured local writers.
     pub fn belongs_to_layout(&self, layout: &LocalIoLayout) -> bool {
         self.quote.layout_identity == layout.identity
+    }
+}
+
+/// Cumulative consumption of an owner's original plan. Persist these counters
+/// with its fixed-size marker and complete Ready before acknowledging progress.
+/// Peer images remain a per-Ready maximum rather than a replenished counter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OwnerIoUsage {
+    /// Actual encoded Ready bytes already charged to the original plan.
+    pub uncompressed_bytes: u64,
+    /// Actual entries across all accepted Ready batches.
+    pub log_entries: u64,
+    /// Ready batches consumed, including state-only/control batches.
+    pub ready_batches: u64,
+    /// Positive retained-image growth consumed from the original plan.
+    pub manifest_growth_bytes: u64,
+}
+
+impl OwnerIoLimits {
+    /// Requotes only unfinished work after recovery; completed/partial writes
+    /// are already reflected by fresh filesystem samples. No counter resets.
+    pub fn remaining(self, used: OwnerIoUsage) -> Result<Self, BudgetError> {
+        Ok(Self {
+            uncompressed_bytes: self
+                .uncompressed_bytes
+                .checked_sub(used.uncompressed_bytes)
+                .ok_or(BudgetError::Invalid(
+                    "owner encoded byte allowance exceeded",
+                ))?,
+            log_entries: self
+                .log_entries
+                .checked_sub(used.log_entries)
+                .ok_or(BudgetError::Invalid("owner entry allowance exceeded"))?,
+            peer_images: self.peer_images,
+            ready_batches: self
+                .ready_batches
+                .checked_sub(used.ready_batches)
+                .ok_or(BudgetError::Invalid("owner Ready allowance exceeded"))?,
+            manifest_growth_bytes: self
+                .manifest_growth_bytes
+                .checked_sub(used.manifest_growth_bytes)
+                .ok_or(BudgetError::Invalid("owner metadata allowance exceeded"))?,
+        })
+    }
+}
+
+struct RuntimeState {
+    projection: MetadataProjection,
+    window_bound: u64,
+}
+
+/// One engine's shared local-IO admission domain. Construction and recovery
+/// occur before worker publication; this type never infers business/control
+/// policy from entries. The Store supplies independent admission headroom.
+pub(crate) struct IoRuntime {
+    identity: Uuid,
+    pub(crate) layout: Arc<LocalIoLayout>,
+    pub(crate) budget: Arc<DiskBudget>,
+    pub(crate) maintenance: Arc<crate::disk_budget::MaintenanceWindow>,
+    state: Mutex<RuntimeState>,
+    pub(crate) admission_headroom: u64,
+    maximum_encoded_batch: u64,
+}
+
+impl std::fmt::Debug for IoRuntime {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("IoRuntime")
+            .field("identity", &self.identity)
+            .field("layout", &self.layout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl IoRuntime {
+    pub(crate) fn new(
+        layout: Arc<LocalIoLayout>,
+        budget: Arc<DiskBudget>,
+        projection: MetadataProjection,
+        admission_headroom: u64,
+        maximum_encoded_batch: u64,
+        recovery_window_bound: u64,
+    ) -> Result<Arc<Self>, BudgetError> {
+        let window_bound = projection.image_bound().max(recovery_window_bound);
+        let maintenance =
+            budget.reserve_maintenance_window(&[layout.data.charge(window_bound, 1)?], 0)?;
+        Ok(Arc::new(Self {
+            identity: Uuid::new_v4(),
+            layout,
+            budget,
+            maintenance,
+            state: Mutex::new(RuntimeState {
+                projection,
+                window_bound,
+            }),
+            admission_headroom,
+            maximum_encoded_batch,
+        }))
+    }
+
+    pub(crate) fn identity(&self) -> Uuid {
+        self.identity
+    }
+
+    pub(crate) fn reserve_owner(
+        self: &Arc<Self>,
+        limits: OwnerIoLimits,
+        used: OwnerIoUsage,
+    ) -> Result<OwnerIoBundle, BudgetError> {
+        let remaining = limits.remaining(used)?;
+        let mut bundle = self
+            .layout
+            .quote_owner(remaining)?
+            .reserve(&self.budget, 0)?;
+        bundle.quote.limits = limits;
+        bundle.usage = used;
+        bundle.runtime = Arc::downgrade(self);
+        Ok(bundle)
+    }
+
+    pub(crate) fn footprint(
+        &self,
+        wb: &WriteBatch,
+    ) -> Result<(OwnerIoLimits, Vec<(u64, u64)>), BudgetError> {
+        if wb.estimated_size() as u64 > self.maximum_encoded_batch {
+            return Err(BudgetError::Invalid(
+                "complete Ready exceeds WAL batch encoding limit",
+            ));
+        }
+        self.layout.footprint(wb)
+    }
+
+    /// Internal/bootstrap producers reserve before apply too. This is distinct
+    /// from extending an already promised drain owner: owner writes must split
+    /// the original bundle through fund_owner instead.
+    pub(crate) fn prepare_internal(
+        self: &Arc<Self>,
+        wb: &mut WriteBatch,
+        headroom: u64,
+    ) -> Result<(), BudgetError> {
+        let (limits, _) = self.footprint(wb)?;
+        let mut bundle = self
+            .layout
+            .quote(limits, 0)?
+            .reserve(&self.budget, headroom)?;
+        bundle.runtime = Arc::downgrade(self);
+        self.fund_owner(&mut bundle, wb, None)?;
+        Ok(())
+    }
+
+    fn fund_owner(
+        self: &Arc<Self>,
+        owner: &mut OwnerIoBundle,
+        wb: &mut WriteBatch,
+        token: Option<OwnerIoToken>,
+    ) -> Result<OwnerIoUsage, BudgetError> {
+        if owner.quote.layout_identity != self.layout.identity
+            || owner
+                .runtime
+                .upgrade()
+                .is_none_or(|runtime| runtime.identity != self.identity)
+        {
+            return Err(BudgetError::Invalid(
+                "owner bundle belongs to another engine layout",
+            ));
+        }
+        if !wb.io_funding.is_empty() {
+            return Err(BudgetError::Invalid("batch already has IO funding"));
+        }
+        let (actual, files) = self.footprint(wb)?;
+        let remaining = owner.quote.limits.remaining(owner.usage)?;
+        if actual.uncompressed_bytes > remaining.uncompressed_bytes
+            || actual.log_entries > remaining.log_entries
+            || actual.peer_images > remaining.peer_images
+            || remaining.ready_batches == 0
+        {
+            return Err(BudgetError::Invalid(
+                "complete Ready exceeds prepaid owner plan",
+            ));
+        }
+        let mut stage_limits = actual;
+        stage_limits.manifest_growth_bytes = 0;
+        let write = self.layout.quote(stage_limits, 0)?;
+        let mut state = self.state.lock().unwrap();
+        let old_window = state.window_bound;
+        let old_charge = self.layout.data.charge(old_window, 1)?;
+        let mut next_window = old_window;
+        let prepared = state
+            .projection
+            .project_and_fund(wb, files, |_, next, increase| {
+                if increase > remaining.manifest_growth_bytes {
+                    return Err(BudgetError::Invalid(
+                        "complete Ready exceeds prepaid metadata growth",
+                    ));
+                }
+                next_window = old_window.max(next);
+                let desired = self.layout.data.charge(next_window, 1)?;
+                let growth = DeviceCharge {
+                    device: desired.device,
+                    bytes: desired
+                        .bytes
+                        .checked_sub(old_charge.bytes)
+                        .ok_or(BudgetError::Invalid("maintenance window regression"))?,
+                };
+                let usage = OwnerIoUsage {
+                    uncompressed_bytes: owner
+                        .usage
+                        .uncompressed_bytes
+                        .checked_add(actual.uncompressed_bytes)
+                        .ok_or(BudgetError::Invalid("owner byte usage overflow"))?,
+                    log_entries: owner
+                        .usage
+                        .log_entries
+                        .checked_add(actual.log_entries)
+                        .ok_or(BudgetError::Invalid("owner entry usage overflow"))?,
+                    ready_batches: owner
+                        .usage
+                        .ready_batches
+                        .checked_add(1)
+                        .ok_or(BudgetError::Invalid("owner Ready usage overflow"))?,
+                    manifest_growth_bytes: owner
+                        .usage
+                        .manifest_growth_bytes
+                        .checked_add(increase)
+                        .ok_or(BudgetError::Invalid("owner metadata usage overflow"))?,
+                };
+                let mut charges = write.charges();
+                charges.push(growth);
+                let mut ticket = owner.reservation.split(&charges)?;
+                if growth.bytes != 0 {
+                    let increment = match ticket.split(&[growth]) {
+                        Ok(increment) => increment,
+                        Err(error) => {
+                            owner.reservation.merge(ticket)?;
+                            return Err(error);
+                        }
+                    };
+                    if let Err((error, increment)) = self.maintenance.absorb_reserved(increment) {
+                        ticket.merge(increment)?;
+                        owner.reservation.merge(ticket)?;
+                        return Err(error);
+                    }
+                }
+                Ok((
+                    PreparedIo {
+                        runtime: self.identity,
+                        encoded_bytes: actual.uncompressed_bytes,
+                        log_entries: actual.log_entries,
+                        peer_images: actual.peer_images,
+                        state_shapes: wb
+                            .peers
+                            .iter()
+                            .flat_map(|(&peer_id, peer)| {
+                                peer.states.iter().map(move |(key, value)| {
+                                    ((peer_id, key.clone()), value.len() as u64)
+                                })
+                            })
+                            .collect::<BTreeMap<_, _>>(),
+                        ticket,
+                    },
+                    usage,
+                ))
+            })?;
+        state.window_bound = next_window;
+        owner.usage = prepared.1;
+        wb.io_funding.push(prepared.0);
+        if let Some(token) = token {
+            wb.attach_owner_io(token);
+        }
+        Ok(owner.usage)
+    }
+
+    pub(crate) fn validate(&self, wb: &WriteBatch) -> Result<(), BudgetError> {
+        let (actual, _) = self.footprint(wb)?;
+        let mut bytes = 0u64;
+        let mut entries = 0u64;
+        let mut peers = 0u64;
+        for funding in &wb.io_funding {
+            if funding.runtime != self.identity {
+                return Err(BudgetError::Invalid(
+                    "write funding belongs to another engine generation",
+                ));
+            }
+            bytes = bytes
+                .checked_add(funding.encoded_bytes)
+                .ok_or(BudgetError::Invalid("write coverage overflow"))?;
+            entries = entries
+                .checked_add(funding.log_entries)
+                .ok_or(BudgetError::Invalid("entry coverage overflow"))?;
+            peers = peers
+                .checked_add(funding.peer_images)
+                .ok_or(BudgetError::Invalid("peer coverage overflow"))?;
+        }
+        for (&peer_id, peer) in &wb.peers {
+            for (key, value) in &peer.states {
+                if !value.is_empty()
+                    && !wb.io_funding.iter().any(|funding| {
+                        funding
+                            .state_shapes
+                            .get(&(peer_id, key.clone()))
+                            .is_some_and(|&bound| value.len() as u64 <= bound)
+                    })
+                {
+                    return Err(BudgetError::Invalid("metadata changed after prepayment"));
+                }
+            }
+        }
+        if wb.io_funding.is_empty()
+            || bytes < actual.uncompressed_bytes
+            || entries < actual.log_entries
+            || peers < actual.peer_images
+        {
+            return Err(BudgetError::Invalid(
+                "complete Ready was not prepaid before apply",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl OwnerIoBundle {
+    /// Returns cumulative consumption for a same-batch fixed-length owner
+    /// marker update. Restoring this owner must subtract it from original
+    /// limits.
+    pub fn usage(&self) -> OwnerIoUsage {
+        self.usage
+    }
+
+    /// Funds the complete actual Ready, including its owner marker, from the
+    /// original all-device bundle. No new business reservation is made here.
+    pub fn fund_write(
+        &mut self,
+        wb: &mut WriteBatch,
+        token: OwnerIoToken,
+    ) -> Result<OwnerIoUsage, BudgetError> {
+        let runtime = self
+            .runtime
+            .upgrade()
+            .ok_or(BudgetError::Invalid("owner IO runtime is not active"))?;
+        runtime.fund_owner(self, wb, Some(token))
     }
 }
 
@@ -548,5 +1064,212 @@ mod tests {
         std::os::unix::fs::symlink(&data, &alias).unwrap();
         LocalIoLayout::open(&data, Some(&alias), None, 1 << 20, 0).unwrap_err();
         LocalIoLayout::open(&data, None, Some(&alias), 1 << 20, 0).unwrap_err();
+    }
+    fn runtime() -> Arc<IoRuntime> {
+        let layout = Arc::new(independent_layout());
+        let budget = layout.new_budget(100).unwrap();
+        assert!(budget.finish_sample(
+            budget.begin_sample(),
+            &[Some(1 << 34), Some(1 << 34), Some(1 << 34)]
+        ));
+        let projection = MetadataProjection::from_snapshot(std::iter::empty::<(
+            u64,
+            Vec<(bytes::Bytes, u64)>,
+            u64,
+        )>())
+        .unwrap();
+        IoRuntime::new(layout, budget, projection, 0, 255 << 20, 0).unwrap()
+    }
+
+    fn state_batch() -> WriteBatch {
+        let mut wb = WriteBatch::new();
+        wb.set_state(7, 7, 0, b"metadata", &[5; 128]);
+        wb.set_state(0, 0, 0, b"owner-marker", &[0; 128]);
+        wb
+    }
+
+    #[test]
+    fn test_owner_funds_actual_batch_and_allows_only_equal_marker_shape() {
+        let runtime = runtime();
+        let mut bundle = runtime
+            .reserve_owner(limits(), OwnerIoUsage::default())
+            .unwrap();
+        let registry = crate::reclamation::OwnerIoRegistry::new();
+        let session = registry.register(Uuid::new_v4(), 7).unwrap();
+        let mut wb = state_batch();
+        let usage = bundle
+            .fund_write(&mut wb, session.begin_write().unwrap())
+            .unwrap();
+        assert_eq!(usage.ready_batches, 1);
+        assert_eq!(usage.uncompressed_bytes, wb.estimated_size() as u64);
+        runtime.validate(&wb).unwrap();
+        wb.set_state(0, 0, 0, b"owner-marker", &[9; 128]);
+        runtime.validate(&wb).unwrap();
+        // A different retained key cannot hide under the same byte/count sum.
+        wb.peers.get_mut(&7).unwrap().meta.remove_state(b"metadata");
+        wb.set_state(7, 7, 0, b"new-meta", &[5; 128]);
+        runtime.validate(&wb).unwrap_err();
+        assert_eq!(bundle.usage(), usage);
+    }
+
+    #[test]
+    fn test_metadata_failure_preserves_projection_owner_usage_and_original_ticket() {
+        let runtime = runtime();
+        let mut original = limits();
+        original.manifest_growth_bytes = 0;
+        let mut bundle = runtime
+            .reserve_owner(original, OwnerIoUsage::default())
+            .unwrap();
+        let before = bundle.remaining_charges().to_vec();
+        let image = runtime.state.lock().unwrap().projection.image_bound();
+        let registry = crate::reclamation::OwnerIoRegistry::new();
+        let session = registry.register(Uuid::new_v4(), 7).unwrap();
+        let mut wb = state_batch();
+        bundle
+            .fund_write(&mut wb, session.begin_write().unwrap())
+            .unwrap_err();
+        assert_eq!(bundle.remaining_charges(), before.as_slice());
+        assert_eq!(bundle.usage(), OwnerIoUsage::default());
+        assert_eq!(
+            runtime.state.lock().unwrap().projection.image_bound(),
+            image
+        );
+        assert!(wb.io_funding.is_empty());
+        assert!(session.capture_barrier().is_some());
+    }
+
+    #[test]
+    fn test_recovered_owner_uses_original_cumulative_ready_allowance() {
+        let runtime = runtime();
+        let mut original = limits();
+        original.ready_batches = 1;
+        let used = OwnerIoUsage {
+            uncompressed_bytes: 100,
+            log_entries: 1,
+            ready_batches: 1,
+            manifest_growth_bytes: 100,
+        };
+        let mut bundle = runtime.reserve_owner(original, used).unwrap();
+        assert_eq!(bundle.usage(), used);
+        assert_eq!(bundle.limits().ready_batches, 1);
+        assert_eq!(
+            original.remaining(used).unwrap().peer_images,
+            original.peer_images
+        );
+        let registry = crate::reclamation::OwnerIoRegistry::new();
+        let session = registry.register(Uuid::new_v4(), 7).unwrap();
+        bundle
+            .fund_write(&mut state_batch(), session.begin_write().unwrap())
+            .unwrap_err();
+        assert_eq!(bundle.usage(), used);
+    }
+
+    #[test]
+    fn test_wrong_engine_generation_cannot_reuse_prepaid_batch() {
+        let first = runtime();
+        let second = runtime();
+        let mut wb = state_batch();
+        first.prepare_internal(&mut wb, 0).unwrap();
+        first.validate(&wb).unwrap();
+        second.validate(&wb).unwrap_err();
+        // Prepaying twice must not replenish the original owner's allowance.
+        first.prepare_internal(&mut wb, 0).unwrap_err();
+    }
+
+    #[test]
+    fn test_merging_prepaid_batches_preserves_every_state_shape() {
+        let runtime = runtime();
+        let mut first = state_batch();
+        let mut second = WriteBatch::new();
+        second.set_state(8, 8, 0, b"split-child", &[6; 256]);
+        runtime.prepare_internal(&mut first, 0).unwrap();
+        runtime.prepare_internal(&mut second, 0).unwrap();
+        first.merge_write_batch(second);
+        runtime.validate(&first).unwrap();
+        assert_eq!(first.io_funding.len(), 2);
+    }
+
+    #[test]
+    fn test_bootstrap_copy_bound_includes_reused_slot_full_length() {
+        let data = tempfile::tempdir().unwrap();
+        let primary = tempfile::tempdir().unwrap();
+        let secondary = tempfile::tempdir().unwrap();
+        let layout = LocalIoLayout::open(
+            data.path(),
+            Some(primary.path()),
+            Some(secondary.path()),
+            1 << 20,
+            1,
+        )
+        .unwrap();
+        File::create(data.path().join("0.wal"))
+            .unwrap()
+            .set_len(8 << 20)
+            .unwrap();
+        let charges = layout.bootstrap_charges(4, true).unwrap();
+        assert!(
+            charges
+                .iter()
+                .filter(|charge| charge.bytes >= 16 << 20)
+                .count()
+                >= 3
+        );
+    }
+
+    #[test]
+    fn test_budgeted_engine_rejects_before_apply_when_headroom_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::Config::new(1 << 20);
+        let engine = crate::RfEngine::open_with_io_budget(
+            dir.path(),
+            &cfg,
+            None,
+            None,
+            crate::IoAdmissionConfig {
+                minimum_free: 0,
+                admission_headroom: u64::MAX,
+            },
+        )
+        .unwrap();
+        engine.write(state_batch()).unwrap_err();
+        assert!(engine.get_state(7, b"metadata").is_none());
+        engine.stop_worker(true);
+    }
+
+    #[test]
+    fn test_budgeted_restart_preserves_historical_metadata_peak() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::new(4096);
+        cfg.epoch_rotate_len = 8;
+        cfg.delay_compaction_epoches = 1;
+        cfg.disable_compaction = true;
+        {
+            let engine = crate::RfEngine::open(dir.path(), &cfg, None, None).unwrap();
+            let mut large = WriteBatch::new();
+            large.set_state(7, 7, 0, b"historical", &vec![5; 1 << 20]);
+            engine.write(large).unwrap();
+            let mut deleted = WriteBatch::new();
+            deleted.set_state(7, 7, 0, b"historical", b"");
+            engine.write(deleted).unwrap();
+        }
+        cfg.disable_compaction = false;
+        let engine = crate::RfEngine::open_with_io_budget(
+            dir.path(),
+            &cfg,
+            None,
+            None,
+            crate::IoAdmissionConfig {
+                minimum_free: 0,
+                admission_headroom: 0,
+            },
+        )
+        .unwrap();
+        let runtime = engine.io_runtime.as_ref().unwrap();
+        let state = runtime.state.lock().unwrap();
+        assert!(state.window_bound >= 1 << 20);
+        assert!(state.projection.image_bound() < 1 << 20);
+        drop(state);
+        assert!(engine.get_state(7, b"historical").is_none());
+        engine.stop_worker(true);
     }
 }

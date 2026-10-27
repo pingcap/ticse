@@ -622,6 +622,21 @@ Invariant:
   write debt and invalidates samples. A budgeted compaction cannot retry a spent
   scope after a partial output. IO routing alone does not enable admission:
   producer and startup reservations must be installed before accepting traffic.
+  `open_with_io_budget` establishes the shared domain: lock before migration,
+  prepay full-slot copy/repair before bootstrap mutations, decode every pending
+  authoritative epoch, and reserve async replay plus future compaction before
+  publishing workers. Historical intermediate state images set the rewrite
+  high-water mark even when the latest recovered state deleted them. Recovery
+  completion syncs the entire queued async suffix before settling its ticket.
+  The opt-in API rejects CLI/disabled-compaction modes rather than omitting a
+  required path. Server activation additionally requires pre-Raft producer
+  admission and explicit idle-epoch sealing; ordinary `open` is unchanged.
+- The backend-issued owner bundle retains original limits and cumulative usage.
+  Recovery requotes only remaining encoded bytes, entries, Ready count and
+  metadata growth; peer-image count is a per-Ready maximum. Actual WriteBatch
+  funding splits this original all-device claim and atomically grows the shared
+  rewrite escrow before apply. Equal-size owner-marker replacement is allowed;
+  introducing an unquoted retained metadata key or larger value is rejected.
 - Drain-owner IO uses an engine-issued session and monotonic write revision.
   WriteBatch merging preserves its tokens. A later write invalidates an older
   barrier; old engine incarnations cannot release a restarted owner. Proof

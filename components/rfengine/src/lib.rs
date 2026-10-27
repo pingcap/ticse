@@ -27,6 +27,9 @@ pub mod dfs_worker;
 pub mod disk_budget;
 pub mod engine;
 pub mod io_budget;
+mod io_metadata;
+mod io_recovery;
+pub use io_recovery::IoAdmissionConfig;
 pub mod iterator;
 pub mod load;
 mod log_batch;
@@ -48,7 +51,10 @@ use std::num::ParseIntError;
 pub use bg_service_worker::*;
 pub use dfs_worker::*;
 pub use engine::*;
-pub use io_budget::{LocalIoLayout, OwnerIoBundle, OwnerIoLimits, OwnerIoQuote};
+pub use io_budget::{
+    LocalIoLayout, MAX_PREPAID_WAL_BATCH_SIZE, OwnerIoBundle, OwnerIoLimits, OwnerIoQuote,
+    OwnerIoUsage,
+};
 use iterator::*;
 pub use log_batch::RaftLogOp;
 use metrics::*;

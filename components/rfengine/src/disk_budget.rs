@@ -411,6 +411,31 @@ impl MaintenanceWindow {
         Ok(())
     }
 
+    /// Transfers an already prepaid original-owner increment into the reusable
+    /// escrow without reserving a second time or refunding its pending charge.
+    pub(crate) fn absorb_reserved(
+        &self,
+        mut increment: WriteReservation,
+    ) -> Result<(), (BudgetError, WriteReservation)> {
+        if !Arc::ptr_eq(&self.budget, &increment.budget) {
+            return Err((
+                BudgetError::Invalid("maintenance increment belongs to another budget"),
+                increment,
+            ));
+        }
+        let mut state = self.state.lock().unwrap();
+        let mut charges = state.charges.clone();
+        charges.extend_from_slice(&increment.charges);
+        match normalize(&charges) {
+            Ok(charges) => {
+                state.charges = charges;
+                increment.charges.clear();
+                Ok(())
+            }
+            Err(error) => Err((error, increment)),
+        }
+    }
+
     /// Retries only a directory sync whose old MANIFEST descriptor is already
     /// retired. A generic failed write cannot claim this recovery path.
     pub(crate) fn retry_manifest_retirement(&self) -> Result<(), crate::Error> {
@@ -553,6 +578,20 @@ impl Drop for MaintenanceLease {
 }
 
 impl WriteReservation {
+    /// Restores an unstarted partition without changing the ledger's total P.
+    pub(crate) fn merge(&mut self, mut other: Self) -> Result<(), BudgetError> {
+        if !Arc::ptr_eq(&self.budget, &other.budget) {
+            return Err(BudgetError::Invalid(
+                "reservation merge belongs to another budget",
+            ));
+        }
+        let mut charges = self.charges.clone();
+        charges.extend_from_slice(&other.charges);
+        self.charges = normalize(&charges)?;
+        other.charges.clear();
+        Ok(())
+    }
+
     /// Returns this ticket's normalized pending charges for diagnosis.
     pub fn charges(&self) -> &[DeviceCharge] {
         &self.charges

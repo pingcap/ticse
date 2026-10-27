@@ -44,6 +44,8 @@ use tikv_util::{
 use crate::{
     budgeted_io::BatchIoStages,
     config::Config,
+    io_budget::{IoRuntime, LocalIoLayout, OwnerIoBundle, OwnerIoLimits, OwnerIoUsage},
+    io_recovery::{IoAdmissionConfig, RecoveryContext, RecoveryIoPlan},
     log_batch::{RaftLogBlock, RaftLogs},
     manifest::{Manifest, manifest_path, persist_change_set},
     metrics::*,
@@ -111,7 +113,22 @@ impl RfEngine {
         data_dir: Option<&Path>, // for check panic mark file exists
         dfs: Option<Arc<dyn Dfs>>,
     ) -> Result<Self> {
-        let core = RfEngineCore::open(dir, cfg, data_dir, dfs)?;
+        let core = RfEngineCore::open(dir, cfg, data_dir, dfs, None)?;
+        Ok(Self {
+            core: Arc::new(core),
+        })
+    }
+
+    /// Opens with a shared per-device IO ledger. Bootstrap repair and every
+    /// uncompacted recovery epoch are prepaid before worker publication.
+    pub fn open_with_io_budget(
+        dir: &Path,
+        cfg: &Config,
+        data_dir: Option<&Path>,
+        dfs: Option<Arc<dyn Dfs>>,
+        policy: IoAdmissionConfig,
+    ) -> Result<Self> {
+        let core = RfEngineCore::open(dir, cfg, data_dir, dfs, Some(policy))?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -151,6 +168,8 @@ pub struct RfEngineCore {
 
     /// Engine-owned identity for Store drain IO and reclamation callbacks.
     pub(crate) owner_io: OwnerIoRegistry,
+    pub(crate) io_runtime: Option<Arc<IoRuntime>>,
+    pub(crate) recovery_io: std::collections::HashMap<u32, BatchIoStages>,
 
     /// A unique id for this engine instance.
     pub(crate) engine_id: Arc<AtomicU64>,
@@ -202,7 +221,13 @@ impl RfEngineCore {
         cfg: &Config,
         data_dir: Option<&Path>,
         dfs: Option<Arc<dyn Dfs>>,
+        io_policy: Option<IoAdmissionConfig>,
     ) -> Result<Self> {
+        if io_policy.is_some() && (cfg.disable_compaction || cfg.cli_mode) {
+            return Err(Error::Other(
+                "physical IO admission requires all normal engine workers".to_owned(),
+            ));
+        }
         if !cfg!(feature = "testexport")
             && (cfg.rlog_file_size.0 < MIN_RLOG_FILE_SIZE || cfg.rlog_file_size.0 > u32::MAX as u64)
         {
@@ -242,6 +267,33 @@ impl RfEngineCore {
         let wal_sync_dir = (!cfg.wal_sync_dir.is_empty()).then(|| PathBuf::from(&cfg.wal_sync_dir));
         let wal_secondary_dir =
             (!cfg.wal_secondary_dir.is_empty()).then(|| PathBuf::from(&cfg.wal_secondary_dir));
+        // Establish exclusive ownership before migration, copies, tail repair,
+        // or MANIFEST cleanup. Root/LOCK bootstrap precedes data admission.
+        create_dir_all(dir)?;
+        let lock = match try_acquire_lock_file(dir)? {
+            Some(lock) => lock,
+            None => panic!("{}", lock_conflict_message(dir)),
+        };
+        let io_context = if let Some(policy) = io_policy {
+            for path in wal_sync_dir.iter().chain(wal_secondary_dir.iter()) {
+                create_dir_all(path)?;
+            }
+            let layout = Arc::new(LocalIoLayout::open(
+                dir,
+                wal_sync_dir.as_deref(),
+                wal_secondary_dir.as_deref(),
+                cfg.rlog_file_size.0,
+                cfg.delay_compaction_epoches as u64,
+            )?);
+            let budget = layout.new_budget(policy.minimum_free)?;
+            layout.refresh_space(&budget);
+            let bootstrap = budget
+                .try_reserve(&layout.bootstrap_charges(cfg.epoch_rotate_len, true)?, 0)?
+                .begin_io();
+            Some((layout, budget, bootstrap))
+        } else {
+            None
+        };
         init_wal_files(
             dir,
             wal_sync_dir.as_ref(),
@@ -249,14 +301,8 @@ impl RfEngineCore {
             cfg.epoch_rotate_len,
         )?;
 
-        // Lock the rfengine directory to prevent concurrent opening.
-        let lock = match try_acquire_lock_file(dir)? {
-            Some(lock) => lock,
-            None => panic!("{}", lock_conflict_message(dir)),
-        };
-
         let engine_id = Arc::new(AtomicU64::new(0));
-        let manifest = Manifest::open(dir, engine_id.clone())?;
+        let mut manifest = Manifest::open(dir, engine_id.clone())?;
         let (service_tx, service_rx) = tikv_util::mpsc::unbounded();
         let compacted_epoch = Arc::new(AtomicU32::new(manifest.epoch_id));
         let wal_dir = wal_sync_dir.as_deref().unwrap_or(dir);
@@ -283,6 +329,31 @@ impl RfEngineCore {
                 cfg.wal_double_write_unhealthy_size.0 as usize,
             )?)
         };
+        let (io_runtime, recovery_io, load_io) =
+            if let Some((layout, budget, bootstrap)) = io_context {
+                layout.sync_bootstrap(cfg.epoch_rotate_len)?;
+                bootstrap.complete();
+                layout.refresh_space(&budget);
+                let plan = RecoveryIoPlan::prepare(
+                    dir,
+                    wal_dir,
+                    cfg,
+                    &manifest,
+                    RecoveryContext {
+                        layout: layout.clone(),
+                        budget: budget.clone(),
+                        policy: io_policy.unwrap(),
+                    },
+                )?;
+                let load_io = budget
+                    .try_reserve(&layout.bootstrap_charges(cfg.epoch_rotate_len, false)?, 0)?
+                    .begin_io();
+                manifest.maintenance_window = Some(plan.runtime.maintenance.clone());
+                manifest.io_runtime = Some(plan.runtime.clone());
+                (Some(plan.runtime), plan.epochs, Some(load_io))
+            } else {
+                (None, Default::default(), None)
+            };
         let dfs_worker_healthy = dfs_worker::Healthy::default();
         let peer_rlog_files = Arc::new(ArcSwap::from_pointee(manifest.peer_rlog_files()));
         #[cfg(any(test, feature = "testexport"))]
@@ -298,6 +369,8 @@ impl RfEngineCore {
             service_worker_handle: Mutex::new(None),
             engine_id,
             owner_io: OwnerIoRegistry::new(),
+            io_runtime,
+            recovery_io,
             lightweight: Arc::new(AtomicBool::new(cfg.lightweight_backup)),
             dfs_worker_healthy: dfs_worker_healthy.clone(),
             epoch_rotate_len: cfg.epoch_rotate_len,
@@ -328,6 +401,12 @@ impl RfEngineCore {
                 None
             };
 
+            if let Some(load_io) = load_io {
+                let runtime = en.io_runtime.as_ref().unwrap();
+                runtime.layout.sync_bootstrap(cfg.epoch_rotate_len)?;
+                load_io.complete();
+                runtime.layout.refresh_space(&runtime.budget);
+            }
             let lightweight_backup_args: Option<(LightweightBackupConfig, Arc<dyn Dfs>, bool)> =
                 if let Some(dfs) = dfs {
                     if data_dir.is_some() && panic_mark_dfs_worker_file_exists(data_dir.unwrap()) {
@@ -393,6 +472,38 @@ impl RfEngineCore {
         self.wal_sync_dir.as_ref().unwrap_or(&self.dir)
     }
 
+    /// Atomically prepays an owner's unfinished all-copy plan. Restore the
+    /// original limits and same-batch persisted usage, never a fresh allowance.
+    pub fn reserve_owner_io(
+        &self,
+        original: OwnerIoLimits,
+        used: OwnerIoUsage,
+    ) -> Result<OwnerIoBundle> {
+        let runtime = self
+            .io_runtime
+            .as_ref()
+            .ok_or_else(|| Error::Other("physical IO admission is not enabled".to_owned()))?;
+        runtime.layout.refresh_space(&runtime.budget);
+        Ok(runtime.reserve_owner(original, used)?)
+    }
+
+    /// Prepays an internal/normal producer before engine apply. A drain owner
+    /// must fund from its original bundle instead of calling this method.
+    pub fn prepare_io(&self, wb: &mut WriteBatch) -> Result<()> {
+        if let Some(runtime) = &self.io_runtime {
+            runtime.prepare_internal(wb, runtime.admission_headroom)?;
+        }
+        Ok(())
+    }
+
+    /// Refreshes all configured devices. Failure invalidates admission rather
+    /// than retaining a stale capacity observation.
+    pub fn refresh_io_space(&self) -> bool {
+        self.io_runtime
+            .as_ref()
+            .is_none_or(|runtime| runtime.layout.refresh_space(&runtime.budget))
+    }
+
     /// Registers the durable Store drain owner in this engine incarnation.
     /// Re-registration of the same owner returns its existing IO generation.
     pub fn register_owner_io(&self, owner_id: uuid::Uuid, peer_id: u64) -> Result<OwnerIoSession> {
@@ -406,13 +517,24 @@ impl RfEngineCore {
     }
 
     /// Applies and persists the write batch.
-    pub fn write(&self, wb: WriteBatch) -> Result<usize> {
+    pub fn write(&self, mut wb: WriteBatch) -> Result<usize> {
+        if let Some(runtime) = &self.io_runtime {
+            if wb.io_funding.is_empty() {
+                self.prepare_io(&mut wb)?;
+            }
+            runtime.validate(&wb)?;
+        }
         self.apply(&wb);
         self.persist(wb)
     }
 
     /// Applies the write batch to memory without persisting it to WAL.
     pub fn apply(&self, wb: &WriteBatch) {
+        if let Some(runtime) = &self.io_runtime {
+            runtime
+                .validate(wb)
+                .expect("unfunded batch reached engine apply");
+        }
         let offload_epoch = calc_offload_epoch(
             self.in_mem_rlog_epoch_count,
             &self.current_epoch_id,
@@ -431,6 +553,9 @@ impl RfEngineCore {
     /// accurate but ok to be used as metrics.
     pub fn persist(&self, wb: WriteBatch) -> Result<usize> {
         let timer = Instant::now();
+        if let Some(runtime) = &self.io_runtime {
+            runtime.validate(&wb)?;
+        }
         let (peers, owners, funding) = wb.into_io_parts();
         let mut io = BatchIoStages::new(
             funding,
