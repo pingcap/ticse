@@ -98,6 +98,14 @@ pub struct SpaceSample {
     completed_at_start: Vec<u128>,
 }
 
+/// Requires a capacity observation begun after backend retirement/completion.
+/// This is a sampling fence, not physical reclamation evidence by itself.
+#[derive(Debug)]
+pub struct SpaceFence {
+    generation: Uuid,
+    minimum_attempt: u128,
+}
+
 /// Pending bytes, before any of the corresponding IO starts. Dropping this
 /// ticket cancels only its unstarted portion. Splitting transfers ownership
 /// without increasing the global reservation.
@@ -190,6 +198,15 @@ impl DiskBudget {
             });
         }
         true
+    }
+
+    /// Captures a fresh-sample requirement after physical lifecycle evidence.
+    /// Existing and in-flight samples cannot satisfy this fence.
+    pub fn require_fresh_sample(&self) -> SpaceFence {
+        SpaceFence {
+            generation: self.generation,
+            minimum_attempt: self.state.lock().unwrap().sample_attempt + 1,
+        }
     }
 
     /// Returns a conservative unreserved byte count, including IO completed
@@ -590,6 +607,109 @@ impl WriteReservation {
         self.charges = normalize(&charges)?;
         other.charges.clear();
         Ok(())
+    }
+
+    /// Atomically rolls unused prepayment into the next complete plan while
+    /// retaining separate final clear/control obligations in this ticket.
+    ///
+    /// Only unstarted charges can be transferred; written/queued IO already
+    /// split out of this ticket stays charged independently. Fresh samples
+    /// must include live control tails and all completed IO. No old bytes are
+    /// reported as reclaimed. On any error both tickets and every device's
+    /// accounting remain unchanged, with no temporarily unreserved window.
+    pub fn rollover(
+        &mut self,
+        next: &[DeviceCharge],
+        retain: &[DeviceCharge],
+        fence: &SpaceFence,
+    ) -> Result<Self, BudgetError> {
+        if fence.generation != self.budget.generation {
+            return Err(BudgetError::Invalid(
+                "rollover sample belongs to another engine",
+            ));
+        }
+        let next = normalize(next)?;
+        let retain = normalize(retain)?;
+        for charge in &retain {
+            if self
+                .charges
+                .iter()
+                .find(|old| old.device == charge.device)
+                .is_none_or(|old| old.bytes < charge.bytes)
+            {
+                return Err(BudgetError::Invalid(
+                    "retained clear credit exceeds original ticket",
+                ));
+            }
+        }
+        let mut state = self.budget.state.lock().unwrap();
+        for charge in next.iter().chain(&retain) {
+            if !state
+                .devices
+                .iter()
+                .any(|device| device.limit.device == charge.device)
+            {
+                return Err(BudgetError::UnknownDevice(charge.device));
+            }
+        }
+        for device in &state.devices {
+            let sample = device
+                .sample
+                .as_ref()
+                .ok_or(BudgetError::UnknownSpace(device.limit.device))?;
+            if sample.attempt < fence.minimum_attempt {
+                return Err(BudgetError::UnknownSpace(device.limit.device));
+            }
+            let original = self
+                .charges
+                .iter()
+                .find(|old| old.device == device.limit.device)
+                .map_or(0, |old| old.bytes);
+            let retained = retain
+                .iter()
+                .find(|charge| charge.device == device.limit.device)
+                .map_or(0, |charge| charge.bytes);
+            let following = next
+                .iter()
+                .find(|charge| charge.device == device.limit.device)
+                .map_or(0, |charge| charge.bytes);
+            let other_pending = device.pending - u128::from(original);
+            let spent = device.completed - sample.completed_at_start;
+            // Do not use saturated available()+old: that loses an existing
+            // deficit and could invent capacity when other IO owns the disk.
+            let available = u128::from(sample.free)
+                .checked_sub(spent)
+                .and_then(|free| free.checked_sub(other_pending));
+            let required = u128::from(device.limit.minimum_free)
+                + u128::from(retained)
+                + u128::from(following);
+            if available.is_none_or(|free| free < required) {
+                return Err(BudgetError::Exhausted(device.limit.device));
+            }
+        }
+        for device in &mut state.devices {
+            let original = self
+                .charges
+                .iter()
+                .find(|old| old.device == device.limit.device)
+                .map_or(0, |old| old.bytes);
+            let retained = retain
+                .iter()
+                .find(|charge| charge.device == device.limit.device)
+                .map_or(0, |charge| charge.bytes);
+            let following = next
+                .iter()
+                .find(|charge| charge.device == device.limit.device)
+                .map_or(0, |charge| charge.bytes);
+            device.pending = device.pending - u128::from(original)
+                + u128::from(retained)
+                + u128::from(following);
+        }
+        self.charges = retain;
+        Ok(Self {
+            budget: self.budget.clone(),
+            charges: next,
+        })
     }
 
     /// Returns this ticket's normalized pending charges for diagnosis.

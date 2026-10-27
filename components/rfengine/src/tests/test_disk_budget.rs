@@ -294,3 +294,125 @@ fn test_maintenance_peak_checked_before_io_and_linked_manifest_is_not_retired() 
     sample(&budget, Some(700), Some(1000));
     window.try_lease().unwrap_err();
 }
+
+#[test]
+fn test_rollover_reuses_original_credit_without_double_full_reservation() {
+    let budget = budget();
+    sample(&budget, Some(1000), Some(1000));
+    let mut original = budget.try_reserve(&[charge(1, 600)], 0).unwrap();
+    let fence = budget.require_fresh_sample();
+    sample(&budget, Some(1000), Some(1000));
+    budget.try_reserve(&[charge(1, 700)], 0).unwrap_err();
+    let next = original
+        .rollover(&[charge(1, 700)], &[charge(1, 100)], &fence)
+        .unwrap();
+    assert_eq!(original.charges(), &[charge(1, 100)]);
+    assert_eq!(next.charges(), &[charge(1, 700)]);
+    assert_eq!(budget.available_bytes(1).unwrap(), 200);
+    drop(original);
+    assert_eq!(budget.available_bytes(1).unwrap(), 300);
+    drop(next);
+    assert_eq!(budget.available_bytes(1).unwrap(), 1000);
+}
+
+#[test]
+fn test_cross_device_rollover_failure_preserves_every_original_charge() {
+    let budget = budget();
+    sample(&budget, Some(1000), Some(1000));
+    let mut original = budget
+        .try_reserve(&[charge(1, 600), charge(2, 600)], 0)
+        .unwrap();
+    let before = original.charges().to_vec();
+    let fence = budget.require_fresh_sample();
+    sample(&budget, Some(1000), Some(700));
+    assert!(matches!(
+        original.rollover(
+            &[charge(1, 700), charge(2, 700)],
+            &[charge(1, 50), charge(2, 50)],
+            &fence
+        ),
+        Err(BudgetError::Exhausted(2))
+    ));
+    assert_eq!(original.charges(), before.as_slice());
+    assert_eq!(budget.available_bytes(1).unwrap(), 400);
+    assert_eq!(budget.available_bytes(2).unwrap(), 100);
+    let fence = budget.require_fresh_sample();
+    sample(&budget, Some(1000), Some(1000));
+    let next = original
+        .rollover(
+            &[charge(1, 350), charge(1, 350), charge(2, 700)],
+            &[charge(1, 50), charge(2, 50)],
+            &fence,
+        )
+        .unwrap();
+    assert_eq!(next.charges(), &[charge(1, 700), charge(2, 700)]);
+    assert_eq!(budget.available_bytes(1).unwrap(), 250);
+    assert_eq!(budget.available_bytes(2).unwrap(), 250);
+}
+
+#[test]
+fn test_rollover_does_not_refund_consumed_io_or_live_tail_baseline() {
+    let budget = budget();
+    sample(&budget, Some(1000), Some(1000));
+    let mut original = budget.try_reserve(&[charge(1, 600)], 0).unwrap();
+    original
+        .split(&[charge(1, 200)])
+        .unwrap()
+        .begin_io()
+        .complete();
+    let fence = budget.require_fresh_sample();
+    // The live control tail occupies real bytes in this post-IO observation.
+    sample(&budget, Some(500), Some(1000));
+    original
+        .rollover(&[charge(1, 400)], &[charge(1, 100)], &fence)
+        .unwrap_err();
+    assert_eq!(original.charges(), &[charge(1, 400)]);
+    let fence = budget.require_fresh_sample();
+    sample(&budget, Some(800), Some(1000));
+    let next = original
+        .rollover(&[charge(1, 600)], &[charge(1, 100)], &fence)
+        .unwrap();
+    assert_eq!(budget.available_bytes(1).unwrap(), 100);
+    assert_eq!(next.charges(), &[charge(1, 600)]);
+}
+
+#[test]
+fn test_rollover_rejects_inflight_sample_and_previous_engine_fence() {
+    let budget = budget();
+    sample(&budget, Some(1000), Some(1000));
+    let mut original = budget.try_reserve(&[charge(1, 500)], 0).unwrap();
+    let inflight = budget.begin_sample();
+    let fence = budget.require_fresh_sample();
+    assert!(budget.finish_sample(inflight, &[Some(1000), Some(1000)]));
+    original
+        .rollover(&[charge(1, 500)], &[], &fence)
+        .unwrap_err();
+    assert_eq!(original.charges(), &[charge(1, 500)]);
+    let restarted = DiskBudget::new(&[DeviceLimit {
+        device: 1,
+        minimum_free: 100,
+    }])
+    .unwrap();
+    let foreign = restarted.require_fresh_sample();
+    sample(&budget, Some(1000), Some(1000));
+    original
+        .rollover(&[charge(1, 500)], &[], &foreign)
+        .unwrap_err();
+    assert_eq!(original.charges(), &[charge(1, 500)]);
+}
+
+#[test]
+fn test_rollover_cannot_hide_other_pending_deficit_with_saturated_free_space() {
+    let budget = budget();
+    sample(&budget, Some(2000), Some(1000));
+    let mut original = budget.try_reserve(&[charge(1, 500)], 0).unwrap();
+    let other = budget.try_reserve(&[charge(1, 1000)], 0).unwrap();
+    let fence = budget.require_fresh_sample();
+    sample(&budget, Some(700), Some(1000));
+    assert_eq!(budget.available_bytes(1).unwrap(), 0);
+    original
+        .rollover(&[charge(1, 100)], &[], &fence)
+        .unwrap_err();
+    assert_eq!(original.charges(), &[charge(1, 500)]);
+    drop(other);
+}
