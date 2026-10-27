@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 
+from slo_policy import load_policy
 from witness_profile import SHAPES, resources, shape
 
 
@@ -70,6 +71,17 @@ def render(args) -> tuple[dict, dict]:
     density_mode = getattr(args, "density_mode", "low")
     if density_mode not in ("low", "high"):
         raise ValueError("density-mode must be low or high")
+    policy_path = getattr(args, "slo_policy", None)
+    if density_mode == "high":
+        if getattr(args, "full_region_limit", None) is not None:
+            raise ValueError("high-density calibration cannot predeclare a full-region-limit")
+        if policy_path is None:
+            raise ValueError("high-density runs require a frozen --slo-policy")
+        _, slo_policy_sha256 = load_policy(policy_path)
+    else:
+        if policy_path is not None:
+            raise ValueError("an SLO policy is only valid for high-density runs")
+        slo_policy_sha256 = None
     tikv_repo, tikv_tag = image(args.tikv_image)
     pd_repo, pd_tag = image(args.pd_image)
     tidb_repo, tidb_tag = image(args.tidb_image)
@@ -205,7 +217,8 @@ def render(args) -> tuple[dict, dict]:
     if full_region_limit is not None and full_region_limit <= 0:
         raise ValueError("full-region-limit must be a positive calibrated count")
     reservation = resources(manifest)
-    identity = {"schema_version": 1, "shape": profile["name"], "density_mode": density_mode, "full_region_limit": full_region_limit,
+    identity = {"schema_version": 1, "shape": profile["name"], "density_mode": density_mode,
+                "full_region_limit": full_region_limit, "slo_policy_sha256": slo_policy_sha256,
                 "resource_envelope": reservation, "cluster_names": reservation["clusters"], "run_id": args.run_id, "pool": POOL, "pool_id": POOL_ID,
                 "priority": manifest.get("priority", 50),
                 "rms": RMS, "tikv_sha": args.tikv_sha, "pd_sha": args.pd_sha,
@@ -224,6 +237,8 @@ def main():
     parser.add_argument("--shape", choices=SHAPES, default="legacy")
     parser.add_argument("--density-mode", choices=("low", "high"), default="low")
     parser.add_argument("--full-region-limit", type=int, help="measured sustainable per-Full peer count for this exact specification; required before low-density faults")
+    parser.add_argument("--slo-policy", type=Path,
+                        help="required for high-density runs; exact policy SHA is frozen in run identity")
     parser.add_argument("--tikv-sha", required=True)
     parser.add_argument("--pd-sha", required=True)
     for component in ("tikv", "pd", "tidb", "worker", "client", "minio"):

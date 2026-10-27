@@ -17,7 +17,8 @@ from witness_profile import quantity, shape
 
 PAIRS = {"2:2:1": "2:2:2", "3:3:1": "3:3:3"}
 MATCHED_IDENTITY_FIELDS = ("tikv_sha", "pd_sha", "images", "monitor_images",
-                           "density_mode", "full_region_limit", "pool", "pool_id")
+                           "density_mode", "full_region_limit", "slo_policy_sha256",
+                           "pool", "pool_id")
 MATCHED_DENSITY_FIELDS = ("schema_version", "table", "seed", "target_regions",
                           "rows", "value_bytes", "payload_bytes", "key_range")
 MATCHED_DATA_FIELDS = ("n", "payload_bytes", "checksum", "versions", "min_id", "max_id")

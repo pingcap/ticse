@@ -162,6 +162,14 @@ python3 scripts/witness-e2e/render.py \
   --output /private/tmp/witness-20261027-a
 ```
 
+For a high-density run, also pass `--density-mode high --slo-policy
+/private/path/policy.json`. The renderer validates the strict policy schema and
+freezes the exact file SHA-256 in `identity.json` before allocation. The policy
+fixes minimum steady duration/sample count/throughput, maximum read/write P99,
+per-Full CPU/RSS limits, permitted W pressure events, and whether a failure
+bracket is required. Do not choose or edit these thresholds after observing a
+run.
+
 The `--monitor-images` input is a JSON map with exactly four keys:
 `prometheus`, `grafana`, `initializer`, `reloader`. Pin each to a domestic
 domestic full-SHA tag or sha256 digest even though replicas are zero, so the
@@ -335,6 +343,24 @@ unlabelled process start/CPU/RSS and witness peer/applied/pressure counters.
 The steady result rejects a TiKV restart, counter rollback or missing sample;
 it derives per-Store average CPU over the uninterrupted window, sampled peak
 RSS and counter deltas, then aggregates them by Full/W role.
+
+After at least two independently frozen high-density runs of one shape, build
+the operating-limit report with the same policy file:
+
+```bash
+python3 scripts/witness-e2e/calibrate.py \
+  --policy /private/path/policy.json \
+  --run "$DENSITY_1" --run "$DENSITY_2" --run "$DENSITY_3" \
+  --output "$PRIVATE_REPORT/calibration.json"
+```
+
+The analyzer requires isolated DFS/run identities, identical source/runtime
+image/data/workload/volume evidence and strictly increasing per-Full peer counts.
+It rejects any fault artifact and pass-after-fail sequence. It reports a
+`calibrated_full_region_limit` only when one stage passes and a strictly higher
+stage fails the pre-bound policy; otherwise it reports only a lower bound or an
+incomplete calibration. The low-density `--full-region-limit` must come from
+that bracketed result, not from a requested split count.
 
 `compare.py` accepts only the exact `2:2:1` / `2:2:2` or `3:3:1` / `3:3:3`
 pair. It fails closed unless both arms have distinct DFS namespaces, identical

@@ -30,6 +30,7 @@ def module(name, file):
 render = module('witness_render', 'render.py')
 run = module('witness_run', 'run.py')
 compare = module('witness_compare', 'compare.py')
+calibrate = module('witness_calibrate', 'calibrate.py')
 pd_source = module('witness_pd_source', 'verify_pd_source.py')
 tidb_source = module('witness_tidb_source', 'verify_tidb_source.py')
 image_absence = module('witness_image_absence', 'check_companion_image_absent.py')
@@ -38,6 +39,22 @@ PD_SHA = 'b' * 40
 TIDB_SHA = 'a5d81bc883742c66a38ab33a99bfd4bff17b36ef'
 IMAGE = 'hub.pingcap.net/example/tikv:' + SHA + '-amd64'
 DIGEST = 'hub.pingcap.net/example/base@sha256:' + 'c' * 64
+
+
+def write_slo_policy(directory):
+    path=directory/'high-density-slo.json'
+    path.write_text(json.dumps({
+        'schema_version':1,'name':'offline-high-density-fixture',
+        'min_steady_seconds':60,'min_samples':4,
+        'min_throughput_ops_per_second':90,
+        'max_read_p99_microseconds':500,'max_write_p99_microseconds':500,
+        'max_full_store_average_cpu_cores':.8,
+        'max_full_store_peak_rss_bytes':2000,
+        'max_witness_pressure_write_rejections_delta':0,
+        'max_witness_pressure_flush_requests_delta':0,
+        'require_failure_bracket':True,
+    },sort_keys=True))
+    return path
 
 
 def config(directory):
@@ -179,6 +196,8 @@ class ManifestTests(unittest.TestCase):
 class GroupedProfileTests(unittest.TestCase):
     def render_profile(self, directory, name, mode='low'):
         args=config(directory);args.shape=name;args.density_mode=mode;args.full_region_limit=10
+        if mode=='high':
+            args.slo_policy=write_slo_policy(directory);args.full_region_limit=None
         with mock.patch.dict(os.environ, {'WITNESS_S3_KEY_ID':'fixture-key','WITNESS_S3_SECRET_KEY':'fixture-secret'}):
             manifest,identity=render.render(args)
         args.output.mkdir(mode=0o700)
@@ -226,6 +245,21 @@ class GroupedProfileTests(unittest.TestCase):
                     anti=value['affinity']['podAntiAffinity']['requiredDuringSchedulingIgnoredDuringExecution'][0]
                     self.assertEqual(anti['labelSelector']['matchLabels'],value['podLabels'])
                 self.assertEqual((full_count,log_count),(full,witness))
+
+    def test_high_density_render_requires_and_freezes_exact_slo_policy(self):
+        with tempfile.TemporaryDirectory() as raw:
+            directory=Path(raw);args=config(directory)
+            args.shape='2:2:1';args.density_mode='high';args.full_region_limit=None
+            with mock.patch.dict(os.environ,{'WITNESS_S3_KEY_ID':'fixture-key',
+                                              'WITNESS_S3_SECRET_KEY':'fixture-secret'}), \
+                    self.assertRaisesRegex(ValueError,'slo-policy'):
+                render.render(args)
+            args.slo_policy=write_slo_policy(directory)
+            with mock.patch.dict(os.environ,{'WITNESS_S3_KEY_ID':'fixture-key',
+                                              'WITNESS_S3_SECRET_KEY':'fixture-secret'}):
+                _,identity=render.render(args)
+            self.assertEqual(identity['slo_policy_sha256'],hashlib.sha256(
+                args.slo_policy.read_bytes()).hexdigest())
 
     def test_grouped_placement_requires_one_peer_from_each_exact_group(self):
         for name in ['2:2:1','2:2:2']:
@@ -634,6 +668,7 @@ class ComparisonTests(unittest.TestCase):
         args.shape = shape_name
         args.density_mode = 'high'
         args.full_region_limit = None
+        args.slo_policy = write_slo_policy(root)
         args.output = directory
         with mock.patch.dict(os.environ, {'WITNESS_S3_KEY_ID':'fixture-key',
                                           'WITNESS_S3_SECRET_KEY':'fixture-secret'}):
@@ -739,6 +774,57 @@ class ComparisonTests(unittest.TestCase):
     def paired(self, root):
         return (self.create_arm(root,'witness-arm','2:2:1'),
                 self.create_arm(root,'control-arm','2:2:2'))
+
+    def calibration_stage(self, root, run_id, target_regions, throughput):
+        directory=self.create_arm(root,run_id,'2:2:1')
+        total=target_regions+2
+        density_intent=json.loads((directory/'density-intent.json').read_text())
+        density_intent['target_regions']=target_regions
+        density=json.loads((directory/'density.json').read_text())
+        density.update(target_regions=target_regions,actual_table_regions=target_regions,
+                       total_region_count=total,membership_sha256=f'membership{target_regions}')
+        density['peer_counts']={str(index):total//2 for index in range(1,5)}|{'5':total}
+        density['group_summary']={
+            'A':{'stores':2,'min':total//2,'mean':total/2,'max':total//2,'total':total},
+            'B':{'stores':2,'min':total//2,'mean':total/2,'max':total//2,'total':total},
+            'W':{'stores':1,'min':total,'mean':total,'max':total,'total':total},
+        }
+        steady=json.loads((directory/'steady.json').read_text())
+        steady['density_membership_sha256']=density['membership_sha256']
+        steady['workload']['throughput_ops_per_second']=throughput
+        witness=steady['runtime_metrics']['stores']['5']
+        witness['witness_peer_count_min']=witness['witness_peer_count_max']=total
+        steady['runtime_metrics']['by_role']['witness']['max_witness_peer_count']=total
+        (directory/'density-intent.json').write_text(json.dumps(density_intent))
+        (directory/'density.json').write_text(json.dumps(density))
+        (directory/'steady.json').write_text(json.dumps(steady))
+        return directory
+
+    def test_high_density_calibration_emits_only_a_bracketed_limit(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root=Path(raw);policy=write_slo_policy(root)
+            low=self.calibration_stage(root,'density-low',4,100)
+            middle=self.calibration_stage(root,'density-middle',8,100)
+            high=self.calibration_stage(root,'density-high',12,50)
+            result=calibrate.calibrate([high,low,middle],policy)
+            self.assertEqual(result['status'],'bracketed')
+            self.assertEqual(result['sustainable_full_peer_count_lower_bound'],5)
+            self.assertEqual(result['first_failing_full_peer_count'],7)
+            self.assertEqual(result['calibrated_full_region_limit'],5)
+            self.assertEqual([stage['passed'] for stage in result['stages']],[True,True,False])
+            self.assertIn('throughput below policy',result['stages'][-1]['violations'])
+
+    def test_high_density_calibration_rejects_post_failure_pass_and_fault_artifacts(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root=Path(raw);policy=write_slo_policy(root)
+            low=self.calibration_stage(root,'density-low',4,100)
+            middle=self.calibration_stage(root,'density-middle',8,50)
+            high=self.calibration_stage(root,'density-high',12,100)
+            with self.assertRaisesRegex(RuntimeError,'non-monotonic'):
+                calibrate.calibrate([low,middle,high],policy)
+            (low/'node-fault-live-pd.json').write_text('{}')
+            with self.assertRaisesRegex(RuntimeError,'fault evidence'):
+                calibrate.calibrate([low,middle],policy)
 
     def add_fault(self,directory,mode,region_ids,protocol_bounds,sql_bounds=None):
         density=json.loads((directory/'density.json').read_text())
