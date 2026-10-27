@@ -212,8 +212,9 @@ class Experiment:
             for key, amount in resource(value).items():
                 occupied[key] += amount
         free = {key: total[key] - non_testbed[key] - occupied[key] for key in fields}
-        # TCMS rounds each fractional container CPU up, then adds two synthetic
-        # monitors and the SDK. Actual Pods remain bounded by discovery at 7 CPU.
+        # TCMS rounds each fractional container CPU up, then adds one synthetic
+        # monitor per rendered cluster and the SDK. Discovery checks actual Pods
+        # against this same manifest's unrounded envelope.
         required = resources(json.loads((self.directory / "testbed.json").read_text()))["scheduler"]
         evidence = {"at": utc(), "total": total, "non_testbed": non_testbed,
                     "testbed_count": len(testbeds), "testbed_occupation": occupied,

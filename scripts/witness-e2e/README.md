@@ -37,11 +37,14 @@ is not measured mount capacity, an enforced quota, an instance SKU or cost savin
   accounting fails closed. The vcore-usages summary alone can overstate free
   resources. TCMS's persisted pool metadata only stores CPU/memory; its zero
   fastDisk field does not describe live RMS disk capacity.
-- The simulated scheduler request is 11.5 CPU / 25076 MiB / 3 fast disks: TCMS
-  rounds fractional container CPUs up and accounts for two synthetic monitors
-  and the SDK. All three resources must be free immediately before submission.
-  Actual Pod requests must still total at most 7 CPU at discovery. Passing
-  capacity checks does not bypass higher-priority jobs or promise allocation.
+- The simulated scheduler request is recomputed from the rendered manifest:
+  TCMS rounds fractional container CPUs up and accounts for one synthetic
+  monitor per cluster plus the SDK. The legacy fixture uses 11.5 CPU / 25076
+  MiB / 3 fast disks; grouped shapes have different envelopes listed in the
+  heterogeneous plan. All three resources must be free immediately before
+  submission. Discovery compares actual Pod requests with that run's unrounded
+  manifest envelope. Passing capacity checks does not bypass higher-priority
+  jobs or promise allocation.
   An empty `tcctl testbed list` is not proof that the pool is empty; check HTTP
   errors and owner filtering. Keep the original priority and resource shape.
 - Reference conversation: `Raft IO fairness PR - test report`
