@@ -6,7 +6,6 @@
 use std::collections::VecDeque;
 
 use kvproto::{metapb::RegionEpoch, raft_cmdpb::RaftCmdRequest};
-use protobuf::Message;
 use raft::eraftpb::{ConfChange, ConfChangeType, ConfChangeV2, Entry, EntryType};
 
 use super::witness_pressure::{MAX_UNCOMMITTED_BUSINESS_BYTES, MAX_UNCOMMITTED_BUSINESS_ENTRIES};
@@ -207,16 +206,18 @@ pub fn request_adds_witness(request: &RaftCmdRequest) -> bool {
 /// transaction entries are never decrypted or inspected by this classifier.
 pub fn entry_adds_witness(entry: &Entry) -> bool {
     let context = match entry.get_entry_type() {
-        EntryType::EntryConfChange => ConfChange::parse_from_bytes(entry.get_data())
+        EntryType::EntryConfChange => protobuf::parse_from_bytes::<ConfChange>(entry.get_data())
             .ok()
             .map(|mut change| change.take_context()),
-        EntryType::EntryConfChangeV2 => ConfChangeV2::parse_from_bytes(entry.get_data())
-            .ok()
-            .map(|mut change| change.take_context()),
+        EntryType::EntryConfChangeV2 => {
+            protobuf::parse_from_bytes::<ConfChangeV2>(entry.get_data())
+                .ok()
+                .map(|mut change| change.take_context())
+        }
         _ => None,
     };
     context
-        .and_then(|context| RaftCmdRequest::parse_from_bytes(&context).ok())
+        .and_then(|context| protobuf::parse_from_bytes::<RaftCmdRequest>(&context).ok())
         .is_some_and(|request| request_adds_witness(&request))
 }
 
