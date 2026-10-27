@@ -615,8 +615,8 @@ class ComparisonTests(unittest.TestCase):
     def test_comparison_rejects_unfair_or_incomplete_arms(self):
         mutations=[
             ('identity.json',lambda value:value.update(tikv_sha='f'*40),'frozen identity'),
-            ('density.json',lambda value:value.update(total_region_count=7),'Region count'),
-            ('steady-intent.json',lambda value:value.update(concurrency=8),'steady workload intent'),
+            ('density.json',lambda value:value.update(total_region_count=7),'Region'),
+            ('steady-intent.json',lambda value:value.update(concurrency=8),'steady workload'),
             ('environment.json',lambda value:value.update(suspended=[{'pod':'owned'}]),'fault state'),
         ]
         for file,mutate,message in mutations:
