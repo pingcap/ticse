@@ -82,6 +82,8 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(logs['cluster']['name'], 'tc')
             self.assertNotIn('pd', logs); self.assertNotIn('tidb', logs)
             self.assertEqual(full['tikv']['replicas'], 3); self.assertEqual(logs['tikv']['replicas'], 2)
+            self.assertEqual(full['tikv']['requests']['memory'], '4Gi')
+            self.assertEqual(logs['tikv']['requests']['memory'], '2Gi')
             self.assertEqual(full['tikv']['config']['raftstore']['store-capability'], 'full')
             self.assertEqual(logs['tikv']['config']['raftstore']['store-capability'], 'log-only')
             self.assertEqual(full['tikv']['config']['server']['labels']['store-class'], 'full')
