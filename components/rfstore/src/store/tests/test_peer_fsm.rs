@@ -4767,3 +4767,6 @@ fn test_witness_gc_recovers_atomic_boundary_after_crash() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[path = "test_witness_transfer_topology.rs"]
+mod witness_transfer_topology_tests;
