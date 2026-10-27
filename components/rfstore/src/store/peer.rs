@@ -79,7 +79,7 @@ use uuid::Uuid;
 
 use super::{recovery_status::RegionSize, witness_pressure::WitnessPressure, *};
 use crate::{
-    RaftRouter,
+    RaftRouter, RaftStoreRouter,
     errors::*,
     store::metrics::{
         COLD_REGION_COUNT, COLD_REGION_STATE_TRANSITION_COUNTER_VEC, ENCRYPTION_APPLY_PAUSED_PEERS,
@@ -1763,7 +1763,7 @@ impl Peer {
         let task = super::worker::ReadTask::WitnessResources {
             peer_id,
             callback: Box::new(move |usage, available| {
-                let _ = router.send_casual_msg(
+                router.send_casual_msg(
                     region_id,
                     CasualMessage::WitnessResources {
                         peer_id,
