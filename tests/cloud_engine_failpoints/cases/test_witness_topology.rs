@@ -26,10 +26,11 @@ use txn_types::Key;
 
 use super::FailpointGuard;
 
-fn new_topology_cluster() -> Cluster<NodeCluster> {
+fn create_witness_cluster(full_follower: bool) -> Cluster<NodeCluster> {
     let mut cluster = new_node_cluster(0, 3);
     configure_for_merge(&mut cluster);
     cluster.cfg.raft_store.split_region_check_tick_interval = ReadableDuration::secs(600);
+    cluster.cfg.raft_store.witness_pressure_sample_interval = ReadableDuration::millis(100);
     cluster.pd_client.disable_default_operator();
     let engines = cluster.create_engines();
     let region_id = cluster.bootstrap_conf_change(engines);
@@ -43,11 +44,58 @@ fn new_topology_cluster() -> Cluster<NodeCluster> {
     }
     cluster.cfg.raft_store.store_capability = StoreCapability::Full;
     let pd = cluster.pd_client.clone();
-    pd.must_add_peer(region_id, new_peer(3, 3));
+    if full_follower {
+        pd.must_add_peer(region_id, new_peer(3, 3));
+    }
     pd.must_add_peer(region_id, new_witness_peer(2, 2));
-    cluster.must_put(b"a", b"left");
-    cluster.must_put(b"z", b"right");
     cluster
+}
+
+fn new_topology_cluster() -> Cluster<NodeCluster> {
+    let mut cluster = create_witness_cluster(true);
+    put_after_pressure_ready(&mut cluster, b"a", b"left");
+    put_after_pressure_ready(&mut cluster, b"z", b"right");
+    cluster
+}
+
+fn is_witness_pressure(error: &kvproto::errorpb::Error) -> bool {
+    error.has_server_is_busy()
+        && error.get_server_is_busy().get_reason() == "witness retained-log pressure"
+}
+
+/// A changed epoch/restarted W needs a fresh resource session. Retry only this
+/// explicit transient admission error; all other failures remain immediate.
+fn put_after_pressure_ready(cluster: &mut Cluster<NodeCluster>, key: &[u8], value: &[u8]) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match cluster.put(key, value) {
+            Ok(()) => return,
+            Err(error) if is_witness_pressure(&error) => {
+                if Instant::now() >= deadline {
+                    let region = cluster.get_region(key);
+                    let evidence: Vec<_> = region
+                        .get_peers()
+                        .iter()
+                        .map(|peer| {
+                            let raft = cluster.get_raft_engine(peer.get_store_id());
+                            (
+                                peer.clone(),
+                                load_last_peer_state(&raft, peer.get_id()),
+                                cluster.raft_state(peer.get_id(), peer.get_store_id()),
+                                load_witness_apply_state(&raft, peer.get_id()),
+                            )
+                        })
+                        .collect();
+                    panic!(
+                        "witness pressure did not clear: {:?}, region {:?}, local evidence {:?}",
+                        error, region, evidence
+                    );
+                }
+                sleep_ms(10);
+            }
+            Err(error) => panic!("unexpected write admission error: {:?}", error),
+        }
+    }
 }
 
 fn wait_witness_region(cluster: &Cluster<NodeCluster>, region: &Region) {
@@ -132,8 +180,8 @@ fn test_log_store_split_merge_preserves_metadata_and_restarts_without_shards() {
     restart_witness(&mut cluster);
     wait_witness_region(&cluster, &left);
     wait_witness_region(&cluster, &right);
-    cluster.must_put(b"b", b"after-split");
-    cluster.must_put(b"y", b"after-split");
+    put_after_pressure_ready(&mut cluster, b"b", b"after-split");
+    put_after_pressure_ready(&mut cluster, b"y", b"after-split");
     must_get_equal(&cluster.get_engine(3), left.get_id(), b"b", b"after-split");
     must_get_equal(&cluster.get_engine(3), right.get_id(), b"y", b"after-split");
 
@@ -152,7 +200,7 @@ fn test_log_store_split_merge_preserves_metadata_and_restarts_without_shards() {
     shard_must_not_exist(&cluster.get_engine(2), left.get_id());
     restart_witness(&mut cluster);
     wait_witness_region(&cluster, &merged);
-    cluster.must_put(b"c", b"after-merge");
+    put_after_pressure_ready(&mut cluster, b"c", b"after-merge");
     must_get_equal(&cluster.get_engine(3), merged.get_id(), b"a", b"left");
     must_get_equal(&cluster.get_engine(3), merged.get_id(), b"z", b"right");
     must_get_equal(
@@ -201,7 +249,7 @@ fn test_log_store_merge_rollback_keeps_control_epoch_and_data() {
     restart_witness(&mut cluster);
     let rolled_back = pd.get_region(b"a").unwrap();
     wait_witness_region(&cluster, &rolled_back);
-    cluster.must_put(b"b", b"after-rollback");
+    put_after_pressure_ready(&mut cluster, b"b", b"after-rollback");
     must_get_equal(
         &cluster.get_engine(3),
         left.get_id(),
@@ -218,7 +266,7 @@ fn test_log_store_restore_shard_advances_control_without_materializing_data() {
     let original = pd.get_region(b"a").unwrap();
     cluster.must_split(&original, Key::from_raw(b"m").as_encoded());
     let region = pd.get_region(b"a").unwrap();
-    cluster.must_put(b"b", b"in-checkpoint");
+    put_after_pressure_ready(&mut cluster, b"b", b"in-checkpoint");
     flush_region(&mut cluster, &region);
     let leader = cluster.leader_of_region(region.get_id()).unwrap();
     let baseline = load_engine_meta(
@@ -229,13 +277,16 @@ fn test_log_store_restore_shard_advances_control_without_materializing_data() {
     .unwrap()
     .to_change_set();
     assert!(!baseline.get_snapshot().get_l0_creates().is_empty());
-    cluster.must_put(b"c", b"after-checkpoint");
+    put_after_pressure_ready(&mut cluster, b"c", b"after-checkpoint");
 
     // Restore a real DFS baseline through the ordinary fenced restore path.
     let mut restore = baseline;
     let snapshot = restore.take_snapshot();
     restore.set_restore_shard(snapshot);
-    restore.mut_restore_shard().mut_schema_meta().set_restore_version(1);
+    restore
+        .mut_restore_shard()
+        .mut_schema_meta()
+        .set_restore_version(1);
     let (sender, receiver) = std::sync::mpsc::channel();
     let callback = Callback::write(Box::new(move |response| {
         sender.send(response.response).unwrap();
@@ -276,11 +327,69 @@ fn test_log_store_restore_shard_advances_control_without_materializing_data() {
         b"in-checkpoint",
     );
     must_get_none(&cluster.get_engine(3), restored.get_id(), b"c");
-    cluster.must_put(b"d", b"after-restore");
+    put_after_pressure_ready(&mut cluster, b"d", b"after-restore");
     must_get_equal(
         &cluster.get_engine(3),
         restored.get_id(),
         b"d",
         b"after-restore",
     );
+}
+
+#[test]
+fn test_witness_pressure_unknown_recovers_with_idle_heartbeat_without_new_ready() {
+    // No second Full quorum can bypass the W pressure gate. Sampling fails
+    // while the new membership/session starts, so the first write must wait.
+    let unknown = FailpointGuard::new().cfg("witness_resource_sample_unknown", "return");
+    let mut cluster = create_witness_cluster(false);
+    let error = cluster.put(b"a", b"blocked").unwrap_err();
+    assert!(is_witness_pressure(&error), "{:?}", error);
+    drop(unknown);
+    put_after_pressure_ready(&mut cluster, b"a", b"normal");
+    must_get_equal(&cluster.get_engine(1), 1, b"a", b"normal");
+    shard_must_not_exist(&cluster.get_engine(2), 1);
+
+    // Flush triggered by the initial unknown state can finish first. The next
+    // idle window exceeds the sample TTL without any log/Ready progress: only
+    // validated leader probes can renew the known normal resource observation.
+    sleep_ms(500);
+    let leader = cluster.leader_of_region(1).unwrap();
+    let before = cluster
+        .raft_state(leader.get_id(), leader.get_store_id())
+        .unwrap()
+        .commit;
+    sleep_ms(750);
+    let after = cluster
+        .raft_state(leader.get_id(), leader.get_store_id())
+        .unwrap()
+        .commit;
+    assert_eq!(
+        before, after,
+        "idle W liveness unexpectedly required another control entry"
+    );
+    let result = cluster.put(b"b", b"after-idle");
+    assert!(
+        result.is_ok(),
+        "fresh idle W space was not usable: {:?}",
+        result
+    );
+    shard_must_not_exist(&cluster.get_engine(2), 1);
+}
+
+#[test]
+fn test_witness_pressure_two_full_voters_keep_writing_when_witness_is_unreachable() {
+    let mut cluster = new_topology_cluster();
+    // Advance commit while F3 is stopped, then require another business write.
+    // F3's stale matched index cannot fund this second write: it proves that
+    // the W session has delivered a current known-normal resource report.
+    cluster.stop_node(3);
+    put_after_pressure_ready(&mut cluster, b"b", b"full-witness-quorum");
+    put_after_pressure_ready(&mut cluster, b"c", b"normal-witness-confirmed");
+    cluster.run_node(3).unwrap();
+    must_get_equal(&cluster.get_engine(3), 1, b"c", b"normal-witness-confirmed");
+    cluster.stop_node(2);
+    for key in [b"d", b"e", b"f"] {
+        put_after_pressure_ready(&mut cluster, key, b"two-full-quorum");
+        must_get_equal(&cluster.get_engine(3), 1, key, b"two-full-quorum");
+    }
 }

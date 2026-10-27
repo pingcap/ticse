@@ -171,6 +171,16 @@ fn test_witness_pressure_startup_requires_full_quorum_or_fresh_w_space() {
     normal.set_truncated_index(5);
     let response = pressure_response(&fsm, normal);
     assert!(!fsm.peer.on_witness_pressure(&context, &response));
+    // The same probe can be acknowledged by both Append and Heartbeat. Its
+    // second reply must not downgrade the accepted resource evidence.
+    assert!(!fsm.peer.on_witness_pressure(&context, &response));
+    assert!(
+        !fsm.peer
+            .witness_pressure
+            .as_ref()
+            .unwrap()
+            .blocks_business()
+    );
     let committed = fsm.peer.raft_group.raft.raft_log.committed;
     let witness = fsm.peer.raft_group.raft.mut_prs().get_mut(2).unwrap();
     witness.matched = committed;

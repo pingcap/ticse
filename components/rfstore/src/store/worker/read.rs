@@ -74,6 +74,27 @@ impl<N> ReadRunner<N>
 where
     N: AsyncReadNotifier,
 {
+    fn witness_resources(&self, peer_id: u64) -> (Option<rfengine::RetainedLogUsage>, Option<u64>) {
+        fail_point!("witness_resource_sample_unknown", |_| (None, None));
+        let usage = self.raft_engine.retained_log_usage(peer_id).ok();
+        // Both the rlog/WAL data directory and an independent sync WAL
+        // mount must have recovery headroom. Never use KV disk stats.
+        let directories = self
+            .raft_engine
+            .db_dir()
+            .into_iter()
+            .chain(self.raft_engine.sync_wal_dirs());
+        let available = directories
+            .map(|path| {
+                tikv_util::sys::disk::get_disks_stats(&[path.to_path_buf()])
+                    .map(|(_, available)| available)
+            })
+            .collect::<std::io::Result<Vec<_>>>()
+            .ok()
+            .and_then(|samples| samples.into_iter().min());
+        (usage, available)
+    }
+
     pub fn new(raft_engine: RfEngine, notifier: N) -> Self {
         ReadRunner {
             notifier,
@@ -91,22 +112,7 @@ where
     fn run(&mut self, task: ReadTask) {
         match task {
             ReadTask::WitnessResources { peer_id, callback } => {
-                let usage = self.raft_engine.retained_log_usage(peer_id).ok();
-                // Both the rlog/WAL data directory and an independent sync WAL
-                // mount must have recovery headroom. Never use KV disk stats.
-                let directories = self
-                    .raft_engine
-                    .db_dir()
-                    .into_iter()
-                    .chain(self.raft_engine.sync_wal_dirs());
-                let available = directories
-                    .map(|path| {
-                        tikv_util::sys::disk::get_disks_stats(&[path.to_path_buf()])
-                            .map(|(_, available)| available)
-                    })
-                    .collect::<std::io::Result<Vec<_>>>()
-                    .ok()
-                    .and_then(|samples| samples.into_iter().min());
+                let (usage, available) = self.witness_resources(peer_id);
                 callback(usage, available);
             }
             ReadTask::FetchLogs {

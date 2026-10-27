@@ -23,6 +23,15 @@ pub struct WitnessResourceSample {
     pub available: Option<u64>,
 }
 
+/// A replayed reply carries no new resource evidence. It must neither refresh
+/// the normal-report lease nor turn an already consumed normal reply unknown.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReportStatus {
+    Accepted,
+    Obsolete,
+    Invalid,
+}
+
 struct Session {
     term: u64,
     epoch: RegionEpoch,
@@ -231,9 +240,9 @@ impl WitnessPressure {
         epoch: &RegionEpoch,
         report: &WitnessLogPressure,
         cfg: &Config,
-    ) -> bool {
+    ) -> ReportStatus {
         let Some(session) = self.session.as_ref() else {
-            return false;
+            return ReportStatus::Invalid;
         };
         if !report.get_response()
             || session.term != term
@@ -242,11 +251,11 @@ impl WitnessPressure {
             || report.get_request_id() == 0
             || report.get_request_id() > session.request
         {
-            return false;
+            return ReportStatus::Invalid;
         }
         let pressure = self.remote.entry(peer_id).or_default();
         if report.get_request_id() <= pressure.request {
-            return false;
+            return ReportStatus::Obsolete;
         }
         pressure.request = report.get_request_id();
         let unknown = !report.get_raft_disk_space_known();
@@ -280,7 +289,7 @@ impl WitnessPressure {
             .then(Instant::now);
         self.flush_pending |=
             pressure.critical || report.get_level() != WitnessLogPressureLevel::PressureNormal;
-        true
+        ReportStatus::Accepted
     }
 
     /// A replying W must implement the negotiated protocol. A missing payload
@@ -428,7 +437,10 @@ mod tests {
             cfg.witness_log_retention_hard_limit.0,
             Some(cfg.witness_control_reserve.0 * 4),
         );
-        assert!(state.receive_report(4, 9, &epoch, &critical, &cfg));
+        assert_eq!(
+            state.receive_report(4, 9, &epoch, &critical, &cfg),
+            ReportStatus::Accepted
+        );
         assert!(state.blocks_business());
         assert!(state.take_flush_request(Duration::ZERO));
         assert!(!state.take_flush_request(Duration::ZERO));
@@ -438,15 +450,24 @@ mod tests {
             0,
             Some(cfg.witness_control_reserve.0 * 4),
         );
-        assert!(!state.receive_report(4, 9, &epoch, &old_clear, &cfg));
+        assert_eq!(
+            state.receive_report(4, 9, &epoch, &old_clear, &cfg),
+            ReportStatus::Obsolete
+        );
         assert!(state.blocks_business());
 
         let next = state.request(10, &epoch);
         assert!(state.blocks_business()); // A new term is not evidence of free space.
         old_clear.set_request_id(next.get_request_id());
-        assert!(!state.receive_report(4, 10, &epoch, &old_clear, &cfg));
+        assert_eq!(
+            state.receive_report(4, 10, &epoch, &old_clear, &cfg),
+            ReportStatus::Invalid
+        );
         let unknown = report(&next, WitnessLogPressureLevel::PressureCritical, 0, None);
-        assert!(state.receive_report(4, 10, &epoch, &unknown, &cfg));
+        assert_eq!(
+            state.receive_report(4, 10, &epoch, &unknown, &cfg),
+            ReportStatus::Accepted
+        );
         assert!(state.blocks_business());
         let request = state.request(10, &epoch);
         let clear = report(
@@ -455,17 +476,23 @@ mod tests {
             0,
             Some(cfg.witness_control_reserve.0 * 4),
         );
-        assert!(state.receive_report(4, 10, &epoch, &clear, &cfg));
+        assert_eq!(
+            state.receive_report(4, 10, &epoch, &clear, &cfg),
+            ReportStatus::Accepted
+        );
         assert!(!state.blocks_business());
 
         let request = state.request(10, &epoch);
-        assert!(state.receive_report(
-            4,
-            10,
-            &epoch,
-            &report(&request, WitnessLogPressureLevel::PressureCritical, 0, None),
-            &cfg
-        ));
+        assert_eq!(
+            state.receive_report(
+                4,
+                10,
+                &epoch,
+                &report(&request, WitnessLogPressureLevel::PressureCritical, 0, None),
+                &cfg
+            ),
+            ReportStatus::Accepted
+        );
         let mut witness = Peer::default();
         witness.set_id(4);
         witness.set_is_witness(true);
@@ -473,6 +500,48 @@ mod tests {
         assert!(state.blocks_business());
         state.retain_peers(&[]); // Only committed removal releases this W's obligation.
         assert!(!state.blocks_business());
+    }
+
+    #[test]
+    fn test_witness_pressure_duplicate_report_neither_refreshes_nor_poisons_normal() {
+        let cfg = Config::default();
+        let epoch = epoch();
+        let mut state = WitnessPressure::default();
+        let request = state.request(9, &epoch);
+        let normal = report(
+            &request,
+            WitnessLogPressureLevel::PressureNormal,
+            0,
+            Some(cfg.witness_control_reserve.0 * 4),
+        );
+        assert_eq!(
+            state.receive_report(4, 9, &epoch, &normal, &cfg),
+            ReportStatus::Accepted
+        );
+        let observed = state.remote[&4].normal_observed_at;
+        assert_eq!(
+            state.receive_report(4, 9, &epoch, &normal, &cfg),
+            ReportStatus::Obsolete
+        );
+        assert_eq!(state.remote[&4].normal_observed_at, observed);
+        assert!(!state.blocks_business());
+        let fresh = state.request(9, &epoch);
+        let critical = report(
+            &fresh,
+            WitnessLogPressureLevel::PressureCritical,
+            cfg.witness_log_retention_hard_limit.0,
+            Some(cfg.witness_control_reserve.0 * 4),
+        );
+        assert_eq!(
+            state.receive_report(4, 9, &epoch, &critical, &cfg),
+            ReportStatus::Accepted
+        );
+        assert_eq!(
+            state.receive_report(4, 9, &epoch, &normal, &cfg),
+            ReportStatus::Obsolete
+        );
+        assert!(state.blocks_business());
+        assert!(state.remote[&4].normal_observed_at.is_none());
     }
 
     #[test]
