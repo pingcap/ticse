@@ -24,6 +24,10 @@ use crate::Result;
 /// Placement labels must never be used as the local admission authority.
 pub const STORE_CAPABILITY_LABEL: &str = "cse-store-capability";
 
+/// Wire and immutable-object reader protocol implemented by this binary.
+/// A positive declaration is sticky for the Store identity on the PD side.
+pub const LOG_ONLY_PROTOCOL_VERSION: u32 = 2;
+
 /// Peer capabilities a Store can host. Explicit modes are persistent and cannot
 /// be changed for the same Store identity, including when it has no peers.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -156,10 +160,10 @@ impl StoreCapability {
         Ok(())
     }
 
-    /// Publishes the versioned capability through existing Store metadata,
-    /// without requiring a kvproto wire-format change. A user label cannot
-    /// override the locally configured capability.
+    /// Publishes the immutable role and the implemented wire/reader protocol.
+    /// A user label cannot override the locally configured capability.
     pub fn advertise(self, store: &mut metapb::Store) -> Result<()> {
+        store.set_log_only_protocol_version(LOG_ONLY_PROTOCOL_VERSION);
         let expected = match self {
             Self::Legacy => None,
             Self::Full => Some("full-v1"),
@@ -196,6 +200,7 @@ impl StoreCapability {
 #[derive(Default)]
 pub struct StoreCapabilityCache {
     stores: Mutex<HashMap<u64, Option<StoreCapability>>>,
+    protocols: Mutex<HashMap<u64, Option<u32>>>,
 }
 
 impl StoreCapabilityCache {
@@ -227,6 +232,50 @@ impl StoreCapabilityCache {
             "store {} capability is not ready; retry membership change",
             store_id
         ))
+    }
+
+    /// Gates every member that can read a LogOnly group's snapshots or DFS
+    /// objects, including existing Full peers and data learners. This check is
+    /// used only for new membership work, never for election or recovery.
+    pub fn check_protocol(
+        self: &Arc<Self>,
+        peer: &metapb::Peer,
+        scheduler: &Scheduler<PdTask>,
+    ) -> Result<()> {
+        let store_id = peer.get_store_id();
+        let mut protocols = self.protocols.lock().unwrap();
+        match protocols.get(&store_id) {
+            Some(Some(version)) if *version >= LOG_ONLY_PROTOCOL_VERSION => return Ok(()),
+            Some(None) => {}
+            _ => {
+                protocols.insert(store_id, None);
+                if let Err(error) = scheduler.schedule(PdTask::QueryStoreCapability {
+                    store_id,
+                    cache: self.clone(),
+                }) {
+                    protocols.remove(&store_id);
+                    return Err(box_err!("cannot query LogOnly protocol: {:?}", error));
+                }
+            }
+        }
+        Err(box_err!(
+            "store {} and controller must declare LogOnly protocol {}; retry membership change",
+            store_id,
+            LOG_ONLY_PROTOCOL_VERSION
+        ))
+    }
+
+    /// Retains only a mutually supported positive declaration. PD prevents a
+    /// Store identity from downgrading it even after the last witness is gone.
+    /// Missing/old controllers or readers remain retryable, not authoritative.
+    pub fn finish_protocol_query(&self, store_id: u64, store_version: u32, controller_version: u32) {
+        let version = store_version.min(controller_version);
+        let mut protocols = self.protocols.lock().unwrap();
+        if version >= LOG_ONLY_PROTOCOL_VERSION {
+            protocols.insert(store_id, Some(version));
+        } else {
+            protocols.remove(&store_id);
+        }
     }
 
     /// Completes one lookup. Failed lookups and mutable legacy declarations are
@@ -309,6 +358,29 @@ mod tests {
                 .to_string()
                 .contains("duplicate")
         );
+    }
+
+    #[test]
+    fn test_protocol_gate_requires_reader_and_controller_for_data_learner() {
+        let cache = Arc::new(StoreCapabilityCache::default());
+        let worker = tikv_util::worker::LazyWorker::<PdTask>::new("protocol-test");
+        let mut learner = metapb::Peer::default();
+        learner.set_store_id(42);
+        learner.set_role(metapb::PeerRole::Learner);
+        assert!(cache.check_protocol(&learner, &worker.scheduler()).is_err());
+        for (store_version, controller_version) in [(0, 2), (1, 2), (2, 0), (2, 1)] {
+            cache.finish_protocol_query(42, store_version, controller_version);
+            assert!(cache.check_protocol(&learner, &worker.scheduler()).is_err());
+        }
+        cache.finish_protocol_query(42, 2, 2);
+        cache.check_protocol(&learner, &worker.scheduler()).unwrap();
+        // A failed refresh must never manufacture compatibility.
+        cache.finish_protocol_query(42, 0, 0);
+        assert!(cache.check_protocol(&learner, &worker.scheduler()).is_err());
+        let mut store = metapb::Store::default();
+        StoreCapability::Legacy.advertise(&mut store).unwrap();
+        assert_eq!(store.get_log_only_protocol_version(), LOG_ONLY_PROTOCOL_VERSION);
+        assert!(store.get_labels().is_empty());
     }
 
     fn write_test_store_ident(raft: &RfEngine) {

@@ -751,6 +751,7 @@ impl<T: Simulator> Cluster<T> {
             .unwrap();
         for id in self.engines.keys() {
             let mut store = new_store(*id, "".to_owned());
+            store.set_log_only_protocol_version(rfstore::store::LOG_ONLY_PROTOCOL_VERSION);
             if let Some(labels) = self.labels.get(id) {
                 for (key, value) in labels.iter() {
                     store.labels.push(StoreLabel {

@@ -4318,6 +4318,23 @@ impl Peer {
             return Ok(());
         }
 
+        // Immutable DFS readers remain protocol-sensitive after returning to
+        // 3F. Gate the entire resulting group, including existing data learners;
+        // removal/leave-joint must still work during a control-plane outage.
+        let needs_protocol = self.get_store().engines.kv.get_dfs().immutable_gc_enabled()
+            || self.region().get_peers().iter().any(|p| p.get_is_witness())
+            || change_peers.iter().any(|cp| cp.get_peer().get_is_witness());
+        if needs_protocol && change_peers.iter().any(|cp| cp.get_change_type() != ConfChangeType::RemoveNode) {
+            for peer in self.region().get_peers().iter().chain(
+                change_peers.iter().filter(|cp| cp.get_change_type() != ConfChangeType::RemoveNode).map(|cp| cp.get_peer()),
+            ) {
+                let removed = change_peers.iter().any(|cp| cp.get_change_type() == ConfChangeType::RemoveNode && cp.get_peer().get_id() == peer.get_id());
+                if !removed && peer.get_store_id() != ctx.store_id() {
+                    ctx.global.store_capabilities.check_protocol(peer, &ctx.global.pd_scheduler)?;
+                }
+            }
+        }
+
         // Check whether this request is valid
         let mut check_dup = HashSet::default();
         let mut only_learner_change = true;

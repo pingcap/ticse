@@ -456,6 +456,11 @@ ordinary placement labels never authorize a different local mode. Explicit-mode
 leaders query/cache immutable destination declarations before adding/promoting a
 remote peer; unknown targets fail closed without blocking the Raft thread.
 Existing-group recovery and transfer do not consult this PD cache.
+Protocol version 2 is separate from the immutable role label. New LogOnly or
+immutable-object membership changes require compatible declarations from the
+controller and every resulting remote member, including data learners. Removal
+and leaving joint state remain available without those lookups. Positive reader
+declarations are sticky for Store identity in PD, even after returning to 3F.
 
 Peer capability is immutable within a conf change. Replacing a full peer with a
 witness, or the reverse, requires removing the old peer and adding a new peer.

@@ -849,6 +849,22 @@ impl PdClient for RpcClient {
         self.get_store_and_stats(store_id).map_ok(|x| x.0).boxed()
     }
 
+    fn get_log_only_protocol_version(&self) -> PdFuture<u32> {
+        let req = pdpb::GetClusterInfoRequest::default();
+        let executor = move |client: &Client, req: pdpb::GetClusterInfoRequest| {
+            let handler = {
+                let inner = client.inner.rl();
+                inner.client_stub.get_cluster_info_async_opt(&req, call_option_inner(&inner))
+            };
+            Box::pin(async move {
+                let resp = handler?.await?;
+                check_resp_header(resp.get_header())?;
+                Ok(resp.get_log_only_protocol_version())
+            }) as PdFuture<_>
+        };
+        self.pd_client.request(req, executor, LEADER_CHANGE_RETRY).execute()
+    }
+
     fn get_all_stores(&self, exclude_tombstone: bool) -> Result<Vec<metapb::Store>> {
         block_on(self.get_all_stores_async(exclude_tombstone))
     }
