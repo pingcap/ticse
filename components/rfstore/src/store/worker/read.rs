@@ -26,6 +26,7 @@ pub enum ReadTask {
         max_size: usize,
         tried_cnt: usize,
         term: u64,
+        generation: uuid::Uuid,
     },
 }
 
@@ -125,6 +126,7 @@ where
                 context,
                 tried_cnt,
                 term,
+                generation,
             } => {
                 let mut ents = Vec::with_capacity((high - low) as usize);
                 let res = self.raft_engine.fetch_raft_entries_to(
@@ -152,6 +154,7 @@ where
                             hit_size_limit,
                             tried_cnt,
                             term,
+                            generation,
                         }),
                     },
                 );

@@ -32,6 +32,7 @@ use rfengine::{
     raft_state_key, region_state_key,
 };
 use tikv_util::{box_err, debug, info, warn, worker::Scheduler};
+use uuid::Uuid;
 
 use crate::{
     errors::*,
@@ -98,6 +99,7 @@ pub struct RaftlogFetchResult {
     pub tried_cnt: usize,
     // the term when the task issued
     pub term: u64,
+    pub generation: Uuid,
 }
 
 impl std::fmt::Debug for RaftlogFetchResult {
@@ -109,6 +111,7 @@ impl std::fmt::Debug for RaftlogFetchResult {
             .field("hit_size_limit", &self.hit_size_limit)
             .field("tried_cnt", &self.tried_cnt)
             .field("term", &self.term)
+            .field("generation", &self.generation)
             .finish()
     }
 }
@@ -184,6 +187,8 @@ pub(crate) struct PeerStorage {
     pub(crate) engines: Engines,
 
     pub(crate) peer_id: u64,
+    pub(crate) fetch_generation: Uuid,
+    witness_budget_index: Option<u64>,
     pub(crate) store_id: u64,
     pub(crate) region: metapb::Region,
     pub(crate) keyspace_id: u32,
@@ -423,6 +428,7 @@ impl raft::Storage for PeerStorage {
                         max_size: async_info.max_size.unwrap_or(usize::MAX),
                         tried_cnt,
                         term,
+                        generation: self.fetch_generation,
                     };
                     match self.read_scheduler.schedule(task) {
                         Ok(()) => {
@@ -639,9 +645,21 @@ impl PeerStorage {
         }
         let last_term = init_last_term(&engines, peer_id, &region, raft_state)?;
         validate_states(peer_id, &region, &raft_state, &apply_state)?;
+        let witness_budget_index = match engines
+            .raft
+            .get_state(peer_id, super::witness_log_budget::REQUIRED_KEY)
+        {
+            Some(value) if value.len() == 8 && LittleEndian::read_u64(&value) > 0 => {
+                Some(LittleEndian::read_u64(&value))
+            }
+            Some(_) => return Err(box_err!("invalid witness budget adoption marker")),
+            None => None,
+        };
         Ok(PeerStorage {
             engines,
             peer_id,
+            fetch_generation: Uuid::new_v4(),
+            witness_budget_index,
             store_id,
             region,
             keyspace_id,
@@ -983,6 +1001,8 @@ impl PeerStorage {
         } else {
             SnapshotMode::Full
         };
+        self.fetch_generation = Uuid::new_v4();
+        self.async_fetch_results.borrow_mut().clear();
         // If the region is created by raft message, parent_id is always None, but it's
         // possible a split request is applied lately and added it to the
         // dependent, so we avoid adding dependent when splitting regions by
@@ -1044,12 +1064,63 @@ impl PeerStorage {
         );
     }
 
+    pub(crate) fn witness_budget_required(&self) -> bool {
+        self.witness_budget_index.is_some()
+    }
+
+    pub(crate) fn note_witness_budget(&mut self, index: u64) {
+        if index > self.apply_state.applied_index {
+            self.witness_budget_index = Some(
+                self.witness_budget_index
+                    .map_or(index, |old| old.min(index)),
+            );
+        }
+    }
+
+    pub(crate) fn maybe_clear_witness_budget(&mut self, wb: &mut rfengine::WriteBatch) {
+        if self
+            .witness_budget_index
+            .is_some_and(|index| self.applied_index() >= index)
+            && !self
+                .region()
+                .get_peers()
+                .iter()
+                .any(|peer| peer.get_is_witness())
+            && !self
+                .get_preprocessed_region()
+                .get_peers()
+                .iter()
+                .any(|peer| peer.get_is_witness())
+        {
+            self.witness_budget_index = None;
+            wb.set_state(
+                self.peer_id,
+                self.get_region_id(),
+                self.keyspace_id,
+                super::witness_log_budget::REQUIRED_KEY,
+                &[],
+            );
+        }
+    }
+
     fn append(&mut self, entries: Vec<eraftpb::Entry>, raft_wb: &mut rfengine::WriteBatch) {
         if entries.is_empty() {
             return;
         }
         for e in &entries {
+            if super::witness_log_budget::entry_adds_witness(e) {
+                self.note_witness_budget(e.index);
+            }
             raft_wb.append_raft_log(self.peer_id, self.get_region_id(), self.keyspace_id, e);
+        }
+        if let Some(index) = self.witness_budget_index {
+            raft_wb.set_state(
+                self.peer_id,
+                self.get_region_id(),
+                self.keyspace_id,
+                super::witness_log_budget::REQUIRED_KEY,
+                &index.to_le_bytes(),
+            );
         }
         let last_entry = entries.last().unwrap();
         self.raft_state.last_index = last_entry.get_index();

@@ -17,6 +17,9 @@ fn full_fixture(witness: bool) -> (PeerFsm, RaftContext, tempfile::TempDir) {
     second.set_is_witness(witness);
     region.mut_peers().push(second);
     region.mut_peers().push(tikv_util::store::new_peer(3, 3));
+    let mut batch = rfengine::WriteBatch::new();
+    write_peer_state(&mut batch, 1, &region, PeerState::Normal, None);
+    engines.raft.write(batch).unwrap();
     let mut fsm = PeerFsm::create(
         1,
         &Config::default(),
@@ -219,6 +222,7 @@ fn test_witness_checkpoint_rejects_future_metadata_epoch_and_role_changes() {
 #[test]
 fn test_witness_business_entry_limit_cannot_be_bypassed_by_internal_proposal_or_new_term() {
     let (mut fsm, mut context, _directory) = full_with_witness();
+    fsm.peer.raft_group.raft.term = fsm.peer.get_store().applied_index_term();
     // Keep an independent Full quorum so this exercises the entry-count gate
     // rather than the unrelated current W resource handshake.
     let committed = fsm.peer.raft_group.raft.raft_log.committed;
@@ -392,5 +396,128 @@ fn test_online_witness_envelope_never_enlarges_transport_and_no_witness_keeps_co
     context.cfg.raft_entry_max_size = tikv_util::config::ReadableSize::mb(512);
     full.peer.adjust_cfg_if_changed(&context);
     assert_eq!(full.peer.raft_group.raft.r.max_msg_size, 512 * 1024 * 1024);
+    mark_shutdown();
+}
+
+#[test]
+fn test_pending_witness_budget_precedes_membership_apply_and_survives_metadata_reload() {
+    let (mut fsm, mut context, _directory) = full_fixture(false);
+    let mut request = RaftCmdRequest::default();
+    request.mut_header().set_region_id(1);
+    request
+        .mut_header()
+        .set_region_epoch(fsm.peer.region().get_region_epoch().clone());
+    request
+        .mut_admin_request()
+        .set_cmd_type(AdminCmdType::ChangePeer);
+    request
+        .mut_admin_request()
+        .mut_change_peer()
+        .set_peer(tikv_util::store::new_witness_peer(4, 4));
+    let mut change = eraftpb::ConfChange::default();
+    change.set_node_id(4);
+    change.set_context(request.write_to_bytes().unwrap().into());
+    let mut entry = eraftpb::Entry::default();
+    entry.set_entry_type(eraftpb::EntryType::EntryConfChange);
+    entry.set_index(6);
+    entry.set_term(fsm.peer.term() + 1);
+    entry.set_data(change.write_to_bytes().unwrap().into());
+    let mut message = eraftpb::Message::default();
+    message.set_msg_type(MessageType::MsgAppend);
+    message.set_from(3);
+    message.set_to(1);
+    message.set_term(entry.term);
+    message.set_index(5);
+    message.set_log_term(RAFT_INIT_LOG_TERM);
+    message.mut_entries().push(entry);
+    fsm.peer.step(&mut context, message).unwrap();
+    assert!(fsm.peer.witness_budget_required());
+    assert!(
+        fsm.peer
+            .region()
+            .get_peers()
+            .iter()
+            .all(|peer| !peer.get_is_witness())
+    );
+    fsm.peer.raft_group.raft.state = raft::StateRole::Candidate;
+    fsm.peer.raft_group.raft.become_leader();
+    let mut builder = CustomBuilder::new();
+    builder.set_type(CustomRaftLogType::PessimisticLock);
+    assert!(
+        fsm.peer
+            .witness_blocks_business(&context.cfg, &custom_request(builder))
+    );
+    // The actual Ready append writes the marker beside the uncommitted
+    // ConfChange, without pretending the new membership has already applied.
+    fsm.peer.handle_raft_ready(&mut context, None);
+    let engines = context.global.engines.clone();
+    engines
+        .raft
+        .write(std::mem::take(&mut context.raft_wb))
+        .unwrap();
+    assert!(
+        engines
+            .raft
+            .get_state(1, super::super::witness_log_budget::REQUIRED_KEY)
+            .is_some()
+    );
+    let durable_region = load_last_peer_state(&engines.raft, 1)
+        .unwrap()
+        .take_region();
+    let reopened = PeerFsm::create(
+        1,
+        &Config::default(),
+        engines,
+        &durable_region,
+        tikv_util::worker::dummy_scheduler().0,
+    )
+    .unwrap();
+    assert!(reopened.peer.witness_budget_required());
+    assert!(
+        reopened
+            .peer
+            .region()
+            .get_peers()
+            .iter()
+            .all(|peer| !peer.get_is_witness())
+    );
+    mark_shutdown();
+}
+
+#[test]
+fn test_inherited_payload_budget_blocks_until_actual_prefix_commit() {
+    let (mut fsm, context, _directory) = full_with_witness();
+    let mut payload = eraftpb::Entry::default();
+    payload.set_data(vec![1; 1024 * 1024].into());
+    payload.set_term(RAFT_INIT_LOG_TERM);
+    let entries: Vec<_> = (6..263)
+        .map(|index| {
+            let mut entry = payload.clone();
+            entry.set_index(index);
+            entry
+        })
+        .collect();
+    fsm.peer.raft_group.raft.raft_log.append(&entries);
+    assert_eq!(fsm.peer.raft_group.raft.uncommitted_size(), 0);
+    assert!(fsm.peer.witness_uncommitted_bytes().is_none());
+    let mut builder = CustomBuilder::new();
+    builder.set_type(CustomRaftLogType::PessimisticLock);
+    let request = custom_request(builder);
+    assert!(fsm.peer.witness_blocks_business(&context.cfg, &request));
+    let current = fsm.peer.term();
+    let mut noop = eraftpb::Entry::default();
+    noop.set_index(263);
+    noop.set_term(current);
+    fsm.peer.raft_group.raft.raft_log.append(&[noop]);
+    fsm.peer.raft_group.raft.raft_log.committed = 263;
+    fsm.peer.raft_group.raft.raft_log.persisted = 263;
+    fsm.peer
+        .mut_store()
+        .set_applied_state(RaftApplyState::new(263, current));
+    let full = fsm.peer.raft_group.raft.mut_prs().get_mut(3).unwrap();
+    full.recent_active = true;
+    full.matched = 263;
+    assert_eq!(fsm.peer.witness_uncommitted_bytes(), Some(0));
+    assert!(!fsm.peer.witness_blocks_business(&context.cfg, &request));
     mark_shutdown();
 }

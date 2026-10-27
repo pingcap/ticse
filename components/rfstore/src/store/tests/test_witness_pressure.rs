@@ -132,12 +132,9 @@ fn test_witness_pressure_limits_w_append_window_and_uncommitted_business_bytes()
     assert!(!full.full());
     let mut pending = Entry::default();
     pending.set_data(vec![0; context.cfg.witness_uncommitted_size_limit.0 as usize].into());
-    assert!(
-        fsm.peer
-            .raft_group
-            .raft
-            .maybe_increase_uncommitted_size(&[pending])
-    );
+    pending.set_index(fsm.peer.raft_group.raft.raft_log.last_index() + 1);
+    pending.set_term(fsm.peer.term());
+    fsm.peer.raft_group.raft.raft_log.append(&[pending]);
     let write = new_valid_read_request(&fsm, CmdType::Put);
     assert!(fsm.peer.witness_blocks_business(&context.cfg, &write));
     let read = new_valid_read_request(&fsm, CmdType::Get);
@@ -198,6 +195,26 @@ fn test_witness_pressure_startup_requires_full_quorum_or_fresh_w_space() {
         .get_mut(3)
         .unwrap()
         .recent_active = true;
+    assert!(fsm.peer.witness_blocks_business(&context.cfg, &write));
+    // Even an independent Full quorum first commits/applies this term's no-op,
+    // preventing another budget from being borrowed over an inherited prefix.
+    let mut noop = Entry::default();
+    noop.set_index(committed + 1);
+    noop.set_term(fsm.peer.term());
+    fsm.peer.raft_group.raft.raft_log.append(&[noop]);
+    fsm.peer.raft_group.raft.raft_log.committed = committed + 1;
+    fsm.peer.raft_group.raft.raft_log.persisted = committed + 1;
+    let term = fsm.peer.term();
+    fsm.peer
+        .mut_store()
+        .set_applied_state(RaftApplyState::new(committed + 1, term));
+    fsm.peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(3)
+        .unwrap()
+        .matched = committed + 1;
     assert!(!fsm.peer.witness_blocks_business(&context.cfg, &write));
     fsm.peer
         .raft_group

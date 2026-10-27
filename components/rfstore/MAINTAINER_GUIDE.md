@@ -1533,8 +1533,13 @@ only a bounded explicit control/no-op/config suffix. Uncommitted business is
 never included by this shortcut. Missing checkpoint/suffix evidence retains
 flush-and-retry; existing pending snapshots and DFS roots are not replaced.
 
-Per-Region admission reuses raft-rs `uncommitted_size` and the actual
-`last_index - committed` count (which survives term changes). Protocol v2 caps
+Per-Region admission caches the complete uncommitted suffix as index/length
+metadata and trims it only on actual commit. A term/epoch/tip change resamples
+the retained log; unknown or partial reads never fund business. This includes
+pending AddW before membership apply, with its required-budget marker persisted
+beside the accepted ConfChange. Async fetch incarnation and tip checks precede
+consumption of the temporary fetched payload. All W business first applies the
+current-term no-op; checkpoint recovery does not require that fence. Protocol v2 caps
 business admission in contains-W groups at 256 MiB/1024 entries; three-Full
 groups bypass this witness gate. W quotes must cover the shared ceilings,
 not a different local Full limit. V2 fixes the W Append window at one message
