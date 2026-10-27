@@ -211,12 +211,6 @@ def render(args) -> tuple[dict, dict]:
             value["affinity"] = {"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
                 "labelSelector": {"matchLabels": {"witness-e2e-run": args.run_id}},
                 "topologyKey": "kubernetes.io/hostname"}]}}
-            if witness:
-                # W retains an independent small main data PVC. Its Raft PVC
-                # is separately sized; concentrating n times as many peers is
-                # not evidence that its log disk can also be made smaller.
-                value["storageVolumes"] = [{**log_volume[0], "storageSize": "20Gi",
-                                            "storageClassName": "fast-disks"}]
             if group == "A":
                 items[0]["spec"]["tikv"] = value
             else:

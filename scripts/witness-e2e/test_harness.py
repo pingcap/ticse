@@ -146,9 +146,12 @@ class ManifestTests(unittest.TestCase):
                     self.assertEqual(monitor['requests'], {'cpu':'0','memory':'0'})
                     self.assertEqual(monitor['limits'], monitor['requests'])
                 self.assertEqual(spec['tikv']['storageVolumes'][0]['mountPath'], '/var/lib/raft')
-                self.assertEqual(spec['tikv']['storageVolumes'][0]['storageClassName'], 'local-path')
                 self.assertTrue(spec['tikv']['config']['dfs']['immutable-gc'])
                 self.assertEqual(spec['tikv']['config']['dfs']['s3-bucket'], identity['dfs_bucket'])
+            self.assertEqual(full['tikv']['storageVolumes'][0]['storageClassName'],'local-path')
+            self.assertEqual(full['tikv']['storageVolumes'][0]['storageSize'],'5Gi')
+            self.assertEqual(logs['tikv']['storageVolumes'][0]['storageClassName'],'fast-disks')
+            self.assertEqual(logs['tikv']['storageVolumes'][0]['storageSize'],'20Gi')
             def cpu(v): return float(v[:-1])/1000 if str(v).endswith('m') else float(v)
             total=0
             for item in manifest['items']:
@@ -1042,11 +1045,11 @@ class RuntimeTests(unittest.TestCase):
             output,_,_=initial(Path(raw));exp=run.Experiment(output)
             def resource(cpu, memory=0, disks=0):
                 return {'cpu':{'core':cpu},'memory':{'byte':memory},'fastDisk':{'count':disks}}
-            status={'totalResource':resource(30,32*1024**3,8),'nonTestbedOccupation':resource(1.5,1024**3,1)}
+            status={'totalResource':resource(30,32*1024**3,10),'nonTestbedOccupation':resource(1.5,1024**3,1)}
             occupations={'testbedsOccupation':{'other-a':resource(10,1024**3,2),'other-b':resource(7,1024**3,2)}}
             with mock.patch.object(exp,'rms',side_effect=[status,occupations]) as api:
                 result=exp.pool_capacity()
-            self.assertEqual(result['free'],{'cpu':11.5,'memory':29*1024**3,'fastDisk':3})
+            self.assertEqual(result['free'],{'cpu':11.5,'memory':29*1024**3,'fastDisk':5})
             self.assertEqual(result['testbed_count'],2)
             self.assertEqual(api.call_args_list,[mock.call('GET','/api/v1/resource-pool/status',{'resourcePool':'ksyun-benchbot'}),mock.call('GET','/api/v1/resource-pool/testbeds-resource',{'resourcePool':'ksyun-benchbot'})])
             self.assertNotIn('other-a',(output/'capacity-before.json').read_text())
