@@ -2445,11 +2445,10 @@ impl<'a> PeerMsgHandler<'a> {
         let mut resp = RaftCmdResponse::default();
         let term = self.fsm.peer.term();
         bind_term(&mut resp, term);
-        let proposed_index = self.fsm.peer.propose(self.ctx, trace_ctx, cb, msg, resp);
 
         // TODO: add timeout, if the command is not applied after timeout,
         // we will call the callback with timeout error.
-        proposed_index
+        self.fsm.peer.propose(self.ctx, trace_ctx, cb, msg, resp)
     }
 
     fn propose_ingest_sst(&mut self, msg: RaftCmdRequest, trace_ctx: TraceContext, cb: Callback) {

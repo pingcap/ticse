@@ -5513,7 +5513,8 @@ impl MetaApplier {
                 }
             };
             match msg {
-                StoreMsg::GenerateEngineChangeSet(mut cs, _) => {
+                StoreMsg::GenerateEngineChangeSet(change, _) => {
+                    let (mut cs, normal_flush_obligation) = change.into_parts();
                     let tag =
                         ShardTag::new(self.engine.get_engine_id(), IdVer::from_change_set(&cs));
                     let engine_shard = self.engine.get_shard(cs.shard_id).unwrap();
@@ -5561,10 +5562,15 @@ impl MetaApplier {
                         )
                         .and_then(|cs| self.engine.apply_change_set(&cs))
                     {
-                        Ok(()) => debug!(
-                            "Keyspace {} shard {} MetaApplier apply change set successfully",
-                            self.keyspace_id, tag
-                        ),
+                        Ok(()) => {
+                            if let Some(obligation) = normal_flush_obligation {
+                                obligation.applied();
+                            }
+                            debug!(
+                                "Keyspace {} shard {} MetaApplier apply change set successfully",
+                                self.keyspace_id, tag
+                            )
+                        }
                         Err(err) => {
                             let msg = format!(
                                 "Keyspace {} shard {} MetaApplier apply change set failed: {:?}",

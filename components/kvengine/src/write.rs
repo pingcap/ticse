@@ -200,7 +200,7 @@ impl Engine {
         // published through ShardData.
         let props = shard.properties.to_pb(shard.id);
         mem_table.set_properties(props);
-        self.register_normal_flush_obligation(shard, &mem_table);
+        self.register_normal_flush_obligation(shard, mem_table);
 
         #[cfg(feature = "debug-trace-mem-table")]
         if !self.opts.for_restore {
