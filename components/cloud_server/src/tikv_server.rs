@@ -1648,10 +1648,7 @@ impl TikvServer {
         master_key: MasterKey,
         security_mgr: Arc<SecurityManager>,
     ) -> Engines {
-        Self::check_disk_capacity_on_k8s(
-            &conf.storage.data_dir,
-            conf.raft_store.store_capability,
-        );
+        Self::check_disk_capacity_on_k8s(&conf.storage.data_dir, conf.raft_store.store_capability);
         let panic_regions = Self::load_panic_regions(&conf.storage.data_dir);
         let panic_region_ids = panic_regions.iter().map(|(id, _)| *id).collect::<Vec<_>>();
         let black_list_regions = panic_regions
@@ -2232,9 +2229,7 @@ mod tests {
         assert!(volume >= minimum_k8s_data_disk_capacity(StoreCapability::LogOnly));
         assert!(volume < minimum_k8s_data_disk_capacity(StoreCapability::Full));
         assert!(volume < minimum_k8s_data_disk_capacity(StoreCapability::Legacy));
-        assert!(
-            ReadableSize::gb(3).0 < minimum_k8s_data_disk_capacity(StoreCapability::LogOnly)
-        );
+        assert!(ReadableSize::gb(3).0 < minimum_k8s_data_disk_capacity(StoreCapability::LogOnly));
     }
 
     #[test]
