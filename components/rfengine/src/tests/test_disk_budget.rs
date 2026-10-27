@@ -54,7 +54,7 @@ fn test_sample_racing_queued_and_completed_io_never_refunds_writes() {
     sample(&budget, Some(1000), Some(1000));
     let write = budget.try_reserve(&[charge(1, 200)], 0).unwrap().begin_io();
     let token = budget.begin_sample();
-    drop(write); // The write may have completed before statfs observed it.
+    write.complete(); // The write may have completed before statfs observed it.
     assert!(budget.finish_sample(token, &[Some(800), Some(1000)]));
     assert_eq!(budget.available_bytes(1).unwrap(), 600); // Conservative double charge.
     sample(&budget, Some(800), Some(1000));
@@ -112,9 +112,17 @@ fn test_split_transfers_credit_and_uncertain_io_does_not_cancel_debt() {
     drop(owner); // Cancels only unused drain-window bytes.
     assert_eq!(budget.available_bytes(1).unwrap(), 800);
     assert_eq!(budget.available_bytes(2).unwrap(), 900);
+    let before_error = budget.begin_sample();
     drop(io); // Includes an uncertain/failed IO outcome: keep the full bound.
-    assert_eq!(budget.available_bytes(1).unwrap(), 800);
-    assert_eq!(budget.available_bytes(2).unwrap(), 900);
+    assert!(matches!(
+        budget.available_bytes(1),
+        Err(BudgetError::UnknownSpace(1))
+    ));
+    assert!(matches!(
+        budget.available_bytes(2),
+        Err(BudgetError::UnknownSpace(2))
+    ));
+    assert!(!budget.finish_sample(before_error, &[Some(1000), Some(1000)]));
     sample(&budget, Some(850), Some(950));
     assert_eq!(budget.available_bytes(1).unwrap(), 850);
     assert_eq!(budget.available_bytes(2).unwrap(), 950);

@@ -243,8 +243,15 @@ impl DiskBudget {
         })
     }
 
-    fn settle(&self, charges: &[DeviceCharge], written: bool) {
+    fn settle(&self, charges: &[DeviceCharge], written: bool, uncertain: bool) {
+        if charges.is_empty() {
+            return;
+        }
         let mut state = self.state.lock().unwrap();
+        if uncertain {
+            // A sample already in flight cannot establish post-error capacity.
+            state.sample_attempt += 1;
+        }
         for charge in charges {
             let device = state
                 .devices
@@ -254,6 +261,9 @@ impl DiskBudget {
             device.pending -= u128::from(charge.bytes);
             if written {
                 device.completed += u128::from(charge.bytes);
+            }
+            if uncertain {
+                device.sample = None;
             }
         }
     }
@@ -300,13 +310,23 @@ impl WriteReservation {
 
 impl Drop for WriteReservation {
     fn drop(&mut self) {
-        self.budget.settle(&self.charges, false);
+        self.budget.settle(&self.charges, false, false);
+    }
+}
+
+impl StartedWrite {
+    /// Records successful completion after all possible writes have settled.
+    /// Dropping without this confirmation conservatively charges written bytes
+    /// and requires a fresh post-error free-space observation before admission.
+    pub fn complete(mut self) {
+        let charges = std::mem::take(&mut self.charges);
+        self.budget.settle(&charges, true, false);
     }
 }
 
 impl Drop for StartedWrite {
     fn drop(&mut self) {
-        self.budget.settle(&self.charges, true);
+        self.budget.settle(&self.charges, true, true);
     }
 }
 
