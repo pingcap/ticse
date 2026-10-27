@@ -1104,9 +1104,23 @@ impl<T: Simulator> Cluster<T> {
         self.async_request(req)
     }
 
+    /// Waits for the write, including a fresh witness's bounded admission
+    /// backoff.
     pub fn must_put(&mut self, key: &[u8], value: &[u8]) {
-        if let Err(e) = self.put_custom(key, new_put_cmd(key, value)) {
-            panic!("has error: {:?}", e);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match self.put_custom(key, new_put_cmd(key, value)) {
+                Ok(_) => return,
+                Err(error)
+                    if error.has_server_is_busy()
+                        && error.get_server_is_busy().get_reason()
+                            == "witness retained-log pressure"
+                        && Instant::now() < deadline =>
+                {
+                    sleep_ms(10);
+                }
+                Err(error) => panic!("has error: {:?}", error),
+            }
         }
     }
 
