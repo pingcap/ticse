@@ -45,6 +45,12 @@ W Raft 请求先大于 Full，是为了预留集中 peer 的日志空间；20GiB
 
 现有 RMS 聚合接口及 TCMS pool metadata 未提供可核实的 KEC 小实例 SKU、真实地域/账单、StorageClass IOPS 或卷强制配额。没有借用别的 namespace/kubeconfig/credentials 查询。不得把 `local-path` 的 5GiB request、PVC status.capacity 或较小 Pod request 当成实际 5GiB 限额、独立 EBS SKU 或降本证据。
 
+渠道参考：[KCI 自动创建云盘文档](https://docs.ksyun.com/documents/42038)列出
+SSD3.0/EHDD 最小 10GB、ESSD PL0/PL1 最小 40GB。该限制只适用于文档中的
+KCI 渠道；不能据此推断本次 KCE/benchbot/local-path 的实际 SKU、强制容量或价格。
+若以后使用该渠道，须按其真实盘型和最小容量重算，不能把本模板的 5GiB request
+当作可购买的 5GiB 云盘。当前 5GiB local-path 仍仅用于软件占用验证。
+
 ## 两种密度阶段
 
 **高密：仅稳态与极限，不注入故障。** 用 `--density-mode high`，逐级增加 R，观察 Full 的 RSS/CPU/IO/心跳与前台 P99 是否达到预先定义 SLO。当前没有已证明的 Store max-Region 硬 cap；`K` 是本次相同 source/spec/workload 下的可持续每 Full peer 数，不是 split 请求 key 数或一个 owner 的数量。先固定总数据 D 与全局负载、只改变逻辑 Region 分区数以隔离 metadata 密度；若另做固定每 Region 数据/负载的联合扩展，必须独立标明两个轴都在增加。每级 warmup/观察时长一致，记录 sampled peak 的采样间隔和漏峰风险。失败级也保留原始证据，不再自动增资源。
