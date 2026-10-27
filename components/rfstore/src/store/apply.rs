@@ -327,6 +327,11 @@ pub struct Applier {
 
     pub(crate) pending_split: HashMap<u64, PendingSplit>,
 
+    /// Successful topology preprocessing waiting for its ordered control entry.
+    /// Keep this rare state indirect so ordinary Full peers pay one pointer.
+    #[allow(clippy::box_collection)] // Avoid a map-sized field on every idle Full applier.
+    pending_log_only_topology: Option<Box<HashMap<u64, ExecResult>>>,
+
     pub(crate) commit_merge_source_tables: HashMap<u64, ChangeSet>,
 
     pub(crate) paused_apply_queue: PausedApplyQueue,
@@ -530,6 +535,7 @@ impl Applier {
             snap: None,
             metrics: ApplyMetrics::default(),
             pending_split: HashMap::default(),
+            pending_log_only_topology: None,
             commit_merge_source_tables: HashMap::default(),
             paused_apply_queue: PausedApplyQueue::default(),
             scheduled_change_sets: VecDeque::new(),
@@ -673,6 +679,7 @@ impl Applier {
             last_lock_cache_cap: 0,
             metrics: ApplyMetrics::default(),
             pending_split: HashMap::default(),
+            pending_log_only_topology: None,
             commit_merge_source_tables: HashMap::default(),
             paused_apply_queue: PausedApplyQueue::default(),
             scheduled_change_sets: VecDeque::new(),
@@ -1505,7 +1512,12 @@ impl Applier {
                 ExecResult::RollbackMerge { region, .. } => {
                     self.region = region.clone();
                 }
-                ExecResult::RestoreShard { .. } => unreachable!(),
+                ExecResult::RestoreShard { cs } => {
+                    // Full restore completes through prepared files. A witness
+                    // consumes the preprocessed transition at the log entry.
+                    debug_assert!(self.is_witness());
+                    self.region.mut_region_epoch().set_version(cs.shard_ver + 1);
+                }
                 ExecResult::TransferLeader { .. } => {
                     // TransferLeader doesn't modify region state.
                     // It's handled by store_fsm to send ack message.
@@ -1805,7 +1817,9 @@ impl Applier {
         } = pending_split.unwrap();
         // Applier `encryption_key` should be updated after split to a whole keyspace
         // with encryption enabled.
-        let encryption_state = if let Some(properties) = cs
+        let encryption_state = if self.is_witness() {
+            EncryptionState::Disabled
+        } else if let Some(properties) = cs
             .get_split()
             .get_new_shards()
             .iter()
@@ -1821,18 +1835,21 @@ impl Applier {
             EncryptionState::Disabled
         };
         let mut resp = AdminResponse::default();
-        if let Err(err) = ctx
-            .engine
-            .split(cs, RAFT_INIT_LOG_INDEX, &skip_new_shard_ids)
-        {
-            // This must be a follower that fall behind, we need to pause the apply and wait
-            // for split files to finish in the background worker.
-            panic!(
-                "region {} failed to execute split operation, error {:?}",
-                self.tag(),
-                err
-            );
+        if !self.is_witness() {
+            if let Err(err) = ctx
+                .engine
+                .split(cs, RAFT_INIT_LOG_INDEX, &skip_new_shard_ids)
+            {
+                // A Full follower must finish preparing split files before apply.
+                panic!(
+                    "region {} failed to execute split operation, error {:?}",
+                    self.tag(),
+                    err
+                );
+            }
         }
+        // Witness child ShardMeta and initial Raft state were written together
+        // during preprocessing. Only publish the Region lifecycle below.
         self.encryption_state = encryption_state;
 
         self.snap.take(); // snapshot is outdated.
@@ -2226,11 +2243,39 @@ impl Applier {
                 return self.finish_skipped_log_only_entry(index, term, false);
             }
         };
+        if let Some(result) = self.take_log_only_topology(index) {
+            // The result is produced only after successful preprocessing. In
+            // particular, a rejected PrepareMerge must not advance the epoch.
+            // After restart, durable Region metadata may already contain this
+            // transition; the old request then fails its epoch check and merely
+            // advances the control cursor.
+            let validation = match &result {
+                // EngineMeta is fenced by its ChangeSet version, as on Full
+                // peers. Internal replay records need not carry a request epoch.
+                ExecResult::RestoreShard { cs }
+                    if cs.shard_ver != self.region.get_region_epoch().get_version() =>
+                {
+                    Err(Error::EpochNotMatch(
+                        "LogOnly restore control version".to_owned(),
+                        vec![self.region.clone()],
+                    ))
+                }
+                ExecResult::RestoreShard { .. } => Ok(()),
+                _ => check_region_epoch(&req, &self.region, true),
+            };
+            let (response, result) = match validation {
+                Ok(()) => (RaftCmdResponse::default(), ApplyResult::Res(result)),
+                Err(error) => (err_resp(error, term), ApplyResult::None),
+            };
+            let cmd = Cmd::new(index, term, req, response);
+            self.handle_apply_result(ctx, cmd, &result, false);
+            return result;
+        }
         if req.has_admin_request() {
             let cmd_type = req.get_admin_request().get_cmd_type();
             if matches!(
                 cmd_type,
-                AdminCmdType::TransferLeader | AdminCmdType::CompactLog
+                AdminCmdType::BatchSplit | AdminCmdType::TransferLeader | AdminCmdType::CompactLog
             ) {
                 match self.apply_raft_log(ctx, TraceContext::default(), req, index, term) {
                     Ok((cmd, result)) => {
@@ -2272,6 +2317,15 @@ impl Applier {
         let cmd = Cmd::new(index, term, req, RaftCmdResponse::default());
         let result = ApplyResult::None;
         self.handle_apply_result(ctx, cmd, &result, false);
+        result
+    }
+
+    fn take_log_only_topology(&mut self, index: u64) -> Option<ExecResult> {
+        let pending = self.pending_log_only_topology.as_mut()?;
+        let result = pending.remove(&index);
+        if pending.is_empty() {
+            self.pending_log_only_topology = None;
+        }
         result
     }
 
@@ -2558,6 +2612,7 @@ impl Applier {
         self.pending_cmds.normals.clear();
         self.pending_cmds.normals.shrink_to_fit();
         self.prepared_txn_files.clear();
+        self.pending_log_only_topology = None;
         let mut event = TraceEvent::default();
         if let Some(e) = self.trace.reset(ApplyMemoryTrace::default()) {
             event = event + e;
@@ -2699,6 +2754,11 @@ impl Applier {
         source: kvenginepb::ChangeSet,
         commit_index: u64,
     ) {
+        if self.is_witness() {
+            // The source's committed metadata is already owned by rfengine.
+            // Preparing its files here would materialize user data on W.
+            return;
+        }
         self.maybe_pause_for_merge();
         let is_leader = self.is_leader();
         let engine = ctx.engine.clone();
@@ -2804,6 +2864,9 @@ impl Applier {
     }
 
     fn handle_prepare_rollback_merge(&mut self, ctx: &mut ApplyContext, initial_flush_seq: u64) {
+        if self.is_witness() {
+            return;
+        }
         let shard = ctx.engine.get_shard(self.region_id()).unwrap();
         if shard.get_meta_sequence() < initial_flush_seq {
             // Wait for initial flush before apply rollback merge.
@@ -3068,8 +3131,18 @@ impl Applier {
             ApplyMsg::Maintenance { region_id } => {
                 self.handle_maintenance(ctx, region_id);
             }
+            ApplyMsg::LogOnlyTopology { index, result } => {
+                debug_assert!(self.is_witness());
+                if index > self.apply_state.applied_index {
+                    self.pending_log_only_topology
+                        .get_or_insert_with(Default::default)
+                        .insert(index, result);
+                }
+            }
             ApplyMsg::PrepareMerge => {
-                self.maybe_pause_for_merge();
+                if !self.is_witness() {
+                    self.maybe_pause_for_merge();
+                }
             }
             ApplyMsg::PrepareCommitMerge {
                 source,
@@ -5632,3 +5705,11 @@ mod tests {
         assert!(applier.find_callback(8, 1, false).is_some());
     }
 }
+
+#[cfg(test)]
+#[path = "tests/test_witness_apply_topology.rs"]
+mod witness_topology_tests;
+
+#[cfg(test)]
+#[path = "tests/test_witness_topology_crash.rs"]
+mod witness_topology_crash_tests;

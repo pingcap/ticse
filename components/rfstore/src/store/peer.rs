@@ -3147,6 +3147,13 @@ impl PreprocessRef<'_> {
                 reload_snap,
                 prepare_type,
             });
+        } else if cs.has_restore_shard() {
+            // Publish only successful preprocessing. The metadata and control
+            // cursor retain their normal rfengine durability ordering.
+            ctx.apply_msgs.msgs.push(ApplyMsg::LogOnlyTopology {
+                index: entry.index,
+                result: ExecResult::RestoreShard { cs },
+            });
         }
         PreprocessResult::Ok
     }
@@ -3346,6 +3353,15 @@ impl PreprocessRef<'_> {
                     region_version,
                     keyspace_id,
                 );
+                if self.is_witness() {
+                    // Child metadata, initial log state and its independent
+                    // control cursor are one durable creation boundary.
+                    ctx.raft_wb.set_state(
+                        new_peer_id, new_region.get_id(), keyspace_id,
+                        rfengine::WITNESS_APPLY_STATE_KEY,
+                        &RaftApplyState::new(RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM).marshal(),
+                    );
+                }
             }
             ctx.raft
                 .add_dependent(self.region_id(), new_region.get_id());
@@ -3480,7 +3496,14 @@ impl PreprocessRef<'_> {
         new_meta.set_property(TERM_KEY, &entry.term.to_le_bytes());
         self.update_meta_on_version_change(ctx, &new_meta, &region, Some(merge_state.clone()));
         *self.pending_merge_state = Some(merge_state);
-        ctx.apply_msgs.msgs.push(ApplyMsg::PrepareMerge);
+        if self.is_witness() {
+            ctx.apply_msgs.msgs.push(ApplyMsg::LogOnlyTopology {
+                index: entry.index,
+                result: ExecResult::PrepareMerge { region },
+            });
+        } else {
+            ctx.apply_msgs.msgs.push(ApplyMsg::PrepareMerge);
+        }
     }
 
     pub(crate) fn preprocess_rollback_merge(
@@ -3518,9 +3541,16 @@ impl PreprocessRef<'_> {
 
         new_meta.rollback_merge(entry.index);
         self.update_meta_on_version_change(ctx, &new_meta, &region, None);
-        ctx.apply_msgs
-            .msgs
-            .push(ApplyMsg::PrepareRollbackMerge(initial_flush_seq));
+        if self.is_witness() {
+            ctx.apply_msgs.msgs.push(ApplyMsg::LogOnlyTopology {
+                index: entry.index,
+                result: ExecResult::RollbackMerge { region, commit },
+            });
+        } else {
+            ctx.apply_msgs
+                .msgs
+                .push(ApplyMsg::PrepareRollbackMerge(initial_flush_seq));
+        }
     }
 
     pub(crate) fn preprocess_commit_merge(
@@ -3569,11 +3599,21 @@ impl PreprocessRef<'_> {
                 "source_spec" => ?source_sc_spec, "target_spec" => ?target_sc_spec, "source" => ?source);
         }
 
-        let apply_msg = ApplyMsg::PrepareCommitMerge {
-            source,
-            commit_index: entry.index,
-        };
-        ctx.apply_msgs.msgs.push(apply_msg);
+        if self.is_witness() {
+            ctx.apply_msgs.msgs.push(ApplyMsg::LogOnlyTopology {
+                index: entry.index,
+                result: ExecResult::CommitMerge {
+                    index: entry.index,
+                    region: merged_region,
+                    source: source_region.clone(),
+                },
+            });
+        } else {
+            ctx.apply_msgs.msgs.push(ApplyMsg::PrepareCommitMerge {
+                source,
+                commit_index: entry.index,
+            });
+        }
     }
 
     pub(crate) fn preprocess_conf_change(
@@ -4851,7 +4891,7 @@ impl Peer {
         raft_ctx: &mut RaftContext,
         req: &mut RaftCmdRequest,
     ) -> Result<ProposalContext> {
-        if req.has_admin_request() && self.region().get_peers().iter().any(|p| p.get_is_witness()) {
+        if req.has_admin_request() && self.is_witness() {
             let cmd_type = req.get_admin_request().get_cmd_type();
             if matches!(
                 cmd_type,
@@ -4875,7 +4915,7 @@ impl Peer {
         let mut ctx = ProposalContext::empty();
         if req.has_custom_request() {
             let data = req.get_custom_request().get_data();
-            if self.region().get_peers().iter().any(|p| p.get_is_witness())
+            if self.is_witness()
                 && rlog::is_engine_meta_log(data)
                 && rlog::CustomRaftLog::new_from_data(data)
                     .get_change_set()
@@ -5111,9 +5151,7 @@ impl Peer {
         if self.raft_group.raft.lead_transferee.is_some()
             || !self.has_applied_to_current_term()
             || self.raft_group.raft.has_pending_conf()
-            || self.in_joint_state()
             || self.is_splitting()
-            || self.is_merging()
         {
             return;
         }
@@ -5204,7 +5242,6 @@ impl Peer {
             || self.is_applying_snapshot()
             || self.has_pending_snapshot()
             || self.is_splitting()
-            || self.is_merging()
             || self.raft_group.raft.has_pending_conf()
         {
             return;
@@ -5267,7 +5304,11 @@ impl Peer {
         else {
             return;
         };
-        if target.get_role() != PeerRole::Voter || self.in_joint_state() {
+        // A stable Full voter can finish an already-applied merge or leave
+        // joint state after handoff. The typed probe has fenced all committed
+        // control entries; waiting for those future operations would deadlock
+        // a data-less temporary leader.
+        if target.get_role() != PeerRole::Voter {
             return;
         }
         if self

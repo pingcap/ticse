@@ -838,6 +838,19 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn on_casual_msg(&mut self, msg: CasualMessage) {
         match msg {
+            CasualMessage::WitnessE2eRegionState { callback } => {
+                let has_data_shard = self
+                    .ctx
+                    .global
+                    .engines
+                    .kv
+                    .get_shard(self.region_id())
+                    .is_some();
+                callback(super::WitnessE2eRegionState::from_peer(
+                    &self.fsm.peer,
+                    has_data_shard,
+                ));
+            }
             CasualMessage::SplitRegion {
                 region_epoch,
                 split_keys,
@@ -2089,6 +2102,19 @@ impl<'a> PeerMsgHandler<'a> {
             let mut source_meta_cs = kvenginepb::ChangeSet::default();
             if source_meta_cs.merge_from_bytes(source_meta).is_err() {
                 return Err(box_err!("failed to get merge source change set from meta"));
+            }
+            let prepared_index = admin_req.get_commit_merge().get_commit();
+            if source_meta_cs.get_shard_id() != source_region.get_id()
+                || source_meta_cs.get_shard_ver() != source_region.get_region_epoch().get_version()
+                || !source_meta_cs.has_snapshot()
+                || source_meta_cs.has_parent()
+                || source_meta_cs.get_snapshot().get_data_sequence() < prepared_index
+                || source_meta_cs.get_sequence() < source_meta_cs.get_snapshot().get_data_sequence()
+            {
+                return Err(box_err!(
+                    "merge source has no complete persisted baseline for prepare index {}",
+                    prepared_index
+                ));
             }
             let source_fts_indexes =
                 tracked_fts_indexes_from_snapshot(source_meta_cs.get_snapshot());
@@ -5378,5 +5404,85 @@ mod tests {
             tracked_meta.get_field_layout(),
             FtsFieldLayout::FtsFieldLayoutLegacyBody
         );
+    }
+}
+
+
+impl super::WitnessE2eRegionState {
+    fn from_peer(peer: &super::Peer, has_data_shard: bool) -> Self {
+        let store = peer.get_store();
+        let raft = &peer.raft_group.raft;
+        let epoch = peer.region().get_region_epoch();
+        let preprocessed_epoch = peer.get_preprocessed_region().get_region_epoch();
+        let is_witness = peer.peer.get_is_witness();
+        Self {
+            schema_version: 1,
+            store_id: peer.peer.get_store_id(),
+            peer_id: peer.peer_id(),
+            region_id: peer.region_id,
+            is_witness,
+            raft_role: format!("{:?}", raft.state),
+            peer_role: format!("{:?}", peer.peer.get_role()),
+            term: raft.term,
+            leader_id: raft.leader_id,
+            last_index: raft.raft_log.last_index(),
+            persisted_index: raft.raft_log.persisted,
+            commit_index: raft.raft_log.committed,
+            applied_index: (!is_witness && has_data_shard).then(|| store.applied_index()),
+            control_applied_index: is_witness.then(|| store.applied_index()),
+            data_persisted_log_index: store.data_persisted_log_index(),
+            truncated_index: store.truncated_index(),
+            truncated_term: store.truncated_term(),
+            has_data_shard,
+            initialized: peer.is_initialized(),
+            applying_snapshot: peer.is_applying_snapshot(),
+            pending_merge: peer.pending_merge_state.is_some(),
+            pending_conf_index: raft.pending_conf_index,
+            region_epoch: super::WitnessE2eRegionEpoch {
+                version: epoch.get_version(),
+                conf_ver: epoch.get_conf_ver(),
+            },
+            preprocessed_region_epoch: super::WitnessE2eRegionEpoch {
+                version: preprocessed_epoch.get_version(),
+                conf_ver: preprocessed_epoch.get_conf_ver(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod witness_e2e_diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn test_witness_diagnostics_read_volatile_role_and_term() {
+        let (engines, _directory) = crate::store::tests::new_test_engines();
+        engines.kv.remove_shard(1);
+        let mut region = crate::store::initial_region(1, 1, 1);
+        region.mut_peers()[0].set_is_witness(true);
+        let mut batch = rfengine::WriteBatch::new();
+        crate::store::write_peer_state(&mut batch, 1, &region, PeerState::Normal, None);
+        engines.raft.write(batch).unwrap();
+        let mut fsm = PeerFsm::create(1, &crate::store::Config::default(), engines.clone(), &region, tikv_util::worker::dummy_scheduler().0).unwrap();
+        let persisted = crate::store::load_last_raft_state(&engines.raft, 1).unwrap();
+
+        // The live role/term intentionally differ from the durable vote record.
+        // Reporting that record as leadership would make recovery tests pass on
+        // stale evidence after a role transition.
+        fsm.peer.raft_group.raft.r.state = raft::StateRole::Leader;
+        fsm.peer.raft_group.raft.term = persisted.term + 2;
+        fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
+        let state = super::super::WitnessE2eRegionState::from_peer(&fsm.peer, false);
+        assert_eq!(state.raft_role, "Leader");
+        assert_eq!(state.term, persisted.term + 2);
+        assert_eq!(state.applied_index, None);
+        assert!(state.control_applied_index.is_some());
+        assert!(!state.has_data_shard);
+        assert_eq!(crate::store::load_last_raft_state(&engines.raft, 1).unwrap().term, persisted.term);
+        fsm.peer.raft_group.raft.r.state = raft::StateRole::Follower;
+        fsm.peer.raft_group.raft.term += 1;
+        let state = super::super::WitnessE2eRegionState::from_peer(&fsm.peer, false);
+        assert_eq!(state.raft_role, "Follower");
+        assert_eq!(state.term, persisted.term + 3);
     }
 }

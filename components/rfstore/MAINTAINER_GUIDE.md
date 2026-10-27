@@ -460,8 +460,14 @@ Existing-group recovery and transfer do not consult this PD cache.
 Peer capability is immutable within a conf change. Replacing a full peer with a
 witness, or the reverse, requires removing the old peer and adding a new peer.
 Split children inherit `is_witness` from the corresponding parent peer.
-The prototype rejects split, merge, and restore-shard proposals for regions
-that contain a witness until their control-only semantics are implemented.
+Full leaders may propose split, merge, and restore-shard commands for witness
+groups. Witness preprocessing persists the same topology metadata and emits
+ordered control results without preparing data files or creating KV shards.
+Split children persist their initial control cursor in the metadata batch.
+Committed merge source tombstones take precedence during restart recovery;
+parent/dependent gates continue to protect logs and DFS references. A temporary
+witness leader cannot initiate topology work, but may hand off after applying
+an existing PrepareMerge or joint configuration so the Full leader can finish it.
 
 Never run the full-peer Raft log GC rule on a witness. A follower W truncates
 at most `min(ShardMeta.data_sequence, control applied_index)` after the metadata

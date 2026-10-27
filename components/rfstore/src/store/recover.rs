@@ -34,7 +34,7 @@ use trace_event::types::TraceContext;
 use crate::store::{
     Applier, ApplyContext, ApplyLogError, CustomRaftLog, PeerTag, RaftApplyState, RaftState,
     RegionIdVer, TERM_KEY, is_change_set_affect_mem_table, is_property_change_set,
-    load_raft_engine_meta, load_raft_truncated_state, load_region_state, rlog,
+    load_last_peer_state, load_raft_engine_meta, load_raft_truncated_state, load_region_state, rlog,
 };
 
 #[derive(Clone)]
@@ -476,14 +476,8 @@ impl kvengine::MetaIterator for RecoverHandler {
             if let Some(cs) = load_raft_engine_meta(&self.rf_engine, peer_id) {
                 assert_eq!(region_id, cs.shard_id);
                 let tag = PeerTag::new(store_id, RegionIdVer::new(region_id, cs.shard_ver));
-                let region_local_state = load_region_state(&self.rf_engine, peer_id, cs.shard_ver)
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "{} recover: failed to get region state, state key {:?}",
-                            tag,
-                            region_state_key(cs.shard_ver)
-                        );
-                    });
+                let latest_state = load_last_peer_state(&self.rf_engine, peer_id)
+                    .unwrap_or_else(|| panic!("{} recover: missing latest Region state", tag));
 
                 let parent_id = cs.has_parent().then(|| {
                     let parent = cs.get_parent();
@@ -491,21 +485,34 @@ impl kvengine::MetaIterator for RecoverHandler {
                     parent.shard_id
                 });
 
-                if region_local_state.get_state() == PeerState::Tombstone {
+                // CommitMerge writes the source tombstone atomically with the
+                // target metadata. The local source may not yet have applied
+                // PrepareMerge, so its ShardMeta can still name an older epoch.
+                // Lifecycle follows the latest state; parent/dependent gates
+                // below still retain any old metadata/logs needed by children.
+                if latest_state.get_state() == PeerState::Tombstone {
+                    let version = latest_state.get_region().get_region_epoch().get_version();
                     info!(
                         "{} recover: cleanup tombstone peer, region {:?}",
                         tag,
-                        region_local_state.get_region()
+                        latest_state.get_region()
                     );
-                    destroy_peer(
-                        region_local_state,
-                        region_id,
-                        peer_id,
-                        cs.shard_ver,
-                        parent_id,
-                    );
+                    destroy_peer(latest_state, region_id, peer_id, version, parent_id);
                     continue;
                 }
+                let region_local_state = if latest_state.get_region().get_region_epoch().get_version()
+                    == cs.shard_ver
+                {
+                    latest_state
+                } else {
+                    load_region_state(&self.rf_engine, peer_id, cs.shard_ver).unwrap_or_else(|| {
+                        panic!(
+                            "{} recover: failed to get region state, state key {:?}",
+                            tag,
+                            region_state_key(cs.shard_ver)
+                        );
+                    })
+                };
 
                 // Check if the store exists in the region peers. The peer may be already
                 // removed in region local state, but not destroyed yet. It's safe to destroy
