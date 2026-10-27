@@ -852,7 +852,7 @@ mod tests {
 
     use super::*;
 
-    fn engine() -> (RfEngine, tempfile::TempDir) {
+    fn engine() -> (tempfile::TempDir, RfEngine) {
         set_properties(Some(GroupProperties::default()));
         let directory = tempfile::tempdir().unwrap();
         let engine = RfEngine::open_with_io_budget(
@@ -866,7 +866,11 @@ mod tests {
             },
         )
         .unwrap();
-        (engine, directory)
+        // Keep the directory binding before the engine binding at every call
+        // site. Locals are dropped in reverse order, so the worker is joined
+        // before TempDir removes files that an asynchronous compaction may
+        // still need to sync.
+        (directory, engine)
     }
 
     fn candidate(region_id: u64, term: u64) -> DrainOwnerRecord {
@@ -897,7 +901,7 @@ mod tests {
 
     #[test]
     fn test_store_drain_selects_one_backend_bundle_across_regions() {
-        let (engine, _directory) = engine();
+        let (_directory, engine) = engine();
         let owner = Arc::new(StoreDrainOwner::load(&engine).unwrap());
         let barrier = Arc::new(Barrier::new(8));
         let mut workers = vec![];
@@ -931,7 +935,7 @@ mod tests {
 
     #[test]
     fn test_store_drain_reload_preserves_actual_io_usage_and_owner_identity() {
-        let (engine, _directory) = engine();
+        let (_directory, engine) = engine();
         let owner = StoreDrainOwner::load(&engine).unwrap();
         let initial = candidate(1, 6);
         let id = initial.id();
@@ -1006,7 +1010,7 @@ mod tests {
 
     #[test]
     fn test_store_drain_control_readies_consume_the_original_finite_plan() {
-        let (engine, _directory) = engine();
+        let (_directory, engine) = engine();
         let owner = StoreDrainOwner::load(&engine).unwrap();
         let mut initial = candidate(1, 6);
         initial.limits.io.ready_batches = 1;
@@ -1063,7 +1067,7 @@ mod tests {
     fn test_store_drain_quiesces_until_opaque_clear_and_keeps_the_next_window() {
         use std::time::{Duration, Instant};
 
-        let (engine, _directory) = engine();
+        let (_directory, engine) = engine();
         let owner = StoreDrainOwner::load(&engine).unwrap();
         let initial = candidate(1, 6);
         let id = initial.id();
@@ -1172,7 +1176,7 @@ mod tests {
     fn test_store_drain_io_lease_keeps_other_regions_responsive() {
         use std::{sync::mpsc, time::Duration};
 
-        let (engine, _directory) = engine();
+        let (_directory, engine) = engine();
         let owner = Arc::new(StoreDrainOwner::load(&engine).unwrap());
         let initial = candidate(1, 6);
         let id = initial.id();
