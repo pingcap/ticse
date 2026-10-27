@@ -467,30 +467,30 @@ class GroupedProfileTests(unittest.TestCase):
     def test_all_region_node_fault_records_protocol_and_targeted_sql_rto(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,regions=self.grouped(Path(raw))
-            before={'region_count':2,'regions':regions,'watermarks':{rid:[{'commit_index':100,'data_persisted_log_index':80,'is_witness':False}] for rid in [100,101]}}
+            before={'region_count':2,'membership_sha256':'membership','regions':regions,'watermarks':{rid:[{'commit_index':100,'data_persisted_log_index':80,'is_witness':False}] for rid in [100,101]}}
             handle={'owned':'probe'}
             with mock.patch.object(exp,'fault_preflight',return_value=before),mock.patch.object(exp,'sql',return_value=[{'value':'canary'}]),mock.patch.object(exp,'capture_metrics'),mock.patch.object(exp,'capture_storage'),mock.patch.object(exp,'fault_probe_rows',return_value={100:0,101:8}),mock.patch.object(exp,'start_sql_rto_probe',return_value=handle),mock.patch.object(exp,'trigger_sql_rto_probe') as trigger,mock.patch.object(exp,'finish_sql_rto_probe',return_value=self.rto_evidence()) as finish,mock.patch.object(exp,'cancel_sql_rto_probe') as cancel,mock.patch.object(exp,'isolate'),mock.patch.object(exp,'suspend'),mock.patch.object(exp,'restore_faults') as restore,mock.patch.object(exp,'record'),mock.patch.object(exp,'remote',side_effect=lambda script,value:self.batch(value)),mock.patch.object(exp,'region_inventory',return_value=regions),mock.patch.object(exp,'census'):
                 exp.node_fault(1,pd_down=False,timeout=10)
             restore.assert_called_once()
             trigger.assert_called_once_with(handle);finish.assert_called_once_with(handle);cancel.assert_not_called()
-            result=json.loads((exp.directory/'node-fault.json').read_text())
+            result=json.loads((exp.directory/'node-fault-live-pd.json').read_text())
             self.assertEqual(sorted(result['protocol_full_ready']),['100','101'])
             self.assertEqual(result['not_recovered'],[])
             self.assertEqual(result['read_write_rto']['summary']['write']['max_rto_upper_bound_seconds'],2.0)
             self.assertIsNone(result['read_write_rto_blocker'])
-            evidence=json.loads((exp.directory/'sql-rto.json').read_text())
+            evidence=json.loads((exp.directory/'sql-rto-live-pd.json').read_text())
             self.assertEqual(evidence['targets'],{'100':0,'101':8})
 
     def test_live_pd_replacement_accounts_for_every_affected_region(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,regions=self.grouped(Path(raw))
-            before={'region_count':2,'regions':regions,'watermarks':{rid:[{'commit_index':100,'data_persisted_log_index':80,'is_witness':False}] for rid in [100,101]}}
+            before={'region_count':2,'membership_sha256':'membership','regions':regions,'watermarks':{rid:[{'commit_index':100,'data_persisted_log_index':80,'is_witness':False}] for rid in [100,101]}}
             replacement=copy.deepcopy(regions)
             for region in replacement:
                 region['peers'][0].update(store_id=2,id=region['peers'][0]['id']+100000)
             with mock.patch.object(exp,'fault_preflight',return_value=before),mock.patch.object(exp,'sql',return_value=[]),mock.patch.object(exp,'capture_metrics'),mock.patch.object(exp,'capture_storage'),mock.patch.object(exp,'fault_probe_rows',return_value={100:0,101:8}),mock.patch.object(exp,'start_sql_rto_probe',return_value={'owned':'probe'}),mock.patch.object(exp,'trigger_sql_rto_probe'),mock.patch.object(exp,'finish_sql_rto_probe',return_value=self.rto_evidence()),mock.patch.object(exp,'isolate'),mock.patch.object(exp,'suspend'),mock.patch.object(exp,'restore_faults'),mock.patch.object(exp,'record'),mock.patch.object(exp,'remote',side_effect=lambda script,value:self.batch(value)),mock.patch.object(exp,'region_inventory',return_value=replacement),mock.patch.object(exp,'census'):
                 exp.node_fault(1,pd_down=False,timeout=10,replace_full=True)
-            proof=json.loads((exp.directory/'node-fault.json').read_text())
+            proof=json.loads((exp.directory/'node-fault-live-pd.json').read_text())
             self.assertTrue(proof['replacement_requested'])
             self.assertEqual(sorted(proof['replacement_full_ready']),['100','101'])
             self.assertEqual(proof['not_replaced'],[])
@@ -498,7 +498,7 @@ class GroupedProfileTests(unittest.TestCase):
     def test_pd_down_uses_only_local_protocol_samples_until_restore(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,regions=self.grouped(Path(raw));exp.state['pd_pods']=['tc-pd-0']
-            before={'region_count':2,'regions':regions,'watermarks':{rid:[{'commit_index':100,'data_persisted_log_index':80,'is_witness':False}] for rid in [100,101]}}
+            before={'region_count':2,'membership_sha256':'membership','regions':regions,'watermarks':{rid:[{'commit_index':100,'data_persisted_log_index':80,'is_witness':False}] for rid in [100,101]}}
             pd_stopped=[False]
             def suspend(pod,*args):
                 if pod=='tc-pd-0':pd_stopped[0]=True
@@ -508,14 +508,16 @@ class GroupedProfileTests(unittest.TestCase):
             with mock.patch.object(exp,'fault_preflight',return_value=before),mock.patch.object(exp,'sql',side_effect=sql),mock.patch.object(exp,'capture_metrics'),mock.patch.object(exp,'capture_storage'),mock.patch.object(exp,'isolate'),mock.patch.object(exp,'suspend',side_effect=suspend),mock.patch.object(exp,'restore_faults',side_effect=lambda:pd_stopped.__setitem__(0,False)),mock.patch.object(exp,'pd',side_effect=RuntimeError('PD unavailable')),mock.patch.object(exp,'record'),mock.patch.object(exp,'remote',side_effect=lambda script,value:self.batch(value)),mock.patch.object(exp,'region_inventory',return_value=regions),mock.patch.object(exp,'census'):
                 exp.node_fault(1,pd_down=True,timeout=10)
             self.assertFalse(pd_stopped[0])
-            self.assertIsNone(json.loads((exp.directory/'node-fault.json').read_text())['read_write_rto'])
+            proof=json.loads((exp.directory/'node-fault-pd-down.json').read_text())
+            self.assertIsNone(proof['read_write_rto'])
+            self.assertIn('TSO',proof['read_write_rto_blocker'])
 
     def test_fault_result_journal_failure_still_restores_exact_owned_faults(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,regions=self.grouped(Path(raw))
-            before={'region_count':2,'regions':regions,'watermarks':{rid:[{'commit_index':100,'data_persisted_log_index':80,'is_witness':False}] for rid in [100,101]}}
+            before={'region_count':2,'membership_sha256':'membership','regions':regions,'watermarks':{rid:[{'commit_index':100,'data_persisted_log_index':80,'is_witness':False}] for rid in [100,101]}}
             def save(name,value):
-                if name=='node-fault.json':raise OSError('controller disk full')
+                if name=='node-fault-live-pd.json':raise OSError('controller disk full')
             handle={'owned':'probe'}
             with mock.patch.object(exp,'fault_preflight',return_value=before),mock.patch.object(exp,'sql',return_value=[]),mock.patch.object(exp,'capture_metrics'),mock.patch.object(exp,'capture_storage'),mock.patch.object(exp,'fault_probe_rows',return_value={100:0,101:8}),mock.patch.object(exp,'start_sql_rto_probe',return_value=handle),mock.patch.object(exp,'trigger_sql_rto_probe'),mock.patch.object(exp,'cancel_sql_rto_probe') as cancel,mock.patch.object(exp,'isolate',side_effect=RuntimeError('uncertain isolation')),mock.patch.object(exp,'save',side_effect=save),mock.patch.object(exp,'restore_faults') as restore,self.assertRaises(OSError):
                 exp.node_fault(1,pd_down=False,timeout=10)
@@ -657,11 +659,42 @@ class ComparisonTests(unittest.TestCase):
         return (self.create_arm(root,'witness-arm','2:2:1'),
                 self.create_arm(root,'control-arm','2:2:2'))
 
+    def add_fault(self,directory,mode,region_ids,protocol_bounds,sql_bounds=None):
+        density=json.loads((directory/'density.json').read_text())
+        ready={str(region_id):{'store_id':2,'term':6,'observed_upper_bound_seconds':bound}
+               for region_id,bound in zip(region_ids,protocol_bounds)}
+        compact=None;blocker='PD is unavailable; SQL/TiDB requires TSO'
+        if mode=='live-pd':
+            rows=[0,8];targets={str(region_id):row for region_id,row in zip(region_ids,rows)}
+            results={}
+            for row,bound in zip(rows,sql_bounds):
+                state={'attempts':3,'successes':2,'failures':1,'success_after_stop':True,
+                       'failure_open':False,'rto_upper_bound_seconds':bound}
+                results[str(row)]={'read':copy.deepcopy(state),'write':copy.deepcopy(state)}
+            summary={kind:{'max_rto_upper_bound_seconds':max(sql_bounds),
+                           'max_success_gap_seconds':max(sql_bounds),
+                           'rows_with_observed_outage':len(rows)} for kind in ('read','write')}
+            evidence={'schema_version':1,'token':'a'*24,'rows':rows,'cancelled':False,
+                      'complete':True,'targets':targets,'results':results,'summary':summary}
+            (directory/'sql-rto-live-pd.json').write_text(json.dumps(evidence))
+            compact={'artifact':'sql-rto-live-pd.json','target_region_count':len(rows),
+                     'summary':summary,'elapsed_seconds':3,'origin':'before fault',
+                     'probe_interval_scope':'closed loop'}
+            blocker=None
+        result={'schema_version':1,'pd_down':mode=='pd-down','fault_store':1,
+                'before_membership_sha256':density['membership_sha256'],
+                'affected_region_ids':region_ids,'protocol_full_ready':ready,'not_recovered':[],
+                'failure':None,'witness_leader_observed_region_ids':[],
+                'replacement_requested':False,'replacement_full_ready':{},'not_replaced':None,
+                'read_write_rto':compact,'read_write_rto_blocker':blocker}
+        (directory/('node-fault-'+mode+'.json')).write_text(json.dumps(result))
+
     def test_comparison_requires_matched_evidence_and_keeps_cost_unmeasured(self):
         with tempfile.TemporaryDirectory() as raw:
             witness,control=self.paired(Path(raw))
             result=compare.compare_runs(witness,control)
             self.assertEqual(result['cost']['status'],'unmeasured')
+            self.assertEqual(result['fault_recovery']['live-pd']['status'],'not-run')
             self.assertEqual(result['matched_evidence']['total_region_count'],6)
             self.assertEqual(result['resource_requests']['actual']['cpu']['witness'],7.5)
             self.assertEqual(result['resource_requests']['actual']['cpu']['control'],9.0)
@@ -671,6 +704,33 @@ class ComparisonTests(unittest.TestCase):
                              10*1024**3)
             self.assertEqual(result['sampled_main_data_peaks']['comparison']['data_file_bytes']['witness'],410)
             self.assertIn('not continuous',result['sampled_main_data_peaks']['scope'])
+
+    def test_comparison_includes_matched_live_pd_and_pd_down_rto(self):
+        with tempfile.TemporaryDirectory() as raw:
+            witness,control=self.paired(Path(raw))
+            for directory in (witness,control):
+                identity=json.loads((directory/'identity.json').read_text())
+                identity.update(density_mode='low',full_region_limit=10)
+                (directory/'identity.json').write_text(json.dumps(identity))
+            self.add_fault(witness,'live-pd',[100,101],[1.5,2.0],[1.5,2.0])
+            self.add_fault(control,'live-pd',[200,201],[.5,1.0],[.5,1.0])
+            self.add_fault(witness,'pd-down',[100,101],[2.0,3.0])
+            self.add_fault(control,'pd-down',[200,201],[1.0,1.5])
+            result=compare.compare_runs(witness,control)
+            live=result['fault_recovery']['live-pd']
+            self.assertEqual(live['status'],'compared')
+            self.assertEqual(live['comparison']['protocol']['max']['ratio'],2)
+            self.assertEqual(live['comparison']['sql']['write']['max']['ratio'],2)
+            down=result['fault_recovery']['pd-down']
+            self.assertEqual(down['status'],'compared')
+            self.assertIsNone(down['comparison']['sql'])
+
+    def test_comparison_rejects_fault_evidence_in_only_one_arm(self):
+        with tempfile.TemporaryDirectory() as raw:
+            witness,control=self.paired(Path(raw))
+            self.add_fault(witness,'pd-down',[100,101],[2.0,3.0])
+            with self.assertRaisesRegex(RuntimeError,'only one comparison arm'):
+                compare.compare_runs(witness,control)
 
     def test_comparison_rejects_unfair_or_incomplete_arms(self):
         mutations=[

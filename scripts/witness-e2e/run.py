@@ -1480,6 +1480,10 @@ done"""
             raise RuntimeError("node-fault requires an explicit run-owned Full Store ID")
         if timeout <= 0 or timeout > 1800:
             raise ValueError("fault timeout must be within 1..1800 seconds")
+        mode = "pd-down" if pd_down else "live-pd"
+        result_name = "node-fault-" + mode + ".json"
+        if (self.directory / result_name).exists():
+            raise RuntimeError("node-fault result already frozen for " + mode + "; use a new run")
         # This immutable canary is checked only after restoring PD. No fresh
         # TSO/SQL request is issued during the PD-down protocol observation.
         canary = -time.time_ns()
@@ -1547,7 +1551,7 @@ done"""
                                 and state["data_persisted_log_index"] >= expected_data[region_id]):
                             ready.setdefault(region_id, {"store_id": state["store_id"], "term": state["term"],
                                 "observed_upper_bound_seconds": time.monotonic() - started})
-                self.save("node-fault-progress.json", {"at": utc(), "fault_store": store_id,
+                self.save("node-fault-" + mode + "-progress.json", {"at": utc(), "fault_store": store_id,
                           "affected_region_ids": sorted(affected), "protocol_full_ready": ready,
                           "not_yet_ready": sorted(set(affected) - set(ready)), "local_samples": samples})
                 if time.monotonic() - started >= timeout and len(ready) != len(affected):
@@ -1557,9 +1561,9 @@ done"""
             if rto_handle is not None:
                 rto_evidence = self.finish_sql_rto_probe(rto_handle)
                 rto_handle = None
-                self.save("sql-rto.json", {**rto_evidence,
+                self.save("sql-rto-live-pd.json", {**rto_evidence,
                           "targets": {str(region_id): row for region_id, row in rto_targets.items()}})
-                rto_result = {"artifact": "sql-rto.json", "target_region_count": len(rto_targets),
+                rto_result = {"artifact": "sql-rto-live-pd.json", "target_region_count": len(rto_targets),
                               "summary": rto_evidence["summary"],
                               "elapsed_seconds": rto_evidence["elapsed_seconds"],
                               "origin": rto_evidence["origin"],
@@ -1579,7 +1583,7 @@ done"""
                             and value["state"]["data_persisted_log_index"] >= expected_data[region_id]) for value in states):
                         replacements[region_id] = {"observed_upper_bound_seconds": time.monotonic() - started,
                                                    "peer_ids": [peer["id"] for peer in region["peers"]]}
-                self.save("replacement-progress.json", {"at": utc(), "replacement_full_ready": replacements,
+                self.save("replacement-live-pd-progress.json", {"at": utc(), "replacement_full_ready": replacements,
                           "not_replaced": sorted(set(affected) - set(replacements))})
                 if time.monotonic() - started >= timeout and len(replacements) != len(affected):
                     raise RuntimeError("not all affected Regions replaced the failed Full before timeout")
@@ -1592,7 +1596,9 @@ done"""
             try:
                 if rto_handle is not None:
                     self.cancel_sql_rto_probe(rto_handle)
-                self.save("node-fault.json", {"at": utc(), "pd_down": pd_down, "fault_store": store_id,
+                self.save(result_name, {"schema_version": 1, "at": utc(),
+                          "pd_down": pd_down, "fault_store": store_id,
+                          "before_membership_sha256": before.get("membership_sha256"),
                           "affected_region_ids": sorted(affected), "protocol_full_ready": ready,
                           "not_recovered": sorted(set(affected) - set(ready)), "failure": failure,
                           "witness_leader_observed_region_ids": sorted(witnessed),

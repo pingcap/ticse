@@ -63,6 +63,157 @@ def require_equal(left, right, fields, label):
         raise RuntimeError(f"{label} differs between arms: {', '.join(mismatches)}")
 
 
+def distribution(values, label):
+    if not isinstance(values, list) or not values:
+        raise RuntimeError(label + " has no observations")
+    ordered = sorted(finite_number(value, label) for value in values)
+
+    def percentile(fraction):
+        return ordered[max(0, math.ceil(len(ordered) * fraction) - 1)]
+
+    return {"count": len(ordered), "p50": percentile(.50), "p95": percentile(.95),
+            "p99": percentile(.99), "max": ordered[-1]}
+
+
+def compare_distributions(witness, control):
+    if witness["count"] != control["count"]:
+        raise RuntimeError("fault comparison requires the same affected Region count")
+    return {field: comparison(witness[field], control[field])
+            for field in ("p50", "p95", "p99", "max")}
+
+
+def validate_fault(directory, density, mode):
+    result = load(directory, "node-fault-" + mode + ".json")
+    if result.get("schema_version") != 1 or result.get("pd_down") is not (mode == "pd-down"):
+        raise RuntimeError("node-fault mode or schema is invalid")
+    if result.get("before_membership_sha256") != density.get("membership_sha256"):
+        raise RuntimeError("node-fault membership differs from the frozen density layout")
+    if result.get("failure") is not None or result.get("not_recovered") != []:
+        raise RuntimeError("node-fault did not recover every affected Region")
+    affected = result.get("affected_region_ids")
+    ready = result.get("protocol_full_ready")
+    if (not isinstance(affected, list) or not affected
+            or any(isinstance(value, bool) or not isinstance(value, int) or value <= 0 for value in affected)
+            or len(set(affected)) != len(affected) or not isinstance(ready, dict)
+            or set(ready) != {str(value) for value in affected}):
+        raise RuntimeError("node-fault has incomplete affected Region evidence")
+    protocol_values = []
+    for value in ready.values():
+        if not isinstance(value, dict):
+            raise RuntimeError("node-fault protocol readiness entry is invalid")
+        protocol_values.append(finite_number(value.get("observed_upper_bound_seconds"),
+                                             "protocol recovery bound"))
+    protocol = distribution(protocol_values, "protocol recovery bound")
+    observed = result.get("witness_leader_observed_region_ids")
+    if (not isinstance(observed, list) or any(value not in affected for value in observed)
+            or len(set(observed)) != len(observed)):
+        raise RuntimeError("node-fault witness-leader samples are invalid")
+    replacement_requested = result.get("replacement_requested")
+    if not isinstance(replacement_requested, bool):
+        raise RuntimeError("node-fault replacement mode is missing")
+    replacement = None
+    if replacement_requested:
+        values = result.get("replacement_full_ready")
+        if result.get("not_replaced") != [] or not isinstance(values, dict) or set(values) != set(ready):
+            raise RuntimeError("node-fault replacement evidence is incomplete")
+        replacement = distribution([
+            finite_number(value.get("observed_upper_bound_seconds"), "replacement recovery bound")
+            for value in values.values() if isinstance(value, dict)
+        ], "replacement recovery bound")
+        if replacement["count"] != len(affected):
+            raise RuntimeError("node-fault replacement evidence omitted a Region")
+    elif result.get("not_replaced") is not None:
+        raise RuntimeError("node-fault has replacement residue when replacement was not requested")
+
+    sql = None
+    compact = result.get("read_write_rto")
+    if mode == "pd-down":
+        if compact is not None or not isinstance(result.get("read_write_rto_blocker"), str):
+            raise RuntimeError("PD-down fault must keep SQL RTO explicitly unavailable")
+    else:
+        if (not isinstance(compact, dict) or compact.get("artifact") != "sql-rto-live-pd.json"
+                or result.get("read_write_rto_blocker") is not None):
+            raise RuntimeError("live-PD fault omitted its targeted SQL RTO artifact")
+        evidence = load(directory, compact["artifact"])
+        targets = evidence.get("targets")
+        rows = evidence.get("rows")
+        values = evidence.get("results")
+        if (evidence.get("schema_version") != 1 or evidence.get("complete") is not True
+                or evidence.get("cancelled") is True or not isinstance(targets, dict)
+                or not targets or not isinstance(rows, list) or not isinstance(values, dict)
+                or compact.get("target_region_count") != len(targets)):
+            raise RuntimeError("targeted SQL RTO artifact is incomplete")
+        try:
+            target_ids = {int(region_id) for region_id in targets}
+        except (TypeError, ValueError) as error:
+            raise RuntimeError("targeted SQL RTO artifact has invalid Region IDs") from error
+        target_rows = list(targets.values())
+        if (not target_ids.issubset(set(affected)) or len(target_ids) != len(targets)
+                or any(isinstance(row, bool) or not isinstance(row, int) or row < 0 for row in target_rows)
+                or len(set(target_rows)) != len(target_rows) or rows != target_rows
+                or set(values) != {str(row) for row in rows}):
+            raise RuntimeError("targeted SQL RTO rows do not bind to affected Regions")
+        sql = {}
+        for kind in ("read", "write"):
+            bounds = []
+            for row in rows:
+                state = values[str(row)].get(kind) if isinstance(values[str(row)], dict) else None
+                if (not isinstance(state, dict) or state.get("success_after_stop") is not True
+                        or state.get("failure_open") is not False):
+                    raise RuntimeError("targeted SQL operation did not recover")
+                bounds.append(finite_number(state.get("rto_upper_bound_seconds"),
+                                            "targeted SQL recovery bound"))
+            sql[kind] = distribution(bounds, "targeted SQL recovery bound")
+            summary = compact.get("summary", {}).get(kind, {})
+            if not math.isclose(summary.get("max_rto_upper_bound_seconds", -1), sql[kind]["max"],
+                                rel_tol=0, abs_tol=1e-9):
+                raise RuntimeError("compact SQL RTO summary differs from raw evidence")
+    return {"affected_region_count": len(affected), "protocol": protocol,
+            "witness_leader_observed_count": len(observed),
+            "replacement_requested": replacement_requested, "replacement": replacement,
+            "sql": sql}
+
+
+def compare_faults(witness_directory, control_directory, witness_density, control_density,
+                   density_mode):
+    result = {}
+    for mode in ("live-pd", "pd-down"):
+        witness_exists = (witness_directory / ("node-fault-" + mode + ".json")).exists()
+        control_exists = (control_directory / ("node-fault-" + mode + ".json")).exists()
+        if witness_exists != control_exists:
+            raise RuntimeError("fault evidence exists in only one comparison arm for " + mode)
+        if not witness_exists:
+            result[mode] = {"status": "not-run"}
+            continue
+        if density_mode != "low":
+            raise RuntimeError("high-density comparison cannot contain fault evidence")
+        witness = validate_fault(witness_directory, witness_density, mode)
+        control = validate_fault(control_directory, control_density, mode)
+        if (witness["affected_region_count"] != control["affected_region_count"]
+                or witness["replacement_requested"] != control["replacement_requested"]):
+            raise RuntimeError("fault arms differ in affected count or replacement mode")
+        comparison_result = {"protocol": compare_distributions(witness["protocol"],
+                                                                 control["protocol"])}
+        if witness["sql"] is not None or control["sql"] is not None:
+            if witness["sql"] is None or control["sql"] is None:
+                raise RuntimeError("SQL RTO exists in only one fault arm")
+            comparison_result["sql"] = {kind: compare_distributions(witness["sql"][kind],
+                                                                      control["sql"][kind])
+                                        for kind in ("read", "write")}
+        else:
+            comparison_result["sql"] = None
+        if witness["replacement"] is not None or control["replacement"] is not None:
+            if witness["replacement"] is None or control["replacement"] is None:
+                raise RuntimeError("replacement RTO exists in only one fault arm")
+            comparison_result["replacement"] = compare_distributions(witness["replacement"],
+                                                                        control["replacement"])
+        else:
+            comparison_result["replacement"] = None
+        result[mode] = {"status": "compared", "witness": witness, "control": control,
+                        "comparison": comparison_result}
+    return result
+
+
 def store_inventory(identity, environment, expected_shape):
     if any(environment.get(key) != identity.get(key) for key in ("run_id", "tikv_sha", "pd_sha")):
         raise RuntimeError("environment identity does not match its rendered run")
@@ -400,6 +551,9 @@ def compare_runs(witness_directory: Path, control_directory: Path, pricing_path:
             left = witness_workload["latency_microseconds"][kind][field]
             right = control_workload["latency_microseconds"][kind][field]
             latency[kind][field] = None if left is None or right is None else comparison(left, right)
+    fault_recovery = compare_faults(witness_directory, control_directory,
+                                    witness_density, control_density,
+                                    witness_identity["density_mode"])
 
     return {"schema_version": 1, "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
             "arms": {"witness": {"run_id": witness_identity["run_id"], "shape": witness_shape,
@@ -431,6 +585,7 @@ def compare_runs(witness_directory: Path, control_directory: Path, pricing_path:
                             "witness_samples": witness_steady["samples"],
                             "control_samples": control_steady["samples"],
                             "scope": "fixed-concurrency closed-loop result; not an open-loop saturation SLO"},
+            "fault_recovery": fault_recovery,
             "cost": price_result(pricing_path, witness_identity, control_identity)}
 
 

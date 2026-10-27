@@ -340,6 +340,10 @@ requests, requested/reported Store volume capacity, sampled main-data file peaks
 and closed-loop throughput/latency deltas. Requested or reported PVC capacity is
 still not quota, physical SKU or billable capacity; sampled `/var/lib/tikv` files
 do not include Raft-volume files or prove continuous peaks.
+If both arms contain the corresponding immutable `node-fault-live-pd.json` or
+`node-fault-pd-down.json`, the same report also compares affected-Region
+protocol P50/P95/P99/max. The live-PD mode additionally compares raw per-row
+read/write RTO distributions; evidence present in only one arm is rejected.
 
 Cost remains `unmeasured` unless `--pricing` names a private JSON input with
 `schema_version: 1`, currency, region, billing mode, period, timezone-qualified
@@ -358,13 +362,15 @@ Region. A background client proves baseline reads and writes, publishes a ready
 handshake, and then probes those rows with at most 16 connections. The controller
 signals it immediately before network/process fault injection and stops it only
 after every affected Region has an initialized Full leader past the frozen
-commit/data checkpoint. `sql-rto.json` requires a post-stop read and write for
+commit/data checkpoint. `sql-rto-live-pd.json` requires a post-stop read and write for
 every target row and reports per-row failures, recovery upper bounds, and the
 maximum success gap. The bound deliberately includes injection time; a zero
 observed outage means no client operation failed and must be read together with
 the reported observation gap. Run this mutating probe after the steady workload.
 With `--pd-down`, no SQL probe runs because TiDB needs PD/TSO; `read_write_rto`
 stays null while local diagnostics still measure protocol recovery.
+The two modes use separate immutable result/progress files, so they cannot
+overwrite one another; rerunning the same mode requires a new run directory.
 
 The recovery sequence deliberately uses real network faults:
 
