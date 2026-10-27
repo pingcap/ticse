@@ -64,7 +64,9 @@ removal markers. The deployment's lifecycle rules still need to cover those
 prefixes recursively, as they do ordinary data objects.
 
 Once used, persisted store capability state rejects restarting with key
-resolution disabled. Old binaries and offline consumers that cannot resolve
+resolution disabled. Heartbeats retain the namespace reader-protocol floor
+through a return to 3F, so PD must still place compatible new data peers.
+Old binaries and offline consumers that cannot resolve
 recovery copies must not read a namespace whose canonical objects may have
 expired. TiFlash/BR/archive/replication rollout compatibility remains a separate
 production gate for this prototype.
@@ -86,7 +88,8 @@ requires a later membership/recovery proof; a timeout is insufficient. This
 retains individual referenced objects rather than pausing namespace GC.
 
 Single-object copy has the backend's size limit; multipart copy and production
-resource tuning are not included. W Regions still reject split/merge/restore
-proposals in this prototype. Missing objects that have already physically
+resource tuning are not included. Full leaders can drive split, merge and
+restore for W groups; W replays the ordered metadata and lifecycle results
+without materializing user data. A temporary W leader cannot initiate them. Missing objects that have already physically
 expired cannot be reconstructed from metadata; protection fails closed instead
 of advancing the durable recovery boundary.

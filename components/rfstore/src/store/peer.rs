@@ -2610,6 +2610,11 @@ impl Peer {
         has_data_shard: bool,
     ) -> (RegionSize, pdpb::RegionRecoveryStatus) {
         let mut status = pdpb::RegionRecoveryStatus::default();
+        // The reader floor follows namespace object usage, not the current
+        // number of witnesses. Startup forbids disabling resolution after use.
+        if self.get_store().engines.kv.get_dfs().immutable_gc_enabled() {
+            status.set_required_reader_protocol_version(super::LOG_ONLY_PROTOCOL_VERSION);
+        }
         let size = if self.is_witness() {
             status.set_state(if self.is_leader() {
                 pdpb::RegionRecoveryState::RecoveringLeader
