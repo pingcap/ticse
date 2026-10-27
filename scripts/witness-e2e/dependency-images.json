@@ -1,5 +1,6 @@
 {
   "tidb_baseline_only": "hub-zot.pingcap.net/mirrors/tidbx/pingcap/tidb/images/tidb-server:release-nextgen-202603@sha256:de724d0212c4465fa061c773eaf3de147f5a859f55c9d362d5cf3d93e2e1824d",
   "client": "hub.pingcap.net/perf_testing/bench-toolset-amd64@sha256:d7cb426b03e04aa169d772b0f66afd5fa2a4ad600fa0926bf7ec0508aae0b547",
-  "minio": "hub.pingcap.net/test-infra/minio@sha256:d5c7b30d2e49f3886d7da679ffddd8fc327508b4ee564053da619c86b71ac0ba"
+  "minio": "hub.pingcap.net/test-infra/minio@sha256:d5c7b30d2e49f3886d7da679ffddd8fc327508b4ee564053da619c86b71ac0ba",
+  "tidb_witness": "hub.pingcap.net/sunxiaoguang/serverless/tidb:tidb-logonly-a5d81bc883742c66a38ab33a99bfd4bff17b36ef-amd64@sha256:ef93b042541b5f1a0d8631553666039354140365b4b62a95c7a14b6f215aa646"
 }
