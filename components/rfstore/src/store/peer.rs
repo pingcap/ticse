@@ -5024,6 +5024,13 @@ impl Peer {
         let mut ctx = ProposalContext::empty();
         if req.has_custom_request() {
             let data = req.get_custom_request().get_data();
+            if rlog::is_engine_meta_log(data)
+                && rlog::CustomRaftLog::new_from_data(data)
+                    .get_change_set()
+                    .is_ok_and(|cs| cs.has_restore_shard() && cs.get_restore_version() == 0)
+            {
+                return Err(box_err!("invalid restore version"));
+            }
             if self.is_witness()
                 && rlog::is_engine_meta_log(data)
                 && rlog::CustomRaftLog::new_from_data(data)
