@@ -367,8 +367,24 @@ fn recover_lagging_full_voter_without_pd(fixed_stores: bool) {
         new_put_cmd(b"after-recovery", b"available"),
     );
     write.mut_header().set_peer(new_peer(3, 3));
-    let resp = cluster.call_command(write, Duration::from_secs(5)).unwrap();
-    assert!(!resp.get_header().has_error(), "{:?}", resp);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let resp = cluster
+            .call_command(write.clone(), Duration::from_secs(5))
+            .unwrap();
+        if !resp.get_header().has_error() {
+            break;
+        }
+        let error = resp.get_header().get_error();
+        assert!(
+            error.has_server_is_busy()
+                && error.get_server_is_busy().get_reason() == "witness retained-log pressure"
+                && Instant::now() < deadline,
+            "{:?}",
+            resp
+        );
+        sleep_ms(10);
+    }
     let mut read = new_request(
         region_id,
         region.get_region_epoch().clone(),
