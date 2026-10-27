@@ -70,8 +70,10 @@ routing fix. The compiled module replacement must be client-go commit
 
 The TiDB builder pins domestic Go 1.25.12 / Debian digests, keeps
 `GOTOOLCHAIN=local`, and explicitly runs `NEXT_GEN=1 CGO_ENABLED=1 make server`
-with a C compiler. The ordinary development Dockerfile does not enable
-NextGen. Build checks verify the binary's source revision, NextGen tags and
+with a C compiler. BuildKit uses a Dockerfile-specific empty ignore rule set
+to retain the exact public tracked tree, including its Dockerfile and `.git`;
+the root ignore file would otherwise dirty the VCS stamp. The ordinary
+development Dockerfile does not enable NextGen. Build checks verify the binary's source revision, NextGen tags and
 compiled client-go replacement. The image retains public build metadata at
 `/usr/share/witness-e2e/tidb-build-info.txt` and runs `tidb-server -V` in the
 runtime stage to detect missing shared libraries before publication.

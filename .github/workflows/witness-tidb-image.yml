@@ -54,6 +54,7 @@ jobs:
 
       - name: Build the NextGen companion TiDB binary
         env:
+          DOCKER_BUILDKIT: '1'
           TIDB_SHA: ${{ steps.source.outputs.tidb_sha }}
           TIDB_IMAGE: ${{ steps.source.outputs.image }}
           CLIENT_GO_VERSION: ${{ steps.source.outputs.client_go_version }}
