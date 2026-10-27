@@ -609,7 +609,7 @@ mod tests {
                 .update(|config| {
                     config.store_capability = mode;
                     config.raft_worker_max_batch_size = ReadableSize::mb(1);
-                    Ok(())
+                    Ok::<(), std::convert::Infallible>(())
                 })
                 .unwrap();
             let before = manager.get_config();
