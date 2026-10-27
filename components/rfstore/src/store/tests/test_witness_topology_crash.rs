@@ -1,19 +1,29 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
+use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
+
 use super::*;
 use crate::store::peer::{PreprocessContext, PreprocessRef, PreprocessScene, ProposalContext};
 
 fn split_entry(region: &Region) -> eraftpb::Entry {
     let mut request = RaftCmdRequest::default();
     request.mut_header().set_region_id(1);
-    request.mut_header().set_region_epoch(region.get_region_epoch().clone());
-    request.mut_admin_request().set_cmd_type(AdminCmdType::BatchSplit);
+    request
+        .mut_header()
+        .set_region_epoch(region.get_region_epoch().clone());
+    request
+        .mut_admin_request()
+        .set_cmd_type(AdminCmdType::BatchSplit);
     let mut split = kvproto::raft_cmdpb::SplitRequest::default();
     split.set_split_key(Key::from_raw(b"m").into_encoded());
     split.set_new_region_id(2);
     split.set_new_peer_ids(vec![2]);
-    request.mut_admin_request().mut_splits().mut_requests().push(split);
+    request
+        .mut_admin_request()
+        .mut_splits()
+        .mut_requests()
+        .push(split);
     let mut entry = eraftpb::Entry::default();
     entry.set_index(6);
     entry.set_term(6);
@@ -22,7 +32,11 @@ fn split_entry(region: &Region) -> eraftpb::Entry {
     entry
 }
 
-fn preprocess_split(engines: &Engines, fsm: &mut PeerFsm, entry: &eraftpb::Entry) -> (rfengine::WriteBatch, ApplyMsgs) {
+fn preprocess_split(
+    engines: &Engines,
+    fsm: &mut PeerFsm,
+    entry: &eraftpb::Entry,
+) -> (rfengine::WriteBatch, ApplyMsgs) {
     let (peer_sender, _) = crate::raft_router_peer_channel(0);
     let router = RaftRouter::new(peer_sender, tikv_util::mpsc::unbounded().0);
     let mut batch = rfengine::WriteBatch::new();
@@ -31,18 +45,36 @@ fn preprocess_split(engines: &Engines, fsm: &mut PeerFsm, entry: &eraftpb::Entry
     let mut destroying = Default::default();
     let config = Config::default();
     let mut context = PreprocessContext {
-        store_id: 1, raft: &engines.raft, raft_wb: &mut batch,
-        dfs_file_adoptions: None, remove_dependents: &mut remove_dependents,
-        apply_msgs: &mut messages, cfg: &config, destroying: &mut destroying,
-        scene: PreprocessScene::Online { kv: &engines.kv, router: &router },
+        store_id: 1,
+        raft: &engines.raft,
+        raft_wb: &mut batch,
+        dfs_file_adoptions: None,
+        remove_dependents: &mut remove_dependents,
+        apply_msgs: &mut messages,
+        cfg: &config,
+        destroying: &mut destroying,
+        scene: PreprocessScene::Online {
+            kv: &engines.kv,
+            router: &router,
+        },
     };
-    assert!(matches!(PreprocessRef::from_peer(&mut fsm.peer).preprocess_committed_entry(&mut context, entry), PreprocessResult::Ok | PreprocessResult::Rejected { report_err: None, .. }));
+    assert!(matches!(
+        PreprocessRef::from_peer(&mut fsm.peer).preprocess_committed_entry(&mut context, entry),
+        PreprocessResult::Ok
+            | PreprocessResult::Rejected {
+                report_err: None,
+                ..
+            }
+    ));
     (batch, messages)
 }
 
 #[test]
 fn test_witness_topology_crash_child() {
-    let Ok(marker) = std::env::var("CSE_WITNESS_TOPOLOGY_CRASH_MARKER") else { return; };
+    set_properties(Some(GroupProperties::default()));
+    let Ok(marker) = std::env::var("CSE_WITNESS_TOPOLOGY_CRASH_MARKER") else {
+        return;
+    };
     let phase = std::env::var("CSE_WITNESS_TOPOLOGY_CRASH_PHASE").unwrap();
     let (engines, directory) = crate::store::tests::new_test_engines();
     std::fs::write(marker, directory.path().to_str().unwrap()).unwrap();
@@ -51,20 +83,51 @@ fn test_witness_topology_crash_child() {
     region.mut_peers()[0].set_is_witness(true);
     let entry = split_entry(&region);
     let mut batch = rfengine::WriteBatch::new();
-    write_peer_state(&mut batch, 1, &region, kvproto::raft_serverpb::PeerState::Normal, None);
-    batch.set_state(1, 1, 0, rfengine::WITNESS_APPLY_STATE_KEY, &RaftApplyState::new(5, RAFT_INIT_LOG_TERM).marshal());
+    write_peer_state(
+        &mut batch,
+        1,
+        &region,
+        kvproto::raft_serverpb::PeerState::Normal,
+        None,
+    );
+    batch.set_state(
+        1,
+        1,
+        0,
+        rfengine::WITNESS_APPLY_STATE_KEY,
+        &RaftApplyState::new(5, RAFT_INIT_LOG_TERM).marshal(),
+    );
     batch.append_raft_log(1, 1, 0, &entry);
-    let state = RaftState { last_index: 6, commit: 6, term: 6, vote: 0, last_preprocessed_index: 5 };
+    let state = RaftState {
+        last_index: 6,
+        commit: 6,
+        term: 6,
+        vote: 0,
+        last_preprocessed_index: 5,
+    };
     batch.set_state(1, 1, 0, &rfengine::raft_state_key(1), &state.marshal());
     engines.raft.write(batch).unwrap();
-    let mut fsm = PeerFsm::create(1, &Config::default(), engines.clone(), &region, tikv_util::worker::dummy_scheduler().0).unwrap();
+    let mut fsm = PeerFsm::create(
+        1,
+        &Config::default(),
+        engines.clone(),
+        &region,
+        tikv_util::worker::dummy_scheduler().0,
+    )
+    .unwrap();
     let (batch, _) = preprocess_split(&engines, &mut fsm, &entry);
     if phase != "before-metadata" {
         engines.raft.write(batch).unwrap();
     }
     if phase == "after-control" {
         let mut control = rfengine::WriteBatch::new();
-        control.set_state(1, 1, 0, rfengine::WITNESS_APPLY_STATE_KEY, &RaftApplyState::new(6, 6).marshal());
+        control.set_state(
+            1,
+            1,
+            0,
+            rfengine::WITNESS_APPLY_STATE_KEY,
+            &RaftApplyState::new(6, 6).marshal(),
+        );
         engines.raft.write(control).unwrap();
     }
     // No destructors, background-worker shutdown, or orderly engine close.
@@ -73,23 +136,46 @@ fn test_witness_topology_crash_child() {
 
 #[test]
 fn test_witness_split_recovers_metadata_control_order_after_crash() {
+    set_properties(Some(GroupProperties::default()));
     let parent = ::test_util::temp_dir("witness_topology_crash", true);
     for phase in ["before-metadata", "after-metadata", "after-control"] {
         let marker = parent.path().join(phase);
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "store::apply::witness_topology_crash_tests::test_witness_topology_crash_child", "--nocapture"])
+            .args([
+                "--exact",
+                "store::apply::witness_topology_crash_tests::test_witness_topology_crash_child",
+                "--nocapture",
+            ])
             .env("CSE_WITNESS_TOPOLOGY_CRASH_MARKER", &marker)
-            .env("CSE_WITNESS_TOPOLOGY_CRASH_PHASE", phase).output().unwrap();
-        assert_eq!(output.status.code(), Some(86), "{}", String::from_utf8_lossy(&output.stderr));
+            .env("CSE_WITNESS_TOPOLOGY_CRASH_PHASE", phase)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(86),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let directory = std::path::PathBuf::from(std::fs::read_to_string(marker).unwrap());
         let mut config = rfengine::RfEngineConfig::default();
         config.wal_sync_dir = directory.join("wal").to_str().unwrap().to_owned();
-        let raft = rfengine::RfEngine::open(&directory.join("rfengine"), &config, Some(&directory), None).unwrap();
+        let raft =
+            rfengine::RfEngine::open(&directory.join("rfengine"), &config, Some(&directory), None)
+                .unwrap();
         let state = load_last_peer_state(&raft, 1).unwrap();
         let cursor = load_witness_apply_state(&raft, 1).unwrap().unwrap();
-        assert_eq!(state.get_region().get_region_epoch().get_version(), if phase == "before-metadata" { 1 } else { 2 });
-        assert_eq!(cursor.applied_index, if phase == "after-control" { 6 } else { 5 });
-        assert_eq!(load_last_peer_state(&raft, 2).is_some(), phase != "before-metadata");
+        assert_eq!(
+            state.get_region().get_region_epoch().get_version(),
+            if phase == "before-metadata" { 1 } else { 2 }
+        );
+        assert_eq!(
+            cursor.applied_index,
+            if phase == "after-control" { 6 } else { 5 }
+        );
+        assert_eq!(
+            load_last_peer_state(&raft, 2).is_some(),
+            phase != "before-metadata"
+        );
 
         // Recreate a W from only durable Region metadata and control cursor.
         // Before metadata persistence the retained committed entry repeats
@@ -97,23 +183,51 @@ fn test_witness_split_recovers_metadata_control_order_after_crash() {
         // the split, so replay must not split or register children twice.
         let (engine, _receiver) = kvengine::test_engine::new_test_engine();
         engine.engine.remove_shard(1);
-        let engines = Engines::new(engine.engine.clone(), raft.clone(), tikv_util::mpsc::unbounded(), None);
-        let mut fsm = PeerFsm::create(1, &Config::default(), engines.clone(), state.get_region(), tikv_util::worker::dummy_scheduler().0).unwrap();
+        let engines = Engines::new(
+            engine.engine.clone(),
+            raft.clone(),
+            tikv_util::mpsc::unbounded(),
+            None,
+        );
+        let mut fsm = PeerFsm::create(
+            1,
+            &Config::default(),
+            engines.clone(),
+            state.get_region(),
+            tikv_util::worker::dummy_scheduler().0,
+        )
+        .unwrap();
         let mut applier = Applier::new_from_peer(&fsm);
         if cursor.applied_index < 6 {
             let entry = raft.get_raft_entry(1, 6).unwrap();
             let (batch, messages) = preprocess_split(&engines, &mut fsm, &entry);
-            if !batch.is_empty() { raft.write(batch).unwrap(); }
+            if !batch.is_empty() {
+                raft.write(batch).unwrap();
+            }
             let mut context = test_util::new_test_apply_ctx(engine.engine.clone());
-            for message in messages.msgs { applier.handle_msg(&mut context, message); }
+            for message in messages.msgs {
+                applier.handle_msg(&mut context, message);
+            }
             context.exec_log_index = 6;
             context.exec_log_term = 6;
             applier.handle_log_only_normal_entry(&mut context, &entry);
         }
         assert_eq!(applier.region.get_region_epoch().get_version(), 2);
         assert_eq!(applier.get_apply_state().applied_index, 6);
-        assert!(load_last_peer_state(&raft, 2).unwrap().get_region().get_peers()[0].get_is_witness());
-        assert_eq!(load_witness_apply_state(&raft, 2).unwrap().unwrap().applied_index, RAFT_INIT_LOG_INDEX);
+        assert!(
+            load_last_peer_state(&raft, 2)
+                .unwrap()
+                .get_region()
+                .get_peers()[0]
+                .get_is_witness()
+        );
+        assert_eq!(
+            load_witness_apply_state(&raft, 2)
+                .unwrap()
+                .unwrap()
+                .applied_index,
+            RAFT_INIT_LOG_INDEX
+        );
         assert!(engine.engine.get_shard(1).is_none());
         assert!(engine.engine.get_shard(2).is_none());
         drop(applier);
@@ -123,12 +237,20 @@ fn test_witness_split_recovers_metadata_control_order_after_crash() {
         drop(raft);
         std::fs::remove_dir_all(directory).unwrap();
     }
+    mark_shutdown();
 }
 
-fn control_entry(region: &Region, operation: &str, index: u64, source: Option<(&Region, &kvenginepb::ChangeSet)>) -> eraftpb::Entry {
+fn control_entry(
+    region: &Region,
+    operation: &str,
+    index: u64,
+    source: Option<(&Region, &kvenginepb::ChangeSet)>,
+) -> eraftpb::Entry {
     let mut request = RaftCmdRequest::default();
     request.mut_header().set_region_id(region.get_id());
-    request.mut_header().set_region_epoch(region.get_region_epoch().clone());
+    request
+        .mut_header()
+        .set_region_epoch(region.get_region_epoch().clone());
     match operation {
         "prepare" => {
             let admin = request.mut_admin_request();
@@ -150,7 +272,9 @@ fn control_entry(region: &Region, operation: &str, index: u64, source: Option<(&
             admin.set_cmd_type(AdminCmdType::CommitMerge);
             admin.mut_commit_merge().set_source(source_region.clone());
             admin.mut_commit_merge().set_commit(6);
-            admin.mut_commit_merge().set_source_meta(source_meta.write_to_bytes().unwrap());
+            admin
+                .mut_commit_merge()
+                .set_source_meta(source_meta.write_to_bytes().unwrap());
         }
         "restore" => {
             let mut change = source.unwrap().1.clone();
@@ -171,18 +295,42 @@ fn control_entry(region: &Region, operation: &str, index: u64, source: Option<(&
     entry
 }
 
-fn seed_control_entry(engines: &Engines, region: &Region, entry: &eraftpb::Entry, preprocessed: u64) {
+fn seed_control_entry(
+    engines: &Engines,
+    region: &Region,
+    entry: &eraftpb::Entry,
+    preprocessed: u64,
+) {
     let peer_id = region.get_peers()[0].get_id();
     let mut batch = rfengine::WriteBatch::new();
     batch.append_raft_log(peer_id, region.get_id(), 0, entry);
-    let state = RaftState { last_index: entry.index, commit: entry.index, term: entry.term, vote: 0, last_preprocessed_index: preprocessed };
-    batch.set_state(peer_id, region.get_id(), 0, &rfengine::raft_state_key(region.get_region_epoch().get_version()), &state.marshal());
+    let state = RaftState {
+        last_index: entry.index,
+        commit: entry.index,
+        term: entry.term,
+        vote: 0,
+        last_preprocessed_index: preprocessed,
+    };
+    batch.set_state(
+        peer_id,
+        region.get_id(),
+        0,
+        &rfengine::raft_state_key(region.get_region_epoch().get_version()),
+        &state.marshal(),
+    );
     engines.raft.write(batch).unwrap();
 }
 
 fn control_fsm(engines: &Engines, peer_id: u64) -> PeerFsm {
     let state = load_last_peer_state(&engines.raft, peer_id).unwrap();
-    let mut peer = PeerFsm::create(1, &Config::default(), engines.clone(), state.get_region(), tikv_util::worker::dummy_scheduler().0).unwrap();
+    let mut peer = PeerFsm::create(
+        1,
+        &Config::default(),
+        engines.clone(),
+        state.get_region(),
+        tikv_util::worker::dummy_scheduler().0,
+    )
+    .unwrap();
     if state.get_state() == kvproto::raft_serverpb::PeerState::Merging {
         peer.peer.pending_merge_state = Some(state.get_merge_state().clone());
     }
@@ -206,13 +354,31 @@ fn seed_control_fixture(engines: &Engines, operation: &str) -> (PeerFsm, eraftpb
     let mut ident = kvproto::raft_serverpb::StoreIdent::default();
     ident.set_store_id(1);
     ident.set_cluster_id(1);
-    batch.set_state(0, 0, 0, rfengine::STORE_IDENT_KEY, &ident.write_to_bytes().unwrap());
+    batch.set_state(
+        0,
+        0,
+        0,
+        rfengine::STORE_IDENT_KEY,
+        &ident.write_to_bytes().unwrap(),
+    );
     for (region, meta) in [(&source, &source_meta), (&target, &target_meta)] {
         let peer_id = region.get_peers()[0].get_id();
-        write_peer_state(&mut batch, peer_id, region, kvproto::raft_serverpb::PeerState::Normal, None);
+        write_peer_state(
+            &mut batch,
+            peer_id,
+            region,
+            kvproto::raft_serverpb::PeerState::Normal,
+            None,
+        );
         write_initial_raft_state(&mut batch, peer_id, region.get_id(), 1, 0);
         write_engine_meta(&mut batch, peer_id, &kvengine::ShardMeta::new(1, meta));
-        batch.set_state(peer_id, region.get_id(), 0, rfengine::WITNESS_APPLY_STATE_KEY, &RaftApplyState::new(5, RAFT_INIT_LOG_TERM).marshal());
+        batch.set_state(
+            peer_id,
+            region.get_id(),
+            0,
+            rfengine::WITNESS_APPLY_STATE_KEY,
+            &RaftApplyState::new(5, RAFT_INIT_LOG_TERM).marshal(),
+        );
     }
     engines.raft.write(batch).unwrap();
 
@@ -226,25 +392,58 @@ fn seed_control_fixture(engines: &Engines, operation: &str) -> (PeerFsm, eraftpb
         let (batch, _) = preprocess_split(engines, &mut peer, &prepare);
         engines.raft.write(batch).unwrap();
         drop(peer);
-        source = load_last_peer_state(&engines.raft, 1).unwrap().take_region();
+        source = load_last_peer_state(&engines.raft, 1)
+            .unwrap()
+            .take_region();
         let mut meta = load_engine_meta(&engines.raft, 1, 1).unwrap();
         meta.parent = None;
         meta.seq = 7;
         source_meta = meta.to_change_set();
         let mut batch = rfengine::WriteBatch::new();
         write_engine_meta(&mut batch, 1, &meta);
-        batch.append_raft_log(1, 1, 0, &eraftpb::Entry { index: 7, term: 8, ..Default::default() });
-        let state = RaftState { last_index: 7, commit: 7, term: 8, vote: 0, last_preprocessed_index: 7 };
+        batch.append_raft_log(
+            1,
+            1,
+            0,
+            &eraftpb::Entry {
+                index: 7,
+                term: 8,
+                ..Default::default()
+            },
+        );
+        let state = RaftState {
+            last_index: 7,
+            commit: 7,
+            term: 8,
+            vote: 0,
+            last_preprocessed_index: 7,
+        };
         batch.set_state(1, 1, 0, &rfengine::raft_state_key(2), &state.marshal());
-        batch.set_state(1, 1, 0, rfengine::WITNESS_APPLY_STATE_KEY, &RaftApplyState::new(7, 8).marshal());
+        batch.set_state(
+            1,
+            1,
+            0,
+            rfengine::WITNESS_APPLY_STATE_KEY,
+            &RaftApplyState::new(7, 8).marshal(),
+        );
         if operation == "commit-lagging" {
             // The target can receive CommitMerge before the local source group
             // has applied PrepareMerge. Its newer tombstone must still win over
             // the source's old ShardMeta version during startup cleanup.
-            write_engine_meta(&mut batch, 1, &kvengine::ShardMeta::new(1, &original_source_meta));
+            write_engine_meta(
+                &mut batch,
+                1,
+                &kvengine::ShardMeta::new(1, &original_source_meta),
+            );
             batch.set_state(1, 1, 0, &rfengine::region_state_key(2), &[]);
             batch.set_state(1, 1, 0, &rfengine::raft_state_key(2), &[]);
-            batch.set_state(1, 1, 0, rfengine::WITNESS_APPLY_STATE_KEY, &RaftApplyState::new(5, RAFT_INIT_LOG_TERM).marshal());
+            batch.set_state(
+                1,
+                1,
+                0,
+                rfengine::WITNESS_APPLY_STATE_KEY,
+                &RaftApplyState::new(5, RAFT_INIT_LOG_TERM).marshal(),
+            );
         }
         if operation == "commit-dependent" {
             // An independent child still needs the retired source's history.
@@ -253,10 +452,22 @@ fn seed_control_fixture(engines: &Engines, operation: &str) -> (PeerFsm, eraftpb
             child.mut_peers()[0].set_is_witness(true);
             let mut child_meta = initial_change_set(3, 1).change_set;
             child_meta.set_parent(original_source_meta.clone());
-            write_peer_state(&mut batch, 3, &child, kvproto::raft_serverpb::PeerState::Normal, None);
+            write_peer_state(
+                &mut batch,
+                3,
+                &child,
+                kvproto::raft_serverpb::PeerState::Normal,
+                None,
+            );
             write_initial_raft_state(&mut batch, 3, 3, 1, 0);
             write_engine_meta(&mut batch, 3, &kvengine::ShardMeta::new(1, &child_meta));
-            batch.set_state(3, 3, 0, rfengine::WITNESS_APPLY_STATE_KEY, &RaftApplyState::new(5, RAFT_INIT_LOG_TERM).marshal());
+            batch.set_state(
+                3,
+                3,
+                0,
+                rfengine::WITNESS_APPLY_STATE_KEY,
+                &RaftApplyState::new(5, RAFT_INIT_LOG_TERM).marshal(),
+            );
         }
         engines.raft.write(batch).unwrap();
     }
@@ -274,7 +485,10 @@ fn seed_control_fixture(engines: &Engines, operation: &str) -> (PeerFsm, eraftpb
 
 #[test]
 fn test_witness_merge_restore_crash_child() {
-    let Ok(marker) = std::env::var("CSE_WITNESS_CONTROL_CRASH_MARKER") else { return; };
+    set_properties(Some(GroupProperties::default()));
+    let Ok(marker) = std::env::var("CSE_WITNESS_CONTROL_CRASH_MARKER") else {
+        return;
+    };
     let phase = std::env::var("CSE_WITNESS_CONTROL_CRASH_PHASE").unwrap();
     let operation = std::env::var("CSE_WITNESS_CONTROL_CRASH_OPERATION").unwrap();
     let (engines, directory) = crate::store::tests::new_test_engines();
@@ -288,7 +502,13 @@ fn test_witness_merge_restore_crash_child() {
     }
     if phase == "after-control" {
         let mut batch = rfengine::WriteBatch::new();
-        batch.set_state(peer.peer.peer_id(), peer.region_id(), 0, rfengine::WITNESS_APPLY_STATE_KEY, &RaftApplyState::new(entry.index, entry.term).marshal());
+        batch.set_state(
+            peer.peer.peer_id(),
+            peer.region_id(),
+            0,
+            rfengine::WITNESS_APPLY_STATE_KEY,
+            &RaftApplyState::new(entry.index, entry.term).marshal(),
+        );
         engines.raft.write(batch).unwrap();
     }
     std::process::exit(86);
@@ -296,40 +516,101 @@ fn test_witness_merge_restore_crash_child() {
 
 #[test]
 fn test_witness_merge_restore_recovers_control_and_source_lifecycle_after_crash() {
+    set_properties(Some(GroupProperties::default()));
     use kvengine::MetaIterator;
     use kvproto::raft_serverpb::PeerState;
 
     let parent = ::test_util::temp_dir("witness_control_crash", true);
-    for operation in ["prepare", "rollback", "commit", "commit-lagging", "commit-dependent", "restore"] {
-        for phase in ["before-metadata", "after-apply", "after-metadata", "after-control"] {
+    for operation in [
+        "prepare",
+        "rollback",
+        "commit",
+        "commit-lagging",
+        "commit-dependent",
+        "restore",
+    ] {
+        for phase in [
+            "before-metadata",
+            "after-apply",
+            "after-metadata",
+            "after-control",
+        ] {
             let marker = parent.path().join(format!("{operation}-{phase}"));
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "store::apply::witness_topology_crash_tests::test_witness_merge_restore_crash_child", "--nocapture"])
                 .env("CSE_WITNESS_CONTROL_CRASH_MARKER", &marker)
                 .env("CSE_WITNESS_CONTROL_CRASH_OPERATION", operation)
                 .env("CSE_WITNESS_CONTROL_CRASH_PHASE", phase).output().unwrap();
-            assert_eq!(output.status.code(), Some(86), "{operation}/{phase}: {}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(
+                output.status.code(),
+                Some(86),
+                "{operation}/{phase}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             let directory = std::path::PathBuf::from(std::fs::read_to_string(marker).unwrap());
             let mut config = rfengine::RfEngineConfig::default();
             config.wal_sync_dir = directory.join("wal").to_str().unwrap().to_owned();
-            let raft = rfengine::RfEngine::open(&directory.join("rfengine"), &config, Some(&directory), None).unwrap();
+            let raft = rfengine::RfEngine::open(
+                &directory.join("rfengine"),
+                &config,
+                Some(&directory),
+                None,
+            )
+            .unwrap();
             let persisted = matches!(phase, "after-metadata" | "after-control");
-            let subject = if operation.starts_with("commit") { 2 } else { 1 };
+            let subject = if operation.starts_with("commit") {
+                2
+            } else {
+                1
+            };
             let action_index = if operation == "rollback" { 8 } else { 6 };
             let expected_version = match operation {
-                "prepare" | "restore" => if persisted { 2 } else { 1 },
-                "rollback" => if persisted { 3 } else { 2 },
-                _ => if persisted { 3 } else { 1 },
+                "prepare" | "restore" => {
+                    if persisted {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                "rollback" => {
+                    if persisted {
+                        3
+                    } else {
+                        2
+                    }
+                }
+                _ => {
+                    if persisted {
+                        3
+                    } else {
+                        1
+                    }
+                }
             };
             let local = load_last_peer_state(&raft, subject).unwrap();
-            assert_eq!(local.get_region().get_region_epoch().get_version(), expected_version, "{operation}/{phase}");
+            assert_eq!(
+                local.get_region().get_region_epoch().get_version(),
+                expected_version,
+                "{operation}/{phase}"
+            );
             let cursor = load_witness_apply_state(&raft, subject).unwrap().unwrap();
-            assert_eq!(cursor.applied_index, if phase == "after-control" { action_index } else if operation == "rollback" { 7 } else { 5 });
+            assert_eq!(
+                cursor.applied_index,
+                if phase == "after-control" {
+                    action_index
+                } else if operation == "rollback" {
+                    7
+                } else {
+                    5
+                }
+            );
 
             // Use the actual startup metadata iterator, including parent graph
             // reconstruction and source tombstone cleanup before W is skipped.
             let mut recover = RecoverHandler::new(raft.clone());
-            recover.iterate(|_| panic!("a W metadata record was materialized as user data")).unwrap();
+            recover
+                .iterate(|_| panic!("a W metadata record was materialized as user data"))
+                .unwrap();
             if operation.starts_with("commit") && persisted {
                 let source = load_last_peer_state(&raft, 1).unwrap();
                 assert_eq!(source.get_state(), PeerState::Tombstone);
@@ -344,24 +625,55 @@ fn test_witness_merge_restore_recovers_control_and_source_lifecycle_after_crash(
             }
             let (engine, _receiver) = kvengine::test_engine::new_test_engine();
             engine.engine.remove_shard(1);
-            let engines = Engines::new(engine.engine.clone(), raft.clone(), tikv_util::mpsc::unbounded(), None);
+            let engines = Engines::new(
+                engine.engine.clone(),
+                raft.clone(),
+                tikv_util::mpsc::unbounded(),
+                None,
+            );
             let mut fsm = control_fsm(&engines, subject);
             let mut applier = Applier::new_from_peer(&fsm);
             if cursor.applied_index < action_index {
                 let entry = raft.get_raft_entry(subject, action_index).unwrap();
                 let (batch, messages) = preprocess_split(&engines, &mut fsm, &entry);
-                if !batch.is_empty() { raft.write(batch).unwrap(); }
+                if !batch.is_empty() {
+                    raft.write(batch).unwrap();
+                }
                 let mut context = test_util::new_test_apply_ctx(engine.engine.clone());
-                for message in messages.msgs { applier.handle_msg(&mut context, message); }
+                for message in messages.msgs {
+                    applier.handle_msg(&mut context, message);
+                }
                 context.exec_log_index = action_index;
                 context.exec_log_term = entry.term;
                 applier.handle_log_only_normal_entry(&mut context, &entry);
             }
-            assert_eq!(applier.region.get_region_epoch().get_version(), if matches!(operation, "prepare" | "restore") { 2 } else { 3 }, "{operation}/{phase}");
-            assert_eq!(applier.get_apply_state().applied_index, action_index, "{operation}/{phase}");
-            assert_eq!(load_last_peer_state(&raft, subject).unwrap().get_state(), if operation == "prepare" { PeerState::Merging } else { PeerState::Normal });
+            assert_eq!(
+                applier.region.get_region_epoch().get_version(),
+                if matches!(operation, "prepare" | "restore") {
+                    2
+                } else {
+                    3
+                },
+                "{operation}/{phase}"
+            );
+            assert_eq!(
+                applier.get_apply_state().applied_index,
+                action_index,
+                "{operation}/{phase}"
+            );
+            assert_eq!(
+                load_last_peer_state(&raft, subject).unwrap().get_state(),
+                if operation == "prepare" {
+                    PeerState::Merging
+                } else {
+                    PeerState::Normal
+                }
+            );
             if operation.starts_with("commit") {
-                assert_eq!(load_last_peer_state(&raft, 1).unwrap().get_state(), PeerState::Tombstone);
+                assert_eq!(
+                    load_last_peer_state(&raft, 1).unwrap().get_state(),
+                    PeerState::Tombstone
+                );
             }
             assert!(engine.engine.get_shard(1).is_none());
             assert!(engine.engine.get_shard(2).is_none());
@@ -373,4 +685,5 @@ fn test_witness_merge_restore_recovers_control_and_source_lifecycle_after_crash(
             std::fs::remove_dir_all(directory).unwrap();
         }
     }
+    mark_shutdown();
 }

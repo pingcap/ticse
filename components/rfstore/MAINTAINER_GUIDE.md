@@ -458,8 +458,10 @@ remote peer; unknown targets fail closed without blocking the Raft thread.
 Existing-group recovery and transfer do not consult this PD cache.
 Protocol version 2 is separate from the immutable role label. New LogOnly or
 immutable-object membership changes require compatible declarations from the
-controller and every resulting remote member, including data learners. Removal
-and leaving joint state remain available without those lookups. Positive reader
+controller and every resulting remote member, including data learners. Controller
+permits bind the Region epoch, expire after five seconds and are consumed once;
+HA and scheduling-primary changes cannot reuse a permanent positive cache.
+Removal and leaving joint state remain available without those lookups. Positive reader
 declarations are sticky for Store identity in PD, even after returning to 3F.
 
 Peer capability is immutable within a conf change. Replacing a full peer with a
@@ -1547,6 +1549,14 @@ Key rfstore specific metrics.
 - `rfstore_lock_cache_len` and `rfstore_lock_cache_capacity` monitor lock cache.
 - `tikv_rfstore_apply_running_duration_secs` tracks apply future running time per poll round.
 - `tikv_rfstore_apply_handle_msgs_batch_number` tracks how many apply batches one poll round handles.
+- Region heartbeats explicitly distinguish current Full size samples from
+  historical and unknown sizes. Only a Full's sampled range version can be
+  `SIZE_CURRENT`. A Full piggybacks its last sample on property-bearing
+  ChangeSets; ShardMeta persistence and snapshots retain it across W restarts.
+  The property binds Region ID and range version, so split/merge/restore cannot
+  reuse a parent range's size. A recovering W reports `data_service_ready=false`
+  and historical size when available, otherwise explicit unknown. These sizes
+  do not authorize scheduling, advance apply/GC, or enter storage metering.
 - Region heartbeats update region-level `tikv_store_size_bytes` and maintain
   the keyspace-level aggregate `tikv_keyspace_size_bytes` from the same
   exported storage-size samples.

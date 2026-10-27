@@ -68,6 +68,9 @@ pub struct RegionStat {
     pub read_bytes: u64,
     pub read_keys: u64,
     pub query_stats: QueryStats,
+    /// Explicit recovery/data-serving and size provenance; absent for legacy
+    /// callers.
+    pub recovery_status: Option<pdpb::RegionRecoveryStatus>,
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,

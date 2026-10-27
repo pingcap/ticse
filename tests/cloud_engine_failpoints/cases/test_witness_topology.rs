@@ -64,7 +64,11 @@ fn wait_witness_region(cluster: &Cluster<NodeCluster>, region: &Region) {
         {
             break;
         }
-        assert!(started.elapsed() < Duration::from_secs(15), "W did not publish {:?}", region);
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "W did not publish {:?}",
+            region
+        );
         sleep_ms(10);
     }
     shard_must_not_exist(&cluster.get_engine(2), region.get_id());
@@ -83,12 +87,19 @@ fn flush_region(cluster: &mut Cluster<NodeCluster>, region: &Region) {
         .raft_state(leader.get_id(), leader.get_store_id())
         .unwrap()
         .get_commit();
-    let mut request = new_request(region.get_id(), region.get_region_epoch().clone(), vec![], false);
+    let mut request = new_request(
+        region.get_id(),
+        region.get_region_epoch().clone(),
+        vec![],
+        false,
+    );
     request.mut_header().set_peer(leader.clone());
     let mut builder = CustomBuilder::new();
     builder.set_switch_mem_table(1);
     request.set_custom_request(builder.build());
-    let response = cluster.call_command(request, Duration::from_secs(5)).unwrap();
+    let response = cluster
+        .call_command(request, Duration::from_secs(5))
+        .unwrap();
     assert!(!response.get_header().has_error(), "{:?}", response);
     let started = Instant::now();
     while load_engine_meta(
@@ -97,7 +108,8 @@ fn flush_region(cluster: &mut Cluster<NodeCluster>, region: &Region) {
         leader.get_id(),
     )
     .unwrap()
-    .data_sequence < before
+    .data_sequence
+        < before
     {
         assert!(started.elapsed() < Duration::from_secs(15));
         sleep_ms(10);
@@ -143,7 +155,12 @@ fn test_log_store_split_merge_preserves_metadata_and_restarts_without_shards() {
     cluster.must_put(b"c", b"after-merge");
     must_get_equal(&cluster.get_engine(3), merged.get_id(), b"a", b"left");
     must_get_equal(&cluster.get_engine(3), merged.get_id(), b"z", b"right");
-    must_get_equal(&cluster.get_engine(3), merged.get_id(), b"c", b"after-merge");
+    must_get_equal(
+        &cluster.get_engine(3),
+        merged.get_id(),
+        b"c",
+        b"after-merge",
+    );
 }
 
 #[test]
@@ -164,15 +181,19 @@ fn test_log_store_merge_rollback_keeps_control_epoch_and_data() {
         left.get_region_epoch(),
         new_prepare_merge(right.clone()),
     );
-    let response = cluster.call_command_on_leader(request, Duration::from_secs(5)).unwrap();
+    let response = cluster
+        .call_command_on_leader(request, Duration::from_secs(5))
+        .unwrap();
     assert!(!response.get_header().has_error(), "{:?}", response);
     let witness = find_peer(&left, 2).unwrap();
     let started = Instant::now();
-    while !load_last_peer_state(&cluster.get_raft_engine(2), witness.get_id()).is_some_and(|state| {
-        state.get_state() == PeerState::Normal
-            && state.get_region().get_region_epoch().get_version()
-                >= left.get_region_epoch().get_version() + 2
-    }) {
+    while !load_last_peer_state(&cluster.get_raft_engine(2), witness.get_id()).is_some_and(
+        |state| {
+            state.get_state() == PeerState::Normal
+                && state.get_region().get_region_epoch().get_version()
+                    >= left.get_region_epoch().get_version() + 2
+        },
+    ) {
         assert!(started.elapsed() < Duration::from_secs(15));
         sleep_ms(10);
     }
@@ -181,7 +202,12 @@ fn test_log_store_merge_rollback_keeps_control_epoch_and_data() {
     let rolled_back = pd.get_region(b"a").unwrap();
     wait_witness_region(&cluster, &rolled_back);
     cluster.must_put(b"b", b"after-rollback");
-    must_get_equal(&cluster.get_engine(3), left.get_id(), b"b", b"after-rollback");
+    must_get_equal(
+        &cluster.get_engine(3),
+        left.get_id(),
+        b"b",
+        b"after-rollback",
+    );
     must_get_equal(&cluster.get_engine(3), right.get_id(), b"z", b"right");
 }
 
@@ -199,7 +225,9 @@ fn test_log_store_restore_shard_advances_control_without_materializing_data() {
         &cluster.get_raft_engine(leader.get_store_id()),
         leader.get_store_id(),
         leader.get_id(),
-    ).unwrap().to_change_set();
+    )
+    .unwrap()
+    .to_change_set();
     assert!(!baseline.get_snapshot().get_l0_creates().is_empty());
     cluster.must_put(b"c", b"after-checkpoint");
 
@@ -211,30 +239,47 @@ fn test_log_store_restore_shard_advances_control_without_materializing_data() {
     let callback = Callback::write(Box::new(move |response| {
         sender.send(response.response).unwrap();
     }));
-    cluster.sim.rl().get_router(leader.get_store_id()).unwrap().send_casual_msg(
-        region.get_id(),
-        CasualMessage::RestoreShard {
-            cs: restore,
-            expected_conf_ver: Some(region.get_region_epoch().get_conf_ver()),
-            callback,
-        },
-    );
+    cluster
+        .sim
+        .rl()
+        .get_router(leader.get_store_id())
+        .unwrap()
+        .send_casual_msg(
+            region.get_id(),
+            CasualMessage::RestoreShard {
+                cs: restore,
+                expected_conf_ver: Some(region.get_region_epoch().get_conf_ver()),
+                callback,
+            },
+        );
     let response = receiver.recv_timeout(Duration::from_secs(15)).unwrap();
     assert!(!response.get_header().has_error(), "{:?}", response);
     let started = Instant::now();
     let witness = find_peer(&region, 2).unwrap();
-    while !load_last_peer_state(&cluster.get_raft_engine(2), witness.get_id()).is_some_and(|state| {
-        state.get_region().get_region_epoch().get_version()
-            == region.get_region_epoch().get_version() + 1
-    }) {
+    while !load_last_peer_state(&cluster.get_raft_engine(2), witness.get_id()).is_some_and(
+        |state| {
+            state.get_region().get_region_epoch().get_version()
+                == region.get_region_epoch().get_version() + 1
+        },
+    ) {
         assert!(started.elapsed() < Duration::from_secs(15));
         sleep_ms(10);
     }
     restart_witness(&mut cluster);
     let restored = pd.get_region(b"a").unwrap();
     wait_witness_region(&cluster, &restored);
-    must_get_equal(&cluster.get_engine(3), restored.get_id(), b"b", b"in-checkpoint");
+    must_get_equal(
+        &cluster.get_engine(3),
+        restored.get_id(),
+        b"b",
+        b"in-checkpoint",
+    );
     must_get_none(&cluster.get_engine(3), restored.get_id(), b"c");
     cluster.must_put(b"d", b"after-restore");
-    must_get_equal(&cluster.get_engine(3), restored.get_id(), b"d", b"after-restore");
+    must_get_equal(
+        &cluster.get_engine(3),
+        restored.get_id(),
+        b"d",
+        b"after-restore",
+    );
 }

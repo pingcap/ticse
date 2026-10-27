@@ -34,7 +34,8 @@ use trace_event::types::TraceContext;
 use crate::store::{
     Applier, ApplyContext, ApplyLogError, CustomRaftLog, PeerTag, RaftApplyState, RaftState,
     RegionIdVer, TERM_KEY, is_change_set_affect_mem_table, is_property_change_set,
-    load_last_peer_state, load_raft_engine_meta, load_raft_truncated_state, load_region_state, rlog,
+    load_last_peer_state, load_raft_engine_meta, load_raft_truncated_state, load_region_state,
+    rlog,
 };
 
 #[derive(Clone)]
@@ -500,19 +501,20 @@ impl kvengine::MetaIterator for RecoverHandler {
                     destroy_peer(latest_state, region_id, peer_id, version, parent_id);
                     continue;
                 }
-                let region_local_state = if latest_state.get_region().get_region_epoch().get_version()
-                    == cs.shard_ver
-                {
-                    latest_state
-                } else {
-                    load_region_state(&self.rf_engine, peer_id, cs.shard_ver).unwrap_or_else(|| {
-                        panic!(
-                            "{} recover: failed to get region state, state key {:?}",
-                            tag,
-                            region_state_key(cs.shard_ver)
-                        );
-                    })
-                };
+                let region_local_state =
+                    if latest_state.get_region().get_region_epoch().get_version() == cs.shard_ver {
+                        latest_state
+                    } else {
+                        load_region_state(&self.rf_engine, peer_id, cs.shard_ver).unwrap_or_else(
+                            || {
+                                panic!(
+                                    "{} recover: failed to get region state, state key {:?}",
+                                    tag,
+                                    region_state_key(cs.shard_ver)
+                                );
+                            },
+                        )
+                    };
 
                 // Check if the store exists in the region peers. The peer may be already
                 // removed in region local state, but not destroyed yet. It's safe to destroy

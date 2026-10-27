@@ -195,6 +195,9 @@ impl PdMocker for Service {
             read_bytes: req.get_bytes_read(),
             read_keys: req.get_keys_read(),
             query_stats: req.get_query_stats().clone(),
+            recovery_status: req
+                .has_recovery_status()
+                .then(|| req.get_recovery_status().clone()),
             approximate_size: req.get_approximate_size(),
             approximate_keys: req.get_approximate_keys(),
             approximate_kv_size: req.get_approximate_kv_size(),

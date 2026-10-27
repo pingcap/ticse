@@ -5,7 +5,11 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use kvproto::{
@@ -194,13 +198,21 @@ impl StoreCapability {
     }
 }
 
-/// Deduplicates asynchronous PD lookups before explicit-mode leaders admit a
-/// remote member. Only immutable declarations are cached. Existing-group Raft
-/// election, replication and recovery transfer never depend on this cache.
+struct ControllerProbe {
+    request_id: u64,
+    expires_at: Instant,
+    ready: bool,
+}
+
+/// Deduplicates asynchronous admission lookups. Immutable Store declarations
+/// are cached, while control-plane permits expire and are consumed once.
+/// Existing-group election, replication and recovery never use these checks.
 #[derive(Default)]
 pub struct StoreCapabilityCache {
     stores: Mutex<HashMap<u64, Option<StoreCapability>>>,
     protocols: Mutex<HashMap<u64, Option<u32>>>,
+    controller_probes: Mutex<HashMap<(u64, u64, u64), ControllerProbe>>,
+    next_probe_id: AtomicU64,
 }
 
 impl StoreCapabilityCache {
@@ -259,22 +271,96 @@ impl StoreCapabilityCache {
             }
         }
         Err(box_err!(
-            "store {} and controller must declare LogOnly protocol {}; retry membership change",
+            "store {} must declare LogOnly reader protocol {}; retry membership change",
             store_id,
             LOG_ONLY_PROTOCOL_VERSION
         ))
     }
 
-    /// Retains only a mutually supported positive declaration. PD prevents a
-    /// Store identity from downgrading it even after the last witness is gone.
-    /// Missing/old controllers or readers remain retryable, not authoritative.
-    pub fn finish_protocol_query(&self, store_id: u64, store_version: u32, controller_version: u32) {
-        let version = store_version.min(controller_version);
+    /// Retains only a supported reader declaration. PD prevents a Store
+    /// identity from downgrading it even after the last witness is gone.
+    pub fn finish_protocol_query(&self, store_id: u64, version: u32) {
         let mut protocols = self.protocols.lock().unwrap();
         if version >= LOG_ONLY_PROTOCOL_VERSION {
             protocols.insert(store_id, Some(version));
         } else {
             protocols.remove(&store_id);
+        }
+    }
+
+    /// Consumes a fresh, single-use control-plane permit for this Region epoch.
+    /// Controller capability is not monotonic across HA or primary changes, so
+    /// it must never share the permanent Store-reader cache.
+    pub fn check_controller(
+        self: &Arc<Self>,
+        region: &metapb::Region,
+        scheduler: &Scheduler<PdTask>,
+    ) -> Result<()> {
+        let epoch = region.get_region_epoch();
+        let key = (region.get_id(), epoch.get_conf_ver(), epoch.get_version());
+        let now = Instant::now();
+        let mut probes = self.controller_probes.lock().unwrap();
+        if let Some(probe) = probes.get(&key) {
+            if probe.expires_at > now {
+                if probe.ready {
+                    probes.remove(&key);
+                    return Ok(());
+                }
+                return Err(box_err!(
+                    "LogOnly controller probe pending; retry membership change"
+                ));
+            }
+        }
+        // Bound abandoned probes without retaining per-Region lifecycle state.
+        probes.retain(|_, probe| probe.expires_at > now);
+        let request_id = self.next_probe_id.fetch_add(1, Ordering::Relaxed);
+        probes.insert(
+            key,
+            ControllerProbe {
+                request_id,
+                expires_at: now + Duration::from_secs(30),
+                ready: false,
+            },
+        );
+        if let Err(error) = scheduler.schedule(PdTask::QueryLogOnlyController {
+            region_id: region.get_id(),
+            epoch: epoch.clone(),
+            request_id,
+            cache: self.clone(),
+        }) {
+            probes.remove(&key);
+            return Err(box_err!(
+                "cannot query LogOnly controller protocol: {:?}",
+                error
+            ));
+        }
+        Err(box_err!(
+            "fresh LogOnly controller capability required; retry membership change"
+        ))
+    }
+
+    /// Completes exactly one epoch-bound query. A delayed response cannot make
+    /// a newer query ready. Successful permits expire and are consumed once.
+    pub fn finish_controller_query(
+        &self,
+        region_id: u64,
+        epoch: &metapb::RegionEpoch,
+        request_id: u64,
+        version: u32,
+    ) {
+        let key = (region_id, epoch.get_conf_ver(), epoch.get_version());
+        let mut probes = self.controller_probes.lock().unwrap();
+        let Some(probe) = probes.get_mut(&key) else {
+            return;
+        };
+        if probe.request_id != request_id {
+            return;
+        }
+        if version < LOG_ONLY_PROTOCOL_VERSION || probe.expires_at <= Instant::now() {
+            probes.remove(&key);
+        } else {
+            probe.ready = true;
+            probe.expires_at = Instant::now() + Duration::from_secs(5);
         }
     }
 
@@ -361,26 +447,85 @@ mod tests {
     }
 
     #[test]
-    fn test_protocol_gate_requires_reader_and_controller_for_data_learner() {
+    fn test_protocol_gate_requires_reader_for_data_learner() {
         let cache = Arc::new(StoreCapabilityCache::default());
         let worker = tikv_util::worker::LazyWorker::<PdTask>::new("protocol-test");
         let mut learner = metapb::Peer::default();
         learner.set_store_id(42);
         learner.set_role(metapb::PeerRole::Learner);
         assert!(cache.check_protocol(&learner, &worker.scheduler()).is_err());
-        for (store_version, controller_version) in [(0, 2), (1, 2), (2, 0), (2, 1)] {
-            cache.finish_protocol_query(42, store_version, controller_version);
+        for store_version in [0, 1] {
+            cache.finish_protocol_query(42, store_version);
             assert!(cache.check_protocol(&learner, &worker.scheduler()).is_err());
         }
-        cache.finish_protocol_query(42, 2, 2);
+        cache.finish_protocol_query(42, 2);
         cache.check_protocol(&learner, &worker.scheduler()).unwrap();
         // A failed refresh must never manufacture compatibility.
-        cache.finish_protocol_query(42, 0, 0);
+        cache.finish_protocol_query(42, 0);
         assert!(cache.check_protocol(&learner, &worker.scheduler()).is_err());
         let mut store = metapb::Store::default();
         StoreCapability::Legacy.advertise(&mut store).unwrap();
-        assert_eq!(store.get_log_only_protocol_version(), LOG_ONLY_PROTOCOL_VERSION);
+        assert_eq!(
+            store.get_log_only_protocol_version(),
+            LOG_ONLY_PROTOCOL_VERSION
+        );
         assert!(store.get_labels().is_empty());
+    }
+
+    #[test]
+    fn test_controller_permit_is_fresh_epoch_bound_and_single_use() {
+        let cache = Arc::new(StoreCapabilityCache::default());
+        let worker = tikv_util::worker::LazyWorker::<PdTask>::new("controller-test");
+        let mut region = metapb::Region::default();
+        region.set_id(7);
+        region.mut_region_epoch().set_conf_ver(2);
+        region.mut_region_epoch().set_version(3);
+        let key = (7, 2, 3);
+        assert!(
+            cache
+                .check_controller(&region, &worker.scheduler())
+                .is_err()
+        );
+        let first = cache.controller_probes.lock().unwrap()[&key].request_id;
+        cache.finish_controller_query(7, region.get_region_epoch(), first, 0);
+        assert!(
+            cache
+                .check_controller(&region, &worker.scheduler())
+                .is_err()
+        );
+        let second = cache.controller_probes.lock().unwrap()[&key].request_id;
+        cache.finish_controller_query(7, region.get_region_epoch(), first, 2);
+        assert!(!cache.controller_probes.lock().unwrap()[&key].ready);
+        cache.finish_controller_query(7, region.get_region_epoch(), second, 2);
+        let mut changed = region.clone();
+        changed.mut_region_epoch().set_version(4);
+        assert!(
+            cache
+                .check_controller(&changed, &worker.scheduler())
+                .is_err()
+        );
+        cache
+            .check_controller(&region, &worker.scheduler())
+            .unwrap();
+        assert!(
+            cache
+                .check_controller(&region, &worker.scheduler())
+                .is_err()
+        );
+        let third = cache.controller_probes.lock().unwrap()[&key].request_id;
+        cache.finish_controller_query(7, region.get_region_epoch(), third, 2);
+        cache
+            .controller_probes
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .expires_at = Instant::now();
+        assert!(
+            cache
+                .check_controller(&region, &worker.scheduler())
+                .is_err()
+        );
     }
 
     fn write_test_store_ident(raft: &RfEngine) {

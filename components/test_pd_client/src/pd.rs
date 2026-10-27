@@ -397,6 +397,7 @@ struct PdCluster {
     region_id_keys: HashMap<u64, Key>,
     region_approximate_size: HashMap<u64, u64>,
     region_approximate_keys: HashMap<u64, u64>,
+    region_recovery_status: HashMap<u64, pdpb::RegionRecoveryStatus>,
     region_cpu_stats: HashMap<u64, pdpb::CpuStats>,
     region_last_report_ts: HashMap<u64, UnixSecs>,
     region_last_report_term: HashMap<u64, u64>,
@@ -450,6 +451,7 @@ impl PdCluster {
             region_id_keys: HashMap::default(),
             region_approximate_size: HashMap::default(),
             region_approximate_keys: HashMap::default(),
+            region_recovery_status: HashMap::default(),
             region_cpu_stats: HashMap::default(),
             region_last_report_ts: HashMap::default(),
             region_last_report_term: HashMap::default(),
@@ -889,6 +891,11 @@ impl PdCluster {
         }
         self.leaders.insert(region.get_id(), leader.clone());
 
+        if let Some(status) = region_stat.recovery_status {
+            self.region_recovery_status.insert(region.get_id(), status);
+        } else {
+            self.region_recovery_status.remove(&region.get_id());
+        }
         self.region_approximate_size
             .insert(region.get_id(), region_stat.approximate_size);
         self.region_approximate_keys
@@ -1784,6 +1791,15 @@ impl TestPdClient {
 
     pub fn get_region_approximate_size(&self, region_id: u64) -> Option<u64> {
         self.cluster.rl().get_region_approximate_size(region_id)
+    }
+
+    /// Return the recovery status from the latest actual Region heartbeat.
+    pub fn get_region_recovery_status(&self, region_id: u64) -> Option<pdpb::RegionRecoveryStatus> {
+        self.cluster
+            .rl()
+            .region_recovery_status
+            .get(&region_id)
+            .cloned()
     }
 
     pub fn get_region_approximate_keys(&self, region_id: u64) -> Option<u64> {
