@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+# Copyright 2026 PingCAP, Inc.
+"""Render a private, isolated RMS manifest; never allocate remote resources."""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import os
+from pathlib import Path
+import re
+
+
+POOL = "ksyun-benchbot"
+POOL_ID = 240005
+RMS = "ksyun-ii"
+
+
+def image(value: str, *, component: bool = False) -> tuple[str, str]:
+    if not value.startswith(("hub.pingcap.net/", "hub-zot.pingcap.net/")):
+        raise ValueError("use a China-accessible Harbor image, not an overseas registry")
+    repository, separator, version = value.rpartition(":")
+    if not separator or "/" in version:
+        raise ValueError("image must have an immutable SHA tag or digest")
+    if "@sha256:" not in value and not re.fullmatch(r"[0-9a-f]{40}(?:-amd64)?", version):
+        raise ValueError("image must have a full source SHA tag or sha256 digest")
+    if "@sha256:" in value:
+        repository, version = value.split("@sha256:", 1)
+        if not re.fullmatch(r"[0-9a-f]{64}", version):
+            raise ValueError("invalid image digest")
+        if component:
+            # Do not rely on operator repository/tag handling of digest refs.
+            raise ValueError("TidbCluster images require a full SHA tag; freeze runtime digest in preflight")
+    return repository, version
+
+
+def limits(cpu: str, memory: str, storage: str | None = None) -> dict:
+    resource = {"cpu": cpu, "memory": memory}
+    if storage:
+        resource["storage"] = storage
+    return {"requests": resource, "limits": dict(resource)}
+
+
+def node(name: str, img: str, cpu: str, memory: str, command: list[str], **extra) -> dict:
+    container = {"name": name, "image": img, "imagePullPolicy": "IfNotPresent",
+                 "command": command, "resources": limits(cpu, memory), **extra}
+    return {"name": name, "type": "WORKLOAD_NODE", "spec": {"container": container}}
+
+
+def render(args) -> tuple[dict, dict]:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", args.run_id):
+        raise ValueError("run-id must be a short DNS label, unique to this run")
+    for name in ("tikv_sha", "pd_sha"):
+        if not re.fullmatch(r"[0-9a-f]{40}", getattr(args, name)):
+            raise ValueError(f"{name} must be a full source commit SHA")
+    tikv_repo, tikv_tag = image(args.tikv_image, component=True)
+    pd_repo, pd_tag = image(args.pd_image, component=True)
+    tidb_repo, tidb_tag = image(args.tidb_image, component=True)
+    for value in (args.worker_image, args.client_image, args.minio_image):
+        image(value)
+    monitor_images = json.loads(args.monitor_images.read_text())
+    monitor_components = {"prometheus", "grafana", "initializer", "reloader"}
+    if set(monitor_images) != monitor_components:
+        raise ValueError("monitor-images must pin prometheus/grafana/initializer/reloader")
+    monitor = {"replicas": 0, "persistent": False}
+    for name, value in monitor_images.items():
+        repository, version = image(value)
+        if "@sha256:" in value:
+            repository += "@sha256"
+        monitor[name] = {"baseImage": repository, "version": version}
+    # RMS creates a TidbMonitor for every TIDB_CLUSTER unconditionally. The
+    # operator preserves explicit replicas=0 (it defaults only a nil pointer),
+    # so neither tc nor logs may silently add a monitoring workload to 7 CPU.
+    credentials = {key: os.environ.get(key) for key in
+                   ("WITNESS_S3_KEY_ID", "WITNESS_S3_SECRET_KEY")}
+    if not all(credentials.values()):
+        raise ValueError("set WITNESS_S3_KEY_ID and WITNESS_S3_SECRET_KEY in the environment")
+    bucket = "witness-" + args.run_id
+    # Only this run's MinIO bucket/prefix is eligible for destructive GC tests.
+    dfs = {"backend": "s3", "prefix": args.run_id, "s3-endpoint": "http://minio:9000",
+           "s3-bucket": bucket, "s3-region": "us-east-1", "immutable-gc": True,
+           "s3-key-id": credentials["WITNESS_S3_KEY_ID"],
+           "s3-secret-key": credentials["WITNESS_S3_SECRET_KEY"],
+           "remote-compactor-addr": "http://tikv-worker:19000/compact"}
+    common = {"storage": {"api-version": 2, "enable-ttl": True}, "dfs": dfs,
+              "kvengine": {"remote-worker-addr": "http://tikv-worker:19000/coprocessor"},
+              "log": {"format": "json", "file": {"filename": "/var/lib/tikv/log/tikv.log"}},
+              "raftstore": {"hibernate-regions": False, "raft-log-gc-tick-interval": "100ms",
+                            "raft-log-gc-size-limit": "64KiB", "max-peer-down-duration": "1s"}}
+    full = copy.deepcopy(common)
+    full["raftstore"]["store-capability"] = "full"
+    full["server"] = {"labels": {"store-class": "full"}}
+    log = copy.deepcopy(common)
+    log["raftstore"]["store-capability"] = "log-only"
+    log["server"] = {"labels": {"store-class": "log"}}
+    # Full replicas have independent data and Raft-log PVCs. Log Stores need
+    # only the small local-path volume; capability rejects materializing data.
+    log_volume = [{"name": "raft", "storageClassName": "local-path",
+                   "storageSize": "5Gi", "mountPath": "/var/lib/raft"}]
+    for config in (full, log):
+        config["raftstore"]["raftdb-path"] = "/var/lib/raft/data"
+    def component(repo, tag, replicas, cpu, memory, **extra):
+        return {"baseImage": repo, "version": tag, "replicas": replicas,
+                "maxReplicas": replicas, **limits(cpu, memory), **extra}
+    full_component = component(tikv_repo, tikv_tag, 3, "1", "4Gi", config=full,
+                               storageClassName="fast-disks", storageVolumes=log_volume)
+    full_component["requests"]["storage"] = "20Gi"
+    full_component["limits"]["storage"] = "20Gi"
+    full_component["affinity"] = {"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
+        "labelSelector": {"matchLabels": {"app.kubernetes.io/instance": "tc",
+                                             "app.kubernetes.io/component": "tikv"}},
+        "topologyKey": "kubernetes.io/hostname"}]}}
+    log_component = component(tikv_repo, tikv_tag, 2, "500m", "1Gi", config=log,
+                              storageClassName="local-path", storageVolumes=log_volume)
+    log_component["requests"]["storage"] = "1Gi"
+    log_component["limits"]["storage"] = "1Gi"
+    # SIGSTOP is used for bounded outage injection; liveness must not replace
+    # the process before the test can observe and then resume it.
+    for value in (full_component, log_component):
+        value["livenessProbe"] = {"initialDelaySeconds": 3600}
+    pd = component(pd_repo, pd_tag, 1, "500m", "1Gi", storageClassName="local-path",
+                   config={"schedule": {"enable-witness": True, "max-merge-region-size": 0,
+                                          "max-store-down-time": "1h"},
+                           "replication": {"enable-placement-rules": True},
+                           "keyspace": {"pre-alloc": ["witness_e2e"]}},
+                   livenessProbe={"initialDelaySeconds": 3600})
+    pd["requests"]["storage"] = "5Gi"
+    tidb = component(tidb_repo, tidb_tag, 1, "1", "2Gi", config={"keyspace-name": "witness_e2e"})
+    items = [{"name": "tc", "type": "TIDB_CLUSTER", "spec": {
+        "version": tikv_tag, "enableDynamicConfiguration": True, "monitor": copy.deepcopy(monitor), "pd": pd,
+        "tikv": full_component, "tidb": tidb}},
+        {"name": "logs", "type": "TIDB_CLUSTER", "spec": {
+            "cluster": {"name": "tc"}, "version": tikv_tag,
+            "enableDynamicConfiguration": True, "monitor": copy.deepcopy(monitor), "tikv": log_component}}]
+    worker_env = {"DFS_BACKEND": "s3", "DFS_PREFIX": args.run_id,
+                  "DFS_S3_BUCKET": bucket, "DFS_S3_ENDPOINT": "http://minio:9000",
+                  "DFS_S3_KEY_ID": credentials["WITNESS_S3_KEY_ID"],
+                  "DFS_S3_SECRET_KEY": credentials["WITNESS_S3_SECRET_KEY"],
+                  "DFS_S3_REGION": "us-east-1", "DFS_IMMUTABLE_GC": "true"}
+    items.append(node("tikv-worker", args.worker_image, "500m", "2Gi",
+                      ["/tikv-worker", "--pd-endpoints=http://tc-pd:2379", "--register=false"],
+                      env=worker_env, ports=[{"name": "http", "port": 19000}]))
+    items.append(node("minio", args.minio_image, "250m", "512Mi",
+                      ["sh", "-ec", f"mkdir -p /data/{bucket}; exec minio server /data --console-address :9001"],
+                      env={"MINIO_ROOT_USER": credentials["WITNESS_S3_KEY_ID"],
+                           "MINIO_ROOT_PASSWORD": credentials["WITNESS_S3_SECRET_KEY"]},
+                      ports=[{"name": "s3", "port": 9000}, {"name": "console", "port": 9001}],
+                      storageClassName="local-path", volumeMount={"mountPath": "/data"}))
+    items[-1]["spec"]["container"]["resources"]["requests"]["storage"] = "10Gi"
+    items.append(node("benchtoolset", args.client_image, "250m", "512Mi",
+                      ["tail", "-f", "/dev/null"]))
+    manifest = {"generateName": "witness-e2e-" + args.run_id + "-", "resourcePool": POOL,
+                "creationWaitTimeout": "30m", "teardownWaitTimeout": "30m",
+                "reclaimPolicy": {"lease": "4h", "locked": False}, "items": items}
+    identity = {"schema_version": 1, "run_id": args.run_id, "pool": POOL, "pool_id": POOL_ID,
+                "rms": RMS, "tikv_sha": args.tikv_sha, "pd_sha": args.pd_sha,
+                "images": {k: getattr(args, k + "_image") for k in
+                           ("tikv", "pd", "tidb", "worker", "client", "minio")},
+                "dfs_bucket": bucket, "dfs_prefix": args.run_id,
+                "requests_cpu": 6.5, "sdk_cpu_budget": 0.5,
+                "state_url": args.state_url, "tikv_log_path": "/var/lib/tikv/log/tikv.log",
+                "monitor_images": monitor_images, "monitor_replicas": 0, "phase": "rendered"}
+    return manifest, identity
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--tikv-sha", required=True)
+    parser.add_argument("--pd-sha", required=True)
+    for component in ("tikv", "pd", "tidb", "worker", "client", "minio"):
+        parser.add_argument("--" + component + "-image", required=True)
+    parser.add_argument("--monitor-images", required=True, type=Path, help="JSON map of four pinned monitor images, even though replicas=0")
+    parser.add_argument("--state-url", default="/debug/witness-e2e/regions/{region_id}")
+    parser.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args()
+    manifest, identity = render(args)
+    args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
+    for name, value in (("testbed.json", manifest), ("identity.json", identity)):
+        path = args.output / name
+        path.write_text(json.dumps(value, indent=2) + "\n")
+        path.chmod(0o600)
+    print(json.dumps({"run_id": args.run_id, "manifest": str(args.output / "testbed.json"),
+                      "requests_cpu": 6.5, "phase": "rendered"}))
+
+
+if __name__ == "__main__":
+    main()
