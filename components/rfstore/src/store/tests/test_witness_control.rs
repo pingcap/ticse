@@ -253,11 +253,9 @@ fn test_witness_business_entry_limit_cannot_be_bypassed_by_internal_proposal_or_
     ));
     let mut builder = CustomBuilder::new();
     builder.set_switch_mem_table(0);
-    assert!(
-        fsm.peer
-            .propose_normal(&mut context, custom_request(builder))
-            .is_ok()
-    );
+    fsm.peer
+        .propose_normal(&mut context, custom_request(builder))
+        .unwrap();
     assert_eq!(fsm.peer.raft_group.raft.raft_log.last_index(), 8);
     mark_shutdown();
 }
@@ -318,11 +316,9 @@ fn test_three_full_proposer_is_independent_of_witness_business_ceiling() {
     );
     let mut builder = CustomBuilder::new();
     builder.set_type(CustomRaftLogType::PessimisticLock);
-    assert!(
-        fsm.peer
-            .propose_normal(&mut context, custom_request(builder))
-            .is_ok()
-    );
+    fsm.peer
+        .propose_normal(&mut context, custom_request(builder))
+        .unwrap();
     assert_eq!(fsm.peer.raft_group.raft.raft_log.last_index(), 8);
     mark_shutdown();
 }
