@@ -4304,6 +4304,35 @@ impl StatusServer {
         Ok(Response::new(body.into()))
     }
 
+    /// Returns only live, local Raft state. This path deliberately performs no
+    /// PD lookup and makes no leadership or user-data mutation.
+    async fn witness_e2e_region_state(
+        req: Request<Body>,
+        router: RaftRouter,
+    ) -> hyper::Result<Response<Body>> {
+        let region_id = req
+            .uri()
+            .path()
+            .strip_prefix("/debug/witness-e2e/regions/")
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|id| *id != 0);
+        let Some(region_id) = region_id else {
+            return Ok(make_response(StatusCode::BAD_REQUEST, "invalid Region ID"));
+        };
+        let (callback, response) = paired_future_callback();
+        router.send_casual_msg(
+            region_id,
+            CasualMessage::WitnessE2eRegionState {
+                callback: Box::new(callback),
+            },
+        );
+        Ok(match tokio::time::timeout(Duration::from_secs(3), response).await {
+            Ok(Ok(state)) => json_response(StatusCode::OK, &state),
+            Ok(Err(_)) => make_response(StatusCode::NOT_FOUND, "local Region peer not found"),
+            Err(_) => make_response(StatusCode::SERVICE_UNAVAILABLE, "local Region peer did not respond"),
+        })
+    }
+
     async fn handle_sync_region(
         req: Request<Body>,
         ctx: StatusContext,
@@ -4592,6 +4621,9 @@ impl StatusServer {
                             }
                             #[cfg(debug_assertions)]
                             (Method::GET, "/debug/sleep") => Self::handle_debug_sleep().await,
+                            (Method::GET, path) if path.starts_with("/debug/witness-e2e/regions/") => {
+                                Self::witness_e2e_region_state(req, ctx.router).await
+                            }
                             (Method::GET, path) if path.starts_with("/region") => {
                                 Self::dump_region_meta(req, ctx.router).await
                             }
@@ -5171,7 +5203,13 @@ async fn check_follower_available_space(
     let followers = region
         .get_peers()
         .iter()
-        .filter(|p| p.store_id != current_store_id && p.role != metapb::PeerRole::Learner);
+        // This check admits user-data installation. W needs only control/log
+        // capacity and must not be judged against a Full Store's data budget.
+        .filter(|p| {
+            p.store_id != current_store_id
+                && p.role != metapb::PeerRole::Learner
+                && !p.get_is_witness()
+        });
     let mut join_set = JoinSet::new();
     for follower in followers {
         let stores_info = ctx.stores_info.clone();

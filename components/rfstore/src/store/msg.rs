@@ -209,6 +209,13 @@ pub(crate) enum ApplyMsg {
     /// ChangeSet is used only to publish the restored apply position; it must
     /// never be prepared or ingested by kvengine.
     FinishLogOnlySnapshot(kvenginepb::ChangeSet),
+    /// Publishes a successful, metadata-only topology transition. The index is
+    /// the committed entry whose preprocessing produced `result`; the witness
+    /// consumes it at that entry, without preparing or installing user files.
+    LogOnlyTopology {
+        index: u64,
+        result: ExecResult,
+    },
     PrepareMerge,
     PrepareCommitMerge {
         source: kvenginepb::ChangeSet,
@@ -737,10 +744,56 @@ impl fmt::Display for SplitSource {
     }
 }
 
+/// Region epoch captured with the local Raft diagnostic state.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct WitnessE2eRegionEpoch {
+    pub version: u64,
+    pub conf_ver: u64,
+}
+
+/// Read-only local evidence for witness recovery experiments. Nullable cursors
+/// distinguish unavailable data progress from the witness control state machine.
+/// Role and term must be collected on the live Peer FSM, never inferred from PD
+/// or the durable vote record.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct WitnessE2eRegionState {
+    pub schema_version: u32,
+    pub store_id: u64,
+    pub peer_id: u64,
+    pub region_id: u64,
+    pub is_witness: bool,
+    pub raft_role: String,
+    pub peer_role: String,
+    pub term: u64,
+    pub leader_id: u64,
+    pub last_index: u64,
+    pub persisted_index: u64,
+    pub commit_index: u64,
+    /// Ordered data apply acknowledged by raftstore; absent on W or a Full
+    /// peer that has not installed its user Shard yet.
+    pub applied_index: Option<u64>,
+    /// Ordered witness control apply; absent on Full peers.
+    pub control_applied_index: Option<u64>,
+    pub data_persisted_log_index: Option<u64>,
+    pub truncated_index: u64,
+    pub truncated_term: u64,
+    pub has_data_shard: bool,
+    pub initialized: bool,
+    pub applying_snapshot: bool,
+    pub pending_merge: bool,
+    pub pending_conf_index: u64,
+    pub region_epoch: WitnessE2eRegionEpoch,
+    pub preprocessed_region_epoch: WitnessE2eRegionEpoch,
+}
+
 /// Message that will be sent to a peer.
 ///
 /// These messages are not significant and can be dropped occasionally.
 pub enum CasualMessage {
+    /// Reads the current local Peer FSM without contacting PD or changing it.
+    WitnessE2eRegionState {
+        callback: Box<dyn FnOnce(WitnessE2eRegionState) + Send>,
+    },
     /// Split the target region into several partitions.
     SplitRegion {
         region_epoch: metapb::RegionEpoch,
@@ -805,6 +858,7 @@ pub enum CasualMessage {
 impl fmt::Debug for CasualMessage {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            CasualMessage::WitnessE2eRegionState { .. } => write!(fmt, "read witness region state"),
             CasualMessage::SplitRegion {
                 ref split_keys,
                 source,
