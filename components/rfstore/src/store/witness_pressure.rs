@@ -16,6 +16,11 @@ use uuid::Uuid;
 
 use super::{Config, CustomRaftLog, CustomRaftLogType};
 
+/// Protocol-v2 ceilings shared by every Full proposer and W physical quote.
+/// Local configuration may lower Full admission, never enlarge W's promise.
+pub const MAX_UNCOMMITTED_BUSINESS_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_UNCOMMITTED_BUSINESS_ENTRIES: u64 = 1024;
+
 /// Filesystem observation returned by the existing async read worker. Unknown
 /// usage/space is explicit, and never releases an established critical state.
 #[derive(Debug)]
@@ -396,6 +401,19 @@ pub fn is_business_request(request: &RaftCmdRequest) -> bool {
     })
 }
 
+/// New topology expansion waits for resource recovery; already committed
+/// topology and its CommitMerge/RollbackMerge completion remain control.
+pub fn needs_resource_admission(request: &RaftCmdRequest) -> bool {
+    is_business_request(request)
+        || (request.has_admin_request()
+            && matches!(
+                request.get_admin_request().get_cmd_type(),
+                kvproto::raft_cmdpb::AdminCmdType::Split
+                    | kvproto::raft_cmdpb::AdminCmdType::BatchSplit
+                    | kvproto::raft_cmdpb::AdminCmdType::PrepareMerge
+            ))
+}
+
 /// Classification remains available on W without decrypting user data. Only
 /// a Full leader may inject CONTROL after validating the request semantics;
 /// legacy unmarked normal entries are conservatively business, even when they
@@ -625,6 +643,14 @@ mod tests {
     fn test_witness_pressure_reserves_control_entries_and_validates_byte_bounds() {
         let cfg = Config::default();
         cfg.validate_witness_pressure().unwrap();
+        let mut invalid = cfg.clone();
+        invalid.witness_uncommitted_entry_limit = 0;
+        assert!(invalid.validate_witness_pressure().is_err());
+        invalid.witness_uncommitted_entry_limit = MAX_UNCOMMITTED_BUSINESS_ENTRIES + 1;
+        assert!(invalid.validate_witness_pressure().is_err());
+        let mut invalid = cfg.clone();
+        invalid.witness_uncommitted_size_limit.0 = MAX_UNCOMMITTED_BUSINESS_BYTES + 1;
+        assert!(invalid.validate_witness_pressure().is_err());
         let mut invalid = cfg.clone();
         invalid.witness_control_reserve = ReadableSize(
             invalid.witness_uncommitted_size_limit.0

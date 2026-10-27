@@ -1943,7 +1943,7 @@ impl Peer {
     /// No timeout or role change releases remote critical pressure. Only a
     /// trusted report or removal of that exact witness peer does so.
     pub fn witness_blocks_business(&mut self, cfg: &Config, request: &RaftCmdRequest) -> bool {
-        if !self.is_data_leader() || !super::witness_pressure::is_business_request(request) {
+        if !self.is_data_leader() || !super::witness_pressure::needs_resource_admission(request) {
             return false;
         }
         let peers = self.raft_group.store().region().get_peers();
@@ -1957,6 +1957,19 @@ impl Peer {
             }
         }
         if !self.full_voter_quorum_available() && !self.pressure_quorum_available(cfg) {
+            return true;
+        }
+        // Tiny entries can each require an aligned Ready/WAL frame. Keep a
+        // second bound which election does not reset; control may still commit
+        // this existing suffix and its checkpoint when business is stopped.
+        if self
+            .raft_group
+            .raft
+            .raft_log
+            .last_index()
+            .saturating_sub(self.raft_group.raft.raft_log.committed)
+            >= cfg.witness_uncommitted_entry_limit
+        {
             return true;
         }
         // Reuse raft-rs accounting rather than introducing a parallel byte
@@ -5597,6 +5610,13 @@ impl Peer {
                 return Err(e);
             }
         };
+        // Internal paths (for example merge's pessimistic lock proposal) and
+        // coprocessor rewrites also reach this common admission point. Neither
+        // may bypass pressure just because it skipped the PeerMsgHandler guard.
+        if self.witness_blocks_business(&raft_ctx.cfg, &req) {
+            super::metrics::WITNESS_PRESSURE_WRITE_REJECTIONS.inc();
+            return Err(Error::WitnessLogPressure);
+        }
         let propose_index = self.next_proposal_index();
         let data = if ctx.contains(ProposalContext::ENCRYPTED) {
             let encryption_key = self.resolve_encryption_key()?.unwrap();

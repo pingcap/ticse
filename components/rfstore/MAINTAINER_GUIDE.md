@@ -1547,7 +1547,9 @@ sampling even when an idle W produces no new persistent Ready.
 
 Only Full marks semantically validated maintenance with `ProposalContext::CONTROL`
 before encryption. User KV, transaction-file references, ingest and restore
-remain business; `PRE_PROCESS` alone is not a control classification. Legacy
+remain business; `PRE_PROCESS` alone is not a control classification. New
+split/PrepareMerge proposals wait for resource recovery; completion of committed
+topology and required member repairs remain admissible. Legacy
 unmarked entries conservatively consume business admission.
 
 A Full may proactively send a W a durable ShardMeta checkpoint, even from an
@@ -1557,14 +1559,18 @@ only a bounded explicit control/no-op/config suffix. Uncommitted business is
 never included by this shortcut. Missing checkpoint/suffix evidence retains
 flush-and-retry; existing pending snapshots and DFS roots are not replaced.
 
-Per-Region admission reuses raft-rs `uncommitted_size`, bounds the W-specific
-Append window and validates recovery headroom against maximum message/entry
+Per-Region admission reuses raft-rs `uncommitted_size` and the actual
+`last_index - committed` count (which survives term changes). Protocol v2 caps
+business admission in contains-W groups at 256 MiB/1024 entries; three-Full
+groups bypass this witness gate. W quotes must cover the shared ceilings,
+not a different local Full limit. Admission also bounds the W-specific Append window and validates recovery headroom against maximum message/entry
 bytes. Filesystem sampling runs on the async read worker across rlog and all
 sync WAL disks. Received bytes are only subtracted from incremental pressure
 after their Ready persistence boundary. These Region budgets do not constitute
 a Store-wide physical disk reservation; concurrent Region IO requires separate
 Store pending-byte credits. Pressure never overrides W SafeMax/dependency GC
-fences, including the RecoveringLeader suffix pin.
+fences, including the RecoveringLeader suffix pin. Common `propose_normal`
+admission also covers internal memory-lock proposals and observer rewrites.
 
 ## Metrics and slow log signals
 rfstore uses metrics to capture performance and health.

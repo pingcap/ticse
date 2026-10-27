@@ -6,12 +6,16 @@ use super::*;
 use crate::store::{PeerFsm, peer_storage::encode_log_only_snap_data};
 
 fn full_with_witness() -> (PeerFsm, RaftContext, tempfile::TempDir) {
+    full_fixture(true)
+}
+
+fn full_fixture(witness: bool) -> (PeerFsm, RaftContext, tempfile::TempDir) {
     set_properties(Some(GroupProperties::default()));
     let (engines, directory) = crate::store::tests::new_test_engines();
     let mut region = initial_region(1, 1, 1);
-    region
-        .mut_peers()
-        .push(tikv_util::store::new_witness_peer(2, 2));
+    let mut second = tikv_util::store::new_peer(2, 2);
+    second.set_is_witness(witness);
+    region.mut_peers().push(second);
     region.mut_peers().push(tikv_util::store::new_peer(3, 3));
     let mut fsm = PeerFsm::create(
         1,
@@ -209,5 +213,116 @@ fn test_witness_checkpoint_rejects_future_metadata_epoch_and_role_changes() {
     assert!(!fsm.peer.try_send_witness_checkpoint(&context.cfg, 2));
     fsm.peer.raft_group.raft.state = raft::StateRole::Follower;
     assert!(!fsm.peer.try_send_witness_checkpoint(&context.cfg, 2));
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_business_entry_limit_cannot_be_bypassed_by_internal_proposal_or_new_term() {
+    let (mut fsm, mut context, _directory) = full_with_witness();
+    // Keep an independent Full quorum so this exercises the entry-count gate
+    // rather than the unrelated current W resource handshake.
+    let committed = fsm.peer.raft_group.raft.raft_log.committed;
+    let full = fsm.peer.raft_group.raft.mut_prs().get_mut(3).unwrap();
+    full.matched = committed;
+    full.recent_active = true;
+    context.cfg.witness_uncommitted_entry_limit = 2;
+    append_entry(&mut fsm, 6, false, false);
+    append_entry(&mut fsm, 7, false, false);
+    // Use the same internal direct proposer as merge's memory-lock path.
+    let mut builder = CustomBuilder::new();
+    builder.set_type(CustomRaftLogType::PessimisticLock);
+    let error = fsm
+        .peer
+        .propose_normal(&mut context, custom_request(builder))
+        .unwrap_err();
+    assert!(matches!(error, Error::WitnessLogPressure));
+    let error = kvproto::errorpb::Error::from(error);
+    assert!(error.has_server_is_busy());
+    assert_eq!(
+        error.get_server_is_busy().get_reason(),
+        "witness retained-log pressure"
+    );
+    assert_eq!(fsm.peer.raft_group.raft.raft_log.last_index(), 7);
+    fsm.peer.raft_group.raft.term += 1;
+    let mut builder = CustomBuilder::new();
+    builder.set_txn_file(&kvenginepb::TxnFileRef::default());
+    assert!(matches!(
+        fsm.peer
+            .propose_normal(&mut context, custom_request(builder)),
+        Err(Error::WitnessLogPressure)
+    ));
+    let mut builder = CustomBuilder::new();
+    builder.set_switch_mem_table(0);
+    assert!(
+        fsm.peer
+            .propose_normal(&mut context, custom_request(builder))
+            .is_ok()
+    );
+    assert_eq!(fsm.peer.raft_group.raft.raft_log.last_index(), 8);
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_pressure_defers_new_topology_but_preserves_protocol_completion() {
+    let (mut fsm, context, _directory) = full_with_witness();
+    // No independent Full quorum or current W space evidence is available.
+    let mut request = RaftCmdRequest::default();
+    for command in [
+        AdminCmdType::Split,
+        AdminCmdType::BatchSplit,
+        AdminCmdType::PrepareMerge,
+    ] {
+        request.mut_admin_request().set_cmd_type(command);
+        assert!(
+            fsm.peer.witness_blocks_business(&context.cfg, &request),
+            "{:?}",
+            command
+        );
+    }
+    for command in [
+        AdminCmdType::CommitMerge,
+        AdminCmdType::RollbackMerge,
+        AdminCmdType::ChangePeerV2,
+    ] {
+        request.mut_admin_request().set_cmd_type(command);
+        assert!(
+            !fsm.peer.witness_blocks_business(&context.cfg, &request),
+            "{:?}",
+            command
+        );
+    }
+    mark_shutdown();
+}
+
+#[test]
+fn test_three_full_proposer_is_independent_of_witness_business_ceiling() {
+    let (mut fsm, mut context, _directory) = full_fixture(false);
+    context.cfg.witness_uncommitted_entry_limit = 1;
+    append_entry(&mut fsm, 6, false, false);
+    append_entry(&mut fsm, 7, false, false);
+    // Reuse one small payload while exercising raft-rs's actual byte counter,
+    // rather than allocating a maximum-size user request for this baseline.
+    let mut accounted = eraftpb::Entry::default();
+    accounted.set_data(vec![1; 256 * 1024].into());
+    for _ in 0..1025 {
+        assert!(
+            fsm.peer
+                .raft_group
+                .raft
+                .maybe_increase_uncommitted_size(std::slice::from_ref(&accounted))
+        );
+    }
+    assert!(
+        fsm.peer.raft_group.raft.uncommitted_size() as u64
+            > super::super::witness_pressure::MAX_UNCOMMITTED_BUSINESS_BYTES
+    );
+    let mut builder = CustomBuilder::new();
+    builder.set_type(CustomRaftLogType::PessimisticLock);
+    assert!(
+        fsm.peer
+            .propose_normal(&mut context, custom_request(builder))
+            .is_ok()
+    );
+    assert_eq!(fsm.peer.raft_group.raft.raft_log.last_index(), 8);
     mark_shutdown();
 }

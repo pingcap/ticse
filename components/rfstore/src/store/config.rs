@@ -568,6 +568,10 @@ pub struct Config {
     /// Business admission ceiling; control proposals remain able to progress.
     #[online_config(skip)]
     pub witness_uncommitted_size_limit: ReadableSize,
+    /// Entry/Ready framing needs an independent bound for tiny proposals.
+    /// Counts the actual uncommitted log suffix across leadership changes.
+    #[online_config(skip)]
+    pub witness_uncommitted_entry_limit: u64,
     /// Region-level recovery headroom. Store-wide physical credits are
     /// separate.
     #[online_config(skip)]
@@ -909,7 +913,11 @@ impl Default for Config {
             witness_log_retention_soft_limit: ReadableSize::mb(64),
             witness_log_retention_hard_limit: ReadableSize::mb(128),
             witness_max_inflight_msgs: 1,
-            witness_uncommitted_size_limit: ReadableSize::mb(256),
+            witness_uncommitted_size_limit: ReadableSize(
+                super::witness_pressure::MAX_UNCOMMITTED_BUSINESS_BYTES,
+            ),
+            witness_uncommitted_entry_limit:
+                super::witness_pressure::MAX_UNCOMMITTED_BUSINESS_ENTRIES,
             witness_control_reserve: ReadableSize::gb(1),
             witness_pressure_sample_interval: ReadableDuration::secs(1),
             raft_log_gc_size_limit: Some(ReadableSize::mb(32)),
@@ -1046,13 +1054,18 @@ impl Config {
         if self.witness_max_inflight_msgs == 0
             || self.witness_max_inflight_msgs > self.raft_max_inflight_msgs
             || self.witness_uncommitted_size_limit.0 < self.raft_entry_max_size.0
+            || self.witness_uncommitted_size_limit.0
+                > super::witness_pressure::MAX_UNCOMMITTED_BUSINESS_BYTES
+            || self.witness_uncommitted_entry_limit == 0
+            || self.witness_uncommitted_entry_limit
+                > super::witness_pressure::MAX_UNCOMMITTED_BUSINESS_ENTRIES
             || self.witness_log_retention_soft_limit.0 == 0
             || self.witness_log_retention_soft_limit.0 >= self.witness_log_retention_hard_limit.0
             || self.witness_control_reserve.0 <= minimum
             || self.witness_pressure_sample_interval.0.is_zero()
         {
             return Err(box_err!(
-                "invalid witness pressure limits: control reserve must exceed uncommitted business bytes, the maximum-sized in-flight Append window and one control entry"
+                "invalid witness pressure limits: business bytes/entries must fit protocol-v2 ceilings and control reserve must exceed the pending business, in-flight Append window and one control entry"
             ));
         }
         Ok(())
