@@ -28,8 +28,10 @@ def module(name, file):
 render = module('witness_render', 'render.py')
 run = module('witness_run', 'run.py')
 pd_source = module('witness_pd_source', 'verify_pd_source.py')
+tidb_source = module('witness_tidb_source', 'verify_tidb_source.py')
 SHA = 'a' * 40
 PD_SHA = 'b' * 40
+TIDB_SHA = 'a5d81bc883742c66a38ab33a99bfd4bff17b36ef'
 IMAGE = 'hub.pingcap.net/example/tikv:' + SHA + '-amd64'
 DIGEST = 'hub.pingcap.net/example/base@sha256:' + 'c' * 64
 
@@ -357,6 +359,107 @@ class PdImageSourceTests(unittest.TestCase):
         self.assertNotIn('ARG HARBOR',dockerfile)
         for line in dockerfile.splitlines():
             if line.startswith('FROM '):self.assertRegex(line,r'@sha256:[0-9a-f]{64}')
+
+
+class TidbImageSourceTests(unittest.TestCase):
+    def pull(self):
+        return {'number':72434,'state':'open','draft':True,
+                'base':{'ref':'release-nextgen-202603','repo':{'full_name':'pingcap/tidb'}},
+                'head':{'sha':TIDB_SHA,'repo':{'full_name':'jiadebin/tidb','private':False}}}
+
+    def test_only_exact_dedicated_push_branch_derives_sha(self):
+        self.assertEqual(tidb_source.resolve_sha('push','refs/heads/codex/witness-tidb-image-'+TIDB_SHA,''),TIDB_SHA)
+        self.assertEqual(tidb_source.resolve_sha('workflow_dispatch','refs/heads/codex/log-peer-foundation',TIDB_SHA),TIDB_SHA)
+        for event,ref,override in [
+            ('push','refs/heads/codex/log-peer-foundation',''),
+            ('push','refs/heads/codex/witness-pd-image-'+TIDB_SHA,''),
+            ('push','refs/heads/codex/witness-tidb-image-'+TIDB_SHA+'-extra',''),
+            ('push','refs/heads/codex/witness-tidb-image-'+TIDB_SHA,SHA),
+            ('pull_request','refs/pull/6381/merge',TIDB_SHA),
+        ]:
+            with self.assertRaises(ValueError):tidb_source.resolve_sha(event,ref,override)
+
+    def test_reviewed_public_head_records_compiled_client_pin(self):
+        api=mock.Mock(return_value=self.pull())
+        value=tidb_source.verify(TIDB_SHA,api)
+        self.assertEqual(value['tidb_sha'],TIDB_SHA)
+        self.assertEqual(value['image'],'hub.pingcap.net/sunxiaoguang/serverless/tidb:tidb-logonly-'+TIDB_SHA+'-amd64')
+        self.assertEqual(value['client_go_sha'],'04e7c80322f31101702b8c431c0a7241a0ae5ff3')
+        self.assertEqual(value['client_go_version'],'v2.0.8-0.20261027055253-04e7c80322f3')
+        api.assert_called_once_with('repos/pingcap/tidb/pulls/72434')
+
+    def test_reviewed_pin_can_remain_a_proven_ancestor(self):
+        pull=self.pull();pull['head']['sha']='d'*40
+        api=mock.Mock(side_effect=[pull,{'status':'ahead','merge_base_commit':{'sha':TIDB_SHA}}])
+        self.assertEqual(tidb_source.verify(TIDB_SHA,api)['pr_head_sha'],'d'*40)
+        self.assertEqual(api.call_args.args[0],'repos/jiadebin/tidb/compare/'+TIDB_SHA+'...'+'d'*40)
+
+    def test_older_draft_or_invalid_sha_rejected_before_api(self):
+        for sha in ['master','HEAD','a'*39,'A'*40,'a'*40+';echo unsafe',SHA,
+                    'cbcf5c5bd0e2ebfe289dd907dc24f9c669c64ac6']:
+            api=mock.Mock()
+            with self.assertRaises(ValueError):tidb_source.verify(sha,api)
+            api.assert_not_called()
+
+    def test_public_draft_identity_and_ancestry_are_required(self):
+        examples=[]
+        for field,value in [('private',True),('full_name','other/tidb')]:
+            pull=self.pull();pull['head']['repo'][field]=value;examples.append(pull)
+        for field,value in [('state','closed'),('draft',False),('number',72435)]:
+            pull=self.pull();pull[field]=value;examples.append(pull)
+        pull=self.pull();pull['base']['ref']='master';examples.append(pull)
+        pull=self.pull();pull['base']['repo']['full_name']='other/tidb';examples.append(pull)
+        pull=self.pull();pull['head']['repo']=None;examples.append(pull)
+        pull=self.pull();pull['head']['sha']='not-a-sha';examples.append(pull)
+        for pull in examples:
+            with self.assertRaises(ValueError):tidb_source.verify(TIDB_SHA,lambda _:pull)
+        for comparison in [{'status':'behind','merge_base_commit':{'sha':TIDB_SHA}},
+                           {'status':'diverged','merge_base_commit':{'sha':'d'*40}},
+                           {'status':'ahead','merge_base_commit':{'sha':'d'*40}},
+                           {'status':'identical','merge_base_commit':{'sha':TIDB_SHA}}]:
+            pull=self.pull();pull['head']['sha']='d'*40
+            api=mock.Mock(side_effect=[pull,comparison])
+            with self.assertRaises(ValueError):tidb_source.verify(TIDB_SHA,api)
+
+    def test_workflow_public_source_pins_actions_and_isolates_credentials(self):
+        workflow=(SOURCE.parents[1]/'.github/workflows/witness-tidb-image.yml').read_text()
+        self.assertIn("- 'codex/witness-tidb-image-*'",workflow)
+        self.assertNotIn('pull_request:',workflow)
+        self.assertNotIn('schedule:',workflow)
+        self.assertIn('repository: jiadebin/tidb',workflow)
+        self.assertIn('verify_tidb_source.py',workflow)
+        self.assertNotIn('verify_pd_source.py',workflow)
+        uses=re.findall(r'uses:\s+(\S+)',workflow)
+        self.assertTrue(uses)
+        self.assertTrue(all(re.fullmatch(r'actions/checkout@[0-9a-f]{40}',item) for item in uses))
+        build=workflow.split('- name: Build the NextGen companion TiDB binary',1)[1].split('- name: Publish',1)[0]
+        self.assertNotIn('HARBOR_TOKEN',build)
+        self.assertNotIn('GH_TOKEN',build)
+        self.assertIn('EXPECTED_CLIENT_VERSION',build)
+        self.assertIn('--password-stdin',workflow)
+        self.assertIn('refusing to overwrite',workflow)
+        self.assertIn('group: witness-tidb-image-publication',workflow)
+        self.assertNotIn('daily',workflow)
+        before_publish=workflow.split('- name: Publish',1)[0]
+        self.assertNotIn('secrets.HARBOR',before_publish)
+
+    def test_dockerfile_uses_pinned_nextgen_cgo_and_checks_real_binary(self):
+        dockerfile=(SOURCE/'Dockerfile.tidb').read_text()
+        self.assertIn('golang:1.25.12-bookworm@sha256:',dockerfile)
+        self.assertIn('ENV GOTOOLCHAIN=local',dockerfile)
+        self.assertIn('command -v gcc',dockerfile)
+        self.assertIn('NEXT_GEN=1 CGO_ENABLED=1 GOFLAGS=-mod=readonly make server',dockerfile)
+        self.assertIn('go version -m bin/tidb-server',dockerfile)
+        self.assertIn('vcs.revision=$EXPECTED_TIDB_SHA',dockerfile)
+        self.assertIn('vcs.modified=false',dockerfile)
+        self.assertIn('github.com/jiadebin/client-go/v2',dockerfile)
+        self.assertIn('RUN /tidb-server -V',dockerfile)
+        self.assertNotIn('ARG GITHUB_TOKEN',dockerfile)
+        self.assertNotIn('ARG HARBOR',dockerfile)
+        for line in dockerfile.splitlines():
+            if line.startswith('FROM '):
+                self.assertTrue(line.startswith('FROM registry-mirror.pingcap.net/'))
+                self.assertRegex(line,r'@sha256:[0-9a-f]{64}')
 
 
 if __name__=='__main__':

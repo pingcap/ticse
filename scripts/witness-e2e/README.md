@@ -59,6 +59,32 @@ SHA only from that branch name and applies the same PR/ancestry checks. Ordinary
 feature-branch pushes do not build images. Neither trigger changes daily tags.
 No image build is triggered merely by adding this code.
 
+The scoped `Witness TiDB companion image` workflow fixes its public source to
+`jiadebin/tidb`, draft [72434](https://github.com/pingcap/tidb/pull/72434), and the
+reviewed release commit `a5d81bc883742c66a38ab33a99bfd4bff17b36ef`. It verifies
+that this exact commit is still the draft head or a proven ancestor of its
+current head. Other ancestors are rejected because they may predate the client
+routing fix. The compiled module replacement must be client-go commit
+`04e7c80322f31101702b8c431c0a7241a0ae5ff3` from
+[release draft 2149](https://github.com/tikv/client-go/pull/2149).
+
+The TiDB builder pins domestic Go 1.25.12 / Debian digests, keeps
+`GOTOOLCHAIN=local`, and explicitly runs `NEXT_GEN=1 CGO_ENABLED=1 make server`
+with a C compiler. The ordinary development Dockerfile does not enable
+NextGen. Build checks verify the binary's source revision, NextGen tags and
+compiled client-go replacement. The image retains public build metadata at
+`/usr/share/witness-e2e/tidb-build-info.txt` and runs `tidb-server -V` in the
+runtime stage to detect missing shared libraries before publication.
+
+After source and offline tests are pushed to the TiKV draft, manually dispatch
+with the exact `tidb_sha`, or push the reviewed harness commit to
+`codex/witness-tidb-image-a5d81bc883742c66a38ab33a99bfd4bff17b36ef` when draft-only
+workflows are not yet registered. It publishes only
+`hub.pingcap.net/sunxiaoguang/serverless/tidb:tidb-logonly-<full-TiDB-SHA>-amd64`
+and applies the same password-stdin, private Docker config, immutable-tag and
+no-daily-update rules as PD. Record the resulting digest before rendering the
+testbed; an earlier unpatched TiDB image is not a fallback acceptance image.
+
 `monitor-images.json` and `dependency-images.json` contain existing domestic
 digests verified by anonymous registry metadata reads. The latter deliberately
 labels its TiDB reference `tidb_baseline_only`: final witness routing acceptance
@@ -283,5 +309,5 @@ The standard-library fixture suite renders real private manifests, checks
 capability/label/PVC/monitor and total-CPU invariants, exercises mocked
 create/adopt/cleanup failures and owner fencing, checks nullable Full data
 readiness through the actual recovery method, verifies exact-SHA PD source
-selection, and checks that CI secrets stay out of build inputs. It creates no
+selection for PD and the reviewed TiDB/client pin, and checks that CI secrets stay out of build inputs. It creates no
 remote resources and does not dispatch a workflow.
