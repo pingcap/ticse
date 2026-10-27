@@ -3541,6 +3541,16 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn propose_change_set(&mut self, change: kvengine::EngineMetaChange, cb: Callback) {
+        let kv = self.ctx.global.engines.kv.clone();
+        if !kv.is_current_engine_meta_change(&change) {
+            warn!(
+                "{} discard stale normal-flush metadata change after shard replacement",
+                self.peer.tag();
+                "change" => ?change,
+            );
+            cb.invoke_with_response(message_error("stale normal-flush shard incarnation"));
+            return;
+        }
         let (mut cs, obligation) = change.into_parts();
         self.peer.attach_region_size(&mut cs);
         let tag = self.peer.tag();
@@ -3550,7 +3560,6 @@ impl<'a> PeerMsgHandler<'a> {
         let custom_req = builder.build();
         req.set_custom_request(custom_req);
         let router = self.ctx.global.router.clone();
-        let kv = self.ctx.global.engines.kv.clone();
         let obligation = Arc::new(Mutex::new(obligation));
         let callback_obligation = obligation.clone();
         let propose_cb = Callback::write(Box::new(move |resp| {
@@ -3560,6 +3569,9 @@ impl<'a> PeerMsgHandler<'a> {
                 if err_msg.contains("raft: proposal dropped") {
                     // Proposal may dropped due to leader transfer in progress.
                     let obligation = callback_obligation.lock().unwrap().take();
+                    if let Some(obligation) = obligation.as_ref() {
+                        obligation.reroute();
+                    }
                     router.send_store_engine_change_set(
                         kvengine::EngineMetaChange::from_parts(cs, obligation),
                         cb,

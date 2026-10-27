@@ -395,6 +395,20 @@ impl kvengine::RecoverHandler for RecoverHandler {
     fn meta_pack_reader(&self) -> Option<&MetaPackReader> {
         self.meta_pack_reader.as_ref()
     }
+
+    fn should_prepare_normal_flush_debt(&self, info: &ShardMeta) -> bool {
+        let (region, _) = self.load_region_meta(info.id, info.ver);
+        topology_needs_normal_flush_debt(&region, self.store_id)
+    }
+}
+
+fn topology_needs_normal_flush_debt(region: &metapb::Region, store_id: u64) -> bool {
+    let local_is_full = region
+        .get_peers()
+        .iter()
+        .find(|peer| peer.get_store_id() == store_id)
+        .is_some_and(|peer| !peer.get_is_witness());
+    local_is_full && region.get_peers().iter().any(|peer| peer.get_is_witness())
 }
 
 fn prepare_txn_file_ref(
@@ -701,4 +715,28 @@ pub fn apply_custom_log_in_recover(
     debug!("{} apply_custom_log_in_recover", shard.tag(); "log_index" => ctx.exec_log_index);
     let _ = applier.exec_custom_log(&mut ctx, TraceContext::default(), &custom, None)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(store_id: u64, is_witness: bool) -> metapb::Peer {
+        let mut peer = metapb::Peer::default();
+        peer.set_store_id(store_id);
+        peer.set_is_witness(is_witness);
+        peer
+    }
+
+    #[test]
+    fn test_normal_flush_debt_summary_is_topology_scoped() {
+        let mut region = metapb::Region::default();
+        region.set_peers(vec![peer(1, false), peer(2, false)].into());
+        assert!(!topology_needs_normal_flush_debt(&region, 1));
+
+        region.mut_peers().push(peer(3, true));
+        assert!(topology_needs_normal_flush_debt(&region, 1));
+        assert!(!topology_needs_normal_flush_debt(&region, 3));
+        assert!(!topology_needs_normal_flush_debt(&region, 99));
+    }
 }

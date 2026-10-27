@@ -4634,7 +4634,7 @@ fn run_witness_gc_tick(fsm: &mut PeerFsm, ctx: &mut RaftContext) {
     PeerMsgHandler::new(fsm, ctx).handle_msgs(&mut vec![Box::new(PeerMsg::Tick)]);
 }
 
-fn set_witness_raft_disk_used_percent(fsm: &mut PeerFsm, used_percent: u64) {
+fn set_witness_raft_disk_usage(fsm: &mut PeerFsm, available: u64, used_percent: u64) {
     let mut pressure = Box::new(super::super::witness_pressure::WitnessPressure::default());
     let (sample_id, received_bytes) = pressure.start_sample(Duration::ZERO).unwrap();
     pressure.complete_sample(
@@ -4642,11 +4642,40 @@ fn set_witness_raft_disk_used_percent(fsm: &mut PeerFsm, used_percent: u64) {
         received_bytes,
         super::super::witness_pressure::WitnessResourceSample {
             usage: None,
-            available: Some(u64::MAX),
+            available: Some(available),
             used_percent: Some(used_percent),
         },
     );
     fsm.peer.witness_pressure = Some(pressure);
+}
+
+fn set_witness_raft_disk_used_percent(fsm: &mut PeerFsm, used_percent: u64) {
+    set_witness_raft_disk_usage(fsm, u64::MAX, used_percent);
+}
+
+#[test]
+fn test_witness_gc_small_disk_uses_absolute_reserve_trigger() {
+    let (mut fsm, mut ctx, _dir) = build_witness_gc_env();
+    let raft_disk_capacity = tikv_util::config::ReadableSize::gb(5).0;
+    let gc_reserve = ctx.cfg.witness_control_reserve.0.saturating_mul(2);
+    assert!(gc_reserve < raft_disk_capacity);
+    let used_percent = (raft_disk_capacity - gc_reserve) * 100 / raft_disk_capacity;
+    assert!(used_percent < ctx.cfg.witness_raft_disk_gc_high_watermark);
+
+    // Just above the absolute reserve and below the percentage watermark, the
+    // optional checkpointed prefix remains available for faster recovery.
+    set_witness_raft_disk_usage(&mut fsm, gc_reserve + 1, used_percent);
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
+
+    // At the reserve boundary, reclaim the safe prefix even though this 5 GiB
+    // device is still well below the percentage watermark. Otherwise business
+    // admission can stop before GC ever becomes eligible.
+    set_witness_raft_disk_usage(&mut fsm, gc_reserve, used_percent);
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    assert_eq!(fsm.peer.get_store().truncated_index(), 10);
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
 }
 
 #[test]

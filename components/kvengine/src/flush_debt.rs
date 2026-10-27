@@ -19,8 +19,11 @@ use crate::{
 // each, before their payload). Its repeated-message wrapper needs at most 6.
 const L0_CREATE_WRAPPER_BYTES: u64 = 35;
 // ChangeSet shard/id/sequence (3*11), its Flush wrapper (6), Flush version
-// and max_ts (2*11), and Properties wrapper (6) need at most 67 bytes.
-const FLUSH_WRAPPER_BYTES: u64 = 128;
+// and max_ts (2*11), and Properties wrapper (6) need at most 67 bytes. RFStore
+// also appends its fixed-width recovery-size property after KVEngine builds the
+// quote. Keep one conservative envelope for that property's key/value and
+// protobuf framing rather than coupling this crate to RFStore's private key.
+const FLUSH_WRAPPER_BYTES: u64 = 256;
 
 /// An upper bound for one normal-flush metadata command. It is neither the SST
 /// data size nor an owner IO reservation; WAL copies and complete ShardMeta

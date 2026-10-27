@@ -201,11 +201,18 @@ impl WitnessPressure {
 
     /// Disk pressure is only a liveness trigger. The caller still caps the
     /// actual truncation at the persisted ShardMeta/control SafeMax and keeps
-    /// leader, parent, merge and snapshot gates intact.
+    /// leader, parent, merge and snapshot gates intact. The absolute reserve
+    /// trigger matters for small Raft devices: business admission starts
+    /// applying pressure before a percentage-only high watermark is reached.
     pub fn should_gc_checkpointed_prefix(&self, cfg: &Config) -> bool {
-        self.current_sample(cfg)
-            .and_then(|sample| sample.used_percent)
-            .is_some_and(|used| used >= cfg.witness_raft_disk_gc_high_watermark)
+        self.current_sample(cfg).is_some_and(|sample| {
+            sample
+                .used_percent
+                .is_some_and(|used| used >= cfg.witness_raft_disk_gc_high_watermark)
+                || sample.available.is_some_and(|available| {
+                    available <= cfg.witness_control_reserve.0.saturating_mul(2)
+                })
+        })
     }
 
     pub fn response(

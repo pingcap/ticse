@@ -427,13 +427,27 @@ W never loads or scans txn files for this quote. This component excludes
 initial-flush file inventory, pending generations, and full checkpoint/IO copies.
 
 Every normal immutable generation is also registered in a store-wide semantic
-obligation ledger before its `ShardData` is published. A move-only authority
-follows the DFS result through Raft proposal retries; the ledger entry is
-retired only after apply has published `ShardData` without that memtable.
-Process-local shard incarnations fence callbacks from snapshot/split/merge/
-restore replacements. Startup rebuilds txn-file summaries and the entire ledger
-from recovered immutable memtables before the flush worker starts. Quote or
+obligation ledger before its `ShardData` is published. The still-published
+writable memtable first gets a uniquely owned Unknown transition marker; only
+that marker may publish the final quote after seal and final properties. Same-
+incarnation runtime reconciliation is monotonic and cannot add a missing entry,
+so a stale `ShardData` snapshot cannot erase a concurrent transition or revive
+an applied generation. Quiescent startup recovery has a separate authoritative
+mode that may add parent-attached generations before the engine is published.
+Conflicting quotes and abandoned
+transitions become terminal Unknown instead of being upgraded by a later stale
+observation. A move-only authority follows the DFS result through Raft proposal
+retries; the ledger entry is retired only after apply has published `ShardData`
+without that memtable. Process-local shard incarnations fence callbacks from
+snapshot/split/merge/restore replacements.
+
+Startup rebuilds the entire ledger before the flush worker starts. Only a Full
+peer whose recovered Region contains a witness prepares missing txn-file
+summaries; ordinary Full Regions remain cache-only and W never scans data.
+Legacy encryption mode is established before any such preparation. Quote or
 rebuild failure is represented as Unknown and never fails ordinary KV apply.
+Triggering a flush only claims an existing sealed/recovered generation; it must
+not recreate ledger state from a potentially stale `ShardData` snapshot.
 
 ### 7.3 Flush Scheduling
 
@@ -443,6 +457,15 @@ rebuild failure is represented as Unknown and never fails ordinary KV apply.
 - CMEK/keyspace-aware flush tasks are enqueued before resolving a pending
   encryption key. If the key is unavailable, the flush worker delays retry
   instead of failing before the task reaches the retry queue.
+- Clearing a shard takes and rearms obligations still owned by queued tasks.
+  Reactivation and proposal rejection use one ordered worker message that
+  clears first, observes the latest active state, and then triggers the current
+  shard. Queued tasks and results carry the process-local shard incarnation;
+  inactive, replaced, or wrong-version work is discarded and its local token
+  rearmed. Already-routed obligations are no longer in the task queue and are
+  not cancelled; their `EngineMetaChange` keeps the same incarnation identity,
+  and RFStore validates it against the currently installed shard immediately
+  before proposal.
 
 Why:
 

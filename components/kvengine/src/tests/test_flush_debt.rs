@@ -80,6 +80,7 @@ fn test_normal_flush_debt_covers_real_split_outputs_for_both_memtable_backends()
             assert_eq!(debt, expected);
             let task = FlushTask {
                 id_ver: IdVer::new(1, 1),
+                shard_incarnation: 1,
                 range: ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
                 normal: Some(memtable),
                 initial: None,
@@ -195,6 +196,30 @@ fn test_normal_flush_debt_empty_control_and_invalid_properties_are_explicit() {
 
 #[test]
 fn test_normal_flush_debt_checks_wrappers_large_keys_and_arithmetic_overflow() {
+    // Keep this case tight: RFStore appends one fixed-width recovery property
+    // after KVEngine quotes an otherwise empty flush. Its encoded size exceeds
+    // the old 128-byte wrapper allowance and must fit the current envelope.
+    let empty_debt = NormalFlushDebt::from_row_bounds(0, 0, 0).unwrap();
+    let mut late_property_change = kvenginepb::ChangeSet::default();
+    late_property_change.set_shard_id(u64::MAX);
+    late_property_change.set_shard_ver(u64::MAX);
+    late_property_change.set_sequence(u64::MAX);
+    late_property_change.mut_flush().set_version(u64::MAX);
+    late_property_change.mut_flush().set_max_ts(u64::MAX);
+    late_property_change
+        .mut_flush()
+        .mut_properties()
+        .mut_keys()
+        .push("late-rfstore-property-".repeat(3));
+    late_property_change
+        .mut_flush()
+        .mut_properties()
+        .mut_values()
+        .push(vec![0xff; 64]);
+    let encoded_late_property = late_property_change.write_to_bytes().unwrap().len() as u64;
+    assert!(encoded_late_property > 128);
+    assert!(encoded_late_property <= empty_debt.change_set_bytes);
+
     let mut file = kvenginepb::L0Create::default();
     file.set_id(u64::MAX);
     file.set_size(u32::MAX);

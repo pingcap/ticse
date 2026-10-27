@@ -43,6 +43,7 @@ const ENCRYPTION_KEY_UNAVAILABLE_FLUSH_RETRY_INTERVAL: Duration = Duration::from
 #[derive(Clone)]
 pub(crate) struct FlushTask {
     pub(crate) id_ver: IdVer,
+    pub(crate) shard_incarnation: u64,
     pub(crate) range: ShardRange,
     pub(crate) normal: Option<memtable::CfTable>,
     pub(crate) initial: Option<InitialFlush>,
@@ -60,6 +61,7 @@ impl FlushTask {
     ) -> Self {
         Self {
             id_ver: IdVer::new(shard.id, shard.ver),
+            shard_incarnation: shard.normal_flush_incarnation(),
             range: shard.range.clone(),
             normal,
             initial,
@@ -105,6 +107,12 @@ impl FlushTask {
         self.normal_flush_obligation
             .as_ref()
             .and_then(|obligation| obligation.lock().unwrap().take())
+    }
+
+    fn rearm_normal_flush_obligation(&self) {
+        if let Some(obligation) = self.take_normal_flush_obligation() {
+            obligation.retry();
+        }
     }
 
     pub(crate) fn table_double_overbound(
@@ -644,6 +652,12 @@ pub(crate) enum FlushMsg {
     /// This simplifies the logic, avoid race condition.
     Clear(u64),
 
+    /// Discards previous tasks, rearms their pre-proposal obligations, and
+    /// triggers the currently installed shard from the flush-worker thread.
+    /// Keeping reset and retrigger in one ordered message prevents callers
+    /// from trying to claim an obligation that an in-flight task still owns.
+    ClearAndMaybeFlush(u64),
+
     /// Stop background flush thread.
     Stop,
 }
@@ -657,12 +671,26 @@ pub(crate) struct FlushWorker {
     pool: tokio::runtime::Runtime,
 }
 
+fn is_current_flush_work(shard: &Shard, id_ver: IdVer, shard_incarnation: u64) -> bool {
+    shard.is_active()
+        && shard.id_ver() == id_ver
+        && shard.normal_flush_incarnation() == shard_incarnation
+}
+
 impl FlushWorker {
     fn run(&mut self) {
         while let Ok(msg) = self.receiver.recv() {
             match msg {
                 FlushMsg::Tasks(tasks) => {
                     for task in tasks {
+                        let task_is_current =
+                            self.engine.get_shard(task.id_ver.id).is_some_and(|shard| {
+                                is_current_flush_work(&shard, task.id_ver, task.shard_incarnation)
+                            });
+                        if !task_is_current {
+                            task.rearm_normal_flush_obligation();
+                            continue;
+                        }
                         let task_manager = self.get_shard_task_manager(task.id_ver.id);
                         if task_manager.enqueue_task(&task) {
                             let term = task_manager.term;
@@ -671,6 +699,15 @@ impl FlushWorker {
                     }
                 }
                 FlushMsg::Result(res) => {
+                    let result_is_current =
+                        self.engine.get_shard(res.id_ver.id).is_some_and(|shard| {
+                            is_current_flush_work(&shard, res.id_ver, res.shard_incarnation)
+                        });
+                    if !result_is_current {
+                        fail_point!("kvengine_flush_discard_stale_result");
+                        self.reset_shard(res.id_ver.id);
+                        continue;
+                    }
                     let tag = ShardTag::new(self.engine.get_engine_id(), res.id_ver);
                     let task_manager = self.get_shard_task_manager(res.id_ver.id);
                     match task_manager.handle_flush_result(tag, res) {
@@ -692,7 +729,10 @@ impl FlushWorker {
                     }
                 }
                 FlushMsg::Clear(shard_id) => {
-                    self.shards.remove(&shard_id);
+                    self.clear_shard(shard_id);
+                }
+                FlushMsg::ClearAndMaybeFlush(shard_id) => {
+                    self.reset_shard(shard_id);
                 }
                 FlushMsg::Stop => {
                     info!(
@@ -711,11 +751,31 @@ impl FlushWorker {
             .or_insert_with(|| ShardTaskManager::new())
     }
 
+    fn clear_shard(&mut self, shard_id: u64) {
+        if let Some(task_manager) = self.shards.remove(&shard_id) {
+            task_manager.rearm_pending_obligations();
+        }
+    }
+
+    fn reset_shard(&mut self, shard_id: u64) {
+        self.clear_shard(shard_id);
+        if let Some(shard) = self.engine.get_shard(shard_id) {
+            if let Err(err) = self.engine.trigger_flush(&shard) {
+                warn!(
+                    "{} trigger flush after clear failed: {:?}",
+                    shard.tag(),
+                    err
+                );
+            }
+        }
+    }
+
     fn spawn_flush_task(&mut self, mut task: FlushTask, term: u64) {
         let engine = self.engine.clone();
         self.pool.spawn(tikv_util::init_task_local(async move {
             let snap_version = task.snap_version();
             let id_ver = task.id_ver;
+            let shard_incarnation = task.shard_incarnation;
             tikv_util::set_current_region(id_ver.id);
             let res = match task.resolve_encryption_key() {
                 Ok(()) if task.normal.is_some() => engine.flush_normal(task).await,
@@ -730,6 +790,7 @@ impl FlushWorker {
             };
             engine.send_flush_msg(FlushMsg::Result(FlushResult {
                 id_ver,
+                shard_incarnation,
                 snap_version,
                 term,
                 res,
@@ -793,12 +854,24 @@ impl ShardTaskManager {
         }
     }
 
+    /// Rearms only obligations still owned by queued flush tasks. A task that
+    /// has already notified the metadata listener has moved its obligation
+    /// into `EngineMetaChange` and is deliberately absent from this queue.
+    /// Every task clone shares one slot, so taking it here also disarms an
+    /// in-flight DFS task whose obsolete result may arrive later.
+    fn rearm_pending_obligations(&self) {
+        for task in &self.task_queue {
+            task.rearm_normal_flush_obligation();
+        }
+    }
+
     fn handle_flush_result(
         &mut self,
         tag: ShardTag,
         res: FlushResult,
     ) -> Either<Option<EngineMetaChange>, FlushTask> {
         if self.term != res.term {
+            fail_point!("kvengine_flush_discard_stale_result");
             info!("{} discard old term flush result {:?}", tag, res.res);
             return Either::Left(None);
         }
@@ -895,6 +968,7 @@ pub(crate) fn clear_finished_txn_files(
 
 pub(crate) struct FlushResult {
     id_ver: IdVer,
+    shard_incarnation: u64,
     snap_version: SnapVersion,
     term: u64,
     res: Result<kvenginepb::ChangeSet>,
@@ -902,11 +976,12 @@ pub(crate) struct FlushResult {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use cloud_encryption::EncryptionKeyManager;
 
     use super::*;
+    use crate::{flush_debt::NormalFlushDebt, flush_obligation::NormalFlushObligationLedger};
 
     fn pending_encryption_state() -> EncryptionState {
         EncryptionState::Pending {
@@ -923,6 +998,7 @@ mod tests {
         mem_table.set_snap_version(SnapVersion::from(1));
         let task = FlushTask {
             id_ver: IdVer::new(10, 1),
+            shard_incarnation: 1,
             range: ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
             normal: Some(mem_table),
             initial: None,
@@ -945,6 +1021,7 @@ mod tests {
         mem_table.set_snap_version(SnapVersion::from(1));
         let task = FlushTask {
             id_ver: IdVer::new(10, 1),
+            shard_incarnation: 1,
             range: ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
             normal: Some(mem_table),
             initial: None,
@@ -956,6 +1033,7 @@ mod tests {
 
         let res = FlushResult {
             id_ver: task.id_ver,
+            shard_incarnation: task.shard_incarnation,
             snap_version: task.snap_version(),
             term: task_manager.term,
             res: Ok(kvenginepb::ChangeSet::default()),
@@ -965,5 +1043,111 @@ mod tests {
         // An idle manager must not keep the capacity of its drained queues.
         assert_eq!(task_manager.task_queue.capacity(), 0);
         assert_eq!(task_manager.finished.capacity(), 0);
+    }
+
+    #[test]
+    fn test_flush_retry_clones_share_one_obligation() {
+        let ledger = NormalFlushObligationLedger::new();
+        let snap_version = SnapVersion::from(1);
+        ledger.replace_shard(
+            10,
+            1,
+            77,
+            false,
+            [(
+                snap_version,
+                Some(NormalFlushDebt {
+                    change_set_bytes: 100,
+                    l0_files: 1,
+                    properties_bytes: 0,
+                }),
+            )],
+        );
+        let obligation = ledger.claim(10, 1, 77, snap_version).unwrap();
+        let shared_obligation = Arc::new(Mutex::new(Some(obligation)));
+        let mem_table = CfTable::new();
+        mem_table.set_snap_version(snap_version);
+        let task = FlushTask {
+            id_ver: IdVer::new(10, 1),
+            shard_incarnation: 77,
+            range: ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+            normal: Some(mem_table),
+            initial: None,
+            encryption_state: EncryptionState::Disabled,
+            normal_flush_obligation: Some(shared_obligation.clone()),
+        };
+        let mut task_manager = ShardTaskManager::new();
+        assert!(task_manager.enqueue_task(&task));
+
+        let result = FlushResult {
+            id_ver: task.id_ver,
+            shard_incarnation: task.shard_incarnation,
+            snap_version,
+            term: task_manager.term,
+            res: Err(Error::ErrOpen("injected retry".to_owned())),
+        };
+        let retry = match task_manager.handle_flush_result(ShardTag::new(1, task.id_ver), result) {
+            Either::Right(retry) => retry,
+            Either::Left(_) => panic!("failed flush should return a retry task"),
+        };
+        assert!(Arc::ptr_eq(
+            retry.normal_flush_obligation.as_ref().unwrap(),
+            &shared_obligation,
+        ));
+
+        let obligation = retry.take_normal_flush_obligation().unwrap();
+        assert!(task.take_normal_flush_obligation().is_none());
+        assert!(
+            task_manager.task_queue[0]
+                .take_normal_flush_obligation()
+                .is_none()
+        );
+        obligation.retry();
+        assert!(ledger.claim(10, 1, 77, snap_version).is_some());
+    }
+
+    #[test]
+    fn test_clear_rearms_task_owned_obligation() {
+        let ledger = NormalFlushObligationLedger::new();
+        let snap_version = SnapVersion::from(2);
+        ledger.replace_shard(
+            10,
+            1,
+            77,
+            false,
+            [(
+                snap_version,
+                Some(NormalFlushDebt {
+                    change_set_bytes: 100,
+                    l0_files: 1,
+                    properties_bytes: 0,
+                }),
+            )],
+        );
+        let obligation = ledger.claim(10, 1, 77, snap_version).unwrap();
+        let shared_obligation = Arc::new(Mutex::new(Some(obligation)));
+        let mem_table = CfTable::new();
+        mem_table.set_snap_version(snap_version);
+        let task = FlushTask {
+            id_ver: IdVer::new(10, 1),
+            shard_incarnation: 77,
+            range: ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+            normal: Some(mem_table),
+            initial: None,
+            encryption_state: EncryptionState::Disabled,
+            normal_flush_obligation: Some(shared_obligation),
+        };
+        let mut task_manager = ShardTaskManager::new();
+        assert!(task_manager.enqueue_task(&task));
+
+        task_manager.rearm_pending_obligations();
+
+        assert!(task.take_normal_flush_obligation().is_none());
+        assert!(
+            task_manager.task_queue[0]
+                .take_normal_flush_obligation()
+                .is_none()
+        );
+        assert!(ledger.claim(10, 1, 77, snap_version).is_some());
     }
 }

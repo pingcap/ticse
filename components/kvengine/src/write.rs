@@ -185,6 +185,10 @@ impl Engine {
         if !force && mem_table.size() == 0 {
             return;
         }
+        // Register an Unknown generation before mutating the still-published
+        // writable memtable. Concurrent trigger/reconcile paths then fail
+        // closed until this exact transition token publishes the final quote.
+        let transition = self.begin_normal_flush_transition(shard, snap_version);
         mem_table.set_snap_version(snap_version);
         if force {
             mem_table.set_force_switch();
@@ -200,7 +204,13 @@ impl Engine {
         // published through ShardData.
         let props = shard.properties.to_pb(shard.id);
         mem_table.set_properties(props);
-        self.register_normal_flush_obligation(shard, mem_table);
+        if let Some(transition) = transition {
+            transition.finish(self.normal_flush_debt(shard, mem_table, false));
+        } else {
+            // An existing generation already provides a conservative entry,
+            // or this is stale work for a replaced shard incarnation.
+            self.register_normal_flush_obligation(shard, mem_table);
+        }
 
         #[cfg(feature = "debug-trace-mem-table")]
         if !self.opts.for_restore {

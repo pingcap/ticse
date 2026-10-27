@@ -401,6 +401,14 @@ pub trait RecoverHandler: Clone + Send {
     fn meta_pack_reader(&self) -> Option<&MetaPackReader> {
         None
     }
+
+    /// Whether startup should scan txn-file contents to rebuild exact
+    /// normal-flush debt for this shard. Implementations should enable this
+    /// only when the shard's current replication topology needs LogOnly
+    /// admission; all other shards remain cache-only.
+    fn should_prepare_normal_flush_debt(&self, _info: &ShardMeta) -> bool {
+        false
+    }
 }
 
 pub trait MetaIterator {

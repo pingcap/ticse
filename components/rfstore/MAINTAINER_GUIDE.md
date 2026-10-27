@@ -481,10 +481,13 @@ at most `SafeMax = min(ShardMeta.data_sequence, control applied_index)` after th
 metadata Ready has persisted. The checkpoint proves that a Full already created
 the shared DFS files and committed their ChangeSet; it does not wait for a
 lagging Full to apply. W cannot use the Full-peer empty-memtable shortcut to
-advance `data_sequence`. Below the configured Raft-device high watermark W
-retains the checkpointed prefix as optional fast catch-up history. At or above
-the watermark it truncates to SafeMax; disk pressure authorizes timing, never a
-larger boundary. Pressure feedback charges only the suffix newer than the
+advance `data_sequence`. While both percentage and absolute-space guards are
+healthy, W retains the checkpointed prefix as optional fast catch-up history.
+It truncates to SafeMax at the configured used-space high watermark or when
+free space reaches twice the control reserve; the absolute guard prevents a
+small Raft device from entering business backpressure before percentage-based
+GC becomes eligible. Disk pressure authorizes timing, never a larger boundary.
+Pressure feedback charges only the suffix newer than the
 sampled SafeMax, so optional history does not repeatedly force another flush.
 Filesystem sampling remains asynchronous and unknown/stale samples do not
 authorize GC. GC persists ShardMeta, Region state, control cursor and truncated
@@ -706,7 +709,10 @@ Normal-flush obligation ownership follows proposal routing and leader-transfer
 retries. It records the exact locally accepted Raft index rather than relying on
 the conditional proposed callback. A confirmed rejection rearms the generation;
 an accepted entry stays claimed until KVEngine apply removes its immutable
-memtable. The obligation itself is never encoded in the Raft log.
+memtable. RFStore rejects a routed envelope if its process-local shard
+incarnation no longer matches KVEngine, including same-id/version snapshot
+replacement. The obligation and incarnation are local-only and are never
+encoded in the Raft log.
 
 Preprocess for change sets.
 - Preprocess validates shard version against `ShardMeta`.
@@ -1538,8 +1544,9 @@ Log GC.
 - `raft_log_gc_tick_interval` schedules log GC.
 - `raft_log_gc_size_limit` and `raft_log_gc_no_kv_count` gate GC triggers.
 - `witness_raft_disk_gc_high_watermark` defaults to 90 percent. A fresh async
-  Raft-device sample at or above it lets a follower W reclaim only its
-  checkpointed prefix; values must be in `[1, 99]` and require restart.
+  Raft-device sample at or above it, or with free bytes no greater than twice
+  `witness_control_reserve`, lets a follower W reclaim only its checkpointed
+  prefix. Watermark values must be in `[1, 99]` and require restart.
 
 GC and file cleanup.
 - `local_file_gc_timeout` and `local_file_gc_tick_interval` control file GC.

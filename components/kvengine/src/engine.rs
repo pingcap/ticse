@@ -46,7 +46,7 @@ use crate::{
     context::{IaCtx, PrepareType},
     disk_sync_progress::LocalDiskSyncProgressRegistration,
     flush_debt::NormalFlushDebt,
-    flush_obligation::NormalFlushObligationLedger,
+    flush_obligation::{NormalFlushObligationLedger, NormalFlushTransition},
     ia::manager::IaManager,
     limiter::{DfsCacheMemoryRejection, DfsLoadLimiter, StoreLimiter},
     meta::{LegacyIngestLevelSnapshot, ShardMeta},
@@ -247,11 +247,14 @@ impl Engine {
             meta_change_listener,
         };
 
+        // Txn-file summary preparation may need to resolve legacy encrypted
+        // chunks, so establish the key-manager mode before shard recovery can
+        // request any normal-flush debt summaries.
+        en.encryption_key_manager
+            .try_set_legacy_mode_from_global_master_key(&en.master_key);
         info!("engine load {} shards", metas.len());
         tikv_util::init_task_local_sync(|| en.load_shards(metas, recoverer, None))?;
         en.rebuild_normal_flush_obligations();
-        en.encryption_key_manager
-            .try_set_legacy_mode_from_global_master_key(&en.master_key);
         if set_loaded {
             en.set_loaded();
         }
@@ -362,6 +365,11 @@ impl Engine {
                     shard.add_parent_data(parent)
                 }
                 recoverer.recover(&engine, &shard, &meta, false).unwrap();
+                engine.reconcile_normal_flush_obligations(
+                    &shard,
+                    recoverer.should_prepare_normal_flush_debt(&meta),
+                    true,
+                );
                 token_tx.send(true).unwrap();
             });
         }
@@ -560,7 +568,7 @@ impl EngineCore {
         self.engine_id.load(Ordering::Acquire)
     }
 
-    fn normal_flush_debt(
+    pub(crate) fn normal_flush_debt(
         &self,
         shard: &Shard,
         mem_table: &CfTable,
@@ -603,6 +611,7 @@ impl EngineCore {
         &self,
         shard: &Shard,
         prepare_txn_summaries: bool,
+        from_recovery: bool,
     ) {
         let data = shard.get_data();
         let generations = data
@@ -616,19 +625,46 @@ impl EngineCore {
                 )
             })
             .collect::<Vec<_>>();
-        self.normal_flush_obligations.replace_shard(
-            shard.id,
-            shard.ver,
-            shard.normal_flush_incarnation(),
-            !shard.get_initial_flushed(),
-            generations,
-        );
+        if from_recovery {
+            self.normal_flush_obligations.replace_shard_from_recovery(
+                shard.id,
+                shard.ver,
+                shard.normal_flush_incarnation(),
+                !shard.get_initial_flushed(),
+                generations,
+            );
+        } else {
+            self.normal_flush_obligations.replace_shard(
+                shard.id,
+                shard.ver,
+                shard.normal_flush_incarnation(),
+                !shard.get_initial_flushed(),
+                generations,
+            );
+        }
     }
 
     fn rebuild_normal_flush_obligations(&self) {
         for shard in self.shards() {
-            self.reconcile_normal_flush_obligations(&shard, true);
+            // Topology-aware recovery prepared summaries only for Full peers
+            // in a LogOnly group. This final pass must remain cache-only so a
+            // store with no witness does not scan every txn file at startup.
+            self.reconcile_normal_flush_obligations(&shard, false, true);
         }
+    }
+
+    pub(crate) fn begin_normal_flush_transition(
+        &self,
+        shard: &Shard,
+        snap_version: SnapVersion,
+    ) -> Option<NormalFlushTransition> {
+        self.normal_flush_obligations.begin_transition(
+            shard.id,
+            shard.ver,
+            shard.normal_flush_incarnation(),
+            snap_version,
+            !shard.get_initial_flushed(),
+        )
     }
 
     pub(crate) fn register_normal_flush_obligation(&self, shard: &Shard, mem_table: &CfTable) {
@@ -667,6 +703,18 @@ impl EngineCore {
     #[cfg(any(test, feature = "testexport"))]
     pub fn normal_flush_obligation_snapshot(&self) -> NormalFlushObligationSnapshot {
         self.normal_flush_obligations.snapshot()
+    }
+
+    /// Rejects a local normal-flush envelope after its process-local shard was
+    /// replaced, even when the replicated shard id/version stayed unchanged.
+    /// Non-flush metadata changes do not carry this local identity.
+    pub fn is_current_engine_meta_change(&self, change: &EngineMetaChange) -> bool {
+        let Some((shard_id, shard_ver, incarnation)) = change.normal_flush_shard_identity() else {
+            return true;
+        };
+        self.get_shard(shard_id).is_some_and(|shard| {
+            shard.ver == shard_ver && shard.normal_flush_incarnation() == incarnation
+        })
     }
 
     pub fn local_disk_sync_progress_targets(&self) -> Vec<(PathBuf, Arc<AtomicU64>)> {
@@ -877,8 +925,15 @@ impl EngineCore {
             }
         }, shard.clone());
         drop(shards);
-        if let Some(installed) = self.get_shard(shard.id) {
-            self.reconcile_normal_flush_obligations(&installed, false);
+        if let Some(installed) = self
+            .get_shard(shard.id)
+            .filter(|installed| Arc::ptr_eq(installed, &shard))
+        {
+            self.reconcile_normal_flush_obligations(&installed, false, false);
+            // A same-id/version ingest can replace the process-local shard
+            // incarnation. Reset queued/in-flight flush ownership before the
+            // current shard is allowed to generate metadata changes.
+            self.send_flush_msg(FlushMsg::ClearAndMaybeFlush(shard.id));
         }
         self.refresh_shard_states(&shard);
         Ok(())
@@ -1015,7 +1070,10 @@ impl EngineCore {
         let shards = self.shards.pin();
         let old_shard = shards.insert(shard_id, shard.clone()).cloned();
         drop(shards);
-        self.reconcile_normal_flush_obligations(&shard, false);
+        self.reconcile_normal_flush_obligations(&shard, false, false);
+        if old_shard.is_some() {
+            self.send_flush_msg(FlushMsg::ClearAndMaybeFlush(shard_id));
+        }
         if let Some(old_shard) = &old_shard {
             if old_shard.keyspace_id != keyspace_id {
                 if let Some(shards) = self.keyspace_shard_ids(old_shard.keyspace_id) {
@@ -1088,7 +1146,6 @@ impl EngineCore {
         while let Some(mem_tbl) = mem_tbls.pop() {
             // writable mem-table's version is 0.
             if mem_tbl.get_snap_version().is_not_zero() {
-                self.register_normal_flush_obligation(shard, &mem_tbl);
                 if let Some(obligation) =
                     self.claim_normal_flush_obligation(shard, mem_tbl.get_snap_version())
                 {
@@ -1525,11 +1582,8 @@ impl EngineCore {
     pub fn meta_committed(&self, cs: &kvenginepb::ChangeSet, rejected: bool) -> Option<()> {
         if cs.has_flush() || cs.has_initial_flush() {
             if rejected {
-                self.send_flush_msg(FlushMsg::Clear(cs.shard_id));
-                let shard = self.get_shard(cs.shard_id)?;
-                if let Err(err) = self.trigger_flush(&shard) {
-                    warn!("{} trigger_flush error: {:?}", shard.tag(), err);
-                }
+                self.send_flush_msg(FlushMsg::ClearAndMaybeFlush(cs.shard_id));
+                self.get_shard(cs.shard_id)?;
             } else {
                 let snap_version = change_set_snap_version(cs);
                 let id_ver = IdVer::new(cs.shard_id, cs.shard_ver);
@@ -1565,15 +1619,15 @@ impl EngineCore {
             // Shard will become active from a previous active state, without an inactive
             // state in between. So always clear the flags.
             store_bool(&shard.compacting, false);
-            self.send_flush_msg(FlushMsg::Clear(shard_id));
             self.send_compact_msg(CompactMsg::Clear(IdVer::new(shard.id, shard.ver)));
 
             if active {
                 self.refresh_shard_states(&shard);
-                if let Err(err) = self.trigger_flush(&shard) {
-                    warn!("{} trigger_flush error: {:?}", shard.tag(), err);
-                }
             }
+            // Both activation and deactivation use one ordered reset. The
+            // worker observes the latest active bit after clearing old tasks,
+            // so overlapping role changes cannot strand a rearmed generation.
+            self.send_flush_msg(FlushMsg::ClearAndMaybeFlush(shard_id));
         }
     }
 

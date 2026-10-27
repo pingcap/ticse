@@ -20,6 +20,7 @@ use crate::{flush_debt::NormalFlushDebt, table::SnapVersion};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ObligationPhase {
+    Transitioning(u64),
     Sealed,
     ChangeSetReady,
     Proposed(u64),
@@ -29,6 +30,7 @@ enum ObligationPhase {
 #[derive(Debug)]
 struct GenerationObligation {
     debt: Option<NormalFlushDebt>,
+    debt_terminal_unknown: bool,
     claim_id: Option<u64>,
     phase: ObligationPhase,
 }
@@ -56,6 +58,7 @@ struct ObligationKey {
 /// published. Runtime incarnation IDs fence callbacks from replaced shards.
 pub(crate) struct NormalFlushObligationLedger {
     shards: Mutex<HashMap<u64, ShardObligations>>,
+    next_transition_id: AtomicU64,
     next_claim_id: AtomicU64,
 }
 
@@ -63,6 +66,7 @@ impl NormalFlushObligationLedger {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             shards: Mutex::new(HashMap::new()),
+            next_transition_id: AtomicU64::new(1),
             next_claim_id: AtomicU64::new(1),
         })
     }
@@ -78,13 +82,54 @@ impl NormalFlushObligationLedger {
         initial_flush_incomplete: bool,
         generations: impl IntoIterator<Item = (SnapVersion, Option<NormalFlushDebt>)>,
     ) {
-        let mut generations: HashMap<SnapVersion, GenerationObligation> = generations
+        self.reconcile_shard(
+            shard_id,
+            shard_ver,
+            incarnation,
+            initial_flush_incomplete,
+            false,
+            generations,
+        );
+    }
+
+    /// Reconciles a quiescent recovery snapshot. Unlike runtime reconciliation,
+    /// this may add a generation attached by parent recovery after the shard's
+    /// first installation; no live apply can concurrently consume it.
+    pub(crate) fn replace_shard_from_recovery(
+        &self,
+        shard_id: u64,
+        shard_ver: u64,
+        incarnation: u64,
+        initial_flush_incomplete: bool,
+        generations: impl IntoIterator<Item = (SnapVersion, Option<NormalFlushDebt>)>,
+    ) {
+        self.reconcile_shard(
+            shard_id,
+            shard_ver,
+            incarnation,
+            initial_flush_incomplete,
+            true,
+            generations,
+        );
+    }
+
+    fn reconcile_shard(
+        &self,
+        shard_id: u64,
+        shard_ver: u64,
+        incarnation: u64,
+        initial_flush_incomplete: bool,
+        allow_missing_generations: bool,
+        generations: impl IntoIterator<Item = (SnapVersion, Option<NormalFlushDebt>)>,
+    ) {
+        let generations: HashMap<SnapVersion, GenerationObligation> = generations
             .into_iter()
             .map(|(snap_version, debt)| {
                 (
                     snap_version,
                     GenerationObligation {
                         debt,
+                        debt_terminal_unknown: false,
                         claim_id: None,
                         phase: ObligationPhase::Sealed,
                     },
@@ -94,21 +139,37 @@ impl NormalFlushObligationLedger {
         let mut shards = self.shards.lock().unwrap();
         if let Some(shard) = shards.get_mut(&shard_id) {
             if shard.shard_ver == shard_ver && shard.incarnation == incarnation {
-                let mut old_generations = std::mem::take(&mut shard.generations);
-                for (snap_version, generation) in &mut generations {
-                    let Some(old) = old_generations.remove(snap_version) else {
-                        continue;
-                    };
-                    generation.debt = match (old.debt, generation.debt) {
-                        (Some(old), Some(new)) if old != new => None,
-                        (Some(old), _) => Some(old),
-                        (None, new) => new,
-                    };
-                    generation.claim_id = old.claim_id;
-                    generation.phase = old.phase;
+                // Reconciliation observes a ShardData snapshot taken before
+                // this lock. A writable-to-immutable transition may have
+                // registered a newer generation in the meantime, so merge
+                // observations monotonically instead of replacing the map.
+                for (snap_version, observed) in generations {
+                    match shard.generations.entry(snap_version) {
+                        // New runtime generations are installed only by the
+                        // seal transition. A reconciliation snapshot can be
+                        // older than a concurrent apply, so recreating a
+                        // missing entry here could resurrect consumed debt.
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            if allow_missing_generations {
+                                entry.insert(observed);
+                            }
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut entry) => {
+                            let current = entry.get_mut();
+                            if matches!(current.phase, ObligationPhase::Transitioning(_)) {
+                                // Only the transition token that registered
+                                // this generation may publish its final quote.
+                                continue;
+                            }
+                            (current.debt, current.debt_terminal_unknown) = merge_observed_debt(
+                                current.debt,
+                                current.debt_terminal_unknown,
+                                observed.debt,
+                            );
+                        }
+                    }
                 }
                 shard.initial_flush_incomplete = initial_flush_incomplete;
-                shard.generations = generations;
                 return;
             }
         }
@@ -121,6 +182,85 @@ impl NormalFlushObligationLedger {
                 generations,
             },
         );
+    }
+
+    /// Installs an Unknown generation before its still-published writable
+    /// memtable is mutated. Only the returned token can finalize this exact
+    /// transition, so stale reconciliation cannot publish a partial quote.
+    pub(crate) fn begin_transition(
+        self: &Arc<Self>,
+        shard_id: u64,
+        shard_ver: u64,
+        incarnation: u64,
+        snap_version: SnapVersion,
+        initial_flush_incomplete: bool,
+    ) -> Option<NormalFlushTransition> {
+        let transition_id = self.next_transition_id.fetch_add(1, Ordering::Relaxed);
+        assert_ne!(
+            transition_id, 0,
+            "normal flush obligation transition id wrapped"
+        );
+        let key = ObligationKey {
+            shard_id,
+            shard_ver,
+            incarnation,
+            snap_version,
+        };
+        let mut shards = self.shards.lock().unwrap();
+        let shard = shards.entry(shard_id).or_insert_with(|| ShardObligations {
+            shard_ver,
+            incarnation,
+            initial_flush_incomplete,
+            generations: HashMap::new(),
+        });
+        if shard.shard_ver != shard_ver || shard.incarnation != incarnation {
+            return None;
+        }
+        shard.initial_flush_incomplete |= initial_flush_incomplete;
+        if shard.generations.contains_key(&snap_version) {
+            // An already registered generation is at least as conservative as
+            // another Unknown marker. Do not disturb its claim or phase.
+            return None;
+        }
+        shard.generations.insert(
+            snap_version,
+            GenerationObligation {
+                debt: None,
+                debt_terminal_unknown: false,
+                claim_id: None,
+                phase: ObligationPhase::Transitioning(transition_id),
+            },
+        );
+        Some(NormalFlushTransition {
+            ledger: self.clone(),
+            key,
+            transition_id,
+            finished: false,
+        })
+    }
+
+    fn finish_transition(
+        &self,
+        key: ObligationKey,
+        transition_id: u64,
+        debt: Option<NormalFlushDebt>,
+        terminal_unknown: bool,
+    ) {
+        let mut shards = self.shards.lock().unwrap();
+        let Some(shard) = shards.get_mut(&key.shard_id) else {
+            return;
+        };
+        if shard.shard_ver != key.shard_ver || shard.incarnation != key.incarnation {
+            return;
+        }
+        let Some(generation) = shard.generations.get_mut(&key.snap_version) else {
+            return;
+        };
+        if generation.phase == ObligationPhase::Transitioning(transition_id) {
+            generation.debt = debt;
+            generation.debt_terminal_unknown = terminal_unknown;
+            generation.phase = ObligationPhase::Sealed;
+        }
     }
 
     /// Registers the writable-to-immutable transition before the new
@@ -152,16 +292,19 @@ impl NormalFlushObligationLedger {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(GenerationObligation {
                     debt,
+                    debt_terminal_unknown: false,
                     claim_id: None,
                     phase: ObligationPhase::Sealed,
                 });
             }
             std::collections::hash_map::Entry::Occupied(mut entry) => {
                 let generation = entry.get_mut();
-                if generation.debt != debt {
-                    // Conflicting observations are not evidence of a smaller
-                    // bound. Preserve the obligation as explicitly Unknown.
-                    generation.debt = None;
+                if !matches!(generation.phase, ObligationPhase::Transitioning(_)) {
+                    (generation.debt, generation.debt_terminal_unknown) = merge_observed_debt(
+                        generation.debt,
+                        generation.debt_terminal_unknown,
+                        debt,
+                    );
                 }
             }
         }
@@ -189,7 +332,9 @@ impl NormalFlushObligationLedger {
             return None;
         }
         let generation = shard.generations.get_mut(&snap_version)?;
-        if generation.claim_id.is_some() {
+        if generation.claim_id.is_some()
+            || matches!(generation.phase, ObligationPhase::Transitioning(_))
+        {
             return None;
         }
         let claim_id = self.next_claim_id.fetch_add(1, Ordering::Relaxed);
@@ -227,6 +372,29 @@ impl NormalFlushObligationLedger {
             return;
         };
         if shard.shard_ver == shard_ver && shard.incarnation == incarnation {
+            shard.generations.remove(&snap_version);
+        }
+    }
+
+    /// Retires exactly the immutable generations removed by one published
+    /// initial-flush snapshot. The caller supplies observed memtable versions
+    /// rather than a numeric range, so a concurrent generation is never
+    /// inferred to be covered only because its version is below a checkpoint.
+    pub(crate) fn complete_applied_generations(
+        &self,
+        shard_id: u64,
+        shard_ver: u64,
+        incarnation: u64,
+        snap_versions: impl IntoIterator<Item = SnapVersion>,
+    ) {
+        let mut shards = self.shards.lock().unwrap();
+        let Some(shard) = shards.get_mut(&shard_id) else {
+            return;
+        };
+        if shard.shard_ver != shard_ver || shard.incarnation != incarnation {
+            return;
+        }
+        for snap_version in snap_versions {
             shard.generations.remove(&snap_version);
         }
     }
@@ -315,6 +483,9 @@ impl NormalFlushObligationLedger {
                     incarnation: shard.incarnation,
                     snap_version: snap_version.into_inner(),
                     phase: match generation.phase {
+                        ObligationPhase::Transitioning(_) => {
+                            NormalFlushObligationPhase::Transitioning
+                        }
                         ObligationPhase::Sealed => NormalFlushObligationPhase::Sealed,
                         ObligationPhase::ChangeSetReady => {
                             NormalFlushObligationPhase::ChangeSetReady
@@ -330,6 +501,48 @@ impl NormalFlushObligationLedger {
             }
         }
         snapshot
+    }
+}
+
+fn merge_observed_debt(
+    current: Option<NormalFlushDebt>,
+    terminal_unknown: bool,
+    observed: Option<NormalFlushDebt>,
+) -> (Option<NormalFlushDebt>, bool) {
+    if terminal_unknown {
+        return (None, true);
+    }
+    match (current, observed) {
+        (Some(current), Some(observed)) if current != observed => (None, true),
+        (Some(current), _) => (Some(current), false),
+        (None, observed) => (observed, false),
+    }
+}
+
+/// Move-only authority that finalizes one writable-to-immutable transition.
+/// Dropping it publishes Unknown, keeping admission fail-closed after an early
+/// return while allowing the immutable generation to be flushed normally.
+pub(crate) struct NormalFlushTransition {
+    ledger: Arc<NormalFlushObligationLedger>,
+    key: ObligationKey,
+    transition_id: u64,
+    finished: bool,
+}
+
+impl NormalFlushTransition {
+    pub(crate) fn finish(mut self, debt: Option<NormalFlushDebt>) {
+        self.ledger
+            .finish_transition(self.key, self.transition_id, debt, false);
+        self.finished = true;
+    }
+}
+
+impl Drop for NormalFlushTransition {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.ledger
+                .finish_transition(self.key, self.transition_id, None, true);
+        }
     }
 }
 
@@ -356,6 +569,10 @@ impl fmt::Debug for NormalFlushObligation {
 }
 
 impl NormalFlushObligation {
+    fn shard_identity(&self) -> (u64, u64, u64) {
+        (self.key.shard_id, self.key.shard_ver, self.key.incarnation)
+    }
+
     fn matches(&self, change_set: &ChangeSet) -> bool {
         change_set.has_flush()
             && change_set.get_shard_id() == self.key.shard_id
@@ -369,7 +586,9 @@ impl NormalFlushObligation {
                 ObligationPhase::Sealed | ObligationPhase::ChangeSetReady => {
                     Some(ObligationPhase::ChangeSetReady)
                 }
-                ObligationPhase::Proposed(_) | ObligationPhase::Committed(_) => None,
+                ObligationPhase::Transitioning(_)
+                | ObligationPhase::Proposed(_)
+                | ObligationPhase::Committed(_) => None,
             });
     }
 
@@ -380,7 +599,8 @@ impl NormalFlushObligation {
             .transition(self.key, self.claim_id, |phase| match phase {
                 ObligationPhase::ChangeSetReady => Some(ObligationPhase::Proposed(index)),
                 ObligationPhase::Proposed(old_index) if old_index == index => Some(phase),
-                ObligationPhase::Sealed
+                ObligationPhase::Transitioning(_)
+                | ObligationPhase::Sealed
                 | ObligationPhase::Proposed(_)
                 | ObligationPhase::Committed(_) => None,
             });
@@ -397,10 +617,23 @@ impl NormalFlushObligation {
                 ObligationPhase::Committed(committed_index) if committed_index == index => {
                     Some(phase)
                 }
-                ObligationPhase::Sealed
+                ObligationPhase::Transitioning(_)
+                | ObligationPhase::Sealed
                 | ObligationPhase::ChangeSetReady
                 | ObligationPhase::Proposed(_)
                 | ObligationPhase::Committed(_) => None,
+            });
+    }
+
+    /// Keeps the same claim while routing a proposal again after Raft has
+    /// explicitly dropped the previous attempt.
+    pub fn reroute(&self) {
+        self.ledger
+            .transition(self.key, self.claim_id, |phase| match phase {
+                ObligationPhase::Sealed
+                | ObligationPhase::ChangeSetReady
+                | ObligationPhase::Proposed(_) => Some(ObligationPhase::ChangeSetReady),
+                ObligationPhase::Transitioning(_) | ObligationPhase::Committed(_) => None,
             });
     }
 
@@ -445,6 +678,12 @@ impl EngineMetaChange {
             change_set,
             normal_flush_obligation: None,
         }
+    }
+
+    pub(crate) fn normal_flush_shard_identity(&self) -> Option<(u64, u64, u64)> {
+        self.normal_flush_obligation
+            .as_ref()
+            .map(NormalFlushObligation::shard_identity)
     }
 
     pub(crate) fn normal_flush(change_set: ChangeSet, obligation: NormalFlushObligation) -> Self {
@@ -492,6 +731,8 @@ impl Deref for EngineMetaChange {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Observable normal-flush obligation phase for tests.
 pub enum NormalFlushObligationPhase {
+    /// Writable-to-immutable transition registered before final properties.
+    Transitioning,
     /// Registered immutable generation not yet handed to a ChangeSet.
     Sealed,
     /// DFS output is ready and the ChangeSet is being routed.
@@ -604,6 +845,204 @@ mod tests {
     }
 
     #[test]
+    fn test_transition_is_unknown_until_its_token_finalizes() {
+        let ledger = NormalFlushObligationLedger::new();
+        ledger.replace_shard(7, 3, 12, false, []);
+        let transition = ledger
+            .begin_transition(7, 3, 12, SnapVersion::from(10), false)
+            .unwrap();
+
+        assert!(
+            ledger
+                .begin_transition(7, 3, 12, SnapVersion::from(10), false)
+                .is_none()
+        );
+        assert!(ledger.claim(7, 3, 12, SnapVersion::from(10)).is_none());
+        assert!(ledger.register(7, 3, 12, SnapVersion::from(10), Some(debt(100)), false,));
+        ledger.replace_shard(7, 3, 12, false, [(SnapVersion::from(10), Some(debt(100)))]);
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.known_generations, 0);
+        assert_eq!(snapshot.unknown_generations, 1);
+        assert_eq!(
+            snapshot.entries[0].phase,
+            NormalFlushObligationPhase::Transitioning
+        );
+
+        transition.finish(Some(debt(100)));
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.known_generations, 1);
+        assert_eq!(
+            snapshot.entries[0].phase,
+            NormalFlushObligationPhase::Sealed
+        );
+        assert!(ledger.claim(7, 3, 12, SnapVersion::from(10)).is_some());
+    }
+
+    #[test]
+    fn test_dropped_transition_finalizes_unknown() {
+        let ledger = NormalFlushObligationLedger::new();
+        let transition = ledger
+            .begin_transition(7, 3, 12, SnapVersion::from(10), false)
+            .unwrap();
+        drop(transition);
+
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.unknown_generations, 1);
+        assert_eq!(
+            snapshot.entries[0].phase,
+            NormalFlushObligationPhase::Sealed
+        );
+        assert!(ledger.register(7, 3, 12, SnapVersion::from(10), Some(debt(100)), false,));
+        assert_eq!(ledger.snapshot().unknown_generations, 1);
+        assert!(ledger.claim(7, 3, 12, SnapVersion::from(10)).is_some());
+    }
+
+    #[test]
+    fn test_stale_transition_cannot_finalize_replacement_incarnation() {
+        let ledger = NormalFlushObligationLedger::new();
+        let transition = ledger
+            .begin_transition(7, 3, 11, SnapVersion::from(10), false)
+            .unwrap();
+        ledger.replace_shard(7, 3, 12, false, [(SnapVersion::from(10), Some(debt(500)))]);
+
+        transition.finish(Some(debt(100)));
+
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.generations, 1);
+        assert_eq!(snapshot.change_set_bytes, 500);
+        assert_eq!(snapshot.entries[0].incarnation, 12);
+    }
+
+    #[test]
+    fn test_same_incarnation_reconcile_keeps_unobserved_generation() {
+        let ledger = NormalFlushObligationLedger::new();
+        ledger.replace_shard(7, 3, 12, false, [(SnapVersion::from(10), Some(debt(500)))]);
+        let obligation = ledger.claim(7, 3, 12, SnapVersion::from(10)).unwrap();
+        obligation.change_set_ready();
+
+        ledger.replace_shard(7, 3, 12, false, []);
+
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.generations, 1);
+        assert_eq!(
+            snapshot.entries[0].phase,
+            NormalFlushObligationPhase::ChangeSetReady
+        );
+        drop(obligation);
+    }
+
+    #[test]
+    fn test_recovery_reconcile_adds_parent_generation() {
+        let ledger = NormalFlushObligationLedger::new();
+        ledger.replace_shard(7, 3, 12, true, [(SnapVersion::from(10), Some(debt(100)))]);
+
+        ledger.replace_shard_from_recovery(
+            7,
+            3,
+            12,
+            true,
+            [
+                (SnapVersion::from(10), Some(debt(100))),
+                (SnapVersion::from(20), Some(debt(200))),
+            ],
+        );
+
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.generations, 2);
+        assert_eq!(snapshot.change_set_bytes, 300);
+    }
+
+    #[test]
+    fn test_initial_flush_retires_only_observed_generations() {
+        let ledger = NormalFlushObligationLedger::new();
+        ledger.replace_shard(
+            7,
+            3,
+            12,
+            true,
+            [
+                (SnapVersion::from(10), Some(debt(100))),
+                (SnapVersion::from(20), Some(debt(200))),
+                (SnapVersion::from(30), Some(debt(300))),
+            ],
+        );
+
+        ledger.complete_applied_generations(
+            7,
+            3,
+            12,
+            [SnapVersion::from(10), SnapVersion::from(20)],
+        );
+        ledger.replace_shard(7, 3, 12, false, [(SnapVersion::from(30), Some(debt(300)))]);
+
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.initial_flush_incomplete, 0);
+        assert_eq!(snapshot.generations, 1);
+        assert_eq!(snapshot.entries[0].snap_version, 30);
+        assert_eq!(snapshot.change_set_bytes, 300);
+    }
+
+    #[test]
+    fn test_same_incarnation_reconcile_preserves_claim_and_phase() {
+        let ledger = NormalFlushObligationLedger::new();
+        ledger.replace_shard(7, 3, 12, true, [(SnapVersion::from(10), Some(debt(500)))]);
+        let obligation = ledger.claim(7, 3, 12, SnapVersion::from(10)).unwrap();
+        obligation.change_set_ready();
+        obligation.proposed(42);
+
+        ledger.replace_shard(
+            7,
+            3,
+            12,
+            false,
+            [
+                (SnapVersion::from(10), Some(debt(500))),
+                (SnapVersion::from(20), Some(debt(200))),
+            ],
+        );
+
+        assert!(ledger.claim(7, 3, 12, SnapVersion::from(10)).is_none());
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.initial_flush_incomplete, 0);
+        assert_eq!(snapshot.generations, 1);
+        let entry = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.snap_version == 10)
+            .unwrap();
+        assert_eq!(entry.phase, NormalFlushObligationPhase::Proposed(42));
+        assert!(
+            snapshot
+                .entries
+                .iter()
+                .all(|entry| entry.snap_version != 20)
+        );
+        drop(obligation);
+    }
+
+    #[test]
+    fn test_conflicting_quote_becomes_unknown_without_releasing_claim() {
+        let ledger = NormalFlushObligationLedger::new();
+        ledger.replace_shard(7, 3, 12, false, [(SnapVersion::from(10), Some(debt(500)))]);
+        let obligation = ledger.claim(7, 3, 12, SnapVersion::from(10)).unwrap();
+        assert!(ledger.register(7, 3, 12, SnapVersion::from(10), Some(debt(600)), false,));
+
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.known_generations, 0);
+        assert_eq!(snapshot.unknown_generations, 1);
+        assert_eq!(snapshot.change_set_bytes, 0);
+        assert!(ledger.claim(7, 3, 12, SnapVersion::from(10)).is_none());
+
+        ledger.replace_shard(7, 3, 12, false, [(SnapVersion::from(10), Some(debt(600)))]);
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.known_generations, 0);
+        assert_eq!(snapshot.unknown_generations, 1);
+
+        drop(obligation);
+        assert!(ledger.claim(7, 3, 12, SnapVersion::from(10)).is_some());
+    }
+
+    #[test]
     fn test_drop_after_proposal_does_not_rearm() {
         let ledger = NormalFlushObligationLedger::new();
         ledger.replace_shard(7, 3, 11, false, [(SnapVersion::from(10), Some(debt(100)))]);
@@ -632,5 +1071,24 @@ mod tests {
         ledger.complete_applied(8, 4, 21, SnapVersion::from(40));
         retry.applied();
         assert_eq!(ledger.snapshot().generations, 0);
+    }
+
+    #[test]
+    fn test_dropped_proposal_can_record_retry_index() {
+        let ledger = NormalFlushObligationLedger::new();
+        ledger.replace_shard(8, 4, 21, false, [(SnapVersion::from(40), None)]);
+        let obligation = ledger.claim(8, 4, 21, SnapVersion::from(40)).unwrap();
+        obligation.change_set_ready();
+        obligation.proposed(55);
+        obligation.reroute();
+        obligation.proposed(89);
+
+        let snapshot = ledger.snapshot();
+        assert_eq!(
+            snapshot.entries[0].phase,
+            NormalFlushObligationPhase::Proposed(89)
+        );
+        ledger.complete_applied(8, 4, 21, SnapVersion::from(40));
+        obligation.applied();
     }
 }

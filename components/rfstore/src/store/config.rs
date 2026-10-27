@@ -579,8 +579,9 @@ pub struct Config {
     #[online_config(skip)]
     pub witness_pressure_sample_interval: ReadableDuration,
     /// Raft-device used percentage that permits a follower W to physically
-    /// truncate its optional checkpointed log prefix. The safety boundary is
-    /// still the persisted ShardMeta/control SafeMax.
+    /// truncate its optional checkpointed log prefix. Low absolute free space
+    /// can trigger the same reclaim before this percentage on a small device.
+    /// The safety boundary is still the persisted ShardMeta/control SafeMax.
     #[online_config(skip)]
     pub witness_raft_disk_gc_high_watermark: u64,
     /// Deterministic Raft-device `(capacity, available)` for tests that do not

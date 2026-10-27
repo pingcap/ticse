@@ -266,7 +266,7 @@ impl Engine {
                 shards.insert(id, shard.clone());
             }
             if let Some(installed) = self.get_shard(id) {
-                self.reconcile_normal_flush_obligations(&installed, false);
+                self.reconcile_normal_flush_obligations(&installed, false, false);
             }
             self.refresh_shard_states(&shard);
             let all_files = shard.get_all_files();

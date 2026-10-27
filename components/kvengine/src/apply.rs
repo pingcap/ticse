@@ -698,6 +698,7 @@ impl EngineCore {
         // keep consistency between peers, as only target region has txn file locks.
         builder.set_lock_txn_files(data.lock_txn_files.clone());
         let mut max_flushed_mem_tbl_version = SnapVersion::zero();
+        let mut flushed_mem_tbl_versions = Vec::new();
         let new_snap_version =
             SnapVersion::new(initial_flush.base_version, initial_flush.data_sequence);
         builder.set_persisted_version(new_snap_version);
@@ -706,6 +707,7 @@ impl EngineCore {
             let flushed =
                 mem_tbl_snap_version.is_not_zero() && mem_tbl_snap_version <= new_snap_version;
             if flushed {
+                flushed_mem_tbl_versions.push(mem_tbl_snap_version);
                 if max_flushed_mem_tbl_version < mem_tbl_snap_version {
                     max_flushed_mem_tbl_version = mem_tbl_snap_version;
                 }
@@ -726,10 +728,16 @@ impl EngineCore {
         let new_data = builder.build();
         info!("{} apply_initial_flush", shard.tag(); "seq" => cs.sequence);
         shard.set_data(new_data);
+        self.normal_flush_obligations.complete_applied_generations(
+            shard.id,
+            shard.ver,
+            shard.normal_flush_incarnation(),
+            flushed_mem_tbl_versions,
+        );
         shard.clear_finished_txn_file_refs(max_flushed_mem_tbl_version);
 
         store_bool(&shard.initial_flushed, true);
-        self.reconcile_normal_flush_obligations(shard, false);
+        self.reconcile_normal_flush_obligations(shard, false, false);
         // Switched memtables can't be flushed until initial flush finished, so we
         // trigger it actively.
         if let Err(err) = self.trigger_flush(shard) {
