@@ -73,7 +73,6 @@ fn test_rfstore_online_config() {
     store.set_id(1);
     let trans = ChannelTransport::default();
     let simulate_trans = SimulateTransport::new(trans);
-    let simulate_trans_idle = simulate_trans.clone();
     let pd_worker = LazyWorker::new("test-pd-worker");
     let (txn_file_lock_resolve_scheduler, _txn_file_lock_resolve_receiver) =
         tikv_util::worker::dummy_scheduler();
@@ -97,7 +96,6 @@ fn test_rfstore_online_config() {
             store,
             engines,
             Box::new(simulate_trans),
-            Box::new(simulate_trans_idle),
             pd_client,
             pd_worker,
             txn_file_lock_resolve_scheduler,

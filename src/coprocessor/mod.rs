@@ -23,6 +23,7 @@
 
 #![allow(clippy::diverging_sub_expression)]
 
+mod batch;
 mod cache;
 mod checksum;
 mod config_manager;
@@ -41,14 +42,15 @@ mod scan_limiter;
 mod statistics;
 mod tracker;
 
-use std::{ops::Deref, sync::Arc};
+use std::{any::Any, ops::Deref, sync::Arc};
 
 use async_trait::async_trait;
 pub use checksum::checksum_crc64_xor;
 pub use endpoint::{
-    RemoteCopRequestKind, RemoteCopRequestType, RemoteCopResult, RemoteCopScanStats,
-    make_error_response, parse_request_and_handle_remote_cop, prefetch_ia_remote_segments,
-    remote_cop_request_type,
+    RemoteCopBatchOutput, RemoteCopRequestKind, RemoteCopRequestType, RemoteCopResult,
+    RemoteCopScanStats, finalize_remote_cop_batch, make_error_response,
+    parse_request_and_handle_remote_cop, parse_request_and_handle_remote_cop_for_batch,
+    prefetch_ia_remote_segments, remote_cop_request_type,
 };
 use kvproto::{coprocessor as coppb, kvrpcpb};
 use lazy_static::lazy_static;
@@ -93,12 +95,125 @@ pub fn decode_query_digest(resource_group_tag: &[u8]) -> String {
 
 type HandlerStreamStepResult = Result<(Option<coppb::Response>, bool)>;
 
+/// An in-memory result that can be combined before serialization.
+pub(crate) trait MergeableResult: Any + Send {
+    /// Merges another result of the same concrete type. Callers may choose any
+    /// merge order, so implementations must produce the same logical result
+    /// independent of that order.
+    fn merge(&mut self, other: Box<dyn MergeableResult>);
+
+    /// Serializes the result into response data. The result must keep any
+    /// memory it holds tracked until it is merged away or serialized.
+    fn into_data(self: Box<Self>) -> Result<Vec<u8>>;
+}
+
+/// A coprocessor response with its response-data memory trace.
+pub(crate) type TracedResponse = MemoryTraceGuard<coppb::Response>;
+
+/// The output of handling a unary request. It always owns the response and
+/// records separately whether its data is ready or still mergeable.
+pub struct HandlerOutput {
+    response: TracedResponse,
+    state: HandlerOutputState,
+}
+
+/// Whether the response data is ready or still mergeable and unserialized.
+enum HandlerOutputState {
+    Ready,
+    Mergeable(Box<dyn MergeableResult>),
+}
+
+/// A serialization failure that retains the partial response's trace guard so
+/// batch finalization can reuse it when constructing an error response.
+struct ResponseMaterializationFailure {
+    error: Error,
+    partial_response: Box<TracedResponse>,
+}
+
+impl HandlerOutput {
+    /// A finished response whose data is not charged to any memory trace.
+    pub(crate) fn ready(response: coppb::Response) -> Self {
+        Self {
+            response: response.into(),
+            state: HandlerOutputState::Ready,
+        }
+    }
+
+    /// A finished response whose data capacity is charged to `trace` until
+    /// the output is dropped.
+    pub(crate) fn ready_with_trace(response: coppb::Response, trace: &Arc<MemoryTrace>) -> Self {
+        let data_capacity = response.data.capacity();
+        Self {
+            response: trace.trace_guard(response, data_capacity),
+            state: HandlerOutputState::Ready,
+        }
+    }
+
+    /// A finished response that already carries its memory-trace guard; the
+    /// guard is passed through unchanged.
+    pub(crate) fn ready_traced(response: TracedResponse) -> Self {
+        Self {
+            response,
+            state: HandlerOutputState::Ready,
+        }
+    }
+
+    /// A response whose data still lives in `result` as an in-memory
+    /// [`MergeableResult`]. Finalization merges compatible results, serializes
+    /// them into `partial_response`, and retraces the data against `trace`.
+    /// `partial_response` must not carry data yet.
+    pub(crate) fn mergeable_with_trace(
+        partial_response: coppb::Response,
+        result: Box<dyn MergeableResult>,
+        trace: &Arc<MemoryTrace>,
+    ) -> Self {
+        debug_assert!(partial_response.get_data().is_empty());
+        let data_capacity = partial_response.data.capacity();
+        Self {
+            response: trace.trace_guard(partial_response, data_capacity),
+            state: HandlerOutputState::Mergeable(result),
+        }
+    }
+
+    fn into_response(self) -> std::result::Result<TracedResponse, ResponseMaterializationFailure> {
+        let Self {
+            mut response,
+            state,
+        } = self;
+        match state {
+            HandlerOutputState::Ready => Ok(response),
+            HandlerOutputState::Mergeable(result) => match result.into_data() {
+                Ok(data) => {
+                    response.set_data(data);
+                    let data_capacity = response.data.capacity();
+                    response.retrace(data_capacity);
+                    Ok(response)
+                }
+                Err(error) => Err(ResponseMaterializationFailure {
+                    error,
+                    partial_response: Box::new(response),
+                }),
+            },
+        }
+    }
+}
+
 /// An interface for all kind of Coprocessor request handlers.
 #[async_trait]
 pub trait RequestHandler: Send {
-    /// Processes current request and produces a response.
-    async fn handle_request(&mut self) -> Result<MemoryTraceGuard<coppb::Response>> {
+    /// Processes current request and produces either a ready response or a
+    /// result kept unserialized for merging.
+    async fn handle_request(&mut self) -> Result<HandlerOutput> {
         panic!("unary request is not supported for this handler");
+    }
+
+    /// Processes the current request as one item of a worker batch. Unlike
+    /// `handle_request`, the output may keep its result mergeable (see
+    /// `HandlerOutput::mergeable_with_trace`) so the batch finalizer can merge
+    /// it with sibling items before serialization. The default materializes
+    /// through `handle_request`.
+    async fn handle_request_for_batch(&mut self) -> Result<HandlerOutput> {
+        self.handle_request().await
     }
 
     /// Processes current request and produces streaming responses.
@@ -345,24 +460,30 @@ impl ReqContext {
     }
 
     pub fn build_task_id(&self) -> u64 {
-        const ID_SHIFT: u32 = 16;
-        const MASK: u64 = u64::MAX >> ID_SHIFT;
-        const MAX_TS: u64 = u64::MAX;
-        let base = match self.txn_start_ts.into_inner() {
-            0 | MAX_TS => thread_rng().next_u64(),
-            start_ts => start_ts,
-        };
-        let task_id: u64 = self.context.get_task_id();
-        if task_id > 0 {
-            // It is assumed that the lower bits of task IDs in a single transaction
-            // tend to be different. So if task_id is provided, we concatenate the
-            // low 16 bits of the task_id and the low 48 bits of the start_ts to build
-            // the final task id.
-            (task_id << (64 - ID_SHIFT)) | (base & MASK)
-        } else {
-            // Otherwise we use the start_ts as the task_id.
-            base
-        }
+        build_task_id(self.txn_start_ts.into_inner(), self.context.get_task_id())
+    }
+}
+
+/// Identifies coprocessor tasks belonging to the same query for multilevel
+/// scheduling. The request task ID distinguishes statements sharing a start
+/// timestamp. Requests without a usable timestamp receive an independent ID.
+pub fn build_task_id(start_ts: u64, task_id: u64) -> u64 {
+    const ID_SHIFT: u32 = 16;
+    const MASK: u64 = u64::MAX >> ID_SHIFT;
+    const MAX_TS: u64 = u64::MAX;
+    let base = match start_ts {
+        0 | MAX_TS => thread_rng().next_u64(),
+        start_ts => start_ts,
+    };
+    if task_id > 0 {
+        // It is assumed that the lower bits of task IDs in a single transaction
+        // tend to be different. So if task_id is provided, we concatenate the
+        // low 16 bits of the task_id and the low 48 bits of the start_ts to build
+        // the final task id.
+        (task_id << (64 - ID_SHIFT)) | (base & MASK)
+    } else {
+        // Otherwise we use the start_ts as the task_id.
+        base
     }
 }
 
@@ -400,10 +521,13 @@ mod tests {
         inner.context.set_task_id(1);
         let ctx: ReqContext = inner.clone().into();
         assert_eq!(ctx.build_task_id(), 0x0001_1BFA_2648_324A);
+        assert_eq!(build_task_id(start_ts, 1), ctx.build_task_id());
+        assert_ne!(build_task_id(start_ts, 2), ctx.build_task_id());
 
         inner.context.set_task_id(0);
         let ctx: ReqContext = inner.clone().into();
         assert_eq!(ctx.build_task_id(), start_ts);
+        assert_eq!(build_task_id(start_ts, 0), ctx.build_task_id());
     }
 
     #[test]

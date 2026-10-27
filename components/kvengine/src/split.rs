@@ -13,7 +13,7 @@ use std::{
 
 use api_version::{
     ApiV2, KeyMode, KvFormat,
-    api_v2::{KEYSPACE_PREFIX_LEN, is_whole_keyspace_range},
+    api_v2::{KEYSPACE_PREFIX_LEN, is_one_or_multi_whole_keyspace_range, is_whole_keyspace_range},
 };
 use bytes::{Buf, Bytes};
 use collections::HashSet;
@@ -147,11 +147,11 @@ impl Engine {
             .map(|l0| l0.id())
             .collect();
         for new_shard in &new_shards {
-            if is_whole_keyspace_range(
+            if is_one_or_multi_whole_keyspace_range(
                 new_shard.range.outer_start.chunk(),
                 new_shard.range.outer_end.chunk(),
             ) {
-                // The newly split keyspace should be empty.
+                // Children spanning one or more whole keyspaces must start empty.
                 continue;
             }
             let (min_table_id, max_table_id) = get_table_id_from_data_bound(new_shard.data_bound());
@@ -323,12 +323,17 @@ impl Engine {
         if !target_shard.get_initial_flushed() {
             return Err(Error::CheckMerge("target not initial flushed".to_string()));
         }
-        if !has_consistent_tracked_fts_indexes(
-            source_shard.get_data().fts_levels.tracked_indexes_ref(),
-            target_shard.get_data().fts_levels.tracked_indexes_ref(),
-            source_shard.data_bound(),
-            target_shard.data_bound(),
-        ) {
+        let (clear_source, clear_target) =
+            need_clear_region_data_on_merge(&source_shard.outer_start, &target_shard.outer_start);
+        if !clear_source
+            && !clear_target
+            && !has_consistent_tracked_fts_indexes(
+                source_shard.get_data().fts_levels.tracked_indexes_ref(),
+                target_shard.get_data().fts_levels.tracked_indexes_ref(),
+                source_shard.data_bound(),
+                target_shard.data_bound(),
+            )
+        {
             return Err(Error::CheckMerge(
                 "source and target have inconsistent FTS indexes".to_string(),
             ));
@@ -381,8 +386,6 @@ impl Engine {
             source_sc_spec.is_specified() || target_sc_spec.is_specified()
         };
 
-        let (clear_source, clear_target) =
-            need_clear_region_data_on_merge(&source_shard.outer_start, &target_shard.outer_start);
         let shard_is_empty = |shard: &Shard| -> bool {
             shard.is_empty()
                 || shard.get_del_prefixes().cover_full_keyspace(
@@ -502,13 +505,17 @@ impl Engine {
         let mut new_shard = self.new_shard_version(&old_shard, sequence);
 
         // TODO: Do we need to merge pending operations here?
-        new_shard.range.outer_start = min(
-            old_shard.outer_start.clone(),
-            source_snap.outer_start.clone().into(),
-        );
-        new_shard.range.outer_end = max(
-            old_shard.outer_end.clone(),
-            source_snap.outer_end.clone().into(),
+        // Rebuild the range instead of updating bounds in place, so the cached
+        // `keyspace_id` follows the merged `outer_start`.
+        new_shard.range = ShardRange::from_bytes(
+            min(
+                old_shard.outer_start.clone(),
+                source_snap.outer_start.clone().into(),
+            ),
+            max(
+                old_shard.outer_end.clone(),
+                source_snap.outer_end.clone().into(),
+            ),
         );
         new_shard.ver = max(shard_ver, source.shard_ver) + 1;
         // make sure the new mem-table version is greater than source.

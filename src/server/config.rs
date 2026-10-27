@@ -1,7 +1,15 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{cmp, ops::Mul, sync::Arc, time::Duration};
+use std::{
+    cmp,
+    ops::Mul,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use collections::HashMap;
 use grpcio::{CompressionAlgorithms, ResourceQuota};
@@ -10,7 +18,7 @@ use online_config::{ConfigChange, ConfigManager, OnlineConfig};
 pub use raftstore::store::Config as RaftStoreConfig;
 use regex::Regex;
 use tikv_util::{
-    config::{self, ReadableDuration, ReadableSize, VersionTrack},
+    config::{self, ReadableDuration, ReadableSize, VersionTrack, cpu_tier_for_default_config},
     sys::SysQuota,
 };
 
@@ -25,14 +33,8 @@ const DEFAULT_STATUS_ADDR: &str = "127.0.0.1:20180";
 
 fn calculate_cpu_quota_base_num(cpu_quota: f64) -> usize {
     // Use 8c as the default quota unit for the limit calculations
-    const DEFAULT_CPU_QUOTA_UNIT: f64 = 8.0;
-    // For example, a 16-core TiDB X machine reserves one core for sidecars,
-    // leaving a 15-core quota for TiKV.
-    const RESERVED_CPU_CORES: f64 = 1.0;
-
-    // TiDB X reserves one machine core for sidecars. Add it back before applying
-    // the original floor-based tier calculation.
-    ((cpu_quota + RESERVED_CPU_CORES) / DEFAULT_CPU_QUOTA_UNIT).floor() as usize
+    const DEFAULT_CPU_QUOTA_UNIT: usize = 8;
+    cpu_tier_for_default_config(cpu_quota, DEFAULT_CPU_QUOTA_UNIT)
 }
 
 fn calculate_grpc_concurrency() -> usize {
@@ -115,6 +117,36 @@ pub enum GrpcCompressionType {
     None,
     Deflate,
     Gzip,
+}
+
+/// Shared runtime state for transaction-protocol admission.
+///
+/// The state remains separate from the persisted server configuration so KV
+/// request handling can read it without taking the config tracker's lock.
+#[derive(Clone, Debug)]
+pub struct TxnProtocolAdmissionConfig {
+    enabled: Arc<AtomicBool>,
+}
+
+impl TxnProtocolAdmissionConfig {
+    /// Creates runtime state initialized from the persisted configuration.
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled: Arc::new(AtomicBool::new(enabled)),
+        }
+    }
+
+    /// Returns whether incompatible transaction-protocol declarations are
+    /// rejected.
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// Updates the admission policy after an online configuration change.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
 }
 
 /// OnlineConfig for the `server` module.
@@ -233,6 +265,11 @@ pub struct Config {
     pub heavy_load_wait_duration: Option<ReadableDuration>,
     #[online_config(skip)]
     pub enable_request_batch: bool,
+    /// Rejects transaction RPCs whose protocol declaration is incompatible.
+    ///
+    /// Disable only as an emergency escape hatch after confirming that the
+    /// callers are safe to execute with this server's protocol semantics.
+    pub enable_txn_protocol_admission: bool,
     #[online_config(skip)]
     pub enable_index_lookup_pushdown: bool,
     #[online_config(skip)]
@@ -354,6 +391,7 @@ impl Default for Config {
             heavy_load_threshold: 75,
             heavy_load_wait_duration: None,
             enable_request_batch: true,
+            enable_txn_protocol_admission: true,
             enable_index_lookup_pushdown: false,
             reject_messages_on_memory_ratio: 0.2,
             background_thread_count,
@@ -523,6 +561,7 @@ impl Config {
 pub struct ServerConfigManager {
     config: Arc<VersionTrack<Config>>,
     grpc_mem_quota: ResourceQuota,
+    txn_protocol_admission: TxnProtocolAdmissionConfig,
     // for handling `cop_max_resp_size` and `end_point_memory_quota`
     copr_config_manager: Box<dyn ConfigManager>,
 }
@@ -534,11 +573,13 @@ impl ServerConfigManager {
     pub fn new(
         config: Arc<VersionTrack<Config>>,
         grpc_mem_quota: ResourceQuota,
+        txn_protocol_admission: TxnProtocolAdmissionConfig,
         copr_config_manager: Box<dyn ConfigManager>,
     ) -> ServerConfigManager {
         ServerConfigManager {
             config,
             grpc_mem_quota,
+            txn_protocol_admission,
             copr_config_manager,
         }
     }
@@ -555,6 +596,11 @@ impl ConfigManager for ServerConfigManager {
             self.grpc_mem_quota
                 .clone()
                 .resize_memory(mem_quota.0 as usize);
+        }
+        if let Some(online_config::ConfigValue::Bool(enabled)) =
+            c.get("enable_txn_protocol_admission")
+        {
+            self.txn_protocol_admission.set_enabled(*enabled);
         }
 
         // Dispatch coprocessor config. Propagate errors so a failed online

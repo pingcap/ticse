@@ -582,6 +582,28 @@ impl fmt::Debug for RpcClient {
     }
 }
 
+fn set_region_heartbeat_stats(req: &mut pdpb::RegionHeartbeatRequest, region_stat: RegionStat) {
+    req.set_down_peers(region_stat.down_peers.into());
+    req.set_pending_peers(region_stat.pending_peers.into());
+    req.set_bytes_written(region_stat.written_bytes);
+    req.set_keys_written(region_stat.written_keys);
+    req.set_bytes_read(region_stat.read_bytes);
+    req.set_keys_read(region_stat.read_keys);
+    req.set_query_stats(region_stat.query_stats);
+    req.set_approximate_size(region_stat.approximate_size);
+    req.set_approximate_keys(region_stat.approximate_keys);
+    let approximate_kv_size = region_stat.approximate_kv_size;
+    req.set_approximate_kv_size(approximate_kv_size);
+    req.set_approximate_ia_kv_size(region_stat.approximate_ia_kv_size.min(approximate_kv_size));
+    req.set_approximate_columnar_kv_size(region_stat.approximate_columnar_kv_size);
+    req.set_cpu_usage(region_stat.cpu_usage);
+    req.set_cpu_stats(region_stat.cpu_stats);
+    let mut interval = pdpb::TimeInterval::default();
+    interval.set_start_timestamp(region_stat.last_report_ts.into_inner());
+    interval.set_end_timestamp(UnixSecs::now().into_inner());
+    req.set_interval(interval);
+}
+
 #[async_trait]
 impl PdClient for RpcClient {
     fn load_global_config_by_names(&self, list: Vec<String>) -> PdFuture<HashMap<String, Vec<u8>>> {
@@ -940,30 +962,13 @@ impl PdClient for RpcClient {
         req.set_header(self.header());
         req.set_region(region);
         req.set_leader(leader);
-        req.set_down_peers(region_stat.down_peers.into());
-        req.set_pending_peers(region_stat.pending_peers.into());
-        req.set_bytes_written(region_stat.written_bytes);
-        req.set_keys_written(region_stat.written_keys);
-        req.set_bytes_read(region_stat.read_bytes);
-        req.set_keys_read(region_stat.read_keys);
-        req.set_query_stats(region_stat.query_stats);
-        req.set_approximate_size(region_stat.approximate_size);
-        req.set_approximate_keys(region_stat.approximate_keys);
-        req.set_approximate_kv_size(region_stat.approximate_kv_size);
-        req.set_approximate_columnar_kv_size(region_stat.approximate_columnar_kv_size);
-        req.set_cpu_usage(region_stat.cpu_usage);
-        req.set_cpu_stats(region_stat.cpu_stats);
+        set_region_heartbeat_stats(&mut req, region_stat);
         if let Some(s) = replication_status {
             req.set_replication_status(s);
         }
         if let Some(meta) = bucket_meta {
             req.set_bucket_meta(meta);
         }
-        let mut interval = pdpb::TimeInterval::default();
-        interval.set_start_timestamp(region_stat.last_report_ts.into_inner());
-        interval.set_end_timestamp(UnixSecs::now().into_inner());
-        req.set_interval(interval);
-
         let executor = |client: &Client, req: pdpb::RegionHeartbeatRequest| {
             let mut inner = client.inner.wl();
             if let Either::Left(ref mut left) = inner.hb_sender {
@@ -1926,6 +1931,34 @@ mod tests {
     use grpcio::{Error as GrpcError, RpcStatus, RpcStatusCode};
 
     use super::*;
+
+    #[test]
+    fn test_set_region_heartbeat_stats_reports_ia_kv_size() {
+        let mut req = pdpb::RegionHeartbeatRequest::default();
+        set_region_heartbeat_stats(
+            &mut req,
+            RegionStat {
+                approximate_kv_size: 100,
+                approximate_ia_kv_size: 40,
+                approximate_columnar_kv_size: 10,
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(req.get_approximate_kv_size(), 100);
+        assert_eq!(req.get_approximate_ia_kv_size(), 40);
+        assert_eq!(req.get_approximate_columnar_kv_size(), 10);
+
+        set_region_heartbeat_stats(
+            &mut req,
+            RegionStat {
+                approximate_kv_size: 100,
+                approximate_ia_kv_size: 120,
+                ..Default::default()
+            },
+        );
+        assert_eq!(req.get_approximate_ia_kv_size(), 100);
+    }
 
     #[test]
     fn test_get_all_keyspaces_gc_states_unimplemented_is_incompatible() {

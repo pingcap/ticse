@@ -438,6 +438,12 @@ impl L0Builder {
         }
     }
 
+    /// Records `blob_eligible_inline_size` for the WRITE_CF table, see
+    /// [`Builder::set_min_blob_size`].
+    pub fn set_min_blob_size(&mut self, min_blob_size: u32) {
+        self.write_builder.set_min_blob_size(min_blob_size);
+    }
+
     /// Adds one entry to its column-family builder.
     ///
     /// If the inner builder returns an error, this entire L0 builder must be

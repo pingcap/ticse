@@ -61,6 +61,13 @@ fn check_commit_ts_with_columnar_features(table_scan: &TableScan) -> Result<bool
 }
 
 impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
+    /// Keeps each visible row with probability `keep_rate`, after MVCC
+    /// visibility is resolved and before column vectors are filled. The
+    /// scanner still counts every visible row.
+    pub fn sample_rows(&mut self, keep_rate: f64) {
+        self.0.sample_rows(keep_rate)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         storage: S,
@@ -872,6 +879,49 @@ mod tests {
                     test_basic_scan(&helper, ranges.clone(), cols, batch_expect_rows);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_analyze_row_sampling() {
+        let helper = TableScanTestHelper::new();
+        for selected in [false, true] {
+            let mut executor = BatchTableScanExecutor::<_, ApiV1>::new(
+                helper.store(),
+                Arc::new(EvalConfig::default()),
+                new_table_scan(helper.columns_info.clone()),
+                helper.mixed_ranges_for_whole_table(),
+                None,
+                None,
+                true,
+                ScanRescheduleOptions::default(),
+            )
+            .unwrap();
+            executor.sample_rows(u8::from(selected) as f64);
+            let mut count = 0;
+            loop {
+                let result = block_on(executor.next_batch(2));
+                let mut stats = ExecuteStats::new(0);
+                executor.collect_exec_stats(&mut stats);
+                let visible_rows: usize = stats.scanned_rows_per_range.iter().sum();
+                // Even a batch with no selected rows must make bounded progress.
+                assert!(visible_rows <= 2);
+                if selected {
+                    helper.expect_table_values(
+                        &[0, 1, 2],
+                        count,
+                        visible_rows,
+                        result.physical_columns,
+                    );
+                } else {
+                    assert!(result.logical_rows.is_empty());
+                }
+                count += visible_rows;
+                if result.is_drained.unwrap().stop() {
+                    break;
+                }
+            }
+            assert_eq!(count, helper.data.len());
         }
     }
 

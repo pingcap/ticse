@@ -26,7 +26,16 @@ pub const PROP_KEY_ENTRIES: &[u8] = b"entries";
 pub const PROP_KEY_OLD_ENTRIES: &[u8] = b"old_entries";
 pub const PROP_KEY_TOMBS: &[u8] = b"tombs";
 pub const PROP_KEY_KV_SIZE: &[u8] = b"kv_size";
+/// `kv_size` of the old-version entries. Absent on files written before it.
+pub const PROP_KEY_OLD_KV_SIZE: &[u8] = b"old_kv_size";
+/// The blob lengths `old_kv_size` counts for old blob refs. Written whenever
+/// `old_kv_size` is.
+pub const PROP_KEY_OLD_BLOB_SIZE: &[u8] = b"old_blob_size";
 pub const PROP_KEY_IN_USE_TOTAL_BLOB_SIZE: &[u8] = b"in_use_total_blob_size";
+/// The bytes of inline values at least `min_blob_size` long, the bytes a
+/// compaction would separate into blob tables. Written only by builders given
+/// the threshold with [`Builder::set_min_blob_size`].
+pub const PROP_KEY_BLOB_ELIGIBLE_INLINE_SIZE: &[u8] = b"blob_eligible_inline_size";
 pub const PROP_KEY_ENCRYPTION_VER: &[u8] = b"encryption_ver";
 pub const PROP_KEY_SNAP_VERSION: &[u8] = b"l0_ver"; // keep the l0_ver for compatibility.
 /// Data-block format for both current and old-version sections.
@@ -168,6 +177,13 @@ impl Builder {
         self.0.set_is_lock_cf();
     }
 
+    /// Records the bytes of inline values at least `min_blob_size` long so
+    /// compactions can decide whether to separate them into blob tables.
+    /// Only WRITE_CF tables need this property.
+    pub fn set_min_blob_size(&mut self, min_blob_size: u32) {
+        self.0.set_min_blob_size(min_blob_size);
+    }
+
     pub fn reset(&mut self, sst_fid: u64) {
         self.0.reset(sst_fid);
     }
@@ -254,9 +270,21 @@ pub(super) struct BuilderImpl<DataBlockBuilder> {
     /// The total size of key-value pairs before compression, excluding metadata
     /// and version fields.
     kv_size: u64,
+    /// `kv_size` of the old-version entries. Old versions of one key compress
+    /// far better than the main region, so a compaction sizes an old block
+    /// from this rather than from `kv_size`.
+    old_kv_size: u64,
+    /// The part of `old_kv_size` that is blob refs' `original_len`, so a
+    /// compaction that keeps the refs can size an old block without the blobs.
+    old_blob_size: u64,
     /// The total size of values stored in the blob table that are currently in
     /// use.
     total_blob_size: u64,
+    /// The threshold of `blob_eligible_inline_size`, or `None` to not record
+    /// the property.
+    min_blob_size: Option<u32>,
+    /// The bytes of inline values at least `min_blob_size` long.
+    blob_eligible_inline_size: u64,
     /// Optional encryption key used for encrypting the data blocks.
     encryption_key: Option<EncryptionKey>,
     snap_version: SnapVersion,
@@ -270,6 +298,9 @@ pub(super) struct BuilderImpl<DataBlockBuilder> {
     /// library input limits (e.g., LZ4) and to prevent producing malformed
     /// blocks on disk.
     block_uncompressed_size_limit: usize,
+    /// Leaves `PROP_KEY_OLD_KV_SIZE` out, as a binary older than it did.
+    #[cfg(test)]
+    skip_old_kv_size: bool,
 }
 
 impl<DataBlockBuilder: BlockBuilder> BuilderImpl<DataBlockBuilder> {
@@ -299,12 +330,18 @@ impl<DataBlockBuilder: BlockBuilder> BuilderImpl<DataBlockBuilder> {
             old_entries: 0,
             tombs: 0,
             kv_size: 0,
+            old_kv_size: 0,
+            old_blob_size: 0,
             total_blob_size: 0,
+            min_blob_size: None,
+            blob_eligible_inline_size: 0,
             encryption_key,
             snap_version: SnapVersion::default(),
             is_lock_cf: false,
             max_lock_ts: 0,
             block_uncompressed_size_limit: DEFAULT_BLOCK_UNCOMPRESSED_SIZE_LIMIT,
+            #[cfg(test)]
+            skip_old_kv_size: false,
         }
     }
 
@@ -314,6 +351,10 @@ impl<DataBlockBuilder: BlockBuilder> BuilderImpl<DataBlockBuilder> {
 
     pub(super) fn set_is_lock_cf(&mut self) {
         self.is_lock_cf = true;
+    }
+
+    pub(super) fn set_min_blob_size(&mut self, min_blob_size: u32) {
+        self.min_blob_size = Some(min_blob_size);
     }
 
     pub(super) fn reset(&mut self, sst_fid: u64) {
@@ -327,8 +368,11 @@ impl<DataBlockBuilder: BlockBuilder> BuilderImpl<DataBlockBuilder> {
         self.max_lock_ts = 0;
         self.tombs = 0;
         self.total_blob_size = 0;
+        self.blob_eligible_inline_size = 0;
         self.old_entries = 0;
         self.kv_size = 0;
+        self.old_kv_size = 0;
+        self.old_blob_size = 0;
     }
 
     fn add_property(buf: &mut Vec<u8>, key: &[u8], val: &[u8]) {
@@ -395,6 +439,7 @@ impl<DataBlockBuilder: BlockBuilder> BuilderImpl<DataBlockBuilder> {
         ) -> Result<BlockAdmission>,
     {
         let key = inner_key.deref();
+        let value_blob_ref = blob_ref.or_else(|| val.is_blob_ref().then(|| val.get_blob_ref()));
         match self.current_writer.last_key_order(key) {
             Some(Ordering::Equal) => {
                 self.current_writer
@@ -440,11 +485,9 @@ impl<DataBlockBuilder: BlockBuilder> BuilderImpl<DataBlockBuilder> {
                         limit: self.block_uncompressed_size_limit,
                     });
                 }
-                if let Some(blob_ref) = blob_ref {
-                    self.total_blob_size += blob_ref.len as u64;
-                } else if val.is_blob_ref() {
-                    self.total_blob_size += val.get_blob_ref().len as u64;
-                }
+                self.old_kv_size += (key.len() + val.user_meta_len()) as u64
+                    + value_blob_ref.map_or(val.value_len() as u64, |r| r.original_len as u64);
+                self.old_blob_size += value_blob_ref.map_or(0, |r| r.original_len as u64);
                 self.old_entries += 1;
             }
             Some(Ordering::Greater) => {
@@ -485,16 +528,8 @@ impl<DataBlockBuilder: BlockBuilder> BuilderImpl<DataBlockBuilder> {
                     self.old_version_writer
                         .finish_block(self.sst_fid, self.checksum_type)?;
                 }
-                self.kv_size += (key.len() + val.user_meta_len()) as u64;
-                if let Some(blob_ref) = blob_ref {
-                    self.total_blob_size += blob_ref.len as u64;
-                    self.kv_size += blob_ref.original_len as u64;
-                } else if val.is_blob_ref() {
-                    self.total_blob_size += val.get_blob_ref().len as u64;
-                    self.kv_size += val.get_blob_ref().original_len as u64;
-                } else {
-                    self.kv_size += val.value_len() as u64;
-                }
+                self.kv_size += (key.len() + val.user_meta_len()) as u64
+                    + value_blob_ref.map_or(val.value_len() as u64, |r| r.original_len as u64);
                 self.check_current_block_uncompressed_size()?;
                 self.key_hashes.push(farmhash::fingerprint64(key));
                 if self.smallest.is_empty() {
@@ -513,6 +548,16 @@ impl<DataBlockBuilder: BlockBuilder> BuilderImpl<DataBlockBuilder> {
                     self.tombs += 1;
                 }
             }
+        }
+        // Blob and eligible-inline totals include every version; `kv_size`
+        // above only counts the latest version of each key.
+        if let Some(blob_ref) = value_blob_ref {
+            self.total_blob_size += blob_ref.len as u64;
+        } else if self
+            .min_blob_size
+            .is_some_and(|min_blob_size| val.value_len() >= min_blob_size as usize)
+        {
+            self.blob_eligible_inline_size += val.value_len() as u64;
         }
         if self.is_lock_cf && !val.get_value().is_empty() {
             // Lock-CF files in generic engine tests may contain arbitrary bytes
@@ -659,11 +704,30 @@ impl<DataBlockBuilder: BlockBuilder> BuilderImpl<DataBlockBuilder> {
         Self::add_property(buf, PROP_KEY_OLD_ENTRIES, &self.old_entries.to_le_bytes());
         Self::add_property(buf, PROP_KEY_TOMBS, &self.tombs.to_le_bytes());
         Self::add_property(buf, PROP_KEY_KV_SIZE, &self.kv_size.to_le_bytes());
+        #[cfg(test)]
+        let write_old_kv_size = !self.skip_old_kv_size;
+        #[cfg(not(test))]
+        let write_old_kv_size = true;
+        if write_old_kv_size {
+            Self::add_property(buf, PROP_KEY_OLD_KV_SIZE, &self.old_kv_size.to_le_bytes());
+            Self::add_property(
+                buf,
+                PROP_KEY_OLD_BLOB_SIZE,
+                &self.old_blob_size.to_le_bytes(),
+            );
+        }
         Self::add_property(
             buf,
             PROP_KEY_IN_USE_TOTAL_BLOB_SIZE,
             &self.total_blob_size.to_le_bytes(),
         );
+        if self.min_blob_size.is_some() {
+            Self::add_property(
+                buf,
+                PROP_KEY_BLOB_ELIGIBLE_INLINE_SIZE,
+                &self.blob_eligible_inline_size.to_le_bytes(),
+            );
+        }
         if let Some(encryption_key) = &self.encryption_key {
             Self::add_property(
                 buf,
@@ -801,6 +865,14 @@ impl FormatBuilder {
         }
     }
 
+    /// Records the inline-value bytes eligible for blob separation.
+    pub(crate) fn set_min_blob_size(&mut self, min_blob_size: u32) {
+        match &mut self.0 {
+            FormatBuilderImpl::BlockV1(builder) => builder.set_min_blob_size(min_blob_size),
+            FormatBuilderImpl::SplitColumns(builder) => builder.set_min_blob_size(min_blob_size),
+        }
+    }
+
     /// Returns a capacity estimate for the finished SST.
     pub(crate) fn estimated_size(&self) -> usize {
         match &self.0 {
@@ -843,6 +915,14 @@ impl FormatBuilder {
             FormatBuilderImpl::BlockV1(builder) => builder.get_total_blob_size(),
             FormatBuilderImpl::SplitColumns(builder) => builder.get_total_blob_size(),
         }
+    }
+}
+
+#[cfg(test)]
+impl Builder {
+    /// Omits old-version sizing properties to exercise legacy SST reads.
+    pub fn skip_old_kv_size(&mut self) {
+        self.0.skip_old_kv_size = true;
     }
 }
 

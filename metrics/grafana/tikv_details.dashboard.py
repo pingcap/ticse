@@ -3116,6 +3116,110 @@ def LocalReader() -> RowPanel:
     return layout.row_panel
 
 
+def SchedulerKeyspaceMetrics() -> RowPanel:
+    layout = Layout(title="Scheduler Keyspace Metrics")
+    selectors = ['name="sched-yatp-pool"', 'keyspace_id=~"$keyspace_id"']
+    labels = ["instance", "keyspace_id"]
+    prefix = "tikv_yatp_pool_keyspace_"
+
+    def histogram(title, metric, description, unit=UNITS.SECONDS, fallback_metric=None):
+        return graph_panel_histogram_quantiles(
+            title=title,
+            description=description,
+            yaxes=yaxes(left_format=unit),
+            metric=prefix + metric,
+            label_selectors=selectors,
+            fallback_metric=prefix + fallback_metric if fallback_metric else None,
+            by_labels=labels,
+            hide_p9999=True,
+            hide_count=True,
+            additional_groupby=False,
+        )
+
+    layout.row(
+        [
+            histogram(
+                "Scheduler Poll CPU Duration",
+                "task_slice_cpu_duration_seconds",
+                "Thread CPU time inside each poll; includes work after an early RPC response.",
+            ),
+            histogram(
+                "Scheduler Task Active Wall Duration",
+                "task_active_wall_duration_seconds",
+                "Total wall time inside all polls of a completed task, including work after an early RPC response. Excludes queued and suspended time. Cancelled tasks have no completion sample; older TiKV versions do not provide this distribution.",
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Scheduler CPU and Poll Wall Time Rate",
+                description="CPU seconds/second measures cores consumed by task polls. Wall seconds/second measures poll occupancy, including preemption; neither includes suspended I/O time.",
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            prefix + metric, label_selectors=selectors, by_labels=labels
+                        ),
+                        legend_format=label + "-{{instance}}-KSID-{{keyspace_id}}",
+                        additional_groupby=False,
+                    )
+                    for metric, label in [
+                        ("task_slice_cpu_duration_seconds_sum", "CPU"),
+                        ("task_wall_seconds_total", "wall"),
+                    ]
+                ],
+            ),
+            histogram(
+                "Scheduler Dispatch Queue Wait",
+                "task_dispatch_wait_duration_seconds",
+                "Enqueue to worker dispatch, including the first dispatch, wakeups and cooperative requeues. Excludes suspended time and immediate repolls; available with or without fairness. Older TiKV versions fall back to fair-queue enqueue-to-pop wait.",
+                fallback_metric="fair_queue_task_slice_wait_duration_seconds",
+            ),
+        ]
+    )
+    layout.row(
+        [
+            histogram(
+                "Scheduler Fair Queue Length",
+                "fair_queue_length",
+                "Fairness only: per-keyspace runnable queue length sampled before each push, not an instantaneous gauge.",
+                unit=UNITS.SHORT,
+            ),
+            histogram(
+                "Scheduler Fair Queue Waited Slices",
+                "fair_queue_task_slice_waits",
+                "Fairness only: successful pool-wide pops while this slice was queued, including the same tenant.",
+                unit=UNITS.SHORT,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            histogram(
+                "Scheduler Fair Scheduling Interval",
+                "fair_queue_task_slice_schedule_interval_seconds",
+                "Fairness only: time since the later of this tenant's previous pop and this slice's enqueue; excludes idle gaps without work.",
+            ),
+            graph_panel(
+                title="Scheduler Registered Keyspace Groups",
+                description="Registered fair-queue groups, including idle groups awaiting cleanup. Updated by periodic queue maintenance; not a count of currently runnable tenants.",
+                targets=[
+                    target(
+                        expr=expr_max(
+                            prefix + "fair_queue_group_count",
+                            label_selectors=['name="sched-yatp-pool"'],
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{instance}}",
+                        additional_groupby=False,
+                    )
+                ],
+            ),
+        ]
+    )
+    return layout.row_panel
+
+
 def UnifiedReadPool() -> RowPanel:
     layout = Layout(title="Unified Read Pool")
     yatp_keyspace_label_selectors = [
@@ -3124,7 +3228,7 @@ def UnifiedReadPool() -> RowPanel:
     ]
     yatp_keyspace_by_labels = ["keyspace_id"]
 
-    def keyspace_task_time_per_slice_expr(metric: str):
+    def keyspace_task_time_per_dispatch_expr(metric: str):
         return expr_operator(
             expr_operator(
                 expr_sum_rate(
@@ -3134,7 +3238,8 @@ def UnifiedReadPool() -> RowPanel:
                 ),
                 "/",
                 expr_sum_rate(
-                    "tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count",
+                    "tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_count",
+                    fallback_metric="tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count",
                     label_selectors=yatp_keyspace_label_selectors,
                     by_labels=yatp_keyspace_by_labels,
                 ),
@@ -3286,10 +3391,11 @@ def UnifiedReadPool() -> RowPanel:
                 ],
             ),
             graph_panel_histogram_quantiles(
-                title="Keyspace Fair Queue Slice Wait Duration",
-                description="Duration from pushing a task slice into the YATP keyspace fair queue to popping it for each keyspace.",
+                title="Keyspace Dispatch Queue Wait Duration",
+                description="Enqueue to worker dispatch, including the first dispatch; excludes suspended time and immediate repolls. Available with or without fairness. Older TiKV versions fall back to fair-queue enqueue-to-pop wait.",
                 yaxes=yaxes(left_format=UNITS.SECONDS),
-                metric="tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds",
+                metric="tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds",
+                fallback_metric="tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds",
                 label_selectors=yatp_keyspace_label_selectors,
                 by_labels=yatp_keyspace_by_labels,
                 hide_p9999=True,
@@ -3325,18 +3431,18 @@ def UnifiedReadPool() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Keyspace Avg Task CPU / Wall Time Per Slice",
-                description="Average CPU and wall time consumed by each popped YATP read-pool task slice for each keyspace.",
+                title="Keyspace Avg Task CPU / Wall Time Per Dispatch",
+                description="Average CPU and wall time per YATP read-pool dispatch for each keyspace. Older TiKV versions use fair-queue pops as the denominator.",
                 yaxes=yaxes(left_format=UNITS.MILLI_SECONDS),
                 targets=[
                     target(
-                        expr=keyspace_task_time_per_slice_expr(
+                        expr=keyspace_task_time_per_dispatch_expr(
                             "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum"
                         ),
                         legend_format="cpu-KSID-{{keyspace_id}}",
                     ),
                     target(
-                        expr=keyspace_task_time_per_slice_expr(
+                        expr=keyspace_task_time_per_dispatch_expr(
                             "tikv_yatp_pool_keyspace_task_wall_seconds_total"
                         ),
                         legend_format="wall-KSID-{{keyspace_id}}",
@@ -6396,6 +6502,7 @@ def IA() -> RowPanel:
         [
             graph_panel(
                 title="IA Segment Memory Cache",
+                description="Resident segment map bytes: small queue and pending disk writes in disk mode; small and main queues in memory mode. The small queue target is not a total memory limit.",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 targets=[
                     target(
@@ -6408,25 +6515,32 @@ def IA() -> RowPanel:
                         expr=expr_max(
                             "kv_engine_ia_small_queue_capacity",
                         ),
-                        legend_format="cap-{{instance}}",
+                        legend_format="small-target-{{instance}}",
                     ),
                 ],
             ),
             graph_panel(
                 title="IA Segment Disk Cache",
+                description="Logical main queue bytes for disk or memory segment storage, compared with the configured target. Memory backing retained by readers after eviction is shown separately under Cloud Worker Service.",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 targets=[
                     target(
-                        expr=expr_max(
-                            "kv_engine_ia_manager_segments_disk_size",
+                        expr=expr_max("kv_engine_ia_memory_store_main_bytes"),
+                        legend_format="used-memfs-{{instance}}",
+                    ),
+                    target(
+                        expr=expr_operator(
+                            expr_max("kv_engine_ia_manager_segments_disk_size"),
+                            "unless",
+                            expr_max("kv_engine_ia_memory_store_main_bytes"),
                         ),
-                        legend_format="used-{{instance}}",
+                        legend_format="used-disk-{{instance}}",
                     ),
                     target(
                         expr=expr_max(
                             "kv_engine_ia_main_queue_capacity",
                         ),
-                        legend_format="cap-{{instance}}",
+                        legend_format="target-{{instance}}",
                     ),
                 ],
             ),
@@ -7081,6 +7195,121 @@ def CloudWorkerService(
     copr_worker_prefetch_selectors: list[str] = ['instance=~"$worker_instance"'],
 ) -> RowPanel:
     layout = Layout(title="Cloud Worker Service")
+    fair_selectors = [
+        'name="cop-worker"',
+        'instance=~"$worker_instance"',
+        'keyspace_id=~"$keyspace_id"',
+    ]
+    fair_groups = ["instance", "keyspace_id"]
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="Worker Fair Queue Length",
+                description="Per-keyspace queued slices sampled before enqueue. These are histogram quantiles, not instantaneous queue depth.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                metric="tikv_yatp_pool_keyspace_fair_queue_length",
+                label_selectors=fair_selectors,
+                by_labels=fair_groups,
+                skip_default_instance=True,
+                hide_count=True,
+                hide_p9999=True,
+                additional_groupby=False,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Worker Dispatch Queue Wait",
+                description="Enqueue to worker dispatch for each task slice, by worker and keyspace. Excludes suspended time.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                metric="tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds",
+                label_selectors=fair_selectors,
+                by_labels=fair_groups,
+                skip_default_instance=True,
+                hide_count=True,
+                hide_p9999=True,
+                additional_groupby=False,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Worker Fair Keyspace Groups",
+                description="Keyspace groups retained in the worker fair queue, including idle groups until periodic cleanup.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_yatp_pool_keyspace_fair_queue_group_count",
+                            label_selectors=[
+                                'name="cop-worker"',
+                                'instance=~"$worker_instance"',
+                            ],
+                            by_labels=["instance"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{instance}}",
+                    )
+                ],
+            ),
+            graph_panel_histogram_quantiles(
+                title="Worker Keyspace CPU Slice",
+                description="Thread CPU time per worker task poll, by worker and keyspace.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                metric="tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds",
+                label_selectors=fair_selectors,
+                by_labels=fair_groups,
+                skip_default_instance=True,
+                hide_count=True,
+                hide_p9999=True,
+                additional_groupby=False,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Worker Keyspace CPU / Poll Wall Time Rate",
+                description="CPU and wall seconds spent inside execution polls per second. Excludes queue and asynchronous IO wait, not request E2E latency.",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            metric,
+                            label_selectors=fair_selectors,
+                            by_labels=fair_groups,
+                            skip_default_instance=True,
+                        ),
+                        legend_format=label + "-{{instance}}-KSID-{{keyspace_id}}",
+                    )
+                    for metric, label in [
+                        (
+                            "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum",
+                            "cpu",
+                        ),
+                        ("tikv_yatp_pool_keyspace_task_wall_seconds_total", "wall"),
+                    ]
+                ],
+            ),
+            graph_panel(
+                title="Worker Synchronous IA Reads",
+                description="Cumulative synchronous IA reads entered on the cop-worker fair pool since process start. Any positive value is unexpected. Uses the total so the first observed event is visible. Zero counters are omitted by /metrics, so no data does not prove zero reads. Check scrape health and metric retention. Keyspace and backtrace are in the worker warning log.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "kv_engine_ia_cop_worker_sync_read_total",
+                            label_selectors=[
+                                copr_process_selector,
+                                'instance=~"$worker_instance"',
+                            ],
+                            by_labels=["instance"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{instance}}",
+                    )
+                ],
+            ),
+        ]
+    )
     copr_cpu_quota = expr_operator(
         expr_simple(
             "container_spec_cpu_quota",
@@ -7474,7 +7703,7 @@ def CloudWorkerService(
             ),
             graph_panel(
                 title="Memory Limiter Usage",
-                description="Number of bytes are currently being used by requests limited by memory limiter",
+                description="Shared worker admission usage: request estimates plus IA memory-mode download, normalization and live backing reservations. Not process RSS.",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 targets=[
                     target(
@@ -7483,6 +7712,50 @@ def CloudWorkerService(
                             label_selectors=['instance=~"$worker_instance"'],
                         ),
                         additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="IA Memory Backing and Read Reservations",
+                description="Live payload backing includes readers after eviction. Cache/transient identify cache admission versus bypass. Read reservations show expected source bytes until consumption or cancellation; normalization space is also charged to the shared worker limiter. These series are not total memory usage or RSS.",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "kv_engine_ia_memory_store_backing_bytes",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            by_labels=["instance", "pool"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="backing-{{pool}}-{{instance}}",
+                    ),
+                    target(
+                        expr=expr_max(
+                            "kv_engine_ia_memory_store_read_reserved_bytes",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="read-reserved-{{instance}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="IA Memory Admission Outcomes",
+                description="Demand reads that bypass cache retention and speculative prefetches skipped by memory admission. Does not count every successful admission or failed demand read.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_ia_memory_store_admission_total",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            by_labels=["instance", "outcome"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{outcome}}-{{instance}}",
                     ),
                 ],
             ),
@@ -10782,6 +11055,7 @@ dashboard = Dashboard(
         FlowControl(),
         Scheduler(),
         SchedulerWorkerPool(),
+        SchedulerKeyspaceMetrics(),
         Yatp(),
         SchedulerCommands(),
         CoprocessorOverview(),

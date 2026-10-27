@@ -199,15 +199,22 @@ impl MemoryLimiter {
     }
 
     pub fn acquire(&self, request: u64) -> Result<MemoryLimiterGuard, u64 /* exceeded size */> {
-        if request > self.cap {
-            return Err(request - self.cap);
+        self.acquire_with_limit(request, self.cap)
+    }
+
+    /// Charge the same usage counter under a lower admission limit, leaving
+    /// headroom for higher-priority callers. The hard capacity still applies.
+    pub fn acquire_with_limit(&self, request: u64, limit: u64) -> Result<MemoryLimiterGuard, u64> {
+        let limit = limit.min(self.cap);
+        if request > limit {
+            return Err(request - limit);
         }
 
         if request > 0 {
             let after = self.used.fetch_add(request, Ordering::AcqRel) + request;
-            if after > self.cap {
+            if after > limit {
                 self.release(request, false);
-                return Err(after - self.cap);
+                return Err(after - limit);
             }
             self.set_metric(after);
         }
@@ -252,6 +259,19 @@ impl MemoryLimiter {
 pub struct MemoryLimiterGuard {
     limiter: MemoryLimiter,
     request: u64,
+}
+
+impl MemoryLimiterGuard {
+    /// Transfer part of this reservation without releasing or reacquiring
+    /// quota.
+    pub fn split(&mut self, bytes: u64) -> Self {
+        assert!(bytes <= self.request);
+        self.request -= bytes;
+        Self {
+            limiter: self.limiter.clone(),
+            request: bytes,
+        }
+    }
 }
 
 impl Drop for MemoryLimiterGuard {
@@ -411,14 +431,26 @@ mod tests {
         assert_eq!(limiter.used(), 0);
         assert_eq!(limiter.cap, cap);
 
-        let guard = limiter.acquire(512).unwrap();
+        let mut guard = limiter.acquire(512).unwrap();
         assert_eq!(limiter.used(), 512);
+        // Lower-priority admission uses the same counter and leaves headroom.
+        assert!(matches!(limiter.acquire_with_limit(257, 768), Err(1)));
+        assert_eq!(limiter.used(), 512);
+        let retained = limiter.acquire_with_limit(256, 768).unwrap();
+        assert!(matches!(limiter.acquire_with_limit(1, 768), Err(1)));
+        let demand = limiter.acquire(256).unwrap();
+        assert!(matches!(limiter.acquire_with_limit(1, u64::MAX), Err(1)));
+        drop((retained, demand));
         let guard1 = limiter.acquire(512).unwrap();
         assert_eq!(limiter.used(), cap);
 
         assert!(matches!(limiter.acquire(1), Err(1)));
 
+        let backing = guard.split(256);
+        assert_eq!(limiter.used(), cap);
         drop(guard);
+        assert_eq!(limiter.used(), 768);
+        drop(backing);
         assert_eq!(limiter.used(), 512);
         drop(guard1);
         assert_eq!(limiter.used(), 0);

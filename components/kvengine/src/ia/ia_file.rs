@@ -1,6 +1,7 @@
 // Copyright 2024 PingCAP, Inc.
 
 use std::{
+    cell::Cell,
     collections::HashSet,
     convert::TryFrom,
     fmt, fs,
@@ -28,7 +29,9 @@ use crate::{
             FileSegmentIdent, FileSegmentPosition, SegmentHandle, TABLE_META_LOCAL_FILE_SUFFIX,
         },
     },
-    metrics::{ENGINE_IA_SYNC_READ_COUNTER, PREPARE_COUNTER_VEC},
+    metrics::{
+        ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER, ENGINE_IA_SYNC_READ_COUNTER, PREPARE_COUNTER_VEC,
+    },
     new_blob_filename, new_columnar_filename, new_fts_dedicated_filename, new_fts_packed_filename,
     new_sst_filename, new_vector_index_filename,
     table::{
@@ -37,11 +40,25 @@ use crate::{
         columnar::{ColumnarFileFooter, TableMeta, TableOffsets},
         file::{File, FileMmapGuard, InMemFile, MmapData},
         search, sstable,
-        sstable::{Index, SsTable},
+        sstable::SsTable,
         tiny_meta::{SstTinyMeta, TypedTinyMeta},
         vector_index::VectorIndexFileFooter,
     },
 };
+
+thread_local! {
+    static COP_WORKER_KEYSPACE: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// Identifies synchronous IA fallbacks during one cop-worker execution poll.
+/// The context is restored on return or unwind and must not span an await.
+pub fn with_cop_worker_read_context<T>(keyspace_id: u32, poll: impl FnOnce() -> T) -> T {
+    let previous = COP_WORKER_KEYSPACE.replace(Some(keyspace_id));
+    tikv_util::defer! {
+        COP_WORKER_KEYSPACE.set(previous)
+    }
+    poll()
+}
 
 #[derive(Clone)]
 pub struct IaFile {
@@ -189,36 +206,13 @@ impl IaFile {
     }
 
     fn generate_segment_offsets_for_sst(&mut self, footer: &sstable::Footer) -> Result<()> {
-        let segment_size = self.mgr.segment_size();
-        let mut builder = SegmentOffsetsBuilder::new(segment_size as u64);
-
-        let idx_data = self.read_table_meta(footer.index_offset as u64, footer.index_len())?;
-        sstable::validate_checksum_with_fix(
-            &idx_data,
-            footer,
+        self.segment_offsets = sst_segment_offsets(
             self.table_meta_file.as_ref(),
-            &EncryptionState::Disabled,
-        )?;
-        let idx = sstable::Index::new(idx_data)?;
-        builder.push_from_sstable_idx(&idx);
-        builder.push_boundary(footer.data_len() as u64);
-
-        if footer.old_data_len() > 0 {
-            debug_assert!(footer.old_index_len() > 0);
-            let old_idx_data =
-                self.read_table_meta(footer.old_index_offset as u64, footer.old_index_len())?;
-            sstable::validate_checksum_with_fix(
-                &old_idx_data,
-                footer,
-                self.table_meta_file.as_ref(),
-                &EncryptionState::Disabled,
-            )?;
-            let old_idx = sstable::Index::new(old_idx_data)?;
-            builder.push_from_sstable_idx(&old_idx);
-            builder.push_boundary((footer.data_len() + footer.old_data_len()) as u64);
-        }
-
-        self.segment_offsets = builder.finish();
+            self.table_meta_off,
+            footer,
+            self.mgr.segment_size() as u64,
+        )?
+        .offsets;
         debug!("generate segment offsets: {:?}", self.segment_offsets; "file_id" => self.id);
         Ok(())
     }
@@ -265,7 +259,7 @@ impl IaFile {
                 builder.push_from_columnar_table_meta(&table_meta);
                 builder.push_boundary(table_meta_off + idx_start as u64);
             }
-            f.segment_offsets = builder.finish();
+            f.segment_offsets = builder.finish().offsets;
         }
 
         debug!("{} ia open for columnar: {:?}", id, f);
@@ -431,6 +425,7 @@ impl IaFile {
 
         let meta_size = table_meta_file.size();
         let table_meta_off = footer.index_offset as u64;
+        footer.validate(table_meta_off + meta_size)?;
         let segment_size = mgr.segment_size() as u64;
         let mut f = Self {
             id,
@@ -443,14 +438,13 @@ impl IaFile {
             from_ia_region,
         };
 
-        let table_offsets_data = f.read_table_meta(table_meta_off, footer.index_len())?;
-        let mut builder = SegmentOffsetsBuilder::new(segment_size);
-        let index = Index::new_for_blob(table_offsets_data)?;
-        for pos in 0..index.num_blocks() {
-            builder.push_block_off(index.get_block_addr_for_blob(pos) as u64);
-        }
-        builder.push_boundary(table_meta_off);
-        f.segment_offsets = builder.finish();
+        f.segment_offsets = blob_segment_offsets(
+            table_meta_file.as_ref(),
+            table_meta_off,
+            &footer,
+            segment_size,
+        )?
+        .offsets;
 
         Ok(f)
     }
@@ -489,7 +483,7 @@ impl IaFile {
 
     async fn get_segment_handle(&self, ident: FileSegmentIdent) -> Result<SegmentHandle> {
         self.mgr
-            .get_segment_handle(ident, self.ftype, None, self.from_ia_region)
+            .get_segment_handle(ident, self.ftype, None, self.from_ia_region, true)
             .await
     }
 
@@ -498,6 +492,9 @@ impl IaFile {
     }
 
     /// Used for remote-cop scene.
+    ///
+    /// When `dfs` is provided, the caller must poll this future on a runtime
+    /// supported by that DFS implementation.
     pub async fn prepare_table_meta(
         file_id: u64,
         ftype: FileType,
@@ -639,25 +636,40 @@ impl File for IaFile {
     }
 
     fn read(&self, off: u64, length: usize) -> Result<Bytes> {
+        let cop_worker_keyspace = COP_WORKER_KEYSPACE.get();
+        if let Some(keyspace_id) = cop_worker_keyspace {
+            // Count before blocking so a stuck fallback remains observable.
+            // Keep keyspace in the log instead of an unbounded metric label.
+            ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER.inc();
+            let bt = backtrace::Backtrace::new();
+            warn!("sync IA read on cop-worker";
+                "keyspace_id" => keyspace_id, "file_id" => self.id,
+                "offset" => off, "length" => length, "bt" => ?bt);
+        }
+        fail::fail_point!("ia_file_sync_read");
         let (_guard, timeout): (Arc<()>, _) = self.mgr.acquire_sync_read().expect("acquire");
         let this = self.clone();
-        let res = tokio::task::block_in_place(move || {
-            let task = async move {
-                let res = tokio::time::timeout(timeout, this.read_async(off, length)).await;
-                drop(_guard);
-                res
-            };
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.block_on(task)
-            } else {
-                self.mgr.runtime_handle().block_on(task)
-            }
+        let res = super::memory::without_memory_limit_abort(|| {
+            tokio::task::block_in_place(move || {
+                let task = async move {
+                    let res = tokio::time::timeout(timeout, this.read_async(off, length)).await;
+                    drop(_guard);
+                    res
+                };
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.block_on(task)
+                } else {
+                    self.mgr.runtime_handle().block_on(task)
+                }
+            })
         })
         .expect("timeout");
 
         ENGINE_IA_SYNC_READ_COUNTER.inc();
-        let bt = backtrace::Backtrace::new();
-        warn!("sync read IA file"; "id" => self.id(), "off" => off, "len" => length, "bt" => ?bt);
+        if cop_worker_keyspace.is_none() {
+            let bt = backtrace::Backtrace::new();
+            warn!("sync read IA file"; "id" => self.id(), "off" => off, "len" => length, "bt" => ?bt);
+        }
         res
     }
 
@@ -800,10 +812,83 @@ impl IaMmapSource {
     }
 }
 
+/// Returns an SST's segment boundaries and largest main-region block, read from
+/// the index in its meta tail. `meta_file` starts at `table_meta_off` in the
+/// actual file; the caller must verify that `table_meta_off` matches
+/// `footer.meta_offset()` before calling. New-region boundaries come first and
+/// end at `footer.data_len()`, then the old region's.
+pub fn sst_segment_offsets(
+    meta_file: &dyn File,
+    table_meta_off: u64,
+    footer: &sstable::Footer,
+    segment_size: u64,
+) -> Result<SegmentOffsets> {
+    let read_meta = |off: u64, len: usize| meta_file.read(off - table_meta_off, len);
+    let mut builder = SegmentOffsetsBuilder::new(segment_size);
+
+    let idx_data = read_meta(footer.index_offset as u64, footer.index_len())?;
+    sstable::validate_checksum_with_fix(&idx_data, footer, meta_file, &EncryptionState::Disabled)?;
+    builder.push_from_sstable_idx(&sstable::Index::new(idx_data)?);
+    builder.push_boundary(footer.data_len() as u64);
+    // Old blocks are bounded by `old_kv_size`; a hot row's old block must not be
+    // scaled again as if it held main-region entries.
+    let max_main_block_size = builder.max_block_size;
+
+    if footer.old_data_len() > 0 {
+        debug_assert!(footer.old_index_len() > 0);
+        let old_idx_data = read_meta(footer.old_index_offset as u64, footer.old_index_len())?;
+        sstable::validate_checksum_with_fix(
+            &old_idx_data,
+            footer,
+            meta_file,
+            &EncryptionState::Disabled,
+        )?;
+        builder.push_from_sstable_idx(&sstable::Index::new(old_idx_data)?);
+        builder.push_boundary((footer.data_len() + footer.old_data_len()) as u64);
+    }
+    let mut segments = builder.finish();
+    segments.max_block_size = max_main_block_size;
+    Ok(segments)
+}
+
+/// Reads a blob table's index out of its meta tail and returns the file's
+/// segment boundaries and largest block, which for a blob table is its largest
+/// entry. `meta_file` is the meta tail downloaded at open; the caller must
+/// verify that `table_meta_off` matches `footer.index_offset` before calling.
+pub fn blob_segment_offsets(
+    meta_file: &dyn File,
+    table_meta_off: u64,
+    footer: &blobtable::builder::BlobFooter,
+    segment_size: u64,
+) -> Result<SegmentOffsets> {
+    // A blob table's meta tail starts at its index, so the index is at offset 0.
+    let index_data = meta_file.read(0, footer.index_len())?;
+    let index = BlobTable::parse_index(footer, index_data)?;
+    let mut builder = SegmentOffsetsBuilder::new(segment_size);
+    for pos in 0..index.num_blocks() {
+        builder.push_block_off(index.get_block_addr_for_blob(pos) as u64);
+    }
+    builder.push_boundary(table_meta_off);
+    Ok(builder.finish())
+}
+
+/// What `SegmentOffsetsBuilder` produces for one file.
+pub struct SegmentOffsets {
+    /// The segment boundaries a read aligns to.
+    pub offsets: Vec<u64>,
+    /// The largest block: of the main region for an SST, of the file for a blob
+    /// table. `offsets` cannot give it, so the builder tracks it as the blocks
+    /// go in. Zero when no block was pushed, and meaningless for columnar.
+    pub max_block_size: u64,
+}
+
 struct SegmentOffsetsBuilder {
     segment_size: u64,
     offsets: Vec<u64>,
     last_off: u64,
+    /// Start of the block not yet closed, taken by the offset that ends it.
+    open_block_off: Option<u64>,
+    max_block_size: u64,
 }
 
 impl SegmentOffsetsBuilder {
@@ -813,19 +898,33 @@ impl SegmentOffsetsBuilder {
             segment_size,
             offsets: vec![0],
             last_off: 0,
+            open_block_off: None,
+            max_block_size: 0,
         }
     }
 
     fn push_block_off(&mut self, off: u64) {
+        self.close_block(off);
         if off >= self.last_off + self.segment_size {
             self.push_boundary(off);
         }
+        self.open_block_off = Some(off);
     }
 
     fn push_boundary(&mut self, off: u64) {
         debug_assert!(off > self.last_off);
+        // A region's end closes its last block, which no block start follows.
+        // Coming from `push_block_off` this is a no-op: that block is closed
+        // already, by the offset that is becoming this boundary.
+        self.close_block(off);
         self.offsets.push(off);
         self.last_off = off;
+    }
+
+    fn close_block(&mut self, end_off: u64) {
+        if let Some(start_off) = self.open_block_off.take() {
+            self.max_block_size = self.max_block_size.max(end_off.saturating_sub(start_off));
+        }
     }
 
     fn push_from_sstable_idx(&mut self, idx: &sstable::Index) {
@@ -856,8 +955,11 @@ impl SegmentOffsetsBuilder {
         }
     }
 
-    fn finish(self) -> Vec<u64> {
-        self.offsets
+    fn finish(self) -> SegmentOffsets {
+        SegmentOffsets {
+            offsets: self.offsets,
+            max_block_size: self.max_block_size,
+        }
     }
 }
 
@@ -1042,6 +1144,236 @@ impl IaFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::table::{
+        InnerKey, NO_COMPRESSION, Value,
+        blobtable::{
+            blobtable::BlobTable,
+            builder::{BlobFooter, BlobTableBuilder},
+        },
+        sstable::{SsTable, test_util::new_table_builder_for_test},
+    };
+
+    #[test]
+    fn test_sst_segment_offsets_cover_both_regions() {
+        let mut builder = new_table_builder_for_test(1);
+        for i in 0..500 {
+            let key = format!("{:08}", i);
+            // Two versions per key: the older one lands in the old region.
+            for version in [2u64, 1] {
+                let value_buf = Value::encode_buf(0u8, &[0], version, key.as_bytes());
+                let value = Value::decode(value_buf.as_slice());
+                builder
+                    .add(InnerKey::from_inner_buf(key.as_bytes()), &value, None)
+                    .unwrap();
+            }
+        }
+        let mut buf = Vec::with_capacity(builder.estimated_size());
+        let res = builder.finish(0, &mut buf).unwrap();
+        let meta_off = res.meta_offset as u64;
+        let meta_file = InMemFile::new(1, Bytes::copy_from_slice(&buf[res.meta_offset as usize..]));
+        let footer_data = meta_file.read_footer(SsTable::footer_size()).unwrap();
+        let mut footer = sstable::Footer::default();
+        footer.unmarshal(&footer_data);
+        assert!(footer.is_match());
+        assert!(footer.old_data_len() > 0, "want an old region in this test");
+
+        let offsets = sst_segment_offsets(&meta_file, meta_off, &footer, 1024)
+            .unwrap()
+            .offsets;
+        assert_eq!(offsets[0], 0);
+        assert!(offsets.windows(2).all(|w| w[0] < w[1]));
+        let new_region_end = footer.data_len() as u64;
+        let old_region_end = (footer.data_len() + footer.old_data_len()) as u64;
+        assert!(offsets.contains(&new_region_end));
+        assert_eq!(*offsets.last().unwrap(), old_region_end);
+        assert!(offsets.len() > 3, "1 KiB segments over both regions");
+    }
+
+    #[test]
+    fn test_blob_segment_offsets_end_at_the_meta_tail() {
+        let mut builder = BlobTableBuilder::new(2, NO_COMPRESSION, 0, 0, 512, None);
+        for i in 0..64 {
+            let key = format!("{:08}", i);
+            let blob = vec![i as u8; 200];
+            builder
+                .add_blob(InnerKey::from_inner_buf(key.as_bytes()), 0, &blob, None)
+                .unwrap();
+        }
+        let data = builder.finish();
+        let footer_data = &data[data.len() - BlobTable::footer_size()..];
+        let mut footer = BlobFooter::default();
+        footer.unmarshal(footer_data);
+        assert!(footer.is_match());
+
+        let meta_off = footer.index_offset as u64;
+        let meta_file = InMemFile::new(2, data.slice(meta_off as usize..));
+        let offsets = blob_segment_offsets(&meta_file, meta_off, &footer, 1024)
+            .unwrap()
+            .offsets;
+        assert_eq!(offsets[0], 0);
+        assert!(offsets.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(*offsets.last().unwrap(), meta_off);
+        assert!(offsets.len() > 3, "1 KiB segments over the blob data");
+    }
+
+    #[test]
+    fn test_segment_offsets_builder_tracks_the_largest_block() {
+        // (segment size, [(block offsets of a region, that region's end)], want)
+        let cases: [(u64, &[(&[u64], u64)], u64); 4] = [
+            // One block: its size is the whole data region, not 0.
+            (1024, &[(&[0], 700)], 700),
+            // The largest block is the last one, which no block start follows.
+            (1024, &[(&[0, 100, 200], 1200)], 1000),
+            (1024, &[(&[0, 100, 900, 1000], 1100)], 800),
+            // The largest block is in the old region.
+            (64, &[(&[0, 100, 200], 300), (&[300, 400], 1000)], 600),
+        ];
+        for (segment_size, regions, want) in cases {
+            let mut builder = SegmentOffsetsBuilder::new(segment_size);
+            for (block_offs, region_end) in regions {
+                for off in *block_offs {
+                    builder.push_block_off(*off);
+                }
+                builder.push_boundary(*region_end);
+            }
+            assert_eq!(builder.finish().max_block_size, want, "{:?}", regions);
+        }
+    }
+
+    /// The figure scales a main-region block by the file's `kv_size` ratio, so
+    /// a hot row's old block must stay out of it: `old_kv_size` bounds that
+    /// block.
+    #[test]
+    fn test_sst_segment_offsets_report_the_largest_main_block() {
+        const MAIN_VALUE_LEN: usize = 8 * 1024;
+        const OLD_VALUE_LEN: usize = 64 * 1024;
+        let mut builder = new_table_builder_for_test(1);
+        for i in 0..200 {
+            let key = format!("{:08}", i);
+            // The last key has the largest newest version and a much larger old
+            // one, so the main region's last block, closed only by the region
+            // end, is the largest main block and the old region's is larger.
+            let (main_value_len, old_value_len) = if i == 199 {
+                (MAIN_VALUE_LEN, OLD_VALUE_LEN)
+            } else {
+                (1, 1)
+            };
+            for (version, value_len) in [(2u64, main_value_len), (1, old_value_len)] {
+                let value_buf = Value::encode_buf(0u8, &[0], version, &vec![b'v'; value_len]);
+                let value = Value::decode(value_buf.as_slice());
+                builder
+                    .add(InnerKey::from_inner_buf(key.as_bytes()), &value, None)
+                    .unwrap();
+            }
+        }
+        let mut buf = Vec::with_capacity(builder.estimated_size());
+        let res = builder.finish(0, &mut buf).unwrap();
+        let meta_off = res.meta_offset as u64;
+        let meta_file = InMemFile::new(1, Bytes::copy_from_slice(&buf[res.meta_offset as usize..]));
+        let footer_data = meta_file.read_footer(SsTable::footer_size()).unwrap();
+        let mut footer = sstable::Footer::default();
+        footer.unmarshal(&footer_data);
+        assert!(footer.is_match());
+        assert!(footer.old_data_len() > 0, "want an old region in this test");
+
+        let segments = sst_segment_offsets(&meta_file, meta_off, &footer, 1024).unwrap();
+        assert!(
+            segments.max_block_size > MAIN_VALUE_LEN as u64,
+            "the main region's last block holds an 8 KiB value, got {}",
+            segments.max_block_size
+        );
+        // A 1-byte segment puts a boundary on every block, so the largest gap up
+        // to the main region's end is its largest block.
+        let per_block = sst_segment_offsets(&meta_file, meta_off, &footer, 1).unwrap();
+        let main_region_end = footer.data_len() as u64;
+        let largest_main_gap = per_block
+            .offsets
+            .windows(2)
+            .filter(|w| w[1] <= main_region_end)
+            .map(|w| w[1] - w[0])
+            .max()
+            .unwrap();
+        assert_eq!(segments.max_block_size, largest_main_gap);
+    }
+
+    #[test]
+    fn test_blob_segment_offsets_report_the_largest_block() {
+        const BIG_BLOB_LEN: usize = 8 * 1024;
+        let mut builder = BlobTableBuilder::new(2, NO_COMPRESSION, 0, 0, 512, None);
+        for i in 0..64 {
+            let key = format!("{:08}", i);
+            // The oversized entry is the last one, so its block is only closed by
+            // the meta tail.
+            let blob_len = if i == 63 { BIG_BLOB_LEN } else { 200 };
+            builder
+                .add_blob(
+                    InnerKey::from_inner_buf(key.as_bytes()),
+                    0,
+                    &vec![i as u8; blob_len],
+                    None,
+                )
+                .unwrap();
+        }
+        let data = builder.finish();
+        let footer_data = &data[data.len() - BlobTable::footer_size()..];
+        let mut footer = BlobFooter::default();
+        footer.unmarshal(footer_data);
+        assert!(footer.is_match());
+
+        let meta_off = footer.index_offset as u64;
+        let meta_file = InMemFile::new(2, data.slice(meta_off as usize..));
+        let segments = blob_segment_offsets(&meta_file, meta_off, &footer, 1024).unwrap();
+        assert!(
+            (BIG_BLOB_LEN as u64..2 * BIG_BLOB_LEN as u64).contains(&segments.max_block_size),
+            "the last entry is the largest block, got {}",
+            segments.max_block_size
+        );
+    }
+
+    #[test]
+    fn test_sync_read_counter_only_counts_cop_worker_context() {
+        use crate::{
+            dfs::InMemFs,
+            ia::util::{IaCapacity, IaManagerOptionsBuilder},
+        };
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::MemoryCap(1024.into()))
+            .segment_size(64)
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(
+            options,
+            Arc::new(InMemFs::new()),
+            None,
+            runtime.handle().clone().into(),
+        )
+        .unwrap();
+        let file = IaFile {
+            id: 1,
+            size: 4,
+            ftype: FileType::Sst,
+            table_meta_off: 0,
+            segment_offsets: vec![0, 4],
+            table_meta_file: Arc::new(InMemFile::new(1, Bytes::from_static(b"meta"))),
+            mgr,
+            from_ia_region: true,
+        };
+        let before = ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER.get();
+        with_cop_worker_read_context(42, || {
+            assert_eq!(file.read(0, 4).unwrap().as_ref(), b"meta");
+        });
+        assert_eq!(ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER.get(), before + 1);
+        // A later background or OFF read on the same thread is not attributed
+        // to the fair pool. Returning from the poll must restore its context.
+        assert_eq!(file.read(0, 4).unwrap().as_ref(), b"meta");
+        assert_eq!(ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER.get(), before + 1);
+    }
 
     #[test]
     fn test_align_to_segment() {

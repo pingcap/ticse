@@ -3,6 +3,7 @@
 
 mod azure;
 mod config;
+mod gcs_oauth;
 mod metrics;
 mod multipart_upload;
 mod remote_cached;
@@ -31,6 +32,7 @@ pub use config::{
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage};
 use farmhash::fingerprint64;
 use file_system;
+pub use gcs_oauth::GcsOAuthDispatcher;
 pub use metrics::*;
 pub use multipart_upload::*;
 use rand::Rng;
@@ -503,7 +505,7 @@ impl Dfs for InMemFs {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum FileType {
     Sst = 0,

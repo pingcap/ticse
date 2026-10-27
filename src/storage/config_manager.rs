@@ -12,7 +12,7 @@ use file_system::{IoPriority, IoRateLimiter, IoType};
 use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult};
 use strum::IntoEnumIterator;
 use tikv_kv::Engine;
-use tikv_util::config::{ReadableDuration, ReadableSize};
+use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
 
 use crate::storage::{
     TxnScheduler,
@@ -50,23 +50,35 @@ impl<E: Engine, L: LockManager> StorageConfigManager<E, L> {
     }
 
     fn set_block_cache_capacity(&self, capacity: ConfigValue) -> CfgResult<()> {
-        let capacity = match capacity {
+        let capacity: AbsoluteOrPercentSize = match capacity {
             ConfigValue::None => BlockCacheConfig::default_capacity(),
-            capacity => capacity.into(),
+            capacity => capacity.try_into()?,
         };
+        BlockCacheConfig::validate_capacity(capacity)?;
         let kvengine = self
             .engine
             .lock()
             .unwrap()
             .get_kvengine()
             .ok_or("storage engine does not expose kvengine block cache")?;
-        kvengine.set_block_cache_capacity(capacity.0)?;
+        kvengine.set_block_cache_capacity(capacity.as_memory_size())?;
         Ok(())
     }
 }
 
 impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
     fn dispatch(&mut self, mut change: ConfigChange) -> CfgResult<()> {
+        let committed = change
+            .remove("committed_locks_allowed_origins")
+            .map(String::from);
+        let resolved = change
+            .remove("resolved_locks_allowed_origins")
+            .map(String::from);
+        if committed.is_some() || resolved.is_some() {
+            self.runtime_config
+                .lock_hints()
+                .update(committed.as_deref(), resolved.as_deref())?;
+        }
         if let Some(ConfigValue::Module(mut block_cache)) = change.remove("block_cache") {
             if let Some(capacity) = block_cache.remove("capacity") {
                 self.set_block_cache_capacity(capacity)?;
@@ -132,6 +144,10 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
                 .read_reschedule()
                 .set_cloud_store_fair_cpu_checkpoint_entries(v.into());
         }
+        if let Some(v) = change.remove("read_through_lock_cache_size") {
+            self.runtime_config
+                .set_read_through_lock_cache_size(v.into());
+        }
         if let Some(v) = change.remove("enable_get_in_read_pool") {
             self.runtime_config.set_enable_get_in_read_pool(v.into());
         }
@@ -167,6 +183,78 @@ mod tests {
             lock_manager::MockLockManager,
         },
     };
+
+    #[test]
+    fn test_online_lock_hint_policies_validate_and_replace_together() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.validate().unwrap();
+        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .config(cfg.storage.clone())
+            .build()
+            .unwrap();
+        let runtime = storage.get_runtime_config();
+        let original = runtime.lock_hints().snapshot();
+        let controller = ConfigController::new(cfg);
+        controller.register(
+            Module::Storage,
+            Box::new(StorageConfigManager::new(
+                storage.get_engine(),
+                storage.get_concurrency_manager(),
+                Arc::new(IoRateLimiter::new_for_test()),
+                storage.get_scheduler(),
+                runtime.clone(),
+                false,
+            )),
+        );
+
+        let mut context = kvproto::kvrpcpb::Context::default();
+        context.set_committed_locks(vec![1]);
+        context.set_resolved_locks(vec![2]);
+        let mut before = context.clone();
+        original.filter(&mut before);
+        assert!(before.get_committed_locks().is_empty());
+        assert_eq!(before.get_resolved_locks(), &[2]);
+
+        controller
+            .update(std::collections::HashMap::from([
+                (
+                    "storage.committed-locks-allowed-origins".to_owned(),
+                    "*".to_owned(),
+                ),
+                (
+                    "storage.resolved-locks-allowed-origins".to_owned(),
+                    "".to_owned(),
+                ),
+            ]))
+            .unwrap();
+        let mut after = context.clone();
+        runtime.lock_hints().filter(&mut after);
+        assert_eq!(after.get_committed_locks(), &[1]);
+        assert!(after.get_resolved_locks().is_empty());
+
+        controller
+            .update(std::collections::HashMap::from([
+                (
+                    "storage.committed-locks-allowed-origins".to_owned(),
+                    "".to_owned(),
+                ),
+                (
+                    "storage.resolved-locks-allowed-origins".to_owned(),
+                    "!".to_owned(),
+                ),
+            ]))
+            .unwrap_err();
+        let mut unchanged = context.clone();
+        runtime.lock_hints().filter(&mut unchanged);
+        assert_eq!(unchanged, after);
+
+        controller
+            .update_config("storage.resolved-locks-allowed-origins", "*")
+            .unwrap();
+        runtime.lock_hints().filter(&mut context);
+        assert_eq!(context.get_committed_locks(), &[1]);
+        assert_eq!(context.get_resolved_locks(), &[2]);
+    }
 
     #[test]
     fn test_dispatch_updates_only_its_scheduler_extra_cf_scan_mode() {
@@ -221,9 +309,9 @@ mod tests {
     }
 
     #[test]
-    fn test_storage_cfg_update_block_cache() {
+    fn test_storage_cfg_update_block_cache_on_unsupported_engine() {
         let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
-        cfg.storage.block_cache.capacity = Some(ReadableSize::kb(1024));
+        cfg.storage.block_cache.capacity = Some(ReadableSize::kb(1024).into());
         cfg.validate().unwrap();
         let use_separated_scheduler_pool = cfg.storage.use_separated_scheduler_pool;
 
@@ -249,19 +337,11 @@ mod tests {
             )),
         );
 
-        if let Some(kvengine) = storage.get_engine().get_kvengine() {
-            assert_eq!(kvengine.block_cache_capacity(), Some(1024 * 1024));
+        assert!(storage.get_engine().get_kvengine().is_none());
+        assert!(
             cfg_controller
                 .update_config("storage.block-cache.capacity", "2MB")
-                .unwrap();
-            assert_eq!(kvengine.block_cache_capacity(), Some(2 * 1024 * 1024));
-        } else {
-            // Verify that updating capacity on unsupported engines returns an error.
-            assert!(
-                cfg_controller
-                    .update_config("storage.block-cache.capacity", "2MB")
-                    .is_err()
-            );
-        }
+                .is_err()
+        );
     }
 }

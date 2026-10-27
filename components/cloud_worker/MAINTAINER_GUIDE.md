@@ -184,8 +184,16 @@ Dynamic reloading:
 
 IA enablement (conceptual):
 - IA is enabled only when remote cop is enabled,
-  `data_dir` is set, and IA mem/disk caps are non-zero.
+  `data_dir` is set, and the active main-queue cap is non-zero. Disk mode uses
+  `disk-cap`; memory mode uses `memory-main-queue-cap`, whose percentage is
+  based on the process/container memory limit and whose effective capacity is
+  clamped by the shared memory budget.
+  In disk mode, a zero memory cap bypasses the small queue while retaining the
+  disk cache.
 - This avoids IA overhead when the worker is not serving cop requests.
+- In memory mode, RSS pressure is worker-local so embedded workers do not alter
+  TiKV's global high-water state. Pressure sampling runs independently of heap
+  dumping.
 
 --------------------------------------------------------------------------
 ## Server Surface and Request Dispatch
@@ -310,7 +318,84 @@ based on size or policy.
 - The worker reads data from DFS/S3 and can use a remote DFS cache
   to avoid repeated network reads.
 - Timeouts at multiple stages prevent worker overload.
-- Per-keyspace permits ensure fairness.
+- Per-keyspace permits bound concurrency.
+
+### Optional keyspace fair execution
+
+`coprocessor-fairness.enabled` is a startup-only switch, default off. When on,
+snapshot construction, IA prefetch, coprocessor execution and response encoding
+run in one request on the worker-owned `cop-worker` YATP pool. HTTP IO, initial
+request decode, blacklist and limiter waits stay on Tokio. This covers DAG,
+Analyze and checksum. The separate gRPC delegate path keeps its execution policy.
+`SnapCtx::prepare_on_caller` keeps file preparation and segment prefetch futures
+on the caller. Each poll enters the appropriate Tokio IO runtime. Independent
+downloads and blocking file operations retain their existing executors.
+
+The pool reuses the effective Tokio execution-thread count, including explicit
+`CloudWorker::new` test counts. Production derives that count from CPU quota times
+`thread-pool-size-factor`, with the existing clamp and integer conversion. The
+pool uses the shared 10 MiB read-pool stack default, fixed concurrency, Normal
+priority, equal keyspace weights and per-keyspace task admission. Within each
+keyspace, ready task slices run in FIFO order. Yielded or woken tasks join the
+tail, without multilevel demotion or query-history priority. Scheduling IDs still
+use the request start timestamp and task ID. Cancellation registrations remain
+independent. There is no global admission controller or per-keyspace CPU
+cap. The existing coprocessor limiter still bounds in-flight requests and memory.
+
+Each execution poll enters the worker Tokio runtime and scopes tracker and
+resource-metering TLS to that poll. This supports Tokio timers and DFS/IA IO
+without keeping thread-local guards across migration. Execution futures are also
+destroyed inside that runtime context on cancellation. A queued request can be
+cancelled before snapshot construction. Started snapshot construction drains before
+cancellation destroys its owners: txn-file loads and IA-meta reads/writes use
+`spawn_blocking`, whose work can outlive a dropped join handle. Prefetch uses
+caller-owned async DFS futures and is cancellable, as are scan and encoding.
+Cancellation is checked at poll boundaries, after preparation drains (including
+errors), and before publishing a success. The task
+owns the permit and tracker through encoding and owns snapshot accounting until
+scan ends. The processing gauge counts started tasks until they finish, even
+after an HTTP disconnect. Queue wait and preparation consume the original deadline.
+Preparation and scan reach cooperative checkpoints, but individual synchronous operations,
+including protobuf encoding and local file reads, cannot be preempted.
+Pool saturation returns HTTP 503. Both modes create the deadline before waiting
+for a permit. ON anchors it to `handle_start` and uses the remaining budget for
+permit acquisition and execution through encoding. Permit wait timeout remains
+HTTP 503 with `wait_timeout`. After admission, ON deadline failures use
+`process_timeout` and HTTP 500, with protobuf `server_is_busy` when requested.
+OFF retains its existing stage-specific timeout responses and starts tracker
+accounting after snapshot construction. ON includes caller-polled snapshot work
+in request accounting.
+
+The service owner closes admission, cancels and drains tasks, stops the periodic
+maintenance thread, and joins YATP before Tokio and resource metering shut down.
+Idle maintenance uses the existing shared queue/metric cleanup intervals without
+TiKV's automatic scaling manager. Request handles cannot submit after owner
+shutdown. Snapshot draining has no hard time bound: neither per-chunk S3 timeouts
+nor retry limits bound every admission wait or blocking file operation. A shutdown
+timeout must not release resource accounting while those operations still run.
+
+`kv_engine_ia_cop_worker_sync_read_total` records entry into the synchronous IA
+bridge during a fair-pool poll, before it can block. One warning includes keyspace,
+file ID and backtrace. It detects missing async paths without changing read
+results. Ordinary local file reads are still synchronous. The Cloud Worker
+Service dashboard shows this counter per instance as a cumulative total. Any
+positive value is unexpected. `/metrics` omits zero counters, so a rate-only
+alert can miss the first observed read. The scraper must retain
+`kv_engine_ia_cop_worker_sync_read_total`. Missing data is not proof of zero reads.
+
+`coprocessor-keyspace-metrics` is a separate startup-only switch, default false.
+Enable it for the Cloud Worker Service fairness panels, which select
+`name="cop-worker"` and the worker instance/keyspace. Cardinality grows with the
+active worker/keyspace pairs. The scraper must retain `tikv_yatp_.*` and
+`tikv_unified_read_pool_.*`. Queue length is sampled on enqueue and group count
+includes idle groups until cleanup. Response details and finished logs report
+cumulative queue wait, poll wall and poll CPU durations through scan completion.
+Pool metrics also include encoding. `process_duration` remains scan-stage wall
+time, including rescheduling and asynchronous IO waits.
+The response uses the existing `ExecDetailsV2.read_pool_task_details` field.
+The originating CSE node can overwrite it with its own read-pool details, so use
+worker logs and metrics for worker attribution. A separate protobuf field is
+deferred.
 
 ### Timeouts, response size, and DFS cache
 
@@ -347,15 +432,16 @@ Behavior:
 
 ### IA prefetch (when enabled)
 
-If IA is enabled and the request is DAG:
-- The worker prefetches IA segments for the requested key ranges.
-- Cache hit ratios are tracked for observability.
-- If prefetch exceeds the request deadline,
-  the handler returns `503 Service Unavailable`.
+DAG requests discover missing SST/blob segments before execution. Memory stores
+reserve the entire batch before IO, skip it if admission fails, and retain its
+backing through request completion. Protection is capped at half the shared
+budget; it does not reserve that half while idle. RSS pressure skips new prefetch.
+Columnar background prefetch remains opportunistic and does not retain a request
+batch. Dropping either execution mode cancels its outstanding SST prefetch tasks.
 
-Rationale:
-- IA prefetch is helpful when the DFS cache misses.
-- It avoids partially executing large DAG requests.
+Cache-hit ratios are recorded. Prefetch deadline failures follow the error mapping
+below; successful prefetch reduces remote reads during execution but does not
+reserve space for additional cold segments.
 
 ### Error handling
 
@@ -375,6 +461,10 @@ Key metrics:
 - `tikv_worker_remote_cop_request_duration_seconds`
 - Request and failure metrics use bounded top-level request types and
   stage-oriented reasons; pre-admission classification only reads `Request::tp`.
+- Fair-execution cancellation uses failure reason `cancelled`, separate from
+  `process_error`. Execution and HTTP cancellation share one atomic decision
+  for the terminal outcome and failure reason. The first recorded result wins,
+  even if a disconnect races the final execution poll. OFF records directly.
 - Completed scan work is recorded before RU discounting. HTTP request and stage
   duration histograms retain their success-path semantics.
 
@@ -619,17 +709,17 @@ Why a StatefulSet:
 - It avoids complex Deployment rollouts for ephemeral pods.
 
 Shared pool specifics:
-- The pool uses a dedicated StatefulSet and headless Service.
+- aws-shared-cd provisions the StatefulSet and headless Service before `tikv-api`
+  starts and owns images, resources, placement, environment and PVC templates.
+- The scaler requires both resources to exist and only patches the StatefulSet
+  `scale` subresource. Missing resources are errors, never recreated by CSE.
+- Existing shared resources must be imported into deployment state before a CSE
+  upgrade. Dedicated task StatefulSets still use the startup-cached template.
 - Tasks are routed to a specific shared pod to preserve per-task state.
-- The pool scales based on total running tasks and per-pod capacity.
-- The default minimum replica count is zero, so the pool can scale to zero after
-  all shared pods are idle for `shared_idle_pod_expire_sec`; set
-  `worker_scaler.shared_min_replicas = 1` or higher to keep warm replicas.
-- `worker_scaler.shared_sts_config` can override shared-pool pod resources and placement.
-  If it is unset (or invalid), shared pool creation falls back to built-in shared defaults
-  (`request-cpu=4`, `limit-cpu=4`, `request-memory=15Gi`, `limit-memory=15Gi`,
-  `storage-size-gb=64`, `worker-num=1`).
-- Shared StatefulSet uses `persistentVolumeClaimRetentionPolicy.whenScaled=Delete` to let Kubernetes delete PVCs for scaled-down replicas.
+- The pool scales based on total running tasks and per-pod capacity, defaulting to
+  zero minimum replicas after all pods are idle for `shared_idle_pod_expire_sec`.
+- Deployment preserves `persistentVolumeClaimRetentionPolicy.whenScaled=Delete`
+  so Kubernetes deletes PVCs for scaled-down replicas.
 
 ### Per-task volume layout
 
@@ -846,8 +936,8 @@ Why persistence is needed:
 ### Restore execution
 
 Main steps (simplified):
-1. Resolve source and target keyspace names through the injected `PdClient`,
-   which rejects mismatched returned names.
+1. Resolve source and target keyspace names through the PD HTTP control
+   endpoint.
 2. Query each TiKV's DFS-worker status and run instant backup unless every
    worker is disabled.
 3. Resolve restore source and truncate timestamp (PiTR).
@@ -1165,6 +1255,11 @@ common scheduler; they use std threads or Tokio tasks.
 
 --------------------------------------------------------------------------
 ## Data Layout on Disk
+
+With a nonempty `data_dir`, the default-on, restart-only `[io-capacity]` observer
+reports its backing disk as DATA. It reuses the [server observer](../cloud_server/src/io_capacity.rs)
+and metrics, runs on the DFS runtime, and is aborted when worker services stop.
+Workers without a local data directory do not start discovery.
 
 `data_dir` is a common root for worker state:
 

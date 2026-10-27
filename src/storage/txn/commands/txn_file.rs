@@ -406,6 +406,7 @@ impl TxnFileCommand {
             .await;
         snap_iter.set_range(start_key.into(), end_key.into()).await;
         txn_file_iter.rewind();
+        let mut processed = 0;
         while txn_file_iter.valid() && snap_iter.valid() {
             let txn_key = txn_file_iter.key();
             let snap_key = snap_iter.key();
@@ -430,6 +431,8 @@ impl TxnFileCommand {
                     txn_file_iter.next();
                 }
             }
+            processed += 1;
+            super::check_command_batch_reschedule(processed).await;
         }
         Ok(())
     }
@@ -551,7 +554,7 @@ impl TxnFileCommand {
                     conflict_commit_ts: conflict_um.commit_ts.into(),
                     key,
                     primary: lock_prefix.primary.clone(),
-                    reason: Default::default(),
+                    reason: WriteConflictReason::Optimistic,
                 }
                 .into());
             }
@@ -702,7 +705,7 @@ impl TxnFileCommand {
         snap_access: &SnapAccess,
     ) -> MvccResult<Option<TimeStamp>> {
         let mut reader = CloudReader::new(snap_access.clone(), true);
-        for key in keys {
+        for (index, key) in keys.iter().enumerate() {
             let raw_key = key.to_raw()?;
             if snap_access.get_start_key() <= raw_key.as_slice()
                 && raw_key.as_slice() < snap_access.get_end_key()
@@ -730,6 +733,7 @@ impl TxnFileCommand {
                     | Some((commit_ts, WriteType::Lock)) => Ok(Some(commit_ts)),
                 };
             }
+            super::check_command_batch_reschedule(index + 1).await;
         }
         Ok(None)
     }
@@ -897,7 +901,7 @@ impl TxnFileCommand {
             Ok(ProcessResult::Res)
         } else if let Some(keys) = keys {
             let mut cloud_reader = CloudReader::new(snap_access.clone(), true);
-            for key in keys {
+            for (index, key) in keys.into_iter().enumerate() {
                 match self
                     .process_check_txn_status_missing_lock(&mut cloud_reader, key.clone())
                     .await?
@@ -913,6 +917,7 @@ impl TxnFileCommand {
                     }
                     _ => unreachable!(),
                 }
+                super::check_command_batch_reschedule(index + 1).await;
             }
             // Note: normal txn will proceed to write the rollback record when lock not
             // exist. But we can not do so here because when lock file not
@@ -1665,6 +1670,8 @@ impl TxnFilePessimisticActionChecker {
                 WriteConflictReason::SelfRolledBack,
             );
         }
+        // TODO(#6549): Check other transactions' committed EXTRA_CF lock records for
+        // pessimistic txn-file prewrite, including unconstrained SkipCheck entries.
         let should_not_exist = matches!(op, OP_INSERT | OP_CHECK_NOT_EXIST);
         // new version should not exist for insert.
         if !should_not_exist {
@@ -1707,6 +1714,7 @@ impl TxnFilePessimisticActionChecker {
         }
 
         let mut seek_ts = TimeStamp::max();
+        let mut skipped_versions = 0;
         while let Some((commit_ts, write)) = self
             .reader
             .seek_write_with_raw_key(&self.current_raw_key, seek_ts)
@@ -1748,6 +1756,8 @@ impl TxnFilePessimisticActionChecker {
                 // because it's written by CheckSecondaryLocks.
                 if write.write_type == WriteType::Rollback {
                     seek_ts = commit_ts.prev();
+                    skipped_versions += 1;
+                    super::check_command_batch_reschedule(skipped_versions).await;
                     continue;
                 }
 

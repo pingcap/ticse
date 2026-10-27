@@ -183,7 +183,7 @@ impl TrackerSlab {
         if self.slab.len() < SLAB_SHARD_MAX_CAPACITY {
             self.seq = (self.seq + 1) & SEQ_BITS_MASK;
             let key = self.slab.insert(SlabEntry {
-                tracker,
+                tracker: Box::new(tracker),
                 seq: self.seq,
             });
             TrackerToken::new(self.shard_id, self.seq, key)
@@ -204,15 +204,18 @@ impl TrackerSlab {
 
     pub fn remove(&mut self, token: TrackerToken) -> Option<Tracker> {
         if self.get_mut(token).is_some() {
-            Some(self.slab.remove(token.key()).tracker)
+            Some(*self.slab.remove(token.key()).tracker)
         } else {
             None
         }
     }
 }
 
+/// The tracker is boxed because `Slab` never releases vacant slots. An inline
+/// tracker of several hundred bytes would make the initial slots cost about
+/// 10MiB per process and keep the peak of a request burst forever.
 struct SlabEntry {
-    tracker: Tracker,
+    tracker: Box<Tracker>,
     seq: u32,
 }
 

@@ -107,7 +107,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
         let rows = key_locks.len();
         let mut released_locks = ReleasedLocks::new();
         let mut known_txn_status = vec![];
-        for (current_key, current_lock) in key_locks {
+        for (index, (current_key, current_lock)) in key_locks.into_iter().enumerate() {
             txn.start_ts = current_lock.ts;
             reader.start_ts = current_lock.ts;
             let commit_ts = *txn_status
@@ -174,6 +174,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
                 scan_key = Some(current_key);
                 break;
             }
+            super::check_command_batch_reschedule(index + 1).await;
         }
 
         known_txn_status.sort();
