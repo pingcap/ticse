@@ -326,3 +326,75 @@ fn test_three_full_proposer_is_independent_of_witness_business_ceiling() {
     assert_eq!(fsm.peer.raft_group.raft.raft_log.last_index(), 8);
     mark_shutdown();
 }
+
+#[test]
+fn test_witness_wire_envelope_is_checked_before_peer_creation_or_restart() {
+    set_properties(Some(GroupProperties::default()));
+    let (engines, _directory) = crate::store::tests::new_test_engines();
+    let original = load_last_peer_state(&engines.raft, 1).unwrap();
+    let mut config = Config::default();
+    config.raft_max_size_per_msg = tikv_util::config::ReadableSize::mb(512);
+    config.raft_entry_max_size = tikv_util::config::ReadableSize::mb(512);
+    // Generic 3F settings do not invalidate an unused W policy. Introducing W
+    // requires its supported envelope before PeerStorage or a user shard mutates.
+    config.validate_witness_pressure().unwrap();
+    assert!(config.validate_witness_wire_limits().is_err());
+    let region = original.get_region().clone();
+    let full = PeerFsm::create(
+        1,
+        &config,
+        engines.clone(),
+        &region,
+        tikv_util::worker::dummy_scheduler().0,
+    )
+    .unwrap();
+    drop(full);
+    let mut region = region;
+    region
+        .mut_peers()
+        .push(tikv_util::store::new_witness_peer(2, 2));
+    assert!(
+        PeerFsm::create(
+            1,
+            &config,
+            engines.clone(),
+            &region,
+            tikv_util::worker::dummy_scheduler().0
+        )
+        .is_err()
+    );
+    assert_eq!(load_last_peer_state(&engines.raft, 1).unwrap(), original);
+    config.witness_max_inflight_msgs = 2;
+    assert!(config.validate_witness_pressure().is_err());
+    mark_shutdown();
+}
+
+#[test]
+fn test_online_witness_envelope_never_enlarges_transport_and_no_witness_keeps_config() {
+    let (mut fsm, mut context, _directory) = full_with_witness();
+    context.cfg.raft_max_size_per_msg = tikv_util::config::ReadableSize::mb(512);
+    context.cfg.raft_entry_max_size = tikv_util::config::ReadableSize::mb(512);
+    fsm.peer.adjust_cfg_if_changed(&context);
+    assert_eq!(
+        fsm.peer.raft_group.raft.r.max_msg_size,
+        super::super::witness_pressure::MAX_APPEND_DATA_BYTES
+    );
+    let mut builder = CustomBuilder::new();
+    builder.set_type(CustomRaftLogType::PessimisticLock);
+    let error = fsm
+        .peer
+        .propose_normal(&mut context, custom_request(builder))
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("requires message/entry"),
+        "{}",
+        error
+    );
+    let (mut full, mut context, _directory) = full_fixture(false);
+    context.cfg.raft_max_size_per_msg = tikv_util::config::ReadableSize::mb(512);
+    context.cfg.raft_entry_max_size = tikv_util::config::ReadableSize::mb(512);
+    full.peer.adjust_cfg_if_changed(&context);
+    assert_eq!(full.peer.raft_group.raft.r.max_msg_size, 512 * 1024 * 1024);
+    mark_shutdown();
+}

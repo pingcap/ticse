@@ -1026,28 +1026,12 @@ impl Config {
         self.raft_log_gc_count_limit.unwrap()
     }
 
-    /// A W response must reach the leader before the recovery reserve could be
-    /// consumed by its in-flight Append window and queued business proposals.
+    /// Validate witness-specific policy independently of generic 3F transport
+    /// sizes. Generic message/entry limits are checked when a Region has W.
     pub fn validate_witness_pressure(&self) -> Result<()> {
-        let Some(inflight) = self
-            .raft_max_size_per_msg
-            .0
-            .max(self.raft_entry_max_size.0)
-            .checked_mul(self.witness_max_inflight_msgs as u64)
-        else {
-            return Err(box_err!("witness in-flight byte bound overflow"));
-        };
-        let Some(minimum) = self
-            .witness_uncommitted_size_limit
-            .0
-            .checked_add(inflight)
-            .and_then(|bytes| bytes.checked_add(self.raft_entry_max_size.0))
-        else {
-            return Err(box_err!("witness control reserve overflow"));
-        };
-        if self.witness_max_inflight_msgs == 0
+        if self.witness_max_inflight_msgs != super::witness_pressure::MAX_INFLIGHT_APPEND_MESSAGES
             || self.witness_max_inflight_msgs > self.raft_max_inflight_msgs
-            || self.witness_uncommitted_size_limit.0 < self.raft_entry_max_size.0
+            || self.witness_uncommitted_size_limit.0 == 0
             || self.witness_uncommitted_size_limit.0
                 > super::witness_pressure::MAX_UNCOMMITTED_BUSINESS_BYTES
             || self.witness_uncommitted_entry_limit == 0
@@ -1055,11 +1039,41 @@ impl Config {
                 > super::witness_pressure::MAX_UNCOMMITTED_BUSINESS_ENTRIES
             || self.witness_log_retention_soft_limit.0 == 0
             || self.witness_log_retention_soft_limit.0 >= self.witness_log_retention_hard_limit.0
-            || self.witness_control_reserve.0 <= minimum
+            || self.witness_control_reserve.0 == 0
             || self.witness_pressure_sample_interval.0.is_zero()
         {
             return Err(box_err!(
-                "invalid witness pressure limits: business bytes/entries must fit protocol-v2 ceilings and control reserve must exceed the pending business, in-flight Append window and one control entry"
+                "invalid witness pressure policy or protocol-v2 business/in-flight ceilings"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Supported protocol-v2 envelope for any Region containing W. Every Full
+    /// and W uses these shared ceilings, including restart/snapshot admission;
+    /// a W's smaller local proposal settings cannot shrink a remote promise.
+    pub fn validate_witness_wire_limits(&self) -> Result<()> {
+        self.validate_witness_pressure()?;
+        let maximum = super::witness_pressure::MAX_APPEND_DATA_BYTES;
+        if self.raft_entry_max_size.0 > maximum
+            || self.raft_max_size_per_msg.0 > maximum
+            || self.witness_uncommitted_size_limit.0 < self.raft_entry_max_size.0
+        {
+            return Err(box_err!(
+                "region with witness requires message/entry <=256MiB and entry <= configured business limit"
+            ));
+        }
+        let Some(minimum) = self
+            .witness_uncommitted_size_limit
+            .0
+            .checked_add(self.raft_max_size_per_msg.0.max(self.raft_entry_max_size.0))
+            .and_then(|bytes| bytes.checked_add(self.raft_entry_max_size.0))
+        else {
+            return Err(box_err!("witness control reserve overflow"));
+        };
+        if self.witness_control_reserve.0 <= minimum {
+            return Err(box_err!(
+                "witness control reserve must exceed business, one in-flight Append and one control entry"
             ));
         }
         Ok(())
@@ -1236,6 +1250,9 @@ impl Config {
             ));
         }
         self.validate_witness_pressure()?;
+        if self.store_capability == super::StoreCapability::LogOnly {
+            self.validate_witness_wire_limits()?;
+        }
         self.validate_cold_region()?;
 
         Self::validate_disk_hang_timeout(self.disk_hang_timeout)?;
