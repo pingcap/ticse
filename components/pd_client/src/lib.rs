@@ -603,6 +603,9 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     /// Subscribes with initial loading. Errors may arrive on the first receive;
     /// creating a stream does not establish remote capability support.
     ///
+    /// Initial state may span multiple responses; a received batch must not be
+    /// treated as a complete snapshot.
+    ///
     /// Keyspace and global GC barrier details are omitted. Empty barrier lists
     /// do not mean protection is absent. Use the effective safe points returned
     /// by PD, which enforces barrier constraints on their advancement.

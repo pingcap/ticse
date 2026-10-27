@@ -957,28 +957,24 @@ Why:
 
 ### 15.4 Safe Point Integration
 
-- Compaction resolves effective safe points through `get_gc_safe_point`. Watch
-  returns zero for missing scopes, including default. Known unified scopes use
-  null's point when present, otherwise their own. Complete polling snapshots
-  retain the default-missing fallback to null. Keyspace id comes from the shard
-  range prefix.
-- Engine construction fixes the cache mode: Watch uses a DashMap; polling uses
-  RollingRetriever snapshots with a separate legacy selector. Runtime mode
-  changes and publication through the wrong mode are unsupported.
-- Watch retains old data until the first valid response, then clears historical
-  entries and applies changes in order. Reads may observe partial publication.
-  Each Upsert rejects a strict decrease of either safe point under its entry
-  guard; absent zero-valued metadata is valid. Remove and reset keep no tombstones.
-  Readers copy scope fields and release their guard before looking up null.
-- Safety relies on PD's authoritative safe points and unsupported runtime GC-mode
-  changes, not whole-response atomicity. Raw bounded snapshots are diagnostics;
-  GC decisions must use effective boundaries. Legacy caches affect only polling
-  with the legacy selector enabled.
+- Compaction resolves effective safe points through
+  [`get_gc_safe_point`](src/compaction.rs). Keyspace id comes from the shard range
+  prefix; raw state snapshots are for diagnostics.
+- Watch returns zero for missing scopes, including default. Known unified-GC
+  scopes use null's point when present, otherwise their own. Complete polling
+  snapshots retain the default-missing fallback to null.
+- Engine construction fixes Watch or polling mode. Watch readers may observe
+  partial cache publication. Updates to existing entries must not decrease either
+  GC or transaction safe points; rejecting an update does not stop synchronization.
 
 Why:
 
-- GC must respect transactional visibility across keyspaces;
-- Safe point is globally coordinated but applied locally during compaction.
+- Initial Watch state may span multiple responses. The default keyspace (ID 0)
+  can use independent GC and is distinct from the null scope used for unified GC.
+  Its absence does not establish its GC mode; using null's point before its own
+  state arrives could prematurely delete versions it still needs.
+- Safe partial publication relies on PD's authoritative safe points and fixed
+  keyspace GC modes. Runtime GC-mode changes are unsupported.
 
 ### 15.5 Remote Compaction
 
