@@ -363,8 +363,11 @@ The standard-library fixture suite renders real private manifests, checks
 capability/label/PVC/monitor and total-CPU invariants, exercises mocked
 create/adopt/cleanup failures and owner fencing, checks nullable Full data
 readiness through the actual recovery method, verifies exact-SHA PD source
-selection for PD and the reviewed TiDB/client pin, and checks that CI secrets stay out of build inputs. It creates no
-remote resources and does not dispatch a workflow.
+selection for PD and the reviewed TiDB/client pin, and checks that CI secrets
+stay out of build inputs. It executes the actual PD final-image guard shell body
+with Docker mocked, rejecting wrong/short/duplicate/missing binary revisions
+and failed version/checksum processes. It creates no remote resources and does
+not dispatch a workflow.
 
 Recovery events record two monotonic durations: leader isolation to Full readiness,
 and follower-network restoration to Full readiness. The first includes the

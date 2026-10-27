@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from unittest import mock
 from urllib.error import HTTPError
@@ -483,6 +484,35 @@ class PdImageSourceTests(unittest.TestCase):
                            {'status':'ahead','merge_base_commit':{'sha':'d'*40}}]:
             api=mock.Mock(side_effect=[self.pull(),comparison])
             with self.assertRaises(ValueError):pd_source.verify(SHA,api)
+
+    def test_final_image_guard_requires_exact_revision_and_successful_processes(self):
+        workflow=(SOURCE.parents[1]/'.github/workflows/witness-pd-image.yml').read_text()
+        block=workflow.split('      - name: Verify final image exact binary revision\n',1)[1].split('      - name: Publish',1)[0]
+        script=textwrap.dedent(block.split('        run: |\n',1)[1])
+        subprocess.run(['bash','-n'],input=script,text=True,check=True,capture_output=True)
+        # Execute the published workflow body without starting Docker or using a network.
+        docker=r'''docker() {
+            if [ "${!#}" = "--version" ]; then
+                [ "$WITNESS_FAKE_VERSION_EXIT" = 0 ] || return "$WITNESS_FAKE_VERSION_EXIT"
+                printf '%s\n' "$WITNESS_FAKE_VERSION"
+            else
+                [ "$WITNESS_FAKE_HASH_EXIT" = 0 ] || return "$WITNESS_FAKE_HASH_EXIT"
+                printf '%064d  /pd-server\n' 0
+            fi
+        }
+'''
+        exact='Git Commit Hash: '+PD_SHA
+        fixtures=[('exact',exact,0,0,0),('wrong','Git Commit Hash: '+SHA,0,0,1),
+                  ('short','Git Commit Hash: '+PD_SHA[:12],0,0,1),
+                  ('duplicate',exact+'\n'+exact,0,0,1),('missing','Release Version: fixture',0,0,1),
+                  ('version process failed',exact,17,0,17),('checksum process failed',exact,0,19,19)]
+        for name,version,version_exit,hash_exit,expected in fixtures:
+            with self.subTest(name=name):
+                environment={**os.environ,'PD_SHA':PD_SHA,'PD_IMAGE':'fixture-local-only',
+                             'WITNESS_FAKE_VERSION':version,'WITNESS_FAKE_VERSION_EXIT':str(version_exit),
+                             'WITNESS_FAKE_HASH_EXIT':str(hash_exit)}
+                result=subprocess.run(['bash','-c',docker+script],capture_output=True,text=True,env=environment)
+                self.assertEqual(result.returncode,expected,result.stderr)
 
     def test_workflow_separates_credentials_from_build_and_pins_actions(self):
         workflow=(SOURCE.parents[1]/'.github/workflows/witness-pd-image.yml').read_text()
