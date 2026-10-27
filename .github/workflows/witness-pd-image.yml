@@ -64,6 +64,19 @@ jobs:
             --label org.opencontainers.image.revision="$PD_SHA" \
             --tag "$PD_IMAGE" pd-source
 
+      - name: Verify final image exact binary revision
+        env:
+          PD_SHA: ${{ steps.source.outputs.pd_sha }}
+          PD_IMAGE: ${{ steps.source.outputs.image }}
+        run: |
+          set -euo pipefail
+          version="$(docker run --rm --pull=never --network none --platform linux/amd64 "$PD_IMAGE" --version)"
+          printf '%s\n' "$version"
+          actual_sha="$(printf '%s\n' "$version" | sed -n 's/^Git Commit Hash: //p')"
+          test "$actual_sha" = "$PD_SHA"
+          docker run --rm --pull=never --network none --platform linux/amd64 \
+            --entrypoint sha256sum "$PD_IMAGE" /pd-server
+
       - name: Publish a new immutable PD tag
         env:
           PD_IMAGE: ${{ steps.source.outputs.image }}

@@ -60,6 +60,9 @@ It fixes the source repository to `jiadebin/pd`, verifies the requested commit
 against public open draft PR 11370's head/ancestry, and builds only the binaries.
 The PD Dockerfile's ordinary default `make` target also runs tests, so this
 workflow uses the reviewed `Dockerfile.pd` with explicit `make ... build`.
+Before publication, a network-isolated container runs the final image binary
+and must report the exact full source SHA. CI records `/pd-server` SHA256 so an
+independent digest-based rootfs export can confirm the published binary matches.
 The builder uses Go 1.27.3, matching the companion PD source requirement; its
 domestic digest is independently checked for linux/amd64 and the declared Go
 version before publication. Go and Alpine bases remain pinned by digest. Registry credentials
