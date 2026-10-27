@@ -135,6 +135,17 @@ Rationale:
 Invariant:
 - A WAL epoch can only be overwritten once compaction has advanced.
 - Rotation must not overwrite epochs that are not yet compacted.
+- Physical IO quotes identify every configured copy separately, while statfs
+  samples identify each distinct device once. Paths aliasing the same WAL
+  directory cannot describe independent copies. A missing or changed writer
+  path invalidates its device's observation even when another path on that
+  same filesystem still works.
+- Owner quotes require explicit uncompressed Ready bytes, log-entry/Ready/peer
+  counts, and projected complete metadata-image growth. Compression and byte
+  limits alone do not bound per-batch alignment, rlog file tails or split-child
+  ShardMeta duplication. Certified all-device bundles cannot be replaced with
+  a scalar sum of free bytes from independent disks.
+
 
 ### Manifest change sets
 
