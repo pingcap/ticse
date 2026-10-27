@@ -176,6 +176,7 @@ impl DiskBudget {
         {
             return false;
         }
+        let attempt = token.attempt;
         for ((device, value), completed) in state
             .devices
             .iter_mut()
@@ -185,7 +186,7 @@ impl DiskBudget {
             device.sample = value.map(|free| SpaceObservation {
                 free,
                 completed_at_start: completed,
-                attempt: token.attempt,
+                attempt,
             });
         }
         true
