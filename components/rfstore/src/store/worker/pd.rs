@@ -2028,7 +2028,7 @@ impl PdRunner {
         // to re-arm the loop if a prior role-change event was dropped.
         if let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()) {
             if region_stat.recovery_status.as_ref().is_none_or(|status| {
-                status.get_state() != pdpb::RegionRecoveryState::RECOVERING_LEADER
+                status.get_state() != pdpb::RegionRecoveryState::RecoveringLeader
             }) && keyspace_id != 0
                 && keyspace_id != NULL_KEYSPACE_ID
                 && Self::is_keyspace_anchor_region(&region, keyspace_id)
@@ -3618,7 +3618,7 @@ impl Runnable for PdRunner {
                     )
                 };
                 let skip_storage_size_metric = hb_task.recovery_status.get_size_source()
-                    != pdpb::RegionSizeSource::SIZE_CURRENT
+                    != pdpb::RegionSizeSource::SizeCurrent
                     || if hb_task.approximate_kv_size < self.skip_storage_size_metrics_threshold {
                         let raw_start = decode_bytes(&mut hb_task.region.get_start_key(), false)
                             .unwrap_or_default();

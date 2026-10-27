@@ -2101,9 +2101,9 @@ mod tests {
     fn test_set_region_heartbeat_stats_preserves_recovery_provenance() {
         let mut request = pdpb::RegionHeartbeatRequest::default();
         let mut status = pdpb::RegionRecoveryStatus::default();
-        status.set_state(pdpb::RegionRecoveryState::RECOVERING_LEADER);
+        status.set_state(pdpb::RegionRecoveryState::RecoveringLeader);
         status.set_data_service_ready(false);
-        status.set_size_source(pdpb::RegionSizeSource::SIZE_HISTORICAL);
+        status.set_size_source(pdpb::RegionSizeSource::SizeHistorical);
         status.set_target_peer_id(7);
         status.set_session_id(vec![4; 16]);
         set_region_heartbeat_stats(
@@ -2119,7 +2119,7 @@ mod tests {
         assert_eq!(request.get_approximate_size(), 103);
         assert_eq!(request.get_approximate_keys(), 23);
         // An explicit unknown and legacy absence remain different on the wire.
-        status.set_size_source(pdpb::RegionSizeSource::SIZE_UNKNOWN);
+        status.set_size_source(pdpb::RegionSizeSource::SizeUnknown);
         set_region_heartbeat_stats(
             &mut request,
             RegionStat {
