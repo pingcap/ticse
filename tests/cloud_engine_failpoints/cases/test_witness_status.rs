@@ -11,7 +11,7 @@ use protobuf::Message;
 use rfstore::store::StoreCapability;
 use security::SecurityConfig;
 use serde_json::Value;
-use test_cloud_server::{ServerCluster, ServerClusterBuilder, alloc_node_id_vec};
+use test_cloud_server::{ServerClusterBuilder, alloc_node_id_vec, cluster::ServerClusterExt};
 use test_pd_client::{PdWrapper, TestPdClient};
 use tikv_util::{
     codec::bytes::encode_bytes,
@@ -22,7 +22,7 @@ use tikv_util::{
 use super::FailpointGuard;
 
 struct StatusFixture {
-    cluster: ServerCluster,
+    cluster: ServerClusterExt,
     pd: Arc<TestPdClient>,
     region: Region,
     leader_node: u16,
