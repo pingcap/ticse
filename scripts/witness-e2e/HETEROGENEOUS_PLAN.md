@@ -15,6 +15,14 @@
 
 三个 `TIDB_CLUSTER` 分别持有静态 `witness-e2e-group=A/B/C|W` 标签，后两个用 `cluster.name=tc` 共享第一个的 PD；每组一条 count=1 的 PD capability + group 规则。所有 TiKV Pod 使用同一 run 标签的 required host anti-affinity；discovery 必须验证全部 TiKV 实际位于不同 host。Pod 请求变小不等于底层 VM SKU 变小或独占硬件，必须另留 node/实例证据。
 
+当前 test-infra `main` 的 `TiDBClusterComponentSpec` 不提供组件级 `nodeSelector`、
+instance type 或 SKU 字段，RMS raw spec 因而不能为 W 单独保证小规格物理节点。
+discovery 会把每个 Store 角色绑定到实际 Kubernetes node，并保存 instance-type
+标签、CPU/RAM capacity/allocatable、拓扑以及哈希后的 provider identity。配对报告
+只有在 W node 的 CPU/RAM 不大于任一 Full node 且至少一项严格更小时才标记
+`verified`；同规格标记 `not-demonstrated`，缺 capacity/RBAC 证据标记
+`unverified`。这份证据仍不等于独占租户或账单价格。
+
 RMS 的 raw spec 支持此异构布局、replicas、requests/limits、独立 storageVolumes 与 affinity；这证明模板可以表达，不证明已经调度成功。现有 `legacy` 3F2W 功能形状仍独立保留。
 
 ## 请求规格与调度器口径
@@ -86,7 +94,7 @@ python3 scripts/witness-e2e/run.py restart --directory "$OWNED_RUN"
 - `prepare-density` 只重建本 run 的 `density_probe` 表，以固定 seed、行数、value 大小和整数 key range 生成最多 1GiB 的确定性数据；按精确 key 边界分批创建最多 10,000 个表 Region，等待全部 Region 的 group/capability 收敛，再执行全量 census。输出冻结请求与实际表/全集群 Region 数、checksum、每 Store/group 的 min/mean/max 以及 W 相对平均 Full 的实测 peer 倍数。两臂必须使用相同参数；每个密度级使用新 run，避免把旧 split/数据残留混入下一档。
 - `steady` 用固定 seed 和相同 concurrency/write-percent 对冻结表执行闭环点读写，同时采 Store metrics 和 data/Raft 文件系统快照。读请求返回 version 与 payload checksum；写请求只递增定长 version 列，结束后验证行数、payload bytes 和累计写数。输出吞吐及 1% 对数桶的 P50/P95/P99 latency upper bound。它是相同客户端并发下的闭环对照，不冒充 open-loop 饱和 SLO；连续资源峰值仍需外部 telemetry。
 - 每次 steady metrics 快照必须覆盖全部已发现 Store 的无标签 `process_start_time_seconds`、CPU、RSS，以及 W peer/applied/pressure counter。进程身份改变、counter 回退、缺 Store 或缺指标均拒绝结果。报告按 Store 计算连续观测窗口的平均 CPU、采样 RSS 峰值和 counter delta，再按 Full/W 角色汇总；2F1W/3F 对照报告比较两臂 TiKV 进程总 CPU/RSS，并单列 W 角色开销。RSS 仍是离散采样峰值，不能声称为连续最大值。
-- `compare.py` 只接受 `2:2:1` 对 `2:2:2` 或 `3:3:1` 对 `3:3:3`，要求两臂 DFS 隔离且 source/image、运行时 TiKV digest、数据 checksum、应用/总 Region 数、负载参数完全一致；任一 discovery、density、steady、volume 证据不完整就拒绝报告。它分列请求/上报卷容量、steady 期间实际 data/Raft `statfs` capacity 与每 Store 采样最低 available、main-data 文件峰值及闭环吞吐/延迟；`statfs` 能证明实际挂载视图但仍不是 StorageClass 强制 quota 或计费 SKU，main-data 文件样本也不代表 Raft 文件或连续峰值。两臂若都有同模式 `node-fault-live-pd.json` 或 `node-fault-pd-down.json`，还会比较相同受影响 Region 数下的协议 P50/P95/P99/max；live-PD 另从逐 row 原始证据计算读写 RTO 分布。只有一臂有故障证据则拒绝比较。
+- `compare.py` 只接受 `2:2:1` 对 `2:2:2` 或 `3:3:1` 对 `3:3:3`，要求两臂 DFS 隔离且 source/image、运行时 TiKV digest、数据 checksum、应用/总 Region 数、负载参数完全一致；任一 discovery、density、steady、volume 或 node-role 绑定证据不完整就拒绝报告。它分列实际 node 规格、请求/上报卷容量、steady 期间实际 data/Raft `statfs` capacity 与每 Store 采样最低 available、main-data 文件峰值及闭环吞吐/延迟；`statfs` 能证明实际挂载视图但仍不是 StorageClass 强制 quota 或计费 SKU，main-data 文件样本也不代表 Raft 文件或连续峰值。两臂若都有同模式 `node-fault-live-pd.json` 或 `node-fault-pd-down.json`，还会比较相同受影响 Region 数下的协议 P50/P95/P99/max；live-PD 另从逐 row 原始证据计算读写 RTO 分布。只有一臂有故障证据则拒绝比较。
 - `observe` 不产生故障；保存每 Store 原始 metrics、data/Raft 的 df/statfs/device ID、data 盘全部普通文件的逻辑/已分配字节、du、TiKV 主日志与备份字节、有效日志配置、cgroup IO/CPU/memory 与 diskstats。保存采样峰值，连续峰值需额外 telemetry；host diskstats 包含其他进程时不能归为本 Pod。比较完成时核对 Region membership 不变。
 - PVC request、PVC/PV reported capacity、实际 mount capacity/available、设备/FSID、StorageClass/provisioner、云卷 handle、配额证据与计费 SKU 分列。读取被 RBAC 拒绝时记 unknown；未经配额证明不声称 local-path 真的限制 5GiB。验证限额若需填盘测试，另立受控方案，不能在共享节点随意执行。
 - `node-fault` 先全量 census 和 N−1 校验，冻结所有受影响 Region 及 commit/data-persisted 水位，保留精确 PID/container/start identity 的故障恢复。报告逐 Region 协议 Full 就绪的观测时间上界、未恢复列表、W Leader 被采样的 Region。PD 在线时，还把故障 Full 的应用 Region 与冻结的 density Region 取交集，逐一核对 `SHOW TABLE ... REGIONS` 的整数 split 边界，为每个受影响应用 Region 选择一个真实 row；后台最多 16 连接先证明基线读写，ready 握手后从故障触发前持续探测，直到协议恢复后每个目标 row 再次读写成功。`sql-rto-live-pd.json` 保存逐 row 失败/恢复上界和最大成功间隔；RTO 包含注入时间，零失败也必须连同观测间隔解释。该探针会递增 version，必须放在 steady 之后。live-PD 与 PD-down 各自使用不可覆盖的结果/进度文件；同一模式重跑须新 run。`--replace-full` 仅允许 PD 在线，保持故障直到每个受影响 Region 的组内新 Full peer 被证明可用。异常或结果落盘失败也先恢复 owned 故障。

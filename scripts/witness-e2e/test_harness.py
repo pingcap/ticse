@@ -749,6 +749,37 @@ class GroupedProfileTests(unittest.TestCase):
             self.assertEqual(catalog['pvcs'][0]['requested'],'5Gi')
             self.assertIn('unverified',catalog['capacity_enforcement'])
 
+    def test_node_hardware_binds_store_roles_and_degrades_without_node_rbac(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw))
+            exp.state['pods']={store['pod']:{'node':'node-'+store_id}
+                               for store_id,store in exp.state['stores'].items()}
+
+            def node_result(arguments):
+                name=arguments[2]
+                witness=name=='node-5'
+                instance_type='log.small' if witness else 'full.large'
+                cpu='4' if witness else '8';memory='8Gi' if witness else '16Gi'
+                return json.dumps({'metadata':{'uid':'uid-'+name,'labels':{
+                    'node.kubernetes.io/instance-type':instance_type,
+                    'topology.kubernetes.io/region':'cn-test-1'}},
+                    'spec':{'providerID':'ksyun://'+name},
+                    'status':{'capacity':{'cpu':cpu,'memory':memory,'pods':'110'},
+                              'allocatable':{'cpu':cpu,'memory':memory,'pods':'100'}}})
+
+            with mock.patch.object(exp,'kubectl',side_effect=node_result):
+                result=exp.capture_node_hardware()
+            self.assertEqual(result['status'],'complete')
+            self.assertEqual(result['instance_type_status'],'available')
+            self.assertEqual(result['bindings']['node-5']['roles'],['witness'])
+            self.assertEqual(result['nodes']['node-5']['capacity']['memory'],'8Gi')
+            self.assertRegex(result['nodes']['node-5']['provider_id_sha256'],r'^[0-9a-f]{64}$')
+
+            with mock.patch.object(exp,'kubectl',side_effect=RuntimeError('forbidden')):
+                unavailable=exp.capture_node_hardware()
+            self.assertEqual(unavailable['status'],'incomplete')
+            self.assertEqual(unavailable['instance_type_status'],'unavailable')
+
 
 class ComparisonTests(unittest.TestCase):
     def create_arm(self, root, run_id, shape_name):
@@ -783,10 +814,29 @@ class ComparisonTests(unittest.TestCase):
         mounts={}
         pvcs=[]
         by_group={}
+        node_hardware={'schema_version':1,'at':'2026-10-27T00:00:00+00:00',
+                       'status':'complete','instance_type_status':'available',
+                       'nodes':{},'bindings':{},
+                       'scope':'Kubernetes node labels/capacity and provider identity; not a price or tenancy guarantee'}
         for index,(group,capability) in enumerate(groups,1):
-            store_id=str(index);pod='tikv-'+store_id
+            store_id=str(index);pod='tikv-'+store_id;node_name='node-'+store_id
             stores[store_id]={'pod':pod,'capability':capability,'group':group}
-            pods[pod]={'images':{'tikv':'docker-pullable://tikv@sha256:'+'e'*64}}
+            pods[pod]={'node':node_name,
+                       'images':{'tikv':'docker-pullable://tikv@sha256:'+'e'*64}}
+            role='witness' if capability=='log-only-v1' else 'full'
+            instance_type='log.small' if role=='witness' else 'full.large'
+            cpu='4' if role=='witness' else '8'
+            memory='8Gi' if role=='witness' else '16Gi'
+            node_hardware['bindings'][node_name]={'store_ids':[store_id],
+                                                  'roles':[role],'groups':[group]}
+            node_hardware['nodes'][node_name]={
+                'uid':'uid-'+node_name,'instance_type':instance_type,
+                'instance_type_labels':{'node.kubernetes.io/instance-type':instance_type},
+                'topology':{'topology.kubernetes.io/region':'cn-test-1'},
+                'capacity':{'cpu':cpu,'memory':memory,'ephemeral-storage':'100Gi','pods':'110'},
+                'allocatable':{'cpu':cpu,'memory':memory,'ephemeral-storage':'90Gi','pods':'100'},
+                'provider_scheme':'ksyun',
+                'provider_id_sha256':hashlib.sha256(node_name.encode()).hexdigest()}
             count=6 if capability=='log-only-v1' else 3
             peer_counts[store_id]=count
             by_group.setdefault(group,[]).append(count)
@@ -811,7 +861,7 @@ class ComparisonTests(unittest.TestCase):
                 pvcs.append({'name':name,'requested':size,'reported':size})
         environment={'run_id':run_id,'tikv_sha':identity['tikv_sha'],'pd_sha':identity['pd_sha'],
                      'stores':stores,'pods':pods,'actual_requested_cpu':identity['resource_envelope']['actual']['cpu'],
-                     'suspended':[],'policies':[]}
+                     'node_hardware':node_hardware,'suspended':[],'policies':[]}
         (directory/'environment.json').write_text(json.dumps(environment))
 
         density_intent={'schema_version':1,'table':run.DENSITY_TABLE,'seed':run.DENSITY_SEED,
@@ -986,6 +1036,11 @@ class ComparisonTests(unittest.TestCase):
             self.assertIn('not continuous',result['sampled_main_data_peaks']['scope'])
             self.assertEqual(result['runtime_process_usage']['witness_by_role']['witness'][
                 'max_witness_peer_count'],6)
+            self.assertEqual(result['node_hardware']['witness']['witness_host_comparison'],{
+                'status':'verified','smaller_than_every_full':True,
+                'instance_type_distinct':True})
+            self.assertEqual(result['node_hardware']['control']['witness_host_comparison'][
+                'status'],'not-applicable')
             self.assertAlmostEqual(result['runtime_process_usage']['comparison'][
                 'total_average_cpu_cores']['witness'],.45)
             self.assertAlmostEqual(result['runtime_process_usage']['comparison'][
@@ -1030,6 +1085,7 @@ class ComparisonTests(unittest.TestCase):
             ('density.json',lambda value:value.update(total_region_count=7),'Region'),
             ('steady-intent.json',lambda value:value.update(concurrency=8),'steady workload'),
             ('steady.json',lambda value:value.pop('sampled_mounts'),'mounted-filesystem'),
+            ('environment.json',lambda value:value.pop('node_hardware'),'node hardware'),
             ('environment.json',lambda value:value.update(suspended=[{'pod':'owned'}]),'fault state'),
         ]
         for file,mutate,message in mutations:

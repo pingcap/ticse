@@ -279,6 +279,75 @@ def store_inventory(identity, environment, expected_shape):
     return stores, image_ids.pop()
 
 
+def summarize_node_hardware(environment, stores):
+    """Report whether Kubernetes node evidence proves a smaller witness host."""
+    evidence = environment.get("node_hardware")
+    pods = environment.get("pods")
+    if (not isinstance(evidence, dict) or evidence.get("schema_version") != 1
+            or not isinstance(evidence.get("nodes"), dict)
+            or not isinstance(evidence.get("bindings"), dict) or not isinstance(pods, dict)):
+        raise RuntimeError("comparison requires node hardware discovery evidence")
+
+    rows = {"full": [], "witness": []}
+    expected_bindings = {}
+    for store_id, store in stores.items():
+        pod = pods.get(store.get("pod"))
+        node_name = pod.get("node") if isinstance(pod, dict) else None
+        if not isinstance(node_name, str) or not node_name:
+            raise RuntimeError("node hardware evidence lacks a Store placement")
+        role = "witness" if store.get("capability") == "log-only-v1" else "full"
+        expected = expected_bindings.setdefault(node_name, {"store_ids": [], "roles": [], "groups": []})
+        expected["store_ids"].append(store_id)
+        expected["roles"].append(role)
+        expected["groups"].append(store.get("group"))
+        node = evidence["nodes"].get(node_name)
+        if not isinstance(node, dict):
+            raise RuntimeError("node hardware inventory omitted a Store node")
+        cpu = memory = None
+        try:
+            cpu = float(quantity(node.get("capacity", {}).get("cpu"), "cpu"))
+            memory = quantity(node.get("capacity", {}).get("memory"), "memory")
+        except (TypeError, ValueError):
+            pass
+        rows[role].append({"store_id": store_id, "node": node_name,
+                           "instance_type": node.get("instance_type"),
+                           "capacity_cpu_cores": cpu, "capacity_memory_bytes": memory,
+                           "provider_id_sha256": node.get("provider_id_sha256"),
+                           "read_error": node.get("read_error")})
+    if evidence["bindings"] != expected_bindings:
+        raise RuntimeError("node hardware bindings differ from Store discovery")
+
+    full = rows["full"]
+    witness = rows["witness"]
+    if not witness:
+        smaller = {"status": "not-applicable", "smaller_than_every_full": None,
+                   "instance_type_distinct": None}
+    elif (evidence.get("status") != "complete"
+          or any(row["capacity_cpu_cores"] is None or row["capacity_memory_bytes"] is None
+                 for row in full + witness)):
+        smaller = {"status": "unverified", "smaller_than_every_full": None,
+                   "instance_type_distinct": None}
+    else:
+        is_smaller = all(
+            candidate["capacity_cpu_cores"] <= baseline["capacity_cpu_cores"]
+            and candidate["capacity_memory_bytes"] <= baseline["capacity_memory_bytes"]
+            and (candidate["capacity_cpu_cores"] < baseline["capacity_cpu_cores"]
+                 or candidate["capacity_memory_bytes"] < baseline["capacity_memory_bytes"])
+            for candidate in witness for baseline in full
+        )
+        full_types = {row["instance_type"] for row in full if row["instance_type"]}
+        witness_types = {row["instance_type"] for row in witness if row["instance_type"]}
+        distinct = (full_types.isdisjoint(witness_types)
+                    if len(full_types) == len(witness_types) == 1 else None)
+        smaller = {"status": "verified" if is_smaller else "not-demonstrated",
+                   "smaller_than_every_full": is_smaller,
+                   "instance_type_distinct": distinct}
+    return {"inventory_status": evidence.get("status"),
+            "instance_type_status": evidence.get("instance_type_status"),
+            "by_role": rows, "witness_host_comparison": smaller,
+            "scope": evidence.get("scope")}
+
+
 def validate_density(directory, profile):
     intent = load(directory, "density-intent.json")
     result = load(directory, "density.json")
@@ -658,6 +727,8 @@ def compare_runs(witness_directory: Path, control_directory: Path, pricing_path:
                                                      control_identity["shape"])
     if witness_image != control_image:
         raise RuntimeError("runtime TiKV image digest differs between arms")
+    witness_nodes = summarize_node_hardware(witness_environment, witness_stores)
+    control_nodes = summarize_node_hardware(control_environment, control_stores)
 
     witness_density_intent, witness_density = validate_density(witness_directory, shape(witness_shape))
     control_density_intent, control_density = validate_density(control_directory,
@@ -748,6 +819,8 @@ def compare_runs(witness_directory: Path, control_directory: Path, pricing_path:
                                       "control": control_identity["full_region_calibration_sha256"]},
                                   "steady_intent": witness_steady_intent},
             "resource_requests": requests,
+            "node_hardware": {"witness": witness_nodes, "control": control_nodes,
+                              "interpretation": "A smaller Pod request is not a smaller host; only the captured node capacity and instance-type evidence can demonstrate the latter"},
             "volume_capacity": {"comparison": volume_comparison,
                                 "witness_by_role": witness_volumes["by_role"],
                                 "control_by_role": control_volumes["by_role"],

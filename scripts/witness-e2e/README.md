@@ -23,6 +23,10 @@ separate dynamic resource budgets. See [the heterogeneous measurement plan](HETE
 for high-density steady-state-only versus low-density N−1 fault modes, all-Region
 census, the 5GiB W data request and independently sized Raft disk. A PVC request
 is not measured mount capacity, an enforced quota, an instance SKU or cost savings.
+Discovery also binds every Store role to its scheduled Kubernetes node and records
+the node's instance-type labels, CPU/RAM capacity and a hashed provider identity.
+The comparison reports `verified`, `not-demonstrated`, or `unverified` for a
+smaller W host; smaller Pod requests alone can never produce `verified`.
 
 ## Verified infrastructure entry points
 
@@ -189,6 +193,10 @@ nothing remotely. The profile uses two heterogeneous `TIDB_CLUSTER` resources:
 `tc` owns PD, TiDB and three Full TiKV Stores; `logs` joins `tc` with two
 LogOnly Stores. `store-class` labels are placement hints; immutable
 `cse-store-capability` is advertised from TiKV's local configuration.
+The current test-infra `TiDBClusterComponentSpec` has no component-level node
+selector or instance-SKU field, so this manifest cannot itself reserve a smaller
+physical W host. The runtime node inventory is evidence of what the pool actually
+assigned, not a promise that it will assign heterogeneous machines.
 
 After the draft PR contains this harness and all required protocol changes:
 

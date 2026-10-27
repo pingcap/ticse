@@ -31,6 +31,12 @@ STATE_FIELDS = ("store_id", "peer_id", "region_id", "is_witness", "raft_role", "
                 "last_index", "persisted_index", "commit_index", "applied_index",
                 "control_applied_index", "data_persisted_log_index", "truncated_index",
                 "has_data_shard")
+NODE_INSTANCE_TYPE_LABELS = ("node.kubernetes.io/instance-type",
+                             "beta.kubernetes.io/instance-type")
+NODE_TOPOLOGY_LABELS = ("topology.kubernetes.io/region", "topology.kubernetes.io/zone",
+                        "failure-domain.beta.kubernetes.io/region",
+                        "failure-domain.beta.kubernetes.io/zone")
+NODE_RESOURCE_FIELDS = ("cpu", "memory", "ephemeral-storage", "pods")
 HTTP_SCRIPT = r'''
 import json,sys,urllib.request
 p=json.load(sys.stdin)
@@ -840,6 +846,7 @@ class Experiment:
         self.state["worker_reader"] = self.worker_reader_evidence(worker)
         self.state["pd_pods"] = pd_pods
         self.state["keyspace_id"] = self.pd("/pd/api/v2/keyspaces/witness_e2e")["id"]
+        self.state["node_hardware"] = self.capture_node_hardware()
         self.save("environment.json", self.state)
         self.save("discovery.json", {**self.state, "at": utc()})
         if profile["group_size"]:
@@ -907,6 +914,55 @@ class Experiment:
     @staticmethod
     def ready(pod):
         return any(c.get("type") == "Ready" and c.get("status") == "True" for c in pod.get("status", {}).get("conditions", []))
+
+    def capture_node_hardware(self):
+        """Bind every Store role to its scheduled node and observable hardware class."""
+        bindings = {}
+        for store_id, store in self.state["stores"].items():
+            pod = self.state["pods"].get(store["pod"], {})
+            node_name = pod.get("node")
+            if not node_name:
+                raise RuntimeError("a Store has no scheduled node identity")
+            binding = bindings.setdefault(node_name, {"store_ids": [], "roles": [], "groups": []})
+            binding["store_ids"].append(store_id)
+            binding["roles"].append("witness" if store["capability"] == "log-only-v1" else "full")
+            binding["groups"].append(store.get("group"))
+
+        evidence = {"schema_version": 1, "at": utc(), "status": "complete", "nodes": {},
+                    "bindings": bindings,
+                    "scope": "Kubernetes node labels/capacity and provider identity; not a price or tenancy guarantee"}
+        for node_name in sorted(bindings):
+            try:
+                node = json.loads(self.kubectl(["get", "node", node_name, "-o", "json"]))
+                labels = node.get("metadata", {}).get("labels", {})
+                types = {key: labels[key] for key in NODE_INSTANCE_TYPE_LABELS if labels.get(key)}
+                instance_types = set(types.values())
+                provider_id = node.get("spec", {}).get("providerID")
+                if len(instance_types) > 1:
+                    raise RuntimeError("node instance-type labels disagree")
+                capacity = node.get("status", {}).get("capacity", {})
+                allocatable = node.get("status", {}).get("allocatable", {})
+                evidence["nodes"][node_name] = {
+                    "uid": node.get("metadata", {}).get("uid"),
+                    "instance_type": next(iter(instance_types), None),
+                    "instance_type_labels": types,
+                    "topology": {key: labels[key] for key in NODE_TOPOLOGY_LABELS if labels.get(key)},
+                    "capacity": {key: capacity.get(key) for key in NODE_RESOURCE_FIELDS},
+                    "allocatable": {key: allocatable.get(key) for key in NODE_RESOURCE_FIELDS},
+                    "provider_scheme": (provider_id.split("://", 1)[0]
+                                        if isinstance(provider_id, str) and "://" in provider_id else None),
+                    "provider_id_sha256": (hashlib.sha256(provider_id.encode()).hexdigest()
+                                            if isinstance(provider_id, str) and provider_id else None),
+                }
+            except (RuntimeError, json.JSONDecodeError) as error:
+                evidence["status"] = "incomplete"
+                evidence["nodes"][node_name] = {"read_error": self.redact_text(str(error))}
+        evidence["instance_type_status"] = (
+            "available" if evidence["status"] == "complete"
+            and all(node.get("instance_type") for node in evidence["nodes"].values())
+            else "unavailable")
+        self.save("artifacts/node-hardware.json", evidence)
+        return evidence
 
     def placement(self):
         rules = []
