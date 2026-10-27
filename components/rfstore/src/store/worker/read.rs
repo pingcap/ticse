@@ -11,6 +11,11 @@ use crate::store::peer_storage::RaftlogFetchResult;
 
 /// Task for async raft log reading.
 pub enum ReadTask {
+    /// Filesystem sampling stays off the Raft FSM and never consults PD.
+    WitnessResources {
+        peer_id: u64,
+        callback: Box<dyn FnOnce(Option<rfengine::RetainedLogUsage>, Option<u64>) + Send>,
+    },
     FetchLogs {
         region_id: u64,
         peer_id: u64,
@@ -26,6 +31,9 @@ pub enum ReadTask {
 impl fmt::Display for ReadTask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ReadTask::WitnessResources { peer_id, .. } => {
+                write!(f, "WitnessResources(peer_id={})", peer_id)
+            }
             ReadTask::FetchLogs {
                 region_id,
                 peer_id,
@@ -82,6 +90,25 @@ where
 
     fn run(&mut self, task: ReadTask) {
         match task {
+            ReadTask::WitnessResources { peer_id, callback } => {
+                let usage = self.raft_engine.retained_log_usage(peer_id).ok();
+                // Both the rlog/WAL data directory and an independent sync WAL
+                // mount must have recovery headroom. Never use KV disk stats.
+                let directories = self
+                    .raft_engine
+                    .db_dir()
+                    .into_iter()
+                    .chain(self.raft_engine.sync_wal_dirs());
+                let available = directories
+                    .map(|path| {
+                        tikv_util::sys::disk::get_disks_stats(&[path.to_path_buf()])
+                            .map(|(_, available)| available)
+                    })
+                    .collect::<std::io::Result<Vec<_>>>()
+                    .ok()
+                    .and_then(|samples| samples.into_iter().min());
+                callback(usage, available);
+            }
             ReadTask::FetchLogs {
                 region_id,
                 peer_id,

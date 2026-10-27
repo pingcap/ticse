@@ -119,6 +119,19 @@ lazy_static! {
             &["reason"]
         )
         .unwrap();
+    pub static ref WITNESS_PRESSURE_WRITE_REJECTIONS: IntCounter = register_int_counter!(
+        "rfstore_witness_pressure_write_rejections_total",
+        "Business proposals rejected to preserve witness log recovery space."
+    ).unwrap();
+    pub static ref WITNESS_PRESSURE_FLUSH_REQUESTS: IntCounter = register_int_counter!(
+        "rfstore_witness_pressure_flush_requests_total",
+        "Full flush requests caused by validated witness retained-log pressure."
+    ).unwrap();
+    pub static ref WITNESS_RETAINED_LOG_BYTES: Histogram = register_histogram!(
+        "rfstore_witness_retained_log_bytes",
+        "Conservatively charged W suffix bytes including offloaded rlog files.",
+        exponential_buckets(1024.0, 4.0, 12).unwrap()
+    ).unwrap();
     pub static ref WITNESS_PEER_COUNT: IntGauge = register_int_gauge!(
         "rfstore_witness_peer_count",
         "The number of local witness peers."

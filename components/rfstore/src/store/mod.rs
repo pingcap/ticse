@@ -33,6 +33,7 @@ pub mod store_fsm;
 pub mod ticker;
 pub mod transport;
 pub mod util;
+mod witness_pressure;
 pub mod worker;
 
 #[cfg(test)]

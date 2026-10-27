@@ -1509,6 +1509,24 @@ Why some defaults differ from upstream raftstore.
 - rfstore optimizes for cloud storage and larger shard sizes.
 - IO batching and apply parallelism are tuned for higher throughput.
 
+## Witness pressure admission
+
+W pressure is carried with ordinary Append/Heartbeat exchanges using a Full
+leader's term/epoch/session/request fence. The Full consumes it before stepping
+the ACK. Critical/unknown feedback pauses business proposals, while checkpoint,
+flush, no-op and membership/topology control remain admissible. A new term or a
+timeout does not clear known critical pressure; a fresh low-resource report or
+removal of that exact W does. An unreachable W does not stop two healthy Fulls.
+
+Per-Region admission reuses raft-rs `uncommitted_size`, bounds the W-specific
+Append window and validates recovery headroom against maximum message/entry
+bytes. Filesystem sampling runs on the async read worker across rlog and all
+sync WAL disks. Received bytes are only subtracted from incremental pressure
+after their Ready persistence boundary. These Region budgets do not constitute
+a Store-wide physical disk reservation; concurrent Region IO requires separate
+Store pending-byte credits. Pressure never overrides W SafeMax/dependency GC
+fences, including the RecoveringLeader suffix pin.
+
 ## Metrics and slow log signals
 rfstore uses metrics to capture performance and health.
 
