@@ -670,6 +670,14 @@ impl PeerStorage {
     /// not a data boundary: only a persisted, initial-flushed ShardMeta can
     /// prove that shared DFS files replace the removed data log entries.
     pub(crate) fn witness_gc_limit(&self) -> Option<u64> {
+        self.recovery_checkpoint_index()
+            .map(|index| index.min(self.applied_index()))
+    }
+
+    /// Shared-DFS baseline whose metadata has crossed the ordinary Ready
+    /// durability barrier. Callers must also cap it by their independent Raft
+    /// commit/persisted and ordered apply cursors before sending a snapshot.
+    pub(crate) fn recovery_checkpoint_index(&self) -> Option<u64> {
         if self.pending_metadata_ready != 0
             || self.is_applying_snapshot()
             || !self.region_match_preprocessed()
@@ -680,7 +688,7 @@ impl PeerStorage {
         if !meta.initial_flushed() {
             return None;
         }
-        Some(meta.data_sequence.min(self.applied_index()))
+        Some(meta.data_sequence)
     }
 
     /// Persists the control cursor and its metadata in the same batch as the

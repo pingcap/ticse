@@ -338,6 +338,9 @@ bitflags! {
         const PREPARE_MERGE  = 0b0000_0100;
         const PRE_PROCESS    = 0b0000_1000;
         const ENCRYPTED      = 0b0001_0000;
+        // Issued by Full after semantic validation, before encryption. Old
+        // entries without this bit cannot borrow reserved control space.
+        const CONTROL        = 0b0010_0000;
     }
 }
 
@@ -1754,10 +1757,84 @@ impl Peer {
             }
             super::metrics::WITNESS_RETAINED_LOG_BYTES
                 .observe(report.get_retained_log_bytes() as f64);
-            state.take_flush_request(ctx.cfg.witness_pressure_sample_interval.0)
+            let checkpoint = state.needs_checkpoint(message.get_from_peer().get_id());
+            let flush = state.take_flush_request(ctx.cfg.witness_pressure_sample_interval.0);
+            if checkpoint {
+                self.try_send_witness_checkpoint(&ctx.cfg, message.get_from_peer().get_id());
+            }
+            flush
         } else {
             false
         }
+    }
+
+    /// Recover a W's old committed backlog from an existing DFS checkpoint.
+    /// This is leader-initiated: W need not already hold a current-term entry.
+    /// The snapshot never advances beyond Full's durable, applied/committed C.
+    fn try_send_witness_checkpoint(&mut self, cfg: &Config, peer_id: u64) -> bool {
+        if !self.is_data_leader()
+            || !self.region().get_peers().iter().any(|peer| {
+                peer.get_id() == peer_id
+                    && peer.get_is_witness()
+                    && peer.get_role() == PeerRole::Voter
+            })
+        {
+            return false;
+        }
+        let Some(checkpoint) = self.get_store().recovery_checkpoint_index() else {
+            return false;
+        };
+        let raft = &self.raft_group.raft;
+        let committed = raft.raft_log.committed;
+        if checkpoint == 0
+            || checkpoint > committed
+            || checkpoint > raft.raft_log.persisted
+            || checkpoint > self.get_store().applied_index()
+            || raft.prs().get(peer_id).is_none_or(|progress| {
+                !progress.recent_active
+                    || progress.matched >= checkpoint
+                    || progress.state == ProgressState::Snapshot
+                    || progress.pending_request_snapshot != INVALID_INDEX
+            })
+        {
+            return false;
+        }
+        if checkpoint < committed {
+            let Some(end) = committed.checked_add(1) else {
+                return false;
+            };
+            // A flush ChangeSet usually commits just after C. Retain that
+            // bounded control suffix, but never conceal committed user writes
+            // after C inside a snapshot or borrow an unbounded inherited tail.
+            let Ok(suffix) = raft.raft_log.slice(
+                checkpoint + 1,
+                end,
+                cfg.raft_entry_max_size.0,
+                raft::GetEntriesContext::empty(true),
+            ) else {
+                return false;
+            };
+            if suffix.last().is_none_or(|entry| entry.index != committed)
+                || suffix
+                    .iter()
+                    .any(super::witness_pressure::is_business_entry)
+                || suffix
+                    .iter()
+                    .map(|entry| u64::from(entry.compute_size()))
+                    .sum::<u64>()
+                    > cfg.raft_entry_max_size.0
+            {
+                return false;
+            }
+        }
+        // All checks above run on this Peer FSM in its current term/epoch.
+        // Reuse raft-rs's normal snapshot generation, DFS reference roots and
+        // to-peer mode selection. A pending snapshot is never replaced.
+        let progress = self.raft_group.raft.mut_prs().get_mut(peer_id).unwrap();
+        progress.become_probe();
+        progress.pending_request_snapshot = checkpoint;
+        self.raft_group.raft.send_append(peer_id);
+        true
     }
 
     fn schedule_witness_pressure_sample(&mut self, ctx: &RaftContext) {
@@ -5379,6 +5456,16 @@ impl Peer {
                 _ => {}
             }
         }
+        if self.is_data_leader()
+            && self
+                .region()
+                .get_peers()
+                .iter()
+                .any(|peer| peer.get_is_witness())
+            && !super::witness_pressure::is_business_request(req)
+        {
+            ctx.insert(ProposalContext::CONTROL);
+        }
         Ok(ctx)
     }
 
@@ -6892,3 +6979,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/test_witness_control.rs"]
+mod witness_control_tests;

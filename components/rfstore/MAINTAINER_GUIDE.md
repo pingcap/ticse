@@ -1541,6 +1541,21 @@ the ACK. Critical/unknown feedback pauses business proposals, while checkpoint,
 flush, no-op and membership/topology control remain admissible. A new term or a
 timeout does not clear known critical pressure; a fresh low-resource report or
 removal of that exact W does. An unreachable W does not stop two healthy Fulls.
+Duplicate ACK nonces are obsolete evidence: they neither refresh normal-report
+TTL nor create missing-report pressure. Valid leader probes drive rate-limited
+sampling even when an idle W produces no new persistent Ready.
+
+Only Full marks semantically validated maintenance with `ProposalContext::CONTROL`
+before encryption. User KV, transaction-file references, ingest and restore
+remain business; `PRE_PROCESS` alone is not a control classification. Legacy
+unmarked entries conservatively consume business admission.
+
+A Full may proactively send a W a durable ShardMeta checkpoint, even from an
+older term, through the ordinary to-peer snapshot path. C must be no later than
+Full commit/persisted/apply, cover its committed business backlog, and leave
+only a bounded explicit control/no-op/config suffix. Uncommitted business is
+never included by this shortcut. Missing checkpoint/suffix evidence retains
+flush-and-retry; existing pending snapshots and DFS roots are not replaced.
 
 Per-Region admission reuses raft-rs `uncommitted_size`, bounds the W-specific
 Append window and validates recovery headroom against maximum message/entry
