@@ -577,11 +577,25 @@ Rationale:
   from in-memory MANIFEST state and deleted locally when no retained metadata
   references the same `(peer_id, first_index, last_index)` path.
 - Missing files are tolerated only when their metadata is already obsolete.
-- GC is logged with file sizes to a dedicated histogram.
+- Logical pruning queues physical paths separately. Failed unlinks remain
+  pending through subsequent compactions; successful unlink is not complete
+  until the containing directory is synced. Every retry rechecks retained
+  references to the same path before deleting it.
+- Startup also discovers canonical rlog paths absent from the recovered
+  MANIFEST. This recovers failed deletion debt after a MANIFEST rewrite and
+  output files left by a crash before publishing their metadata.
+- GC is logged with file sizes to a dedicated histogram. A metadata-map update
+  is never a physical reclamation certificate.
 
 Invariant:
 
 - GC only occurs after a successful MANIFEST update.
+- Drain-owner IO uses an engine-issued session and monotonic write revision.
+  WriteBatch merging preserves its tokens. A later write invalidates an older
+  barrier; old engine incarnations cannot release a restarted owner. Proof
+  generation remains closed until every local writer and maintenance stage
+  supplies completion/reclamation evidence. The Store must durably clear its
+  owner marker with reserved control IO before releasing the original bundle.
 
 ## Service worker: concurrency and task flow
 

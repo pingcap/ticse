@@ -21,7 +21,7 @@ use tikv_util::{error, info, warn};
 
 use crate::{
     PeerMeta, TRUNCATE_ALL_INDEX, metrics::RFENGINE_RLOG_GC_SIZE, raft_log_file_name,
-    writer::EPOCH_SNAPSHOT_LEN,
+    utils::parse_raft_log_file_name, writer::EPOCH_SNAPSHOT_LEN,
 };
 
 const REWRITE_DIFF: u32 = 10;
@@ -36,6 +36,10 @@ pub(crate) struct Manifest {
     pub(crate) offset: u64,
     pub(crate) engine_id: Arc<AtomicU64>,
     first_epoch: u32,
+    // Removing metadata is not proof of unlink. Keep failed or not-yet-dirsynced
+    // physical paths until deletion is durable, including across later rewrites.
+    pending_deletions: HashMap<(u64, u64, u64), u64>,
+    orphan_scan_needed: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -127,6 +131,8 @@ impl Manifest {
             peers: HashMap::new(),
             offset: 0,
             first_epoch: 0,
+            pending_deletions: HashMap::new(),
+            orphan_scan_needed: true,
         };
         manifest.init()?;
         Ok(manifest)
@@ -154,6 +160,14 @@ impl Manifest {
             file_data = &file_data[length..];
         }
         self.truncate_all_files();
+        // A previous MANIFEST rewrite may have removed the metadata of an
+        // unlink that failed, or a crash may have left an uncommitted output.
+        // The recovered durable MANIFEST is authoritative before writers start.
+        if self.epoch_id > 0 {
+            self.discover_orphan_rlog_files()?;
+            self.orphan_scan_needed = false;
+            self.retry_pending_deletions();
+        }
         info!("init manifest epoch {}", self.epoch_id);
         Ok(())
     }
@@ -175,6 +189,20 @@ impl Manifest {
             self.persist_change_set(cs)?;
         }
         self.truncate_files(&gc_peer_ids);
+        // An empty/new MANIFEST cannot yet identify the first compaction's
+        // retained files. Reconcile after its first durable update instead.
+        if self.orphan_scan_needed {
+            match self.discover_orphan_rlog_files() {
+                Ok(()) => {
+                    self.orphan_scan_needed = false;
+                    self.retry_pending_deletions();
+                }
+                Err(err) => error!(
+                    "{} failed to scan orphan rlogs after compaction: {:?}",
+                    engine_id, err
+                ),
+            }
+        }
         Ok(())
     }
 
@@ -270,8 +298,6 @@ impl Manifest {
     }
 
     fn truncate_files(&mut self, peer_ids: &[u64]) {
-        let dir = self.file_path.parent().unwrap();
-        let engine_id = self.engine_id.load(Ordering::SeqCst);
         for &peer_id in peer_ids {
             let Some(peer_meta) = self.peers.get_mut(&peer_id) else {
                 continue;
@@ -280,7 +306,126 @@ impl Manifest {
             if obsolete_files.is_empty() {
                 continue;
             }
-            delete_obsolete_rlog_files(dir, engine_id, peer_id, peer_meta, obsolete_files);
+            for file in &obsolete_files.local_files {
+                self.pending_deletions
+                    .entry((peer_id, file.first_index, file.last_index))
+                    .or_default();
+            }
+            info!("{}:{} pruned obsolete rlog metadata", self.engine_id.load(Ordering::SeqCst), peer_meta.region_id;
+                "metadata-count" => obsolete_files.metadata_count,
+                "pending-local-files" => obsolete_files.local_files.len(),
+                "truncated-index" => peer_meta.truncated_idx);
+        }
+        self.retry_pending_deletions();
+    }
+
+    fn discover_orphan_rlog_files(&mut self) -> io::Result<()> {
+        let retained: HashSet<_> = self
+            .peers
+            .iter()
+            .flat_map(|(&peer, meta)| {
+                meta.files
+                    .iter()
+                    .map(move |file| (peer, file.first_index, file.last_index))
+            })
+            .collect();
+        for entry in fs::read_dir(self.file_path.parent().unwrap())? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(parse_raft_log_file_name) else {
+                continue;
+            };
+            if !retained.contains(&id) {
+                self.pending_deletions.entry(id).or_default();
+            }
+        }
+        Ok(())
+    }
+
+    fn retry_pending_deletions(&mut self) {
+        self.retry_pending_deletions_with_sync(|dir| file_system::sync_dir(dir));
+    }
+
+    fn retry_pending_deletions_with_sync(
+        &mut self,
+        sync_dir: impl FnOnce(&Path) -> io::Result<()>,
+    ) {
+        if self.pending_deletions.is_empty() {
+            return;
+        }
+        let dir = self.file_path.parent().unwrap();
+        let engine_id = self.engine_id.load(Ordering::SeqCst);
+        // A retried compaction may have started retaining the same path again.
+        // Build one set per affected peer rather than scanning its file list for
+        // every pending path (a pressured peer can retain many rlog files).
+        let affected: HashSet<_> = self.pending_deletions.keys().map(|id| id.0).collect();
+        let retained: HashSet<_> = self
+            .peers
+            .iter()
+            .filter(|(peer, _)| affected.contains(*peer))
+            .flat_map(|(&peer, meta)| {
+                meta.files
+                    .iter()
+                    .map(move |file| (peer, file.first_index, file.last_index))
+            })
+            .collect();
+        let mut unlinked = Vec::new();
+        for (&id, recorded_size) in &mut self.pending_deletions {
+            if retained.contains(&id) {
+                continue;
+            }
+            let filename = raft_log_file_name(dir, id.0, id.1, id.2);
+            let size = match fs::metadata(&filename) {
+                Ok(metadata) => metadata.len(),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    unlinked.push(id);
+                    continue;
+                }
+                Err(err) => {
+                    error!(
+                        "{}:{} failed to stat pending obsolete rlog {:?}: {:?}",
+                        engine_id, id.0, filename, err
+                    );
+                    RFENGINE_RLOG_GC_SIZE
+                        .with_label_values(&["error"])
+                        .observe(0.0);
+                    continue;
+                }
+            };
+            match fs::remove_file(&filename) {
+                Ok(()) => {
+                    *recorded_size = size;
+                    unlinked.push(id);
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => unlinked.push(id),
+                Err(err) => {
+                    error!(
+                        "{}:{} failed to unlink obsolete rlog {:?}: {:?}",
+                        engine_id, id.0, filename, err
+                    );
+                    RFENGINE_RLOG_GC_SIZE
+                        .with_label_values(&["error"])
+                        .observe(size as f64);
+                }
+            }
+        }
+        if unlinked.is_empty() {
+            return;
+        }
+        // Keep even successfully unlinked paths pending when directory sync
+        // fails. A later retry can fsync their absence after NotFound.
+        if let Err(err) = sync_dir(dir) {
+            error!(
+                "{} failed to sync obsolete rlog deletion directory {:?}: {:?}",
+                engine_id, dir, err
+            );
+            return;
+        }
+        for id in unlinked {
+            let size = self.pending_deletions.remove(&id).unwrap();
+            RFENGINE_RLOG_GC_SIZE
+                .with_label_values(&["success"])
+                .observe(size as f64);
         }
     }
 
@@ -486,59 +631,6 @@ fn is_sequential_rlog_files(files: &VecDeque<PeerFile>) -> bool {
     true
 }
 
-fn delete_obsolete_rlog_files(
-    dir: &Path,
-    engine_id: u64,
-    peer_id: u64,
-    peer_meta: &PeerMetaFiles,
-    obsolete_files: ObsoleteRlogFiles,
-) {
-    let removed_meta_count = obsolete_files.metadata_count;
-    let mut removed_file_count = 0;
-    let mut last_index = 0;
-    for file in obsolete_files.local_files {
-        let filename = raft_log_file_name(dir, peer_id, file.first_index, file.last_index);
-        let file_size = match fs::metadata(filename.as_path()) {
-            Ok(metadata) => metadata.len(),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                error!(
-                    "{}:{} failed to get obsolete rlog file metadata {:?}, {:?}",
-                    engine_id, peer_meta.region_id, filename, err
-                );
-                RFENGINE_RLOG_GC_SIZE
-                    .with_label_values(&["error"])
-                    .observe(0.0);
-                continue;
-            }
-        };
-        if let Err(err) = fs::remove_file(filename.as_path()) {
-            error!(
-                "{}:{} failed to remove obsolete rlog file {:?}, {:?}",
-                engine_id, peer_meta.region_id, filename, err
-            );
-            RFENGINE_RLOG_GC_SIZE
-                .with_label_values(&["error"])
-                .observe(file_size as f64);
-        } else {
-            removed_file_count += 1;
-            last_index = file.last_index;
-            RFENGINE_RLOG_GC_SIZE
-                .with_label_values(&["success"])
-                .observe(file_size as f64);
-        }
-    }
-    info!(
-        "{}:{} removed {} obsolete rlog files, {} local files, last removed index {}, truncated index {}",
-        engine_id,
-        peer_meta.region_id,
-        removed_meta_count,
-        removed_file_count,
-        last_index,
-        peer_meta.truncated_idx
-    );
-}
-
 fn effective_rlog_file_last_indexes(files: &VecDeque<PeerFile>) -> Vec<Option<u64>> {
     let mut last_indexes = vec![None; files.len()];
     for (range, index) in range_to_rlog_mapping_indexes(files) {
@@ -611,6 +703,123 @@ mod tests {
         let obsolete_files = take_obsolete_rlog_files(&mut peer);
         let retained_files = peer.files.iter().copied().collect();
         (obsolete_files.local_files, retained_files)
+    }
+
+    #[test]
+    fn test_failed_rlog_unlink_retries_after_metadata_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest = Manifest::open(dir.path(), Arc::new(AtomicU64::new(1))).unwrap();
+        let id = (7, 1, 10);
+        let path = raft_log_file_name(dir.path(), id.0, id.1, id.2);
+        // A directory at the exact path deterministically makes unlink fail,
+        // without global failpoints or permission assumptions under root.
+        fs::create_dir(&path).unwrap();
+        let mut cs = rfenginepb::ChangeSet::default();
+        cs.epoch_id = 1;
+        let mut peer = rfenginepb::PeerMeta::default();
+        peer.peer_id = id.0;
+        peer.truncated_index = id.2;
+        peer.mut_files().push(new_rlog_file(1, id.1, id.2, 1));
+        cs.mut_peers().push(peer);
+        manifest.handle_compaction(cs).unwrap();
+        assert!(manifest.peers[&id.0].files.is_empty());
+        assert!(manifest.pending_deletions.contains_key(&id));
+        assert!(path.exists());
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, b"obsolete").unwrap();
+        manifest.truncate_files(&[]);
+        assert!(manifest.pending_deletions.is_empty());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn test_rlog_unlink_is_pending_until_directory_sync_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest = Manifest::open(dir.path(), Arc::new(AtomicU64::new(1))).unwrap();
+        let id = (7, 1, 10);
+        let path = raft_log_file_name(dir.path(), id.0, id.1, id.2);
+        fs::write(&path, b"obsolete").unwrap();
+        manifest.pending_deletions.insert(id, 0);
+        manifest.retry_pending_deletions_with_sync(|_| {
+            Err(io::Error::other("injected directory sync failure"))
+        });
+        assert!(!path.exists());
+        assert_eq!(manifest.pending_deletions[&id], 8);
+        // NotFound is still pending until absence has a durable directory sync.
+        manifest.retry_pending_deletions_with_sync(|_| Err(io::Error::other("still unavailable")));
+        assert!(manifest.pending_deletions.contains_key(&id));
+        manifest.retry_pending_deletions();
+        assert!(manifest.pending_deletions.is_empty());
+    }
+
+    #[test]
+    fn test_pending_rlog_deletion_rechecks_reused_retained_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest = Manifest::open(dir.path(), Arc::new(AtomicU64::new(1))).unwrap();
+        let id = (7, 1, 10);
+        let path = raft_log_file_name(dir.path(), id.0, id.1, id.2);
+        fs::write(&path, b"retained again").unwrap();
+        let mut peer = PeerMetaFiles::new(7, 0);
+        peer.files.push_back(PeerFile::new(2, id.1, id.2, 2));
+        manifest.peers.insert(id.0, peer);
+        manifest.pending_deletions.insert(id, 0);
+        manifest
+            .retry_pending_deletions_with_sync(|_| panic!("retained path must not be unlinked"));
+        assert!(path.exists());
+        assert!(manifest.pending_deletions.contains_key(&id));
+        manifest.peers.get_mut(&id.0).unwrap().truncated_idx = id.2;
+        manifest.truncate_files(&[id.0]);
+        assert!(!path.exists());
+        assert!(manifest.pending_deletions.is_empty());
+    }
+
+    #[test]
+    fn test_restart_rediscovers_failed_unlink_after_manifest_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = (7, 1, 10);
+        let path = raft_log_file_name(dir.path(), id.0, id.1, id.2);
+        {
+            let mut manifest = Manifest::open(dir.path(), Arc::new(AtomicU64::new(1))).unwrap();
+            let mut cs = rfenginepb::ChangeSet::default();
+            cs.epoch_id = 1;
+            manifest.handle_compaction(cs).unwrap();
+            fs::create_dir(&path).unwrap();
+            manifest.pending_deletions.insert(id, 0);
+            manifest.retry_pending_deletions();
+            assert!(manifest.pending_deletions.contains_key(&id));
+            // Its metadata no longer exists in the durable full MANIFEST.
+            manifest.rewrite().unwrap();
+        }
+        let mut recovered = Manifest::open(dir.path(), Arc::new(AtomicU64::new(1))).unwrap();
+        assert!(recovered.pending_deletions.contains_key(&id));
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, b"obsolete").unwrap();
+        recovered.retry_pending_deletions();
+        assert!(recovered.pending_deletions.is_empty());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn test_orphan_scan_preserves_retained_and_noncanonical_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest = Manifest::open(dir.path(), Arc::new(AtomicU64::new(1))).unwrap();
+        let retained = raft_log_file_name(dir.path(), 7, 11, 20);
+        let orphan = raft_log_file_name(dir.path(), 7, 1, 10);
+        fs::write(&retained, b"retained").unwrap();
+        fs::write(&orphan, b"orphan").unwrap();
+        let other = dir.path().join("keep.rlog");
+        fs::write(&other, b"unknown").unwrap();
+        let mut cs = rfenginepb::ChangeSet::default();
+        cs.epoch_id = 1;
+        let mut peer = rfenginepb::PeerMeta::default();
+        peer.peer_id = 7;
+        peer.mut_files().push(new_rlog_file(1, 11, 20, 1));
+        cs.mut_peers().push(peer);
+        manifest.handle_compaction(cs).unwrap();
+        assert!(retained.exists());
+        assert!(other.exists());
+        assert!(!orphan.exists());
+        assert!(manifest.pending_deletions.is_empty());
     }
 
     #[test]

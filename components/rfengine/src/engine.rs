@@ -47,6 +47,7 @@ use crate::{
     manifest::{Manifest, manifest_path, persist_change_set},
     metrics::*,
     peers::RaftPeers,
+    reclamation::{OwnerIoRegistry, OwnerIoSession, ReclamationBarrier, ReclamationProof},
     service_worker::{DfsWorkerStatus, ServiceTask, ServiceWorker, WalProgress},
     write_batch::{PeerBatch, WriteBatch},
     *,
@@ -146,6 +147,9 @@ pub struct RfEngineCore {
 
     /// A handle for the background worker thread.
     pub(crate) service_worker_handle: Mutex<Option<JoinHandle<()>>>,
+
+    /// Engine-owned identity for Store drain IO and reclamation callbacks.
+    pub(crate) owner_io: OwnerIoRegistry,
 
     /// A unique id for this engine instance.
     pub(crate) engine_id: Arc<AtomicU64>,
@@ -292,6 +296,7 @@ impl RfEngineCore {
             task_sender: service_tx,
             service_worker_handle: Mutex::new(None),
             engine_id,
+            owner_io: OwnerIoRegistry::new(),
             lightweight: Arc::new(AtomicBool::new(cfg.lightweight_backup)),
             dfs_worker_healthy: dfs_worker_healthy.clone(),
             epoch_rotate_len: cfg.epoch_rotate_len,
@@ -385,6 +390,18 @@ impl RfEngineCore {
 
     pub(crate) fn wal_dir(&self) -> &Path {
         self.wal_sync_dir.as_ref().unwrap_or(&self.dir)
+    }
+
+    /// Registers the durable Store drain owner in this engine incarnation.
+    /// Re-registration of the same owner returns its existing IO generation.
+    pub fn register_owner_io(&self, owner_id: uuid::Uuid, peer_id: u64) -> Result<OwnerIoSession> {
+        self.owner_io.register(owner_id, peer_id)
+    }
+
+    /// Asks the backend to certify the complete owner IO generation. Until all
+    /// local writers participate in the certificate this remains fail closed.
+    pub fn try_reclamation_proof(&self, barrier: &ReclamationBarrier) -> Option<ReclamationProof> {
+        self.owner_io.try_proof(barrier)
     }
 
     /// Applies and persists the write batch.
