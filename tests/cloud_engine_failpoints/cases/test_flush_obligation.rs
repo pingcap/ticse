@@ -45,7 +45,9 @@ fn wait_obligation_count(cluster: &Cluster<NodeCluster>, store_id: u64, expected
         }
         assert!(
             start.elapsed() < Duration::from_secs(15),
-            "normal-flush obligations did not reach {expected}: {snapshot:?}"
+            "normal-flush obligations did not reach {}: {:?}",
+            expected,
+            snapshot,
         );
         sleep_ms(10);
     }
@@ -63,13 +65,13 @@ fn test_normal_flush_obligation_rebuilds_across_restart() {
     switch_memtable(&mut cluster, &region);
     wait_obligation_count(&cluster, 1, 1);
     let before = cluster.get_engine(1).normal_flush_obligation_snapshot();
-    assert_eq!(before.known_generations, 1, "{before:?}");
+    assert_eq!(before.known_generations, 1, "{:?}", before);
 
     cluster.stop_node(1);
     cluster.run_node(1).unwrap();
     wait_obligation_count(&cluster, 1, 1);
     let after = cluster.get_engine(1).normal_flush_obligation_snapshot();
-    assert_eq!(after.known_generations, 1, "{after:?}");
+    assert_eq!(after.known_generations, 1, "{:?}", after);
     assert_ne!(
         before.entries[0].incarnation, after.entries[0].incarnation,
         "restart must rebuild under a fresh process-local incarnation"
@@ -175,7 +177,7 @@ fn test_restore_shard_fences_stale_normal_flush_completion() {
     resume_stale_result.send(()).unwrap();
     drop(stale_result_guard);
     let after_stale = cluster.get_engine(1).normal_flush_obligation_snapshot();
-    assert_eq!(after_stale.generations, 1, "{after_stale:?}");
+    assert_eq!(after_stale.generations, 1, "{:?}", after_stale);
     assert_eq!(
         after_stale.entries[0].incarnation, replacement_incarnation,
         "stale completion changed replacement obligation"
