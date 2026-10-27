@@ -7,7 +7,7 @@ use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
 use tipb::ColumnInfo;
 
 use super::TableMeta;
-use crate::table::columnar::is_unsigned;
+use crate::table::columnar::{is_unsigned, is_version_column};
 
 #[derive(Debug, Default, Copy, Clone)]
 pub enum FilterType {
@@ -178,6 +178,13 @@ fn parse_compare_expr(
     let is_timestamp_column = expr.get_children().iter().any(|child| {
         is_column_expr(child) && child.get_field_type().tp() == FieldTypeTp::Timestamp
     });
+    let is_unsigned_column = expr.get_children().iter().any(|child| {
+        if !is_column_expr(child) {
+            return false;
+        }
+        let col_offset = child.get_val().read_i64().unwrap() as usize;
+        is_unsigned(&ctx.columns[col_offset])
+    });
     let mut col_id = None;
     let mut values = vec![];
     let children_size = expr.get_children().len();
@@ -198,6 +205,14 @@ fn parse_compare_expr(
                 right_type = OperandType::Column;
             }
         } else if is_not_null_literal_expr(child) {
+            // Min-max comparisons use the column's signedness. A signed negative
+            // literal would become a large unsigned value, so retain the packs.
+            if is_unsigned_column
+                && child.get_tp() == tipb::ExprType::Int64
+                && child.get_val().read_i64().unwrap() < 0
+            {
+                return FilterOperator::default();
+            }
             if let Some(val) = decode_literal_value(child) {
                 if i == 0 {
                     left_type = OperandType::Literal;
@@ -630,9 +645,14 @@ impl FilterOperator {
             .compare
             .as_ref()
             .expect("operator must have compare data");
-        let Some(col_meta) = table_meta.columns.get(&(compare.col_id as i32)) else {
-            // If the column is not exists in the table, we treat it as no min-max index.
-            return FilterOpResult::Some;
+        let col_meta = if is_version_column(compare.col_id) {
+            &table_meta.version_column
+        } else {
+            let Some(col_meta) = table_meta.columns.get(&(compare.col_id as i32)) else {
+                // If the column is not exists in the table, we treat it as no min-max index.
+                return FilterOpResult::Some;
+            };
+            col_meta
         };
 
         if let Some(min_max) = &col_meta.min_max {

@@ -7,7 +7,9 @@ use bytes::{Buf, BufMut};
 use collections::HashMap;
 use kvenginepb::ColumnarCreate;
 use protobuf::Message;
-use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
+use tidb_query_datatype::{
+    FieldTypeAccessor, FieldTypeFlag, FieldTypeTp, codec::table::EXTRA_COMMIT_TS_COL_ID,
+};
 use tipb::ColumnInfo;
 
 use crate::{
@@ -36,6 +38,11 @@ pub(crate) const PROP_KEY_PACK_MVCC_STATS: &[u8] = b"pack_mvcc_stats_v1";
 pub(crate) const PACK_HAS_DELETE: u8 = 1 << 0;
 pub(crate) const PACK_HAS_MULTI_VERSION: u8 = 1 << 1;
 const PACK_MVCC_STATS_VERSION: u8 = 1;
+
+/// Recognizes version read requests without changing the persisted column ID.
+pub fn is_version_column(col_id: i64) -> bool {
+    col_id == VERSION_COL_ID as i64 || col_id == EXTRA_COMMIT_TS_COL_ID
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ColumnBufferKind {
@@ -2061,7 +2068,12 @@ impl Block {
         &self.columns
     }
 
+    /// Returns a column, accepting either version column ID for the MVCC
+    /// buffer.
     pub fn get_column(&self, col_id: i64) -> &ColumnBuffer {
+        if is_version_column(col_id) {
+            return &self.versions;
+        }
         for col in &self.columns {
             if col.col_id() == col_id as i32 {
                 return col;
