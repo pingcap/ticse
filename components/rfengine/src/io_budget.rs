@@ -17,10 +17,10 @@ use uuid::Uuid;
 
 use crate::{
     WriteBatch,
-    budgeted_io::PreparedIo,
+    budgeted_io::{BatchIoStages, IoStage, PreparedIo},
     disk_budget::{BudgetError, DeviceCharge, DeviceId, DeviceLimit, DiskBudget, WriteReservation},
     io_metadata::MetadataProjection,
-    reclamation::OwnerIoToken,
+    reclamation::{OwnerIoSession, OwnerIoToken},
     utils::filesystem_allocation_unit,
 };
 
@@ -118,6 +118,7 @@ pub struct OwnerIoQuote {
     rlog: DeviceCharge,
     manifest: DeviceCharge,
     manifest_growth: DeviceCharge,
+    backend_rotations: u64,
 }
 
 /// Atomic prepayment for a complete owner footprint. Only a quote from the
@@ -129,6 +130,21 @@ pub struct OwnerIoBundle {
     reservation: WriteReservation,
     runtime: Weak<IoRuntime>,
     usage: OwnerIoUsage,
+    backend: Option<BackendCredits>,
+    owner: Option<(Uuid, u64)>,
+}
+
+#[derive(Debug)]
+struct BackendCredits {
+    reservation: WriteReservation,
+    rotations: u64,
+    last_revision: Option<u64>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SealIo {
+    pub(crate) copies: BatchIoStages,
+    pub(crate) future_manifest: IoStage,
 }
 
 impl LocalIoLayout {
@@ -393,7 +409,27 @@ impl LocalIoLayout {
     /// Quotes every local copy from independent uncompressed and metadata
     /// bounds. All arithmetic is checked before mutating a ledger.
     pub fn quote_owner(&self, limits: OwnerIoLimits) -> Result<OwnerIoQuote, BudgetError> {
-        self.quote(limits, self.barrier_rotations)
+        // A CONTROL Ready can dirty the epoch after a previous barrier. The
+        // final remaining Ready must still have one last complete seal round.
+        let rotations = limits
+            .ready_batches
+            .checked_add(1)
+            .and_then(|rounds| rounds.checked_mul(self.barrier_rotations))
+            .ok_or(BudgetError::Invalid("seal plan overflow"))?;
+        let mut funded = limits;
+        funded.uncompressed_bytes = funded
+            .uncompressed_bytes
+            .checked_add(4096)
+            .ok_or(BudgetError::Invalid("clear marker bound overflow"))?;
+        let mut quote = self.quote(
+            funded,
+            rotations
+                .checked_add(1)
+                .ok_or(BudgetError::Invalid("clear Ready overflow"))?,
+        )?;
+        quote.limits = limits;
+        quote.backend_rotations = rotations;
+        Ok(quote)
     }
 
     pub(crate) fn quote(
@@ -503,6 +539,7 @@ impl LocalIoLayout {
             rlog,
             manifest,
             manifest_growth,
+            backend_rotations: 0,
         })
     }
 }
@@ -532,6 +569,8 @@ impl OwnerIoQuote {
             reservation,
             runtime: Weak::new(),
             usage: OwnerIoUsage::default(),
+            backend: None,
+            owner: None,
         })
     }
 }
@@ -618,6 +657,7 @@ pub(crate) struct IoRuntime {
     state: Mutex<RuntimeState>,
     pub(crate) admission_headroom: u64,
     maximum_encoded_batch: u64,
+    owner_generation: Mutex<Option<Uuid>>,
 }
 
 impl std::fmt::Debug for IoRuntime {
@@ -652,7 +692,17 @@ impl IoRuntime {
             }),
             admission_headroom,
             maximum_encoded_batch,
+            owner_generation: Mutex::new(None),
         }))
+    }
+
+    pub(crate) fn bind_owner_generation(&self, generation: Uuid) -> Result<(), BudgetError> {
+        let mut current = self.owner_generation.lock().unwrap();
+        if current.is_some_and(|current| current != generation) {
+            return Err(BudgetError::Invalid("owner registry generation changed"));
+        }
+        *current = Some(generation);
+        Ok(())
     }
 
     pub(crate) fn identity(&self) -> Uuid {
@@ -669,10 +719,105 @@ impl IoRuntime {
             .layout
             .quote_owner(remaining)?
             .reserve(&self.budget, 0)?;
+        let rotations = bundle.quote.backend_rotations;
+        let backend = self.layout.quote(
+            OwnerIoLimits {
+                uncompressed_bytes: 4096,
+                log_entries: 0,
+                peer_images: 1,
+                ready_batches: rotations + 1,
+                manifest_growth_bytes: 0,
+            },
+            0,
+        )?;
+        bundle.backend = Some(BackendCredits {
+            reservation: bundle.reservation.split(&backend.charges())?,
+            rotations,
+            last_revision: None,
+        });
         bundle.quote.limits = limits;
         bundle.usage = used;
         bundle.runtime = Arc::downgrade(self);
         Ok(bundle)
+    }
+
+    /// Extracts one prepaid finite rotation round. It does not reserve new
+    /// capacity, reset owner counters, or wait for unrelated Region traffic.
+    pub(crate) fn prepare_seal_round(
+        &self,
+        owner: &mut OwnerIoBundle,
+        session: &OwnerIoSession,
+    ) -> Result<Vec<SealIo>, BudgetError> {
+        if owner
+            .runtime
+            .upgrade()
+            .is_none_or(|runtime| runtime.identity != self.identity)
+            || *self.owner_generation.lock().unwrap() != Some(session.engine_generation())
+        {
+            return Err(BudgetError::Invalid(
+                "seal belongs to another engine generation",
+            ));
+        }
+        let identity = (session.owner_id(), session.peer_id());
+        if owner.owner.is_some_and(|owner| owner != identity) {
+            return Err(BudgetError::Invalid("seal belongs to another drain owner"));
+        }
+        let rotations = self.layout.barrier_rotations;
+        let revision = session.revision();
+        let backend = owner
+            .backend
+            .as_mut()
+            .ok_or(BudgetError::Invalid("owner has no backend plan"))?;
+        if backend.last_revision == Some(revision) {
+            return Err(BudgetError::Invalid("owner revision was already sealed"));
+        }
+        if backend.rotations < rotations {
+            return Err(BudgetError::Invalid("finite seal plan exhausted"));
+        }
+        let marginal = self.layout.quote(
+            OwnerIoLimits {
+                uncompressed_bytes: 0,
+                log_entries: 0,
+                peer_images: 1,
+                ready_batches: 1,
+                manifest_growth_bytes: 0,
+            },
+            0,
+        )?;
+        let wal = std::iter::once(marginal.primary)
+            .chain(marginal.secondary)
+            .chain(marginal.asynchronous)
+            .collect::<Vec<_>>();
+        let manifest = [marginal.manifest];
+        let charges = (0..rotations)
+            .flat_map(|_| wal.iter().chain(&manifest).copied())
+            .collect::<Vec<_>>();
+        let mut round = backend.reservation.split(&charges)?;
+        let mut result = Vec::with_capacity(rotations as usize);
+        for _ in 0..rotations {
+            let prepared = |ticket| PreparedIo {
+                runtime: self.identity,
+                encoded_bytes: 0,
+                log_entries: 0,
+                peer_images: 0,
+                state_shapes: Default::default(),
+                ticket,
+            };
+            let copies = BatchIoStages::sealing(
+                prepared(round.split(&wal)?),
+                self.layout.secondary.is_some(),
+                self.layout.asynchronous.is_some(),
+            );
+            let mut future = BatchIoStages::recovery(prepared(round.split(&manifest)?), false);
+            result.push(SealIo {
+                copies,
+                future_manifest: future.compaction.take().unwrap(),
+            });
+        }
+        backend.rotations -= rotations;
+        backend.last_revision = Some(revision);
+        owner.owner = Some(identity);
+        Ok(result)
     }
 
     pub(crate) fn footprint(
@@ -721,6 +866,21 @@ impl IoRuntime {
                 "owner bundle belongs to another engine layout",
             ));
         }
+        let token_identity = if let Some(token) = &token {
+            let (generation, owner_id, peer_id) = token.identity();
+            if *self.owner_generation.lock().unwrap() != Some(generation)
+                || owner
+                    .owner
+                    .is_some_and(|owner| owner != (owner_id, peer_id))
+            {
+                return Err(BudgetError::Invalid(
+                    "write token belongs to another owner generation",
+                ));
+            }
+            Some((owner_id, peer_id))
+        } else {
+            None
+        };
         if !wb.io_funding.is_empty() {
             return Err(BudgetError::Invalid("batch already has IO funding"));
         }
@@ -820,6 +980,9 @@ impl IoRuntime {
             })?;
         state.window_bound = next_window;
         owner.usage = prepared.1;
+        if token_identity.is_some() {
+            owner.owner = token_identity;
+        }
         wb.io_funding.push(prepared.0);
         if let Some(token) = token {
             wb.attach_owner_io(token);
@@ -1107,6 +1270,9 @@ mod tests {
             .reserve_owner(limits(), OwnerIoUsage::default())
             .unwrap();
         let registry = crate::reclamation::OwnerIoRegistry::new();
+        runtime
+            .bind_owner_generation(registry.generation())
+            .unwrap();
         let session = registry.register(Uuid::new_v4(), 7).unwrap();
         let mut wb = state_batch();
         let usage = bundle
@@ -1135,6 +1301,9 @@ mod tests {
         let before = bundle.remaining_charges().to_vec();
         let image = runtime.state.lock().unwrap().projection.image_bound();
         let registry = crate::reclamation::OwnerIoRegistry::new();
+        runtime
+            .bind_owner_generation(registry.generation())
+            .unwrap();
         let session = registry.register(Uuid::new_v4(), 7).unwrap();
         let mut wb = state_batch();
         bundle
@@ -1169,6 +1338,9 @@ mod tests {
             original.peer_images
         );
         let registry = crate::reclamation::OwnerIoRegistry::new();
+        runtime
+            .bind_owner_generation(registry.generation())
+            .unwrap();
         let session = registry.register(Uuid::new_v4(), 7).unwrap();
         bundle
             .fund_write(&mut state_batch(), session.begin_write().unwrap())
@@ -1299,6 +1471,9 @@ mod tests {
             .reserve_owner(original, OwnerIoUsage::default())
             .unwrap();
         let registry = crate::reclamation::OwnerIoRegistry::new();
+        runtime
+            .bind_owner_generation(registry.generation())
+            .unwrap();
         let session = registry.register(Uuid::new_v4(), 7).unwrap();
         let mut batches = Vec::new();
         for _ in 0..128 {
@@ -1316,5 +1491,209 @@ mod tests {
         bundle
             .fund_write(&mut state_batch(), session.begin_write().unwrap())
             .unwrap_err();
+    }
+    #[test]
+    fn test_finite_seal_plan_preserves_final_round_after_last_ready() {
+        let runtime = runtime();
+        let registry = crate::reclamation::OwnerIoRegistry::new();
+        runtime
+            .bind_owner_generation(registry.generation())
+            .unwrap();
+        let session = registry.register(Uuid::new_v4(), 7).unwrap();
+        let mut original = limits();
+        original.ready_batches = 1;
+        let mut bundle = runtime
+            .reserve_owner(original, OwnerIoUsage::default())
+            .unwrap();
+        assert_eq!(
+            runtime
+                .prepare_seal_round(&mut bundle, &session)
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut control = state_batch();
+        bundle
+            .fund_write(&mut control, session.begin_write().unwrap())
+            .unwrap();
+        assert_eq!(bundle.usage().ready_batches, 1);
+        assert_eq!(
+            runtime
+                .prepare_seal_round(&mut bundle, &session)
+                .unwrap()
+                .len(),
+            1
+        );
+        runtime
+            .prepare_seal_round(&mut bundle, &session)
+            .unwrap_err();
+        bundle
+            .fund_write(&mut state_batch(), session.begin_write().unwrap())
+            .unwrap_err();
+        let remaining = original.remaining(bundle.usage()).unwrap();
+        assert_eq!(remaining.ready_batches, 0);
+        // Recovery keeps the used Ready count, but still needs one physical
+        // seal of the recovered baseline, paid from fresh actual free space.
+        let mut recovered = runtime.reserve_owner(original, bundle.usage()).unwrap();
+        assert_eq!(
+            runtime
+                .prepare_seal_round(&mut recovered, &session)
+                .unwrap()
+                .len(),
+            1
+        );
+        runtime
+            .prepare_seal_round(&mut recovered, &session)
+            .unwrap_err();
+        recovered
+            .fund_write(&mut state_batch(), session.begin_write().unwrap())
+            .unwrap_err();
+    }
+
+    #[test]
+    fn test_owner_token_from_previous_engine_cannot_fund_or_seal() {
+        let runtime = runtime();
+        let registry = crate::reclamation::OwnerIoRegistry::new();
+        runtime
+            .bind_owner_generation(registry.generation())
+            .unwrap();
+        let foreign_registry = crate::reclamation::OwnerIoRegistry::new();
+        let foreign = foreign_registry.register(Uuid::new_v4(), 7).unwrap();
+        let mut bundle = runtime
+            .reserve_owner(limits(), OwnerIoUsage::default())
+            .unwrap();
+        let before = bundle.remaining_charges().to_vec();
+        bundle
+            .fund_write(&mut state_batch(), foreign.begin_write().unwrap())
+            .unwrap_err();
+        runtime
+            .prepare_seal_round(&mut bundle, &foreign)
+            .unwrap_err();
+        assert_eq!(bundle.remaining_charges(), before.as_slice());
+        assert_eq!(bundle.usage(), OwnerIoUsage::default());
+    }
+
+    #[test]
+    fn test_idle_owner_seal_waits_both_wal_copies_async_and_delayed_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = tempfile::tempdir().unwrap();
+        let secondary = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::new(64 << 20);
+        cfg.wal_sync_dir = primary.path().to_str().unwrap().to_owned();
+        cfg.wal_secondary_dir = secondary.path().to_str().unwrap().to_owned();
+        cfg.epoch_rotate_len = 8;
+        cfg.delay_compaction_epoches = 1;
+        let engine = crate::RfEngine::open_with_io_budget(
+            dir.path(),
+            &cfg,
+            None,
+            None,
+            crate::IoAdmissionConfig {
+                minimum_free: 0,
+                admission_headroom: 0,
+            },
+        )
+        .unwrap();
+        let session = engine.register_owner_io(Uuid::new_v4(), 7).unwrap();
+        let mut original = limits();
+        original.ready_batches = 2;
+        let mut owner = engine
+            .reserve_owner_io(original, OwnerIoUsage::default())
+            .unwrap();
+        let mut first = state_batch();
+        owner
+            .fund_write(&mut first, session.begin_write().unwrap())
+            .unwrap();
+        engine.write(first).unwrap();
+        let target = engine
+            .current_epoch_id
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let sealed = engine.seal_owner_io(&mut owner, &session).unwrap();
+        futures::executor::block_on(sealed).unwrap().unwrap();
+        assert!(
+            engine
+                .compacted_epoch
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= target
+        );
+        assert!(session.capture_barrier().is_some());
+        // A new control-only Ready dirties the new epoch, yet its original
+        // quota includes another seal without any unrelated business write.
+        let mut control = state_batch();
+        control.set_state(0, 0, 0, b"owner-marker", &[8; 128]);
+        owner
+            .fund_write(&mut control, session.begin_write().unwrap())
+            .unwrap();
+        engine.write(control).unwrap();
+        let sealed = engine.seal_owner_io(&mut owner, &session).unwrap();
+        futures::executor::block_on(sealed).unwrap().unwrap();
+        assert_eq!(owner.usage().ready_batches, 2);
+        assert!(session.capture_barrier().is_some());
+        owner
+            .fund_write(&mut state_batch(), session.begin_write().unwrap())
+            .unwrap_err();
+        engine.stop_worker(true);
+    }
+
+    #[test]
+    fn test_three_copy_log_store_profile_requires_full_finite_plan_on_occupied_disk() {
+        let mut layout = independent_layout();
+        // Model Linux 4K filesystems and three distinct paths on one device.
+        layout.primary.device = 1;
+        layout.secondary.as_mut().unwrap().device = 1;
+        layout.devices.truncate(1);
+        let profile = OwnerIoLimits {
+            uncompressed_bytes: (256 + 128) << 20,
+            log_entries: 1024,
+            peer_images: 2,
+            ready_batches: 1024,
+            manifest_growth_bytes: 16 << 20,
+        };
+        let quote = layout.quote_owner(profile).unwrap();
+        let required = quote
+            .charges()
+            .iter()
+            .map(|charge| charge.bytes)
+            .sum::<u64>();
+        let retained = 16 << 20;
+        let floor = 64 << 20;
+        let budget = layout.new_budget(floor).unwrap();
+        assert!(budget.finish_sample(budget.begin_sample(), &[Some(5 << 30)]));
+        let window = budget
+            .reserve_maintenance_window(&[layout.data.charge(retained, 1).unwrap()], 0)
+            .unwrap();
+        let empty_quote = layout
+            .quote_owner(profile)
+            .unwrap()
+            .reserve(&budget, 0)
+            .unwrap();
+        drop(empty_quote);
+        assert!(
+            required > 1 << 30,
+            "one GiB is not enough for this finite three-copy plan"
+        );
+        let occupied_free = required + retained + floor - 1;
+        assert!(budget.finish_sample(budget.begin_sample(), &[Some(occupied_free)]));
+        layout
+            .quote_owner(profile)
+            .unwrap()
+            .reserve(&budget, 0)
+            .unwrap_err();
+        let exact_free = required + layout.data.charge(retained, 1).unwrap().bytes + floor;
+        assert!(budget.finish_sample(budget.begin_sample(), &[Some(exact_free)]));
+        let funded = layout
+            .quote_owner(profile)
+            .unwrap()
+            .reserve(&budget, 0)
+            .unwrap();
+        eprintln!(
+            "three-copy 4K profile: plan={} retained_escrow={} floor={} total_required_free={} bytes",
+            required,
+            layout.data.charge(retained, 1).unwrap().bytes,
+            floor,
+            exact_free
+        );
+        drop(funded);
+        drop(window);
     }
 }

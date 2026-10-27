@@ -80,6 +80,14 @@ impl OwnerIoRegistry {
         }
     }
 
+    pub(crate) fn generation(&self) -> Uuid {
+        self.generation
+    }
+
+    pub(crate) fn owns(&self, session: &OwnerIoSession) -> bool {
+        session.inner.engine_generation == self.generation
+    }
+
     pub(crate) fn register(&self, owner: Uuid, peer_id: u64) -> Result<OwnerIoSession> {
         if peer_id == 0 || owner.is_nil() {
             return Err(Error::Other("invalid drain owner IO identity".to_owned()));
@@ -126,6 +134,14 @@ impl OwnerIoRegistry {
 }
 
 impl OwnerIoSession {
+    pub(crate) fn revision(&self) -> u64 {
+        self.inner.state.lock().unwrap().revision
+    }
+
+    pub(crate) fn engine_generation(&self) -> Uuid {
+        self.inner.engine_generation
+    }
+
     /// Returns the durable Store owner's identity.
     pub fn owner_id(&self) -> Uuid {
         self.inner.owner
@@ -193,6 +209,14 @@ impl OwnerIoSession {
 }
 
 impl OwnerIoToken {
+    pub(crate) fn identity(&self) -> (Uuid, Uuid, u64) {
+        (
+            self.session.engine_generation,
+            self.session.owner,
+            self.session.peer_id,
+        )
+    }
+
     pub(crate) fn attach(&mut self) {
         self.attached = true;
     }

@@ -385,6 +385,9 @@ impl RfEngineCore {
             #[cfg(any(test, feature = "testexport"))]
             compact_force_stop: compact_force_stop.clone(),
         };
+        if let Some(runtime) = &en.io_runtime {
+            runtime.bind_owner_generation(en.owner_io.generation())?;
+        }
         let async_epoch_offset = en.load(&manifest)?;
         if cfg.disable_compaction {
             return Ok(en);
@@ -502,6 +505,63 @@ impl RfEngineCore {
         self.io_runtime
             .as_ref()
             .is_none_or(|runtime| runtime.layout.refresh_space(&runtime.budget))
+    }
+
+    /// Drives the current and delayed owner epochs to durable compaction even
+    /// when traffic stops. Call from an IO worker: sync-copy rotation can
+    /// block. The returned ordered barrier also waits for the slower double
+    /// writer, async fdatasync and the original epoch's MANIFEST. New
+    /// CONTROL Ready IO may invalidate the later owner barrier and requires
+    /// another finite round.
+    pub fn seal_owner_io(
+        &self,
+        owner: &mut OwnerIoBundle,
+        session: &OwnerIoSession,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<()>>> {
+        if !self.owner_io.owns(session) {
+            return Err(Error::Other(
+                "owner seal belongs to another engine".to_owned(),
+            ));
+        }
+        let runtime = self
+            .io_runtime
+            .as_ref()
+            .ok_or_else(|| Error::Other("physical IO admission is not enabled".to_owned()))?;
+        let round = runtime.prepare_seal_round(owner, session)?;
+        let mut writer = self.writer.lock().unwrap();
+        let target_epoch = writer.get_epoch_id();
+        let empty = Arc::new(Vec::new());
+        for mut seal in round {
+            let (epoch_id, _, rotated) = writer.write_batch(
+                empty.clone(),
+                true,
+                seal.copies.primary.take(),
+                seal.copies.secondary.take(),
+            )?;
+            assert!(rotated);
+            self.current_epoch_id.store(epoch_id, Ordering::SeqCst);
+            self.try_send_task(ServiceTask::Rotate {
+                epoch_id: epoch_id - 1,
+                cache_wb_for_compact: true,
+                require_snapshot: false,
+                asynchronous: seal.copies.asynchronous.take(),
+            });
+            // The final new empty epoch remains a live baseline. Its future
+            // tiny ChangeSet keeps an independent engine-owned ticket; it must
+            // neither wait on this owner nor become unfunded on owner clear.
+            self.try_send_task(ServiceTask::RecoveryCredits {
+                epoch_id,
+                asynchronous: None,
+                compaction: seal.future_manifest,
+            });
+        }
+        writer.sync_all()?;
+        let (callback, result) = tokio::sync::oneshot::channel();
+        self.try_send_task(ServiceTask::SealBarrier {
+            target_epoch,
+            callback,
+        });
+        Ok(result)
     }
 
     /// Registers the durable Store drain owner in this engine incarnation.

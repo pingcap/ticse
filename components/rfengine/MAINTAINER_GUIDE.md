@@ -637,6 +637,17 @@ Invariant:
   funding splits this original all-device claim and atomically grows the shared
   rewrite escrow before apply. Equal-size owner-marker replacement is allowed;
   introducing an unquoted retained metadata key or larger value is rejected.
+  Backend marginal credits are protected from business writes: each remaining
+  Ready can dirty an epoch and require another seal, plus one final seal round
+  remains after the last Ready. A round rotates through compaction delay and
+  orders both sync-copy queues, async sync and the original epoch's MANIFEST.
+  The final new empty epoch retains its own future ChangeSet ticket as a stable
+  engine baseline, so owner completion does not wait for another business write.
+  Repeating an unchanged owner revision does not consume another round. These
+  finite header/empty-ChangeSet credits do not duplicate the full rewrite escrow.
+  A physical plan's per-device quote, retained image escrow and OS floor must
+  fit the actual Log Store disk; a configured logical one-GiB drain threshold
+  alone does not prove a three-copy worst-case plan can be paid.
 - Drain-owner IO uses an engine-issued session and monotonic write revision.
   WriteBatch merging preserves its tokens. A later write invalidates an older
   barrier; old engine incarnations cannot release a restarted owner. Proof

@@ -373,6 +373,19 @@ impl CompactWorker {
                     }
                     self.handle_write(&wb);
                 }
+                CompactTask::Barrier {
+                    target_epoch,
+                    callback,
+                } => {
+                    let result = if self.manifest.epoch_id >= target_epoch {
+                        Ok(())
+                    } else {
+                        Err(Error::Other(
+                            "owner seal did not compact the required epoch".to_owned(),
+                        ))
+                    };
+                    let _ = callback.send(result);
+                }
                 CompactTask::RecoveryCredit { epoch_id, io } => {
                     self.budgeted_epochs.insert(epoch_id);
                     self.io_by_epoch.entry(epoch_id).or_default().push(io);
@@ -1076,6 +1089,10 @@ pub(crate) fn wal_file_name(dir: &Path, epoch_id: u32, epoch_rotate_len: usize) 
 }
 
 pub(crate) enum CompactTask {
+    Barrier {
+        target_epoch: u32,
+        callback: tokio::sync::oneshot::Sender<Result<()>>,
+    },
     RecoveryCredit {
         epoch_id: u32,
         io: IoStage,

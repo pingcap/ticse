@@ -627,6 +627,25 @@ impl WalWriterExt {
         }
     }
 
+    /// Orders after every queued write on both paths, including the slower
+    /// double writer that did not supply the original successful response.
+    pub(crate) fn sync_all(&self) -> Result<()> {
+        match self {
+            Self::SingleWriter(writer) => Ok(writer.file().sync_all()?),
+            Self::DoubleWriter(writer) => {
+                let (tx, rx) = tikv_util::mpsc::bounded(2);
+                for sender in &writer.senders {
+                    sender
+                        .send(DoubleWriterMessage::Sync { result: tx.clone() })
+                        .unwrap();
+                }
+                rx.recv().unwrap()?;
+                rx.recv().unwrap()?;
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) fn get_file_off(&self) -> u64 {
         match self {
             WalWriterExt::SingleWriter(writer) => writer.file_off,
@@ -838,6 +857,9 @@ pub(crate) enum DoubleWriterMessage {
         request_rotate: bool,
         io: Option<IoStage>,
     },
+    Sync {
+        result: Sender<Result<()>>,
+    },
     OpenFile {
         epoch_id: u32,
         file_off: u64,
@@ -900,6 +922,9 @@ impl DoubleWriterWorker {
                     }
                     self.handled_size += write_batch_size(&wb);
                     let _ = res_tx.send(self.writer.write_batch(&wb, request_rotate, io));
+                }
+                DoubleWriterMessage::Sync { result } => {
+                    let _ = result.send(self.writer.file().sync_all().map_err(Into::into));
                 }
                 DoubleWriterMessage::OpenFile {
                     epoch_id,
