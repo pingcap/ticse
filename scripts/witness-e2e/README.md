@@ -338,3 +338,12 @@ create/adopt/cleanup failures and owner fencing, checks nullable Full data
 readiness through the actual recovery method, verifies exact-SHA PD source
 selection for PD and the reviewed TiDB/client pin, and checks that CI secrets stay out of build inputs. It creates no
 remote resources and does not dispatch a workflow.
+
+Recovery events record two monotonic durations: leader isolation to Full readiness,
+and follower-network restoration to Full readiness. The first includes the
+deliberate PD-outage setup; the second measures the actual repair/handoff window.
+Neither is SQL RTO while PD is stopped. Each recovery also saves pre/post raw
+TiKV metrics under `artifacts/metrics/`, with Store/pod/source identities, so RSS,
+CPU counters, log retention and recovery counters can be inspected alongside the
+frozen Pod resource requests. These functional samples do not establish a
+production performance SLO.

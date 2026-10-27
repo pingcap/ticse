@@ -561,6 +561,21 @@ class Experiment:
         if failures:
             raise RuntimeError("fault cleanup failed: " + "; ".join(failures))
 
+    def capture_metrics(self, label):
+        """Keep raw counter/RSS snapshots tied to this run's Store identities."""
+        if not re.fullmatch(r"[a-z0-9-]+", label):
+            raise ValueError("unsafe observation label")
+        relative = Path("artifacts") / "metrics" / (label + "-" + str(time.time_ns()))
+        directory = self.directory / relative
+        directory.mkdir(parents=True)
+        for store_id, store in self.state["stores"].items():
+            text = self.http("http://" + store["status_address"].removeprefix("http://") + "/metrics",
+                             json_response=False)
+            (directory / (store_id + ".prom")).write_text(self.redact_text(text))
+        self.save(str(relative / "identity.json"), {"at": utc(), "label": label,
+                  "source_sha": self.identity["tikv_sha"], "stores": self.state["stores"]})
+        self.record("metrics-snapshot", label=label, path=str(relative))
+
     def recovery(self, *, snapshot, pd_down):
         self.phase_name = "snapshot-recovery" if snapshot else "log-recovery"
         write_marker = str(time.time_ns())
@@ -571,6 +586,7 @@ class Experiment:
         region = self.region(region_id)
         if not self.compatible(region):
             raise RuntimeError("recovery fixture is not healthy 2F1W")
+        self.capture_metrics("before-" + self.phase_name)
         leader = region["leader"]
         witness = next(p for p in region["peers"] if p.get("is_witness"))
         follower = next(p for p in region["peers"] if not p.get("is_witness") and p["id"] != leader["id"])
@@ -598,6 +614,7 @@ class Experiment:
             self.record("recovery-boundary", region_id=region_id, leader=leader, witness=witness,
                         follower=follower, follower_last_index=f["last_index"], expected_commit=expected,
                         witness_truncated_index=w["truncated_index"], expect_snapshot=snapshot)
+            outage_started = time.monotonic()
             self.isolate(leader["store_id"])
             # Freezing L makes the original leader completely inert even if
             # the cluster network plugin does not terminate existing streams.
@@ -612,6 +629,7 @@ class Experiment:
                 else:
                     raise RuntimeError("PD outage was not effective")
             self.unisolate(policy)
+            repair_started = time.monotonic()
             # W may transfer before the polling interval. Require its durable
             # structured logs below even if the temporary role is not sampled.
             def recovered():
@@ -626,7 +644,9 @@ class Experiment:
                     return f_state
                 return None
             recovered_state = self.wait(recovered, "F did not recover and automatically become leader", timeout=120)
-            self.record("full-recovered", **recovered_state)
+            self.record("full-recovered", **recovered_state,
+                        outage_to_full_ready_seconds=time.monotonic() - outage_started,
+                        repair_after_unisolation_seconds=time.monotonic() - repair_started)
             self.recovery_logs(witness["store_id"], region_id, follower["id"], snapshot, log_cursor)
         finally:
             self.restore_faults()
@@ -636,6 +656,7 @@ class Experiment:
             raise RuntimeError("acknowledged SQL data changed across recovery")
         self.sql(f"INSERT INTO `{self.database}`.`probe` VALUES (9000, 'after-recovery') ON DUPLICATE KEY UPDATE v=VALUES(v)")
         self.record("sql-available-after-pd-restore", checksum=actual)
+        self.capture_metrics("after-" + self.phase_name)
 
     def log_cursor(self, store_id):
         pod = self.state["stores"][str(store_id)]["pod"]
