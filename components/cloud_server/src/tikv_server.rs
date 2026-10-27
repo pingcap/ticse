@@ -67,7 +67,8 @@ use raftstore::store::TxnExt;
 use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost, store::SplitConfigManager};
 use resource_control::{
     CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceEvent,
-    ResourceSubscriber, ResourceType, TargetTransferLeaderLimiter, TotalCpuMonitor,
+    ResourceSubscriber, ResourceType, TARGET_TRANSFER_LEADER_ADMISSION_PRESSURE,
+    TARGET_TRANSFER_LEADER_ADMISSION_REJECTED_TOTAL, TargetTransferLeaderLimiter, TotalCpuMonitor,
     TotalCpuSubscriber,
 };
 use rfengine::{RfEngine, STORE_IDENT_KEY};
@@ -161,6 +162,98 @@ const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
 const BLACKLIST_KEYSPACE_FILE: &str = "blacklist_keyspace.json";
 const WHITELIST_KEYSPACE_FILE: &str = "whitelist_keyspace.json";
 
+const PRESSURE_SCHEDULER: u64 = 1 << 0;
+const PRESSURE_READ_POOL: u64 = 1 << 1;
+const PRESSURE_FLOW: u64 = 1 << 2;
+const PRESSURE_CPU: u64 = 1 << 3;
+const PRESSURE_CPU_KNOWN: u64 = 1 << 4;
+const PRESSURE_SAMPLED: u64 = 1 << 5;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct LeaderTransferPressure {
+    scheduler: bool,
+    read_pool: bool,
+    flow: bool,
+    cpu: Option<bool>,
+    sampled: bool,
+}
+
+impl LeaderTransferPressure {
+    fn overall(self) -> Option<bool> {
+        let other_pressure = self.scheduler || self.read_pool || self.flow;
+        match self.cpu {
+            Some(cpu_pressure) => Some(other_pressure || cpu_pressure),
+            None if other_pressure => Some(true),
+            None => None,
+        }
+    }
+
+    fn encode(self) -> u64 {
+        let mut bits = 0;
+        if self.scheduler {
+            bits |= PRESSURE_SCHEDULER;
+        }
+        if self.read_pool {
+            bits |= PRESSURE_READ_POOL;
+        }
+        if self.flow {
+            bits |= PRESSURE_FLOW;
+        }
+        if self.cpu.is_some() {
+            bits |= PRESSURE_CPU_KNOWN;
+            if self.cpu.unwrap() {
+                bits |= PRESSURE_CPU;
+            }
+        }
+        if self.sampled {
+            bits |= PRESSURE_SAMPLED;
+        }
+        bits
+    }
+
+    fn decode(bits: u64) -> Self {
+        Self {
+            scheduler: bits & PRESSURE_SCHEDULER != 0,
+            read_pool: bits & PRESSURE_READ_POOL != 0,
+            flow: bits & PRESSURE_FLOW != 0,
+            cpu: (bits & PRESSURE_CPU_KNOWN != 0).then_some(bits & PRESSURE_CPU != 0),
+            sampled: bits & PRESSURE_SAMPLED != 0,
+        }
+    }
+
+    fn rejection_reason(self) -> &'static str {
+        let pressured_signals = [self.scheduler, self.read_pool, self.flow]
+            .iter()
+            .filter(|pressured| **pressured)
+            .count()
+            + usize::from(self.cpu == Some(true));
+        match pressured_signals {
+            0 if self.sampled => "rate_limit",
+            0 => "unknown",
+            1 if self.scheduler => "scheduler",
+            1 if self.read_pool => "read_pool",
+            1 if self.flow => "flow",
+            1 => "cpu",
+            _ => "multiple",
+        }
+    }
+
+    fn publish_metrics(self) {
+        TARGET_TRANSFER_LEADER_ADMISSION_PRESSURE
+            .with_label_values(&["scheduler"])
+            .set(i64::from(self.scheduler));
+        TARGET_TRANSFER_LEADER_ADMISSION_PRESSURE
+            .with_label_values(&["read_pool"])
+            .set(i64::from(self.read_pool));
+        TARGET_TRANSFER_LEADER_ADMISSION_PRESSURE
+            .with_label_values(&["flow"])
+            .set(i64::from(self.flow));
+        TARGET_TRANSFER_LEADER_ADMISSION_PRESSURE
+            .with_label_values(&["cpu"])
+            .set(i64::from(self.cpu == Some(true)));
+    }
+}
+
 #[derive(Clone)]
 struct StorageLeaderTransferAdmission {
     scheduler: PendingWriteCapacity,
@@ -168,34 +261,52 @@ struct StorageLeaderTransferAdmission {
     flow_controller: Arc<FlowController>,
     total_cpu_monitor: Arc<TotalCpuMonitor>,
     cpu_pressure_threshold_bits: Arc<AtomicU64>,
+    pressure_bits: Arc<AtomicU64>,
     transfer_limiter: TargetTransferLeaderLimiter,
 }
 
 impl StorageLeaderTransferAdmission {
-    fn pressure(&self) -> Option<bool> {
-        let other_pressure = self.scheduler.has_pending_commands()
-            || self.read_pool.has_store_pressure()
-            || (self.flow_controller.enabled() && !self.flow_controller.is_unlimited(0));
+    fn pressure(&self) -> LeaderTransferPressure {
         let cpu_pressure_threshold =
             f64::from_bits(self.cpu_pressure_threshold_bits.load(Ordering::Acquire));
-        match self.total_cpu_monitor.recent_ratio() {
-            Some(cpu_ratio) => Some(other_pressure || cpu_ratio >= cpu_pressure_threshold),
-            None if other_pressure => Some(true),
-            None => None,
+        LeaderTransferPressure {
+            scheduler: self.scheduler.has_pending_commands(),
+            read_pool: self.read_pool.has_store_pressure(),
+            flow: self.flow_controller.enabled() && !self.flow_controller.is_unlimited(0),
+            cpu: self
+                .total_cpu_monitor
+                .recent_ratio()
+                .map(|cpu_ratio| cpu_ratio >= cpu_pressure_threshold),
+            sampled: false,
         }
     }
 }
 
 impl LeaderTransferAdmission for StorageLeaderTransferAdmission {
     fn reject_reason(&self) -> Option<&'static str> {
-        (!self.transfer_limiter.allow()).then_some("leader transfer paced by target admission")
+        if self.transfer_limiter.allow() {
+            return None;
+        }
+        let reason = LeaderTransferPressure::decode(self.pressure_bits.load(Ordering::Acquire))
+            .rejection_reason();
+        TARGET_TRANSFER_LEADER_ADMISSION_REJECTED_TOTAL
+            .with_label_values(&[reason])
+            .inc();
+        Some("leader transfer paced by target admission")
     }
 }
 
 impl ResourceSubscriber for StorageLeaderTransferAdmission {
     fn on_event(&mut self, event: &ResourceEvent) {
         match event {
-            ResourceEvent::Tick => self.transfer_limiter.observe_pressure(self.pressure()),
+            ResourceEvent::Tick => {
+                let mut pressure = self.pressure();
+                pressure.sampled = true;
+                self.pressure_bits
+                    .store(pressure.encode(), Ordering::Release);
+                pressure.publish_metrics();
+                self.transfer_limiter.observe_pressure(pressure.overall());
+            }
             ResourceEvent::UpdateConfig(config) => {
                 self.cpu_pressure_threshold_bits.store(
                     config.severity_threshold_exhausted.to_bits(),
@@ -1131,6 +1242,7 @@ impl TikvServer {
                     .severity_threshold_exhausted
                     .to_bits(),
             )),
+            pressure_bits: Arc::new(AtomicU64::new(0)),
             transfer_limiter,
         });
         self.resource_controller.register_subscriber(
@@ -2395,6 +2507,37 @@ impl Stop for Arc<resource_control::ServiceLimitFetcher> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_leader_transfer_pressure_snapshot_reason() {
+        let scheduler = LeaderTransferPressure {
+            scheduler: true,
+            ..Default::default()
+        };
+        assert_eq!(scheduler.overall(), Some(true));
+        assert_eq!(scheduler.rejection_reason(), "scheduler");
+
+        let cpu_only = LeaderTransferPressure {
+            cpu: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(cpu_only.rejection_reason(), "cpu");
+
+        let multiple = LeaderTransferPressure {
+            scheduler: true,
+            read_pool: true,
+            ..Default::default()
+        };
+        assert_eq!(multiple.rejection_reason(), "multiple");
+        assert_eq!(
+            multiple.encode(),
+            LeaderTransferPressure::decode(multiple.encode()).encode()
+        );
+
+        let unknown = LeaderTransferPressure::default();
+        assert_eq!(unknown.overall(), None);
+        assert_eq!(unknown.rejection_reason(), "unknown");
+    }
 
     #[test]
     fn test_legacy_admission_runtime_available_without_fairness() {

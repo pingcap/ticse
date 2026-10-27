@@ -14,7 +14,8 @@ use tikv_util::{deadline::DeadlineError, error, info};
 
 use crate::{
     ACTIVE_KEYSPACE_READ_BYTES, AtomicDuration, AtomicTime, Config, CpuThrottleConfig,
-    CpuThrottleManager, ServiceLimitFetcher, ThrottleError, TimeUnit, metrics::keyspace_label,
+    CpuThrottleManager, ServiceLimitFetcher, TARGET_TRANSFER_LEADER_RATE_PER_MINUTE, ThrottleError,
+    TimeUnit, metrics::keyspace_label,
 };
 
 const MIN_WAIT_TIME_INTERVAL: Duration = Duration::from_millis(1);
@@ -841,7 +842,7 @@ impl TargetTransferLeaderLimiter {
     /// Starts with one probe and a conservative six-per-minute rate.
     pub fn new(config: Config) -> Self {
         let initial_rate = 6.0_f64.min(config.max_incoming_leaders_per_minute.max(1) as f64);
-        Self {
+        let limiter = Self {
             state: Arc::new(Mutex::new(TargetTransferLeaderState {
                 enabled: config.get_transfer_leader_enabled(),
                 initial_rate,
@@ -856,20 +857,24 @@ impl TargetTransferLeaderLimiter {
                 healthy_time: Duration::ZERO,
                 pressure_time: Duration::ZERO,
             })),
-        }
+        };
+        TARGET_TRANSFER_LEADER_RATE_PER_MINUTE.set(initial_rate);
+        limiter
     }
 
     /// Consumes an incoming-transfer allowance shared by all Region workers.
     pub fn allow(&self) -> bool {
-        self.state.lock().unwrap().allow(Instant::now())
+        let mut state = self.state.lock().unwrap();
+        let allowed = state.allow(Instant::now());
+        TARGET_TRANSFER_LEADER_RATE_PER_MINUTE.set(state.rate_per_minute);
+        allowed
     }
 
     /// Samples Store pressure on the resource controller's periodic tick.
     pub fn observe_pressure(&self, pressure: Option<bool>) {
-        self.state
-            .lock()
-            .unwrap()
-            .observe_pressure(pressure, Instant::now());
+        let mut state = self.state.lock().unwrap();
+        state.observe_pressure(pressure, Instant::now());
+        TARGET_TRANSFER_LEADER_RATE_PER_MINUTE.set(state.rate_per_minute);
     }
 
     /// Applies online settings without granting extra transfer allowances.
@@ -900,6 +905,7 @@ impl TargetTransferLeaderLimiter {
         state.sample_interval = config.stats_interval.0;
         state.healthy_time = Duration::ZERO;
         state.pressure_time = Duration::ZERO;
+        TARGET_TRANSFER_LEADER_RATE_PER_MINUTE.set(state.rate_per_minute);
     }
 }
 
