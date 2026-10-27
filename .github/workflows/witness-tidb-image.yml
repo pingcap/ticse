@@ -1,0 +1,104 @@
+# Copyright 2026 PingCAP, Inc.
+name: Witness TiDB companion image
+
+on:
+  push:
+    branches:
+      - 'codex/witness-tidb-image-*'
+  workflow_dispatch:
+    inputs:
+      tidb_sha:
+        description: Exact public TiDB draft 72434 reviewed SHA (head or proven ancestor)
+        required: true
+        type: string
+        default: a5d81bc883742c66a38ab33a99bfd4bff17b36ef
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: witness-tidb-image-publication
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: [amd64, cd]
+    timeout-minutes: 90
+    steps:
+      - name: Check out reviewed build workflow
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: harness
+          persist-credentials: false
+
+      - name: Verify exact TiDB source against the fixed public draft
+        id: source
+        env:
+          TIDB_SHA: ${{ inputs.tidb_sha || '' }}
+          EVENT_NAME: ${{ github.event_name }}
+          SOURCE_REF: ${{ github.ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 harness/scripts/witness-e2e/verify_tidb_source.py "$TIDB_SHA"
+
+      - name: Check out verified public TiDB commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: jiadebin/tidb
+          ref: ${{ steps.source.outputs.tidb_sha }}
+          path: tidb-source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Build the NextGen companion TiDB binary
+        env:
+          TIDB_SHA: ${{ steps.source.outputs.tidb_sha }}
+          TIDB_IMAGE: ${{ steps.source.outputs.image }}
+          CLIENT_GO_VERSION: ${{ steps.source.outputs.client_go_version }}
+        run: |
+          set -euo pipefail
+          test "$(git -C tidb-source rev-parse HEAD)" = "$TIDB_SHA"
+          docker build --platform linux/amd64 \
+            --file harness/scripts/witness-e2e/Dockerfile.tidb \
+            --build-arg EXPECTED_TIDB_SHA="$TIDB_SHA" \
+            --build-arg EXPECTED_CLIENT_VERSION="$CLIENT_GO_VERSION" \
+            --label org.opencontainers.image.source=https://github.com/jiadebin/tidb \
+            --label org.opencontainers.image.revision="$TIDB_SHA" \
+            --tag "$TIDB_IMAGE" tidb-source
+
+      - name: Publish a new immutable TiDB tag
+        env:
+          TIDB_IMAGE: ${{ steps.source.outputs.image }}
+          TIDB_SHA: ${{ steps.source.outputs.tidb_sha }}
+          PR_HEAD_SHA: ${{ steps.source.outputs.pr_head_sha }}
+          CLIENT_GO_SHA: ${{ steps.source.outputs.client_go_sha }}
+          HARBOR_USER: ${{ secrets.HARBOR_USER }}
+          HARBOR_TOKEN: ${{ secrets.HARBOR_TOKEN }}
+        run: |
+          set -euo pipefail
+          : "${RUNNER_TEMP:?}"
+          export DOCKER_CONFIG
+          DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/witness-tidb-registry.XXXXXX")"
+          chmod 700 "$DOCKER_CONFIG"
+          trap 'docker logout hub.pingcap.net >/dev/null 2>&1 || true; rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$HARBOR_TOKEN" | docker login hub.pingcap.net \
+            --username "$HARBOR_USER" --password-stdin
+          if docker manifest inspect "$TIDB_IMAGE" >/dev/null 2>"$DOCKER_CONFIG/inspect.error"; then
+            echo "Immutable TiDB tag already exists; refusing to overwrite it."
+            exit 1
+          elif ! grep -Eqi 'no such manifest|manifest[_ ]unknown' "$DOCKER_CONFIG/inspect.error"; then
+            cat "$DOCKER_CONFIG/inspect.error"
+            exit 1
+          fi
+          docker push "$TIDB_IMAGE"
+          digest_ref="$(docker image inspect "$TIDB_IMAGE" --format '{{range .RepoDigests}}{{println .}}{{end}}' | head -n 1)"
+          test -n "$digest_ref"
+          {
+            echo "TiDB source: jiadebin/tidb@$TIDB_SHA"
+            echo "Validated public PR head: $PR_HEAD_SHA"
+            echo "Compiled client-go patch: $CLIENT_GO_SHA"
+            echo "Image: $TIDB_IMAGE"
+            echo "Digest: $digest_ref"
+          } >> "$GITHUB_STEP_SUMMARY"
