@@ -60,7 +60,9 @@ It fixes the source repository to `jiadebin/pd`, verifies the requested commit
 against public open draft PR 11370's head/ancestry, and builds only the binaries.
 The PD Dockerfile's ordinary default `make` target also runs tests, so this
 workflow uses the reviewed `Dockerfile.pd` with explicit `make ... build`.
-Go and Alpine base images are pinned to domestic digests. Registry credentials
+The builder uses Go 1.27.3, matching the companion PD source requirement; its
+domestic digest is independently checked for linux/amd64 and the declared Go
+version before publication. Go and Alpine bases remain pinned by digest. Registry credentials
 exist only in the publication step, use password-stdin and a private temporary
 Docker config, and never enter build args or artifacts. Existing image tags
 are not overwritten. A shared publication guard accepts only an exact Harbor
