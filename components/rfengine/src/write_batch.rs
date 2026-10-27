@@ -10,19 +10,29 @@ use bytes::{Buf, BufMut, Bytes};
 use kvproto::raft_serverpb::RegionLocalState;
 use raft_proto::eraftpb;
 
-use crate::{PeerMeta, log_batch::RaftLogOp};
+use crate::{PeerMeta, log_batch::RaftLogOp, reclamation::OwnerIoToken};
 
 /// `WriteBatch` contains multiple regions' `RegionBatch`.
 #[derive(Default)]
 pub struct WriteBatch {
     pub(crate) peers: HashMap<u64, PeerBatch>,
+    owner_io: Vec<OwnerIoToken>,
 }
 
 impl WriteBatch {
     pub fn new() -> Self {
         Self {
             peers: Default::default(),
+            owner_io: Vec::new(),
         }
+    }
+
+    /// Attaches owner identity to the complete Ready batch before applying it.
+    /// Merging batches transfers every token; dropping the batch cannot certify
+    /// IO.
+    pub fn attach_owner_io(&mut self, mut token: OwnerIoToken) {
+        token.attach();
+        self.owner_io.push(token);
     }
 
     pub(crate) fn get_peer_mut(
@@ -119,7 +129,8 @@ impl WriteBatch {
     }
 
     pub fn reset(&mut self) {
-        self.peers.clear()
+        self.peers.clear();
+        self.owner_io.clear();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -142,6 +153,7 @@ impl WriteBatch {
     }
 
     pub fn merge_write_batch(&mut self, other: WriteBatch) {
+        self.owner_io.extend(other.owner_io);
         for (_, peer_batch) in other.peers {
             self.merge_peer(peer_batch);
         }
@@ -345,6 +357,24 @@ mod tests {
     use eraftpb::{Entry, EntryType};
 
     use super::*;
+
+    #[test]
+    fn test_write_batch_merge_retains_all_owner_io_tokens() {
+        let engine = crate::reclamation::OwnerIoRegistry::new();
+        let owner = engine.register(uuid::Uuid::new_v4(), 7).unwrap();
+        let mut first = WriteBatch::new();
+        first.attach_owner_io(owner.begin_write().unwrap());
+        let mut second = WriteBatch::new();
+        second.attach_owner_io(owner.begin_write().unwrap());
+        first.merge_write_batch(second);
+        assert_eq!(first.owner_io.len(), 2);
+        assert!(owner.capture_barrier().is_none());
+        first.reset();
+        assert!(
+            owner.capture_barrier().is_none(),
+            "discarding queued Ready data is not IO completion"
+        );
+    }
 
     fn new_raft_entry(tp: EntryType, term: u64, index: u64, data: &[u8], context: u8) -> Entry {
         let mut entry = Entry::new();

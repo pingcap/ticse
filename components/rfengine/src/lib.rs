@@ -35,6 +35,7 @@ pub use metrics::{
     RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER, RFENGINE_DFS_WORKER_HEALTHY_GAUGE,
 };
 pub mod peers;
+pub mod reclamation;
 pub mod service_worker;
 pub mod utils;
 mod write_batch;
@@ -48,6 +49,7 @@ pub use engine::*;
 use iterator::*;
 pub use log_batch::RaftLogOp;
 use metrics::*;
+pub use reclamation::{OwnerIoSession, OwnerIoToken, ReclamationBarrier, ReclamationProof};
 use thiserror::Error as ThisError;
 use tikv_util::errors::IoError;
 pub use utils::*;

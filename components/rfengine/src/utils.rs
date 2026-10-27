@@ -101,6 +101,30 @@ pub(crate) fn raft_log_file_name(dir: &Path, peer_id: u64, first: u64, last: u64
     ))
 }
 
+/// Parses only canonical local rlog names; other files never enter rlog GC.
+pub(crate) fn parse_raft_log_file_name(name: &str) -> Option<(u64, u64, u64)> {
+    let stem = name.strip_suffix(".rlog")?;
+    let mut parts = stem.split('_');
+    let mut next = || {
+        let part = parts.next()?;
+        if part.len() != 16
+            || !part
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+        u64::from_str_radix(part, 16).ok()
+    };
+    let peer = next()?;
+    let first = next()?;
+    let last = next()?;
+    if parts.next().is_some() || first > last {
+        return None;
+    }
+    Some((peer, first, last))
+}
+
 pub fn wal_file_key(store_id: u64, epoch_id: u32, start_off: u64, end_off: u64) -> String {
     format!(
         "{:016x}/e{:08x}/{:016x}_{:016x}.wal",
@@ -636,6 +660,24 @@ pub mod test_util {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_parse_canonical_rlog_file_name() {
+        assert_eq!(
+            super::parse_raft_log_file_name(
+                "0000000000000007_0000000000000001_000000000000000a.rlog"
+            ),
+            Some((7, 1, 10))
+        );
+        for name in [
+            "7_1_a.rlog",
+            "0000000000000007_0000000000000001_000000000000000A.rlog",
+            "0000000000000007_000000000000000a_0000000000000001.rlog",
+            "0000000000000007_0000000000000001_000000000000000a.rlog.tmp",
+        ] {
+            assert!(super::parse_raft_log_file_name(name).is_none());
+        }
+    }
+
     use std::convert::TryInto;
 
     use super::*;
