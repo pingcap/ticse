@@ -225,7 +225,11 @@ fn recover_lagging_full_voter_without_pd(fixed_stores: bool) {
     use raft::eraftpb::MessageType;
     use rfstore::store::{ColdRegionPolicy, load_witness_apply_state};
     use test_raftstore::{new_region_leader_cmd, new_status_request};
-    use tikv_util::{HandyRwLock, config::ReadableDuration, store::new_witness_peer};
+    use tikv_util::{
+        HandyRwLock,
+        config::{ReadableDuration, ReadableSize},
+        store::new_witness_peer,
+    };
 
     let mut cluster = new_node_cluster(0, 3);
     cluster.cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(20);
@@ -415,6 +419,11 @@ fn recover_full_voter_from_snapshot_without_pd(fixed_stores: bool) {
     let dfs = kvengine::dfs::new_dfs_from_config(dfs_config);
     let mut cluster = new_node_cluster(0, 3);
     cluster.set_dfs(dfs.clone());
+    // This recovery case requires W to discard the prefix needed by the
+    // lagging Full. Drive that production GC path with an explicit 90%-used
+    // Raft device instead of inheriting the host's disk utilization.
+    cluster.cfg.raft_store.witness_disk_stats_for_test =
+        Some((ReadableSize::gb(100).0, ReadableSize::gb(10).0));
     cluster.cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(20);
     cluster.cfg.raft_store.raft_heartbeat_ticks = 2;
     cluster.cfg.raft_store.raft_election_timeout_ticks = 10;
