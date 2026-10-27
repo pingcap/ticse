@@ -407,11 +407,7 @@ fn recover_full_voter_from_snapshot_without_pd(fixed_stores: bool) {
         rlog::CustomBuilder,
     };
     use test_raftstore::{new_region_leader_cmd, new_status_request};
-    use tikv_util::{
-        HandyRwLock,
-        config::{ReadableDuration, ReadableSize},
-        store::new_witness_peer,
-    };
+    use tikv_util::{HandyRwLock, config::ReadableDuration, store::new_witness_peer};
 
     let (_dfs_dir, _oss, mut dfs_config) =
         test_cloud_server::oss::prepare_dfs("witness-snapshot-gc");
@@ -419,11 +415,7 @@ fn recover_full_voter_from_snapshot_without_pd(fixed_stores: bool) {
     let dfs = kvengine::dfs::new_dfs_from_config(dfs_config);
     let mut cluster = new_node_cluster(0, 3);
     cluster.set_dfs(dfs.clone());
-    // This recovery case requires W to discard the prefix needed by the
-    // lagging Full. Drive that production GC path with an explicit 90%-used
-    // Raft device instead of inheriting the host's disk utilization.
-    cluster.cfg.raft_store.witness_disk_stats_for_test =
-        Some((ReadableSize::gb(100).0, ReadableSize::gb(10).0));
+    let healthy_disk_stats = cluster.cfg.raft_store.witness_disk_stats_for_test;
     cluster.cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(20);
     cluster.cfg.raft_store.raft_heartbeat_ticks = 2;
     cluster.cfg.raft_store.raft_election_timeout_ticks = 10;
@@ -494,7 +486,11 @@ fn recover_full_voter_from_snapshot_without_pd(fixed_stores: bool) {
     assert!(snapshot_index > follower_last_index);
 
     // W independently truncates to the persisted file boundary even though
-    // F is behind. Restart W to recover that exact boundary from raft db.
+    // F is behind. Restart it with a 90%-used Raft device to drive the
+    // production pressure-triggered GC path deterministically.
+    let capacity = healthy_disk_stats.unwrap().0;
+    cluster.cfg.raft_store.witness_disk_stats_for_test = Some((capacity, capacity / 10));
+    restart_recovery_witness(&mut cluster, fixed_stores);
     cluster.wait_log_truncated(2, 2, snapshot_index);
     assert_eq!(
         cluster.truncated_state(2, 2).unwrap().get_index(),
@@ -516,6 +512,9 @@ fn recover_full_voter_from_snapshot_without_pd(fixed_stores: bool) {
                 .unwrap();
         }
     }
+    // Physical reclamation lowers device pressure after logical truncation.
+    // Reopen W with the healthy sample and verify the durable GC boundary.
+    cluster.cfg.raft_store.witness_disk_stats_for_test = healthy_disk_stats;
     restart_recovery_witness(&mut cluster, fixed_stores);
     assert_eq!(
         cluster.truncated_state(2, 2).unwrap().get_index(),
