@@ -257,6 +257,7 @@ struct CurrentOwner {
     session: Option<OwnerIoSession>,
     phase: DrainPhase,
     clearing: Option<PendingReclamation>,
+    operation: Option<Uuid>,
 }
 
 /// Result of an atomic owner choice. Existing debt is never displaced by a
@@ -268,10 +269,12 @@ pub enum DrainSelection {
     Busy,
 }
 
-/// Physical retirement phase. Every phase after Active freezes new owner
-/// Ready batches until all-copy clear completes or restart rebuilds the debt.
+/// Owner operation phase. Every non-Active phase rejects new owner Ready IO
+/// without waiting on the filesystem operation or changing its fixed plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrainPhase {
+    Selecting,
+    Restoring,
     Active,
     Sealing,
     Sealed,
@@ -289,6 +292,8 @@ pub struct StoreDrainOwner {
     // A completed clear transfers the next full claim here before releasing
     // owner identity. Never drop it and re-reserve through a capacity gap.
     idle_bundle: Mutex<Option<OwnerIoBundle>>,
+    #[cfg(test)]
+    before_io: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl StoreDrainOwner {
@@ -306,6 +311,7 @@ impl StoreDrainOwner {
                 session: None,
                 phase: DrainPhase::Active,
                 clearing: None,
+                operation: None,
             }),
             None => None,
         };
@@ -313,6 +319,8 @@ impl StoreDrainOwner {
             generation: Uuid::new_v4(),
             owner: Mutex::new(owner),
             idle_bundle: Mutex::new(None),
+            #[cfg(test)]
+            before_io: Mutex::new(None),
         })
     }
 
@@ -335,39 +343,74 @@ impl StoreDrainOwner {
                 },
             );
         }
-        let session = raft.register_owner_io(candidate.id, candidate.peer_id)?;
         let mut idle = self.idle_bundle.lock().unwrap();
-        let bundle = if let Some(previous) = idle.as_ref() {
+        if let Some(previous) = idle.as_ref() {
             let held = previous.limits();
             if !plan_covers(held, candidate.limits.io) {
                 return Err(tikv_util::box_err!(
                     "next witness plan exceeds the held physical window"
                 ));
             }
-            // The durable original limits must match the actual backend claim,
-            // even when this Region needs less than the shared held window.
             candidate.limits.io = held;
-            idle.take().unwrap()
-        } else {
-            raft.reserve_owner_io(candidate.limits.io, candidate.io_used)?
-        };
+        }
+        let mut held = idle.take();
+        drop(idle);
         let id = candidate.id;
+        let nonce = Uuid::new_v4();
         *owner = Some(CurrentOwner {
-            record: candidate,
-            bundle: Some(bundle),
+            record: candidate.clone(),
+            bundle: None,
             durable: false,
             publishing: false,
             last_ready: 0,
-            session: Some(session),
-            phase: DrainPhase::Active,
+            session: None,
+            phase: DrainPhase::Selecting,
             clearing: None,
+            operation: Some(nonce),
         });
-        Ok(DrainSelection::Selected(id))
+        let operation = OwnerOperation {
+            generation: self.generation,
+            owner: id,
+            nonce,
+            phase: DrainPhase::Selecting,
+        };
+        drop(owner);
+        #[cfg(test)]
+        self.before_io();
+        // The placeholder owns the slot while statfs/writer locks run. Other
+        // Regions can inspect the phase and fail promptly without waiting on IO.
+        let selected = (|| -> Result<_> {
+            let session = raft.register_owner_io(id, candidate.peer_id)?;
+            let bundle = match held.take() {
+                Some(bundle) => bundle,
+                None => raft.reserve_owner_io(candidate.limits.io, candidate.io_used)?,
+            };
+            Ok((bundle, session))
+        })();
+        let mut owner = self.owner.lock().unwrap();
+        let current = self.matching_operation(&mut owner, operation);
+        match selected {
+            Ok((bundle, session)) => {
+                current.bundle = Some(bundle);
+                current.session = Some(session);
+                current.phase = DrainPhase::Active;
+                current.operation = None;
+                Ok(DrainSelection::Selected(id))
+            }
+            Err(error) => {
+                // No owner Ready could run in Selecting. Return only this
+                // never-published claim, retaining an earlier idle window.
+                if let Some(bundle) = held {
+                    *self.idle_bundle.lock().unwrap() = Some(bundle);
+                }
+                *owner = None;
+                Err(error)
+            }
+        }
     }
 
-    /// Re-fund an existing persisted owner, never create a new episode.
-    /// Physical samples already account for old written files, including
-    /// uncertain IO.
+    /// Re-fund only unfinished persisted work. Sampling and writer locks run
+    /// outside the owner mutex; the Restoring phase blocks new owner IO.
     pub fn restore_bundle(&self, id: Uuid, raft: &RfEngine) -> Result<()> {
         let mut guard = self.owner.lock().unwrap();
         let current = matching_owner(&mut guard, id)?;
@@ -377,8 +420,22 @@ impl StoreDrainOwner {
         if current.bundle.is_some() {
             return Ok(());
         }
-        let bundle = raft.reserve_owner_io(current.record.limits.io, current.record.io_used)?;
-        let session = raft.register_owner_io(id, current.record.peer_id)?;
+        let original = current.record.limits.io;
+        let used = current.record.io_used;
+        let peer_id = current.record.peer_id;
+        let operation = self.claim_operation(current, DrainPhase::Restoring);
+        drop(guard);
+        #[cfg(test)]
+        self.before_io();
+        let restored = (|| -> Result<_> {
+            let session = raft.register_owner_io(id, peer_id)?;
+            Ok((raft.reserve_owner_io(original, used)?, session))
+        })();
+        let mut guard = self.owner.lock().unwrap();
+        let current = self.matching_operation(&mut guard, operation);
+        current.operation = None;
+        current.phase = DrainPhase::Active;
+        let (bundle, session) = restored?;
         current.bundle = Some(bundle);
         current.session = Some(session);
         Ok(())
@@ -542,14 +599,20 @@ impl StoreDrainOwner {
         if current.phase != DrainPhase::Active || !logical_reclaim_ready(current, progress) {
             return Ok(None);
         }
-        let bundle = current.bundle.as_mut().ok_or_else(|| {
+        let mut bundle = current.bundle.take().ok_or_else(|| {
             Error::Other(tikv_util::box_err!("unfunded witness owner cannot seal"))
         })?;
-        let session = current.session.as_ref().ok_or_else(|| {
-            Error::Other(tikv_util::box_err!("unrestored witness owner cannot seal"))
-        })?;
-        current.phase = DrainPhase::Sealing;
-        match raft.seal_owner_io(bundle, session) {
+        let session = current.session.as_ref().unwrap().clone();
+        let operation = self.claim_operation(current, DrainPhase::Sealing);
+        drop(guard);
+        #[cfg(test)]
+        self.before_io();
+        let result = raft.seal_owner_io(&mut bundle, &session);
+        let mut guard = self.owner.lock().unwrap();
+        let current = self.matching_operation(&mut guard, operation);
+        current.bundle = Some(bundle);
+        current.operation = None;
+        match result {
             Ok(completion) => Ok(Some(DrainSeal {
                 token: DrainSealToken {
                     generation: self.generation,
@@ -572,7 +635,9 @@ impl StoreDrainOwner {
         }
         let mut guard = self.owner.lock().unwrap();
         let Some(current) = guard.as_mut().filter(|current| {
-            current.record.id == token.owner && current.phase == DrainPhase::Sealing
+            current.record.id == token.owner
+                && current.phase == DrainPhase::Sealing
+                && current.operation.is_none()
         }) else {
             return Ok(false);
         };
@@ -594,25 +659,74 @@ impl StoreDrainOwner {
     pub fn begin_reclamation(&self, id: Uuid, raft: &RfEngine) -> Result<bool> {
         let mut guard = self.owner.lock().unwrap();
         let current = matching_owner(&mut guard, id)?;
-        if current.phase != DrainPhase::Sealed {
+        if current.phase != DrainPhase::Sealed || current.operation.is_some() {
             return Ok(false);
         }
-        let session = current.session.as_ref().unwrap();
+        let session = current.session.as_ref().unwrap().clone();
         let Some(barrier) = session.capture_barrier() else {
             return Ok(false);
         };
-        let Some(pending) =
-            raft.prepare_owner_reclamation(&barrier, current.bundle.as_mut().unwrap())?
-        else {
+        let mut bundle = current.bundle.take().unwrap();
+        let operation = self.claim_operation(current, DrainPhase::Sealed);
+        drop(guard);
+        #[cfg(test)]
+        self.before_io();
+        let prepared = raft.prepare_owner_reclamation(&barrier, &mut bundle);
+        let mut guard = self.owner.lock().unwrap();
+        let current = self.matching_operation(&mut guard, operation);
+        current.bundle = Some(bundle);
+        current.operation = None;
+        let Some(pending) = prepared? else {
             return Ok(false);
         };
-        current.phase = DrainPhase::Clearing;
+        let operation = self.claim_operation(current, DrainPhase::Clearing);
+        drop(guard);
+        #[cfg(test)]
+        self.before_io();
+        let persisted = raft.persist_owner_clear(&pending);
+        let mut guard = self.owner.lock().unwrap();
+        let current = self.matching_operation(&mut guard, operation);
         current.clearing = Some(pending);
-        if let Err(error) = raft.persist_owner_clear(current.clearing.as_ref().unwrap()) {
+        current.operation = None;
+        if let Err(error) = persisted {
             current.phase = DrainPhase::Failed;
             return Err(error.into());
         }
         Ok(true)
+    }
+
+    fn claim_operation(&self, current: &mut CurrentOwner, phase: DrainPhase) -> OwnerOperation {
+        assert!(current.operation.is_none());
+        let nonce = Uuid::new_v4();
+        current.operation = Some(nonce);
+        current.phase = phase;
+        OwnerOperation {
+            generation: self.generation,
+            owner: current.record.id,
+            nonce,
+            phase,
+        }
+    }
+
+    fn matching_operation<'a>(
+        &self,
+        guard: &'a mut Option<CurrentOwner>,
+        operation: OwnerOperation,
+    ) -> &'a mut CurrentOwner {
+        assert_eq!(operation.generation, self.generation);
+        let current =
+            matching_owner(guard, operation.owner).expect("in-flight owner cannot be released");
+        assert_eq!(current.operation, Some(operation.nonce));
+        assert_eq!(current.phase, operation.phase);
+        current
+    }
+
+    #[cfg(test)]
+    fn before_io(&self) {
+        let hook = self.before_io.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// End ownership only after every configured clear WAL copy is durable.
@@ -621,7 +735,7 @@ impl StoreDrainOwner {
     pub fn finish_reclamation(&self, id: Uuid) -> Result<bool> {
         let mut guard = self.owner.lock().unwrap();
         let current = matching_owner(&mut guard, id)?;
-        if current.phase != DrainPhase::Clearing {
+        if current.phase != DrainPhase::Clearing || current.operation.is_some() {
             return Ok(false);
         }
         let pending = current.clearing.as_ref().unwrap();
@@ -647,6 +761,15 @@ impl StoreDrainOwner {
             }
         }
     }
+}
+
+// Private operation identity, never a permission to clear or refund. Only this
+// lease can reinstall a bundle/session removed while the owner slot is frozen.
+struct OwnerOperation {
+    generation: Uuid,
+    owner: Uuid,
+    nonce: Uuid,
+    phase: DrainPhase,
 }
 
 /// Completion of backend seal IO, dispatched without blocking the Store queue.
@@ -1040,6 +1163,96 @@ mod tests {
         );
         assert!(owner.idle_bundle.lock().unwrap().is_none());
         assert_eq!(owner.record().unwrap().io_used(), OwnerIoUsage::default());
+        mark_shutdown();
+    }
+
+    #[test]
+    fn test_store_drain_io_lease_keeps_other_regions_responsive() {
+        use std::{sync::mpsc, time::Duration};
+
+        let (engine, _directory) = engine();
+        let owner = Arc::new(StoreDrainOwner::load(&engine).unwrap());
+        let initial = candidate(1, 6);
+        let id = initial.id();
+        owner.try_select(initial, &engine).unwrap();
+        let region = crate::store::initial_region(1, 1, 1);
+        let mut batch = WriteBatch::new();
+        let ack = owner
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: 1,
+                    term: 6,
+                    epoch: region.get_region_epoch(),
+                    entries: &[],
+                },
+                &mut batch,
+            )
+            .unwrap();
+        engine.write(batch).unwrap();
+        owner.on_persisted(ack);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        *owner.before_io.lock().unwrap() = Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        let (io_owner, io_engine) = (owner.clone(), engine.clone());
+        let io_thread = std::thread::spawn(move || {
+            set_properties(Some(GroupProperties::default()));
+            io_owner.begin_seal(
+                id,
+                DrainReclaimProgress {
+                    data_persisted_index: 5,
+                    control_applied_index: 5,
+                    truncated_index: 5,
+                    has_parent: false,
+                    has_dependents: false,
+                },
+                &io_engine,
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (observed_tx, observed_rx) = mpsc::channel();
+        let (observer, observer_engine) = (owner.clone(), engine.clone());
+        let check_thread = std::thread::spawn(move || {
+            let phase = observer.phase(id);
+            let selection = observer
+                .try_select(candidate(2, 6), &observer_engine)
+                .unwrap();
+            let mut rejected = WriteBatch::new();
+            let region = crate::store::initial_region(1, 1, 1);
+            let error = observer
+                .prepare_ready(
+                    id,
+                    DrainReady {
+                        number: 2,
+                        term: 7,
+                        epoch: region.get_region_epoch(),
+                        entries: &[],
+                    },
+                    &mut rejected,
+                )
+                .unwrap_err();
+            observed_tx
+                .send((phase, selection, error.to_string(), rejected.is_empty()))
+                .unwrap();
+        });
+        let observed = observed_rx.recv_timeout(Duration::from_secs(1));
+        // Always release the test-local IO latch before asserting, so a mutex
+        // regression fails without leaving a blocked writer/observer behind.
+        resume_tx.send(()).unwrap();
+        let seal = io_thread.join().unwrap().unwrap().unwrap();
+        check_thread.join().unwrap();
+        let (phase, selection, error, empty) = observed.expect("owner mutex blocked behind IO");
+        assert_eq!(phase, Some(DrainPhase::Sealing));
+        assert_eq!(selection, DrainSelection::Busy);
+        assert!(error.contains("retiring"));
+        assert!(empty);
+        // Dropping a callback never clears the owner or returns its claim.
+        drop(seal);
+        assert!(owner.record().is_some());
+        assert_eq!(owner.phase(id), Some(DrainPhase::Sealing));
         mark_shutdown();
     }
 
