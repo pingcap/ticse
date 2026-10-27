@@ -14,6 +14,10 @@ fn pressure_full_env() -> (PeerFsm, RaftContext, TempDir) {
     fsm.peer.raft_group.raft.state = Leader;
     fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
     fsm.peer.raft_group.raft.term = fsm.peer.get_store().applied_index_term();
+    let committed = fsm.peer.raft_group.raft.raft_log.committed;
+    let other_full = fsm.peer.raft_group.raft.mut_prs().get_mut(3).unwrap();
+    other_full.matched = committed;
+    other_full.recent_active = true;
     (fsm, context, directory)
 }
 
@@ -138,5 +142,107 @@ fn test_witness_pressure_limits_w_append_window_and_uncommitted_business_bytes()
     assert!(fsm.peer.witness_blocks_business(&context.cfg, &write));
     let read = new_valid_read_request(&fsm, CmdType::Get);
     assert!(!fsm.peer.witness_blocks_business(&context.cfg, &read));
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_pressure_startup_requires_full_quorum_or_fresh_w_space() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, context, _directory) = pressure_full_env();
+    let write = new_valid_read_request(&fsm, CmdType::Put);
+    assert!(fsm.peer.full_voter_quorum_available());
+    assert!(!fsm.peer.witness_blocks_business(&context.cfg, &write));
+    fsm.peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(3)
+        .unwrap()
+        .recent_active = false;
+    assert!(!fsm.peer.full_voter_quorum_available());
+    assert!(fsm.peer.witness_blocks_business(&context.cfg, &write));
+    let mut normal = request_pressure(&mut fsm, &context);
+    normal.set_response(true);
+    normal.set_level(WitnessLogPressureLevel::PressureNormal);
+    normal.set_raft_disk_space_known(true);
+    normal.set_raft_disk_available_bytes(context.cfg.witness_control_reserve.0 * 4);
+    normal.set_persisted_index(5);
+    normal.set_truncated_index(5);
+    let response = pressure_response(&fsm, normal);
+    assert!(!fsm.peer.on_witness_pressure(&context, &response));
+    let committed = fsm.peer.raft_group.raft.raft_log.committed;
+    let witness = fsm.peer.raft_group.raft.mut_prs().get_mut(2).unwrap();
+    witness.matched = committed;
+    witness.recent_active = true;
+    assert!(!fsm.peer.witness_blocks_business(&context.cfg, &write));
+    fsm.peer.raft_group.raft.term += 1;
+    assert!(fsm.peer.witness_blocks_business(&context.cfg, &write));
+    let read = new_valid_read_request(&fsm, CmdType::Get);
+    assert!(!fsm.peer.witness_blocks_business(&context.cfg, &read));
+    // Two healthy Full voters remain independent of a W's lost old session.
+    fsm.peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(3)
+        .unwrap()
+        .recent_active = true;
+    assert!(!fsm.peer.witness_blocks_business(&context.cfg, &write));
+    fsm.peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(3)
+        .unwrap()
+        .matched = committed.saturating_sub(1);
+    assert!(fsm.peer.witness_blocks_business(&context.cfg, &write));
+    fsm.peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(3)
+        .unwrap()
+        .become_snapshot(committed);
+    assert!(!fsm.peer.full_voter_quorum_available());
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_pressure_startup_checks_both_joint_voter_majorities() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let mut region = initial_region(1, 1, 1);
+    let mut witness = tikv_util::store::new_witness_peer(2, 2);
+    witness.set_role(metapb::PeerRole::DemotingVoter);
+    let mut incoming = new_peer(3, 3);
+    incoming.set_role(metapb::PeerRole::IncomingVoter);
+    region.mut_peers().push(witness);
+    region.mut_peers().push(incoming);
+    let (mut fsm, context, _directory) = build_test_env_with_region(TestConfig::default(), region);
+    fsm.peer.raft_group.raft.state = Leader;
+    fsm.peer.raft_group.raft.term = fsm.peer.get_store().applied_index_term();
+    let committed = fsm.peer.raft_group.raft.raft_log.committed;
+    let full = fsm.peer.raft_group.raft.mut_prs().get_mut(3).unwrap();
+    full.matched = committed;
+    full.recent_active = true;
+    assert!(fsm.peer.in_joint_state());
+    assert!(
+        !fsm.peer.full_voter_quorum_available(),
+        "outgoing majority still needs W"
+    );
+    let write = new_valid_read_request(&fsm, CmdType::Put);
+    assert!(fsm.peer.witness_blocks_business(&context.cfg, &write));
+    let mut normal = request_pressure(&mut fsm, &context);
+    normal.set_response(true);
+    normal.set_level(WitnessLogPressureLevel::PressureNormal);
+    normal.set_raft_disk_space_known(true);
+    normal.set_raft_disk_available_bytes(context.cfg.witness_control_reserve.0 * 4);
+    let response = pressure_response(&fsm, normal);
+    fsm.peer.on_witness_pressure(&context, &response);
+    let witness = fsm.peer.raft_group.raft.mut_prs().get_mut(2).unwrap();
+    witness.recent_active = true;
+    witness.matched = committed;
+    assert!(!fsm.peer.witness_blocks_business(&context.cfg, &write));
     mark_shutdown();
 }

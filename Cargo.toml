@@ -209,8 +209,8 @@ test = true
 
 [patch.crates-io]
 # TODO: remove this when new raft-rs is published.
-raft = { git = "https://github.com/jiadebin/raft-rs", rev = "ff415b85715e4622b62590181b7aa2143c7258b1" }
-raft-proto = { git = "https://github.com/jiadebin/raft-rs", rev = "ff415b85715e4622b62590181b7aa2143c7258b1" }
+raft = { git = "https://github.com/jiadebin/raft-rs", rev = "d26474033c3d7327364b1f1bac9a3cd3f28323f2" }
+raft-proto = { git = "https://github.com/jiadebin/raft-rs", rev = "d26474033c3d7327364b1f1bac9a3cd3f28323f2" }
 protobuf = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8" }
 protobuf-codegen = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8" }
 
