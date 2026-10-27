@@ -48,7 +48,10 @@ workflow uses the reviewed `Dockerfile.pd` with explicit `make ... build`.
 Go and Alpine base images are pinned to domestic digests. Registry credentials
 exist only in the publication step, use password-stdin and a private temporary
 Docker config, and never enter build args or artifacts. Existing image tags
-are not overwritten. All publication jobs share one concurrency key.
+are not overwritten. A shared publication guard accepts only an exact Harbor
+artifact-not-found response (or Docker's exact-image no-such-manifest response).
+Authentication, transport and ambiguous errors fail closed; they are not an
+empty registry. All publication jobs share one concurrency key.
 
 Dispatch only after the parent task confirms the companion PD tests passed.
 Manual `workflow_dispatch` accepts an exact `pd_sha`. When GitHub does not yet
