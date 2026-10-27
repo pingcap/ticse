@@ -58,6 +58,43 @@ def command(args, *, input_data=None, timeout=120, cwd=None):
     return result.stdout
 
 
+def reader_dfs_config(dfs, identity):
+    """Return only public reader-mode evidence for this run's immutable namespace."""
+    expected = {"backend": "s3", "prefix": identity["dfs_prefix"],
+                "s3-endpoint": "http://minio:9000", "s3-bucket": identity["dfs_bucket"],
+                "s3-region": "us-east-1", "immutable-gc": True}
+    if not isinstance(dfs, dict):
+        raise RuntimeError("missing effective DFS reader configuration")
+    observed = {key: dfs.get(key) for key in expected}
+    if observed != expected or observed["immutable-gc"] is not True:
+        raise RuntimeError("DFS reader mode or namespace differs from this run's immutable MinIO")
+    return observed
+
+
+def worker_startup_config(logs):
+    """Parse the effective post-env config from one current-container startup."""
+    records = []
+    decoder = json.JSONDecoder()
+    for line in logs.splitlines():
+        if "using config" not in line:
+            continue
+        try:
+            fragment = line.split("config:", 1)[1].lstrip() if "config:" in line else line[line.index("{"):]
+            value, _ = decoder.raw_decode(fragment)
+            if isinstance(value, dict) and "config" in value:
+                value = value["config"]
+            if isinstance(value, str):
+                value = json.loads(value)
+            if not isinstance(value, dict) or not isinstance(value.get("dfs"), dict):
+                raise ValueError("missing DFS config")
+            records.append(value)
+        except (ValueError, IndexError, TypeError) as error:
+            raise RuntimeError("cannot parse current worker's effective startup config") from error
+    if len(records) != 1:
+        raise RuntimeError("require one current-worker effective startup config record")
+    return records[0]
+
+
 class Experiment:
     def __init__(self, directory: Path):
         self.directory = directory.resolve()
@@ -301,6 +338,7 @@ class Experiment:
             expected_mode = "full" if capability == "full-v1" else "log-only"
             if runtime_config.get("raftstore", {}).get("store-capability") != expected_mode:
                 raise RuntimeError("PD declaration differs from the local immutable Store mode")
+            reader_dfs_config(runtime_config.get("dfs"), self.identity)
             if not self.ready(next(p for p in pods if p["metadata"]["name"] == host)):
                 raise RuntimeError("Store pod is not ready")
             if not any("sha256:" in str(value) for value in self.state["pods"][host]["images"].values()):
@@ -326,13 +364,70 @@ class Experiment:
         workers = [p["metadata"]["name"] for p in pods if p["metadata"]["name"].startswith("tikv-worker-")]
         if len(workers) != 1:
             raise RuntimeError("require exactly one matching TiKV remote worker")
-        version = self.kubectl(["exec", workers[0], "-c", "tikv-worker", "--", "/tikv-worker", "--version"])
-        if self.identity["tikv_sha"] not in version:
-            raise RuntimeError("remote worker binary does not match the TiKV source SHA")
+        worker = next(p for p in pods if p["metadata"]["name"] == workers[0])
+        self.state["worker_reader"] = self.worker_reader_evidence(worker)
         self.state["pd_pods"] = pd_pods
         self.state["keyspace_id"] = self.pd("/pd/api/v2/keyspaces/witness_e2e")["id"]
         self.save("environment.json", self.state)
         self.save("discovery.json", {**self.state, "at": utc()})
+
+    def worker_reader_evidence(self, pod):
+        """Verify the real worker process used by copr, compaction and native BR."""
+        name = pod["metadata"]["name"]
+        container = next(c for c in pod["spec"]["containers"] if c["name"] == "tikv-worker")
+        if container.get("image") != self.identity["images"]["worker"]:
+            raise RuntimeError("worker pod image differs from the frozen run image")
+        expected_env = {"DFS_BACKEND": "s3", "DFS_PREFIX": self.identity["dfs_prefix"],
+                        "DFS_S3_BUCKET": self.identity["dfs_bucket"], "DFS_S3_ENDPOINT": "http://minio:9000",
+                        "DFS_S3_REGION": "us-east-1", "DFS_IMMUTABLE_GC": "true"}
+        environment = {item["name"]: item.get("value") for item in container.get("env", [])
+                       if item.get("name") in expected_env}
+        if environment != expected_env:
+            raise RuntimeError("worker pod lacks the exact immutable-reader environment")
+        status = next(c for c in pod["status"]["containerStatuses"] if c["name"] == "tikv-worker")
+        started = status.get("state", {}).get("running", {}).get("startedAt")
+        image_id = status.get("imageID", "")
+        if not started or not status.get("containerID") or "sha256:" not in image_id:
+            raise RuntimeError("worker lacks current-container identity or runtime image digest")
+        declared_image = self.identity["images"]["worker"]
+        if "@sha256:" in declared_image and not image_id.endswith(declared_image.rsplit("@", 1)[1]):
+            raise RuntimeError("worker runtime digest differs from the frozen digest")
+        version = self.kubectl(["exec", name, "-c", "tikv-worker", "--", "/tikv-worker", "--version"])
+        if self.identity["tikv_sha"] not in version:
+            raise RuntimeError("remote worker binary does not match the TiKV source SHA")
+        logs = self.kubectl(["logs", name, "-c", "tikv-worker", "--timestamps=true", "--since-time=" + started])
+        config = worker_startup_config(logs)
+        effective = reader_dfs_config(config.get("dfs"), self.identity)
+        self.http("http://tikv-worker:19000/metrics", json_response=False)
+        return {"at": utc(), "pod": name, "pod_uid": pod["metadata"]["uid"],
+                "container_id": status["containerID"], "container_started_at": started,
+                "image": declared_image, "image_id": image_id, "binary_sha": self.identity["tikv_sha"],
+                "environment": environment, "effective_dfs": effective,
+                "evidence_source": "current-container startup config after environment override",
+                "http_ready": True,
+                "consumer_config_contract": "shared worker DFS and native BR backup/restore config clones"}
+
+    def verify_gc_readers(self, collector, collector_config):
+        """Recheck every deployed reader immediately before concurrent GC starts."""
+        self.verify_owner()
+        pods = json.loads(self.kubectl(["get", "pods", "-o", "json"]))["items"]
+        workers = [pod for pod in pods if pod["metadata"]["name"].startswith("tikv-worker-")]
+        if len(workers) != 1:
+            raise RuntimeError("require exactly one current remote worker before GC")
+        evidence = {"at": utc(), "worker": self.worker_reader_evidence(workers[0]), "stores": {}}
+        for store_id, store in self.state["stores"].items():
+            config = self.http("http://" + store["status_address"].removeprefix("http://") + "/config")
+            dfs = reader_dfs_config(config.get("dfs"), self.identity)
+            version = self.kubectl(["exec", store["pod"], "-c", "tikv", "--", "/tikv-server", "--version"])
+            if self.identity["tikv_sha"] not in version:
+                raise RuntimeError("a GC namespace Store no longer matches the frozen CSE source")
+            evidence["stores"][store_id] = {"pod": store["pod"], "binary_sha": self.identity["tikv_sha"], "dfs": dfs}
+        version = self.kubectl(["exec", collector["pod"], "-c", "tikv", "--", "/cse-ctl", "--version"])
+        if self.identity["tikv_sha"] not in version:
+            raise RuntimeError("GC collector binary differs from the namespace reader source")
+        evidence["collector"] = {"pod": collector["pod"], "binary_sha": self.identity["tikv_sha"],
+                                 "dfs": reader_dfs_config(collector_config.get("dfs"), self.identity)}
+        self.save("gc-readers.json", evidence)
 
     @staticmethod
     def ready(pod):
@@ -648,12 +743,7 @@ class Experiment:
         if not config_path:
             raise RuntimeError("BLOCKED: set WITNESS_TIKV_CONFIG_PATH to the generated TiKV startup config path")
         config = tomllib.loads(self.kubectl(["exec", store["pod"], "-c", "tikv", "--", "cat", config_path]))
-        dfs = config.get("dfs", {})
-        if (dfs.get("s3-endpoint") != "http://minio:9000"
-                or dfs.get("s3-bucket") != self.identity["dfs_bucket"]
-                or dfs.get("prefix") != self.identity["dfs_prefix"]
-                or not dfs.get("immutable-gc")):
-            raise RuntimeError("refusing destructive GC outside this run's immutable MinIO namespace")
+        self.verify_gc_readers(store, config)
         def round_gc(round_id):
             workdir = "/tmp/witness-e2e-" + self.identity["run_id"] + "-gc-" + str(round_id)
             output = self.kubectl(["exec", store["pod"], "-c", "tikv", "--", "sh", "-ec",

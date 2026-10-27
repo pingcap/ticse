@@ -92,8 +92,8 @@ testbed; an earlier unpatched TiDB image is not a fallback acceptance image.
 
 `monitor-images.json` and `dependency-images.json` contain existing domestic
 digests verified by anonymous registry metadata reads. The latter deliberately
-labels its TiDB reference `tidb_baseline_only`: final witness routing acceptance
-requires a TiDB image containing the companion client-go witness-leader patch.
+labels the previous TiDB reference `tidb_baseline_only`; `tidb_witness` pins the
+published a5d/04e companion image and its independently verified digest.
 Do not use that earlier TiDB image as final compatibility evidence. All component
 images may retain an original `tag@sha256:digest` reference without dropping its
 digest. Client/MinIO dependencies and the four zero-replica monitors are also
@@ -270,6 +270,26 @@ The split/merge case exercises the real SQL split and PD merge operator, then
 verifies every child/merged Region retains compatible 2F1W placement. This
 must fail until witness topology semantics are implemented; removing W from
 the Region to make the operation succeed is not an acceptable substitute.
+
+Every namespace reader uses `dfs.immutable-gc=true`, including the single
+remote worker's HTTP/gRPC coprocessor and compaction paths and its native BR
+backup/restore configuration clones. The manifest supplies the exact string
+`DFS_IMMUTABLE_GC=true`; `tikv-worker` consumes it before creating those DFS
+instances. Runtime discovery verifies the worker's frozen image, actual CSE
+binary SHA, current container ID/start time, declared safe DFS environment and
+the effective startup configuration emitted after environment overrides. It
+also requires the live worker HTTP endpoint. The worker has no GET /config
+endpoint, so an old log or environment declaration alone is insufficient.
+Only allowlisted namespace/mode fields are saved; credentials and the full
+startup configuration are excluded from the evidence.
+
+Immediately before GC, `gc-readers.json` refreshes that worker proof and checks
+every Store's effective DFS config/source SHA, plus the `cse-ctl` source SHA
+and its actual configuration. Missing, disabled, stale or mismatched reader
+proof aborts the experiment before collector processes start. This proves the
+deployment configuration contract; the deterministic recovery-copy tests are
+still required to prove actual reads after canonical-object expiry. No extra
+worker/BR service or resource is added by this check.
 
 The GC case runs two actual DFS GC processes concurrently with committed SQL
 writes and restarts W. The collectors have separate run-owned working

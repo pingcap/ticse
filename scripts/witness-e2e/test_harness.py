@@ -110,6 +110,13 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(total, 6.5)
             self.assertEqual(total+identity['sdk_cpu_budget'],7)
             self.assertEqual({spec['tikv']['config']['dfs']['s3-endpoint'] for spec in [full,logs]}, {'http://minio:9000'})
+            worker=items['tikv-worker']['spec']['container']
+            self.assertEqual(worker['image'],identity['images']['worker'])
+            self.assertEqual(worker['env']['DFS_IMMUTABLE_GC'],'true')
+            self.assertIsInstance(worker['env']['DFS_IMMUTABLE_GC'],str)
+            for env,key in [('DFS_BACKEND','backend'),('DFS_PREFIX','prefix'),('DFS_S3_BUCKET','s3-bucket'),
+                            ('DFS_S3_ENDPOINT','s3-endpoint'),('DFS_S3_REGION','s3-region')]:
+                self.assertEqual(worker['env'][env],full['tikv']['config']['dfs'][key])
 
     def test_immutable_domestic_references_round_trip_without_losing_digest(self):
         examples=[
@@ -508,6 +515,93 @@ class CompanionImageAbsenceTests(unittest.TestCase):
             runner=mock.Mock()
             with self.assertRaises(ValueError):image_absence.check_absent(image,runner)
             runner.assert_not_called()
+
+
+class DfsReaderEvidenceTests(unittest.TestCase):
+    def fixture(self,directory):
+        output,manifest,_=initial(directory);exp=run.Experiment(output)
+        worker=next(i for i in manifest['items'] if i['name']=='tikv-worker')['spec']['container']
+        container={'name':'tikv-worker','image':worker['image'],
+                   'env':[{'name':k,'value':v} for k,v in worker['env'].items()]}
+        pod={'metadata':{'name':'tikv-worker-owned','uid':'worker-uid'},'spec':{'containers':[container]},
+             'status':{'containerStatuses':[{'name':'tikv-worker','containerID':'containerd://worker',
+                'imageID':'hub.pingcap.net/example/tikv@sha256:'+'c'*64,
+                'state':{'running':{'startedAt':'2026-10-27T00:00:00Z'}}}]}}
+        config={'dfs':{'backend':'s3','prefix':exp.identity['dfs_prefix'],'s3-bucket':exp.identity['dfs_bucket'],
+                       's3-endpoint':'http://minio:9000','s3-region':'us-east-1','immutable-gc':True,
+                       's3-secret-key':'fixture-reader-secret'},'cop-addr':'0.0.0.0:9500'}
+        return exp,pod,config
+
+    def kube(self,config,version=SHA,pods=None):
+        def request(args,**kwargs):
+            if args[:2]==['get','pods']:return json.dumps({'items':pods})
+            if args[0]=='exec':return 'Git Commit Hash: '+version
+            if args[0]=='logs':
+                self.assertIn('--since-time=2026-10-27T00:00:00Z',args)
+                return '2026-10-27T00:00:01Z INFO using config, config: '+json.dumps(config)
+            raise AssertionError('unexpected kubectl command')
+        return request
+
+    def test_effective_config_parser_accepts_real_log_forms_and_rejects_ambiguity(self):
+        config={'dfs':{'immutable-gc':True,'s3-secret-key':'fixture-reader-secret'}}
+        for text in ['2026-10-27T00:00:01Z INFO using config, config: '+json.dumps(config),
+                     'INFO using config, config: '+json.dumps(json.dumps(config)),
+                     '2026-10-27T00:00:01Z '+json.dumps({'msg':'using config','config':config}),
+                     json.dumps({'msg':'using config','config':json.dumps(config)})]:
+            self.assertEqual(run.worker_startup_config(text),config)
+        valid='INFO using config, config: '+json.dumps(config)
+        for text in ['', 'INFO using config, config: not-json', 'INFO using config, config: {}',valid+'\n'+valid]:
+            with self.assertRaises(RuntimeError):run.worker_startup_config(text)
+
+    def test_worker_evidence_is_current_source_matched_and_secret_free(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,pod,config=self.fixture(Path(raw))
+            with mock.patch.object(exp,'kubectl',side_effect=self.kube(config)),mock.patch.object(exp,'http',return_value='metrics') as http:
+                evidence=exp.worker_reader_evidence(pod)
+            self.assertEqual(evidence['binary_sha'],SHA)
+            self.assertEqual(evidence['pod_uid'],'worker-uid')
+            self.assertTrue(evidence['effective_dfs']['immutable-gc'])
+            self.assertEqual(evidence['environment']['DFS_IMMUTABLE_GC'],'true')
+            self.assertNotIn('fixture-reader-secret',json.dumps(evidence))
+            self.assertNotIn('fixture-secret',json.dumps(evidence))
+            self.assertNotIn('DFS_S3_SECRET_KEY',evidence['environment'])
+            http.assert_called_once_with('http://tikv-worker:19000/metrics',json_response=False)
+
+    def test_worker_wrong_source_mode_namespace_environment_or_container_fails(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,pod,config=self.fixture(Path(raw))
+            cases=[]
+            value=copy.deepcopy(config);value['dfs']['immutable-gc']=False;cases.append((pod,value,SHA))
+            value=copy.deepcopy(config);value['dfs']['immutable-gc']='true';cases.append((pod,value,SHA))
+            value=copy.deepcopy(config);value['dfs']['prefix']='other-run';cases.append((pod,value,SHA))
+            value=copy.deepcopy(pod);value['spec']['containers'][0]['env']=[v for v in value['spec']['containers'][0]['env'] if v['name']!='DFS_IMMUTABLE_GC'];cases.append((value,config,SHA))
+            value=copy.deepcopy(pod);value['status']['containerStatuses'][0]['state']={};cases.append((value,config,SHA))
+            value=copy.deepcopy(pod);value['status']['containerStatuses'][0]['imageID']='missing-digest';cases.append((value,config,SHA))
+            value=copy.deepcopy(pod);value['spec']['containers'][0]['image']=DIGEST;cases.append((value,config,SHA))
+            cases.append((pod,config,PD_SHA))
+            for candidate,cfg,version in cases:
+                with mock.patch.object(exp,'kubectl',side_effect=self.kube(cfg,version)),mock.patch.object(exp,'http') as http:
+                    with self.assertRaises(RuntimeError):exp.worker_reader_evidence(candidate)
+                http.assert_not_called()
+
+    def test_gc_rechecks_worker_every_store_and_collector_before_saving_evidence(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,pod,config=self.fixture(Path(raw))
+            exp.state['stores']={'1':{'pod':'tc-tikv-0','status_address':'store1:20180'},
+                                 '2':{'pod':'logs-tikv-0','status_address':'store2:20180'}}
+            def response(url,**kwargs):return 'metrics' if url.endswith('/metrics') else config
+            with mock.patch.object(exp,'verify_owner'),mock.patch.object(exp,'kubectl',side_effect=self.kube(config,pods=[pod])),mock.patch.object(exp,'http',side_effect=response):
+                exp.verify_gc_readers(exp.state['stores']['2'],config)
+            evidence=json.loads((exp.directory/'gc-readers.json').read_text())
+            self.assertEqual(set(evidence['stores']),{'1','2'})
+            self.assertEqual(evidence['collector']['binary_sha'],SHA)
+            self.assertNotIn('fixture-reader-secret',json.dumps(evidence))
+            bad=copy.deepcopy(config);bad['dfs']['immutable-gc']=False
+            def mismatch(url,**kwargs):return bad if 'store2:' in url else response(url,**kwargs)
+            with mock.patch.object(exp,'verify_owner'),mock.patch.object(exp,'kubectl',side_effect=self.kube(config,pods=[pod])),mock.patch.object(exp,'http',side_effect=mismatch):
+                with self.assertRaises(RuntimeError):exp.verify_gc_readers(exp.state['stores']['2'],config)
+            with mock.patch.object(exp,'verify_owner'),mock.patch.object(exp,'kubectl',side_effect=self.kube(config,pods=[pod])),mock.patch.object(exp,'http',side_effect=response):
+                with self.assertRaises(RuntimeError):exp.verify_gc_readers(exp.state['stores']['2'],bad)
 
 
 if __name__=='__main__':
