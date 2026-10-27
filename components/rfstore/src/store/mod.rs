@@ -33,6 +33,7 @@ pub mod store_fsm;
 pub mod ticker;
 pub mod transport;
 pub mod util;
+pub mod witness_admission;
 mod witness_log_budget;
 mod witness_pressure;
 pub mod worker;

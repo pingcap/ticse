@@ -1574,8 +1574,17 @@ profiles enforce this at startup and online updates, so a committed topology
 change cannot be stranded by an incompatible online size. Legacy no-W 3F keeps
 its generic sizes. Peer creation/restart, new W membership and snapshot targets
 also validate this envelope. Complete Ready/metadata projection must still fit
-the backend WAL bound; the payload ceiling alone is not that proof. Admission also bounds the W-specific Append window and validates recovery headroom against maximum message/entry
-bytes. Filesystem sampling runs on the async read worker across rlog and all
+the backend WAL bound; the payload ceiling alone is not that proof.
+`witness_admission` projects a finite complete suffix against owned metadata,
+with a private batch and a captured Store-serialized pending-state overlay.
+Its Admission scene never publishes dependency edges, resolves encryption keys,
+or dispatches data/apply work. Snapshot projection includes queued and retained
+historical state keys as tombstones. These metadata plans are not IO tickets or
+complete Ready budgets; log/cursor/owner/root writes remain separate charges.
+W preserves opaque encryption properties through topology and restart without
+resolving their keys; Full continues to resolve them in online preprocessing.
+Admission also bounds the W-specific Append window and validates recovery
+headroom against maximum message/entry bytes. Filesystem sampling runs on the async read worker across rlog and all
 sync WAL disks. Received bytes are only subtracted from incremental pressure
 after their Ready persistence boundary. These Region budgets do not constitute
 a Store-wide physical disk reservation; concurrent Region IO requires separate

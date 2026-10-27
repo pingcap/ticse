@@ -163,6 +163,23 @@ impl WriteBatch {
         }
     }
 
+    /// Copies the ordered state overlay into a private metadata projection.
+    /// Empty values remain tombstones. Logs, truncation operations, owner IO
+    /// tokens and funding tickets stay exclusively in the original batch.
+    pub fn copy_states_to(&self, target: &mut WriteBatch) {
+        for (&peer_id, peer) in &self.peers {
+            for (key, value) in &peer.states {
+                target.set_state_bytes(
+                    peer_id,
+                    peer.region_id,
+                    peer.keyspace_id,
+                    key.clone(),
+                    value.clone(),
+                );
+            }
+        }
+    }
+
     pub fn iterate_peer_states(&self, peer_id: u64, mut f: impl FnMut(&[u8], &[u8])) {
         if let Some(peer_batch) = self.peers.get(&peer_id) {
             for (k, v) in &peer_batch.states {
@@ -369,6 +386,39 @@ mod tests {
     use eraftpb::{Entry, EntryType};
 
     use super::*;
+
+    #[test]
+    fn test_copy_states_to_preserves_identity_without_copying_io_or_logs() {
+        let registry = crate::reclamation::OwnerIoRegistry::new();
+        let owner = registry.register(uuid::Uuid::new_v4(), 7).unwrap();
+        let mut source = WriteBatch::new();
+        source.attach_owner_io(owner.begin_write().unwrap());
+        source.set_state(7, 17, 27, b"live", b"value");
+        source.set_state(7, 17, 27, b"deleted", b"");
+        source.append_raft_log(
+            7,
+            17,
+            27,
+            &new_raft_entry(EntryType::EntryNormal, 5, 9, b"log", 0),
+        );
+        source.truncate_raft_log(7, 17, 27, 8);
+        let mut target = WriteBatch::new();
+        target.set_state(7, 17, 27, b"live", b"old");
+        source.copy_states_to(&mut target);
+        let peer = target.get_peer(7).unwrap();
+        assert_eq!(peer.region_id, 17);
+        assert_eq!(peer.keyspace_id, 27);
+        assert_eq!(peer.get_state(b"live"), Some(&b"value"[..]));
+        assert_eq!(peer.get_state(b"deleted"), Some(&b""[..]));
+        assert!(peer.raft_logs.is_empty());
+        assert_eq!(peer.truncated_idx, 0);
+        assert!(target.owner_io.is_empty());
+        assert!(target.io_funding.is_empty());
+        assert_eq!(source.owner_io.len(), 1);
+        assert!(owner.capture_barrier().is_none());
+        assert_eq!(source.get_peer(7).unwrap().raft_logs.len(), 1);
+        assert_eq!(source.get_truncated_idx(7), Some(8));
+    }
 
     #[test]
     fn test_write_batch_merge_retains_all_owner_io_tokens() {

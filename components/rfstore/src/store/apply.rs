@@ -1672,7 +1672,7 @@ impl Applier {
         );
 
         let changes = vec![request.clone()];
-        let region = region_apply_conf_change(&self.region, &changes, self.id(), self.tag())?;
+        let region = region_apply_conf_change(&self.region, &changes, self.id(), self.tag(), true)?;
 
         let mut resp = AdminResponse::default();
         resp.mut_change_peer().set_region(region.clone());
@@ -1708,8 +1708,13 @@ impl Applier {
             "epoch" => ?self.region.get_region_epoch(),
         );
 
-        let region =
-            region_apply_conf_change(&self.region, changes.as_slice(), self.id(), self.tag())?;
+        let region = region_apply_conf_change(
+            &self.region,
+            changes.as_slice(),
+            self.id(),
+            self.tag(),
+            true,
+        )?;
 
         let mut resp = AdminResponse::default();
         resp.mut_change_peer().set_region(region.clone());
@@ -3569,6 +3574,7 @@ pub(crate) fn region_apply_conf_change(
     changes: &[ChangePeerRequest],
     peer_id: u64,
     tag: PeerTag,
+    record_metrics: bool,
 ) -> Result<Region> {
     let kind = ConfChangeKind::confchange_kind(changes.len());
     let mut region = old_region.clone();
@@ -3596,7 +3602,9 @@ pub(crate) fn region_apply_conf_change(
         let (change_type, peer) = (cp.get_change_type(), cp.get_peer());
         let store_id = peer.get_store_id();
 
-        confchange_cmd_metric::inc_all(change_type);
+        if record_metrics {
+            confchange_cmd_metric::inc_all(change_type);
+        }
 
         if let Some(exist_peer) = find_peer(&region, store_id) {
             let r = exist_peer.get_role();
@@ -3714,7 +3722,9 @@ pub(crate) fn region_apply_conf_change(
                 }
             }
         }
-        confchange_cmd_metric::inc_success(change_type);
+        if record_metrics {
+            confchange_cmd_metric::inc_success(change_type);
+        }
     }
     let conf_ver = region.get_region_epoch().get_conf_ver() + changes.len() as u64;
     region.mut_region_epoch().set_conf_ver(conf_ver);

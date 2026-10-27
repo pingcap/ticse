@@ -3366,6 +3366,10 @@ pub enum PreprocessScene<'a> {
         kv: &'a kvengine::Engine,
         router: &'a RaftRouter,
     },
+    /// Pure metadata projection before accepting witness IO. Its output must
+    /// remain in a private WriteBatch; it cannot resolve keys, prepare files,
+    /// publish dependencies, or dispatch apply messages.
+    Admission,
     /// Offline preprocessing for native BR keyspace restore.
     ///
     /// This scene replays committed raft logs only to rebuild metadata for the
@@ -3484,7 +3488,7 @@ impl PreprocessRef<'_> {
                 "version" => cs.get_shard_ver(),
             );
         } else if shard_meta.is_duplicated_change_set(&mut cs) {
-            if self.is_leader {
+            if self.is_leader && !matches!(ctx.scene, PreprocessScene::Admission) {
                 ENGINE_DUPLICATED_CHANGE_SET_COUNTER.inc();
             }
             rejected = Some(PreprocessResult::Rejected {
@@ -3611,7 +3615,7 @@ impl PreprocessRef<'_> {
                         "log_term" => entry.term,
                     );
                 }
-                PreprocessScene::Online { .. } => {}
+                PreprocessScene::Online { .. } | PreprocessScene::Admission => {}
             }
             self.preprocess_restore_shard(ctx, entry, &mut cs);
         }
@@ -3667,7 +3671,10 @@ impl PreprocessRef<'_> {
         };
         // If encryption meta is updated, update the in-memory encryption key
         // immediately at the preprocess stage.
-        if !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY {
+        if !self.is_witness()
+            && !cs.get_property_key().is_empty()
+            && cs.get_property_key() == ENCRYPTION_META_KEY
+        {
             if let Some(kv) = ctx.kv() {
                 let meta_bytes = cs.get_property_value();
                 debug_assert!(
@@ -3750,7 +3757,7 @@ impl PreprocessRef<'_> {
 
         // Peer's encryption_key should be updated when branching with encryption
         // enabled.
-        if let Some(en) = ctx.kv() {
+        if let Some(en) = ctx.kv().filter(|_| !self.is_witness()) {
             let keyspace_id =
                 ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()).unwrap_or_default();
             let encryption_state = encryption_state_from_shard_properties(
@@ -3801,10 +3808,12 @@ impl PreprocessRef<'_> {
             // Keep this path side-effect free. Periodic split-check ticks may
             // schedule background active resolve, but preprocess is
             // replay-sensitive and remains the final safety gate.
-            record_txn_file_split_denied(
-                "preprocess_pending_splits",
-                shard_meta.txn_file_locks().len(),
-            );
+            if !matches!(ctx.scene, PreprocessScene::Admission) {
+                record_txn_file_split_denied(
+                    "preprocess_pending_splits",
+                    shard_meta.txn_file_locks().len(),
+                );
+            }
             warn!("{} preprocess_pending_splits denied, shard has txn file locks", tag;
                 "txn_file_locks" => %self.shard_meta().txn_file_locks(),
             );
@@ -3921,8 +3930,7 @@ impl PreprocessRef<'_> {
                     );
                 }
             }
-            ctx.raft
-                .add_dependent(self.region_id(), new_region.get_id());
+            ctx.add_dependent(self.region_id(), new_region.get_id());
         }
         ctx.apply_msgs
             .msgs
@@ -3972,7 +3980,7 @@ impl PreprocessRef<'_> {
         *self.preprocessed_region = Some(new_region.clone());
         // Update peer's encryption_key when split a whole keyspace with encryption
         // enabled.
-        if let Some(en) = ctx.kv() {
+        if let Some(en) = ctx.kv().filter(|_| !self.is_witness()) {
             let encryption_state = encryption_state_from_shard_properties(
                 &new_meta.get_properties_pb(),
                 en.get_encryption_key_manager(),
@@ -4200,6 +4208,7 @@ impl PreprocessRef<'_> {
             &changes,
             self.peer_id(),
             self.tag(),
+            !matches!(ctx.scene, PreprocessScene::Admission),
         ) {
             if region_has_peer(&region, self.peer_id()) {
                 write_peer_state(
@@ -6902,7 +6911,9 @@ impl<'a> PreprocessContext<'a> {
     pub fn kv(&self) -> Option<&'a kvengine::Engine> {
         match &self.scene {
             PreprocessScene::Online { kv, .. } => Some(*kv),
-            PreprocessScene::Restore | PreprocessScene::MergedEngine { .. } => None,
+            PreprocessScene::Restore
+            | PreprocessScene::MergedEngine { .. }
+            | PreprocessScene::Admission => None,
         }
     }
 
@@ -6910,8 +6921,16 @@ impl<'a> PreprocessContext<'a> {
     pub fn router(&self) -> Option<&'a RaftRouter> {
         match &self.scene {
             PreprocessScene::Online { router, .. } => Some(*router),
-            PreprocessScene::Restore => None,
+            PreprocessScene::Restore | PreprocessScene::Admission => None,
             PreprocessScene::MergedEngine { router } => *router,
+        }
+    }
+
+    /// Publish split dependencies only for a real preprocessing pass. An
+    /// admission projection owns neither the engine graph nor its GC pins.
+    pub fn add_dependent(&mut self, parent_id: u64, dependent_id: u64) {
+        if !matches!(self.scene, PreprocessScene::Admission) {
+            self.raft.add_dependent(parent_id, dependent_id);
         }
     }
 
