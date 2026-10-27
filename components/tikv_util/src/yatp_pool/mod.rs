@@ -57,9 +57,10 @@ use crate::{
 
 pub(crate) const TICK_INTERVAL: Duration = Duration::from_secs(1);
 /// Valid nonzero values of a keyspace fair queue's `max_active_keyspaces`.
-/// The lower bound leaves at least one shared lane, and the upper bound keeps
-/// the number of groups scanned by each pop small.
-pub const MAX_ACTIVE_KEYSPACES_RANGE: RangeInclusive<usize> = 2..=256;
+/// The lower bound leaves at least one shared lane. The upper bound keeps the
+/// promotion threshold of `1 / K` usage share high enough that active-set
+/// replacement stays rare, which keeps groups left by replaced members few.
+pub const MAX_ACTIVE_KEYSPACES_RANGE: RangeInclusive<usize> = 2..=32;
 const FAIR_CPU_CHECKPOINT_MIN_INTERVAL: Duration = Duration::from_millis(1);
 const TASK_METADATA_KEYSPACE_ID_LEN: usize = size_of::<u32>();
 const TASK_METADATA_FLAG_FAIR_CPU_GATED: u8 = 0b0000_0001;

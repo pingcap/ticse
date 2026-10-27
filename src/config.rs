@@ -1558,7 +1558,7 @@ mod unified_read_pool_tests {
             invalid_cfg.validate().unwrap_err();
         }
 
-        for max_active_keyspaces in [0, 2, 16, 256] {
+        for max_active_keyspaces in [0, 2, 16, 32] {
             let valid_cfg = UnifiedReadPoolConfig {
                 keyspace_fairness: FairnessConfig {
                     max_active_keyspaces,
@@ -1569,7 +1569,7 @@ mod unified_read_pool_tests {
             valid_cfg.validate().unwrap();
         }
 
-        for max_active_keyspaces in [1, 257] {
+        for max_active_keyspaces in [1, 33] {
             let invalid_cfg = UnifiedReadPoolConfig {
                 keyspace_fairness: FairnessConfig {
                     max_active_keyspaces,

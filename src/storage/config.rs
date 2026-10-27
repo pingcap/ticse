@@ -1074,11 +1074,11 @@ mod tests {
         config.scheduler_keyspace_fairness.slice_precharge_us = 10_001;
         assert!(config.validate().is_err());
         config.scheduler_keyspace_fairness.slice_precharge_us = 100;
-        for max_active_keyspaces in [1, 257] {
+        for max_active_keyspaces in [1, 33] {
             config.scheduler_keyspace_fairness.max_active_keyspaces = max_active_keyspaces;
             assert!(config.validate().is_err());
         }
-        for max_active_keyspaces in [0, 2, 256, 16] {
+        for max_active_keyspaces in [0, 2, 32, 16] {
             config.scheduler_keyspace_fairness.max_active_keyspaces = max_active_keyspaces;
             config.validate().unwrap();
         }

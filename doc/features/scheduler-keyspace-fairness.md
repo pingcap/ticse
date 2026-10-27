@@ -36,7 +36,7 @@ The read pool keeps its own configuration, workers and virtual-time ledger.
   Zero disables installation of the cooperative context for queue-only tests.
 - `max-active-keyspaces` bounds the fair queue's groups for nodes with many
   keyspaces: 0 (the default) gives every keyspace its own group, and a value K
-  from 2 through 256 keeps at most K heavy keyspaces in their own groups and
+  from 2 through 32 keeps at most K heavy keyspaces in their own groups and
   hashes all others into K / 2 shared lanes. See
   [the design](large-scale-keyspace-fairness.md).
 

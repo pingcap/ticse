@@ -14,7 +14,7 @@ Set `max-active-keyspaces = K` in the relevant pool's fairness configuration:
 | Write scheduler | `storage.scheduler-keyspace-fairness.max-active-keyspaces` |
 | HTTP coprocessor worker | `coprocessor-fairness.max-active-keyspaces` |
 
-The default, `0`, preserves one group per keyspace. Values from 2 through 256
+The default, `0`, preserves one group per keyspace. Values from 2 through 32
 select at most K active members and `S = floor(K / 2)` shared lanes; 16 is a
 starting point for workloads with one or two heavy keyspaces. These settings
 require restart because changing S changes lane assignment.
@@ -132,6 +132,10 @@ normal inactive cleanup, including groups belonging to idle active members.
 Retired groups and metric handles can outlive membership changes: K+S groups
 and K+1 metric targets describe current membership, not strict instantaneous
 bounds during churn. The group-count gauge includes these retained groups.
+Capping K at 32 keeps the promotion threshold at no less than about 3% of pool
+usage, so replacement, and therefore the number of retained groups, stays rare
+in practice; retained groups are removed by inactive cleanup within about three
+minutes after they drain.
 
 Old and new slices may interleave across promotion. Scheduler correctness
 continues to rely on latches; FIFO is per group, not across a lane-to-keyspace
