@@ -4384,6 +4384,12 @@ impl<'a> PeerMsgHandler<'a> {
             callback.invoke_with_response(message_error("invalid changeset"));
             return;
         }
+        // Full apply requires a nonzero restore incarnation. Reject malformed
+        // control work before it can commit and diverge from LogOnly replay.
+        if cs.get_restore_version() == 0 {
+            callback.invoke_with_response(message_error("invalid restore version"));
+            return;
+        }
         // The start key of first region is b"", but `encode_bytes(b""") ==
         // 0000000000000000F7`.
         let encoded_start_key = encode_bytes_maybe_empty(cs.get_restore_shard().get_outer_start());

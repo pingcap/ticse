@@ -3464,6 +3464,7 @@ fn test_on_ingest_files(
     }
 
     let mut cs = kvenginepb::ChangeSet::default();
+    cs.set_restore_version(1);
     cs.shard_ver = fsm.peer.region().get_region_epoch().version;
     if shard_version_mismatch {
         cs.shard_ver += 1;
@@ -4770,3 +4771,24 @@ fn test_witness_gc_recovers_atomic_boundary_after_crash() {
 
 #[path = "test_witness_transfer_topology.rs"]
 mod witness_transfer_topology_tests;
+
+#[test]
+fn test_restore_rejects_zero_incarnation_before_committing_control() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.r.state = Leader;
+    let mut change = kvengine::new_change_set(
+        fsm.peer.region_id, fsm.peer.region().get_region_epoch().get_version(),
+    );
+    change.mut_restore_shard().set_outer_start(raw_start_key(fsm.peer.region()));
+    change.mut_restore_shard().set_outer_end(raw_end_key(fsm.peer.region()));
+    let proposals = ctx.raft_metrics.propose.all.get();
+    let last_index = fsm.peer.get_store().last_index();
+    PeerMsgHandler::new(&mut fsm, &mut ctx).on_restore_shard(
+        change, None, callback_expect_err_msg("invalid restore version"),
+    );
+    assert_eq!(ctx.raft_metrics.propose.all.get(), proposals);
+    assert_eq!(fsm.peer.get_store().last_index(), last_index);
+    mark_shutdown();
+}
