@@ -9,7 +9,7 @@ The bounded profile requests 6.5 application CPUs, leaving approximately 0.5 CPU
 for test-infra helpers. RMS creates one TidbMonitor per TidbCluster even when
 monitoring is omitted, so this profile explicitly sets both monitors to zero
 replicas and disables their persistence. Three Full Stores use 1 CPU / 4 GiB each; two Log Stores
-use 0.5 CPU / 1 GiB each. It is a functional deployment check, not a hardware or
+use 0.5 CPU / 2 GiB each. It is a functional deployment check, not a hardware or
 performance SLO acceptance test. Full replicas use separate fast-disk data PVCs
 and local-path Raft PVCs. Log Stores do not consume fast disks. Do not increase
 resources automatically when the shared pool is busy.
@@ -36,6 +36,8 @@ TiKV's existing `.github/workflows/cd.yml` accepts `workflow_dispatch` on the
 feature branch and publishes
 `hub.pingcap.net/sunxiaoguang/serverless/tikv:<full-source-SHA>-amd64`.
 Leave `update_daily_run_image=false`; do not overwrite shared daily tags.
+The production Dockerfile pins the matching multi-platform Amazon Linux base
+through the domestic mirror, avoiding a Docker Hub dependency in this build.
 Record the run URL and build source SHA. The worker must use the same source.
 
 PD's ordinary `PD Docker Image` workflow only builds an image. The scoped

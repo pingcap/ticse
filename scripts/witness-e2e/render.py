@@ -114,7 +114,7 @@ def render(args) -> tuple[dict, dict]:
         "labelSelector": {"matchLabels": {"app.kubernetes.io/instance": "tc",
                                              "app.kubernetes.io/component": "tikv"}},
         "topologyKey": "kubernetes.io/hostname"}]}}
-    log_component = component(tikv_repo, tikv_tag, 2, "500m", "1Gi", config=log,
+    log_component = component(tikv_repo, tikv_tag, 2, "500m", "2Gi", config=log,
                               storageClassName="local-path", storageVolumes=log_volume)
     log_component["requests"]["storage"] = "1Gi"
     log_component["limits"]["storage"] = "1Gi"
