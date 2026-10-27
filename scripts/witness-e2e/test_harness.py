@@ -19,6 +19,7 @@ from urllib.error import HTTPError
 
 sys.dont_write_bytecode = True
 SOURCE = Path(__file__).resolve().parent
+sys.path.insert(0, str(SOURCE))
 
 def module(name, file):
     spec = importlib.util.spec_from_file_location(name, SOURCE / file)
@@ -172,6 +173,187 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(args.output.stat().st_mode & 0o777,0o700)
             for name in ['identity.json','testbed.json']:
                 self.assertEqual((args.output/name).stat().st_mode & 0o777,0o600)
+
+
+class GroupedProfileTests(unittest.TestCase):
+    def render_profile(self, directory, name, mode='low'):
+        args=config(directory);args.shape=name;args.density_mode=mode;args.full_region_limit=10
+        with mock.patch.dict(os.environ, {'WITNESS_S3_KEY_ID':'fixture-key','WITNESS_S3_SECRET_KEY':'fixture-secret'}):
+            manifest,identity=render.render(args)
+        args.output.mkdir(mode=0o700)
+        for file,value in [('testbed.json',manifest),('identity.json',identity)]:
+            (args.output/file).write_text(json.dumps(value))
+        return run.Experiment(args.output),manifest,identity
+
+    def grouped(self, directory, mode='low'):
+        exp,_,_=self.render_profile(directory,'2:2:1',mode)
+        exp.state['stores']={str(i):{'capability':'log-only-v1' if i==5 else 'full-v1',
+            'group':'W' if i==5 else ('A' if i<=2 else 'B'), 'status_address':f'store-{i}:20180',
+            'pod':f'pod-{i}'} for i in range(1,6)}
+        regions=[{'id':rid,'epoch':{'version':1,'conf_ver':3},'leader':{'id':rid*10+1,'store_id':1},
+                  'peers':[{'id':rid*10+i,'store_id':i,'is_witness':i==5} for i in [1,3,5]]} for rid in [100,101]]
+        return exp,regions
+
+    def batch(self, payload):
+        return json.dumps([{'request':q,'state':state_value(witness=q['is_witness'],region_id=q['region_id'],
+            store_id=q['store_id'],peer_id=q['peer_id'],raft_role='Leader' if q['store_id']==3 else 'Follower')}
+            for q in payload['requests']])
+
+    def test_four_shapes_preserve_group_density_and_distinct_data_raft_volumes(self):
+        matrix={'2:2:1':(4,1,7.5,12,28148,5),'2:2:2':(6,0,9,13,34292,6),
+                '3:3:1':(6,1,9.5,14,36340,7),'3:3:3':(9,0,12,16,46580,9)}
+        for name,(full,witness,actual,cpu,memory,disks) in matrix.items():
+            with self.subTest(shape=name),tempfile.TemporaryDirectory() as raw:
+                _,manifest,identity=self.render_profile(Path(raw),name)
+                clusters=[i for i in manifest['items'] if i['type']=='TIDB_CLUSTER']
+                self.assertEqual(len(clusters),3)
+                envelope=identity['resource_envelope']
+                self.assertEqual(envelope['actual']['cpu'],actual)
+                self.assertEqual(envelope['scheduler'],{'cpu':cpu,'memory':memory*1024**2,'fastDisk':disks})
+                full_count=log_count=0
+                for item in clusters:
+                    value=item['spec']['tikv'];config=value['config']
+                    if config['raftstore']['store-capability']=='log-only':
+                        log_count+=value['replicas']
+                        self.assertEqual(value['requests']['storage'],'5Gi')
+                        self.assertEqual(value['storageVolumes'][0]['storageSize'],'20Gi')
+                        self.assertEqual(value['storageVolumes'][0]['storageClassName'],'fast-disks')
+                    else:full_count+=value['replicas']
+                    self.assertEqual(config['raftstore']['raftdb-path'],'/var/lib/raft/data')
+                    self.assertEqual(value['storageVolumes'][0]['mountPath'],'/var/lib/raft')
+                    self.assertEqual(config['log']['file'],{'filename':'/var/lib/tikv/log/tikv.log','max-size':100,'max-backups':3})
+                    anti=value['affinity']['podAntiAffinity']['requiredDuringSchedulingIgnoredDuringExecution'][0]
+                    self.assertEqual(anti['labelSelector']['matchLabels'],value['podLabels'])
+                self.assertEqual((full_count,log_count),(full,witness))
+
+    def test_grouped_placement_requires_one_peer_from_each_exact_group(self):
+        for name in ['2:2:1','2:2:2']:
+            with self.subTest(shape=name),tempfile.TemporaryDirectory() as raw:
+                exp,_,_=self.render_profile(Path(raw),name)
+                with mock.patch.object(exp,'pd') as api:exp.placement()
+                rules=api.call_args.args[2][0]['rules']
+                self.assertEqual([r['id'] for r in rules],['A','B','W' if name.endswith(':1') else 'C'])
+                self.assertTrue(all(r['count']==1 for r in rules))
+                self.assertEqual(sum(r['is_witness'] for r in rules),int(name.endswith(':1')))
+                self.assertTrue(all(len(r['label_constraints'])==2 for r in rules))
+
+    def test_all_region_census_includes_zero_peer_stores_and_rejects_missing_or_mixed_evidence(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,regions=self.grouped(Path(raw))
+            with mock.patch.object(exp,'pd',return_value={'count':2,'regions':regions}),mock.patch.object(exp,'remote',side_effect=lambda script,value:self.batch(value)),mock.patch.object(exp,'record'):
+                result=exp.census()
+            self.assertEqual(result['region_count'],2)
+            self.assertEqual(result['peer_counts'],{'1':2,'2':0,'3':2,'4':0,'5':2})
+            lines=(exp.directory/result['peer_samples']).read_text().splitlines()
+            self.assertEqual(len(lines),6)
+            with mock.patch.object(exp,'pd',return_value={'count':3,'regions':regions}),self.assertRaisesRegex(RuntimeError,'complete'):
+                exp.census()
+            changed=copy.deepcopy(regions);changed[0]['epoch']['version']=2
+            with mock.patch.object(exp,'pd',side_effect=[{'count':2,'regions':regions},{'count':2,'regions':changed}]),mock.patch.object(exp,'remote',side_effect=lambda script,value:self.batch(value)),self.assertRaisesRegex(RuntimeError,'membership changed'):
+                exp.census()
+            with mock.patch.object(exp,'remote',return_value='[]'),self.assertRaisesRegex(RuntimeError,'omitted'):
+                exp.peer_batch([(100,regions[0]['peers'][0])])
+
+    def test_high_density_blocks_every_fault_path_before_side_effects(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw),'high')
+            for action in [lambda:exp.isolate(1),lambda:exp.suspend('pod-1','tikv','tikv-server'),
+                           lambda:exp.restart_witness(),lambda:exp.recovery(snapshot=False,pd_down=True),
+                           lambda:exp.node_fault(1,pd_down=True,timeout=10)]:
+                with mock.patch.object(exp,'kubectl') as kubectl,mock.patch.object(exp,'sql') as sql,mock.patch.object(exp,'pd') as pd,self.assertRaisesRegex(RuntimeError,'high-density'):
+                    action()
+                kubectl.assert_not_called();sql.assert_not_called();pd.assert_not_called()
+
+    def test_low_density_faults_require_calibrated_n_minus_one_capacity(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw))
+            for limit,regions,passes in [(None,1,False),(10,11,False),(10,10,True)]:
+                exp.identity['full_region_limit']=limit
+                census={'region_count':regions,'peer_counts':{'1':regions,'3':regions,'5':regions}}
+                with self.subTest(limit=limit,regions=regions),mock.patch.object(exp,'census',return_value=census):
+                    if passes:self.assertEqual(exp.fault_preflight(),census)
+                    else:
+                        with self.assertRaises(RuntimeError):exp.fault_preflight()
+
+    def test_all_region_node_fault_restores_and_reports_protocol_not_sql_rto(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,regions=self.grouped(Path(raw))
+            before={'region_count':2,'regions':regions,'watermarks':{rid:[{'commit_index':100,'data_persisted_log_index':80,'is_witness':False}] for rid in [100,101]}}
+            with mock.patch.object(exp,'fault_preflight',return_value=before),mock.patch.object(exp,'sql',return_value=[{'value':'canary'}]),mock.patch.object(exp,'capture_metrics'),mock.patch.object(exp,'capture_storage'),mock.patch.object(exp,'isolate'),mock.patch.object(exp,'suspend'),mock.patch.object(exp,'restore_faults') as restore,mock.patch.object(exp,'record'),mock.patch.object(exp,'remote',side_effect=lambda script,value:self.batch(value)),mock.patch.object(exp,'region_inventory',return_value=regions),mock.patch.object(exp,'census'):
+                exp.node_fault(1,pd_down=False,timeout=10)
+            restore.assert_called_once()
+            result=json.loads((exp.directory/'node-fault.json').read_text())
+            self.assertEqual(sorted(result['protocol_full_ready']),['100','101'])
+            self.assertEqual(result['not_recovered'],[])
+            self.assertIsNone(result['read_write_rto'])
+            self.assertIn('no-TSO',result['read_write_rto_blocker'])
+
+    def test_live_pd_replacement_accounts_for_every_affected_region(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,regions=self.grouped(Path(raw))
+            before={'region_count':2,'regions':regions,'watermarks':{rid:[{'commit_index':100,'data_persisted_log_index':80,'is_witness':False}] for rid in [100,101]}}
+            replacement=copy.deepcopy(regions)
+            for region in replacement:
+                region['peers'][0].update(store_id=2,id=region['peers'][0]['id']+100000)
+            with mock.patch.object(exp,'fault_preflight',return_value=before),mock.patch.object(exp,'sql',return_value=[]),mock.patch.object(exp,'capture_metrics'),mock.patch.object(exp,'capture_storage'),mock.patch.object(exp,'isolate'),mock.patch.object(exp,'suspend'),mock.patch.object(exp,'restore_faults'),mock.patch.object(exp,'record'),mock.patch.object(exp,'remote',side_effect=lambda script,value:self.batch(value)),mock.patch.object(exp,'region_inventory',return_value=replacement),mock.patch.object(exp,'census'):
+                exp.node_fault(1,pd_down=False,timeout=10,replace_full=True)
+            proof=json.loads((exp.directory/'node-fault.json').read_text())
+            self.assertTrue(proof['replacement_requested'])
+            self.assertEqual(sorted(proof['replacement_full_ready']),['100','101'])
+            self.assertEqual(proof['not_replaced'],[])
+
+    def test_pd_down_uses_only_local_protocol_samples_until_restore(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,regions=self.grouped(Path(raw));exp.state['pd_pods']=['tc-pd-0']
+            before={'region_count':2,'regions':regions,'watermarks':{rid:[{'commit_index':100,'data_persisted_log_index':80,'is_witness':False}] for rid in [100,101]}}
+            pd_stopped=[False]
+            def suspend(pod,*args):
+                if pod=='tc-pd-0':pd_stopped[0]=True
+            def sql(text):
+                self.assertFalse(pd_stopped[0],'no fresh TSO during PD outage')
+                return [{'value':'canary'}]
+            with mock.patch.object(exp,'fault_preflight',return_value=before),mock.patch.object(exp,'sql',side_effect=sql),mock.patch.object(exp,'capture_metrics'),mock.patch.object(exp,'capture_storage'),mock.patch.object(exp,'isolate'),mock.patch.object(exp,'suspend',side_effect=suspend),mock.patch.object(exp,'restore_faults',side_effect=lambda:pd_stopped.__setitem__(0,False)),mock.patch.object(exp,'pd',side_effect=RuntimeError('PD unavailable')),mock.patch.object(exp,'record'),mock.patch.object(exp,'remote',side_effect=lambda script,value:self.batch(value)),mock.patch.object(exp,'region_inventory',return_value=regions),mock.patch.object(exp,'census'):
+                exp.node_fault(1,pd_down=True,timeout=10)
+            self.assertFalse(pd_stopped[0])
+            self.assertIsNone(json.loads((exp.directory/'node-fault.json').read_text())['read_write_rto'])
+
+    def test_fault_result_journal_failure_still_restores_exact_owned_faults(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,regions=self.grouped(Path(raw))
+            before={'region_count':2,'regions':regions,'watermarks':{rid:[{'commit_index':100,'data_persisted_log_index':80,'is_witness':False}] for rid in [100,101]}}
+            def save(name,value):
+                if name=='node-fault.json':raise OSError('controller disk full')
+            with mock.patch.object(exp,'fault_preflight',return_value=before),mock.patch.object(exp,'sql',return_value=[]),mock.patch.object(exp,'capture_metrics'),mock.patch.object(exp,'capture_storage'),mock.patch.object(exp,'isolate',side_effect=RuntimeError('uncertain isolation')),mock.patch.object(exp,'save',side_effect=save),mock.patch.object(exp,'restore_faults') as restore,self.assertRaises(OSError):
+                exp.node_fault(1,pd_down=False,timeout=10)
+            restore.assert_called_once()
+
+    def test_shared_w_restarts_once_for_all_regions(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,regions=self.grouped(Path(raw))
+            watermarks={rid:[{'store_id':5,'is_witness':True,'control_applied_index':100}] for rid in [100,101]}
+            proof={'regions':regions,'watermarks':watermarks}
+            with mock.patch.object(exp,'fault_preflight',return_value=proof),mock.patch.object(exp,'census',return_value=proof),mock.patch.object(exp,'kubectl',return_value='') as kubectl,mock.patch.object(exp,'record'):
+                exp.restart_witness()
+            self.assertEqual(sum(call.args[0][:2]==['delete','pod'] for call in kubectl.call_args_list),1)
+
+    def test_data_file_samples_separate_request_capacity_and_log_bytes(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw));exp.state['stores']={'5':exp.state['stores']['5']}
+            files='DEVICE 7 /var/lib/tikv\nSTATFS block_size=4096 blocks=2097152 free=100 available=90 fsid=1 path=/var/lib/tikv\n123 /var/lib/tikv\nFILE 7 100 1 /var/lib/tikv/log/tikv.log\nFILE 7 200 2 /var/lib/tikv/meta\n'
+            with mock.patch.object(exp,'kubectl',return_value=files),mock.patch.object(exp,'http',return_value={'log':{'file':{'filename':'/var/lib/tikv/log/tikv.log','max-size':100,'max-backups':3}}}):
+                result=exp.capture_storage('steady')
+            total=result['stores']['5']
+            self.assertEqual(total['data_file_bytes'],300)
+            self.assertEqual(total['data_allocated_bytes'],1536)
+            self.assertEqual(total['tikv_log_bytes'],100)
+            self.assertEqual(total['effective_log_file']['max-backups'],3)
+            self.assertEqual(total['mounts']['/var/lib/tikv']['capacity_bytes'],8*1024**3)
+            self.assertEqual(total['du_bytes'],123*1024)
+            self.assertEqual(total['quota_enforcement'],'unverified')
+            with mock.patch.object(exp,'kubectl',return_value=json.dumps({'items':[{'metadata':{'name':'data-w'},'spec':{'storageClassName':'local-path','resources':{'requests':{'storage':'5Gi'}}},'status':{'capacity':{'storage':'5Gi'}}}]})):
+                catalog=exp.capture_volumes()
+            self.assertEqual(catalog['pvcs'][0]['requested'],'5Gi')
+            self.assertIn('unverified',catalog['capacity_enforcement'])
 
 
 class RuntimeTests(unittest.TestCase):

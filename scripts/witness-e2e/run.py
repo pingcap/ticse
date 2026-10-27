@@ -21,6 +21,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from witness_profile import fault_mode, resources, shape
+
 
 ROOT = Path(__file__).resolve().parent
 IDENTITY_FIELDS = ("run_id", "namespace", "tikv_sha", "pd_sha")
@@ -35,6 +37,19 @@ body=p.get('body')
 q=urllib.request.Request(p['url'],data=None if body is None else json.dumps(body).encode(),method=p['method'],headers={'Content-Type':'application/json'})
 with urllib.request.urlopen(q,timeout=p['timeout']) as r:
  print(r.read().decode() or 'null')
+'''
+STATE_BATCH_SCRIPT = r'''
+import concurrent.futures,json,sys,time,urllib.request
+p=json.load(sys.stdin)
+if not isinstance(p['requests'],list) or len(p['requests'])>128:raise ValueError('bounded peer batch required')
+def fetch(q):
+ started=time.monotonic()
+ try:
+  with urllib.request.urlopen(q['url'],timeout=5) as r:value=json.load(r)
+  return {'request':q,'state':value,'elapsed_seconds':time.monotonic()-started}
+ except Exception as e:return {'request':q,'error':str(e),'elapsed_seconds':time.monotonic()-started}
+with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+ print(json.dumps(list(pool.map(fetch,p['requests']))))
 '''
 SQL_SCRIPT = r'''
 import json,sys,pymysql
@@ -199,13 +214,13 @@ class Experiment:
         free = {key: total[key] - non_testbed[key] - occupied[key] for key in fields}
         # TCMS rounds each fractional container CPU up, then adds two synthetic
         # monitors and the SDK. Actual Pods remain bounded by discovery at 7 CPU.
-        required = {"cpu": 11.5, "memory": 25076 * 1024**2, "fastDisk": 3}
+        required = resources(json.loads((self.directory / "testbed.json").read_text()))["scheduler"]
         evidence = {"at": utc(), "total": total, "non_testbed": non_testbed,
                     "testbed_count": len(testbeds), "testbed_occupation": occupied,
                     "free": free, "scheduler_request": required}
         self.save("capacity-before.json", evidence)
         if any(not math.isfinite(free[key]) or free[key] < amount for key, amount in required.items()):
-            raise RuntimeError("pool lacks the simulated 11.5 CPU / 25076 MiB / 3 fast disks; refusing allocation or preemption")
+            raise RuntimeError(f"pool lacks the simulated resource request {required}; refusing allocation or preemption")
         return evidence
 
     def tcms(self, path):
@@ -340,8 +355,9 @@ class Experiment:
         clients = [p for p in pods if p["metadata"]["name"].startswith("benchtoolset-") and self.ready(p)]
         if len(clients) != 1:
             raise RuntimeError("require exactly one ready, run-owned benchtoolset")
-        monitors = json.loads(self.kubectl(["get", "tidbmonitors", "tc", "logs", "-o", "json"]))["items"]
-        if len(monitors) != 2 or any(item["spec"].get("replicas") != 0 for item in monitors):
+        cluster_names = self.identity.get("cluster_names", ["tc", "logs"])
+        monitors = json.loads(self.kubectl(["get", "tidbmonitors", *cluster_names, "-o", "json"]))["items"]
+        if len(monitors) != len(cluster_names) or any(item["spec"].get("replicas") != 0 for item in monitors):
             raise RuntimeError("RMS/operator did not preserve the zero-replica monitor budget")
         def cpu(value):
             value = str(value)
@@ -354,8 +370,9 @@ class Experiment:
             regular = sum(cpu(c.get("resources", {}).get("requests", {}).get("cpu", "0")) for c in spec.get("containers", []))
             init = max((cpu(c.get("resources", {}).get("requests", {}).get("cpu", "0")) for c in spec.get("initContainers", [])), default=0.0)
             cpu_request += max(regular, init) + cpu(spec.get("overhead", {}).get("cpu", "0"))
-        if cpu_request > 7.0 + 1e-9:
-            raise RuntimeError("actual namespace CPU requests exceed the 7 CPU functional budget")
+        budget = resources(json.loads((self.directory / "testbed.json").read_text()))["actual"]["cpu"]
+        if cpu_request > budget + 1e-9:
+            raise RuntimeError("actual namespace CPU requests exceed the rendered profile budget")
         self.state["actual_requested_cpu"] = cpu_request
         self.state["client_pod"] = clients[0]["metadata"]["name"]
         self.state["pods"] = {p["metadata"]["name"]: {"uid": p["metadata"]["uid"], "node": p["spec"].get("nodeName"),
@@ -376,22 +393,39 @@ class Experiment:
             expected_mode = "full" if capability == "full-v1" else "log-only"
             if runtime_config.get("raftstore", {}).get("store-capability") != expected_mode:
                 raise RuntimeError("PD declaration differs from the local immutable Store mode")
+            if (self.identity.get("shape", "legacy") != "legacy"
+                    and runtime_config.get("server", {}).get("labels", {}).get("witness-e2e-group") != labels.get("witness-e2e-group")):
+                raise RuntimeError("PD replica-group label differs from the frozen local configuration")
             reader_dfs_config(runtime_config.get("dfs"), self.identity)
             if not self.ready(next(p for p in pods if p["metadata"]["name"] == host)):
                 raise RuntimeError("Store pod is not ready")
             if not any("sha256:" in str(value) for value in self.state["pods"][host]["images"].values()):
                 raise RuntimeError("Store runtime image digest is unavailable")
             self.state["stores"][str(store["id"])] = {"pod": host, "capability": capability,
-                                                        "status_address": store["status_address"], "address": store["address"]}
+                                                        "status_address": store["status_address"], "address": store["address"],
+                                                        "group": labels.get("witness-e2e-group")}
             version = self.kubectl(["exec", host, "-c", "tikv", "--", "/tikv-server", "--version"])
             if self.identity["tikv_sha"] not in version:
                 raise RuntimeError("TiKV binary does not match the frozen source SHA")
+        profile = shape(self.identity.get("shape", "legacy"))
         roles = [s["capability"] for s in self.state["stores"].values()]
-        if roles.count("full-v1") != 3 or roles.count("log-only-v1") != 2:
-            raise RuntimeError("require exactly three Full and two Log Stores")
+        if roles.count("full-v1") != profile["full"] or roles.count("log-only-v1") != profile["witness"]:
+            raise RuntimeError("Store capability counts differ from the rendered shape")
+        if profile["group_size"]:
+            expected = {"A": profile["group_size"], "B": profile["group_size"],
+                        "W" if profile["witness"] else "C": 1 if profile["witness"] else profile["group_size"]}
+            counts = {}
+            hosts = []
+            for store in self.state["stores"].values():
+                counts[store["group"]] = counts.get(store["group"], 0) + 1
+                if (store["group"] == "W") != (store["capability"] == "log-only-v1"):
+                    raise RuntimeError("Store capability differs from its replica-group role")
+                hosts.append(self.state["pods"][store["pod"]]["node"])
+            if counts != expected or None in hosts or len(set(hosts)) != len(hosts):
+                raise RuntimeError("replica groups require the exact shape on distinct physical hosts")
         full_hosts = [self.state["pods"][s["pod"]]["node"] for s in self.state["stores"].values() if s["capability"] == "full-v1"]
-        if len(set(full_hosts)) != 3:
-            raise RuntimeError("Full data replicas must occupy three different hosts")
+        if len(set(full_hosts)) != profile["full"]:
+            raise RuntimeError("Full data replicas must occupy different hosts")
         pd_pods = [p["metadata"]["name"] for p in pods if p["metadata"]["name"].startswith("tc-pd-")]
         if len(pd_pods) != 1:
             raise RuntimeError("this bounded test profile requires exactly one PD")
@@ -473,9 +507,17 @@ class Experiment:
 
     def placement(self):
         rules = []
-        for name, count, witness, capability in (("full", 2, False, "full-v1"), ("log", 1, True, "log-only-v1")):
+        profile = shape(self.identity.get("shape", "legacy"))
+        roles = [("full", 2, False, "full-v1"), ("log", 1, True, "log-only-v1")]
+        if profile["group_size"]:
+            roles = [("A", 1, False, "full-v1"), ("B", 1, False, "full-v1"),
+                     ("W", 1, True, "log-only-v1") if profile["witness"] else ("C", 1, False, "full-v1")]
+        for name, count, witness, capability in roles:
+            constraints = [{"key": "cse-store-capability", "op": "in", "values": [capability]}]
+            if profile["group_size"]:
+                constraints.append({"key": "witness-e2e-group", "op": "in", "values": [name]})
             rules.append({"group_id": "witness-e2e", "id": name, "role": "voter", "count": count,
-                          "is_witness": witness, "label_constraints": [{"key": "cse-store-capability", "op": "in", "values": [capability]}]})
+                          "is_witness": witness, "label_constraints": constraints})
         self.pd("/pd/api/v1/config/placement-rule?partial", "POST", [{"group_id": "witness-e2e", "group_index": 100,
                                                                    "group_override": True, "rules": rules}])
 
@@ -524,14 +566,375 @@ class Experiment:
 
     def compatible(self, region):
         peers = region.get("peers", [])
-        if len(peers) != 3 or sum(bool(p.get("is_witness")) for p in peers) != 1:
+        profile = shape(self.identity.get("shape", "legacy"))
+        if len(peers) != 3 or sum(bool(p.get("is_witness")) for p in peers) != int(profile["witness"] > 0):
             return False
+        if profile["group_size"]:
+            groups = [self.state["stores"].get(str(p["store_id"]), {}).get("group") for p in peers]
+            if set(groups) != {"A", "B", "W" if profile["witness"] else "C"}:
+                return False
         for p in peers:
             role = p.get("role_name", "Voter" if p.get("role", 0) == 0 else "Learner")
             expected = "log-only-v1" if p.get("is_witness") else "full-v1"
-            if role != "Voter" or self.state["stores"][str(p["store_id"])]["capability"] != expected:
+            if role != "Voter" or self.state["stores"].get(str(p["store_id"]), {}).get("capability") != expected:
                 return False
         return not region.get("pending_peers") and not region.get("down_peers")
+
+    def region_inventory(self):
+        """Read every Region from this isolated PD, rejecting partial/duplicate lists."""
+        payload = self.pd("/pd/api/v1/regions")
+        regions = payload.get("regions")
+        if not isinstance(regions, list) or not regions or payload.get("count") != len(regions):
+            raise RuntimeError("PD did not return a complete nonempty Region inventory")
+        ids = [region.get("id") for region in regions]
+        if any(not isinstance(value, int) or value <= 0 for value in ids) or len(set(ids)) != len(ids):
+            raise RuntimeError("invalid or duplicate Region identity in census")
+        return sorted(regions, key=lambda region: region["id"])
+
+    @staticmethod
+    def membership(regions):
+        return [{"id": region["id"], "epoch": region.get("epoch"),
+                 "peers": sorted(region["peers"], key=lambda peer: peer["id"])} for region in regions]
+
+    def peer_batch(self, peers):
+        """Bound local status reads without one kubectl process per peer."""
+        requests = []
+        for region_id, peer in peers:
+            store = self.state["stores"].get(str(peer["store_id"]))
+            if store is None:
+                raise RuntimeError("Region peer is outside the run-owned Store inventory")
+            requests.append({"region_id": region_id, "peer_id": peer["id"], "store_id": peer["store_id"],
+                             "is_witness": bool(peer.get("is_witness")),
+                             "url": "http://" + store["status_address"].removeprefix("http://") +
+                                    self.identity["state_url"].format(region_id=region_id)})
+        values = json.loads(self.remote(STATE_BATCH_SCRIPT, {"requests": requests}))
+        if not isinstance(values, list) or len(values) != len(requests):
+            raise RuntimeError("peer batch omitted local evidence")
+        for request, value in zip(requests, values):
+            if value.get("request") != request:
+                raise RuntimeError("local peer batch identity mismatch")
+            state = value.get("state", {})
+            if (value.get("error") or state.get("schema_version") != 1
+                    or any(key not in state for key in STATE_FIELDS)
+                    or any(state.get(key) != request[key] for key in ("region_id", "peer_id", "store_id", "is_witness"))
+                    or (request["is_witness"] and (state["has_data_shard"] or state["applied_index"] is not None))):
+                raise RuntimeError("incomplete or inconsistent local peer evidence: " + str(value.get("error", request)))
+        return values
+
+    def census(self):
+        """Persist every owned Region/peer, with a stable-membership observation window."""
+        started = time.monotonic()
+        regions = self.region_inventory()
+        if any(not self.compatible(region) for region in regions):
+            self.save("artifacts/incomplete-region-layout.json", {"at": utc(), "regions": regions})
+            raise RuntimeError("all Regions must converge to the requested replica groups before census")
+        relative = Path("artifacts") / ("census-" + str(time.time_ns()) + ".jsonl")
+        path = self.directory / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        counts = {store_id: 0 for store_id in self.state["stores"]}
+        watermarks = {}
+        batch = []
+        with path.open("x") as output:
+            path.chmod(0o600)
+            def consume():
+                for value in self.peer_batch(batch):
+                    state = value["state"]
+                    counts[str(state["store_id"])] += 1
+                    watermarks.setdefault(state["region_id"], []).append({key: state.get(key) for key in
+                        ("store_id", "peer_id", "commit_index", "data_persisted_log_index", "term", "is_witness", "control_applied_index")})
+                    output.write(json.dumps({"at": utc(), **value}) + "\n")
+            for region in regions:
+                for peer in region["peers"]:
+                    batch.append((region["id"], peer))
+                    if len(batch) == 64:
+                        consume(); batch = []
+            if batch:
+                consume()
+        after = self.region_inventory()
+        if self.membership(after) != self.membership(regions):
+            raise RuntimeError("Region membership changed during census; reject mixed topology samples")
+        if sum(counts.values()) != 3 * len(regions):
+            raise RuntimeError("census did not account for every local peer")
+        result = {"at": utc(), "region_count": len(regions), "peer_counts": counts,
+                  "observation_seconds": time.monotonic() - started, "peer_samples": str(relative),
+                  "regions": regions, "watermarks": watermarks,
+                  "membership_sha256": hashlib.sha256(json.dumps(self.membership(regions), sort_keys=True).encode()).hexdigest()}
+        self.save("census.json", result)
+        self.record("all-region-census", region_count=len(regions), peer_counts=counts,
+                    observation_seconds=result["observation_seconds"], peer_samples=str(relative))
+        return result
+
+    def fault_preflight(self):
+        fault_mode(self.identity)
+        profile = shape(self.identity.get("shape", "legacy"))
+        if profile["group_size"] is None:
+            return None
+        limit = self.identity.get("full_region_limit")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise RuntimeError("low-density faults require an independently calibrated full-region-limit")
+        census = self.census()
+        if census["region_count"] > (profile["group_size"] - 1) * limit:
+            raise RuntimeError("Region count exceeds the calibrated N-1 Full group capacity")
+        if any(count > limit for store_id, count in census["peer_counts"].items()
+               if self.state["stores"][store_id]["capability"] == "full-v1"):
+            raise RuntimeError("a Full Store already exceeds its calibrated Region capacity")
+        return census
+
+    def capture_storage(self, label):
+        """Save both mounted filesystems, all data files and raw per-device counters."""
+        if not re.fullmatch(r"[a-z0-9-]+", label):
+            raise ValueError("unsafe storage observation label")
+        relative = Path("artifacts") / "storage" / (label + "-" + str(time.time_ns()))
+        directory = self.directory / relative
+        directory.mkdir(parents=True)
+        script = """set -eu
+for path in /var/lib/tikv /var/lib/raft; do
+  printf 'MOUNT %s\n' "$path"
+  df -Pk "$path"
+  stat -c 'DEVICE %d %n' "$path"
+  stat -f -c 'STATFS block_size=%S blocks=%b free=%f available=%a fsid=%i path=%n' "$path"
+done
+du -sk /var/lib/tikv
+printf 'DATA_FILES device bytes blocks512 path\n'
+find /var/lib/tikv -xdev -type f -exec stat -c 'FILE %d %s %b %n' {} +
+for path in /proc/diskstats /sys/fs/cgroup/io.stat /sys/fs/cgroup/cpu.stat /sys/fs/cgroup/memory.current; do
+  printf 'COUNTER %s\n' "$path"
+  if test -r "$path"; then cat "$path"; else echo unavailable; fi
+done"""
+        totals = {}
+        for store_id, store in self.state["stores"].items():
+            text = self.kubectl(["exec", store["pod"], "-c", "tikv", "--", "sh", "-ec", script])
+            path = directory / (store_id + ".txt")
+            path.write_text(self.redact_text(text)); path.chmod(0o600)
+            total = {"data_file_bytes": 0, "data_allocated_bytes": 0, "tikv_log_bytes": 0, "files": 0,
+                     "mounts": {}, "quota_enforcement": "unverified"}
+            for line in text.splitlines():
+                if line.startswith("DEVICE "):
+                    _, device, mount = line.split(" ", 2)
+                    total["mounts"].setdefault(mount, {})["device_id"] = int(device)
+                elif line.startswith("STATFS "):
+                    fields = dict(field.split("=", 1) for field in line.split()[1:])
+                    mount = total["mounts"].setdefault(fields["path"], {})
+                    block = int(fields["block_size"])
+                    mount.update(capacity_bytes=block * int(fields["blocks"]),
+                                 available_bytes=block * int(fields["available"]), fsid=fields["fsid"])
+                elif re.fullmatch(r"[0-9]+\s+/var/lib/tikv", line):
+                    total["du_bytes"] = int(line.split()[0]) * 1024
+                elif line.startswith("FILE "):
+                    fields = line.split(" ", 4)
+                    if len(fields) != 5:
+                        raise RuntimeError("incomplete data-file inventory")
+                    size, blocks = int(fields[2]), int(fields[3])
+                    total["data_file_bytes"] += size
+                    total["data_allocated_bytes"] += blocks * 512
+                    total["files"] += 1
+                    if fields[4].startswith("/var/lib/tikv/log/tikv.log"):
+                        total["tikv_log_bytes"] += size
+            config = self.http("http://" + store["status_address"].removeprefix("http://") + "/config")
+            total["effective_log_file"] = {key: config.get("log", {}).get("file", {}).get(key)
+                                           for key in ("filename", "max-size", "max-backups", "max-days")}
+            totals[store_id] = total
+        self.save(str(relative / "identity.json"), {"at": utc(), "label": label, "stores": self.state["stores"],
+                  "file_totals": totals,
+                  "scope": "snapshots, not continuous peak guarantees; /proc/diskstats may include other tenants"})
+        return {"path": str(relative), "stores": totals}
+
+    def capture_volumes(self):
+        """Keep owned PVC/PV/StorageClass evidence without inferring an enforced quota."""
+        claims = json.loads(self.kubectl(["get", "pvc", "-o", "json"]))["items"]
+        pods = json.loads(self.kubectl(["get", "pods", "-o", "json"]))["items"]
+        evidence = {"at": utc(), "pvcs": [], "pvs": {}, "storage_classes": {}, "store_mounts": {},
+                    "capacity_enforcement": "unverified: requests/status alone are not filesystem quota proof"}
+        for claim in claims:
+            spec = claim["spec"]
+            evidence["pvcs"].append({"name": claim["metadata"]["name"], "storage_class": spec.get("storageClassName"),
+                "volume": spec.get("volumeName"), "requested": spec.get("resources", {}).get("requests", {}).get("storage"),
+                "reported": claim.get("status", {}).get("capacity", {}).get("storage")})
+            for kind, name, field in (("pv", spec.get("volumeName"), "pvs"),
+                                      ("storageclass", spec.get("storageClassName"), "storage_classes")):
+                if not name or name in evidence[field]:
+                    continue
+                try:
+                    value = json.loads(self.kubectl(["get", kind, name, "-o", "json"]))
+                    if kind == "pv":
+                        pv = value["spec"]
+                        csi = pv.get("csi", {})
+                        evidence[field][name] = {"capacity": pv.get("capacity"), "local": pv.get("local"),
+                            "hostPath": pv.get("hostPath"), "csi": {key: csi.get(key) for key in ("driver", "volumeHandle", "fsType")}}
+                    else:
+                        evidence[field][name] = {"provisioner": value.get("provisioner"),
+                            "parameters": {key: value.get("parameters", {}).get(key) for key in
+                                           ("type", "fstype", "iops", "throughput")}, "mountOptions": value.get("mountOptions")}
+                except RuntimeError as error:
+                    evidence[field][name] = {"read_error": str(error), "quota_verified": False}
+        for store_id, store in self.state["stores"].items():
+            pod = next((pod for pod in pods if pod["metadata"]["name"] == store["pod"]), None)
+            if pod is None:
+                evidence["store_mounts"][store_id] = {"read_error": "current pod not returned"}
+                continue
+            volumes = {volume["name"]: volume.get("persistentVolumeClaim", {}).get("claimName")
+                       for volume in pod["spec"].get("volumes", [])}
+            mounts = {mount["mountPath"]: volumes.get(mount["name"])
+                      for container in pod["spec"].get("containers", []) if container["name"] == "tikv"
+                      for mount in container.get("volumeMounts", [])}
+            evidence["store_mounts"][store_id] = {"pod": store["pod"], "pod_uid": pod["metadata"].get("uid"),
+                                                   "node": pod["spec"].get("nodeName"), "claims": mounts}
+        self.save("artifacts/volume-catalog.json", evidence)
+        return evidence
+
+    def observe(self, seconds, interval):
+        if seconds <= 0 or interval <= 0 or interval > seconds:
+            raise ValueError("positive observation duration >= interval required")
+        before = self.census()
+        started = time.monotonic()
+        samples = 0
+        peaks = {}
+        self.capture_volumes()
+        while True:
+            self.capture_metrics("steady")
+            sample = self.capture_storage("steady")
+            for store_id, values in sample["stores"].items():
+                peak = peaks.setdefault(store_id, {})
+                for key in ("data_file_bytes", "data_allocated_bytes", "tikv_log_bytes"):
+                    peak[key] = max(peak.get(key, 0), values[key])
+            samples += 1
+            remaining = seconds - (time.monotonic() - started)
+            if remaining <= 0:
+                break
+            time.sleep(min(interval, remaining))
+        after = self.census()
+        if before["membership_sha256"] != after["membership_sha256"]:
+            raise RuntimeError("Region layout changed within the steady-state observation window")
+        self.save("observation.json", {"at": utc(), "samples": samples,
+                  "seconds": time.monotonic() - started, "region_count": after["region_count"],
+                  "density_mode": self.identity.get("density_mode", "low"), "fault_injected": False,
+                  "sampled_file_peaks": peaks,
+                  "peak_scope": "sampled upper observations only; continuous peaks require external telemetry"})
+
+    def node_fault(self, store_id, *, pd_down, timeout, replace_full=False):
+        """Measure every affected Region's protocol readiness, never SQL RTO."""
+        if shape(self.identity.get("shape", "legacy"))["group_size"] is None:
+            raise RuntimeError("node-fault requires a grouped heterogeneous comparison profile")
+        if replace_full and pd_down:
+            raise ValueError("Full replacement requires live PD; PD-down measures protocol readiness only")
+        before = self.fault_preflight()
+        store = self.state["stores"].get(str(store_id))
+        if store is None or store["capability"] != "full-v1":
+            raise RuntimeError("node-fault requires an explicit run-owned Full Store ID")
+        if timeout <= 0 or timeout > 1800:
+            raise ValueError("fault timeout must be within 1..1800 seconds")
+        # This immutable canary is checked only after restoring PD. No fresh
+        # TSO/SQL request is issued during the PD-down protocol observation.
+        canary = -time.time_ns()
+        marker = "node-fault-" + str(-canary)
+        self.sql(f"INSERT INTO `{self.database}`.`probe` VALUES ({canary}, '{marker}')")
+        checksum = self.sql(f"SELECT HEX(v) value FROM `{self.database}`.`probe` WHERE id={canary}")
+        before = self.fault_preflight()
+        affected = {region["id"]: region for region in before["regions"]
+                    if any(peer["store_id"] == store_id for peer in region["peers"])}
+        if not affected:
+            raise RuntimeError("selected Full Store has no inventoried Region peers")
+        expected = {region_id: max(value["commit_index"] for value in before["watermarks"][region_id])
+                    for region_id in affected}
+        expected_data = {region_id: max(value["data_persisted_log_index"] for value in before["watermarks"][region_id]
+                                        if not value["is_witness"]) for region_id in affected}
+        self.phase_name = "all-region-node-fault"
+        self.capture_metrics("before-node-fault")
+        self.capture_storage("before-node-fault")
+        ready = {}
+        replacements = {}
+        witnessed = set()
+        samples = 0
+        started = time.monotonic()
+        failure = None
+        try:
+            self.isolate(store_id)
+            self.suspend(store["pod"], "tikv", "tikv-server")
+            if pd_down:
+                for pod in self.state["pd_pods"]:
+                    self.suspend(pod, "pd", "pd-server")
+                try:
+                    self.pd("/pd/api/v1/stores")
+                except (RuntimeError, subprocess.TimeoutExpired):
+                    self.record("pd-unavailable")
+                else:
+                    raise RuntimeError("PD outage was not effective")
+            while len(ready) != len(affected):
+                peers = [(region_id, peer) for region_id, region in affected.items() if region_id not in ready
+                         for peer in region["peers"] if peer["store_id"] != store_id]
+                for offset in range(0, len(peers), 64):
+                    try:
+                        batch = self.peer_batch(peers[offset:offset + 64])
+                    except RuntimeError as error:
+                        self.record("protocol-sample-unavailable", reason=str(error))
+                        continue
+                    samples += len(batch)
+                    for value in batch:
+                        state = value["state"]
+                        region_id = state["region_id"]
+                        if state["is_witness"] and state["raft_role"] == "Leader":
+                            witnessed.add(region_id)
+                        if (not state["is_witness"] and state["raft_role"] == "Leader"
+                                and state.get("initialized") and not state.get("applying_snapshot")
+                                and state["has_data_shard"] and state["applied_index"] is not None
+                                and state["applied_index"] >= expected[region_id]
+                                and state["persisted_index"] >= expected[region_id]
+                                and state["data_persisted_log_index"] >= expected_data[region_id]):
+                            ready.setdefault(region_id, {"store_id": state["store_id"], "term": state["term"],
+                                "observed_upper_bound_seconds": time.monotonic() - started})
+                self.save("node-fault-progress.json", {"at": utc(), "fault_store": store_id,
+                          "affected_region_ids": sorted(affected), "protocol_full_ready": ready,
+                          "not_yet_ready": sorted(set(affected) - set(ready)), "local_samples": samples})
+                if time.monotonic() - started >= timeout and len(ready) != len(affected):
+                    raise RuntimeError("not all affected Regions reached protocol Full readiness before timeout")
+                if len(ready) != len(affected):
+                    time.sleep(1)
+            while replace_full and len(replacements) != len(affected):
+                current = {region["id"]: region for region in self.region_inventory()}
+                if set(current) != {region["id"] for region in before["regions"]}:
+                    raise RuntimeError("Region set changed during the replacement measurement")
+                for region_id in set(affected) - set(replacements):
+                    region = current[region_id]
+                    if not self.compatible(region) or any(peer["store_id"] == store_id for peer in region["peers"]):
+                        continue
+                    states = self.peer_batch([(region_id, peer) for peer in region["peers"]])
+                    if all(value["state"]["is_witness"] or
+                           (value["state"]["has_data_shard"] and value["state"]["applied_index"] is not None
+                            and value["state"]["applied_index"] >= expected[region_id]
+                            and value["state"]["data_persisted_log_index"] >= expected_data[region_id]) for value in states):
+                        replacements[region_id] = {"observed_upper_bound_seconds": time.monotonic() - started,
+                                                   "peer_ids": [peer["id"] for peer in region["peers"]]}
+                self.save("replacement-progress.json", {"at": utc(), "replacement_full_ready": replacements,
+                          "not_replaced": sorted(set(affected) - set(replacements))})
+                if time.monotonic() - started >= timeout and len(replacements) != len(affected):
+                    raise RuntimeError("not all affected Regions replaced the failed Full before timeout")
+                if len(replacements) != len(affected):
+                    time.sleep(1)
+        except Exception as error:
+            failure = str(error)
+            raise
+        finally:
+            try:
+                self.save("node-fault.json", {"at": utc(), "pd_down": pd_down, "fault_store": store_id,
+                          "affected_region_ids": sorted(affected), "protocol_full_ready": ready,
+                          "not_recovered": sorted(set(affected) - set(ready)), "failure": failure,
+                          "witness_leader_observed_region_ids": sorted(witnessed),
+                          "automatic_transfer_proof": "requires structured per-Region logs; sampled roles alone are insufficient",
+                          "replacement_requested": replace_full, "replacement_full_ready": replacements,
+                          "not_replaced": sorted(set(affected) - set(replacements)) if replace_full else None,
+                          "read_write_rto": None, "read_write_rto_blocker": "no frozen no-TSO direct-KV probe",
+                          "observation_seconds": time.monotonic() - started, "local_samples": samples})
+            finally:
+                self.restore_faults()
+        actual = self.sql(f"SELECT HEX(v) value FROM `{self.database}`.`probe` WHERE id={canary}")
+        if actual != checksum:
+            raise RuntimeError("post-PD-restore SQL canary changed across the Full node fault")
+        self.record("post-restore-sql-canary", result=actual, protocol_region_count=len(affected), read_write_rto=None)
+        self.wait(lambda: all(self.compatible(region) for region in self.region_inventory()),
+                  "Region placement did not recover after restoring faults", timeout=180)
+        self.census()
+        self.capture_metrics("after-node-fault")
+        self.capture_storage("after-node-fault")
 
     def smoke(self):
         self.phase_name = "smoke"
@@ -539,7 +942,7 @@ class Experiment:
         self.sql(f"CREATE TABLE IF NOT EXISTS `{self.database}`.`probe` (id BIGINT PRIMARY KEY, v VARBINARY(32768))")
         self.sql(f"INSERT INTO `{self.database}`.`probe` VALUES (1, REPEAT('baseline',128)) ON DUPLICATE KEY UPDATE v=VALUES(v)")
         for region_id in self.table_regions():
-            self.wait(lambda: self.compatible(self.region(region_id)), "2F1W placement did not converge")
+            self.wait(lambda: self.compatible(self.region(region_id)), "rendered peer placement did not converge")
         result = self.sql(f"SELECT COUNT(*) AS n, SUM(CRC32(v)) AS checksum FROM `{self.database}`.`probe`")
         self.record("sql-checksum", result=result)
         self.save("checksum.json", result)
@@ -548,6 +951,7 @@ class Experiment:
                 self.local(peer["store_id"], region_id)
 
     def isolate(self, store_id):
+        fault_mode(self.identity)
         store = self.state["stores"][str(store_id)]
         name = "witness-e2e-" + self.identity["run_id"] + "-" + str(store_id)
         # Keep the local status port reachable; Raft and KV port 20160 is
@@ -572,6 +976,7 @@ class Experiment:
         self.record("unisolate", policy=name)
 
     def suspend(self, pod, container, binary):
+        fault_mode(self.identity)
         if pod not in self.state["pods"] or binary not in ("pd-server", "tikv-server"):
             raise RuntimeError("refusing to suspend a process outside this run")
         identity = self.container_identity(pod, container)
@@ -663,6 +1068,9 @@ echo resumed'''
         self.record("metrics-snapshot", label=label, path=str(relative))
 
     def recovery(self, *, snapshot, pd_down):
+        self.fault_preflight()
+        if self.identity.get("shape", "legacy") != "legacy":
+            raise RuntimeError("single-Region log/snapshot fixture is not a grouped-profile measurement; use node-fault")
         self.phase_name = "snapshot-recovery" if snapshot else "log-recovery"
         write_marker = str(time.time_ns())
         region_ids = self.table_regions()
@@ -803,7 +1211,28 @@ echo resumed'''
         raise RuntimeError("cannot find recovered F in local diagnostic inventory")
 
     def restart_witness(self):
+        fault_mode(self.identity)
+        profile = shape(self.identity.get("shape", "legacy"))
+        if not profile["witness"]:
+            raise RuntimeError("3F baseline has no W to restart")
         self.phase_name = "witness-restart"
+        if profile["group_size"]:
+            before = self.fault_preflight()
+            stores = [int(key) for key, value in self.state["stores"].items() if value["capability"] == "log-only-v1"]
+            for store_id in stores:
+                pod = self.state["stores"][str(store_id)]["pod"]
+                self.kubectl(["delete", "pod", pod, "--wait=true"])
+                self.kubectl(["wait", "pod/" + pod, "--for=condition=Ready", "--timeout=180s"], timeout=190)
+            after = self.census()
+            for region_id, values in before["watermarks"].items():
+                previous = next(value for value in values if value["is_witness"])
+                current = next((value for value in after["watermarks"].get(region_id, []) if value["is_witness"]), None)
+                if (not current or current["store_id"] != previous["store_id"]
+                        or current["control_applied_index"] < previous["control_applied_index"]):
+                    raise RuntimeError("W restart lost an inventoried Region's durable control watermark")
+            self.record("all-region-witness-restart", region_count=len(before["regions"]), store_ids=stores,
+                        replacement_tested=False)
+            return
         for region_id in self.table_regions():
             witness = next(p for p in self.region(region_id)["peers"] if p.get("is_witness"))
             store_id = witness["store_id"]
@@ -895,6 +1324,8 @@ echo resumed'''
 
     def collect(self):
         self.verify_owner()
+        self.capture_storage("collect")
+        self.capture_volumes()
         for name in ("pods", "events", "persistentvolumeclaims"):
             self.save("artifacts/" + name + ".json", self.redacted(json.loads(self.kubectl(["get", name, "-o", "json"]))))
         for pod, metadata in self.state.get("pods", {}).items():
@@ -941,10 +1372,15 @@ echo resumed'''
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("create", "adopt", "discover", "placement", "smoke", "recover-log", "recover-snapshot", "restart", "split-merge", "gc", "collect", "cleanup"))
+    parser.add_argument("command", choices=("create", "adopt", "discover", "placement", "smoke", "recover-log", "recover-snapshot", "restart", "split-merge", "gc", "census", "observe", "node-fault", "collect", "cleanup"))
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--published-pr")
     parser.add_argument("--pd-down", action="store_true")
+    parser.add_argument("--seconds", type=int, default=60)
+    parser.add_argument("--interval", type=int, default=15)
+    parser.add_argument("--fault-store", type=int)
+    parser.add_argument("--fault-timeout", type=int, default=180)
+    parser.add_argument("--replace-full", action="store_true", help="with live PD, keep the Full fault until every affected Region proves an on-group replacement")
     args = parser.parse_args()
     experiment = Experiment(args.directory)
     if args.command == "create":
@@ -953,11 +1389,19 @@ def main():
     if args.command == "adopt":
         experiment.adopt()
         return
+    if args.command == "node-fault":
+        experiment.verify_owner()
+        experiment.node_fault(args.fault_store, pd_down=args.pd_down, timeout=args.fault_timeout, replace_full=args.replace_full)
+        return
+    if args.command == "observe":
+        experiment.verify_owner()
+        experiment.observe(args.seconds, args.interval)
+        return
     if args.command != "cleanup":
         experiment.verify_owner()
     actions = {"discover": experiment.discover, "placement": experiment.placement, "smoke": experiment.smoke,
                "restart": experiment.restart_witness, "split-merge": experiment.split_merge,
-               "gc": experiment.gc, "collect": experiment.collect, "cleanup": experiment.cleanup}
+               "gc": experiment.gc, "census": experiment.census, "collect": experiment.collect, "cleanup": experiment.cleanup}
     if args.command.startswith("recover-"):
         experiment.recovery(snapshot=args.command == "recover-snapshot", pd_down=args.pd_down)
     else:

@@ -16,6 +16,12 @@ performance SLO acceptance test. Full replicas use separate fast-disk data PVCs
 and local-path Raft PVCs. Log Stores do not consume fast disks. Do not increase
 resources automatically when the shared pool is busy.
 
+The optional grouped shapes `2:2:1` / `2:2:2` and `3:3:1` / `3:3:3` have
+separate dynamic resource budgets. See [the heterogeneous measurement plan](HETEROGENEOUS_PLAN.md)
+for high-density steady-state-only versus low-density N−1 fault modes, all-Region
+census, the 5GiB W data request and independently sized Raft disk. A PVC request
+is not measured mount capacity, an enforced quota, an instance SKU or cost savings.
+
 ## Verified infrastructure entry points
 
 - RMS alias: `ksyun-ii`; RMS API: `http://10.2.12.58:30007/api/v1`.

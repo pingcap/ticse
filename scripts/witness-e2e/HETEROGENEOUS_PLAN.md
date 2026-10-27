@@ -1,0 +1,93 @@
+# 异构密度、低密故障与成本对照计划
+
+状态：计划与离线 harness，尚无远端测量结果。优先 2:2:1 对 2:2:2；资源许可后再做 3:3:1 对 3:3:3。所有结果、实际 SKU、价格及容量限额均待实测，不能以请求值填充。
+
+## 公平拓扑
+
+| shape | 每 Region | TiKV Store | 每 Full 的平均 peer 数 | 单 W peer 数 |
+| --- | --- | --- | --- | --- |
+| 2:2:2 | 3F，A/B/C 各一份 | 6 Full | R/2 | 无 |
+| 2:2:1 | 2F1W，A/B/W 各一份 | 4 Full + 1 W | R/2 | R，单 Full 的 2 倍 |
+| 3:3:3 | 3F，A/B/C 各一份 | 9 Full | R/3 | 无 |
+| 3:3:1 | 2F1W，A/B/W 各一份 | 6 Full + 1 W | R/3 | R，单 Full 的 3 倍 |
+
+`R` 包括独立 PD 集群的全部 Region，系统/引导 Region 也计入 W 压力。数据集中的应用 Region 单独记录。不同 run 的 Region ID 可以不同，但逻辑表、key range、数据/校验和与负载必须匹配。报告各 Store 的 min/mean/max 分布，不能只以 R/n 掩盖不均衡。
+
+三个 `TIDB_CLUSTER` 分别持有静态 `witness-e2e-group=A/B/C|W` 标签，后两个用 `cluster.name=tc` 共享第一个的 PD；每组一条 count=1 的 PD capability + group 规则。所有 TiKV Pod 使用同一 run 标签的 required host anti-affinity；discovery 必须验证全部 TiKV 实际位于不同 host。Pod 请求变小不等于底层 VM SKU 变小或独占硬件，必须另留 node/实例证据。
+
+RMS 的 raw spec 支持此异构布局、replicas、requests/limits、独立 storageVolumes 与 affinity；这证明模板可以表达，不证明已经调度成功。现有 `legacy` 3F2W 功能形状仍独立保留。
+
+## 请求规格与调度器口径
+
+下面是当前 renderer 的开发对照请求，不是测得的硬件容量、IOPS 或报价：
+
+| 角色 | CPU | RAM | 独立 main data PVC | 独立 Raft PVC | IOPS/底层 SKU |
+| --- | --- | --- | --- | --- | --- |
+| 每 Full | 1 core | 4GiB | 20GiB，fast-disks | 5GiB，local-path | 待 PV/设备/账单证明 |
+| 单 W | 500m | 2GiB | **5GiB，local-path，仍必须挂载** | **20GiB，fast-disks** | 独立选型；不能假定随 data 盘缩小 |
+
+W Raft 请求先大于 Full，是为了预留集中 peer 的日志空间；20GiB 仍只是候选值。最终应按保留日志峰值、raw WAL/async backlog、metadata image、compaction 临时文件、unlink/dirsync 延迟和物理 owner reserve 重新定容量及 IOPS。独立 PVC 不自动证明独立物理设备，必须核对 mount device ID/FSID；相同设备的费用与物理压力不能重复计算。
+
+比较形状的 Full/W 主日志均显式设置 `log.file.max-size=100`（配置单位 MB）、`max-backups=3`；active 文件与轮转文件都计入 main data 使用量。该保留策略不是整个 data 盘的硬容量预算。
+
+共享请求保持一致：PD 500m/1GiB、TiDB 1core/2GiB、worker 500m/2GiB、client 与 MinIO 各 250m/512MiB、SDK 预算 500m/500MiB。三个 monitor 均零副本且四个容器的 requests/limits 显式为零。TCMS 仍逐容器向上取整 CPU，并为每个 cluster 计 500m/1GiB synthetic monitor：
+
+| shape | 实际 Pod CPU 上界含 SDK | TCMS CPU 估计 | TCMS RAM 估计 | fast-disk 单位 |
+| --- | --- | --- | --- | --- |
+| 2:2:1 | 7.5 | 12 | 28148MiB | 5 |
+| 2:2:2 | 9 | 13 | 34292MiB | 6 |
+| 3:3:1 | 9.5 | 14 | 36340MiB | 7 |
+| 3:3:3 | 12 | 16 | 46580MiB | 9 |
+
+以 manifest 重新计算 preflight，不能沿用 legacy 的 7 CPU / 11.5 CPU 常量，也不能通过降低 fractional CPU requests 绕过 TCMS 向上取整。公平对照顺序运行并彻底清理，不能同时占用两组资源。真正提交前还须 TCMS dryrun 与 fresh RMS/TPS/priority 预检；这些新形状目前未获执行。
+
+2026-10-27 09:40 UTC 的只读事实：RMS 总 CPU540、非 testbed27.121、10 个 testbed507.10，TPS free CPU **5.779**、memory1552611369216B、fastDisk10。priority100 的 execution8189855 / setup7536578 仍 PENDING。其 ResourcePoolScheduler 同时报 free5.78CPU。因 CPU 和优先级都不足，没有申请新 execution。TCMS pool metadata 不持久化 fastDisk，不能把其零字段当 RMS 的实际零盘；vcore 汇总也不能替代 occupation 扣减。
+
+现有 RMS 聚合接口及 TCMS pool metadata 未提供可核实的 KEC 小实例 SKU、真实地域/账单、StorageClass IOPS 或卷强制配额。没有借用别的 namespace/kubeconfig/credentials 查询。不得把 `local-path` 的 5GiB request、PVC status.capacity 或较小 Pod request 当成实际 5GiB 限额、独立 EBS SKU 或降本证据。
+
+## 两种密度阶段
+
+**高密：仅稳态与极限，不注入故障。** 用 `--density-mode high`，逐级增加 R，观察 Full 的 RSS/CPU/IO/心跳与前台 P99 是否达到预先定义 SLO。当前没有已证明的 Store max-Region 硬 cap；`K` 是本次相同 source/spec/workload 下的可持续每 Full peer 数，不是 split 请求 key 数或一个 owner 的数量。先固定总数据 D 与全局负载、只改变逻辑 Region 分区数以隔离 metadata 密度；若另做固定每 Region 数据/负载的联合扩展，必须独立标明两个轴都在增加。每级 warmup/观察时长一致，记录 sampled peak 的采样间隔和漏峰风险。失败级也保留原始证据，不再自动增资源。
+
+**低密：满足 N−1 后才故障。** 组内补 Full 要求 `R <= (n-1)*K`，即故障前每 Full 平均至多 `(n-1)*K/n`：n=2 为 50%K，n=3 为 2/3K；实际每 Full 也不能超 K。用 `--full-region-limit K` 记录已独立校准的上限及其原始 SLO 证据，不能填猜测值。低密配置 `max-store-down-time=1s`，高密为 1h；两臂同阶段保持相同调度参数。
+
+单 W 没有其他 Log Store 可供异节点补 W，只做原节点/原卷重启与全 Region 控制水位检查。增加备用 W 才能测替换，备用规格和时间费用必须另计。高密模式在故障入口及进程/网络原语处拒绝 suspend/isolate/restart。
+
+## 操作与证据
+
+先冻结两臂相同的全部 source SHA 和 image digest、workload 镜像/seed、SQL schema、key range、数据校验和、Region 划分和 SLO。当前 PD9640 镜像已单独验证，但 TiKV 的最终物理 admission 实现仍须以最终已测试 SHA 重新冻结；功能样本不能当最终物理预算验收。
+
+```bash
+python3 scripts/witness-e2e/render.py ... --shape 2:2:1 --density-mode high --output "$NEW_PRIVATE_RUN"
+python3 scripts/witness-e2e/run.py census --directory "$OWNED_RUN"
+python3 scripts/witness-e2e/run.py observe --directory "$OWNED_RUN" --seconds 300 --interval 15
+# 仅低密；K 的校准证据必须先具备并在 render 时记录 --full-region-limit K。
+python3 scripts/witness-e2e/run.py node-fault --directory "$OWNED_RUN" --fault-store "$OWNED_FULL_ID" --replace-full
+python3 scripts/witness-e2e/run.py node-fault --directory "$OWNED_RUN" --fault-store "$OWNED_FULL_ID" --pd-down
+python3 scripts/witness-e2e/run.py restart --directory "$OWNED_RUN"
+```
+
+这些是待授权且通过 fresh preflight 后的操作示意，不是本轮已执行命令。每个 run 新建私有目录、独立凭据与 bucket/prefix；不复用已取消的 execution。沿用 README 的单 owner、原始 deadline、唯一取消、finally restore 与精确清理流程。
+
+- `census` 验证 PD count、完整唯一 Region ID、每个 peer 的 capability/group/本地 peer ID、W 无 data shard，并在前后核对全部 membership/epoch。64 个 peer 一批、client 最多 4 并发，逐 peer JSONL 保存；零 peer Store 也保留。期间 membership 变化则拒绝混合样本。它是有起止时间的观测窗口，不伪装成全局原子快照。
+- `observe` 不产生故障；保存每 Store 原始 metrics、data/Raft 的 df/statfs/device ID、data 盘全部普通文件的逻辑/已分配字节、du、TiKV 主日志与备份字节、有效日志配置、cgroup IO/CPU/memory 与 diskstats。保存采样峰值，连续峰值需额外 telemetry；host diskstats 包含其他进程时不能归为本 Pod。比较完成时核对 Region membership 不变。
+- PVC request、PVC/PV reported capacity、实际 mount capacity/available、设备/FSID、StorageClass/provisioner、云卷 handle、配额证据与计费 SKU 分列。读取被 RBAC 拒绝时记 unknown；未经配额证明不声称 local-path 真的限制 5GiB。验证限额若需填盘测试，另立受控方案，不能在共享节点随意执行。
+- `node-fault` 先全量 census 和 N−1 校验，冻结所有受影响 Region 及 commit/data-persisted 水位，保留精确 PID/container/start identity 的故障恢复。报告逐 Region 协议 Full 就绪的观测时间上界、未恢复列表、W Leader 被采样的 Region。`--replace-full` 仅允许 PD 在线，保持故障直到每个受影响 Region 的组内新 Full peer 被证明可用。异常或结果落盘失败也先恢复 owned 故障。
+- PD 不可用时仅按缓存的 Region/peer 身份直接读本地诊断，**read_write_rto 为 null**；恢复 PD 后 SQL canary 独立列。现 client 仅有 PyMySQL/boto3，尚无冻结的无新 TSO direct-KV probe；完整逐 Region 读写 RTO 在该工具上线前不能验收。自动 transfer 的严格结论还需逐 Region 结构化日志；角色采样不能单独证明 transfer 意图。单 Region legacy log/snapshot fixture 不替代多 Region 结果。
+
+## 指标与账本
+
+每 Store 采 CPU 核秒/峰值/限流、RSS/峰值、peer 数、Ready/心跳延迟、网络收发与重传、日志 retained bytes/files/GC lag、data/Raft 分设备 IOPS/带宽/延迟/队列及空闲。W 还看 `rfstore_witness_peer_count`、`rfstore_witness_log_only_applied_entries_total`、`rfstore_witness_retained_log_bytes`、pressure rejection/flush counters 与 snapshot operations；Root 实现中的物理 P/W/sample-age/generation/owner/limits/usage 指标按最终激活版本采集，不把尚未激活的提示当硬 reserve。
+
+低密另留 GC/control burst、单 owner 多 Region 排队、W 2x/3x peer density、Full replacement backlog、自动 transfer 阶段及恢复长尾。RTO 分协议/数据可读写/补副本三种，报告全受影响集合的 P50/P95/P99/max、未恢复数量和观察误差；不填无测量支持的数值。
+
+成本按同地域、同周期、同计费模式/折扣核算：计算/内存（若 SKU 捆绑则不伪造拆分价格）、节点固定开销、data 盘容量/IOPS、Raft 盘容量/IOPS、S3 容量和请求、网络及快照/恢复增量、共享 PD/TiDB/worker/client 成本。实例内含本地盘不得再重复加价。MinIO 功能计数不是真实 KS3 账单。优先真实 benchbot/账单 SKU 与成交价；[KEC 公开价](https://docs.ksyun.com/documents/37393)、[EBS 公开价](https://docs.ksyun.com/documents/37451) 仅可作注明日期/地域/型号的参考，不替代当前缺失的实际价格。
+
+总节省 `(C_3F-C_2F1W)/C_3F`；只看同价 Full 的 TiKV 节点部分为 `(n*C_F-C_W)/(3*n*C_F)`。它们是核算式，不是测得节省。没有真实规格、账单及 SLO 对齐的观测，最终成本百分比保持未测。
+
+## 模板依据
+
+- [RMS TiDBCluster model](https://github.com/pingcap/test-infra/blob/main/common/model/resource/tidbcluster.go)：heterogeneous `cluster.name`、replicas/maxReplicas、显式资源请求。
+- [RMS TiDBCluster builder](https://github.com/pingcap/test-infra/blob/main/sdk/resource/impl/k8s/tidbcluster.go)：raw spec、独立卷、移除未声明 PD/TiDB；实际部署仍须验证 operator/affinity/volume 结果。
+- [TCMS simulator](https://github.com/pingcap/test-infra/blob/main/services/simulator/resource/testbed.go)：每容器 CPU ceil、synthetic monitor/SDK 与 fast-disk 单位；不提供实际 IOPS/KSyun SKU。
+- [RMS statistics](https://github.com/pingcap/test-infra/blob/main/services/rms/service/resource/statistics.go) 与 [TPS priority](https://github.com/pingcap/test-infra/blob/main/services/tps/pkg/schedulers/priority.go)：live occupation 扣减、同池高优先级阻塞。

@@ -11,6 +11,8 @@ import os
 from pathlib import Path
 import re
 
+from witness_profile import SHAPES, resources, shape
+
 
 POOL = "ksyun-benchbot"
 POOL_ID = 240005
@@ -64,6 +66,10 @@ def render(args) -> tuple[dict, dict]:
     for name in ("tikv_sha", "pd_sha"):
         if not re.fullmatch(r"[0-9a-f]{40}", getattr(args, name)):
             raise ValueError(f"{name} must be a full source commit SHA")
+    profile = shape(getattr(args, "shape", "legacy"))
+    density_mode = getattr(args, "density_mode", "low")
+    if density_mode not in ("low", "high"):
+        raise ValueError("density-mode must be low or high")
     tikv_repo, tikv_tag = image(args.tikv_image)
     pd_repo, pd_tag = image(args.pd_image)
     tidb_repo, tidb_tag = image(args.tidb_image)
@@ -104,6 +110,7 @@ def render(args) -> tuple[dict, dict]:
     log = copy.deepcopy(common)
     log["raftstore"]["store-capability"] = "log-only"
     log["server"] = {"labels": {"store-class": "log"}}
+    log["log"]["file"].update({"max-size": 100, "max-backups": 3})
     # Full replicas have independent data and Raft-log PVCs. Log Stores need
     # only the small local-path volume; capability rejects materializing data.
     log_volume = [{"name": "raft", "storageClassName": "local-path",
@@ -123,8 +130,8 @@ def render(args) -> tuple[dict, dict]:
         "topologyKey": "kubernetes.io/hostname"}]}}
     log_component = component(tikv_repo, tikv_tag, 2, "500m", "2Gi", config=log,
                               storageClassName="local-path", storageVolumes=log_volume)
-    log_component["requests"]["storage"] = "1Gi"
-    log_component["limits"]["storage"] = "1Gi"
+    log_component["requests"]["storage"] = "5Gi"
+    log_component["limits"]["storage"] = "5Gi"
     # SIGSTOP is used for bounded outage injection; liveness must not replace
     # the process before the test can observe and then resume it.
     for value in (full_component, log_component):
@@ -143,6 +150,37 @@ def render(args) -> tuple[dict, dict]:
         {"name": "logs", "type": "TIDB_CLUSTER", "spec": {
             "cluster": {"name": "tc"}, "version": tikv_tag,
             "enableDynamicConfiguration": True, "monitor": copy.deepcopy(monitor), "tikv": log_component}}]
+    if profile["name"] != "legacy":
+        # Each replica group has its own static PD label and shares only tc's PD.
+        # All TiKV Pods, including W, must be on distinct physical hosts.
+        group_size = profile["group_size"]
+        items = items[:1]
+        items[0]["spec"]["pd"]["config"]["schedule"]["max-store-down-time"] = "1s" if density_mode == "low" else "1h"
+        items[0]["spec"]["tikv"]["replicas"] = group_size
+        items[0]["spec"]["tikv"]["maxReplicas"] = group_size
+        for group, name, witness in (("A", "tc", False), ("B", "full-b", False),
+                                     ("W" if profile["witness"] else "C",
+                                      "logs" if profile["witness"] else "full-c", bool(profile["witness"]))):
+            value = copy.deepcopy(log_component if witness else full_component)
+            value["replicas"] = value["maxReplicas"] = 1 if witness else group_size
+            value["config"]["server"]["labels"]["witness-e2e-group"] = group
+            value["config"]["log"]["file"].update({"max-size": 100, "max-backups": 3})
+            value["podLabels"] = {"witness-e2e-run": args.run_id}
+            value["affinity"] = {"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
+                "labelSelector": {"matchLabels": {"witness-e2e-run": args.run_id}},
+                "topologyKey": "kubernetes.io/hostname"}]}}
+            if witness:
+                # W retains an independent small main data PVC. Its Raft PVC
+                # is separately sized; concentrating n times as many peers is
+                # not evidence that its log disk can also be made smaller.
+                value["storageVolumes"] = [{**log_volume[0], "storageSize": "20Gi",
+                                            "storageClassName": "fast-disks"}]
+            if group == "A":
+                items[0]["spec"]["tikv"] = value
+            else:
+                items.append({"name": name, "type": "TIDB_CLUSTER", "spec": {
+                    "cluster": {"name": "tc"}, "version": tikv_tag,
+                    "enableDynamicConfiguration": True, "monitor": copy.deepcopy(monitor), "tikv": value}})
     worker_env = {"DFS_BACKEND": "s3", "DFS_PREFIX": args.run_id,
                   "DFS_S3_BUCKET": bucket, "DFS_S3_ENDPOINT": "http://minio:9000",
                   "DFS_S3_KEY_ID": credentials["WITNESS_S3_KEY_ID"],
@@ -163,12 +201,17 @@ def render(args) -> tuple[dict, dict]:
     manifest = {"generateName": "witness-e2e-" + args.run_id + "-", "resourcePool": POOL,
                 "creationWaitTimeout": "30m", "creationRetryCnt": 0, "teardownWaitTimeout": "30m",
                 "reclaimPolicy": {"lease": "4h", "locked": False}, "items": items}
-    identity = {"schema_version": 1, "run_id": args.run_id, "pool": POOL, "pool_id": POOL_ID,
+    full_region_limit = getattr(args, "full_region_limit", None)
+    if full_region_limit is not None and full_region_limit <= 0:
+        raise ValueError("full-region-limit must be a positive calibrated count")
+    reservation = resources(manifest)
+    identity = {"schema_version": 1, "shape": profile["name"], "density_mode": density_mode, "full_region_limit": full_region_limit,
+                "resource_envelope": reservation, "cluster_names": reservation["clusters"], "run_id": args.run_id, "pool": POOL, "pool_id": POOL_ID,
                 "rms": RMS, "tikv_sha": args.tikv_sha, "pd_sha": args.pd_sha,
                 "images": {k: getattr(args, k + "_image") for k in
                            ("tikv", "pd", "tidb", "worker", "client", "minio")},
                 "dfs_bucket": bucket, "dfs_prefix": args.run_id,
-                "requests_cpu": 6.5, "sdk_cpu_budget": 0.5,
+                "requests_cpu": reservation["actual"]["cpu"] - 0.5, "sdk_cpu_budget": 0.5,
                 "state_url": args.state_url, "tikv_log_path": "/var/lib/tikv/log/tikv.log",
                 "monitor_images": monitor_images, "monitor_replicas": 0, "phase": "rendered"}
     return manifest, identity
@@ -177,6 +220,9 @@ def render(args) -> tuple[dict, dict]:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-id", required=True)
+    parser.add_argument("--shape", choices=SHAPES, default="legacy")
+    parser.add_argument("--density-mode", choices=("low", "high"), default="low")
+    parser.add_argument("--full-region-limit", type=int, help="measured sustainable per-Full peer count for this exact specification; required before low-density faults")
     parser.add_argument("--tikv-sha", required=True)
     parser.add_argument("--pd-sha", required=True)
     for component in ("tikv", "pd", "tidb", "worker", "client", "minio"):
@@ -192,7 +238,7 @@ def main():
         path.write_text(json.dumps(value, indent=2) + "\n")
         path.chmod(0o600)
     print(json.dumps({"run_id": args.run_id, "manifest": str(args.output / "testbed.json"),
-                      "requests_cpu": 6.5, "phase": "rendered"}))
+                      "requests_cpu": identity["requests_cpu"], "shape": identity["shape"], "density_mode": identity["density_mode"], "phase": "rendered"}))
 
 
 if __name__ == "__main__":
