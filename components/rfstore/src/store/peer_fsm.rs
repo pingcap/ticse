@@ -4361,7 +4361,9 @@ impl<'a> PeerMsgHandler<'a> {
         }
         // Full apply requires a nonzero restore incarnation. Reject malformed
         // control work before it can commit and diverge from LogOnly replay.
-        if cs.get_restore_version() == 0 {
+        // A referenced schema file may carry the incarnation itself.
+        let schema = cs.get_restore_shard().get_schema_meta();
+        if schema.get_restore_version() == 0 && schema.get_file_id() == 0 {
             callback.invoke_with_response(message_error("invalid restore version"));
             return;
         }

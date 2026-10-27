@@ -235,7 +235,7 @@ fn test_log_store_restore_shard_advances_control_without_materializing_data() {
     let mut restore = baseline;
     let snapshot = restore.take_snapshot();
     restore.set_restore_shard(snapshot);
-    restore.set_restore_version(1);
+    restore.mut_restore_shard().mut_schema_meta().set_restore_version(1);
     let (sender, receiver) = std::sync::mpsc::channel();
     let callback = Callback::write(Box::new(move |response| {
         sender.send(response.response).unwrap();

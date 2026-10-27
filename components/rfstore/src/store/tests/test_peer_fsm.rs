@@ -3589,7 +3589,6 @@ fn test_on_restore_shard(
     }
 
     let mut cs = kvenginepb::ChangeSet::default();
-    cs.set_restore_version(1);
     cs.shard_ver = fsm.peer.region().get_region_epoch().version;
     if epoch_mismatch {
         cs.shard_ver += 1;
@@ -3613,6 +3612,7 @@ fn test_on_restore_shard(
 
     if !invalid_command {
         let rs = cs.mut_restore_shard();
+        rs.mut_schema_meta().set_restore_version(1);
         if invalid_snap_range {
             // Set wrong outer start/end keys.
             rs.set_outer_start(b"bad_start".to_vec());
@@ -4779,16 +4779,26 @@ fn test_restore_rejects_zero_incarnation_before_committing_control() {
     let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig::default());
     fsm.peer.raft_group.raft.r.state = Leader;
     let mut change = kvengine::new_change_set(
-        fsm.peer.region_id, fsm.peer.region().get_region_epoch().get_version(),
+        fsm.peer.region_id,
+        fsm.peer.region().get_region_epoch().get_version(),
     );
-    change.mut_restore_shard().set_outer_start(raw_start_key(fsm.peer.region()));
-    change.mut_restore_shard().set_outer_end(raw_end_key(fsm.peer.region()));
+    change
+        .mut_restore_shard()
+        .set_outer_start(raw_start_key(fsm.peer.region()));
+    change
+        .mut_restore_shard()
+        .set_outer_end(raw_end_key(fsm.peer.region()));
     let proposals = ctx.raft_metrics.propose.all.get();
     let last_index = fsm.peer.get_store().last_index();
     PeerMsgHandler::new(&mut fsm, &mut ctx).on_restore_shard(
-        change, None, callback_expect_err_msg("invalid restore version"),
+        change,
+        None,
+        callback_expect_err_msg("invalid restore version"),
     );
     assert_eq!(ctx.raft_metrics.propose.all.get(), proposals);
     assert_eq!(fsm.peer.get_store().last_index(), last_index);
     mark_shutdown();
 }
+
+#[path = "test_witness_pressure.rs"]
+mod witness_pressure_tests;
