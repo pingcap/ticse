@@ -2104,6 +2104,7 @@ mod tests {
         status.set_state(pdpb::RegionRecoveryState::RecoveringLeader);
         status.set_data_service_ready(false);
         status.set_size_source(pdpb::RegionSizeSource::SizeHistorical);
+        status.set_required_reader_protocol_version(2);
         status.set_target_peer_id(7);
         status.set_session_id(vec![4; 16]);
         set_region_heartbeat_stats(
