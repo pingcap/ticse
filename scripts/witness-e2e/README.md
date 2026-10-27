@@ -297,6 +297,11 @@ python3 scripts/witness-e2e/run.py steady --directory "$RUN_DIR" \
 python3 scripts/witness-e2e/compare.py \
   --witness "$WITNESS_RUN_DIR" --control "$CONTROL_RUN_DIR" \
   --output "$PRIVATE_REPORT_DIR/comparison.json"
+# Low-density runs only; run the live-PD case after steady-state measurement.
+python3 scripts/witness-e2e/run.py node-fault --directory "$RUN_DIR" \
+  --fault-store "$FULL_STORE_ID" --fault-timeout 180
+python3 scripts/witness-e2e/run.py node-fault --directory "$RUN_DIR" \
+  --fault-store "$FULL_STORE_ID" --fault-timeout 180 --pd-down
 python3 scripts/witness-e2e/run.py recover-log --directory "$RUN_DIR" --pd-down
 python3 scripts/witness-e2e/run.py recover-snapshot --directory "$RUN_DIR" --pd-down
 python3 scripts/witness-e2e/run.py restart --directory "$RUN_DIR"
@@ -344,6 +349,22 @@ must name its shape and provide positive total plus named/SKU line items whose
 `quantity * unit_price == amount` and whose amounts sum to the total. Only then
 does the report calculate absolute and percentage savings. Keep invoices and
 other private pricing inputs outside the repository and run directories.
+
+In a low-density, live-PD `node-fault` run, the controller intersects the
+failed Full Store's complete Region inventory with the frozen density-table
+Region IDs. It verifies the current `SHOW TABLE ... REGIONS` order against every
+integer split boundary and chooses one existing row per affected application
+Region. A background client proves baseline reads and writes, publishes a ready
+handshake, and then probes those rows with at most 16 connections. The controller
+signals it immediately before network/process fault injection and stops it only
+after every affected Region has an initialized Full leader past the frozen
+commit/data checkpoint. `sql-rto.json` requires a post-stop read and write for
+every target row and reports per-row failures, recovery upper bounds, and the
+maximum success gap. The bound deliberately includes injection time; a zero
+observed outage means no client operation failed and must be read together with
+the reported observation gap. Run this mutating probe after the steady workload.
+With `--pd-down`, no SQL probe runs because TiDB needs PD/TSO; `read_write_rto`
+stays null while local diagnostics still measure protocol recovery.
 
 The recovery sequence deliberately uses real network faults:
 
@@ -454,7 +475,8 @@ not dispatch a workflow.
 Recovery events record two monotonic durations: leader isolation to Full readiness,
 and follower-network restoration to Full readiness. The first includes the
 deliberate PD-outage setup; the second measures the actual repair/handoff window.
-Neither is SQL RTO while PD is stopped. Each recovery also saves pre/post raw
+Neither is SQL RTO while PD is stopped. The grouped live-PD node-fault case has
+the separately scoped targeted SQL RTO evidence described above. Each recovery also saves pre/post raw
 TiKV metrics under `artifacts/metrics/`, with Store/pod/source identities, so RSS,
 CPU counters, log retention and recovery counters can be inspected alongside the
 frozen Pod resource requests. These functional samples do not establish a

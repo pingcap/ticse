@@ -302,6 +302,22 @@ class GroupedProfileTests(unittest.TestCase):
                 exp.prepare_density(4,16,8)
             sql.assert_not_called()
 
+    def test_fault_probe_rows_bind_every_affected_region_to_a_real_split_range(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw))
+            exp.save('density.json',{'target_regions':2,'rows':16,
+                                     'table_region_ids':[100,101]})
+            ranges=[{'REGION_ID':'100','START_KEY':'t_42_r','END_KEY':'t_42_r_8'},
+                    {'REGION_ID':'101','START_KEY':'t_42_r_8','END_KEY':'t_43_'}]
+            with mock.patch.object(exp,'sql',return_value=ranges):
+                self.assertEqual(exp.fault_probe_rows({101}),{101:8})
+                self.assertEqual(exp.fault_probe_rows({100,101}),{100:0,101:8})
+            changed=copy.deepcopy(ranges);changed[1]['START_KEY']='t_42_r_9'
+            with mock.patch.object(exp,'sql',return_value=changed),self.assertRaisesRegex(RuntimeError,'split boundaries'):
+                exp.fault_probe_rows({101})
+            with mock.patch.object(exp,'sql',return_value=ranges),self.assertRaisesRegex(RuntimeError,'no density-table Region'):
+                exp.fault_probe_rows({999})
+
     def test_density_loader_requires_exact_summary_and_keeps_credentials_off_argv(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,_=self.grouped(Path(raw),'high')
@@ -327,6 +343,17 @@ class GroupedProfileTests(unittest.TestCase):
                'histogram':'logarithmic upper bounds with 1% bucket spacing'}
         value.update(overrides)
         return value
+
+    def rto_evidence(self):
+        return {'schema_version':1,'token':'a'*24,'rows':[0,8],'complete':True,
+                'elapsed_seconds':2.5,'origin':'controller trigger precedes fault',
+                'probe_interval_scope':'closed-loop per-row operations',
+                'summary':{
+                    'read':{'max_rto_upper_bound_seconds':1.5,'max_success_gap_seconds':.2,
+                            'rows_with_observed_outage':2},
+                    'write':{'max_rto_upper_bound_seconds':2.0,'max_success_gap_seconds':.3,
+                             'rows_with_observed_outage':2}},
+                'results':{}}
 
     def test_steady_workload_samples_resources_and_preserves_fixed_data(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -389,6 +416,33 @@ class GroupedProfileTests(unittest.TestCase):
                         mock.patch.object(exp,'remote',return_value=json.dumps(value)),self.assertRaises(RuntimeError):
                     exp.run_steady_workload(16,1,2,20)
 
+    def test_sql_rto_remote_result_is_target_bound_and_fail_closed(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw))
+            compile(run.SQL_RTO_PROBE_SCRIPT,'sql-rto-probe.py','exec')
+            token='a'*24
+            operation={'attempts':3,'successes':2,'failures':1,'first_failure_seconds':.2,
+                       'last_failure_seconds':.2,'recovered_seconds':1.5,'failure_open':False,
+                       'success_after_stop':True,'last_success_seconds':1.5,
+                       'max_success_gap_seconds':1.5,'error_types':{'OperationalError':1},
+                       'outage_observed':True,'rto_upper_bound_seconds':1.5}
+            result={'schema_version':1,'token':token,'rows':[0],'cancelled':False,'complete':True,
+                    'elapsed_seconds':2.0,'probe_interval_scope':'closed loop','origin':'before fault',
+                    'results':{'0':{'read':copy.deepcopy(operation),'write':copy.deepcopy(operation)}},
+                    'summary':{kind:{'max_rto_upper_bound_seconds':1.5,
+                                     'max_success_gap_seconds':1.5,
+                                     'rows_with_observed_outage':1} for kind in ('read','write')}}
+            with mock.patch.dict(os.environ,{'WITNESS_SQL_PASSWORD':'private-password'}), \
+                    mock.patch.object(exp,'remote',return_value=json.dumps(result)) as remote:
+                self.assertEqual(exp.run_sql_rto_probe([0],10,token)['complete'],True)
+            self.assertIs(remote.call_args.args[0],run.SQL_RTO_PROBE_SCRIPT)
+            self.assertEqual(remote.call_args.kwargs['timeout'],70)
+            bad=copy.deepcopy(result);bad['results']['0']['write']['rto_upper_bound_seconds']=2
+            for value in ({**result,'token':'b'*24}, {**result,'complete':False}, bad):
+                with self.subTest(value=value),mock.patch.dict(os.environ,{'WITNESS_SQL_PASSWORD':''}), \
+                        mock.patch.object(exp,'remote',return_value=json.dumps(value)),self.assertRaises(RuntimeError):
+                    exp.run_sql_rto_probe([0],10,token)
+
     def test_high_density_blocks_every_fault_path_before_side_effects(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,_=self.grouped(Path(raw),'high')
@@ -410,18 +464,22 @@ class GroupedProfileTests(unittest.TestCase):
                     else:
                         with self.assertRaises(RuntimeError):exp.fault_preflight()
 
-    def test_all_region_node_fault_restores_and_reports_protocol_not_sql_rto(self):
+    def test_all_region_node_fault_records_protocol_and_targeted_sql_rto(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,regions=self.grouped(Path(raw))
             before={'region_count':2,'regions':regions,'watermarks':{rid:[{'commit_index':100,'data_persisted_log_index':80,'is_witness':False}] for rid in [100,101]}}
-            with mock.patch.object(exp,'fault_preflight',return_value=before),mock.patch.object(exp,'sql',return_value=[{'value':'canary'}]),mock.patch.object(exp,'capture_metrics'),mock.patch.object(exp,'capture_storage'),mock.patch.object(exp,'isolate'),mock.patch.object(exp,'suspend'),mock.patch.object(exp,'restore_faults') as restore,mock.patch.object(exp,'record'),mock.patch.object(exp,'remote',side_effect=lambda script,value:self.batch(value)),mock.patch.object(exp,'region_inventory',return_value=regions),mock.patch.object(exp,'census'):
+            handle={'owned':'probe'}
+            with mock.patch.object(exp,'fault_preflight',return_value=before),mock.patch.object(exp,'sql',return_value=[{'value':'canary'}]),mock.patch.object(exp,'capture_metrics'),mock.patch.object(exp,'capture_storage'),mock.patch.object(exp,'fault_probe_rows',return_value={100:0,101:8}),mock.patch.object(exp,'start_sql_rto_probe',return_value=handle),mock.patch.object(exp,'trigger_sql_rto_probe') as trigger,mock.patch.object(exp,'finish_sql_rto_probe',return_value=self.rto_evidence()) as finish,mock.patch.object(exp,'cancel_sql_rto_probe') as cancel,mock.patch.object(exp,'isolate'),mock.patch.object(exp,'suspend'),mock.patch.object(exp,'restore_faults') as restore,mock.patch.object(exp,'record'),mock.patch.object(exp,'remote',side_effect=lambda script,value:self.batch(value)),mock.patch.object(exp,'region_inventory',return_value=regions),mock.patch.object(exp,'census'):
                 exp.node_fault(1,pd_down=False,timeout=10)
             restore.assert_called_once()
+            trigger.assert_called_once_with(handle);finish.assert_called_once_with(handle);cancel.assert_not_called()
             result=json.loads((exp.directory/'node-fault.json').read_text())
             self.assertEqual(sorted(result['protocol_full_ready']),['100','101'])
             self.assertEqual(result['not_recovered'],[])
-            self.assertIsNone(result['read_write_rto'])
-            self.assertIn('no-TSO',result['read_write_rto_blocker'])
+            self.assertEqual(result['read_write_rto']['summary']['write']['max_rto_upper_bound_seconds'],2.0)
+            self.assertIsNone(result['read_write_rto_blocker'])
+            evidence=json.loads((exp.directory/'sql-rto.json').read_text())
+            self.assertEqual(evidence['targets'],{'100':0,'101':8})
 
     def test_live_pd_replacement_accounts_for_every_affected_region(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -430,7 +488,7 @@ class GroupedProfileTests(unittest.TestCase):
             replacement=copy.deepcopy(regions)
             for region in replacement:
                 region['peers'][0].update(store_id=2,id=region['peers'][0]['id']+100000)
-            with mock.patch.object(exp,'fault_preflight',return_value=before),mock.patch.object(exp,'sql',return_value=[]),mock.patch.object(exp,'capture_metrics'),mock.patch.object(exp,'capture_storage'),mock.patch.object(exp,'isolate'),mock.patch.object(exp,'suspend'),mock.patch.object(exp,'restore_faults'),mock.patch.object(exp,'record'),mock.patch.object(exp,'remote',side_effect=lambda script,value:self.batch(value)),mock.patch.object(exp,'region_inventory',return_value=replacement),mock.patch.object(exp,'census'):
+            with mock.patch.object(exp,'fault_preflight',return_value=before),mock.patch.object(exp,'sql',return_value=[]),mock.patch.object(exp,'capture_metrics'),mock.patch.object(exp,'capture_storage'),mock.patch.object(exp,'fault_probe_rows',return_value={100:0,101:8}),mock.patch.object(exp,'start_sql_rto_probe',return_value={'owned':'probe'}),mock.patch.object(exp,'trigger_sql_rto_probe'),mock.patch.object(exp,'finish_sql_rto_probe',return_value=self.rto_evidence()),mock.patch.object(exp,'isolate'),mock.patch.object(exp,'suspend'),mock.patch.object(exp,'restore_faults'),mock.patch.object(exp,'record'),mock.patch.object(exp,'remote',side_effect=lambda script,value:self.batch(value)),mock.patch.object(exp,'region_inventory',return_value=replacement),mock.patch.object(exp,'census'):
                 exp.node_fault(1,pd_down=False,timeout=10,replace_full=True)
             proof=json.loads((exp.directory/'node-fault.json').read_text())
             self.assertTrue(proof['replacement_requested'])
@@ -458,9 +516,11 @@ class GroupedProfileTests(unittest.TestCase):
             before={'region_count':2,'regions':regions,'watermarks':{rid:[{'commit_index':100,'data_persisted_log_index':80,'is_witness':False}] for rid in [100,101]}}
             def save(name,value):
                 if name=='node-fault.json':raise OSError('controller disk full')
-            with mock.patch.object(exp,'fault_preflight',return_value=before),mock.patch.object(exp,'sql',return_value=[]),mock.patch.object(exp,'capture_metrics'),mock.patch.object(exp,'capture_storage'),mock.patch.object(exp,'isolate',side_effect=RuntimeError('uncertain isolation')),mock.patch.object(exp,'save',side_effect=save),mock.patch.object(exp,'restore_faults') as restore,self.assertRaises(OSError):
+            handle={'owned':'probe'}
+            with mock.patch.object(exp,'fault_preflight',return_value=before),mock.patch.object(exp,'sql',return_value=[]),mock.patch.object(exp,'capture_metrics'),mock.patch.object(exp,'capture_storage'),mock.patch.object(exp,'fault_probe_rows',return_value={100:0,101:8}),mock.patch.object(exp,'start_sql_rto_probe',return_value=handle),mock.patch.object(exp,'trigger_sql_rto_probe'),mock.patch.object(exp,'cancel_sql_rto_probe') as cancel,mock.patch.object(exp,'isolate',side_effect=RuntimeError('uncertain isolation')),mock.patch.object(exp,'save',side_effect=save),mock.patch.object(exp,'restore_faults') as restore,self.assertRaises(OSError):
                 exp.node_fault(1,pd_down=False,timeout=10)
             restore.assert_called_once()
+            cancel.assert_called_once_with(handle)
 
     def test_shared_w_restarts_once_for_all_regions(self):
         with tempfile.TemporaryDirectory() as raw:

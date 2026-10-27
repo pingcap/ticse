@@ -14,6 +14,7 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import time
 import tomllib
@@ -141,6 +142,91 @@ print(json.dumps({'schema_version':1,'seed':p['seed'],'rows':p['rows'],'seconds'
  'reads':counts['read'],'writes':counts['write'],'throughput_ops_per_second':operations/elapsed,
  'latency_microseconds':{'read':summary('read'),'write':summary('write')},
  'histogram':'logarithmic upper bounds with 1% bucket spacing'},sort_keys=True))
+'''
+
+SQL_RTO_PROBE_SCRIPT = r'''
+import concurrent.futures,json,os,re,sys,time,pymysql
+p=json.load(sys.stdin)
+if not re.fullmatch(r'witness_e2e_[a-z0-9_]+',p['database']):raise ValueError('unsafe database identifier')
+if not re.fullmatch(r'[0-9a-f]{24}',p['token']):raise ValueError('unsafe probe token')
+if not isinstance(p['rows'],list) or not p['rows'] or len(p['rows'])>10000:raise ValueError('invalid probe rows')
+if any(not isinstance(row,int) or isinstance(row,bool) or row<0 for row in p['rows']) or len(set(p['rows']))!=len(p['rows']):raise ValueError('invalid probe row identity')
+if not isinstance(p['timeout'],int) or isinstance(p['timeout'],bool) or not 1<=p['timeout']<=1800:raise ValueError('invalid probe timeout')
+prefix='/tmp/witness-rto-'+p['token']
+paths={name:prefix+'-'+name for name in ('ready','trigger','stop','cancel')}
+statement='`'+p['database']+'`.`density_probe`'
+def connection():return pymysql.connect(host=p['host'],port=4000,user=p['user'],password=p['password'],autocommit=True,connect_timeout=2,read_timeout=2,write_timeout=2)
+groups=[[] for _ in range(min(16,len(p['rows'])))]
+for index,row in enumerate(p['rows']):groups[index%len(groups)].append(row)
+def baseline(rows):
+ c=connection()
+ try:
+  with c.cursor() as cur:
+   for row in rows:
+    cur.execute('SELECT version,CRC32(v) FROM '+statement+' WHERE id=%s',(row,))
+    if cur.fetchone() is None:raise RuntimeError('baseline read missed frozen row')
+    cur.execute('UPDATE '+statement+' SET version=version+1 WHERE id=%s',(row,))
+    if cur.rowcount!=1:raise RuntimeError('baseline write missed frozen row')
+ finally:c.close()
+with concurrent.futures.ThreadPoolExecutor(max_workers=len(groups)) as pool:
+ for result in pool.map(baseline,groups):pass
+open(paths['ready'],'x').close()
+ready_deadline=time.monotonic()+30
+while not os.path.exists(paths['trigger']):
+ if os.path.exists(paths['cancel']):
+  print(json.dumps({'schema_version':1,'token':p['token'],'rows':p['rows'],'cancelled':True},sort_keys=True));sys.exit(0)
+ if time.monotonic()>=ready_deadline:raise RuntimeError('probe trigger was not received')
+ time.sleep(.01)
+triggered=time.monotonic();deadline=triggered+p['timeout'];states={}
+for row in p['rows']:
+ states[row]={kind:{'attempts':0,'successes':0,'failures':0,'first_failure_seconds':None,'last_failure_seconds':None,'recovered_seconds':None,'failure_open':False,'success_after_stop':False,'last_success_seconds':0.0,'max_success_gap_seconds':0.0,'error_types':{}} for kind in ('read','write')}
+def record(row,kind,ok,error=None):
+ now=time.monotonic()-triggered;state=states[row][kind];state['attempts']+=1
+ if ok:
+  state['successes']+=1;state['max_success_gap_seconds']=max(state['max_success_gap_seconds'],now-state['last_success_seconds']);state['last_success_seconds']=now
+  if state['failure_open']:state['recovered_seconds']=now;state['failure_open']=False
+  if os.path.exists(paths['stop']):state['success_after_stop']=True
+ else:
+  state['failures']+=1;state['first_failure_seconds']=now if state['first_failure_seconds'] is None else state['first_failure_seconds'];state['last_failure_seconds']=now;state['recovered_seconds']=None;state['failure_open']=True;state['error_types'][error]=state['error_types'].get(error,0)+1
+def worker(rows):
+ c=None
+ try:
+  while True:
+   if os.path.exists(paths['cancel']):return
+   if time.monotonic()>=deadline:return
+   for row in rows:
+    for kind in ('read','write'):
+     try:
+      if c is None:c=connection()
+      with c.cursor() as cur:
+       if kind=='read':
+        cur.execute('SELECT version,CRC32(v) FROM '+statement+' WHERE id=%s',(row,));ok=cur.fetchone() is not None
+       else:
+        cur.execute('UPDATE '+statement+' SET version=version+1 WHERE id=%s',(row,));ok=cur.rowcount==1
+      if not ok:raise RuntimeError(kind+' missed frozen row')
+      record(row,kind,True)
+     except Exception as error:
+      record(row,kind,False,type(error).__name__)
+      if c is not None:
+       try:c.close()
+       except Exception:pass
+       c=None
+   if os.path.exists(paths['stop']) and all(states[row][kind]['success_after_stop'] and not states[row][kind]['failure_open'] for row in rows for kind in ('read','write')):return
+ finally:
+  if c is not None:c.close()
+with concurrent.futures.ThreadPoolExecutor(max_workers=len(groups)) as pool:
+ futures=[pool.submit(worker,rows) for rows in groups]
+ for future in futures:future.result()
+cancelled=os.path.exists(paths['cancel']);stopped=os.path.exists(paths['stop']);complete=stopped and not cancelled and all(states[row][kind]['success_after_stop'] and not states[row][kind]['failure_open'] for row in p['rows'] for kind in ('read','write'))
+output={str(row):{} for row in p['rows']}
+for row in p['rows']:
+ for kind in ('read','write'):
+  state=states[row][kind];state['outage_observed']=state['failures']>0;state['rto_upper_bound_seconds']=state['recovered_seconds'] if state['failures'] else 0.0;output[str(row)][kind]=state
+def maximum(kind,field):return max(output[str(row)][kind][field] for row in p['rows'])
+print(json.dumps({'schema_version':1,'token':p['token'],'rows':p['rows'],'cancelled':cancelled,'complete':complete,'elapsed_seconds':time.monotonic()-triggered,'probe_interval_scope':'closed-loop per-row operations; max success gap reports observation granularity','origin':'controller trigger precedes network/process fault, so RTO upper bounds include injection time','results':output,'summary':{kind:{'max_rto_upper_bound_seconds':maximum(kind,'rto_upper_bound_seconds'),'max_success_gap_seconds':maximum(kind,'max_success_gap_seconds'),'rows_with_observed_outage':sum(output[str(row)][kind]['outage_observed'] for row in p['rows'])} for kind in ('read','write')}},sort_keys=True))
+for path in paths.values():
+ try:os.unlink(path)
+ except FileNotFoundError:pass
 '''
 
 DENSITY_TABLE = "density_probe"
@@ -462,9 +548,9 @@ class Experiment:
         journal.update(phase="owned")
         self.save("allocation.json", journal)
 
-    def remote(self, script, value):
+    def remote(self, script, value, *, timeout=120):
         return self.kubectl(["exec", "-i", self.state["client_pod"], "-c", "benchtoolset", "--",
-                             "python3.8", "-c", script], input_data=json.dumps(value))
+                             "python3.8", "-c", script], input_data=json.dumps(value), timeout=timeout)
 
     def http(self, url, method="GET", body=None, timeout=10, json_response=True):
         text = self.remote(HTTP_SCRIPT, {"url": url, "method": method,
@@ -663,6 +749,186 @@ class Experiment:
         if any(region_id <= 0 for region_id in region_ids) or len(set(region_ids)) != len(region_ids):
             raise RuntimeError("SHOW TABLE returned invalid or duplicate Region IDs")
         return region_ids
+
+    def fault_probe_rows(self, affected_region_ids):
+        """Choose one existing row from every affected density-table Region."""
+        density_path = self.directory / "density.json"
+        if not density_path.exists():
+            raise RuntimeError("PD-online RTO measurement requires a frozen density result")
+        density = json.loads(density_path.read_text())
+        target = density.get("target_regions")
+        row_count = density.get("rows")
+        frozen_ids = density.get("table_region_ids")
+        if (isinstance(target, bool) or not isinstance(target, int) or target <= 0
+                or isinstance(row_count, bool) or not isinstance(row_count, int) or row_count < target
+                or not isinstance(frozen_ids, list) or len(frozen_ids) != target
+                or any(isinstance(value, bool) or not isinstance(value, int) or value <= 0
+                       for value in frozen_ids) or len(set(frozen_ids)) != target):
+            raise RuntimeError("density result has no exact application Region layout")
+        raw = self.sql(f"SHOW TABLE `{self.database}`.`{DENSITY_TABLE}` REGIONS")
+        if not isinstance(raw, list) or len(raw) != target:
+            raise RuntimeError("SHOW TABLE no longer matches the frozen density Region count")
+        regions = []
+        for item in raw:
+            if not isinstance(item, dict):
+                raise RuntimeError("SHOW TABLE returned an invalid Region row")
+            values = {key.lower(): value for key, value in item.items()}
+            try:
+                region_id = int(values["region_id"])
+                start = str(values["start_key"])
+                end = str(values["end_key"])
+            except (KeyError, TypeError, ValueError) as error:
+                raise RuntimeError("SHOW TABLE omitted Region range fields") from error
+            regions.append((region_id, start, end))
+        ids = [region_id for region_id, _, _ in regions]
+        if len(set(ids)) != target or set(ids) != set(frozen_ids):
+            raise RuntimeError("application Region identity changed after density preparation")
+
+        def handle(value):
+            match = re.fullmatch(r"t_[0-9]+_r(?:_(-?[0-9]+))?", value)
+            return None if match is None or match.group(1) is None else int(match.group(1))
+
+        boundaries = [(row_count * index) // target for index in range(target + 1)]
+        for index, (_, start, end) in enumerate(regions):
+            if index and handle(start) != boundaries[index]:
+                raise RuntimeError("SHOW TABLE Region order differs from the frozen split boundaries")
+            if index + 1 < target and handle(end) != boundaries[index + 1]:
+                raise RuntimeError("SHOW TABLE Region end differs from the frozen split boundaries")
+        representatives = {region_id: boundaries[index]
+                           for index, (region_id, _, _) in enumerate(regions)}
+        selected = {region_id: representatives[region_id]
+                    for region_id in ids if region_id in affected_region_ids}
+        if not selected:
+            raise RuntimeError("selected Full Store has no density-table Region for SQL RTO measurement")
+        return selected
+
+    def rto_signal(self, token, name):
+        if not re.fullmatch(r"[0-9a-f]{24}", token) or name not in ("trigger", "stop", "cancel"):
+            raise ValueError("invalid SQL RTO probe signal")
+        script = """set -eu
+case "$1" in *[!0-9a-f]*|'') exit 2;; esac
+case "$2" in trigger|stop|cancel) ;; *) exit 2;; esac
+: > "/tmp/witness-rto-$1-$2"""
+        self.kubectl(["exec", self.state["client_pod"], "-c", "benchtoolset", "--",
+                      "sh", "-ec", script, "sh", token, name])
+
+    def rto_ready(self, token):
+        if not re.fullmatch(r"[0-9a-f]{24}", token):
+            raise ValueError("invalid SQL RTO probe token")
+        script = """case "$1" in *[!0-9a-f]*|'') exit 2;; esac
+if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi"""
+        result = self.kubectl(["exec", self.state["client_pod"], "-c", "benchtoolset", "--",
+                               "sh", "-ec", script, "sh", token]).strip()
+        if result not in ("ready", "waiting"):
+            raise RuntimeError("SQL RTO readiness probe returned an invalid response")
+        return result == "ready"
+
+    def run_sql_rto_probe(self, rows, timeout, token):
+        result = json.loads(self.remote(SQL_RTO_PROBE_SCRIPT, {
+            "host": "tc-tidb", "user": os.environ.get("WITNESS_SQL_USER", "root"),
+            "password": os.environ["WITNESS_SQL_PASSWORD"], "database": self.database,
+            "rows": rows, "timeout": timeout, "token": token,
+        }, timeout=timeout + 60))
+        if not isinstance(result, dict) or result.get("schema_version") != 1:
+            raise RuntimeError("SQL RTO probe returned an invalid result")
+        if result.get("token") != token or result.get("rows") != rows:
+            raise RuntimeError("SQL RTO probe returned mismatched identity")
+        if result.get("cancelled"):
+            return result
+        if result.get("complete") is not True or not isinstance(result.get("results"), dict):
+            raise RuntimeError("SQL RTO probe did not confirm post-recovery reads and writes")
+        if set(result["results"]) != {str(row) for row in rows}:
+            raise RuntimeError("SQL RTO probe omitted a targeted application Region")
+        maxima = {kind: {"rto": 0.0, "gap": 0.0, "outages": 0} for kind in ("read", "write")}
+        for row in rows:
+            values = result["results"][str(row)]
+            if not isinstance(values, dict) or set(values) != {"read", "write"}:
+                raise RuntimeError("SQL RTO probe omitted an operation kind")
+            for kind in ("read", "write"):
+                state = values[kind]
+                if (not isinstance(state, dict) or state.get("success_after_stop") is not True
+                        or state.get("failure_open") is not False):
+                    raise RuntimeError("SQL RTO probe ended before an operation recovered")
+                for field in ("attempts", "successes", "failures"):
+                    value = state.get(field)
+                    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                        raise RuntimeError("SQL RTO probe returned invalid operation counts")
+                if state["attempts"] <= 0 or state["successes"] <= 0 or state["attempts"] != state["successes"] + state["failures"]:
+                    raise RuntimeError("SQL RTO probe returned inconsistent operation counts")
+                rto = state.get("rto_upper_bound_seconds")
+                if (isinstance(rto, bool) or not isinstance(rto, (int, float))
+                        or not math.isfinite(rto) or rto < 0
+                        or (state["failures"] == 0) != (rto == 0)):
+                    raise RuntimeError("SQL RTO probe returned an invalid recovery bound")
+                gap = state.get("max_success_gap_seconds")
+                if (isinstance(gap, bool) or not isinstance(gap, (int, float))
+                        or not math.isfinite(gap) or gap < 0
+                        or state.get("outage_observed") is not (state["failures"] > 0)):
+                    raise RuntimeError("SQL RTO probe returned invalid observation evidence")
+                maxima[kind]["rto"] = max(maxima[kind]["rto"], rto)
+                maxima[kind]["gap"] = max(maxima[kind]["gap"], gap)
+                maxima[kind]["outages"] += int(state["failures"] > 0)
+        summary = result.get("summary")
+        if (not isinstance(summary, dict) or any(not isinstance(summary.get(kind), dict)
+                or not math.isclose(summary[kind].get("max_rto_upper_bound_seconds", -1), maxima[kind]["rto"], rel_tol=0, abs_tol=1e-9)
+                or not math.isclose(summary[kind].get("max_success_gap_seconds", -1), maxima[kind]["gap"], rel_tol=0, abs_tol=1e-9)
+                or summary[kind].get("rows_with_observed_outage") != maxima[kind]["outages"]
+                for kind in ("read", "write"))):
+            raise RuntimeError("SQL RTO probe summary differs from its per-row evidence")
+        return result
+
+    def start_sql_rto_probe(self, rows, timeout):
+        if "WITNESS_SQL_PASSWORD" not in os.environ:
+            raise RuntimeError("set WITNESS_SQL_PASSWORD explicitly before SQL RTO measurement")
+        token = secrets.token_hex(12)
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(self.run_sql_rto_probe, rows, timeout, token)
+        handle = {"token": token, "rows": rows, "timeout": timeout,
+                  "executor": executor, "future": future, "closed": False}
+
+        def ready():
+            if future.done():
+                future.result()
+                raise RuntimeError("SQL RTO probe exited before publishing readiness")
+            return self.rto_ready(token)
+
+        try:
+            self.wait(ready, "SQL RTO probe did not publish readiness", timeout=120)
+        except Exception:
+            self.cancel_sql_rto_probe(handle)
+            raise
+        return handle
+
+    def trigger_sql_rto_probe(self, handle):
+        if handle.get("closed"):
+            raise RuntimeError("SQL RTO probe is already closed")
+        self.rto_signal(handle["token"], "trigger")
+
+    def finish_sql_rto_probe(self, handle):
+        if handle.get("closed"):
+            raise RuntimeError("SQL RTO probe is already closed")
+        self.rto_signal(handle["token"], "stop")
+        try:
+            result = handle["future"].result(timeout=handle["timeout"] + 15)
+            if result.get("cancelled") or result.get("complete") is not True:
+                raise RuntimeError("SQL RTO probe did not complete")
+            return result
+        finally:
+            handle["closed"] = True
+            handle["executor"].shutdown(wait=True)
+
+    def cancel_sql_rto_probe(self, handle):
+        if handle.get("closed"):
+            return
+        try:
+            if not handle["future"].done():
+                self.rto_signal(handle["token"], "cancel")
+            handle["future"].result(timeout=15)
+        except Exception as error:
+            self.record("sql-rto-probe-cancel-error", reason=str(error))
+        finally:
+            handle["closed"] = True
+            handle["executor"].shutdown(wait=True)
 
     def load_density_rows(self, rows, value_bytes):
         if "WITNESS_SQL_PASSWORD" not in os.environ:
@@ -1203,7 +1469,7 @@ done"""
                   "peak_scope": "sampled upper observations only; continuous peaks require external telemetry"})
 
     def node_fault(self, store_id, *, pd_down, timeout, replace_full=False):
-        """Measure every affected Region's protocol readiness, never SQL RTO."""
+        """Measure every affected Region and, with live PD, targeted SQL RTO."""
         if shape(self.identity.get("shape", "legacy"))["group_size"] is None:
             raise RuntimeError("node-fault requires a grouped heterogeneous comparison profile")
         if replace_full and pd_down:
@@ -1232,6 +1498,12 @@ done"""
         self.phase_name = "all-region-node-fault"
         self.capture_metrics("before-node-fault")
         self.capture_storage("before-node-fault")
+        rto_handle = None
+        rto_result = None
+        rto_targets = None
+        if not pd_down:
+            rto_targets = self.fault_probe_rows(set(affected))
+            rto_handle = self.start_sql_rto_probe(list(rto_targets.values()), timeout)
         ready = {}
         replacements = {}
         witnessed = set()
@@ -1239,6 +1511,8 @@ done"""
         started = time.monotonic()
         failure = None
         try:
+            if rto_handle is not None:
+                self.trigger_sql_rto_probe(rto_handle)
             self.isolate(store_id)
             self.suspend(store["pod"], "tikv", "tikv-server")
             if pd_down:
@@ -1280,6 +1554,16 @@ done"""
                     raise RuntimeError("not all affected Regions reached protocol Full readiness before timeout")
                 if len(ready) != len(affected):
                     time.sleep(1)
+            if rto_handle is not None:
+                rto_evidence = self.finish_sql_rto_probe(rto_handle)
+                rto_handle = None
+                self.save("sql-rto.json", {**rto_evidence,
+                          "targets": {str(region_id): row for region_id, row in rto_targets.items()}})
+                rto_result = {"artifact": "sql-rto.json", "target_region_count": len(rto_targets),
+                              "summary": rto_evidence["summary"],
+                              "elapsed_seconds": rto_evidence["elapsed_seconds"],
+                              "origin": rto_evidence["origin"],
+                              "probe_interval_scope": rto_evidence["probe_interval_scope"]}
             while replace_full and len(replacements) != len(affected):
                 current = {region["id"]: region for region in self.region_inventory()}
                 if set(current) != {region["id"] for region in before["regions"]}:
@@ -1306,6 +1590,8 @@ done"""
             raise
         finally:
             try:
+                if rto_handle is not None:
+                    self.cancel_sql_rto_probe(rto_handle)
                 self.save("node-fault.json", {"at": utc(), "pd_down": pd_down, "fault_store": store_id,
                           "affected_region_ids": sorted(affected), "protocol_full_ready": ready,
                           "not_recovered": sorted(set(affected) - set(ready)), "failure": failure,
@@ -1313,14 +1599,18 @@ done"""
                           "automatic_transfer_proof": "requires structured per-Region logs; sampled roles alone are insufficient",
                           "replacement_requested": replace_full, "replacement_full_ready": replacements,
                           "not_replaced": sorted(set(affected) - set(replacements)) if replace_full else None,
-                          "read_write_rto": None, "read_write_rto_blocker": "no frozen no-TSO direct-KV probe",
+                          "read_write_rto": rto_result,
+                          "read_write_rto_blocker": ("PD is unavailable; SQL/TiDB requires TSO, so only protocol RTO is measured"
+                                                     if pd_down else None if rto_result is not None
+                                                     else "targeted SQL RTO probe did not complete"),
                           "observation_seconds": time.monotonic() - started, "local_samples": samples})
             finally:
                 self.restore_faults()
         actual = self.sql(f"SELECT HEX(v) value FROM `{self.database}`.`probe` WHERE id={canary}")
         if actual != checksum:
             raise RuntimeError("post-PD-restore SQL canary changed across the Full node fault")
-        self.record("post-restore-sql-canary", result=actual, protocol_region_count=len(affected), read_write_rto=None)
+        self.record("post-restore-sql-canary", result=actual, protocol_region_count=len(affected),
+                    read_write_rto=rto_result)
         self.wait(lambda: all(self.compatible(region) for region in self.region_inventory()),
                   "Region placement did not recover after restoring faults", timeout=180)
         self.census()
