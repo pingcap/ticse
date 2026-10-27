@@ -14,13 +14,13 @@ use uuid::Uuid;
 /// A filesystem device identity, shared by all configured paths on that device.
 pub type DeviceId = u64;
 
-/// The irreducible control headroom on one filesystem.
+/// The irreducible filesystem/OS headroom on one device.
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceLimit {
     /// Filesystem identity shared by all paths on the same device.
     pub device: DeviceId,
-    /// Bytes ordinary reservations must leave available for control work.
-    pub control_reserve: u64,
+    /// Absolute minimum free bytes. Business drain headroom is separate.
+    pub minimum_free: u64,
 }
 
 /// Worst-case bytes a future operation can allocate on a physical device.
@@ -50,6 +50,7 @@ pub enum BudgetError {
 struct SpaceObservation {
     free: u64,
     completed_at_start: u128,
+    attempt: u128,
 }
 
 #[derive(Debug)]
@@ -184,6 +185,7 @@ impl DiskBudget {
             device.sample = value.map(|free| SpaceObservation {
                 free,
                 completed_at_start: completed,
+                attempt: token.attempt,
             });
         }
         true
@@ -202,7 +204,7 @@ impl DiskBudget {
     }
 
     /// Reserves a complete IO bundle atomically. Additional headroom is policy
-    /// owned by the Store controller; the device's control reserve is
+    /// owned by the Store controller; the device's minimum-free floor is
     /// mandatory. An owner can split a pre-reserved drain/maintenance
     /// bundle rather than reserving the same recovery window again at every
     /// IO stage.
@@ -221,7 +223,7 @@ impl DiskBudget {
                 .ok_or(BudgetError::UnknownDevice(charge.device))?;
             let required = device
                 .limit
-                .control_reserve
+                .minimum_free
                 .checked_add(additional_headroom)
                 .and_then(|floor| floor.checked_add(charge.bytes))
                 .ok_or(BudgetError::Invalid("headroom overflow"))?;
@@ -265,6 +267,286 @@ impl DiskBudget {
             if uncertain {
                 device.sample = None;
             }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MaintenanceState {
+    charges: Vec<DeviceCharge>,
+    active: bool,
+    blocked: bool,
+    sample_after_retirement: u128,
+    pending_manifest_dir: Option<std::path::PathBuf>,
+}
+
+/// A prepaid temporary-IO window. Its complete charge stays pending across
+/// rewrite cycles: finishing one rewrite never returns its escrow to business
+/// admission. Grow it before accepting metadata that increases the next peak.
+#[derive(Debug)]
+pub struct MaintenanceWindow {
+    budget: Arc<DiskBudget>,
+    state: Mutex<MaintenanceState>,
+}
+
+/// Exclusive use of a maintenance window. Only RFEngine's physical lifecycle
+/// code can retire it. Dropping started IO leaves the window blocked, with its
+/// full escrow retained, rather than granting another rewrite a false credit.
+#[must_use = "keep this lease until the temporary footprint is durably retired"]
+#[derive(Debug)]
+pub struct MaintenanceLease {
+    window: Arc<MaintenanceWindow>,
+    charges: Vec<DeviceCharge>,
+    started: bool,
+    recorded: bool,
+    retired: bool,
+}
+
+impl DiskBudget {
+    /// Prepays a reusable maintenance peak. This is a persistent pending claim,
+    /// not a ticket that may be completed and reacquired after each rewrite.
+    pub fn reserve_maintenance_window(
+        self: &Arc<Self>,
+        charges: &[DeviceCharge],
+        additional_headroom: u64,
+    ) -> Result<Arc<MaintenanceWindow>, BudgetError> {
+        let mut reservation = self.try_reserve(charges, additional_headroom)?;
+        if reservation.charges.is_empty() {
+            return Err(BudgetError::Invalid("empty maintenance window"));
+        }
+        let charges = std::mem::take(&mut reservation.charges);
+        Ok(Arc::new(MaintenanceWindow {
+            budget: self.clone(),
+            state: Mutex::new(MaintenanceState {
+                charges,
+                active: false,
+                blocked: false,
+                sample_after_retirement: 0,
+                pending_manifest_dir: None,
+            }),
+        }))
+    }
+
+    fn require_next_sample(&self) -> u128 {
+        self.state.lock().unwrap().sample_attempt + 1
+    }
+
+    fn verify_maintenance_reuse(
+        &self,
+        charges: &[DeviceCharge],
+        minimum_sample: u128,
+    ) -> Result<(), BudgetError> {
+        let state = self.state.lock().unwrap();
+        for charge in charges {
+            let device = state
+                .devices
+                .iter()
+                .find(|device| device.limit.device == charge.device)
+                .ok_or(BudgetError::UnknownDevice(charge.device))?;
+            let sample = device
+                .sample
+                .as_ref()
+                .ok_or(BudgetError::UnknownSpace(charge.device))?;
+            if sample.attempt < minimum_sample {
+                return Err(BudgetError::UnknownSpace(charge.device));
+            }
+            if device.available()? < device.limit.minimum_free {
+                return Err(BudgetError::Exhausted(charge.device));
+            }
+        }
+        Ok(())
+    }
+
+    fn invalidate_maintenance_samples(&self, charges: &[DeviceCharge]) {
+        let mut state = self.state.lock().unwrap();
+        state.sample_attempt += 1;
+        for charge in charges {
+            state
+                .devices
+                .iter_mut()
+                .find(|device| device.limit.device == charge.device)
+                .unwrap()
+                .sample = None;
+        }
+    }
+
+    fn record_maintenance_write(&self, charges: &[DeviceCharge], uncertain: bool) {
+        let mut state = self.state.lock().unwrap();
+        if uncertain {
+            state.sample_attempt += 1;
+        }
+        for charge in charges {
+            let device = state
+                .devices
+                .iter_mut()
+                .find(|device| device.limit.device == charge.device)
+                .unwrap();
+            // The window remains pending while IO receives its independent
+            // completed-write debt. A later sample may remove double charging.
+            device.completed += u128::from(charge.bytes);
+            if uncertain {
+                device.sample = None;
+            }
+        }
+    }
+}
+
+impl MaintenanceWindow {
+    /// Reserves extra peak capacity before admitting metadata growth. The old
+    /// window remains intact on any error; no IO is started by this operation.
+    pub fn grow(
+        self: &Arc<Self>,
+        charges: &[DeviceCharge],
+        additional_headroom: u64,
+    ) -> Result<(), BudgetError> {
+        let mut state = self.state.lock().unwrap();
+        let mut planned = state.charges.clone();
+        planned.extend_from_slice(charges);
+        let planned = normalize(&planned)?;
+        let mut increment = self.budget.try_reserve(charges, additional_headroom)?;
+        state.charges = planned;
+        // Transfer P into the persistent window; do not drop/refund it.
+        increment.charges.clear();
+        Ok(())
+    }
+
+    /// Retries only a directory sync whose old MANIFEST descriptor is already
+    /// retired. A generic failed write cannot claim this recovery path.
+    pub(crate) fn retry_manifest_retirement(&self) -> Result<(), crate::Error> {
+        let mut state = self.state.lock().unwrap();
+        if state.active {
+            return Err(BudgetError::Invalid("maintenance IO is active").into());
+        }
+        let Some(dir) = state.pending_manifest_dir.as_ref() else {
+            if state.blocked {
+                return Err(
+                    BudgetError::Invalid("maintenance IO has no retirement evidence").into(),
+                );
+            }
+            return Ok(());
+        };
+        file_system::sync_dir(dir)?;
+        state.sample_after_retirement = self.budget.require_next_sample();
+        state.pending_manifest_dir = None;
+        state.blocked = false;
+        Ok(())
+    }
+
+    /// Acquires the prepaid peak without reserving the same bytes a second
+    /// time. Reuse requires a successful sample begun after physical
+    /// retirement.
+    pub fn try_lease(self: &Arc<Self>) -> Result<MaintenanceLease, BudgetError> {
+        let mut state = self.state.lock().unwrap();
+        if state.active || state.blocked {
+            return Err(BudgetError::Invalid("maintenance footprint is not retired"));
+        }
+        self.budget
+            .verify_maintenance_reuse(&state.charges, state.sample_after_retirement)?;
+        state.active = true;
+        Ok(MaintenanceLease {
+            window: self.clone(),
+            charges: state.charges.clone(),
+            started: false,
+            recorded: false,
+            retired: false,
+        })
+    }
+}
+
+impl Drop for MaintenanceWindow {
+    fn drop(&mut self) {
+        // An active lease owns an Arc, so the final window cannot disappear
+        // while its IO is still in flight.
+        self.budget
+            .settle(&self.state.get_mut().unwrap().charges, false, false);
+    }
+}
+
+impl MaintenanceLease {
+    /// Checks a complete local write bound before the first file mutation.
+    /// Metadata expansion must have grown the window before this admission.
+    pub fn check_write_bound(&self, charges: &[DeviceCharge]) -> Result<(), BudgetError> {
+        if self.started {
+            return Err(BudgetError::Invalid("maintenance IO already started"));
+        }
+        for charge in normalize(charges)? {
+            if self
+                .charges
+                .iter()
+                .find(|limit| limit.device == charge.device)
+                .is_none_or(|limit| limit.bytes < charge.bytes)
+            {
+                return Err(BudgetError::Exhausted(charge.device));
+            }
+        }
+        Ok(())
+    }
+
+    /// Marks the first possible file mutation. An abandoned started lease
+    /// retains conservative write debt and invalidates existing/in-flight
+    /// samples.
+    pub fn begin_io(&mut self) {
+        assert!(!self.started);
+        self.started = true;
+    }
+
+    /// Accounts the full peak after successful IO. This does not retire the
+    /// old footprint or make the lease reusable.
+    pub fn complete_io(&mut self) {
+        assert!(self.started && !self.recorded);
+        self.window
+            .budget
+            .record_maintenance_write(&self.charges, false);
+        self.recorded = true;
+    }
+
+    /// Only the backend can confirm MANIFEST retirement. Drop the superseded
+    /// descriptor and persist directory state before allowing a future sample
+    /// to establish reusable capacity. The caller must already have renamed
+    /// and installed the replacement MANIFEST.
+    pub(crate) fn retire_manifest(
+        mut self,
+        old_manifest: std::fs::File,
+        dir: &std::path::Path,
+    ) -> std::io::Result<()> {
+        assert!(self.started && self.recorded);
+        use std::os::unix::fs::MetadataExt;
+        if old_manifest.metadata()?.nlink() != 0 {
+            return Err(std::io::Error::other(
+                "superseded MANIFEST still has a directory link",
+            ));
+        }
+        drop(old_manifest);
+        self.window.state.lock().unwrap().pending_manifest_dir = Some(dir.to_owned());
+        file_system::sync_dir(dir)?;
+        let mut state = self.window.state.lock().unwrap();
+        state.sample_after_retirement = self.window.budget.require_next_sample();
+        state.active = false;
+        state.blocked = false;
+        state.pending_manifest_dir = None;
+        self.retired = true;
+        Ok(())
+    }
+}
+
+impl Drop for MaintenanceLease {
+    fn drop(&mut self) {
+        if self.retired {
+            return;
+        }
+        let mut state = self.window.state.lock().unwrap();
+        state.active = false;
+        if self.started {
+            if !self.recorded {
+                self.window
+                    .budget
+                    .record_maintenance_write(&self.charges, true);
+            } else {
+                self.window
+                    .budget
+                    .invalidate_maintenance_samples(&self.charges);
+            }
+            state.blocked = true;
         }
     }
 }
