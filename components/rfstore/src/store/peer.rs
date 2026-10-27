@@ -693,6 +693,7 @@ pub(crate) struct Peer {
     // Allocated only while a witness leads; never restore leadership from disk.
     witness_recovery: Option<Box<WitnessRecovery>>,
     pub(crate) witness_pressure: Option<Box<WitnessPressure>>,
+    witness_log_budget: Option<Box<super::witness_log_budget::WitnessLogBudget>>,
 
     /// Record the shard meta sequence at the time of last buckets splitting. If
     /// the meta sequence changed, buckets will be refreshed.
@@ -758,7 +759,13 @@ impl Peer {
         read_scheduler: Scheduler<crate::store::worker::ReadTask>,
     ) -> Result<Peer> {
         cfg.store_capability.check_peer(&peer)?;
-        if peer.get_is_witness() || region.get_peers().iter().any(|peer| peer.get_is_witness()) {
+        if peer.get_is_witness()
+            || region.get_peers().iter().any(|peer| peer.get_is_witness())
+            || engines
+                .raft
+                .get_state(peer.get_id(), super::witness_log_budget::REQUIRED_KEY)
+                .is_some()
+        {
             cfg.validate_witness_wire_limits()
                 .map_err(|error| Error::Other(box_err!("{}", error)))?;
         }
@@ -866,6 +873,7 @@ impl Peer {
             lead_transferee: raft::INVALID_ID,
             witness_recovery: None,
             witness_pressure: None,
+            witness_log_budget: None,
             last_bucket_update_meta_sequence: 0,
             buckets: None,
             bucket_version: 0,
@@ -1630,11 +1638,7 @@ impl Peer {
         if !self.is_leader() {
             return;
         }
-        let contains_witness = self
-            .region()
-            .get_peers()
-            .iter()
-            .any(|peer| peer.get_is_witness());
+        let contains_witness = self.witness_budget_required();
         self.raft_group.raft.r.max_msg_size = if contains_witness {
             cfg.raft_max_size_per_msg
                 .0
@@ -1957,21 +1961,81 @@ impl Peer {
         self.raft_group.raft.prs().has_quorum(&available)
     }
 
+    fn witness_budget_required(&self) -> bool {
+        self.get_store().witness_budget_required()
+            || self
+                .region()
+                .get_peers()
+                .iter()
+                .any(|peer| peer.get_is_witness())
+            || self
+                .get_preprocessed_region()
+                .get_peers()
+                .iter()
+                .any(|peer| peer.get_is_witness())
+    }
+
+    fn witness_uncommitted_bytes(&mut self) -> Option<u64> {
+        let log = &self.raft_group.raft.raft_log;
+        let identity = super::witness_log_budget::TailIdentity {
+            term: self.term(),
+            epoch: self.get_preprocessed_region().get_region_epoch().clone(),
+            committed: log.committed,
+            last_index: log.last_index(),
+            last_term: log.last_term(),
+        };
+        let budget = self.witness_log_budget.get_or_insert_with(Default::default);
+        budget.observe(identity, |low, high, maximum| {
+            log.slice(low, high, maximum, raft::GetEntriesContext::empty(true))
+        })
+    }
+
+    /// Called while a successful async read is still installed in PeerStorage.
+    /// The ledger rechecks current term/epoch/tip before consuming those bytes.
+    pub(crate) fn on_witness_budget_logs_fetched(&mut self, cfg: &Config) {
+        if self
+            .witness_log_budget
+            .as_ref()
+            .is_some_and(|budget| budget.has_pending_read())
+        {
+            self.witness_uncommitted_bytes();
+        }
+        let targets: Vec<_> = self
+            .region()
+            .get_peers()
+            .iter()
+            .filter(|peer| {
+                peer.get_is_witness()
+                    && self
+                        .witness_pressure
+                        .as_ref()
+                        .is_some_and(|pressure| pressure.needs_checkpoint(peer.get_id()))
+            })
+            .map(|peer| peer.get_id())
+            .collect();
+        for target in targets {
+            self.try_send_witness_checkpoint(cfg, target);
+        }
+    }
+
     /// No timeout or role change releases remote critical pressure. Only a
     /// trusted report or removal of that exact witness peer does so.
     pub fn witness_blocks_business(&mut self, cfg: &Config, request: &RaftCmdRequest) -> bool {
         if !self.is_data_leader() || !super::witness_pressure::needs_resource_admission(request) {
             return false;
         }
-        let peers = self.raft_group.store().region().get_peers();
-        if !peers.iter().any(|peer| peer.get_is_witness()) {
+        if !self.witness_budget_required() {
             return false;
         }
+        let peers = self.raft_group.store().region().get_peers();
         if let Some(state) = self.witness_pressure.as_mut() {
             state.retain_peers(peers);
             if state.blocks_business() {
                 return true;
             }
+        }
+        if self.get_store().applied_index_term() != self.term() {
+            return true;
         }
         if !self.full_voter_quorum_available() && !self.pressure_quorum_available(cfg) {
             return true;
@@ -1989,10 +2053,13 @@ impl Peer {
         {
             return true;
         }
-        // Reuse raft-rs accounting rather than introducing a parallel byte
-        // ledger. Leave its global maximum unlimited so checkpoint/control
-        // entries remain admissible after business reaches its own ceiling.
-        (self.raft_group.raft.uncommitted_size() as u64)
+        // raft-rs's counter resets at elections. This cache instead measures
+        // the real complete suffix; the Raft-wide limit remains unlimited so
+        // checkpoint/control can commit an inherited or oversized old prefix.
+        let Some(uncommitted_bytes) = self.witness_uncommitted_bytes() else {
+            return true;
+        };
+        uncommitted_bytes
             .saturating_add(u64::from(request.compute_size()))
             .saturating_add(64)
             > cfg.witness_uncommitted_size_limit.0
@@ -2082,7 +2149,17 @@ impl Peer {
             && m.get_term() == self.term()
             && self.get_store().engines.kv.get_dfs().immutable_gc_enabled())
         .then_some((m.get_from(), m.get_index()));
+        let pending_witness = m
+            .get_entries()
+            .iter()
+            .find(|entry| super::witness_log_budget::entry_adds_witness(entry))
+            .map(|entry| (entry.index, entry.term));
         self.raft_group.step(m)?;
+        if let Some((index, term)) = pending_witness {
+            if self.raft_group.raft.raft_log.match_term(index, term) {
+                self.mut_store().note_witness_budget(index);
+            }
+        }
         if let Some((from, index)) = snapshot_ack {
             if self
                 .raft_group
@@ -4256,6 +4333,8 @@ impl Peer {
 
         let progress_to_be_updated = self.mut_store().applied_index_term() != applied_index_term;
         self.mut_store().set_applied_state(apply_state);
+        self.mut_store()
+            .maybe_clear_witness_budget(&mut ctx.raft_wb);
         if self.is_witness() {
             self.get_store().write_witness_apply_state(&mut ctx.raft_wb);
         }
@@ -5638,12 +5717,7 @@ impl Peer {
         // Internal paths (for example merge's pessimistic lock proposal) and
         // coprocessor rewrites also reach this common admission point. Neither
         // may bypass pressure just because it skipped the PeerMsgHandler guard.
-        if self
-            .region()
-            .get_peers()
-            .iter()
-            .any(|peer| peer.get_is_witness())
-            && super::witness_pressure::needs_resource_admission(&req)
+        if self.witness_budget_required() && super::witness_pressure::needs_resource_admission(&req)
         {
             raft_ctx
                 .cfg
@@ -5708,11 +5782,17 @@ impl Peer {
             self.region_id,
             None
         )));
+        let proposed_bytes = data.len() as u64;
         self.raft_group.propose(ctx.to_vec(), data)?;
         if self.next_proposal_index() == propose_index {
             // The message is dropped silently, this usually due to leader absence
             // or transferring leader. Both cases can be considered as NotLeader error.
             return Err(Error::NotLeader(self.region_id, None));
+        }
+        let term = self.term();
+        let epoch = self.get_preprocessed_region().get_region_epoch().clone();
+        if let Some(budget) = self.witness_log_budget.as_mut() {
+            budget.proposed(term, &epoch, propose_index, proposed_bytes);
         }
         Ok(Either::Left(propose_index))
     }
@@ -6021,6 +6101,11 @@ impl Peer {
         };
         if let Err(ref e) = res {
             warn!("failed to propose confchange"; "error" => ?e);
+        }
+        if let Ok(index) = &res {
+            if super::witness_log_budget::request_adds_witness(req) {
+                self.mut_store().note_witness_budget(*index);
+            }
         }
         res.map(Either::Left)
     }

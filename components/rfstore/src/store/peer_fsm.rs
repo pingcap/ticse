@@ -3717,6 +3717,11 @@ impl<'a> PeerMsgHandler<'a> {
     ) {
         let low = res.low;
 
+        if self.peer.get_store().fetch_generation != res.generation {
+            // An old storage incarnation cannot erase a new request at the
+            // same low index, let alone install its payload into this peer.
+            return;
+        }
         // If the peer is not the leader anymore or is being destroyed, ignore the
         // result.
         if !self.peer.is_leader() || self.peer.pending_remove {
@@ -3725,14 +3730,17 @@ impl<'a> PeerMsgHandler<'a> {
         }
 
         if self.peer.term() != res.term {
-            // term has changed, the result may be not correct.
-            self.peer.mut_store().clean_async_fetch_res(low);
+            // A new-term request may already occupy this low index. Its own
+            // timeout, rather than an old callback, controls retry/cleanup.
             return;
         }
 
         // Update async fetch result
         self.peer.mut_store().update_async_fetch_res(low, Some(res));
 
+        // Consume out-of-raft scans before dropping the temporary fetched
+        // payload. Their own term/epoch/tip identities fence stale completions.
+        self.fsm.peer.on_witness_budget_logs_fetched(&self.ctx.cfg);
         // Notify the raft group that entries have been fetched
         self.peer.raft_group.on_entries_fetched(context);
 
@@ -5549,3 +5557,7 @@ mod witness_e2e_diagnostic_tests {
         tikv_util::thread_group::mark_shutdown();
     }
 }
+
+#[cfg(test)]
+#[path = "tests/test_witness_budget_fetch.rs"]
+mod witness_budget_fetch_tests;
