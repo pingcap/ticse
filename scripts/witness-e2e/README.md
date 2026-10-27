@@ -198,6 +198,21 @@ so a failed deployment can be reclaimed even without a kubeconfig/owner marker.
 The manifest disables automatic creation retries, so a failed attempt cannot
 allocate an additional testbed outside this journal.
 
+`adopt` waits at most 30 minutes per invocation. Its timeout does not cancel
+TCMS's pending one-shot request; the testbed lease starts only after allocation.
+For a bounded run, retain the original submission deadline across restarts.
+At that deadline, read the exact journaled execution and
+`GET /api/v1/plan-executions/<execution-id>/testbeds` (including released
+assignments). Only a valid empty inventory plus a still-PENDING execution permits
+`PUT /api/v1/plan-executions/cancel?ids=<execution-id>` with that single ID.
+Preserve the before/response/after evidence, wait through CANCELLING until
+CANCELLED, and re-read all execution testbeds before declaring no resources.
+An unknown submission response or missing execution ID requires investigation,
+not cancellation by guess or a second allocation. If an assignment raced the
+cancellation, use this run's verified `adopt`/`cleanup` path; `cleanup` alone
+cannot cancel an unassigned request. Never leave a timed-out execution queued
+for a later allocation or increase its priority to bypass other jobs.
+
 Save the resulting namespace, exact kubeconfig, owner ConfigMap UID, both
 source SHAs, image digests and run ID. Every operation verifies the RMS pool,
 namespace prefix, owner UID and provenance before touching resources. Never
