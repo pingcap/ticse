@@ -30,7 +30,7 @@ use crate::{
     shard::{ShardCf, ShardCfBuilder, ShardDataBuilder},
     table::{
         self, BoundedDataSet, ChecksumType, DataBound, Error as TableError, InnerKey,
-        Iterator as _, LZ4_COMPRESSION, NO_COMPRESSION, SnapVersion, Value,
+        LZ4_COMPRESSION, NO_COMPRESSION, SnapVersion, Value,
         blobtable::{
             BlobRef,
             blobtable::BlobTable,

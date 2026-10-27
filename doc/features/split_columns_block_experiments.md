@@ -3227,7 +3227,10 @@ columns are worth externalizing.
 
 ## Local deployment and SQL validation (2026-10-27)
 
-The current release binaries were deployed with the topology and component
+These results cover the pingkaicloud source captured by `70c4ba177`, before
+the tidbcloud main merge. They do not validate the later tidbcloud build.
+
+The release binaries were deployed with the topology and component
 versions from `scripts/docker-compose`: PD, MinIO, three CSE stores, a compaction
 worker, a coprocessor worker, and separate TiDB processes for SYSTEM and a normal
 keyspace. This ARM64 host has no container runtime, so the services ran as native
@@ -3329,3 +3332,20 @@ the stores have explicit memory budgets instead of deriving them from the host.
 This functional deployment validation does not establish the BlockV1-relative
 CPU or latency targets and does not replace a sustained load or failure-injection
 test.
+
+## tidbcloud main synchronization validation (2026-10-27)
+
+The tidbcloud branch incorporates `cloud-engine` at `5266be35e1` and the Hybrid
+redesign from the pingkaicloud branch. Merge regression checks passed 493 distinct
+tests: 456 KV tests, 12 tracker tests, 13 worker tests, 11 Cloud integration tests,
+and one resource-metering integration test. The KV filters executed 488 tests
+with 32 repeats; 17 manual benchmarks remained ignored. Coverage includes Blob
+size metadata for both formats, streamed compaction, failed-upload cleanup,
+disabled-cache reads, remote compaction, point reads, scans, and snapshots.
+
+Formatting passed. The complete Clippy target exited successfully with no
+workspace lint diagnostics; the existing `nom 2.2.1` future-incompatibility
+warning still leaves the warning-free gate unmet. Logs and the deduplicated test
+inventory are under `/root/.cache/cse-sync-split-20261027/tidb-validation`.
+The SQL deployment and performance measurements above retain their original
+pingkaicloud provenance.

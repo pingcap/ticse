@@ -651,7 +651,7 @@ fn build_fixture(
         conf.kvengine.blob_table_build_options.min_blob_size = u32::MAX;
         conf.kvengine.build_columnar = false;
         conf.kvengine.read_columnar = false;
-        conf.storage.block_cache.capacity = Some(ReadableSize::mb(512));
+        conf.storage.block_cache.capacity = Some(ReadableSize::mb(512).into());
         conf.storage.use_separated_scheduler_pool = true;
         conf.coprocessor.region_split_size = ReadableSize::gb(1);
         conf.rocksdb.writecf.block_size = ReadableSize::kb(64);

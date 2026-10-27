@@ -948,6 +948,7 @@ mod tests {
         let task = FlushTask {
             id_ver: IdVer::new(10, 1),
             range: ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+            block_format: sstable::BlockFormat::BlockV1,
             normal: Some(mem_table),
             initial: None,
             encryption_state: pending_encryption_state(),

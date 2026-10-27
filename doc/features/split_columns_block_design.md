@@ -200,6 +200,8 @@ Block-level timings explain encoding costs; end-to-end reads establish the
 product targets. Different block-rotation policies can change block counts,
 so fixed-block comparisons alone do not establish whole-SST savings.
 
+The measurements below were taken on the pingkaicloud implementation captured
+by `70c4ba177`; they have not been remeasured after merging tidbcloud main.
 The read targets are not yet met across all measured workloads. In the
 1,000-column, fully populated TPC-E-derived RPC fixture, warm-cache scan CPU
 is 1.62x BlockV1 and point-read P50 is 1.65x. All-present columns avoid
