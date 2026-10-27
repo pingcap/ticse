@@ -57,6 +57,32 @@ def write_slo_policy(directory):
     return path
 
 
+def write_calibration(directory,args,shape_name,limit=10):
+    policy_path=write_slo_policy(directory)
+    policy=json.loads(policy_path.read_text())
+    policy_sha=hashlib.sha256(policy_path.read_bytes()).hexdigest()
+    images={key:getattr(args,key+'_image') for key in
+            ('tikv','pd','tidb','worker','client','minio')}
+    monitors=json.loads(args.monitor_images.read_text())
+    evidence={
+        'schema_version':1,'generated_at':'2026-10-27T00:00:00+00:00',
+        'policy':policy,'policy_sha256':policy_sha,
+        'source_identity':{'shape':shape_name,'tikv_sha':args.tikv_sha,'pd_sha':args.pd_sha,
+                           'images':images,'monitor_images':monitors,
+                           'pool':'ksyun-benchbot','pool_id':240005,
+                           'slo_policy_sha256':policy_sha},
+        'shape':shape_name,'runtime_tikv_image':'docker-pullable://tikv@sha256:'+'e'*64,
+        'status':'bracketed','sustainable_full_peer_count_lower_bound':limit,
+        'first_failing_full_peer_count':limit+1,'calibrated_full_region_limit':limit,
+        'stages':[{'full_peer_count_max':limit,'passed':True},
+                  {'full_peer_count_max':limit+1,'passed':False}],
+        'interpretation':'offline fixture',
+    }
+    path=directory/(shape_name.replace(':','-')+'-calibration.json')
+    path.write_text(json.dumps(evidence,sort_keys=True))
+    return path
+
+
 def config(directory):
     pins = directory / 'monitor-images.json'
     pins.write_text(json.dumps({k: DIGEST for k in ['prometheus', 'grafana', 'initializer', 'reloader']}))
@@ -195,9 +221,11 @@ class ManifestTests(unittest.TestCase):
 
 class GroupedProfileTests(unittest.TestCase):
     def render_profile(self, directory, name, mode='low'):
-        args=config(directory);args.shape=name;args.density_mode=mode;args.full_region_limit=10
+        args=config(directory);args.shape=name;args.density_mode=mode;args.full_region_limit=None
         if mode=='high':
-            args.slo_policy=write_slo_policy(directory);args.full_region_limit=None
+            args.slo_policy=write_slo_policy(directory)
+        else:
+            args.full_region_calibration=write_calibration(directory,args,name)
         with mock.patch.dict(os.environ, {'WITNESS_S3_KEY_ID':'fixture-key','WITNESS_S3_SECRET_KEY':'fixture-secret'}):
             manifest,identity=render.render(args)
         args.output.mkdir(mode=0o700)
@@ -260,6 +288,35 @@ class GroupedProfileTests(unittest.TestCase):
                 _,identity=render.render(args)
             self.assertEqual(identity['slo_policy_sha256'],hashlib.sha256(
                 args.slo_policy.read_bytes()).hexdigest())
+
+    def test_low_density_requires_source_bound_calibration_and_rejects_manual_limit(self):
+        with tempfile.TemporaryDirectory() as raw:
+            directory=Path(raw);args=config(directory)
+            args.shape='2:2:1';args.density_mode='low';args.full_region_limit=None
+            environment={'WITNESS_S3_KEY_ID':'fixture-key',
+                         'WITNESS_S3_SECRET_KEY':'fixture-secret'}
+            with mock.patch.dict(os.environ,environment), \
+                    self.assertRaisesRegex(ValueError,'full-region-calibration'):
+                render.render(args)
+            args.full_region_calibration=write_calibration(directory,args,args.shape)
+            args.full_region_limit=10
+            with mock.patch.dict(os.environ,environment), \
+                    self.assertRaisesRegex(ValueError,'hand-set'):
+                render.render(args)
+            args.full_region_limit=None
+            evidence=json.loads(args.full_region_calibration.read_text())
+            evidence['source_identity']['tikv_sha']='f'*40
+            args.full_region_calibration.write_text(json.dumps(evidence))
+            with mock.patch.dict(os.environ,environment), \
+                    self.assertRaisesRegex(ValueError,'source differs'):
+                render.render(args)
+            args.full_region_calibration=write_calibration(directory,args,args.shape)
+            evidence=json.loads(args.full_region_calibration.read_text())
+            evidence['stages'].reverse()
+            args.full_region_calibration.write_text(json.dumps(evidence))
+            with mock.patch.dict(os.environ,environment), \
+                    self.assertRaisesRegex(ValueError,'strictly increasing'):
+                render.render(args)
 
     def test_grouped_placement_requires_one_peer_from_each_exact_group(self):
         for name in ['2:2:1','2:2:2']:
@@ -533,6 +590,12 @@ class GroupedProfileTests(unittest.TestCase):
                     if passes:self.assertEqual(exp.fault_preflight(),census)
                     else:
                         with self.assertRaises(RuntimeError):exp.fault_preflight()
+            exp.identity['full_region_limit']=10
+            exp.identity['full_region_calibration_sha256']=None
+            with mock.patch.object(exp,'census') as census, \
+                    self.assertRaisesRegex(RuntimeError,'bound bracketed calibration'):
+                exp.fault_preflight()
+            census.assert_not_called()
 
     def test_fault_preflight_rejects_unresolved_journal_before_cluster_access(self):
         for field, value in (("suspended", [{"pod": "owned-but-unrestored"}]),
@@ -813,6 +876,9 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(result['calibrated_full_region_limit'],5)
             self.assertEqual([stage['passed'] for stage in result['stages']],[True,True,False])
             self.assertIn('throughput below policy',result['stages'][-1]['violations'])
+            self.assertEqual(result['source_identity']['shape'],'2:2:1')
+            self.assertEqual(result['source_identity']['slo_policy_sha256'],
+                             result['policy_sha256'])
 
     def test_high_density_calibration_rejects_post_failure_pass_and_fault_artifacts(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -883,7 +949,13 @@ class ComparisonTests(unittest.TestCase):
             witness,control=self.paired(Path(raw))
             for directory in (witness,control):
                 identity=json.loads((directory/'identity.json').read_text())
-                identity.update(density_mode='low',full_region_limit=10)
+                identity.update(density_mode='low',full_region_limit=10,
+                                slo_policy_sha256=None,
+                                full_region_calibration_sha256=hashlib.sha256(
+                                    directory.name.encode()).hexdigest(),
+                                full_region_calibration_policy_sha256='d'*64,
+                                full_region_calibration_runtime_tikv_image=
+                                    'docker-pullable://tikv@sha256:'+'e'*64)
                 (directory/'identity.json').write_text(json.dumps(identity))
             self.add_fault(witness,'live-pd',[100,101],[1.5,2.0],[1.5,2.0])
             self.add_fault(control,'live-pd',[200,201],[.5,1.0],[.5,1.0])

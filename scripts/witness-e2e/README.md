@@ -13,8 +13,10 @@ and memory requests/limits to zero. TCMS otherwise estimates its default monitor
 resources even though no monitor Pod should run. Three Full Stores use 1 CPU / 4 GiB each; two Log Stores
 use 0.5 CPU / 2 GiB each. It is a functional deployment check, not a hardware or
 performance SLO acceptance test. Full replicas use separate fast-disk data PVCs
-and local-path Raft PVCs. Log Stores do not consume fast disks. Do not increase
-resources automatically when the shared pool is busy.
+and 5GiB local-path Raft PVCs. Log Stores use 5GiB local-path data PVCs and
+independent 20GiB fast-disk Raft PVCs because one W Store concentrates more
+peer logs. The sizes remain test candidates, not production capacity claims.
+Do not increase resources automatically when the shared pool is busy.
 
 The optional grouped shapes `2:2:1` / `2:2:2` and `3:3:1` / `3:3:3` have
 separate dynamic resource budgets. See [the heterogeneous measurement plan](HETEROGENEOUS_PLAN.md)
@@ -359,8 +361,21 @@ image/data/workload/volume evidence and strictly increasing per-Full peer counts
 It rejects any fault artifact and pass-after-fail sequence. It reports a
 `calibrated_full_region_limit` only when one stage passes and a strictly higher
 stage fails the pre-bound policy; otherwise it reports only a lower bound or an
-incomplete calibration. The low-density `--full-region-limit` must come from
-that bracketed result, not from a requested split count.
+incomplete calibration. Render each grouped low-density run with
+`--full-region-calibration "$PRIVATE_REPORT/calibration.json"`. The renderer
+verifies and freezes the artifact SHA, source/image/pool identity, runtime TiKV
+digest and policy SHA, and derives K from the bracket; a hand-written
+`--full-region-limit` is rejected. Discovery then rejects a low-density run
+whose actual TiKV digest differs from the calibration runtime.
+
+Create the corresponding low-density run from that exact artifact before any
+fault command:
+
+```bash
+python3 scripts/witness-e2e/render.py ... --shape 2:2:1 --density-mode low \
+  --full-region-calibration "$PRIVATE_REPORT/calibration.json" \
+  --output "$NEW_PRIVATE_LOW_DENSITY_RUN"
+```
 
 `compare.py` accepts only the exact `2:2:1` / `2:2:2` or `3:3:1` / `3:3:3`
 pair. It fails closed unless both arms have distinct DFS namespaces, identical

@@ -743,6 +743,21 @@ class Experiment:
         roles = [s["capability"] for s in self.state["stores"].values()]
         if roles.count("full-v1") != profile["full"] or roles.count("log-only-v1") != profile["witness"]:
             raise RuntimeError("Store capability counts differ from the rendered shape")
+        runtime_tikv_images = {
+            self.state["pods"][store["pod"]]["images"].get("tikv")
+            for store in self.state["stores"].values()
+        }
+        if len(runtime_tikv_images) != 1 or None in runtime_tikv_images:
+            raise RuntimeError("Stores do not run one exact TiKV image digest")
+        runtime_tikv_image = runtime_tikv_images.pop()
+        declared_tikv_image = self.identity["images"]["tikv"]
+        if ("@sha256:" in declared_tikv_image
+                and not runtime_tikv_image.endswith(declared_tikv_image.rsplit("@", 1)[1])):
+            raise RuntimeError("Store runtime TiKV image differs from the frozen digest")
+        if (profile["group_size"] and self.identity.get("density_mode") == "low"
+                and runtime_tikv_image
+                != self.identity.get("full_region_calibration_runtime_tikv_image")):
+            raise RuntimeError("low-density TiKV image differs from its calibration runtime")
         if profile["group_size"]:
             expected = {"A": profile["group_size"], "B": profile["group_size"],
                         "W" if profile["witness"] else "C": 1 if profile["witness"] else profile["group_size"]}
@@ -1436,6 +1451,11 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
         profile = shape(self.identity.get("shape", "legacy"))
         if profile["group_size"] is None:
             return None
+        if (not re.fullmatch(r"[0-9a-f]{64}", str(
+                self.identity.get("full_region_calibration_sha256", "")))
+                or not re.fullmatch(r"[0-9a-f]{64}", str(
+                    self.identity.get("full_region_calibration_policy_sha256", "")))):
+            raise RuntimeError("low-density faults require bound bracketed calibration evidence")
         limit = self.identity.get("full_region_limit")
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise RuntimeError("low-density faults require an independently calibrated full-region-limit")

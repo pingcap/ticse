@@ -30,6 +30,8 @@ MATCHED_DENSITY_FIELDS = ("schema_version", "table", "seed", "rows", "value_byte
                           "payload_bytes", "key_range")
 MATCHED_STEADY_FIELDS = ("schema_version", "seed", "rows", "payload_bytes", "seconds",
                          "interval", "concurrency", "write_percent")
+SOURCE_IDENTITY_FIELDS = ("shape", "tikv_sha", "pd_sha", "images", "monitor_images",
+                          "pool", "pool_id", "slo_policy_sha256")
 
 
 def stage(directory: Path, policy, policy_sha):
@@ -175,6 +177,8 @@ def calibrate(directories, policy_path: Path):
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "policy": policy,
         "policy_sha256": policy_sha,
+        "source_identity": {field: baseline["identity"][field]
+                            for field in SOURCE_IDENTITY_FIELDS},
         "shape": baseline["shape"],
         "runtime_tikv_image": baseline["runtime_tikv_image"],
         "status": status,

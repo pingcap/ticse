@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import re
 
-from slo_policy import load_policy
+from slo_policy import load_calibration, load_policy
 from witness_profile import SHAPES, resources, shape
 
 
@@ -72,8 +72,10 @@ def render(args) -> tuple[dict, dict]:
     if density_mode not in ("low", "high"):
         raise ValueError("density-mode must be low or high")
     policy_path = getattr(args, "slo_policy", None)
+    calibration_path = getattr(args, "full_region_calibration", None)
+    requested_limit = getattr(args, "full_region_limit", None)
     if density_mode == "high":
-        if getattr(args, "full_region_limit", None) is not None:
+        if requested_limit is not None or calibration_path is not None:
             raise ValueError("high-density calibration cannot predeclare a full-region-limit")
         if policy_path is None:
             raise ValueError("high-density runs require a frozen --slo-policy")
@@ -91,6 +93,30 @@ def render(args) -> tuple[dict, dict]:
     monitor_components = {"prometheus", "grafana", "initializer", "reloader"}
     if set(monitor_images) != monitor_components:
         raise ValueError("monitor-images must pin prometheus/grafana/initializer/reloader")
+    full_region_limit = None
+    calibration_sha256 = None
+    calibration_policy_sha256 = None
+    calibration_runtime_tikv_image = None
+    if profile["group_size"] is None:
+        if requested_limit is not None or calibration_path is not None:
+            raise ValueError("legacy shape cannot consume grouped Full Region calibration")
+    elif density_mode == "low":
+        if requested_limit is not None:
+            raise ValueError("do not hand-set --full-region-limit; use --full-region-calibration")
+        if calibration_path is None:
+            raise ValueError("grouped low-density runs require --full-region-calibration")
+        calibration, calibration_sha256 = load_calibration(calibration_path)
+        images = {key: getattr(args, key + "_image") for key in
+                  ("tikv", "pd", "tidb", "worker", "client", "minio")}
+        expected_source = {"shape": profile["name"], "tikv_sha": args.tikv_sha,
+                           "pd_sha": args.pd_sha, "images": images,
+                           "monitor_images": monitor_images, "pool": POOL, "pool_id": POOL_ID}
+        source = calibration["source_identity"]
+        if any(source.get(key) != value for key, value in expected_source.items()):
+            raise ValueError("Full Region calibration source differs from this low-density run")
+        full_region_limit = calibration["calibrated_full_region_limit"]
+        calibration_policy_sha256 = calibration["policy_sha256"]
+        calibration_runtime_tikv_image = calibration["runtime_tikv_image"]
     monitor = {"replicas": 0, "persistent": False}
     for name, value in monitor_images.items():
         repository, version = image(value)
@@ -123,17 +149,21 @@ def render(args) -> tuple[dict, dict]:
     log["raftstore"]["store-capability"] = "log-only"
     log["server"] = {"labels": {"store-class": "log"}}
     log["log"]["file"].update({"max-size": 100, "max-backups": 3})
-    # Full replicas have independent data and Raft-log PVCs. Log Stores need
-    # only the small local-path volume; capability rejects materializing data.
-    log_volume = [{"name": "raft", "storageClassName": "local-path",
-                   "storageSize": "5Gi", "mountPath": "/var/lib/raft"}]
+    # Full replicas have independent data and Raft-log PVCs. Log Stores can use
+    # a small local-path data volume because capability rejects materializing
+    # user data, but their concentrated Raft logs retain an independent fast
+    # volume and must not inherit the data-volume size.
+    full_raft_volume = [{"name": "raft", "storageClassName": "local-path",
+                         "storageSize": "5Gi", "mountPath": "/var/lib/raft"}]
+    witness_raft_volume = [{"name": "raft", "storageClassName": "fast-disks",
+                            "storageSize": "20Gi", "mountPath": "/var/lib/raft"}]
     for config in (full, log):
         config["raftstore"]["raftdb-path"] = "/var/lib/raft/data"
     def component(repo, tag, replicas, cpu, memory, **extra):
         return {"baseImage": repo, "version": tag, "replicas": replicas,
                 "maxReplicas": replicas, **limits(cpu, memory), **extra}
     full_component = component(tikv_repo, tikv_tag, 3, "1", "4Gi", config=full,
-                               storageClassName="fast-disks", storageVolumes=log_volume)
+                               storageClassName="fast-disks", storageVolumes=full_raft_volume)
     full_component["requests"]["storage"] = "20Gi"
     full_component["limits"]["storage"] = "20Gi"
     full_component["affinity"] = {"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
@@ -141,7 +171,7 @@ def render(args) -> tuple[dict, dict]:
                                              "app.kubernetes.io/component": "tikv"}},
         "topologyKey": "kubernetes.io/hostname"}]}}
     log_component = component(tikv_repo, tikv_tag, 2, "500m", "2Gi", config=log,
-                              storageClassName="local-path", storageVolumes=log_volume)
+                              storageClassName="local-path", storageVolumes=witness_raft_volume)
     log_component["requests"]["storage"] = "5Gi"
     log_component["limits"]["storage"] = "5Gi"
     # SIGSTOP is used for bounded outage injection; liveness must not replace
@@ -213,12 +243,12 @@ def render(args) -> tuple[dict, dict]:
     manifest = {"generateName": "witness-e2e-" + args.run_id + "-", "resourcePool": POOL,
                 "creationWaitTimeout": "30m", "creationRetryCnt": 0, "teardownWaitTimeout": "30m",
                 "reclaimPolicy": {"lease": "4h", "locked": False}, "items": items}
-    full_region_limit = getattr(args, "full_region_limit", None)
-    if full_region_limit is not None and full_region_limit <= 0:
-        raise ValueError("full-region-limit must be a positive calibrated count")
     reservation = resources(manifest)
     identity = {"schema_version": 1, "shape": profile["name"], "density_mode": density_mode,
                 "full_region_limit": full_region_limit, "slo_policy_sha256": slo_policy_sha256,
+                "full_region_calibration_sha256": calibration_sha256,
+                "full_region_calibration_policy_sha256": calibration_policy_sha256,
+                "full_region_calibration_runtime_tikv_image": calibration_runtime_tikv_image,
                 "resource_envelope": reservation, "cluster_names": reservation["clusters"], "run_id": args.run_id, "pool": POOL, "pool_id": POOL_ID,
                 "priority": manifest.get("priority", 50),
                 "rms": RMS, "tikv_sha": args.tikv_sha, "pd_sha": args.pd_sha,
@@ -236,7 +266,10 @@ def main():
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--shape", choices=SHAPES, default="legacy")
     parser.add_argument("--density-mode", choices=("low", "high"), default="low")
-    parser.add_argument("--full-region-limit", type=int, help="measured sustainable per-Full peer count for this exact specification; required before low-density faults")
+    parser.add_argument("--full-region-limit", type=int,
+                        help="deprecated and rejected; grouped low-density runs derive K from calibration evidence")
+    parser.add_argument("--full-region-calibration", type=Path,
+                        help="required bracketed calibrate.py result for grouped low-density runs")
     parser.add_argument("--slo-policy", type=Path,
                         help="required for high-density runs; exact policy SHA is frozen in run identity")
     parser.add_argument("--tikv-sha", required=True)

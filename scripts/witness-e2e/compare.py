@@ -17,8 +17,9 @@ from witness_profile import quantity, shape
 
 PAIRS = {"2:2:1": "2:2:2", "3:3:1": "3:3:3"}
 MATCHED_IDENTITY_FIELDS = ("tikv_sha", "pd_sha", "images", "monitor_images",
-                           "density_mode", "full_region_limit", "slo_policy_sha256",
-                           "pool", "pool_id")
+                           "density_mode", "slo_policy_sha256",
+                           "full_region_calibration_policy_sha256",
+                           "full_region_calibration_runtime_tikv_image", "pool", "pool_id")
 MATCHED_DENSITY_FIELDS = ("schema_version", "table", "seed", "target_regions",
                           "rows", "value_bytes", "payload_bytes", "key_range")
 MATCHED_DATA_FIELDS = ("n", "payload_bytes", "checksum", "versions", "min_id", "max_id")
@@ -67,6 +68,28 @@ def require_equal(left, right, fields, label):
     mismatches = [field for field in fields if left.get(field) != right.get(field)]
     if mismatches:
         raise RuntimeError(f"{label} differs between arms: {', '.join(mismatches)}")
+
+
+def validate_density_contract(identity):
+    mode = identity.get("density_mode")
+    limit = identity.get("full_region_limit")
+    calibration = identity.get("full_region_calibration_sha256")
+    calibration_policy = identity.get("full_region_calibration_policy_sha256")
+    calibration_image = identity.get("full_region_calibration_runtime_tikv_image")
+    policy = identity.get("slo_policy_sha256")
+    if mode == "high":
+        if (not re.fullmatch(r"[0-9a-f]{64}", str(policy or "")) or limit is not None
+                or calibration is not None or calibration_policy is not None
+                or calibration_image is not None):
+            raise RuntimeError("high-density identity lacks its exact SLO policy contract")
+    elif mode == "low":
+        if (policy is not None or isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0
+                or not re.fullmatch(r"[0-9a-f]{64}", str(calibration or ""))
+                or not re.fullmatch(r"[0-9a-f]{64}", str(calibration_policy or ""))
+                or not isinstance(calibration_image, str) or "sha256:" not in calibration_image):
+            raise RuntimeError("low-density identity lacks bracketed calibration evidence")
+    else:
+        raise RuntimeError("comparison identity has an invalid density mode")
 
 
 def distribution(values, label):
@@ -568,6 +591,8 @@ def compare_runs(witness_directory: Path, control_directory: Path, pricing_path:
         raise RuntimeError("comparison arms must use isolated DFS buckets")
     if witness_identity.get("dfs_prefix") == control_identity.get("dfs_prefix"):
         raise RuntimeError("comparison arms must use isolated DFS prefixes")
+    validate_density_contract(witness_identity)
+    validate_density_contract(control_identity)
     require_equal(witness_identity, control_identity, MATCHED_IDENTITY_FIELDS, "frozen identity")
 
     witness_environment = load(witness_directory, "environment.json")
@@ -651,6 +676,12 @@ def compare_runs(witness_directory: Path, control_directory: Path, pricing_path:
                                   "density_intent": witness_density_intent,
                                   "density_data": witness_density["data"],
                                   "total_region_count": witness_density["total_region_count"],
+                                  "full_region_limits": {
+                                      "witness": witness_identity["full_region_limit"],
+                                      "control": control_identity["full_region_limit"]},
+                                  "full_region_calibration_sha256": {
+                                      "witness": witness_identity["full_region_calibration_sha256"],
+                                      "control": control_identity["full_region_calibration_sha256"]},
                                   "steady_intent": witness_steady_intent},
             "resource_requests": requests,
             "volume_capacity": {"comparison": volume_comparison,
