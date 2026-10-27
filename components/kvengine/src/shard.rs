@@ -130,6 +130,7 @@ pub struct Shard {
     pub engine_id: u64,
     pub id: u64,
     pub ver: u64,
+    normal_flush_incarnation: u64,
     pub range: ShardRange,
     pub parent_id: u64,
     pub(crate) data: RwLock<ShardData>,
@@ -287,6 +288,11 @@ pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
 
 pub(crate) const INITIAL_UPDATE_COUNTER: u64 = 0;
 
+// Process-local identity for normal-flush callbacks. Snapshot, split, merge,
+// and restore all create a new Shard, so delayed work from the replaced Shard
+// cannot be mistaken for work owned by its successor.
+static NEXT_NORMAL_FLUSH_INCARNATION: AtomicU64 = AtomicU64::new(1);
+
 const MAX_COL_L0_FILE_COUNTS: usize = 32;
 const MAX_COL_L1_FILE_COUNTS: usize = 64;
 const MAX_UNCONVERTED_L0_FILE_COUNTS: usize = 32;
@@ -403,6 +409,11 @@ impl Shard {
             engine_id,
             id: props.shard_id,
             ver,
+            normal_flush_incarnation: {
+                let incarnation = NEXT_NORMAL_FLUSH_INCARNATION.fetch_add(1, Relaxed);
+                assert_ne!(incarnation, 0, "normal flush incarnation wrapped");
+                incarnation
+            },
             range: range.clone(),
             parent_id: 0,
             pending_ops: RwLock::new(ShardPendingOperations::new(range.keyspace_id)),
@@ -1732,6 +1743,11 @@ impl Shard {
 
     pub fn get_initial_flushed(&self) -> bool {
         self.initial_flushed.load(Acquire)
+    }
+
+    /// Returns the process-local identity used to fence stale flush work.
+    pub(crate) fn normal_flush_incarnation(&self) -> u64 {
+        self.normal_flush_incarnation
     }
 
     pub(crate) fn ready_to_destroy_range(

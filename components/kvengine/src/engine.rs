@@ -45,6 +45,8 @@ use crate::{
     config::PerKeyspaceConfig,
     context::{IaCtx, PrepareType},
     disk_sync_progress::LocalDiskSyncProgressRegistration,
+    flush_debt::NormalFlushDebt,
+    flush_obligation::NormalFlushObligationLedger,
     ia::manager::IaManager,
     limiter::{DfsCacheMemoryRejection, DfsLoadLimiter, StoreLimiter},
     meta::{LegacyIngestLevelSnapshot, ShardMeta},
@@ -238,6 +240,7 @@ impl Engine {
             worker_handles: Default::default(),
             meta_pack_scheduler: recoverer.meta_pack_scheduler().cloned(),
             file_gc_compaction_trigger_limiter: FileGcCompactionTriggerLimiter::new(),
+            normal_flush_obligations: NormalFlushObligationLedger::new(),
         };
         let en = Engine {
             core: Arc::new(core),
@@ -246,6 +249,7 @@ impl Engine {
 
         info!("engine load {} shards", metas.len());
         tikv_util::init_task_local_sync(|| en.load_shards(metas, recoverer, None))?;
+        en.rebuild_normal_flush_obligations();
         en.encryption_key_manager
             .try_set_legacy_mode_from_global_master_key(&en.master_key);
         if set_loaded {
@@ -538,6 +542,7 @@ pub struct EngineCore {
     pub(crate) local_disk_sync_progress: OnceLock<Vec<LocalDiskSyncProgressRegistration>>,
     pub(crate) worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
     pub(crate) file_gc_compaction_trigger_limiter: FileGcCompactionTriggerLimiter,
+    pub(crate) normal_flush_obligations: Arc<NormalFlushObligationLedger>,
 }
 
 impl Drop for EngineCore {
@@ -553,6 +558,115 @@ impl EngineCore {
 
     pub fn get_engine_id(&self) -> u64 {
         self.engine_id.load(Ordering::Acquire)
+    }
+
+    fn normal_flush_debt(
+        &self,
+        shard: &Shard,
+        mem_table: &CfTable,
+        prepare_txn_summaries: bool,
+    ) -> Option<NormalFlushDebt> {
+        if prepare_txn_summaries {
+            let mut prepared = true;
+            for cf in 0..NUM_CFS {
+                for txn_file in mem_table.get_cf(cf).txn_files() {
+                    if let Err(err) = txn_file.prepare_flush_summary() {
+                        warn!(
+                            "{} failed to rebuild normal flush txn summary",
+                            shard.tag();
+                            "snap_version" => %mem_table.get_snap_version(),
+                            "err" => ?err,
+                        );
+                        prepared = false;
+                    }
+                }
+            }
+            if !prepared {
+                return None;
+            }
+        }
+        match NormalFlushDebt::capture_immutable(mem_table) {
+            Ok(debt) => Some(debt),
+            Err(err) => {
+                warn!(
+                    "{} normal flush debt is unknown",
+                    shard.tag();
+                    "snap_version" => %mem_table.get_snap_version(),
+                    "err" => ?err,
+                );
+                None
+            }
+        }
+    }
+
+    pub(crate) fn reconcile_normal_flush_obligations(
+        &self,
+        shard: &Shard,
+        prepare_txn_summaries: bool,
+    ) {
+        let data = shard.get_data();
+        let generations = data
+            .mem_tbls
+            .iter()
+            .filter(|mem_table| mem_table.get_snap_version().is_not_zero())
+            .map(|mem_table| {
+                (
+                    mem_table.get_snap_version(),
+                    self.normal_flush_debt(shard, mem_table, prepare_txn_summaries),
+                )
+            })
+            .collect::<Vec<_>>();
+        self.normal_flush_obligations.replace_shard(
+            shard.id,
+            shard.ver,
+            shard.normal_flush_incarnation(),
+            !shard.get_initial_flushed(),
+            generations,
+        );
+    }
+
+    fn rebuild_normal_flush_obligations(&self) {
+        for shard in self.shards() {
+            self.reconcile_normal_flush_obligations(&shard, true);
+        }
+    }
+
+    pub(crate) fn register_normal_flush_obligation(&self, shard: &Shard, mem_table: &CfTable) {
+        let snap_version = mem_table.get_snap_version();
+        let debt = self.normal_flush_debt(shard, mem_table, false);
+        if !self.normal_flush_obligations.register(
+            shard.id,
+            shard.ver,
+            shard.normal_flush_incarnation(),
+            snap_version,
+            debt,
+            !shard.get_initial_flushed(),
+        ) {
+            warn!(
+                "{} ignored stale normal flush registration",
+                shard.tag();
+                "snap_version" => %snap_version,
+                "incarnation" => shard.normal_flush_incarnation(),
+            );
+        }
+    }
+
+    pub(crate) fn claim_normal_flush_obligation(
+        &self,
+        shard: &Shard,
+        snap_version: SnapVersion,
+    ) -> Option<NormalFlushObligation> {
+        self.normal_flush_obligations.claim(
+            shard.id,
+            shard.ver,
+            shard.normal_flush_incarnation(),
+            snap_version,
+        )
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn normal_flush_obligation_snapshot(&self) -> NormalFlushObligationSnapshot {
+        self.normal_flush_obligations.snapshot()
     }
 
     pub fn local_disk_sync_progress_targets(&self) -> Vec<(PathBuf, Arc<AtomicU64>)> {
@@ -762,6 +876,10 @@ impl EngineCore {
                 old.clone()
             }
         }, shard.clone());
+        drop(shards);
+        if let Some(installed) = self.get_shard(shard.id) {
+            self.reconcile_normal_flush_obligations(&installed, false);
+        }
         self.refresh_shard_states(&shard);
         Ok(())
     }
@@ -863,6 +981,8 @@ impl EngineCore {
         let x = shards.remove(&shard_id).cloned();
         drop(shards);
         if let Some(shard) = x {
+            self.normal_flush_obligations
+                .invalidate_shard(shard_id, shard.normal_flush_incarnation());
             if let Some(shards) = self.keyspace_shard_ids(shard.keyspace_id) {
                 shards.wl().remove(&shard_id);
             }
@@ -880,7 +1000,10 @@ impl EngineCore {
 
         let shards = self.shards.pin();
         for shard_id in &shard_ids {
-            shards.remove(shard_id);
+            if let Some(shard) = shards.remove(shard_id) {
+                self.normal_flush_obligations
+                    .invalidate_shard(*shard_id, shard.normal_flush_incarnation());
+            }
         }
         Some(shard_ids)
     }
@@ -890,8 +1013,9 @@ impl EngineCore {
         let keyspace_id = shard.keyspace_id;
         self.insert_keyspace_shard(keyspace_id, shard_id);
         let shards = self.shards.pin();
-        let old_shard = shards.insert(shard_id, shard).cloned();
+        let old_shard = shards.insert(shard_id, shard.clone()).cloned();
         drop(shards);
+        self.reconcile_normal_flush_obligations(&shard, false);
         if let Some(old_shard) = &old_shard {
             if old_shard.keyspace_id != keyspace_id {
                 if let Some(shards) = self.keyspace_shard_ids(old_shard.keyspace_id) {
@@ -964,7 +1088,12 @@ impl EngineCore {
         while let Some(mem_tbl) = mem_tbls.pop() {
             // writable mem-table's version is 0.
             if mem_tbl.get_snap_version().is_not_zero() {
-                tasks.push(FlushTask::new_normal(shard, mem_tbl));
+                self.register_normal_flush_obligation(shard, &mem_tbl);
+                if let Some(obligation) =
+                    self.claim_normal_flush_obligation(shard, mem_tbl.get_snap_version())
+                {
+                    tasks.push(FlushTask::new_normal(shard, mem_tbl, obligation));
+                }
             }
         }
         if !tasks.is_empty() {

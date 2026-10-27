@@ -6,6 +6,7 @@ use std::{
     iter::Iterator as StdIterator,
     mem,
     ops::Deref,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -46,6 +47,7 @@ pub(crate) struct FlushTask {
     pub(crate) normal: Option<memtable::CfTable>,
     pub(crate) initial: Option<InitialFlush>,
     pub(crate) encryption_state: EncryptionState,
+    normal_flush_obligation: Option<Arc<Mutex<Option<NormalFlushObligation>>>>,
 }
 
 impl FlushTask {
@@ -54,6 +56,7 @@ impl FlushTask {
         normal: Option<memtable::CfTable>,
         initial: Option<InitialFlush>,
         encryption_state: EncryptionState,
+        normal_flush_obligation: Option<NormalFlushObligation>,
     ) -> Self {
         Self {
             id_ver: IdVer::new(shard.id, shard.ver),
@@ -61,6 +64,8 @@ impl FlushTask {
             normal,
             initial,
             encryption_state,
+            normal_flush_obligation: normal_flush_obligation
+                .map(|obligation| Arc::new(Mutex::new(Some(obligation)))),
         }
     }
 
@@ -72,12 +77,34 @@ impl FlushTask {
         self.range.inner_end()
     }
 
-    pub(crate) fn new_normal(shard: &Shard, mem_tbl: memtable::CfTable) -> Self {
-        Self::new(shard, Some(mem_tbl), None, shard.get_encryption_state())
+    pub(crate) fn new_normal(
+        shard: &Shard,
+        mem_tbl: memtable::CfTable,
+        obligation: NormalFlushObligation,
+    ) -> Self {
+        Self::new(
+            shard,
+            Some(mem_tbl),
+            None,
+            shard.get_encryption_state(),
+            Some(obligation),
+        )
     }
 
     pub(crate) fn new_initial(shard: &Shard, initial: InitialFlush) -> Self {
-        Self::new(shard, None, Some(initial), shard.get_encryption_state())
+        Self::new(
+            shard,
+            None,
+            Some(initial),
+            shard.get_encryption_state(),
+            None,
+        )
+    }
+
+    fn take_normal_flush_obligation(&self) -> Option<NormalFlushObligation> {
+        self.normal_flush_obligation
+            .as_ref()
+            .and_then(|obligation| obligation.lock().unwrap().take())
     }
 
     pub(crate) fn table_double_overbound(
@@ -770,7 +797,7 @@ impl ShardTaskManager {
         &mut self,
         tag: ShardTag,
         res: FlushResult,
-    ) -> Either<Option<kvenginepb::ChangeSet>, FlushTask> {
+    ) -> Either<Option<EngineMetaChange>, FlushTask> {
         if self.term != res.term {
             info!("{} discard old term flush result {:?}", tag, res.res);
             return Either::Left(None);
@@ -802,7 +829,7 @@ impl ShardTaskManager {
         }
     }
 
-    fn handle_committed(&mut self, snap_version: SnapVersion) -> Option<kvenginepb::ChangeSet> {
+    fn handle_committed(&mut self, snap_version: SnapVersion) -> Option<EngineMetaChange> {
         if self.committed_snap_version < snap_version {
             self.committed_snap_version = snap_version;
         }
@@ -816,13 +843,17 @@ impl ShardTaskManager {
         None
     }
 
-    fn take_finished_task_for_notify(&mut self) -> Option<kvenginepb::ChangeSet> {
+    fn take_finished_task_for_notify(&mut self) -> Option<EngineMetaChange> {
         if let Some(task) = self.task_queue.front() {
             if let Some(cs) = self.finished.remove(&task.snap_version()) {
+                let obligation = task.take_normal_flush_obligation();
                 self.task_queue.pop_front();
                 self.release_idle_buffers();
                 self.notified = Some(Box::new(cs.clone()));
-                return Some(cs);
+                return Some(match obligation {
+                    Some(obligation) => EngineMetaChange::normal_flush(cs, obligation),
+                    None => EngineMetaChange::new(cs),
+                });
             }
         }
         None
@@ -896,6 +927,7 @@ mod tests {
             normal: Some(mem_table),
             initial: None,
             encryption_state: pending_encryption_state(),
+            normal_flush_obligation: None,
         };
 
         let mut task_manager = ShardTaskManager::new();
@@ -917,6 +949,7 @@ mod tests {
             normal: Some(mem_table),
             initial: None,
             encryption_state: pending_encryption_state(),
+            normal_flush_obligation: None,
         };
         let mut task_manager = ShardTaskManager::new();
         assert!(task_manager.enqueue_task(&task));

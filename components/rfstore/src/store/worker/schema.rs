@@ -363,7 +363,7 @@ impl SchemaRunner {
                 );
             }
         }));
-        let msg = StoreMsg::GenerateEngineChangeSet(cs, cb);
+        let msg = StoreMsg::GenerateEngineChangeSet(kvengine::EngineMetaChange::new(cs), cb);
         if let Err(e) = self.router.store_sender.send(msg) {
             error!("{} update storage class: send failed: {:?}", tag, e);
             return false;

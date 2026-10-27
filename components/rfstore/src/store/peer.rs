@@ -4740,7 +4740,7 @@ impl Peer {
 
     /// Propose a request.
     ///
-    /// Return true means the request has been proposed successfully.
+    /// Returns the exact Raft index when a log entry was accepted locally.
     pub fn propose(
         &mut self,
         ctx: &mut RaftContext,
@@ -4748,9 +4748,9 @@ impl Peer {
         mut cb: Callback,
         req: RaftCmdRequest,
         mut err_resp: RaftCmdResponse,
-    ) -> bool {
+    ) -> Option<u64> {
         if self.pending_remove {
-            return false;
+            return None;
         }
 
         self.adjust_witness_inflight(&ctx.cfg);
@@ -4768,17 +4768,19 @@ impl Peer {
         let res = match policy {
             RequestPolicy::ReadLocal | RequestPolicy::StaleRead => {
                 self.read_local(ctx, req, cb);
-                return false;
+                return None;
             }
             RequestPolicy::ReadIndex => {
-                return self.read_index(ctx, req, err_resp, cb);
+                self.read_index(ctx, req, err_resp, cb);
+                return None;
             }
             RequestPolicy::ProposeNormal => {
                 // TODO: check disk usage.
                 self.propose_normal(ctx, req)
             }
             RequestPolicy::ProposeTransferLeader => {
-                return self.propose_transfer_leader(ctx, req, cb);
+                self.propose_transfer_leader(ctx, req, cb);
+                return None;
             }
             RequestPolicy::ProposeConfChange => self.propose_conf_change(ctx, &req),
         };
@@ -4788,14 +4790,14 @@ impl Peer {
                 cmd_resp::bind_error(&mut err_resp, e);
                 cb.invoke_with_response(err_resp);
                 self.post_propose_fail(req_admin_cmd_type);
-                false
+                None
             }
             Ok(Either::Right(idx)) => {
                 if !cb.is_none() {
                     self.cmd_epoch_checker.attach_to_conflict_cmd(idx, cb);
                 }
                 self.post_propose_fail(req_admin_cmd_type);
-                false
+                None
             }
             Ok(Either::Left(idx)) => {
                 let has_applied_to_current_term = self.has_applied_to_current_term();
@@ -4833,7 +4835,7 @@ impl Peer {
                 if req_admin_cmd_type == Some(AdminCmdType::PrepareMerge) {
                     self.disable_apply_unpersisted_log(idx);
                 }
-                true
+                Some(idx)
             }
         }
     }

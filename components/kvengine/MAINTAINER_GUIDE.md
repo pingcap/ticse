@@ -426,6 +426,15 @@ files and failed/overflowing scans remain Unknown, including zero-size estimates
 W never loads or scans txn files for this quote. This component excludes
 initial-flush file inventory, pending generations, and full checkpoint/IO copies.
 
+Every normal immutable generation is also registered in a store-wide semantic
+obligation ledger before its `ShardData` is published. A move-only authority
+follows the DFS result through Raft proposal retries; the ledger entry is
+retired only after apply has published `ShardData` without that memtable.
+Process-local shard incarnations fence callbacks from snapshot/split/merge/
+restore replacements. Startup rebuilds txn-file summaries and the entire ledger
+from recovered immutable memtables before the flush worker starts. Quote or
+rebuild failure is represented as Unknown and never fails ordinary KV apply.
+
 ### 7.3 Flush Scheduling
 
 - Background flush worker consumes FlushMsg events.
@@ -925,6 +934,9 @@ Property handling during flush:
 - Apply flush verifies last memtable SnapVersion matches L0 SnapVersion.
 - Mismatch is fatal to avoid silent divergence.
 - After apply, the flushed memtable is freed asynchronously.
+- Applying a flush retires the matching normal-flush obligation only after the
+  new `ShardData` is published; DFS create, proposal, and commit are not release
+  points.
 
 Why:
 

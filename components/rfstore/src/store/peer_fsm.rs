@@ -6,7 +6,7 @@ use std::{
     collections::VecDeque,
     mem,
     ops::{Deref, DerefMut},
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Instant as StdInstant,
 };
 
@@ -2346,10 +2346,10 @@ impl<'a> PeerMsgHandler<'a> {
         trace_ctx: TraceContext,
         cb: Callback,
         store_meta: Option<&mut StoreMeta>,
-    ) {
+    ) -> Option<u64> {
         if self.fsm.peer.pending_remove {
             notify_req_region_removed(self.region_id(), cb);
-            return;
+            return None;
         }
         if self.fsm.peer.cold_state() != ColdPeerState::Regular && !is_read_only_raft_command(&msg)
         {
@@ -2391,7 +2391,7 @@ impl<'a> PeerMsgHandler<'a> {
         match self.pre_propose_raft_command(&msg) {
             Ok(Some(resp)) => {
                 cb.invoke_with_response(resp);
-                return;
+                return None;
             }
             Err(e) => {
                 debug!(
@@ -2402,7 +2402,7 @@ impl<'a> PeerMsgHandler<'a> {
                     "err" => %e,
                 );
                 cb.invoke_with_response(new_error(e));
-                return;
+                return None;
             }
             _ => (),
         }
@@ -2416,7 +2416,7 @@ impl<'a> PeerMsgHandler<'a> {
                 "err" => %e,
             );
             cb.invoke_with_response(new_error(e));
-            return;
+            return None;
         }
         if self.fsm.peer.witness_blocks_business(&self.ctx.cfg, &msg) {
             super::metrics::WITNESS_PRESSURE_WRITE_REJECTIONS.inc();
@@ -2429,11 +2429,11 @@ impl<'a> PeerMsgHandler<'a> {
                     "witness retained-log pressure",
                 ));
             cb.invoke_with_response(response);
-            return;
+            return None;
         }
         if !msg.get_requests().is_empty() && msg.get_requests()[0].has_ingest_sst() {
             self.propose_ingest_sst(msg, trace_ctx.clone(), cb);
-            return;
+            return None;
         }
 
         // Note:
@@ -2445,10 +2445,11 @@ impl<'a> PeerMsgHandler<'a> {
         let mut resp = RaftCmdResponse::default();
         let term = self.fsm.peer.term();
         bind_term(&mut resp, term);
-        self.fsm.peer.propose(self.ctx, trace_ctx, cb, msg, resp);
+        let proposed_index = self.fsm.peer.propose(self.ctx, trace_ctx, cb, msg, resp);
 
         // TODO: add timeout, if the command is not applied after timeout,
         // we will call the callback with timeout error.
+        proposed_index
     }
 
     fn propose_ingest_sst(&mut self, msg: RaftCmdRequest, trace_ctx: TraceContext, cb: Callback) {
@@ -3181,7 +3182,7 @@ impl<'a> PeerMsgHandler<'a> {
             "{} propose update schema file {:?}",
             tag, update_schema_meta
         );
-        self.propose_change_set(change_set, Callback::None);
+        self.propose_change_set(kvengine::EngineMetaChange::new(change_set), Callback::None);
     }
 
     fn check_schema(&mut self, shard: &Arc<Shard>, is_leader: bool) {
@@ -3289,7 +3290,7 @@ impl<'a> PeerMsgHandler<'a> {
             clear_columnar.set_restore_version(shard_meta.schema.restore_ver());
         }
         info!("{} propose clear_columnar", self.peer.tag());
-        self.propose_change_set(change_set, Callback::None);
+        self.propose_change_set(kvengine::EngineMetaChange::new(change_set), Callback::None);
     }
 
     fn on_clear_fts_index(&mut self) {
@@ -3304,7 +3305,7 @@ impl<'a> PeerMsgHandler<'a> {
         let fts_update = change_set.mut_fts_update();
         fts_update.set_clear_all(true);
         info!("{} propose clear_fts_index", self.peer.tag());
-        self.propose_change_set(change_set, Callback::None);
+        self.propose_change_set(kvengine::EngineMetaChange::new(change_set), Callback::None);
     }
 
     pub(crate) fn on_ingest_files(&mut self, mut cs: kvenginepb::ChangeSet, callback: Callback) {
@@ -3534,13 +3535,14 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    fn on_generate_engine_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {
+    fn on_generate_engine_change_set(&mut self, change: kvengine::EngineMetaChange, cb: Callback) {
         let tag = self.peer.tag();
-        info!("generate meta change event {:?}", &cs; "region" => tag);
-        self.propose_change_set(cs, cb);
+        info!("generate meta change event {:?}", &change; "region" => tag);
+        self.propose_change_set(change, cb);
     }
 
-    fn propose_change_set(&mut self, mut cs: kvenginepb::ChangeSet, cb: Callback) {
+    fn propose_change_set(&mut self, change: kvengine::EngineMetaChange, cb: Callback) {
+        let (mut cs, obligation) = change.into_parts();
         self.peer.attach_region_size(&mut cs);
         let tag = self.peer.tag();
         let mut req = self.new_raft_cmd_request();
@@ -3550,24 +3552,42 @@ impl<'a> PeerMsgHandler<'a> {
         req.set_custom_request(custom_req);
         let router = self.ctx.global.router.clone();
         let kv = self.ctx.global.engines.kv.clone();
+        let obligation = Arc::new(Mutex::new(obligation));
+        let callback_obligation = obligation.clone();
         let propose_cb = Callback::write(Box::new(move |resp| {
             if resp.response.get_header().has_error() {
                 let err_msg = resp.response.get_header().get_error().get_message();
                 warn!("{} failed to propose engine change set", tag; "err" => ?err_msg, "cs" => ?cs);
                 if err_msg.contains("raft: proposal dropped") {
                     // Proposal may dropped due to leader transfer in progress.
-                    router.send_store_engine_change_set(cs, cb);
+                    let obligation = callback_obligation.lock().unwrap().take();
+                    router.send_store_engine_change_set(
+                        kvengine::EngineMetaChange::from_parts(cs, obligation),
+                        cb,
+                    );
                 } else {
                     // Reset the state of flush worker or compactor.
+                    if let Some(obligation) = callback_obligation.lock().unwrap().take() {
+                        obligation.retry();
+                    }
                     kv.meta_committed(&cs, true);
                     cb.invoke_with_response(resp.response);
                 }
             } else {
                 info!("{} proposed meta change event", tag);
+                if let Some(obligation) = callback_obligation.lock().unwrap().take() {
+                    obligation.applied();
+                }
                 cb.invoke_with_response(resp.response);
             }
         }));
-        self.propose_raft_command(req, TraceContext::default(), propose_cb, None);
+        if let Some(index) =
+            self.propose_raft_command(req, TraceContext::default(), propose_cb, None)
+        {
+            if let Some(obligation) = obligation.lock().unwrap().as_ref() {
+                obligation.proposed(index);
+            }
+        }
         self.ctx.raft_metrics.propose.change_set.inc();
     }
 

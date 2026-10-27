@@ -195,6 +195,13 @@ impl Engine {
         // Arena treats it as a no-op.
         mem_table.seal();
 
+        // The quote must observe the same final properties as flush, and the
+        // obligation must be registered before the immutable generation is
+        // published through ShardData.
+        let props = shard.properties.to_pb(shard.id);
+        mem_table.set_properties(props);
+        self.register_normal_flush_obligation(shard, &mem_table);
+
         #[cfg(feature = "debug-trace-mem-table")]
         if !self.opts.for_restore {
             debug::trace_switch_mem_table(&shard, &mem_table, write_sequence);
@@ -217,8 +224,6 @@ impl Engine {
             force,
             write_sequence,
         );
-        let props = shard.properties.to_pb(shard.id);
-        mem_table.set_properties(props);
     }
 
     // Return `None` when mem table is switched.

@@ -2714,18 +2714,18 @@ impl<'a> StoreMsgHandler<'a> {
         }
     }
 
-    fn on_generate_engine_meta_change(&self, change_set: kvenginepb::ChangeSet, cb: Callback) {
-        debug!("store on generate engine meta change {:?}", &change_set);
+    fn on_generate_engine_meta_change(&self, change: kvengine::EngineMetaChange, cb: Callback) {
+        debug!("store on generate engine meta change {:?}", &change);
         // GenerateEngineMetaChange message is first sent to store handler,
         // Then send it to the router to create a raft log then propose this log,
         // replicate to followers.
-        let id = change_set.get_shard_id();
+        let id = change.get_shard_id();
         // GenerateEngineChangeSet callers wait for the callback, so delivery
         // failures must be reported instead of being silently dropped.
         self.ctx
             .global
             .router
-            .send_engine_change_set(id, change_set, cb);
+            .send_engine_change_set(id, change, cb);
     }
 
     fn on_propose_engine_change_set(

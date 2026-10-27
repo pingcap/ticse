@@ -321,13 +321,13 @@ fn build_test_engine_from_tester(
 
 #[derive(Clone)]
 struct TestMetaChangeListener {
-    sender: mpsc::Sender<pb::ChangeSet>,
+    sender: mpsc::Sender<EngineMetaChange>,
 }
 
 impl MetaChangeListener for TestMetaChangeListener {
-    fn on_change_set(&self, cs: pb::ChangeSet) {
+    fn on_change_set(&self, change: EngineMetaChange) {
         info!("on meta change listener");
-        self.sender.send(cs).unwrap();
+        self.sender.send(change).unwrap();
     }
 }
 
@@ -445,11 +445,11 @@ impl IdAllocator for EngineTesterCore {
 
 struct MetaListener {
     applier_tx: mpsc::Sender<ApplyTask>,
-    meta_rx: mpsc::Receiver<pb::ChangeSet>,
+    meta_rx: mpsc::Receiver<EngineMetaChange>,
 }
 
 impl MetaListener {
-    fn new(meta_rx: mpsc::Receiver<pb::ChangeSet>, applier_tx: mpsc::Sender<ApplyTask>) -> Self {
+    fn new(meta_rx: mpsc::Receiver<EngineMetaChange>, applier_tx: mpsc::Sender<ApplyTask>) -> Self {
         Self {
             meta_rx,
             applier_tx,
@@ -458,9 +458,9 @@ impl MetaListener {
 
     fn run(&self) {
         loop {
-            let cs = unwrap_or_return!(self.meta_rx.recv(), "meta_listener_a");
+            let change = unwrap_or_return!(self.meta_rx.recv(), "meta_listener_a");
             let (tx, rx) = mpsc::bounded(1);
-            let task = ApplyTask::new_cs(cs, tx);
+            let task = ApplyTask::new_meta_change(change, tx);
             self.applier_tx.send(task).unwrap();
             let res = unwrap_or_return!(rx.recv(), "meta_listener_b");
             unwrap_or_return!(res, "meta_listener_c");
@@ -514,6 +514,9 @@ impl Applier {
                     );
                 }
             }
+            if let Some(obligation) = task.normal_flush_obligation.take() {
+                obligation.applied();
+            }
             task.result_tx.send(Ok(seq)).unwrap();
         }
     }
@@ -522,6 +525,7 @@ impl Applier {
 pub struct ApplyTask {
     wb: Option<WriteBatch>,
     cs: Option<pb::ChangeSet>,
+    normal_flush_obligation: Option<NormalFlushObligation>,
     result_tx: mpsc::Sender<Result<u64 /* write_sequence */>>,
 }
 
@@ -531,6 +535,17 @@ impl ApplyTask {
         Self {
             wb: None,
             cs: Some(cs),
+            normal_flush_obligation: None,
+            result_tx,
+        }
+    }
+
+    fn new_meta_change(change: EngineMetaChange, result_tx: mpsc::Sender<Result<u64>>) -> Self {
+        let (cs, normal_flush_obligation) = change.into_parts();
+        Self {
+            wb: None,
+            cs: Some(cs),
+            normal_flush_obligation,
             result_tx,
         }
     }
@@ -539,6 +554,7 @@ impl ApplyTask {
         Self {
             wb: Some(wb),
             cs: None,
+            normal_flush_obligation: None,
             result_tx,
         }
     }
@@ -583,6 +599,7 @@ impl Splitter {
         let task = ApplyTask {
             cs: Some(cs),
             wb: None,
+            normal_flush_obligation: None,
             result_tx: tx,
         };
         self.apply_sender.send(task).unwrap();

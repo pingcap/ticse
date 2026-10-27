@@ -600,6 +600,7 @@ impl EngineCore {
         let old_data = shard.get_data();
         let mut new_mem_tbls = old_data.mem_tbls.clone();
         let flush_version = flush.get_version().into();
+        let mut removed_snap_version = None;
         if flush.has_l0_create() || !flush.get_l0_creates().is_empty() {
             let mut l0s = vec![];
             if flush.has_l0_create() {
@@ -647,6 +648,7 @@ impl EngineCore {
             builder.set_columnar_levels(col_levels);
             builder.set_persisted_version(flush_version);
             shard.set_data(builder.build());
+            removed_snap_version = Some(last_version);
             self.send_free_mem_msg(FreeMemMsg::FreeMem(last));
         } else {
             // If there is no L0Create, it means the mem-table is empty during flush.
@@ -659,8 +661,17 @@ impl EngineCore {
                 builder.set_mem_tbls(new_mem_tbls);
                 builder.set_persisted_version(flush_version);
                 shard.set_data(builder.build());
+                removed_snap_version = Some(last.get_snap_version());
                 self.send_free_mem_msg(FreeMemMsg::FreeMem(last));
             }
+        }
+        if let Some(snap_version) = removed_snap_version {
+            self.normal_flush_obligations.complete_applied(
+                shard.id,
+                shard.ver,
+                shard.normal_flush_incarnation(),
+                snap_version,
+            );
         }
         shard.clear_finished_txn_file_refs(flush.version.into());
     }
@@ -718,6 +729,7 @@ impl EngineCore {
         shard.clear_finished_txn_file_refs(max_flushed_mem_tbl_version);
 
         store_bool(&shard.initial_flushed, true);
+        self.reconcile_normal_flush_obligations(shard, false);
         // Switched memtables can't be flushed until initial flush finished, so we
         // trigger it actively.
         if let Err(err) = self.trigger_flush(shard) {

@@ -30,6 +30,7 @@ pub mod engine;
 mod error;
 pub mod flush;
 pub mod flush_debt;
+mod flush_obligation;
 pub mod ia;
 pub mod limiter;
 pub mod meta;
@@ -75,6 +76,11 @@ pub use dfs::Tagging;
 pub use engine::*;
 pub use error::*;
 use flush::*;
+pub use flush_obligation::{EngineMetaChange, NormalFlushObligation};
+#[cfg(any(test, feature = "testexport"))]
+pub use flush_obligation::{
+    NormalFlushObligationEntry, NormalFlushObligationPhase, NormalFlushObligationSnapshot,
+};
 pub use meta::*;
 pub use mvcc::*;
 pub use options::*;

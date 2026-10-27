@@ -57,7 +57,7 @@ pub enum PeerMsg {
     /// bad things happen like some peers will be considered dead in the
     /// group.
     SignificantMsg(SignificantMsg),
-    GenerateEngineChangeSet(kvenginepb::ChangeSet, Callback),
+    GenerateEngineChangeSet(kvengine::EngineMetaChange, Callback),
     ApplySnapshotResult(kvenginepb::ChangeSet),
     PrepareChangeSetResult(
         kvengine::Result<kvengine::ChangeSet>,
@@ -249,7 +249,7 @@ pub enum StoreMsg {
     StoreUnreachable {
         store_id: u64,
     },
-    GenerateEngineChangeSet(kvenginepb::ChangeSet, Callback),
+    GenerateEngineChangeSet(kvengine::EngineMetaChange, Callback),
     ProposeEngineChangeSet {
         region_id: u64,
         cs: kvenginepb::ChangeSet,
