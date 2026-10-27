@@ -542,12 +542,9 @@ impl ApplyTask {
 
     fn new_meta_change(change: EngineMetaChange, result_tx: mpsc::Sender<Result<u64>>) -> Self {
         let (cs, normal_flush_obligation) = change.into_parts();
-        Self {
-            wb: None,
-            cs: Some(cs),
-            normal_flush_obligation,
-            result_tx,
-        }
+        let mut task = Self::new_cs(cs, result_tx);
+        task.normal_flush_obligation = normal_flush_obligation;
+        task
     }
 
     pub fn new_wb(wb: WriteBatch, result_tx: mpsc::Sender<Result<u64>>) -> Self {
