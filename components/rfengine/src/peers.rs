@@ -649,7 +649,7 @@ mod tests {
         assert_eq!(sample.last_index, 9);
         assert_eq!(sample.truncated_index, 5);
         std::fs::remove_file(&path).unwrap();
-        assert!(peers.retained_log_usage(10).is_err());
+        peers.retained_log_usage(10).unwrap_err();
         let mut batch = WriteBatch::new();
         batch.truncate_raft_log(10, 20, 0, 9);
         peers.apply(&batch, 0);

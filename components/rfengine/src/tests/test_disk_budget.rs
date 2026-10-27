@@ -103,7 +103,7 @@ fn test_split_transfers_credit_and_uncertain_io_does_not_cancel_debt() {
     let mut owner = budget
         .try_reserve(&[charge(1, 500), charge(2, 400)], 0)
         .unwrap();
-    assert!(owner.split(&[charge(1, 200), charge(2, 401)]).is_err());
+    owner.split(&[charge(1, 200), charge(2, 401)]).unwrap_err();
     assert_eq!(budget.available_bytes(1).unwrap(), 500);
     let io = owner
         .split(&[charge(1, 200), charge(2, 100)])
@@ -160,10 +160,10 @@ fn test_invalid_charge_and_floor_do_not_mutate_pending_bytes() {
     let budget = budget();
     sample(&budget, Some(u64::MAX), Some(1000));
     for charges in [vec![charge(99, 1)], vec![charge(1, u64::MAX), charge(1, 1)]] {
-        assert!(budget.try_reserve(&charges, 0).is_err());
+        budget.try_reserve(&charges, 0).unwrap_err();
         assert_eq!(budget.available_bytes(1).unwrap(), u64::MAX);
     }
-    assert!(budget.try_reserve(&[charge(1, 1)], u64::MAX).is_err());
+    budget.try_reserve(&[charge(1, 1)], u64::MAX).unwrap_err();
     assert_eq!(budget.available_bytes(1).unwrap(), u64::MAX);
 }
 
@@ -176,7 +176,7 @@ fn test_maintenance_window_keeps_pending_escrow_across_rewrite_and_sampling() {
         .unwrap();
     assert_eq!(budget.available_bytes(1).unwrap(), 1600);
     let mut lease = window.try_lease().unwrap();
-    assert!(window.try_lease().is_err());
+    window.try_lease().unwrap_err();
     let before_write = budget.begin_sample();
     lease.begin_io();
     lease.complete_io();
@@ -186,10 +186,9 @@ fn test_maintenance_window_keeps_pending_escrow_across_rewrite_and_sampling() {
     std::fs::remove_file(dir.path().join("old")).unwrap();
     lease.retire_manifest(old, dir.path()).unwrap();
     assert!(budget.finish_sample(before_write, &[Some(2000), Some(2000)]));
-    assert!(
-        window.try_lease().is_err(),
-        "sample begun before retirement cannot authorize reuse"
-    );
+    window
+        .try_lease()
+        .expect_err("sample begun before retirement cannot authorize reuse");
     sample(&budget, Some(2000), Some(2000));
     assert_eq!(
         budget.available_bytes(1).unwrap(),
@@ -198,7 +197,7 @@ fn test_maintenance_window_keeps_pending_escrow_across_rewrite_and_sampling() {
     );
     let unused = window.try_lease().unwrap();
     drop(unused); // No IO started, so the same prepaid window remains usable.
-    assert!(window.try_lease().is_ok());
+    drop(window.try_lease().unwrap());
     drop(window);
     assert_eq!(budget.available_bytes(1).unwrap(), 2000);
 }
@@ -221,10 +220,9 @@ fn test_maintenance_window_failed_io_never_refunds_or_reuses_peak() {
     ));
     sample(&budget, Some(700), Some(1000));
     assert_eq!(budget.available_bytes(1).unwrap(), 400);
-    assert!(
-        window.try_lease().is_err(),
-        "free space cannot replace physical retirement"
-    );
+    window
+        .try_lease()
+        .expect_err("free space cannot replace physical retirement");
     drop(window);
     assert_eq!(budget.available_bytes(1).unwrap(), 700);
 }
@@ -236,7 +234,9 @@ fn test_maintenance_growth_is_atomic_on_independent_devices() {
     let window = budget
         .reserve_maintenance_window(&[charge(1, 200), charge(2, 200)], 0)
         .unwrap();
-    assert!(window.grow(&[charge(1, 100), charge(2, 201)], 0).is_err());
+    window
+        .grow(&[charge(1, 100), charge(2, 201)], 0)
+        .unwrap_err();
     assert_eq!(budget.available_bytes(1).unwrap(), 800);
     assert_eq!(budget.available_bytes(2).unwrap(), 300);
     window.grow(&[charge(1, 100), charge(2, 100)], 0).unwrap();
@@ -259,14 +259,14 @@ fn test_maintenance_retirement_error_invalidates_samples_without_double_write_de
     let old = std::fs::File::create(dir.path().join("old")).unwrap();
     std::fs::remove_file(dir.path().join("old")).unwrap();
     let missing = dir.path().join("missing");
-    assert!(lease.retire_manifest(old, &missing).is_err());
+    lease.retire_manifest(old, &missing).unwrap_err();
     assert!(!budget.finish_sample(sampled_before_retirement, &[Some(1000), Some(1000)]));
-    assert!(window.retry_manifest_retirement().is_err());
+    window.retry_manifest_retirement().unwrap_err();
     std::fs::create_dir(&missing).unwrap();
     window.retry_manifest_retirement().unwrap();
-    assert!(window.try_lease().is_err());
+    window.try_lease().unwrap_err();
     sample(&budget, Some(700), Some(1000));
-    assert!(window.try_lease().is_ok());
+    drop(window.try_lease().unwrap());
     assert_eq!(budget.available_bytes(1).unwrap(), 400);
 }
 
@@ -278,8 +278,8 @@ fn test_maintenance_peak_checked_before_io_and_linked_manifest_is_not_retired() 
         .reserve_maintenance_window(&[charge(1, 300)], 0)
         .unwrap();
     let mut lease = window.try_lease().unwrap();
-    assert!(lease.check_write_bound(&[charge(1, 301)]).is_err());
-    assert!(lease.check_write_bound(&[charge(2, 1)]).is_err());
+    lease.check_write_bound(&[charge(1, 301)]).unwrap_err();
+    lease.check_write_bound(&[charge(2, 1)]).unwrap_err();
     lease
         .check_write_bound(&[charge(1, 150), charge(1, 150)])
         .unwrap();
@@ -287,11 +287,10 @@ fn test_maintenance_peak_checked_before_io_and_linked_manifest_is_not_retired() 
     lease.complete_io();
     let dir = tempfile::tempdir().unwrap();
     let linked = std::fs::File::create(dir.path().join("still-linked")).unwrap();
-    assert!(lease.retire_manifest(linked, dir.path()).is_err());
-    assert!(
-        window.retry_manifest_retirement().is_err(),
-        "linked old state cannot be repaired by syncing an arbitrary directory"
-    );
+    lease.retire_manifest(linked, dir.path()).unwrap_err();
+    window
+        .retry_manifest_retirement()
+        .expect_err("linked old state cannot be repaired by syncing an arbitrary directory");
     sample(&budget, Some(700), Some(1000));
-    assert!(window.try_lease().is_err());
+    window.try_lease().unwrap_err();
 }

@@ -500,10 +500,10 @@ mod tests {
         let fragmented = layout.quote_owner(small).unwrap();
         assert!(fragmented.primary.bytes > single.primary.bytes + 1023 * 4096);
         small.uncompressed_bytes = u64::MAX;
-        assert!(layout.quote_owner(small).is_err());
+        layout.quote_owner(small).unwrap_err();
         small = limits();
         small.ready_batches = 0;
-        assert!(layout.quote_owner(small).is_err());
+        layout.quote_owner(small).unwrap_err();
     }
 
     #[test]
@@ -528,11 +528,9 @@ mod tests {
         let layout = LocalIoLayout::open(&data, None, Some(&secondary), 1 << 20, 0).unwrap();
         let budget = layout.new_budget(100).unwrap();
         assert!(layout.refresh_space(&budget));
-        assert!(
-            budget
-                .available_bytes(data.metadata().unwrap().dev())
-                .is_ok()
-        );
+        budget
+            .available_bytes(data.metadata().unwrap().dev())
+            .unwrap();
         std::fs::remove_dir(&secondary).unwrap();
         assert!(layout.refresh_space(&budget));
         assert!(matches!(
@@ -548,7 +546,7 @@ mod tests {
         let alias = dir.path().join("alias");
         std::fs::create_dir(&data).unwrap();
         std::os::unix::fs::symlink(&data, &alias).unwrap();
-        assert!(LocalIoLayout::open(&data, Some(&alias), None, 1 << 20, 0).is_err());
-        assert!(LocalIoLayout::open(&data, None, Some(&alias), 1 << 20, 0).is_err());
+        LocalIoLayout::open(&data, Some(&alias), None, 1 << 20, 0).unwrap_err();
+        LocalIoLayout::open(&data, None, Some(&alias), 1 << 20, 0).unwrap_err();
     }
 }

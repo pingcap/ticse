@@ -916,10 +916,10 @@ mod tests {
         let mut rewrite = rfenginepb::ChangeSet::default();
         rewrite.epoch_id = 12;
         manifest.handle_compaction(rewrite).unwrap();
-        assert!(window.try_lease().is_err());
+        window.try_lease().unwrap_err();
         let mut next = rfenginepb::ChangeSet::default();
         next.epoch_id = 23;
-        assert!(manifest.handle_compaction(next.clone()).is_err());
+        manifest.handle_compaction(next.clone()).unwrap_err();
         assert_eq!(
             manifest.epoch_id, 12,
             "temporary escrow unavailability must not advance epoch"
@@ -1013,7 +1013,7 @@ mod tests {
                     assert_eq!(actual, ranges, "{}", desc);
                 }
                 None => {
-                    assert!(result.is_err(), "{}", desc);
+                    result.expect_err(desc);
                 }
             }
         }

@@ -236,7 +236,7 @@ mod tests {
             "unwired IO cannot certify reclamation"
         );
         assert!(owner.consume_proof(backend_proof(&current)));
-        assert!(owner.begin_write().is_err());
+        owner.begin_write().unwrap_err();
     }
 
     #[test]
@@ -249,7 +249,7 @@ mod tests {
         let recovered = restarted.register(id, 7).unwrap();
         assert!(restarted.try_proof(&barrier).is_none());
         assert!(!recovered.consume_proof(backend_proof(&barrier)));
-        assert!(first.register(id, 8).is_err());
+        first.register(id, 8).unwrap_err();
     }
 
     #[test]
