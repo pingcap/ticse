@@ -34,6 +34,7 @@ pub mod ticker;
 pub mod transport;
 pub mod util;
 pub mod witness_admission;
+pub mod witness_drain;
 mod witness_log_budget;
 mod witness_pressure;
 pub mod worker;

@@ -1,0 +1,777 @@
+// Copyright 2026 PingCAP, Inc.
+
+//! Store-wide ownership of a pre-reserved witness recovery window. Choosing an
+//! owner and holding its complete IO bundle are one atomic decision. Logical
+//! checkpoint progress never releases this owner without backend reclamation.
+
+use std::sync::Mutex;
+
+use bytes::{Buf, BufMut};
+use kvproto::metapb::{Region, RegionEpoch};
+use raft_proto::eraftpb::Entry;
+use rfengine::{OwnerIoBundle, OwnerIoLimits, OwnerIoSession, OwnerIoUsage, RfEngine, WriteBatch};
+use uuid::Uuid;
+
+use super::witness_pressure::is_business_entry;
+use crate::{Error, Result};
+
+// Store-owned metadata deliberately survives peer removal, like namespace
+// capability fences. Its lifecycle is separate from region tombstone cleanup.
+const DRAIN_OWNER_KEY: &[u8] = b"\x0ewitness-drain-v1";
+const RECORD_VERSION: u64 = 2;
+const RECORD_BYTES: usize = 21 * 8 + 16;
+
+/// Fixed limits of one drain episode. A term change cannot renew either limit.
+#[derive(Clone, Copy, Debug)]
+pub struct DrainLimits {
+    /// Payload allowance for this episode, never renewed by terms or restart.
+    pub business_bytes: u64,
+    /// Complete finite all-copy plan, produced from the admitted metadata and
+    /// control plan. A raw byte sum or per-Region pressure hint is
+    /// insufficient.
+    pub io: OwnerIoLimits,
+}
+
+/// Log/checkpoint state before the first entry borrows the recovery window.
+#[derive(Clone, Copy, Debug)]
+pub struct DrainStart {
+    pub data_persisted_index: u64,
+    pub truncated_index: u64,
+    pub last_index: u64,
+}
+
+/// Stable owner identity and bounded debt, persisted with its accepted logs.
+#[derive(Clone, Debug)]
+pub struct DrainOwnerRecord {
+    id: Uuid,
+    region_id: u64,
+    peer_id: u64,
+    term: u64,
+    epoch: RegionEpoch,
+    limits: DrainLimits,
+    business_used: u64,
+    io_used: OwnerIoUsage,
+    required_data_index: u64,
+    accepted_through: u64,
+    initial_data_index: u64,
+    initial_truncated_index: u64,
+}
+
+impl DrainOwnerRecord {
+    /// Describe a candidate; `StoreDrainOwner::try_select` is the only
+    /// operation that chooses it and acquires the corresponding complete
+    /// physical bundle.
+    pub fn candidate(
+        region: &Region,
+        peer_id: u64,
+        term: u64,
+        start: DrainStart,
+        limits: DrainLimits,
+    ) -> Result<Self> {
+        if term == 0
+            || region.get_id() == 0
+            || limits.business_bytes == 0
+            || limits.io.ready_batches == 0
+            || limits.io.log_entries == 0
+            || limits.io.peer_images < 2
+            || limits.io.uncompressed_bytes < limits.business_bytes
+            || limits.io.manifest_growth_bytes == 0
+            || !region
+                .get_peers()
+                .iter()
+                .any(|peer| peer.get_id() == peer_id && peer.get_is_witness())
+            || start.truncated_index > start.data_persisted_index
+            || start.data_persisted_index > start.last_index
+        {
+            return Err(tikv_util::box_err!("invalid witness drain candidate"));
+        }
+        Ok(Self {
+            id: Uuid::new_v4(),
+            region_id: region.get_id(),
+            peer_id,
+            term,
+            epoch: region.get_region_epoch().clone(),
+            limits,
+            business_used: 0,
+            io_used: OwnerIoUsage::default(),
+            required_data_index: start.last_index,
+            accepted_through: start.last_index,
+            initial_data_index: start.data_persisted_index,
+            initial_truncated_index: start.truncated_index,
+        })
+    }
+
+    /// Identity of this one drain episode, stable across restart.
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+    /// Region that exclusively owns the Store recovery window.
+    pub fn region_id(&self) -> u64 {
+        self.region_id
+    }
+    /// Witness peer covered by the original physical bundle.
+    pub fn peer_id(&self) -> u64 {
+        self.peer_id
+    }
+    /// Immutable original business and all-copy IO limits.
+    pub fn limits(&self) -> DrainLimits {
+        self.limits
+    }
+    /// Persisted cumulative business payload, including overwritten debt.
+    pub fn business_used(&self) -> u64 {
+        self.business_used
+    }
+    /// Checkpoint needed to cover the surviving accepted business prefix.
+    pub fn required_data_index(&self) -> u64 {
+        self.required_data_index
+    }
+
+    /// Remaining all-copy work after a restart. Completed and uncertain IO is
+    /// accounted by fresh physical samples; original limits never replenish.
+    pub fn remaining_io(&self) -> Result<OwnerIoLimits> {
+        self.limits
+            .io
+            .remaining(self.io_used)
+            .map_err(|error| Error::Other(Box::new(error)))
+    }
+
+    /// Same-batch persisted consumption of the original complete IO plan.
+    pub fn io_used(&self) -> OwnerIoUsage {
+        self.io_used
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut value = Vec::with_capacity(RECORD_BYTES);
+        value.put_u64_le(RECORD_VERSION);
+        value.extend_from_slice(self.id.as_bytes());
+        for word in [
+            self.region_id,
+            self.peer_id,
+            self.term,
+            self.epoch.get_version(),
+            self.epoch.get_conf_ver(),
+            self.limits.business_bytes,
+            self.business_used,
+            self.required_data_index,
+            self.accepted_through,
+            self.initial_data_index,
+            self.initial_truncated_index,
+            self.limits.io.uncompressed_bytes,
+            self.limits.io.log_entries,
+            self.limits.io.peer_images,
+            self.limits.io.ready_batches,
+            self.limits.io.manifest_growth_bytes,
+            self.io_used.uncompressed_bytes,
+            self.io_used.log_entries,
+            self.io_used.ready_batches,
+            self.io_used.manifest_growth_bytes,
+        ] {
+            value.put_u64_le(word);
+        }
+        debug_assert_eq!(value.len(), RECORD_BYTES);
+        value
+    }
+
+    fn decode(mut value: &[u8]) -> Result<Self> {
+        if value.len() != RECORD_BYTES || value.get_u64_le() != RECORD_VERSION {
+            return Err(tikv_util::box_err!("invalid witness drain record format"));
+        }
+        let id = Uuid::from_slice(&value[..16])
+            .map_err(|_| Error::Other(tikv_util::box_err!("invalid witness drain identity")))?;
+        value.advance(16);
+        let region_id = value.get_u64_le();
+        let peer_id = value.get_u64_le();
+        let term = value.get_u64_le();
+        let mut epoch = RegionEpoch::default();
+        epoch.set_version(value.get_u64_le());
+        epoch.set_conf_ver(value.get_u64_le());
+        let business_limit = value.get_u64_le();
+        let business_used = value.get_u64_le();
+        let required_data_index = value.get_u64_le();
+        let accepted_through = value.get_u64_le();
+        let initial_data_index = value.get_u64_le();
+        let initial_truncated_index = value.get_u64_le();
+        let io = OwnerIoLimits {
+            uncompressed_bytes: value.get_u64_le(),
+            log_entries: value.get_u64_le(),
+            peer_images: value.get_u64_le(),
+            ready_batches: value.get_u64_le(),
+            manifest_growth_bytes: value.get_u64_le(),
+        };
+        let io_used = OwnerIoUsage {
+            uncompressed_bytes: value.get_u64_le(),
+            log_entries: value.get_u64_le(),
+            ready_batches: value.get_u64_le(),
+            manifest_growth_bytes: value.get_u64_le(),
+        };
+        io.remaining(io_used)
+            .map_err(|error| Error::Other(Box::new(error)))?;
+        if id.is_nil()
+            || region_id == 0
+            || peer_id == 0
+            || term == 0
+            || business_limit == 0
+            || io.ready_batches == 0
+            || io.log_entries == 0
+            || io.peer_images < 2
+            || io.uncompressed_bytes < business_limit
+            || io.manifest_growth_bytes == 0
+            || business_used > business_limit
+            || required_data_index > accepted_through
+            || initial_truncated_index > initial_data_index
+        {
+            return Err(tikv_util::box_err!(
+                "invalid witness drain record invariants"
+            ));
+        }
+        Ok(Self {
+            id,
+            region_id,
+            peer_id,
+            term,
+            epoch,
+            limits: DrainLimits {
+                business_bytes: business_limit,
+                io,
+            },
+            business_used,
+            io_used,
+            required_data_index,
+            accepted_through,
+            initial_data_index,
+            initial_truncated_index,
+        })
+    }
+}
+
+struct CurrentOwner {
+    record: DrainOwnerRecord,
+    bundle: Option<OwnerIoBundle>,
+    // Ordinary Raft persistence only. It never proves async-copy completion,
+    // physical retirement or permission to roll the owner to another Region.
+    durable: bool,
+    publishing: bool,
+    last_ready: u64,
+    session: Option<OwnerIoSession>,
+}
+
+/// Result of an atomic owner choice. Existing debt is never displaced by a
+/// second Region, a larger proposed limit, a new term, or a new configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrainSelection {
+    Selected(Uuid),
+    Existing(Uuid),
+    Busy,
+}
+
+/// Owner state shared by every peer on one Store. Selection, complete backend
+/// reservation, and owner identity are serialized. This controller is not an
+/// admission gate by itself: before-step queue/flush-debt planning must provide
+/// and retain the complete finite plan before production activation.
+pub struct StoreDrainOwner {
+    generation: Uuid,
+    owner: Mutex<Option<CurrentOwner>>,
+}
+
+impl StoreDrainOwner {
+    /// Restore ownership before any Region can borrow a recovery window. The
+    /// disk bundle remains unfunded until all current physical devices have
+    /// reliable samples and `restore_bundle` succeeds.
+    pub fn load(raft: &RfEngine) -> Result<Self> {
+        let owner = match raft.get_state(0, DRAIN_OWNER_KEY) {
+            Some(value) => Some(CurrentOwner {
+                record: DrainOwnerRecord::decode(&value)?,
+                bundle: None,
+                durable: true,
+                publishing: true,
+                last_ready: 0,
+                session: None,
+            }),
+            None => None,
+        };
+        Ok(Self {
+            generation: Uuid::new_v4(),
+            owner: Mutex::new(owner),
+        })
+    }
+
+    /// Reserve the entire owner bundle once. Other Regions cannot select an
+    /// owner while this choice, reservation, or first Ready is pending.
+    pub fn try_select(
+        &self,
+        candidate: DrainOwnerRecord,
+        raft: &RfEngine,
+    ) -> Result<DrainSelection> {
+        let mut owner = self.owner.lock().unwrap();
+        if let Some(current) = owner.as_ref() {
+            return Ok(
+                if current.record.region_id == candidate.region_id
+                    && current.record.peer_id == candidate.peer_id
+                {
+                    DrainSelection::Existing(current.record.id)
+                } else {
+                    DrainSelection::Busy
+                },
+            );
+        }
+        let bundle = raft.reserve_owner_io(candidate.limits.io, candidate.io_used)?;
+        let session = raft.register_owner_io(candidate.id, candidate.peer_id)?;
+        let id = candidate.id;
+        *owner = Some(CurrentOwner {
+            record: candidate,
+            bundle: Some(bundle),
+            durable: false,
+            publishing: false,
+            last_ready: 0,
+            session: Some(session),
+        });
+        Ok(DrainSelection::Selected(id))
+    }
+
+    /// Re-fund an existing persisted owner, never create a new episode.
+    /// Physical samples already account for old written files, including
+    /// uncertain IO.
+    pub fn restore_bundle(&self, id: Uuid, raft: &RfEngine) -> Result<()> {
+        let mut guard = self.owner.lock().unwrap();
+        let current = matching_owner(&mut guard, id)?;
+        if current.bundle.is_some() {
+            return Ok(());
+        }
+        let bundle = raft.reserve_owner_io(current.record.limits.io, current.record.io_used)?;
+        let session = raft.register_owner_io(id, current.record.peer_id)?;
+        current.bundle = Some(bundle);
+        current.session = Some(session);
+        Ok(())
+    }
+
+    /// Fund a previously admitted real Ready and persist its progress in the
+    /// same batch. This is not a late admission decision: its whole finite IO
+    /// plan must already have been reserved before stepping the message.
+    /// Metadata-only receipt/prepare messages are not proof of append success.
+    pub fn prepare_ready(
+        &self,
+        id: Uuid,
+        ready: DrainReady<'_>,
+        batch: &mut WriteBatch,
+    ) -> Result<DrainReadyToken> {
+        let mut guard = self.owner.lock().unwrap();
+        let current = matching_owner(&mut guard, id)?;
+        if current.bundle.is_none() {
+            return Err(tikv_util::box_err!("unfunded witness drain owner"));
+        }
+        if ready.number == 0
+            || ready.number <= current.last_ready
+            || ready.term < current.record.term
+            || ready.epoch.get_version() < current.record.epoch.get_version()
+            || ready.epoch.get_conf_ver() < current.record.epoch.get_conf_ver()
+        {
+            return Err(tikv_util::box_err!("stale witness drain Ready"));
+        }
+        let mut record = current.record.clone();
+        if ready.entries.iter().any(|entry| entry.index == 0)
+            || ready
+                .entries
+                .windows(2)
+                .any(|pair| pair[0].index.checked_add(1) != Some(pair[1].index))
+        {
+            return Err(tikv_util::box_err!("non-contiguous witness drain Ready"));
+        }
+        if let Some(first) = ready.entries.first() {
+            // Raft may overwrite an uncommitted old-term tail. The discarded
+            // payload still consumes physical debt until backend reclamation,
+            // but does not demand a checkpoint beyond the surviving log.
+            if first.index <= record.accepted_through {
+                record.required_data_index = record
+                    .required_data_index
+                    .min(first.index.saturating_sub(1));
+            }
+            for entry in ready.entries {
+                if is_business_entry(entry) {
+                    record.business_used = record
+                        .business_used
+                        .checked_add(entry.data.len() as u64)
+                        .ok_or_else(|| {
+                            Error::Other(tikv_util::box_err!("witness drain byte overflow"))
+                        })?;
+                    record.required_data_index = record.required_data_index.max(entry.index);
+                }
+            }
+            record.accepted_through = ready.entries.last().unwrap().index;
+        }
+        if record.business_used > record.limits.business_bytes {
+            return Err(tikv_util::box_err!(
+                "witness drain business window exhausted"
+            ));
+        }
+        record.term = ready.term;
+        record.epoch = ready.epoch.clone();
+        let session = current.session.as_ref().ok_or_else(|| {
+            Error::Other(tikv_util::box_err!(
+                "witness owner IO session is not restored"
+            ))
+        })?;
+        // Include a fixed-size marker before funding. The returned usage only
+        // changes its fixed-width words; actual WB shape remains unchanged.
+        batch.set_state(0, 0, 0, DRAIN_OWNER_KEY, &record.encode());
+        record.io_used = current
+            .bundle
+            .as_mut()
+            .unwrap()
+            .fund_write(batch, session.begin_write()?)
+            .map_err(|error| Error::Other(Box::new(error)))?;
+        batch.set_state(0, 0, 0, DRAIN_OWNER_KEY, &record.encode());
+        current.record = record;
+        current.last_ready = ready.number;
+        current.durable = false;
+        current.publishing = true;
+        Ok(DrainReadyToken {
+            generation: self.generation,
+            owner: id,
+            number: ready.number,
+        })
+    }
+
+    /// Observe the ordinary Ready persistence callback. Stale owners cannot
+    /// acknowledge a different episode, and callbacks never release disk debt.
+    pub fn on_persisted(&self, token: DrainReadyToken) {
+        if token.generation != self.generation {
+            return;
+        }
+        let mut guard = self.owner.lock().unwrap();
+        if let Some(current) = guard
+            .as_mut()
+            .filter(|current| current.record.id == token.owner)
+        {
+            if current.publishing && token.number == current.last_ready {
+                current.durable = true;
+            }
+        }
+    }
+
+    /// Cancel only a tentative choice that has never published an IO batch.
+    /// Once publishing begins, even an IO error is debt until verified reclaim.
+    pub fn cancel_unpublished(&self, id: Uuid) -> bool {
+        let mut guard = self.owner.lock().unwrap();
+        let can_cancel = guard.as_ref().is_some_and(|current| {
+            current.record.id == id
+                && !current.durable
+                && !current.publishing
+                && current.record.business_used == 0
+        });
+        if can_cancel {
+            *guard = None;
+        }
+        can_cancel
+    }
+
+    /// Inspect the current fixed limits and cumulative counters without
+    /// releasing it.
+    pub fn record(&self) -> Option<DrainOwnerRecord> {
+        self.owner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|current| current.record.clone())
+    }
+
+    /// This is only the logical half of release eligibility. It deliberately
+    /// leaves the owner and its bundle in place. Backend reclamation/reuse and
+    /// fresh per-device capacity must be verified separately before clearing.
+    pub fn logical_reclaim_ready(&self, id: Uuid, progress: DrainReclaimProgress) -> bool {
+        self.owner.lock().unwrap().as_ref().is_some_and(|current| {
+            current.record.id == id
+                && current.durable
+                && progress.data_persisted_index >= current.record.required_data_index
+                && progress.control_applied_index >= current.record.accepted_through
+                && progress.truncated_index >= current.record.required_data_index
+                && !progress.has_parent
+                && !progress.has_dependents
+        })
+    }
+}
+
+/// Acknowledgement identity issued only while preparing the real owner batch.
+/// A pre-restart Ready callback cannot acknowledge a recovered owner, even if
+/// both processes used the same persisted owner UUID and Ready number.
+#[must_use]
+#[derive(Debug)]
+pub struct DrainReadyToken {
+    generation: Uuid,
+    owner: Uuid,
+    number: u64,
+}
+
+/// Actual new entries returned by raft-rs in one Ready, before they are moved
+/// into the peer's rfengine batch.
+pub struct DrainReady<'a> {
+    pub number: u64,
+    pub term: u64,
+    pub epoch: &'a RegionEpoch,
+    pub entries: &'a [Entry],
+}
+
+/// Caller-observed logical fences; this type is not a backend reclaim proof.
+pub struct DrainReclaimProgress {
+    pub data_persisted_index: u64,
+    pub control_applied_index: u64,
+    pub truncated_index: u64,
+    pub has_parent: bool,
+    pub has_dependents: bool,
+}
+
+fn matching_owner(current: &mut Option<CurrentOwner>, id: Uuid) -> Result<&mut CurrentOwner> {
+    current
+        .as_mut()
+        .filter(|current| current.record.id == id)
+        .ok_or_else(|| Error::Other(tikv_util::box_err!("stale witness drain owner")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Barrier};
+
+    use rfengine::{IoAdmissionConfig, RfEngineConfig};
+    use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
+
+    use super::*;
+
+    fn engine() -> (RfEngine, tempfile::TempDir) {
+        set_properties(Some(GroupProperties::default()));
+        let directory = tempfile::tempdir().unwrap();
+        let engine = RfEngine::open_with_io_budget(
+            directory.path(),
+            &RfEngineConfig::default(),
+            None,
+            None,
+            IoAdmissionConfig {
+                minimum_free: 0,
+                admission_headroom: 0,
+            },
+        )
+        .unwrap();
+        (engine, directory)
+    }
+
+    fn candidate(region_id: u64, term: u64) -> DrainOwnerRecord {
+        let mut region = crate::store::initial_region(1, region_id, region_id);
+        region.mut_peers()[0].set_is_witness(true);
+        DrainOwnerRecord::candidate(
+            &region,
+            region_id,
+            term,
+            DrainStart {
+                data_persisted_index: 5,
+                truncated_index: 5,
+                last_index: 5,
+            },
+            DrainLimits {
+                business_bytes: 1024,
+                io: OwnerIoLimits {
+                    uncompressed_bytes: 1 << 20,
+                    log_entries: 64,
+                    peer_images: 2,
+                    ready_batches: 16,
+                    manifest_growth_bytes: 1 << 20,
+                },
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_store_drain_selects_one_backend_bundle_across_regions() {
+        let (engine, _directory) = engine();
+        let owner = Arc::new(StoreDrainOwner::load(&engine).unwrap());
+        let barrier = Arc::new(Barrier::new(8));
+        let mut workers = vec![];
+        for region in 1..=8 {
+            let (owner, engine, barrier) = (owner.clone(), engine.clone(), barrier.clone());
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                owner.try_select(candidate(region, 6), &engine).unwrap()
+            }));
+        }
+        let results: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, DrainSelection::Selected(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, DrainSelection::Busy))
+                .count(),
+            7
+        );
+        mark_shutdown();
+    }
+
+    #[test]
+    fn test_store_drain_reload_preserves_actual_io_usage_and_owner_identity() {
+        let (engine, _directory) = engine();
+        let owner = StoreDrainOwner::load(&engine).unwrap();
+        let initial = candidate(1, 6);
+        let id = initial.id();
+        owner.try_select(initial, &engine).unwrap();
+        let mut entry = Entry::default();
+        entry.set_index(6);
+        entry.set_term(6);
+        entry.set_data(vec![1; 16].into());
+        let region = crate::store::initial_region(1, 1, 1);
+        let mut batch = WriteBatch::new();
+        batch.append_raft_log(1, 1, 0, &entry);
+        let old_ack = owner
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: 1,
+                    term: 6,
+                    epoch: region.get_region_epoch(),
+                    entries: &[entry],
+                },
+                &mut batch,
+            )
+            .unwrap();
+        let used = owner.record().unwrap().io_used();
+        assert_eq!(used.ready_batches, 1);
+        assert_eq!(used.log_entries, 1);
+        assert_eq!(used.uncompressed_bytes, batch.estimated_size() as u64);
+        assert_eq!(owner.record().unwrap().business_used(), 16);
+        engine.write(batch).unwrap();
+        drop(owner);
+        let recovered = StoreDrainOwner::load(&engine).unwrap();
+        assert_eq!(recovered.record().unwrap().io_used(), used);
+        assert_eq!(recovered.record().unwrap().business_used(), 16);
+        assert_eq!(
+            recovered.try_select(candidate(1, 7), &engine).unwrap(),
+            DrainSelection::Existing(id)
+        );
+        recovered.restore_bundle(id, &engine).unwrap();
+        let mut batch = WriteBatch::new();
+        let current_ack = recovered
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: 1,
+                    term: 7,
+                    epoch: region.get_region_epoch(),
+                    entries: &[],
+                },
+                &mut batch,
+            )
+            .unwrap();
+        engine.write(batch).unwrap();
+        let progress = || DrainReclaimProgress {
+            data_persisted_index: 6,
+            control_applied_index: 6,
+            truncated_index: 6,
+            has_parent: false,
+            has_dependents: false,
+        };
+        recovered.on_persisted(old_ack);
+        assert!(!recovered.logical_reclaim_ready(id, progress()));
+        recovered.on_persisted(current_ack);
+        assert!(recovered.logical_reclaim_ready(id, progress()));
+        assert_eq!(recovered.record().unwrap().id(), id);
+        assert_eq!(recovered.record().unwrap().io_used().ready_batches, 2);
+        assert_eq!(
+            recovered.try_select(candidate(2, 8), &engine).unwrap(),
+            DrainSelection::Busy
+        );
+        mark_shutdown();
+    }
+
+    #[test]
+    fn test_store_drain_control_readies_consume_the_original_finite_plan() {
+        let (engine, _directory) = engine();
+        let owner = StoreDrainOwner::load(&engine).unwrap();
+        let mut initial = candidate(1, 6);
+        initial.limits.io.ready_batches = 1;
+        let id = initial.id();
+        owner.try_select(initial, &engine).unwrap();
+        let region = crate::store::initial_region(1, 1, 1);
+        let mut noop = Entry::default();
+        noop.set_index(6);
+        noop.set_term(6);
+        let mut batch = WriteBatch::new();
+        batch.append_raft_log(1, 1, 0, &noop);
+        let ack = owner
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: 1,
+                    term: 6,
+                    epoch: region.get_region_epoch(),
+                    entries: &[noop],
+                },
+                &mut batch,
+            )
+            .unwrap();
+        engine.write(batch).unwrap();
+        owner.on_persisted(ack);
+        let before = owner.record().unwrap();
+        assert_eq!(before.business_used(), 0);
+        assert_eq!(before.io_used().log_entries, 1);
+        assert_eq!(before.io_used().ready_batches, 1);
+        let mut batch = WriteBatch::new();
+        let error = owner
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: 2,
+                    term: 7,
+                    epoch: region.get_region_epoch(),
+                    entries: &[],
+                },
+                &mut batch,
+            )
+            .expect_err("new term cannot renew the finite Ready plan");
+        assert!(error.to_string().contains("prepaid owner plan"));
+        assert_eq!(owner.record().unwrap().encode(), before.encode());
+        assert!(!owner.cancel_unpublished(id));
+        assert_eq!(
+            owner.try_select(candidate(2, 8), &engine).unwrap(),
+            DrainSelection::Busy
+        );
+        mark_shutdown();
+    }
+
+    #[test]
+    fn test_store_drain_cannot_select_without_the_backend_runtime() {
+        set_properties(Some(GroupProperties::default()));
+        let directory = tempfile::tempdir().unwrap();
+        let engine =
+            RfEngine::open(directory.path(), &RfEngineConfig::default(), None, None).unwrap();
+        let owner = StoreDrainOwner::load(&engine).unwrap();
+        owner.try_select(candidate(1, 6), &engine).unwrap_err();
+        assert!(owner.record().is_none());
+        mark_shutdown();
+    }
+
+    #[test]
+    fn test_store_drain_record_rejects_corruption_and_counter_renewal() {
+        let mut record = candidate(1, 6);
+        record.io_used = OwnerIoUsage {
+            uncompressed_bytes: 512,
+            log_entries: 3,
+            ready_batches: 2,
+            manifest_growth_bytes: 64,
+        };
+        let decoded = DrainOwnerRecord::decode(&record.encode()).unwrap();
+        assert_eq!(decoded.encode(), record.encode());
+        assert_eq!(decoded.io_used(), record.io_used());
+        assert_eq!(decoded.remaining_io().unwrap().ready_batches, 14);
+        let mut encoded = record.encode();
+        encoded[0] = 99;
+        DrainOwnerRecord::decode(&encoded).unwrap_err();
+        DrainOwnerRecord::decode(&record.encode()[..RECORD_BYTES - 1]).unwrap_err();
+        record.io_used.ready_batches = 17;
+        DrainOwnerRecord::decode(&record.encode()).unwrap_err();
+    }
+}
