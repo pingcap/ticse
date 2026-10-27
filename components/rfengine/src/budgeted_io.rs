@@ -4,8 +4,12 @@
 //! Keep the complete claim pending while any writer or compaction can still
 //! allocate. A queued operation dropping its handle is not successful IO.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 
+use bytes::Bytes;
 use uuid::Uuid;
 
 use crate::{
@@ -16,6 +20,10 @@ use crate::{
 #[derive(Debug)]
 pub(crate) struct PreparedIo {
     pub(crate) runtime: Uuid,
+    pub(crate) encoded_bytes: u64,
+    pub(crate) log_entries: u64,
+    pub(crate) peer_images: u64,
+    pub(crate) state_shapes: BTreeMap<(u64, Bytes), u64>,
     pub(crate) ticket: WriteReservation,
 }
 
@@ -63,6 +71,21 @@ impl BatchIoStages {
         secondary: bool,
         asynchronous: bool,
     ) -> Self {
+        Self::with_paths(funding, owners, true, secondary, asynchronous, true)
+    }
+
+    pub(crate) fn recovery(funding: PreparedIo, asynchronous: bool) -> Self {
+        Self::with_paths(vec![funding], vec![], false, false, asynchronous, true)
+    }
+
+    fn with_paths(
+        funding: Vec<PreparedIo>,
+        owners: Vec<OwnerIoToken>,
+        primary: bool,
+        secondary: bool,
+        asynchronous: bool,
+        compaction: bool,
+    ) -> Self {
         if funding.is_empty() {
             // An owner token without the complete IO pipeline cannot certify
             // success. Its attached-token drop keeps that owner fail closed.
@@ -71,7 +94,8 @@ impl BatchIoStages {
         }
         let runtime = funding[0].runtime;
         assert!(funding.iter().all(|ticket| ticket.runtime == runtime));
-        let count = 2 + u8::from(secondary) + u8::from(asynchronous);
+        let count =
+            u8::from(primary) + u8::from(secondary) + u8::from(asynchronous) + u8::from(compaction);
         let completion = Arc::new(Completion {
             state: Mutex::new(CompletionState {
                 remaining: count,
@@ -87,10 +111,10 @@ impl BatchIoStages {
             finished: false,
         };
         Self {
-            primary: Some(stage()),
+            primary: primary.then(stage),
             secondary: secondary.then(stage),
             asynchronous: asynchronous.then(stage),
-            compaction: Some(stage()),
+            compaction: compaction.then(stage),
         }
     }
 }
@@ -202,6 +226,10 @@ mod tests {
         let stages = BatchIoStages::new(
             vec![PreparedIo {
                 runtime: Uuid::new_v4(),
+                encoded_bytes: 0,
+                log_entries: 0,
+                peer_images: 0,
+                state_shapes: BTreeMap::new(),
                 ticket,
             }],
             vec![],

@@ -96,6 +96,12 @@ pub(crate) enum ServiceTask {
         asynchronous: Option<IoStage>,
         compaction: Option<IoStage>,
     },
+    RecoveryCredits {
+        epoch_id: u32,
+        asynchronous: Option<IoStage>,
+        compaction: IoStage,
+    },
+    RecoveryBarrier,
     Backup(BackupTask),
     Truncates(Vec<Vec<RaftLogBlock>>),
     Upload(NotifyOnDrop),
@@ -118,6 +124,8 @@ impl fmt::Debug for ServiceTask {
             }
             ServiceTask::Rotate { .. } => write!(f, "ServiceTask::Rotate"),
             ServiceTask::Write { .. } => write!(f, "ServiceTask::Write"),
+            ServiceTask::RecoveryCredits { .. } => write!(f, "ServiceTask::RecoveryCredits"),
+            ServiceTask::RecoveryBarrier => write!(f, "ServiceTask::RecoveryBarrier"),
             ServiceTask::Backup(_) => write!(f, "ServiceTask::Backup"),
             ServiceTask::Truncates(_) => write!(f, "ServiceTask::Truncates"),
             ServiceTask::Upload(_) => write!(f, "ServiceTask::Upload"),
@@ -140,6 +148,7 @@ pub(crate) struct ServiceWorker {
     bytes_since_last_sync: u64,
     // Buffered writes remain charged until fdatasync, not merely write(2).
     pending_async_io: Vec<IoStage>,
+    recovery_async_io: Vec<IoStage>,
     rx: Receiver<ServiceTask>,
     compact_worker_handle: WorkerHandle,
     dfs_worker_handle: Option<ObjectStorageWorkerHandle>,
@@ -263,6 +272,7 @@ impl ServiceWorker {
             async_wal_writer,
             bytes_since_last_sync: 0,
             pending_async_io: Vec::new(),
+            recovery_async_io: Vec::new(),
             dfs_worker_handle,
             rx,
             compact_worker_handle,
@@ -290,6 +300,31 @@ impl ServiceWorker {
                     compaction,
                 } => {
                     self.handle_write(wb, asynchronous, compaction);
+                }
+                ServiceTask::RecoveryCredits {
+                    epoch_id,
+                    mut asynchronous,
+                    compaction,
+                } => {
+                    if let Some(stage) = &mut asynchronous {
+                        stage.begin();
+                    }
+                    if let Some(stage) = asynchronous {
+                        self.recovery_async_io.push(stage);
+                    }
+                    self.compact_worker_handle
+                        .try_send(CompactTask::RecoveryCredit {
+                            epoch_id,
+                            io: compaction,
+                        });
+                }
+                ServiceTask::RecoveryBarrier => {
+                    if let Some(writer) = &self.async_wal_writer {
+                        writer.file().sync_data().unwrap();
+                    }
+                    for stage in std::mem::take(&mut self.recovery_async_io) {
+                        stage.complete();
+                    }
                 }
                 ServiceTask::Dump {
                     epoch_id,

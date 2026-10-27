@@ -373,6 +373,10 @@ impl CompactWorker {
                     }
                     self.handle_write(&wb);
                 }
+                CompactTask::RecoveryCredit { epoch_id, io } => {
+                    self.budgeted_epochs.insert(epoch_id);
+                    self.io_by_epoch.entry(epoch_id).or_default().push(io);
+                }
                 CompactTask::Rotate {
                     epoch_id,
                     cache_wb_for_compact,
@@ -1072,6 +1076,10 @@ pub(crate) fn wal_file_name(dir: &Path, epoch_id: u32, epoch_rotate_len: usize) 
 }
 
 pub(crate) enum CompactTask {
+    RecoveryCredit {
+        epoch_id: u32,
+        io: IoStage,
+    },
     Rotate {
         epoch_id: u32,
         cache_wb_for_compact: bool,

@@ -22,6 +22,8 @@ use tikv_util::{error, info, warn};
 use crate::{
     PeerMeta, TRUNCATE_ALL_INDEX,
     disk_budget::{BudgetError, DeviceCharge, MaintenanceLease, MaintenanceWindow},
+    io_budget::IoRuntime,
+    io_metadata::MetadataProjection,
     metrics::RFENGINE_RLOG_GC_SIZE,
     raft_log_file_name,
     utils::{filesystem_allocation_unit, parse_raft_log_file_name},
@@ -45,6 +47,7 @@ pub(crate) struct Manifest {
     pending_deletions: HashMap<(u64, u64, u64), u64>,
     orphan_scan_needed: bool,
     pub(crate) maintenance_window: Option<Arc<MaintenanceWindow>>,
+    pub(crate) io_runtime: Option<Arc<IoRuntime>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -139,6 +142,7 @@ impl Manifest {
             pending_deletions: HashMap::new(),
             orphan_scan_needed: true,
             maintenance_window: None,
+            io_runtime: None,
         };
         manifest.init()?;
         Ok(manifest)
@@ -190,13 +194,40 @@ impl Manifest {
         let rewrite_lease = if rewrite_needed {
             if let Some(window) = &self.maintenance_window {
                 window.retry_manifest_retirement()?;
+                if let Some(runtime) = &self.io_runtime {
+                    runtime.layout.refresh_space(&runtime.budget);
+                }
                 let lease = window.try_lease()?;
-                // Include the existing full image, not only the delta. State
-                // replacement and split children can copy large ShardMeta.
-                let projected = u64::from(self.to_change_set(false).compute_size())
-                    .checked_add(u64::from(cs.compute_size()))
-                    .and_then(|size| size.checked_add(8))
-                    .ok_or(BudgetError::Invalid("MANIFEST rewrite size overflow"))?;
+                // Project replacements and complete retained file wrappers;
+                // adding old image + delta would double-count large state that
+                // is replaced and spuriously exceed a valid rewrite escrow.
+                let mut projection =
+                    MetadataProjection::from_snapshot(self.peers.iter().map(|(&id, peer)| {
+                        (
+                            id,
+                            peer.states
+                                .iter()
+                                .map(|(key, value)| (key.clone(), value.len() as u64)),
+                            peer.files.len() as u64,
+                        )
+                    }))?;
+                let projected = projection.project_lengths_and_fund(
+                    cs.peers.iter().map(|peer| {
+                        (
+                            peer.peer_id,
+                            peer.states.iter().map(|state| {
+                                (
+                                    bytes::Bytes::copy_from_slice(&state.key),
+                                    state.value.len() as u64,
+                                )
+                            }),
+                        )
+                    }),
+                    cs.peers
+                        .iter()
+                        .map(|peer| (peer.peer_id, peer.files.len() as u64)),
+                    |_, next, _| Ok(next),
+                )?;
                 lease.check_write_bound(&[self.rewrite_charge(projected)?])?;
                 Some(lease)
             } else {
