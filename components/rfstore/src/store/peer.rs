@@ -5041,7 +5041,12 @@ impl Peer {
             if rlog::is_engine_meta_log(data)
                 && rlog::CustomRaftLog::new_from_data(data)
                     .get_change_set()
-                    .is_ok_and(|cs| cs.has_restore_shard() && cs.get_restore_version() == 0)
+                    .is_ok_and(|cs| {
+                        let schema = cs.get_restore_shard().get_schema_meta();
+                        cs.has_restore_shard()
+                            && schema.get_restore_version() == 0
+                            && schema.get_file_id() == 0
+                    })
             {
                 return Err(box_err!("invalid restore version"));
             }
