@@ -2,6 +2,7 @@
 
 use std::{sync::Arc, thread, time::Duration};
 
+use kvproto::raft_cmdpb::RaftCmdRequest;
 use pd_client::PdClient;
 use test_pd_client::PdClientExt;
 use test_raftstore::{
@@ -218,6 +219,30 @@ fn restart_recovery_witness(cluster: &mut Cluster<NodeCluster>, fixed_stores: bo
     cluster.cfg.raft_store.store_capability = configured;
 }
 
+fn must_call_after_witness_pressure_ready<T: Simulator>(
+    cluster: &Cluster<T>,
+    request: RaftCmdRequest,
+) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let response = cluster
+            .call_command(request.clone(), Duration::from_secs(5))
+            .unwrap();
+        if !response.get_header().has_error() {
+            return;
+        }
+        let error = response.get_header().get_error();
+        assert!(
+            error.has_server_is_busy()
+                && error.get_server_is_busy().get_reason() == "witness retained-log pressure"
+                && std::time::Instant::now() < deadline,
+            "{:?}",
+            response
+        );
+        sleep_ms(10);
+    }
+}
+
 fn recover_lagging_full_voter_without_pd(fixed_stores: bool) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -367,24 +392,7 @@ fn recover_lagging_full_voter_without_pd(fixed_stores: bool) {
         new_put_cmd(b"after-recovery", b"available"),
     );
     write.mut_header().set_peer(new_peer(3, 3));
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let resp = cluster
-            .call_command(write.clone(), Duration::from_secs(5))
-            .unwrap();
-        if !resp.get_header().has_error() {
-            break;
-        }
-        let error = resp.get_header().get_error();
-        assert!(
-            error.has_server_is_busy()
-                && error.get_server_is_busy().get_reason() == "witness retained-log pressure"
-                && Instant::now() < deadline,
-            "{:?}",
-            resp
-        );
-        sleep_ms(10);
-    }
+    must_call_after_witness_pressure_ready(&cluster, write);
     let mut read = new_request(
         region_id,
         region.get_region_epoch().clone(),
@@ -665,8 +673,7 @@ fn recover_full_voter_from_snapshot_without_pd(fixed_stores: bool) {
         new_put_cmd(b"after-snapshot", b"available"),
     );
     write.mut_header().set_peer(new_peer(3, 3));
-    let resp = cluster.call_command(write, Duration::from_secs(5)).unwrap();
-    assert!(!resp.get_header().has_error(), "{:?}", resp);
+    must_call_after_witness_pressure_ready(&cluster, write);
     let mut read = new_request(
         region_id,
         region.get_region_epoch().clone(),
