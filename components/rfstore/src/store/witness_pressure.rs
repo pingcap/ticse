@@ -35,6 +35,7 @@ struct RemotePressure {
     request: u64,
     critical: bool,
     critical_report: Option<WitnessLogPressure>,
+    normal_observed_at: Option<Instant>,
 }
 
 /// Region-scoped pressure admission. It reserves a bounded Raft window and
@@ -74,6 +75,7 @@ impl WitnessPressure {
             // critical condition. Only a trustworthy new report can release it.
             for pressure in self.remote.values_mut() {
                 pressure.request = 0;
+                pressure.normal_observed_at = None;
             }
         }
         self.session.as_mut().unwrap()
@@ -272,6 +274,10 @@ impl WitnessPressure {
                 pressure.critical_report = None;
             }
         }
+        pressure.normal_observed_at = (!pressure.critical
+            && !unknown
+            && report.get_level() == WitnessLogPressureLevel::PressureNormal)
+            .then(Instant::now);
         self.flush_pending |=
             pressure.critical || report.get_level() != WitnessLogPressureLevel::PressureNormal;
         true
@@ -290,6 +296,7 @@ impl WitnessPressure {
         }
         let pressure = self.remote.entry(peer_id).or_default();
         pressure.critical = true;
+        pressure.normal_observed_at = None;
         if pressure.critical_report.is_none() {
             pressure.critical_report = Some(WitnessLogPressure::default());
         }
@@ -306,6 +313,28 @@ impl WitnessPressure {
 
     pub fn blocks_business(&self) -> bool {
         self.remote.values().any(|pressure| pressure.critical)
+    }
+
+    /// A normal report from an older term/epoch or a stale disk observation
+    /// cannot fund a new business prefix when Full voters alone lack quorum.
+    pub fn has_current_normal_report(
+        &self,
+        peer_id: u64,
+        term: u64,
+        epoch: &RegionEpoch,
+        cfg: &Config,
+    ) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.term == term && &session.epoch == epoch)
+            && self.remote.get(&peer_id).is_some_and(|pressure| {
+                pressure.request > 0
+                    && !pressure.critical
+                    && pressure.normal_observed_at.is_some_and(|observed| {
+                        observed.elapsed()
+                            <= cfg.witness_pressure_sample_interval.0.saturating_mul(3)
+                    })
+            })
     }
 
     pub fn take_flush_request(&mut self, interval: Duration) -> bool {

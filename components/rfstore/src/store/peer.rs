@@ -1782,6 +1782,79 @@ impl Peer {
         }
     }
 
+    /// Full availability must satisfy both voter sets of a joint configuration.
+    /// A metadata role alone is not evidence that this replica can form quorum.
+    pub fn full_voter_quorum_available(&self) -> bool {
+        self.raft_group
+            .raft
+            .prs()
+            .conf()
+            .voters()
+            .vote_result(|peer_id| Some(self.full_voter_available(peer_id)))
+            == raft::quorum::VoteResult::Won
+    }
+
+    fn full_voter_available(&self, peer_id: u64) -> bool {
+        if !self.region().get_peers().iter().any(|peer| {
+            peer.get_id() == peer_id
+                && !peer.get_is_witness()
+                && peer.get_role() != PeerRole::Learner
+        }) {
+            return false;
+        }
+        let committed = self.raft_group.raft.raft_log.committed;
+        if peer_id == self.peer_id() {
+            return self.is_data_leader() && self.raft_group.raft.raft_log.persisted >= committed;
+        }
+        self.raft_group
+            .raft
+            .prs()
+            .get(peer_id)
+            .is_some_and(|progress| {
+                progress.recent_active
+                    && progress.state != ProgressState::Snapshot
+                    && progress.matched >= committed
+            })
+    }
+
+    fn pressure_quorum_available(&self, cfg: &Config) -> bool {
+        // Applying the current-term no-op also drains the prior leader's tail.
+        // raft-rs intentionally resets its counter at election, so allowing a
+        // new prefix before this fence could borrow the same reserve again.
+        if !self.has_applied_to_current_term() {
+            return false;
+        }
+        let committed = self.raft_group.raft.raft_log.committed;
+        let epoch = self.region().get_region_epoch();
+        self.raft_group
+            .raft
+            .prs()
+            .conf()
+            .voters()
+            .vote_result(|peer_id| {
+                let witness_ready = self
+                    .region()
+                    .get_peers()
+                    .iter()
+                    .any(|peer| peer.get_id() == peer_id && peer.get_is_witness())
+                    && self
+                        .raft_group
+                        .raft
+                        .prs()
+                        .get(peer_id)
+                        .is_some_and(|progress| {
+                            progress.recent_active
+                                && progress.state != ProgressState::Snapshot
+                                && progress.matched >= committed
+                        })
+                    && self.witness_pressure.as_ref().is_some_and(|pressure| {
+                        pressure.has_current_normal_report(peer_id, self.term(), epoch, cfg)
+                    });
+                Some(self.full_voter_available(peer_id) || witness_ready)
+            })
+            == raft::quorum::VoteResult::Won
+    }
+
     /// No timeout or role change releases remote critical pressure. Only a
     /// trusted report or removal of that exact witness peer does so.
     pub fn witness_blocks_business(&mut self, cfg: &Config, request: &RaftCmdRequest) -> bool {
@@ -1797,6 +1870,9 @@ impl Peer {
             if state.blocks_business() {
                 return true;
             }
+        }
+        if !self.full_voter_quorum_available() && !self.pressure_quorum_available(cfg) {
+            return true;
         }
         // Reuse raft-rs accounting rather than introducing a parallel byte
         // ledger. Leave its global maximum unlimited so checkpoint/control
