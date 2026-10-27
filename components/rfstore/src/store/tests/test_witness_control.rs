@@ -464,7 +464,18 @@ fn test_pending_witness_budget_precedes_membership_apply_and_survives_metadata_r
             .iter()
             .all(|peer| !peer.get_is_witness())
     );
-    fsm.peer.raft_group.raft.state = raft::StateRole::Candidate;
+    // A real candidate must first durably store the received tail. Drive its
+    // ordinary Ready/persist callback before entering a new election term.
+    let engines = context.global.engines.clone();
+    fsm.peer.handle_raft_ready(&mut context, None);
+    engines
+        .raft
+        .write(std::mem::take(&mut context.raft_wb))
+        .unwrap();
+    let persisted = context.persist_readies.last().unwrap().ready_number;
+    fsm.peer.on_persist_ready(&mut context, persisted);
+    assert_eq!(fsm.peer.raft_group.raft.raft_log.persisted, 6);
+    fsm.peer.raft_group.raft.become_candidate();
     fsm.peer.raft_group.raft.become_leader();
     let mut builder = CustomBuilder::new();
     builder.set_type(CustomRaftLogType::PessimisticLock);
@@ -475,7 +486,6 @@ fn test_pending_witness_budget_precedes_membership_apply_and_survives_metadata_r
     // The actual Ready append writes the marker beside the uncommitted
     // ConfChange, without pretending the new membership has already applied.
     fsm.peer.handle_raft_ready(&mut context, None);
-    let engines = context.global.engines.clone();
     engines
         .raft
         .write(std::mem::take(&mut context.raft_wb))
