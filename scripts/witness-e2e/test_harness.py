@@ -464,6 +464,30 @@ class GroupedProfileTests(unittest.TestCase):
                     else:
                         with self.assertRaises(RuntimeError):exp.fault_preflight()
 
+    def test_fault_preflight_rejects_unresolved_journal_before_cluster_access(self):
+        for field, value in (("suspended", [{"pod": "owned-but-unrestored"}]),
+                             ("policies", ["owned-but-unremoved"])):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as raw:
+                exp,_=self.grouped(Path(raw))
+                setattr(exp, field, value)
+                with mock.patch.object(exp,'census') as census, \
+                        mock.patch.object(exp,'sql') as sql, \
+                        mock.patch.object(exp,'kubectl') as kubectl, \
+                        mock.patch.object(exp,'pd') as pd, \
+                        self.assertRaisesRegex(RuntimeError,'unresolved fault journal'):
+                    exp.node_fault(1,pd_down=False,timeout=10)
+                census.assert_not_called();sql.assert_not_called();kubectl.assert_not_called();pd.assert_not_called()
+
+    def test_frozen_fault_result_rejects_before_cluster_access(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw))
+            (exp.directory/'node-fault-live-pd.json').write_text('{}')
+            with mock.patch.object(exp,'fault_preflight') as preflight, \
+                    mock.patch.object(exp,'sql') as sql, \
+                    self.assertRaisesRegex(RuntimeError,'already frozen'):
+                exp.node_fault(1,pd_down=False,timeout=10)
+            preflight.assert_not_called();sql.assert_not_called()
+
     def test_all_region_node_fault_records_protocol_and_targeted_sql_rto(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,regions=self.grouped(Path(raw))

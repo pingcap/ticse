@@ -1313,6 +1313,8 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
         return result
 
     def fault_preflight(self):
+        if self.suspended or self.policies:
+            raise RuntimeError("fault preflight refuses an active or unresolved fault journal")
         fault_mode(self.identity)
         profile = shape(self.identity.get("shape", "legacy"))
         if profile["group_size"] is None:
@@ -1474,7 +1476,6 @@ done"""
             raise RuntimeError("node-fault requires a grouped heterogeneous comparison profile")
         if replace_full and pd_down:
             raise ValueError("Full replacement requires live PD; PD-down measures protocol readiness only")
-        before = self.fault_preflight()
         store = self.state["stores"].get(str(store_id))
         if store is None or store["capability"] != "full-v1":
             raise RuntimeError("node-fault requires an explicit run-owned Full Store ID")
@@ -1484,6 +1485,7 @@ done"""
         result_name = "node-fault-" + mode + ".json"
         if (self.directory / result_name).exists():
             raise RuntimeError("node-fault result already frozen for " + mode + "; use a new run")
+        before = self.fault_preflight()
         # This immutable canary is checked only after restoring PD. No fresh
         # TSO/SQL request is issued during the PD-down protocol observation.
         canary = -time.time_ns()
