@@ -14,6 +14,7 @@ from compare import (
     load,
     require_equal,
     save as save_result,
+    summarize_mount_usage,
     store_inventory,
     summarize_runtime_usage,
     validate_density,
@@ -47,6 +48,7 @@ def stage(directory: Path, policy, policy_sha):
     profile = shape(identity["shape"])
     density_intent, density = validate_density(directory, profile)
     steady_intent, steady = validate_steady(directory, density)
+    mount_usage = summarize_mount_usage(steady, stores)
     runtime = summarize_runtime_usage(steady, stores)
     validate_volumes(directory, stores)
 
@@ -104,6 +106,7 @@ def stage(directory: Path, policy, policy_sha):
         "read_p99_microseconds": workload["latency_microseconds"]["read"]["p99_upper"],
         "write_p99_microseconds": workload["latency_microseconds"]["write"]["p99_upper"],
         "runtime_by_role": runtime,
+        "mounted_filesystems_by_role": mount_usage,
         "passed": not violations,
         "violations": violations,
     }
@@ -171,7 +174,8 @@ def calibrate(directories, policy_path: Path):
             "run_id", "directory", "shape", "target_table_regions", "total_region_count",
             "full_peer_count_min", "full_peer_count_mean", "full_peer_count_max",
             "witness_peer_count_max", "throughput_ops_per_second", "read_p99_microseconds",
-            "write_p99_microseconds", "runtime_by_role", "passed", "violations")})
+            "write_p99_microseconds", "runtime_by_role", "mounted_filesystems_by_role",
+            "passed", "violations")})
     return {
         "schema_version": 1,
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),

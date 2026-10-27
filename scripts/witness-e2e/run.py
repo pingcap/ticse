@@ -249,6 +249,7 @@ STEADY_COUNTER_METRICS = (
     "rfstore_witness_pressure_write_rejections_total",
     "rfstore_witness_pressure_flush_requests_total",
 )
+STORE_MOUNTS = {"data": "/var/lib/tikv", "raft": "/var/lib/raft"}
 
 
 def utc() -> str:
@@ -287,7 +288,8 @@ def summarize_runtime_metrics(samples, stores):
     if not isinstance(samples, list) or not samples:
         raise RuntimeError("steady workload has no runtime metric samples")
     store_ids = set(stores)
-    if any(not isinstance(sample, dict) or set(sample.get("stores", {})) != store_ids
+    if any(not isinstance(sample, dict) or not isinstance(sample.get("stores"), dict)
+           or set(sample["stores"]) != store_ids
            for sample in samples):
         raise RuntimeError("runtime metric samples do not cover the exact Store inventory")
     result = {}
@@ -354,6 +356,57 @@ def summarize_runtime_metrics(samples, stores):
     return {"schema_version": 1, "sample_count": len(samples), "stores": result,
             "by_role": by_role,
             "scope": "process metrics over one uninterrupted steady window; RSS is sampled, not a continuous peak"}
+
+
+def summarize_mount_observations(samples, stores):
+    """Prove stable mounted filesystems and retain each Store's tightest headroom."""
+    if not isinstance(samples, list) or not samples:
+        raise RuntimeError("steady workload has no mounted-filesystem samples")
+    store_ids = set(stores)
+    if any(not isinstance(sample, dict) or set(sample.get("stores", {})) != store_ids
+           for sample in samples):
+        raise RuntimeError("mounted-filesystem samples do not cover the exact Store inventory")
+    result = {}
+    for store_id in sorted(store_ids, key=int):
+        role = "witness" if stores[store_id]["capability"] == "log-only-v1" else "full"
+        result[store_id] = {"role": role, "mounts": {}}
+        for mount, path in STORE_MOUNTS.items():
+            points = [sample["stores"][store_id].get("mounts", {}).get(path) for sample in samples]
+            if any(not isinstance(point, dict) for point in points):
+                raise RuntimeError("mounted-filesystem sample omitted " + path + " for Store " + store_id)
+            fixed = []
+            available = []
+            for point in points:
+                capacity = point.get("capacity_bytes")
+                free = point.get("available_bytes")
+                device = point.get("device_id")
+                fsid = point.get("fsid")
+                fs_type = point.get("fs_type")
+                if (isinstance(capacity, bool) or not isinstance(capacity, int) or capacity <= 0
+                        or isinstance(free, bool) or not isinstance(free, int)
+                        or free < 0 or free > capacity or isinstance(device, bool)
+                        or not isinstance(device, int) or not isinstance(fsid, str) or not fsid
+                        or not isinstance(fs_type, str) or not fs_type or "overlay" in fs_type):
+                    raise RuntimeError("mounted-filesystem sample is incomplete or unreliable")
+                fixed.append((capacity, device, fsid, fs_type))
+                available.append(free)
+            if len(set(fixed)) != 1:
+                raise RuntimeError("mounted filesystem changed during the steady workload")
+            capacity, device, fsid, fs_type = fixed[0]
+            minimum_available = min(available)
+            result[store_id]["mounts"][mount] = {
+                "capacity_bytes": capacity,
+                "minimum_available_bytes": minimum_available,
+                "maximum_used_bytes": capacity - minimum_available,
+                "device_id": device,
+                "fsid": fsid,
+                "fs_type": fs_type,
+            }
+        if (result[store_id]["mounts"]["data"]["device_id"]
+                == result[store_id]["mounts"]["raft"]["device_id"]):
+            raise RuntimeError("data and Raft observations use the same mounted device")
+    return {"schema_version": 1, "sample_count": len(samples), "stores": result,
+            "scope": "statfs capacity and per-Store sampled minimum available bytes; shared filesystems may include other users; not quota, SKU, or a simultaneous aggregate peak"}
 
 
 def command(args, *, input_data=None, timeout=120, cwd=None):
@@ -1263,12 +1316,14 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
         self.capture_volumes()
         peaks = {}
         metric_samples = []
+        storage_samples = []
         samples = 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             workload = pool.submit(self.run_steady_workload, rows, seconds, concurrency, write_percent)
             while True:
                 metric_samples.append(self.capture_metrics("steady-workload"))
                 sample = self.capture_storage("steady-workload")
+                storage_samples.append(sample)
                 for store_id, values in sample["stores"].items():
                     peak = peaks.setdefault(store_id, {})
                     for key in ("data_file_bytes", "data_allocated_bytes", "tikv_log_bytes"):
@@ -1296,6 +1351,7 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
                   "samples": samples, "sample_interval_seconds": interval,
                   "sampled_file_peaks": peaks, "workload": workload_result,
                   "runtime_metrics": summarize_runtime_metrics(metric_samples, self.state["stores"]),
+                  "sampled_mounts": summarize_mount_observations(storage_samples, self.state["stores"]),
                   "data_before": data_before, "data_after": data_after,
                   "peak_scope": "sampled upper observations only; continuous peaks require external telemetry"}
         self.save("steady.json", result)

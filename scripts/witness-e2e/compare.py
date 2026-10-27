@@ -26,6 +26,7 @@ MATCHED_DATA_FIELDS = ("n", "payload_bytes", "checksum", "versions", "min_id", "
 MATCHED_STEADY_FIELDS = ("schema_version", "seed", "rows", "payload_bytes", "seconds",
                          "interval", "concurrency", "write_percent")
 FILE_PEAK_FIELDS = ("data_file_bytes", "data_allocated_bytes", "tikv_log_bytes")
+MOUNT_USAGE_FIELDS = ("capacity_bytes", "minimum_available_bytes", "maximum_used_bytes")
 RUNTIME_COUNTER_FIELDS = (
     "rfstore_witness_log_only_applied_entries_total",
     "rfstore_witness_pressure_write_rejections_total",
@@ -414,6 +415,58 @@ def summarize_file_peaks(steady, stores):
     return roles
 
 
+def summarize_mount_usage(steady, stores):
+    observations = steady.get("sampled_mounts")
+    sample_count = observations.get("sample_count") if isinstance(observations, dict) else None
+    if (not isinstance(observations, dict) or observations.get("schema_version") != 1
+            or isinstance(sample_count, bool) or not isinstance(sample_count, int)
+            or sample_count <= 0 or sample_count != steady.get("samples")):
+        raise RuntimeError("steady mounted-filesystem evidence has the wrong sample identity")
+    values = observations.get("stores")
+    if not isinstance(values, dict) or set(values) != set(stores):
+        raise RuntimeError("steady mounted-filesystem evidence does not cover every Store")
+    roles = {role: {mount: {field: 0 for field in MOUNT_USAGE_FIELDS}
+                            for mount in ("data", "raft")}
+             for role in ("full", "witness")}
+    for store_id, value in values.items():
+        role = "witness" if stores[store_id]["capability"] == "log-only-v1" else "full"
+        if not isinstance(value, dict) or value.get("role") != role:
+            raise RuntimeError("steady mounted-filesystem Store role is invalid")
+        mounts = value.get("mounts")
+        if not isinstance(mounts, dict) or set(mounts) != {"data", "raft"}:
+            raise RuntimeError("steady mounted-filesystem evidence omitted data or Raft")
+        for mount, point in mounts.items():
+            if (not isinstance(point, dict)
+                    or set(point) != {*MOUNT_USAGE_FIELDS, "device_id", "fsid", "fs_type"}
+                    or isinstance(point.get("device_id"), bool)
+                    or not isinstance(point.get("device_id"), int)
+                    or not isinstance(point.get("fsid"), str) or not point["fsid"]
+                    or not isinstance(point.get("fs_type"), str) or not point["fs_type"]
+                    or "overlay" in point["fs_type"]):
+                raise RuntimeError("steady mounted-filesystem entry is incomplete or unreliable")
+            numbers = {}
+            for field in MOUNT_USAGE_FIELDS:
+                number = point.get(field)
+                if (isinstance(number, bool) or not isinstance(number, int) or number < 0
+                        or (field == "capacity_bytes" and number == 0)):
+                    raise RuntimeError("steady mounted-filesystem byte count is invalid")
+                numbers[field] = number
+            if (numbers["minimum_available_bytes"] > numbers["capacity_bytes"]
+                    or numbers["maximum_used_bytes"]
+                    != numbers["capacity_bytes"] - numbers["minimum_available_bytes"]):
+                raise RuntimeError("steady mounted-filesystem usage is inconsistent")
+            for field, number in numbers.items():
+                roles[role][mount][field] += number
+        if mounts["data"]["device_id"] == mounts["raft"]["device_id"]:
+            raise RuntimeError("steady data and Raft evidence uses the same mounted device")
+    roles["all"] = {
+        mount: {field: roles["full"][mount][field] + roles["witness"][mount][field]
+                for field in MOUNT_USAGE_FIELDS}
+        for mount in ("data", "raft")
+    }
+    return roles
+
+
 def summarize_runtime_usage(steady, stores):
     runtime = steady.get("runtime_metrics")
     if (not isinstance(runtime, dict) or runtime.get("schema_version") != 1
@@ -644,6 +697,14 @@ def compare_runs(witness_directory: Path, control_directory: Path, pricing_path:
     file_comparison = {field: comparison(witness_peaks["all"][field],
                                          control_peaks["all"][field])
                        for field in FILE_PEAK_FIELDS}
+    witness_mounts = summarize_mount_usage(witness_steady, witness_stores)
+    control_mounts = summarize_mount_usage(control_steady, control_stores)
+    mount_comparison = {
+        mount: {field: comparison(witness_mounts["all"][mount][field],
+                                  control_mounts["all"][mount][field])
+                for field in MOUNT_USAGE_FIELDS}
+        for mount in ("data", "raft")
+    }
     witness_runtime = summarize_runtime_usage(witness_steady, witness_stores)
     control_runtime = summarize_runtime_usage(control_steady, control_stores)
     runtime_comparison = {}
@@ -687,6 +748,11 @@ def compare_runs(witness_directory: Path, control_directory: Path, pricing_path:
             "volume_capacity": {"comparison": volume_comparison,
                                 "witness_by_role": witness_volumes["by_role"],
                                 "control_by_role": control_volumes["by_role"],
+                                "mounted_observations": {
+                                    "comparison": mount_comparison,
+                                    "witness_by_role": witness_mounts,
+                                    "control_by_role": control_mounts,
+                                    "scope": "statfs capacity and sum of per-Store sampled minimum available bytes; shared filesystems may include other users; not quota, SKU, or a simultaneous aggregate peak"},
                                 "capacity_enforcement": "unverified",
                                 "interpretation": witness_volumes["interpretation"]},
             "sampled_main_data_peaks": {"comparison": file_comparison,

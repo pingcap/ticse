@@ -488,7 +488,20 @@ class GroupedProfileTests(unittest.TestCase):
             exp,_=self.grouped(Path(raw),'high')
             exp.save('density.json',{'rows':16,'payload_bytes':128})
             census={'membership_sha256':'stable','region_count':6,'peer_counts':{}}
-            sample={'stores':{'1':{'data_file_bytes':10,'data_allocated_bytes':20,'tikv_log_bytes':30}}}
+            sample={'stores':{}}
+            for store_id,store in exp.state['stores'].items():
+                witness=store['capability']=='log-only-v1'
+                data_capacity=(8 if witness else 20)*1024**3
+                raft_capacity=(20 if witness else 5)*1024**3
+                sample['stores'][store_id]={
+                    'data_file_bytes':10,'data_allocated_bytes':20,'tikv_log_bytes':30,
+                    'mounts':{
+                        '/var/lib/tikv':{'capacity_bytes':data_capacity,
+                            'available_bytes':data_capacity-100,'device_id':int(store_id)*2,
+                            'fsid':'data-'+store_id,'fs_type':'xfs'},
+                        '/var/lib/raft':{'capacity_bytes':raft_capacity,
+                            'available_bytes':raft_capacity-200,'device_id':int(store_id)*2+1,
+                            'fsid':'raft-'+store_id,'fs_type':'xfs'}}}
             workload=self.workload_result()
             metric_sample=self.metric_snapshot(exp)
             with mock.patch.object(exp,'census',side_effect=[census,census]), \
@@ -505,8 +518,17 @@ class GroupedProfileTests(unittest.TestCase):
             self.assertEqual(result['samples'],1)
             self.assertEqual(result['runtime_metrics']['sample_count'],1)
             self.assertEqual(result['sampled_file_peaks']['1']['tikv_log_bytes'],30)
+            self.assertEqual(result['sampled_mounts']['stores']['5']['mounts']['data'][
+                'capacity_bytes'],8*1024**3)
+            self.assertEqual(result['sampled_mounts']['stores']['5']['mounts']['raft'][
+                'maximum_used_bytes'],200)
             self.assertEqual(result['data_after']['versions'],workload['writes'])
             self.assertEqual(json.loads((exp.directory/'steady.json').read_text())['workload'],workload)
+
+            changed=copy.deepcopy(sample)
+            changed['stores']['5']['mounts']['/var/lib/tikv']['capacity_bytes']+=4096
+            with self.assertRaisesRegex(RuntimeError,'changed'):
+                run.summarize_mount_observations([sample,changed],exp.state['stores'])
 
     def test_steady_workload_requires_frozen_clean_run_and_stable_membership(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -755,6 +777,7 @@ class ComparisonTests(unittest.TestCase):
         pods={}
         peer_counts={}
         peaks={}
+        storage_stores={}
         mounts={}
         pvcs=[]
         by_group={}
@@ -768,6 +791,15 @@ class ComparisonTests(unittest.TestCase):
             peaks[store_id]={'data_file_bytes':10 if capability=='log-only-v1' else 100,
                               'data_allocated_bytes':20 if capability=='log-only-v1' else 200,
                               'tikv_log_bytes':5}
+            data_capacity=(8 if capability=='log-only-v1' else 20)*1024**3
+            raft_capacity=(20 if capability=='log-only-v1' else 5)*1024**3
+            storage_stores[store_id]={'mounts':{
+                '/var/lib/tikv':{'capacity_bytes':data_capacity,
+                    'available_bytes':data_capacity-100,'device_id':index*2,
+                    'fsid':'data-'+store_id,'fs_type':'xfs'},
+                '/var/lib/raft':{'capacity_bytes':raft_capacity,
+                    'available_bytes':raft_capacity-200,'device_id':index*2+1,
+                    'fsid':'raft-'+store_id,'fs_type':'xfs'}}}
             data_claim='data-'+store_id;raft_claim='raft-'+store_id
             mounts[store_id]={'pod':pod,'claims':{'/var/lib/tikv':data_claim,
                                                   '/var/lib/raft':raft_claim}}
@@ -805,6 +837,8 @@ class ComparisonTests(unittest.TestCase):
                                'p95_upper':240,'p99_upper':250}}}
         steady={'density_membership_sha256':'a'*64,'samples':4,'sample_interval_seconds':15,
                 'sampled_file_peaks':peaks,'workload':workload,
+                'sampled_mounts':run.summarize_mount_observations(
+                    [{'stores':storage_stores} for _ in range(4)],stores),
                 'data_before':{'n':16,'payload_bytes':128,'versions':0},
                 'data_after':{'n':16,'payload_bytes':128,'versions':10}}
         metric_samples=[]
@@ -882,6 +916,8 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(result['source_identity']['shape'],'2:2:1')
             self.assertEqual(result['source_identity']['slo_policy_sha256'],
                              result['policy_sha256'])
+            self.assertEqual(result['stages'][0]['mounted_filesystems_by_role']['witness'][
+                'data']['capacity_bytes'],8*1024**3)
 
     def test_high_density_calibration_rejects_post_failure_pass_and_fault_artifacts(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -938,6 +974,10 @@ class ComparisonTests(unittest.TestCase):
                              -35*1024**3)
             self.assertEqual(result['volume_capacity']['comparison']['raft']['requested_bytes']['delta'],
                              10*1024**3)
+            self.assertEqual(result['volume_capacity']['mounted_observations']['comparison'][
+                'data']['capacity_bytes']['delta'],-32*1024**3)
+            self.assertEqual(result['volume_capacity']['mounted_observations']['comparison'][
+                'raft']['capacity_bytes']['delta'],10*1024**3)
             self.assertEqual(result['sampled_main_data_peaks']['comparison']['data_file_bytes']['witness'],410)
             self.assertIn('not continuous',result['sampled_main_data_peaks']['scope'])
             self.assertEqual(result['runtime_process_usage']['witness_by_role']['witness'][
@@ -985,6 +1025,7 @@ class ComparisonTests(unittest.TestCase):
             ('identity.json',lambda value:value.update(tikv_sha='f'*40),'frozen identity'),
             ('density.json',lambda value:value.update(total_region_count=7),'Region'),
             ('steady-intent.json',lambda value:value.update(concurrency=8),'steady workload'),
+            ('steady.json',lambda value:value.pop('sampled_mounts'),'mounted-filesystem'),
             ('environment.json',lambda value:value.update(suspended=[{'pod':'owned'}]),'fault state'),
         ]
         for file,mutate,message in mutations:

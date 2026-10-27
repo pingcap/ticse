@@ -358,6 +358,8 @@ python3 scripts/witness-e2e/calibrate.py \
 
 The analyzer requires isolated DFS/run identities, identical source/runtime
 image/data/workload/volume evidence and strictly increasing per-Full peer counts.
+Every high-density stage also validates and retains the per-role mounted
+data/Raft `statfs` capacity and sampled minimum available space.
 It rejects any fault artifact and pass-after-fail sequence. It reports a
 `calibrated_full_region_limit` only when one stage passes and a strictly higher
 stage fails the pre-bound policy; otherwise it reports only a lower bound or an
@@ -383,10 +385,13 @@ source and image pins, the same runtime TiKV digest, data checksum, application
 and total Region counts, workload parameters, and completed discovery, density,
 steady and volume evidence. The report includes manifest and discovered CPU
 requests, requested/reported Store volume capacity, sampled main-data file peaks,
-measured TiKV process CPU/RSS by role, and closed-loop throughput/latency deltas.
+measured TiKV process CPU/RSS by role, mounted data/Raft capacity and sampled
+minimum headroom by role, and closed-loop throughput/latency deltas.
 Requested or reported PVC capacity is
-still not quota, physical SKU or billable capacity; sampled `/var/lib/tikv` files
-do not include Raft-volume files or prove continuous peaks.
+still not quota, physical SKU or billable capacity; `statfs` identifies the
+mounted filesystem but does not prove a storage-class quota or billable SKU.
+Sampled `/var/lib/tikv` files do not include Raft-volume files or prove
+continuous peaks.
 If both arms contain the corresponding immutable `node-fault-live-pd.json` or
 `node-fault-pd-down.json`, the same report also compares affected-Region
 protocol P50/P95/P99/max. The live-PD mode additionally compares raw per-row
