@@ -5,14 +5,15 @@ witness feature. Push this code to its draft PR before building images,
 allocating a testbed, or running any validation. No execution result is claimed
 by adding these scripts.
 
-The bounded profile requests 35 application CPUs, leaving approximately 0.5 CPU
+The bounded profile requests 23 application CPUs, leaving approximately 0.5 CPU
 for test-infra helpers. RMS creates one TidbMonitor per TidbCluster even when
 monitoring is omitted, so this profile explicitly sets both monitors to zero
 replicas, disables their persistence and sets all four monitor containers' CPU
 and memory requests/limits to zero. TCMS otherwise estimates its default monitor
-resources even though no monitor Pod should run. Three Full Stores use 8 CPU / 32 GiB each; two Log Stores
-use 4 CPU / 16 GiB each. W therefore requests half of Full's compute resources
-and never exceeds Full. It is a functional deployment check, not a hardware or
+resources even though no monitor Pod should run. Three Full Stores and two Log
+Stores each use 4 CPU / 16 GiB. This is the pool-capacity fallback from the
+preferred 8 CPU / 32 GiB Full and 4 CPU / 16 GiB W shape. W never exceeds Full,
+but this fallback does not demonstrate compute savings. It is a functional deployment check, not a hardware or
 performance SLO acceptance test. Full replicas use separate fast-disk data PVCs
 and 5GiB local-path Raft PVCs. Log Stores use 5GiB local-path data PVCs and
 independent 20GiB fast-disk Raft PVCs because one W Store concentrates more
@@ -46,7 +47,7 @@ smaller W host; smaller Pod requests alone can never produce `verified`.
   fastDisk field does not describe live RMS disk capacity.
 - The simulated scheduler request is recomputed from the rendered manifest:
   TCMS rounds fractional container CPUs up and accounts for one synthetic
-  monitor per cluster plus the SDK. The legacy fixture uses 38.5 CPU / 139764
+  monitor per cluster plus the SDK. The legacy fixture uses 26.5 CPU / 90612
   MiB / 5 fast disks; grouped shapes have different envelopes listed in the
   heterogeneous plan. All three resources must be free immediately before
   submission. Discovery compares actual Pod requests with that run's unrounded

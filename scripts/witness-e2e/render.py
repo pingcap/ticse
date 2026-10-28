@@ -19,8 +19,8 @@ from witness_profile import SHAPES, resources, shape
 POOL = "ksyun-benchbot"
 POOL_ID = 240005
 RMS = "ksyun-ii"
-FULL_TIKV_CPU = "8"
-FULL_TIKV_MEMORY = "32Gi"
+FULL_TIKV_CPU = "4"
+FULL_TIKV_MEMORY = "16Gi"
 WITNESS_TIKV_CPU = "4"
 WITNESS_TIKV_MEMORY = "16Gi"
 HARNESS_SOURCE_FILES = (
@@ -283,9 +283,8 @@ def render(args) -> tuple[dict, dict]:
         "labelSelector": {"matchLabels": {"app.kubernetes.io/instance": "tc",
                                              "app.kubernetes.io/component": "tikv"}},
         "topologyKey": "kubernetes.io/hostname"}]}}
-    # The heterogeneous functional profile gives W half of a Full Store's CPU
-    # and memory. Keep this relationship explicit so W can never be rendered
-    # with a larger compute request than Full.
+    # This pool-capacity fallback gives W the same compute request as Full.
+    # Keep both roles explicit so W can never be rendered larger than Full.
     log_component = component(tikv_repo, tikv_tag, 2, WITNESS_TIKV_CPU, WITNESS_TIKV_MEMORY, config=log,
                               storageClassName="local-path", storageVolumes=witness_raft_volume)
     log_component["requests"]["storage"] = "5Gi"
