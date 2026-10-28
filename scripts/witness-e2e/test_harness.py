@@ -647,7 +647,7 @@ class GroupedProfileTests(unittest.TestCase):
                             'fsid':'raft-'+store_id,'fs_type':'xfs'}}}
             workload=self.workload_result()
             metric_sample=self.metric_snapshot(exp)
-            with mock.patch.object(exp,'census',side_effect=[census,census]), \
+            with mock.patch.object(exp,'census',side_effect=[census,census]) as census_call, \
                     mock.patch.object(exp,'freeze_steady_scheduling') as freeze, \
                     mock.patch.object(exp,'restore_steady_scheduling',return_value=self.scheduler_journal()) as restore, \
                     mock.patch.object(exp,'capture_volumes') as volumes, \
@@ -660,6 +660,8 @@ class GroupedProfileTests(unittest.TestCase):
                 result=exp.steady(1,1,2,20)
             volumes.assert_called_once();metrics.assert_called_once_with('steady-workload')
             freeze.assert_called_once_with('default');restore.assert_called_once_with()
+            self.assertEqual(census_call.call_args_list,
+                             [mock.call(layout_timeout=120),mock.call(layout_timeout=120)])
             storage.assert_called_once_with('steady-workload');runner.assert_called_once_with(16,1,2,20)
             self.assertEqual(result['samples'],1)
             self.assertEqual(result['runtime_metrics']['sample_count'],1)

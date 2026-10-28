@@ -1492,7 +1492,7 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
     def collect_steady_window(self, rows, payload_bytes, expected_membership_sha256,
                               seconds, interval, concurrency, write_percent, verification_sql):
         """Collect one immutable-topology workload and process-resource observation window."""
-        before = self.census()
+        before = self.census(layout_timeout=120)
         if before["membership_sha256"] != expected_membership_sha256:
             raise RuntimeError("Region layout changed since the selected density stage")
         self.capture_volumes()
@@ -1515,7 +1515,7 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
                     break
                 time.sleep(interval)
             workload_result = workload.result()
-        after = self.census()
+        after = self.census(layout_timeout=120)
         if before["membership_sha256"] != after["membership_sha256"]:
             raise RuntimeError("Region layout changed during the steady workload")
         summary = self.sql(verification_sql)
