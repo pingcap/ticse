@@ -8615,9 +8615,14 @@ mod tests {
     #[test]
     fn test_raft_fallback_removes_stale_in_memory_pessimistic_lock() {
         let txn_ext = Arc::new(TxnExt::default());
-        let builder = TestStorageBuilderApiV1::new(MockLockManager::new())
-            .pipelined_pessimistic_lock(true)
-            .in_memory_pessimistic_lock(true);
+        // Use the asynchronous apply worker so on_applied can acquire the lock
+        // table after the scheduler releases its submission guard.
+        let builder = TestStorageBuilderApiV1::from_engine_and_lock_mgr(
+            TestKvEngine::new().unwrap(),
+            MockLockManager::new(),
+        )
+        .pipelined_pessimistic_lock(true)
+        .in_memory_pessimistic_lock(true);
         let in_memory_peer_size_limit = builder.in_memory_peer_size_limit.clone();
         let storage = builder.build_for_txn(txn_ext.clone()).unwrap();
         let key = Key::from_raw(b"k1");
@@ -8635,7 +8640,15 @@ mod tests {
                 expect_ok_callback(tx, 0),
             )
             .unwrap();
-        rx.recv().unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("initial in-memory lock request timed out");
+
+        {
+            let locks = txn_ext.pessimistic_locks.read();
+            let (lock, deleted) = locks.get(&key).expect("expected an in-memory lock");
+            assert_eq!(lock.for_update_ts, TimeStamp::from(10));
+            assert!(!deleted);
+        }
 
         // Make overwriting the existing in-memory lock exceed the peer quota so the
         // next request falls back to Raft.
@@ -8653,21 +8666,16 @@ mod tests {
                 expect_ok_callback(tx, 0),
             )
             .unwrap();
-        rx.recv().unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("Raft fallback request timed out");
 
-        // Pipelined pessimistic locking may respond before apply. Wait until the
-        // fallback lock is visible in CF_LOCK before comparing the two copies.
+        // In-memory mode waits for apply on fallback. Read the underlying engine
+        // without TxnExt to verify the persisted lock independently of the table.
         let mut engine = storage.get_engine().engine;
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let snapshot = engine.snapshot(Default::default()).unwrap();
-            let mut reader = mvcc::MvccReader::new(snapshot, None, true);
-            match reader.load_lock(&key).unwrap() {
-                Some(tikv_util::Either::Left(lock)) if lock.for_update_ts == 20.into() => break,
-                _ if std::time::Instant::now() < deadline => std::thread::yield_now(),
-                lock => panic!("fallback lock was not applied to CF_LOCK: {:?}", lock),
-            }
-        }
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let mut reader = mvcc::SnapshotReader::new(TimeStamp::zero(), snapshot, true);
+        let lock = reader.load_lock(&key).unwrap().unwrap().left().unwrap();
+        assert_eq!(lock.for_update_ts, TimeStamp::from(20));
 
         // Applying the fallback lock must remove the old in-memory lock so the
         // newer lock in CF_LOCK is visible.
@@ -8688,7 +8696,8 @@ mod tests {
                 expect_ok_callback(tx, 0),
             )
             .unwrap();
-        rx.recv().unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("pessimistic prewrite request timed out");
     }
 
     #[test]
