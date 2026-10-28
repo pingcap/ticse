@@ -139,10 +139,10 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(logs['cluster']['name'], 'tc')
             self.assertNotIn('pd', logs); self.assertNotIn('tidb', logs)
             self.assertEqual(full['tikv']['replicas'], 3); self.assertEqual(logs['tikv']['replicas'], 2)
-            self.assertEqual(full['tikv']['requests']['memory'], '4Gi')
-            self.assertEqual(logs['tikv']['requests']['memory'], '2Gi')
-            self.assertEqual(full['tikv']['requests']['cpu'], '1')
-            self.assertEqual(logs['tikv']['requests']['cpu'], '1')
+            self.assertEqual(full['tikv']['requests']['memory'], '32Gi')
+            self.assertEqual(logs['tikv']['requests']['memory'], '16Gi')
+            self.assertEqual(full['tikv']['requests']['cpu'], '8')
+            self.assertEqual(logs['tikv']['requests']['cpu'], '4')
             full_config = component_config(full, 'tikv')
             log_config = component_config(logs, 'tikv')
             self.assertEqual(full_config['raftstore']['store-capability'], 'full')
@@ -180,8 +180,8 @@ class ManifestTests(unittest.TestCase):
                 else:
                     self.assertIn('resources',spec['container'])
                     total += cpu(spec['container']['resources']['requests']['cpu'])
-            self.assertEqual(total, 8)
-            self.assertEqual(total+identity['sdk_cpu_budget'],8.5)
+            self.assertEqual(total, 35)
+            self.assertEqual(total+identity['sdk_cpu_budget'],35.5)
             self.assertEqual({component_config(spec, 'tikv')['dfs']['s3-endpoint'] for spec in [full,logs]}, {'http://minio:9000'})
             worker=items['tikv-worker']['spec']['container']
             self.assertEqual(worker['image'],identity['images']['worker'])
@@ -271,8 +271,8 @@ class GroupedProfileTests(unittest.TestCase):
             for q in payload['requests']])
 
     def test_four_shapes_preserve_group_density_and_distinct_data_raft_volumes(self):
-        matrix={'2:2:1':(4,1,8.5,12,28148,5),'2:2:2':(6,0,9.5,13,34292,6),
-                '3:3:1':(6,1,10.5,14,36340,7),'3:3:3':(9,0,12.5,16,46580,9)}
+        matrix={'2:2:1':(4,1,39.5,43,157172,5),'2:2:2':(6,0,51.5,55,206324,6),
+                '3:3:1':(6,1,55.5,59,222708,7),'3:3:3':(9,0,75.5,79,304628,9)}
         for name,(full,witness,actual,cpu,memory,disks) in matrix.items():
             with self.subTest(shape=name),tempfile.TemporaryDirectory() as raw:
                 _,manifest,identity=self.render_profile(Path(raw),name)
@@ -1110,8 +1110,8 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(result['cost']['status'],'unmeasured')
             self.assertEqual(result['fault_recovery']['live-pd']['status'],'not-run')
             self.assertEqual(result['matched_evidence']['total_region_count'],6)
-            self.assertEqual(result['resource_requests']['actual']['cpu']['witness'],8.5)
-            self.assertEqual(result['resource_requests']['actual']['cpu']['control'],9.5)
+            self.assertEqual(result['resource_requests']['actual']['cpu']['witness'],39.5)
+            self.assertEqual(result['resource_requests']['actual']['cpu']['control'],51.5)
             self.assertEqual(result['volume_capacity']['comparison']['data']['requested_bytes']['delta'],
                              -35*1024**3)
             self.assertEqual(result['volume_capacity']['comparison']['raft']['requested_bytes']['delta'],
@@ -1242,11 +1242,11 @@ class RuntimeTests(unittest.TestCase):
             output,_,_=initial(Path(raw));exp=run.Experiment(output)
             def resource(cpu, memory=0, disks=0):
                 return {'cpu':{'core':cpu},'memory':{'byte':memory},'fastDisk':{'count':disks}}
-            status={'totalResource':resource(30,32*1024**3,10),'nonTestbedOccupation':resource(1.5,1024**3,1)}
+            status={'totalResource':resource(100,256*1024**3,10),'nonTestbedOccupation':resource(1.5,1024**3,1)}
             occupations={'testbedsOccupation':{'other-a':resource(10,1024**3,2),'other-b':resource(7,1024**3,2)}}
             with mock.patch.object(exp,'rms',side_effect=[status,occupations]) as api:
                 result=exp.pool_capacity()
-            self.assertEqual(result['free'],{'cpu':11.5,'memory':29*1024**3,'fastDisk':5})
+            self.assertEqual(result['free'],{'cpu':81.5,'memory':253*1024**3,'fastDisk':5})
             self.assertEqual(result['testbed_count'],2)
             self.assertEqual(api.call_args_list,[mock.call('GET','/api/v1/resource-pool/status',{'resourcePool':'ksyun-benchbot'}),mock.call('GET','/api/v1/resource-pool/testbeds-resource',{'resourcePool':'ksyun-benchbot'})])
             self.assertNotIn('other-a',(output/'capacity-before.json').read_text())

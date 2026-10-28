@@ -19,6 +19,10 @@ from witness_profile import SHAPES, resources, shape
 POOL = "ksyun-benchbot"
 POOL_ID = 240005
 RMS = "ksyun-ii"
+FULL_TIKV_CPU = "8"
+FULL_TIKV_MEMORY = "32Gi"
+WITNESS_TIKV_CPU = "4"
+WITNESS_TIKV_MEMORY = "16Gi"
 HARNESS_SOURCE_FILES = (
     "calibrate.py",
     "compare.py",
@@ -271,7 +275,7 @@ def render(args) -> tuple[dict, dict]:
     def component(repo, tag, replicas, cpu, memory, **extra):
         return {"baseImage": repo, "version": tag, "replicas": replicas,
                 "maxReplicas": replicas, **limits(cpu, memory), **extra}
-    full_component = component(tikv_repo, tikv_tag, 3, "1", "4Gi", config=full,
+    full_component = component(tikv_repo, tikv_tag, 3, FULL_TIKV_CPU, FULL_TIKV_MEMORY, config=full,
                                storageClassName="fast-disks", storageVolumes=full_raft_volume)
     full_component["requests"]["storage"] = "20Gi"
     full_component["limits"]["storage"] = "20Gi"
@@ -279,10 +283,10 @@ def render(args) -> tuple[dict, dict]:
         "labelSelector": {"matchLabels": {"app.kubernetes.io/instance": "tc",
                                              "app.kubernetes.io/component": "tikv"}},
         "topologyKey": "kubernetes.io/hostname"}]}}
-    # TiKV currently truncates a fractional CPU quota to zero while validating
-    # RocksDB background jobs. Keep the functional W profile at the minimum
-    # viable whole core; it is equal to, and never larger than, a Full Store.
-    log_component = component(tikv_repo, tikv_tag, 2, "1", "2Gi", config=log,
+    # The heterogeneous functional profile gives W half of a Full Store's CPU
+    # and memory. Keep this relationship explicit so W can never be rendered
+    # with a larger compute request than Full.
+    log_component = component(tikv_repo, tikv_tag, 2, WITNESS_TIKV_CPU, WITNESS_TIKV_MEMORY, config=log,
                               storageClassName="local-path", storageVolumes=witness_raft_volume)
     log_component["requests"]["storage"] = "5Gi"
     log_component["limits"]["storage"] = "5Gi"
