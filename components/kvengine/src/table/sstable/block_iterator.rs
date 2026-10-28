@@ -3,12 +3,7 @@
 
 //! Block-local iterator contract and concrete implementations.
 
-use std::{
-    cell::{Cell, RefCell},
-    fmt, mem,
-    ops::Deref,
-    sync::Arc,
-};
+use std::{cell::RefCell, fmt, mem, ops::Deref, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
@@ -93,6 +88,14 @@ pub(super) trait BlockIterator: Send {
     /// Returns the version of the valid current entry without reading or
     /// materializing its value payload.
     fn value_version(&self) -> u64;
+
+    /// Returns the current value's metadata flags without materializing it.
+    fn value_meta(&self) -> u8;
+
+    /// Returns the payload length, excluding the value header and user
+    /// metadata. Columnized formats may prepare row descriptors without
+    /// encoding bytes.
+    fn value_len(&self) -> usize;
 
     /// Encodes the value at the valid current entry into `dst`.
     fn encode_value_into(&mut self, dst: &mut Vec<u8>) {
@@ -509,6 +512,14 @@ impl BlockIterator for BlockV1Iterator {
         self.ver
     }
 
+    fn value_meta(&self) -> u8 {
+        self.meta
+    }
+
+    fn value_len(&self) -> usize {
+        self.value().value_len()
+    }
+
     fn value(&self) -> Value {
         let buf = self.val_addr.get(self.b.chunk());
         Value::new_with_meta_version(self.meta, self.ver, self.user_meta_len, buf)
@@ -525,15 +536,15 @@ impl BlockIterator for BlockV1Iterator {
 /// Opening validates the fixed header and section extents. Positioning checks
 /// the row descriptors and key-order neighborhood it touches, then borrows the
 /// selected key and user metadata without touching RowV2 columns.
-/// Raw values are borrowed directly; columnized RowV2 is reconstructed only by
-/// [`Self::value`] and cached until the next mutable navigation operation.
+/// Raw values are borrowed directly. Columnized RowV2 descriptors are prepared
+/// for length queries and reused when its bytes are requested. The encoded
+/// value is cached until the next mutable navigation operation.
 pub(super) struct SplitColumnsBlockIterator {
     view: Arc<SplitColumnsBlockView>,
     idx: i32,
     err: Option<table::Error>,
     current: Option<RowEntry>,
     row_v2_materialization: RefCell<RowV2MaterializationBuffer>,
-    row_v2_materialization_valid: Cell<bool>,
 }
 impl fmt::Debug for SplitColumnsBlockIterator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -544,7 +555,7 @@ impl fmt::Debug for SplitColumnsBlockIterator {
             .field("current", &self.current)
             .field(
                 "materialization_cached",
-                &self.row_v2_materialization_valid.get(),
+                &self.row_v2_materialization.borrow().is_materialized(),
             )
             .finish()
     }
@@ -558,7 +569,6 @@ impl SplitColumnsBlockIterator {
             err: Some(table::Error::Eof),
             current: None,
             row_v2_materialization: RefCell::new(RowV2MaterializationBuffer::default()),
-            row_v2_materialization_valid: Cell::new(false),
         }
     }
 
@@ -583,13 +593,12 @@ impl SplitColumnsBlockIterator {
 
     fn clear_materialized_value(&mut self) {
         // Navigation invalidates the previously returned Value by contract.
-        // Keep the initialized buffer length so the next materialization can
-        // overwrite it without zero-filling the whole RowV2 payload first.
-        self.row_v2_materialization_valid.set(false);
+        // Keep the initialized Vec length and forward cursors so the next row
+        // can reuse them without zero-filling its whole RowV2 payload first.
+        self.row_v2_materialization.get_mut().clear_current_row();
     }
 
     fn invalidate_row_v2_materialization(&mut self) {
-        self.clear_materialized_value();
         self.row_v2_materialization
             .get_mut()
             .invalidate_column_cache();
@@ -640,6 +649,11 @@ impl SplitColumnsBlockIterator {
             .unwrap_or_else(|error| {
                 panic!("failed to read SplitColumnsBlock metadata: {:?}", error)
             })
+    }
+
+    #[cfg(test)]
+    pub(super) fn materialization_counts(&self) -> (usize, usize) {
+        self.row_v2_materialization.borrow().work_counts()
     }
 }
 
@@ -764,6 +778,33 @@ impl BlockIterator for SplitColumnsBlockIterator {
         self.current().version
     }
 
+    fn value_meta(&self) -> u8 {
+        self.current().meta
+    }
+
+    fn value_len(&self) -> usize {
+        let entry = *self.current();
+        match entry.kind {
+            RecordKind::RawValue => self
+                .view
+                .raw_value(entry)
+                .unwrap_or_else(|error| panic!("failed to read raw value: {:?}", error))
+                .len(),
+            RecordKind::BlobRef => self
+                .view
+                .blob_ref(entry)
+                .unwrap_or_else(|error| panic!("failed to read BlobRef: {:?}", error))
+                .len(),
+            RecordKind::Tombstone => 0,
+            RecordKind::RowV2Columns => self
+                .view
+                .row_value_len_for_entry(entry, &mut self.row_v2_materialization.borrow_mut())
+                .unwrap_or_else(|error| {
+                    panic!("failed to prepare SplitColumnsBlock RowV2: {:?}", error)
+                }),
+        }
+    }
+
     fn encode_value_into(&mut self, dst: &mut Vec<u8>) {
         let entry = *self.current();
         if entry.kind == RecordKind::RowV2Columns {
@@ -833,18 +874,12 @@ impl BlockIterator for SplitColumnsBlockIterator {
                 Value::new_with_separate_value(entry.meta, entry.version, user_meta, &[])
             }
             RecordKind::RowV2Columns => {
-                if !self.row_v2_materialization_valid.get() {
-                    self.view
-                        .materialize_row_for_entry(
-                            *entry,
-                            &mut self.row_v2_materialization.borrow_mut(),
-                        )
-                        .unwrap_or_else(|error| {
-                            panic!("failed to materialize SplitColumnsBlock RowV2: {:?}", error)
-                        });
-                    self.row_v2_materialization_valid.set(true);
-                }
-                let materialized = self.row_v2_materialization.borrow();
+                let mut materialized = self.row_v2_materialization.borrow_mut();
+                self.view
+                    .materialize_row_for_entry(*entry, &mut materialized)
+                    .unwrap_or_else(|error| {
+                        panic!("failed to materialize SplitColumnsBlock RowV2: {:?}", error)
+                    });
                 Value::new_with_separate_value(
                     entry.meta,
                     entry.version,

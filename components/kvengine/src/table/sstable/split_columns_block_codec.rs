@@ -431,22 +431,45 @@ struct ForwardColumnCursor {
     variable_end: usize,
 }
 
+/// Scratch space for one block's row decoding. Replacing the block requires
+/// invalidating both the current row and the forward column cache.
 #[derive(Default)]
 pub(super) struct RowV2MaterializationBuffer {
     value: Vec<u8>,
+    // Only bytes encoded for the current row are readable. A prepared row's
+    // logical length lives in its layout; `value` can still hold an older row.
     value_len: usize,
+    state: RowMaterializationState,
     cells: Vec<MaterializedCell>,
     // Parsed descriptors remain eligible only for the next row committed by a
-    // successful materialization. `reusable_row` is the exact eligibility
+    // successful preparation. `reusable_row` is the exact eligibility
     // boundary, including when navigation skips a row without reading it.
     cached_layout: Option<ColumnLayout>,
     cached_columns: Vec<ColumnDirectoryEntry>,
     column_cursors: Vec<ForwardColumnCursor>,
     pending_column_cursors: Vec<ForwardColumnCursor>,
     reusable_row: Option<usize>,
-    // End of the last materialized row record. It is usable only when
+    // End of the last prepared row record. It is usable only when
     // `reusable_row` matches the requested row.
     row_record_end: Option<usize>,
+    #[cfg(test)]
+    preparations: usize,
+    #[cfg(test)]
+    encodings: usize,
+}
+
+#[derive(Default)]
+enum RowMaterializationState {
+    #[default]
+    Empty,
+    Prepared {
+        row: usize,
+        layout: RowV2Layout,
+    },
+    Materialized {
+        row: usize,
+        layout: RowV2Layout,
+    },
 }
 
 impl RowV2MaterializationBuffer {
@@ -454,13 +477,47 @@ impl RowV2MaterializationBuffer {
         &self.value[..self.value_len]
     }
 
+    /// Returns whether the current row has encoded bytes in the output buffer.
+    pub(super) fn is_materialized(&self) -> bool {
+        matches!(self.state, RowMaterializationState::Materialized { .. })
+    }
+
+    /// Discards the current row while retaining allocations and forward
+    /// cursors.
+    pub(super) fn clear_current_row(&mut self) {
+        self.state = RowMaterializationState::Empty;
+        self.value_len = 0;
+    }
+
+    #[cfg(test)]
+    /// Returns successful row preparations and encodings, including direct
+    /// gets.
+    pub(super) fn work_counts(&self) -> (usize, usize) {
+        (self.preparations, self.encodings)
+    }
+
     pub(super) fn invalidate_column_cache(&mut self) {
+        self.clear_current_row();
         self.cached_layout = None;
         self.cached_columns.clear();
         self.column_cursors.clear();
         self.pending_column_cursors.clear();
         self.reusable_row = None;
         self.row_record_end = None;
+    }
+
+    fn prepared_layout_for(&self, row: usize) -> Option<RowV2Layout> {
+        match self.state {
+            RowMaterializationState::Prepared {
+                row: prepared_row,
+                layout,
+            }
+            | RowMaterializationState::Materialized {
+                row: prepared_row,
+                layout,
+            } if prepared_row == row => Some(layout),
+            _ => None,
+        }
     }
 
     fn reusable_layout_for(&self, row: usize) -> Option<ColumnLayout> {
@@ -2301,9 +2358,11 @@ impl SplitColumnsBlockView {
         entry: RowEntry,
         buffer: &mut RowV2MaterializationBuffer,
     ) -> Result<()> {
-        buffer.value_len = 0;
+        let layout = self.prepare_row_for_entry(entry, buffer)?;
+        if buffer.is_materialized() {
+            return Ok(());
+        }
         let result = (|| {
-            let layout = self.collect_row_v2_for_entry(entry, buffer)?;
             if buffer.value.len() < layout.encoded_len {
                 buffer.value.resize(layout.encoded_len, 0);
             }
@@ -2313,12 +2372,58 @@ impl SplitColumnsBlockView {
                 &buffer.cells,
                 self.body(),
             )?;
+            buffer.value_len = layout.encoded_len;
+            buffer.state = RowMaterializationState::Materialized {
+                row: entry.row,
+                layout,
+            };
+            #[cfg(test)]
+            {
+                buffer.encodings += 1;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            buffer.invalidate_column_cache();
+        }
+        result
+    }
+
+    /// Returns the exact RowV2 payload length without encoding its bytes.
+    /// The collected cells and forward cursors are reused by a later value
+    /// read.
+    pub(super) fn row_value_len_for_entry(
+        &self,
+        entry: RowEntry,
+        buffer: &mut RowV2MaterializationBuffer,
+    ) -> Result<usize> {
+        Ok(self.prepare_row_for_entry(entry, buffer)?.encoded_len)
+    }
+
+    fn prepare_row_for_entry(
+        &self,
+        entry: RowEntry,
+        buffer: &mut RowV2MaterializationBuffer,
+    ) -> Result<RowV2Layout> {
+        if let Some(layout) = buffer.prepared_layout_for(entry.row) {
+            return Ok(layout);
+        }
+        buffer.clear_current_row();
+        let result = (|| {
+            let layout = self.collect_row_v2_for_entry(entry, buffer)?;
             if self.has_implicit_columns() {
                 buffer.commit_column_cache(self.implicit_column_layout()?)?;
             }
             buffer.reusable_row = Some(entry.row.checked_add(1).ok_or(Error::InvalidFileSize)?);
-            buffer.value_len = layout.encoded_len;
-            Ok(())
+            buffer.state = RowMaterializationState::Prepared {
+                row: entry.row,
+                layout,
+            };
+            #[cfg(test)]
+            {
+                buffer.preparations += 1;
+            }
+            Ok(layout)
         })();
         if result.is_err() {
             buffer.invalidate_column_cache();
@@ -2333,9 +2438,8 @@ impl SplitColumnsBlockView {
         output: &mut Vec<u8>,
         buffer: &mut RowV2MaterializationBuffer,
     ) -> Result<()> {
-        buffer.invalidate_column_cache();
         let result = (|| {
-            let layout = self.collect_row_v2_for_entry(entry, buffer)?;
+            let layout = self.prepare_row_for_entry(entry, buffer)?;
             let payload = Value::prepare_encoded_value(
                 output,
                 entry.meta,
@@ -2344,10 +2448,10 @@ impl SplitColumnsBlockView {
                 layout.encoded_len,
             );
             Self::encode_collected_row(&layout, payload, &buffer.cells, self.body())?;
-            if self.has_implicit_columns() {
-                buffer.commit_column_cache(self.implicit_column_layout()?)?;
+            #[cfg(test)]
+            {
+                buffer.encodings += 1;
             }
-            buffer.reusable_row = Some(entry.row.checked_add(1).ok_or(Error::InvalidFileSize)?);
             Ok(())
         })();
         if result.is_err() {

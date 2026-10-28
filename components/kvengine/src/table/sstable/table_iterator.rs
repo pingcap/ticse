@@ -655,6 +655,26 @@ impl<BlockIter: SstBlockIterator> table::Iterator for TableIterator<BlockIter> {
         }
     }
 
+    fn version(&self) -> u64 {
+        self.value_version()
+    }
+
+    fn meta(&self) -> u8 {
+        if self.iter_state == IterState::NewVersion {
+            self.current().value_meta()
+        } else {
+            self.old().value_meta()
+        }
+    }
+
+    fn value_len(&self) -> usize {
+        if self.iter_state == IterState::NewVersion {
+            self.current().value_len()
+        } else {
+            self.old().value_len()
+        }
+    }
+
     fn valid(&self) -> bool {
         self.err.is_none()
     }

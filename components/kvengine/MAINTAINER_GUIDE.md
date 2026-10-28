@@ -595,6 +595,10 @@ Why:
 - `next()` advances to the next key.
 - `next_version()` walks older versions of the same key.
 - Read path uses `seek_to_version` to find the visible version.
+- Filtering and accounting use `version()`, `meta()`, and `value_len()`;
+  wrappers delegate these methods so metadata reads never require RowV2 encoding.
+  `value_len()` is the logical payload size, excluding headers and user metadata.
+  `has_newer` uses the shared lookup order but requests only version existence.
 
 Why:
 
@@ -779,9 +783,12 @@ disables only the Region-wide fallback, not the hot-span search.
   winner. This does not search all column subsets. `estimated_size` is a monotonic soft rotation estimate;
   `uncompressed_size` is the exact selected body size. Block V1 keeps its
   historical retrospective rotation behavior.
-- The public `Iterator` interface remains format-agnostic. Split reads scalar
-  metadata without materializing a value and reconstructs only the selected
-  RowV2 row, caching it until navigation. With cache filling enabled, the block
+- The public `Iterator` interface remains format-agnostic. Split reads version
+  and flags directly; length queries prepare field descriptors without encoding
+  RowV2. Preparation commits forward cursors once; subsequent value reads reuse
+  that layout and cache encoded bytes until navigation. Skips invalidate forward
+  reuse unless the requested row is exactly the next prepared row. Direct point
+  gets encode into caller-owned output. With cache filling enabled, the block
   cache retains one parsed Split view and includes its backing body, view, and
   shared-allocation overhead in the cache weight. Iterators retain parsed views
   through `Arc`; cache-neutral reads construct the same pointer-backed view

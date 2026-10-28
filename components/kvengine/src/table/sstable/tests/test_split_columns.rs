@@ -934,6 +934,12 @@ fn assert_round_trip(block: &[u8], rows: &[(Vec<u8>, Vec<u8>)]) {
         assert!(iter.error().is_none(), "iterator error: {:?}", iter.error());
         assert_eq!(iter.key_equals(InnerKey::from_inner_buf(key)), true);
         let expected = Value::decode(value);
+        assert_eq!(iter.value_version(), expected.version);
+        assert_eq!(
+            iter.value_meta(),
+            expected.meta & (BIT_DELETE | BIT_BLOB_REF)
+        );
+        assert_eq!(iter.value_len(), expected.value_len());
         let actual = iter.value();
         assert_eq!(actual.version, expected.version);
         assert_eq!(actual.user_meta(), expected.user_meta());
@@ -1093,6 +1099,104 @@ fn split_hybrid_scan_preserves_values_across_checkpoints_and_navigation() {
 }
 
 #[test]
+fn split_hybrid_length_prepares_once_and_value_encodes_once() {
+    let rows = rows_with_implicit_and_inline_columns();
+    for selected in [&[][..], &[5][..], &[2, 5, 1000][..]] {
+        let block = build_block_with_implicit_columns(&rows, selected);
+        let mut iter = open_block_iterator(Bytes::from(block));
+        iter.seek_to_first();
+        let mut encodings = 0;
+        for (row, (_, encoded)) in rows.iter().enumerate() {
+            let expected = Value::decode(encoded);
+            assert_eq!(iter.value_version(), expected.version);
+            assert_eq!(iter.value_meta(), expected.meta);
+            assert_eq!(iter.materialization_counts(), (row, encodings));
+
+            assert_eq!(iter.value_len(), expected.value_len());
+            assert_eq!(iter.value_len(), expected.value_len());
+            assert_eq!(iter.materialization_counts(), (row + 1, encodings));
+
+            // Length-only rows must still advance column ranks exactly once.
+            // Exercise absent/NULL rows and both 64-row checkpoints this way.
+            if !row.is_multiple_of(3) {
+                let value = iter.value();
+                assert_eq!(value.get_value(), expected.get_value());
+                let pointer = value.get_value().as_ptr();
+                assert_eq!(iter.value_len(), expected.value_len());
+                assert_eq!(iter.value().get_value().as_ptr(), pointer);
+                assert_eq!(value.get_value(), expected.get_value());
+                encodings += 1;
+                assert_eq!(iter.materialization_counts(), (row + 1, encodings));
+            }
+            iter.next();
+        }
+        assert!(matches!(iter.error(), Some(crate::table::Error::Eof)));
+
+        // An unread row, backward navigation, and a seek must not reuse the
+        // prepared cells or forward rank belonging to a different row.
+        for start in [62usize, 126] {
+            iter.seek(InnerKey::from_inner_buf(&rows[start].0));
+            assert_eq!(iter.value_len(), Value::decode(&rows[start].1).value_len());
+            iter.next();
+            iter.next();
+            let before = iter.materialization_counts();
+            assert_eq!(
+                iter.value().get_value(),
+                Value::decode(&rows[start + 2].1).get_value()
+            );
+            assert_eq!(iter.materialization_counts(), (before.0 + 1, before.1 + 1));
+            iter.prev();
+            assert_eq!(
+                iter.value_len(),
+                Value::decode(&rows[start + 1].1).value_len()
+            );
+            assert_eq!(
+                iter.value().get_value(),
+                Value::decode(&rows[start + 1].1).get_value()
+            );
+            iter.seek_to_first();
+            assert_eq!(
+                iter.value().get_value(),
+                Value::decode(&rows[0].1).get_value()
+            );
+        }
+    }
+}
+
+#[test]
+fn split_hybrid_prepared_length_keeps_output_empty_until_encoded() {
+    let rows = rows_with_implicit_and_inline_columns();
+    let block = build_block_with_implicit_columns(&rows, &[5]);
+    let view = SplitColumnsBlockView::open(Bytes::from(block)).unwrap();
+    let mut buffer = RowV2MaterializationBuffer::default();
+    let mut output = Vec::new();
+    for row in [0, 1, 2, 63, 64, 65, 127, 128, 129, 0] {
+        let entry = view.row_entry(row).unwrap();
+        let expected = Value::decode(&rows[row].1);
+        let before = buffer.work_counts();
+        assert_eq!(
+            view.row_value_len_for_entry(entry, &mut buffer).unwrap(),
+            expected.value_len()
+        );
+        assert!(buffer.value().is_empty());
+        assert_eq!(buffer.work_counts(), (before.0 + 1, before.1));
+
+        // Point gets encode into the caller's allocation and leave the
+        // iterator's RowV2 allocation unmaterialized.
+        view.encode_value_for_point_get(entry, expected.user_meta(), &mut output, &mut buffer)
+            .unwrap();
+        assert_eq!(output, rows[row].1);
+        assert!(buffer.value().is_empty());
+        assert_eq!(buffer.work_counts(), (before.0 + 1, before.1 + 1));
+
+        view.materialize_row_for_entry(entry, &mut buffer).unwrap();
+        assert_eq!(buffer.value(), expected.get_value());
+        view.materialize_row_for_entry(entry, &mut buffer).unwrap();
+        assert_eq!(buffer.work_counts(), (before.0 + 1, before.1 + 2));
+    }
+}
+
+#[test]
 fn split_hybrid_scan_rejects_trailing_record_bytes_and_clears_cursors() {
     let rows = rows_with_implicit_and_inline_columns();
     for selected in [&[][..], &[5][..]] {
@@ -1107,10 +1211,11 @@ fn split_hybrid_scan_rejects_trailing_record_bytes_and_clears_cursors() {
         block[records_start + first_end] = 0;
         let view = SplitColumnsBlockView::open(Bytes::from(block)).unwrap();
         let mut buffer = RowV2MaterializationBuffer::default();
-        view.materialize_row_for_entry(view.row_entry(0).unwrap(), &mut buffer)
-            .unwrap();
+        let first = view.row_entry(0).unwrap();
+        view.row_value_len_for_entry(first, &mut buffer).unwrap();
+        view.materialize_row_for_entry(first, &mut buffer).unwrap();
         assert_eq!(buffer.value(), Value::decode(&rows[0].1).get_value());
-        view.materialize_row_for_entry(view.row_entry(1).unwrap(), &mut buffer)
+        view.row_value_len_for_entry(view.row_entry(1).unwrap(), &mut buffer)
             .unwrap_err();
         assert!(buffer.value().is_empty());
         // A failed row must not leave a cursor eligible for the next read.
@@ -1716,6 +1821,28 @@ fn split_hybrid_old_version_block_returns_exact_row_v2_values() {
         .load_old_block(&old_index, 0, &mut block_buf, &mut decryption_buf, false)
         .unwrap();
     assert_eq!(old_block[HEADER_BLOCK_MODE_OFFSET], BlockMode::Hybrid as u8);
+
+    let mut old_iter = open_block_iterator(old_block);
+    old_iter.seek_to_first();
+    for (row, encoded) in values.iter().skip(1).enumerate() {
+        let expected = Value::decode(encoded);
+        assert_eq!(old_iter.value_version(), expected.version);
+        assert_eq!(old_iter.value_meta(), expected.meta);
+        assert_eq!(old_iter.value_len(), expected.value_len());
+        assert_eq!(old_iter.materialization_counts(), (row + 1, 0));
+        old_iter.next();
+    }
+    assert!(matches!(old_iter.error(), Some(crate::table::Error::Eof)));
+    old_iter.seek_to_first();
+    while old_iter.value_version() > 128 {
+        old_iter.next();
+    }
+    assert_eq!(old_iter.materialization_counts(), (values.len() - 1, 0));
+    assert_eq!(
+        old_iter.value().get_value(),
+        Value::decode(&values[192 - 128]).get_value()
+    );
+    assert_eq!(old_iter.materialization_counts(), (values.len(), 1));
 
     let mut newest = values[0].clone();
     newest[0] |= BIT_HAS_OLD_VERSION;

@@ -590,6 +590,18 @@ impl BoundedDataSet for SnapAccess {
     }
 }
 
+// Both query forms share the same LSM traversal. The existence query never
+// asks an SST to reconstruct its row value.
+enum NewerRead<'a> {
+    Exists,
+    Value(&'a mut Vec<u8>),
+}
+
+enum NewerReadResult {
+    Exists,
+    Value(table::Value),
+}
+
 pub struct SnapAccessCore {
     tag: ShardTag,
     managed_ts: u64,
@@ -1720,8 +1732,8 @@ impl SnapAccessCore {
             let key = merge_iter.key().to_vec();
             let mut versions = Vec::new();
             loop {
-                let value = merge_iter.value();
-                if max_version.is_none_or(|max_version| value.version <= max_version) {
+                if max_version.is_none_or(|max_version| merge_iter.version() <= max_version) {
+                    let value = merge_iter.value();
                     versions.push(MemTableRowV3 {
                         key: key.clone(),
                         meta: value.meta,
@@ -1879,9 +1891,19 @@ impl SnapAccessCore {
         let inner_key = InnerKey::from_outer_key(key);
         let mut item = Item::new();
         item.owned_val = Some(vec![]);
-        item.val = self
-            .get_newer_val(cf, inner_key, version, item.owned_val.as_mut().unwrap())
-            .await;
+        item.val = match self
+            .read_newer(
+                cf,
+                inner_key,
+                version,
+                NewerRead::Value(item.owned_val.as_mut().unwrap()),
+            )
+            .await
+        {
+            Some(NewerReadResult::Value(value)) => value,
+            None => table::Value::new(),
+            Some(NewerReadResult::Exists) => unreachable!("value lookup returned existence"),
+        };
         if item.val.is_blob_ref() {
             item.owned_blob = Some(self.fetch_blob(inner_key, item.val.get_blob_ref()).await);
             item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
@@ -1891,53 +1913,75 @@ impl SnapAccessCore {
 
     /// Returns whether `key` has a version newer than `version`.
     ///
-    /// This metadata-only probe deliberately leaves blob references unresolved.
-    /// Callers that only need version existence must not pay the object-store
-    /// IO or failure cost of materializing an invisible blob value.
+    /// SST lookup reads version metadata without reconstructing rows or
+    /// resolving blob references. Memtables retain their
+    /// transaction-file-aware lookup.
     #[maybe_async::both]
     pub async fn has_newer(&self, cf: usize, key: &[u8], version: u64) -> bool {
         let inner_key = InnerKey::from_outer_key(key);
-        let mut value_owner = vec![];
-        self.get_newer_val(cf, inner_key, version, &mut value_owner)
+        self.read_newer(cf, inner_key, version, NewerRead::Exists)
             .await
-            .is_valid()
+            .is_some()
     }
 
     #[maybe_async::both]
-    async fn get_newer_val(
+    async fn read_newer(
         &self,
         cf: usize,
         inner_key: InnerKey<'_>,
         version: u64,
-        out_val_owner: &mut Vec<u8>,
-    ) -> table::Value {
+        mut read: NewerRead<'_>,
+    ) -> Option<NewerReadResult> {
         self.check_sync(cf).await;
         let key_hash = farmhash::fingerprint64(inner_key.deref());
+        let mut mem_value_owner = vec![];
         for i in 0..self.data.mem_tbls.len() {
             let tbl = self.data.mem_tbls.as_slice()[i].get_cf(cf);
-            let v = tbl.get_newer(inner_key, version, out_val_owner);
+            let owner = match &mut read {
+                NewerRead::Exists => &mut mem_value_owner,
+                NewerRead::Value(owner) => owner,
+            };
+            let v = tbl.get_newer(inner_key, version, owner);
             if v.is_valid() {
-                return v;
+                return Some(match read {
+                    NewerRead::Exists => NewerReadResult::Exists,
+                    NewerRead::Value(_) => NewerReadResult::Value(v),
+                });
             }
         }
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
-                let v = tbl.get_newer(inner_key, version, key_hash, out_val_owner, 0);
-                if v.is_valid() {
-                    return v;
+                let found = match &mut read {
+                    NewerRead::Exists => tbl
+                        .has_newer(inner_key, version, key_hash, 0)
+                        .then_some(NewerReadResult::Exists),
+                    NewerRead::Value(owner) => {
+                        let value = tbl.get_newer(inner_key, version, key_hash, owner, 0);
+                        value.is_valid().then_some(NewerReadResult::Value(value))
+                    }
+                };
+                if found.is_some() {
+                    return found;
                 }
             }
         }
         let scf = self.data.get_cf(cf);
         for lh in &scf.levels {
-            let v = lh
-                .get_newer(inner_key, version, key_hash, out_val_owner)
-                .await;
-            if v.is_valid() {
-                return v;
+            let found = match &mut read {
+                NewerRead::Exists => lh
+                    .has_newer(inner_key, version, key_hash)
+                    .await
+                    .then_some(NewerReadResult::Exists),
+                NewerRead::Value(owner) => {
+                    let value = lh.get_newer(inner_key, version, key_hash, owner).await;
+                    value.is_valid().then_some(NewerReadResult::Value(value))
+                }
+            };
+            if found.is_some() {
+                return found;
             }
         }
-        table::Value::new()
+        None
     }
 
     #[maybe_async::both]
@@ -2058,13 +2102,13 @@ impl SnapAccessCore {
             if lock_iter.key() >= upper_bound {
                 return None;
             }
-            let lock_iter_val = lock_iter.value();
-            if !lock_iter_val.is_deleted()
+            if !table::is_deleted(lock_iter.meta())
                 && txn_file
                     .get_value(lock_iter.key(), &mut outer_val_buf)
                     .1
                     .is_valid()
             {
+                let lock_iter_val = lock_iter.value();
                 let conflict_lock = txn_types::parse_lock(lock_iter_val.get_value()).unwrap();
                 // Return outer key.
                 let mut key = self.data.keyspace_prefix().to_vec();
@@ -2097,13 +2141,13 @@ impl SnapAccessCore {
             if write_iter.key() >= upper_bound {
                 break;
             }
-            let write_iter_val = write_iter.value();
-            if !write_iter_val.is_deleted()
+            if !table::is_deleted(write_iter.meta())
                 && txn_file
                     .get_value(write_iter.key(), &mut outer_val_buf)
                     .1
                     .is_valid()
             {
+                let write_iter_val = write_iter.value();
                 debug_assert!(
                     !write_iter_val.user_meta().is_empty(),
                     "write_iter_val: {:?}",
@@ -3340,7 +3384,7 @@ impl Iterator {
         if self.all_versions
             && self.valid()
             && next_version!(self.inner, &mut self.iter_stats).await
-            && !self.inner.value().is_deleted()
+            && !table::is_deleted(self.inner.meta())
         {
             self.update_item();
             self.maybe_resolve_blob_ref().await;
@@ -3364,7 +3408,7 @@ impl Iterator {
     fn record_inner_kv(&mut self) {
         if self.inner.valid() {
             self.iter_stats
-                .record_kv(self.inner.key().len(), self.inner.value().value_len());
+                .record_kv(self.inner.key().len(), self.inner.value_len());
         }
     }
 
@@ -3401,8 +3445,7 @@ impl Iterator {
             if self.is_inner_key_over_bound() {
                 break;
             }
-            let val = self.inner.value();
-            if val.version > self.read_ts {
+            if self.inner.version() > self.read_ts {
                 self.met_newer_ts = true;
                 if !self
                     .inner
@@ -3413,7 +3456,7 @@ impl Iterator {
                     continue;
                 }
             }
-            if self.inner.value().is_deleted() {
+            if table::is_deleted(self.inner.meta()) {
                 self.skipped_tombstones += 1;
                 next!(self.inner, &mut self.iter_stats).await;
                 continue;
@@ -6713,6 +6756,113 @@ mod tests {
 
         assert!(snap.has_newer(WRITE_CF, b"blob-key", 20));
         assert!(!snap.has_newer(WRITE_CF, b"blob-key", 30));
+    }
+
+    #[maybe_async::test]
+    async fn test_has_newer_matches_value_lookup_for_sst_formats() {
+        use tidb_query_datatype::{
+            codec::{
+                data_type::ScalarValue,
+                row::v2::encoder_for_test::{Column, RowEncoder},
+                table::encode_row_key,
+            },
+            expr::EvalContext,
+        };
+
+        use crate::table::sstable::{BlockFormat, FormatBuilder};
+
+        let mut row = vec![];
+        row.write_row(
+            &mut EvalContext::default(),
+            vec![
+                Column::new(1, ScalarValue::Bytes(Some(vec![b'x'; 48]))),
+                Column::new(2, ScalarValue::Int(Some(10))),
+                Column::new(4, ScalarValue::Bytes(None)),
+            ],
+        )
+        .unwrap();
+
+        for format in [BlockFormat::BlockV1, BlockFormat::SplitColumnsBlock] {
+            let sst_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let mut builder = FormatBuilder::new(
+                format,
+                sst_id,
+                64 * 1024,
+                NO_COMPRESSION,
+                0,
+                ChecksumType::Crc32c,
+                None,
+            );
+            for handle in 1..=16 {
+                if handle == 7 {
+                    continue;
+                }
+                let key = encode_row_key(42, handle);
+                let newest_version = if handle == 16 { 40 } else { 30 };
+                for version in [newest_version, 20, 10] {
+                    let deleted = handle == 4 && version == newest_version;
+                    let value = table::Value::new_with_meta_version(
+                        if deleted { table::BIT_DELETE } else { OP_PUT },
+                        version,
+                        0,
+                        if deleted { &[] } else { &row },
+                    );
+                    builder
+                        .add(InnerKey::from_inner_buf(&key), &value, None)
+                        .unwrap();
+                }
+            }
+            let mut bytes = vec![];
+            builder.finish(0, &mut bytes).unwrap();
+            // The async test uses an async-only file, which rejects sync block
+            // reads even when the snapshot contains an empty sync memtable.
+            let file = InMemFile::new(sst_id, bytes.into()).await;
+            let sst =
+                SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap();
+            assert_eq!(sst.data_block_format(), format);
+            let snap = new_snap_access_with_sst(sst);
+
+            // Include equality within the SST's max timestamp, a tombstone,
+            // an interior key gap, and misses on both sides of the table.
+            for (handle, version, expected) in [
+                (1, 29, true),
+                (1, 30, false),
+                (1, 35, false),
+                (4, 29, true),
+                (4, 30, false),
+                (7, 0, false),
+                (0, 0, false),
+                (17, 0, false),
+                (16, 39, true),
+                (16, 40, false),
+                (16, u64::MAX, false),
+            ] {
+                let key = encode_row_key(42, handle);
+                let has_newer = snap.has_newer(WRITE_CF, &key, version).await;
+                assert_eq!(has_newer, expected);
+                let value = snap.get_newer(WRITE_CF, &key, version).await;
+                assert_eq!(value.is_valid(), expected);
+                if expected {
+                    assert!(value.version > version);
+                    assert_eq!(value.is_deleted(), handle == 4);
+                    if handle != 4 {
+                        assert_eq!(value.get_value(), row);
+                    }
+                }
+            }
+
+            // Filtering both newer versions must still reconstruct the exact
+            // visible row from the old-version area for each format.
+            let mut iter = snap
+                .new_iterator(WRITE_CF, false, false, Some(15), false)
+                .await;
+            iter.rewind().await;
+            assert!(iter.valid());
+            assert_eq!(iter.key(), encode_row_key(42, 1));
+            assert_eq!(iter.version(), 10);
+            assert_eq!(iter.val(), row);
+            assert!(iter.met_newer_ts());
+        }
     }
 
     #[test]

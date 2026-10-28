@@ -6027,10 +6027,10 @@ async fn compact_truncate_ts(
                     iter.rewind();
                     while iter.valid() {
                         let key = iter.key();
-                        let value = iter.value();
                         // Keep data in LOCK_CF. Locks would be resolved by TiDB.
                         // TODO: handle async commit
-                        if cf == LOCK_CF || value.version <= truncate_ts {
+                        if cf == LOCK_CF || iter.version() <= truncate_ts {
+                            let value = iter.value();
                             builder.add(cf, key, &value, None)?;
                             output_rows += 1;
                         }
@@ -6139,10 +6139,10 @@ fn build_truncate_ts_sst(
     iter.rewind();
     while iter.valid() {
         let key = iter.key();
-        let value = iter.value();
         // Keep data in LOCK_CF. Locks would be resolved by TiDB.
         // TODO: handle async commit
-        if cf == LOCK_CF || value.version <= truncate_ts {
+        if cf == LOCK_CF || iter.version() <= truncate_ts {
+            let value = iter.value();
             builder.add(key, &value, None)?;
             output_rows += 1;
         }
@@ -7170,7 +7170,6 @@ async fn compact_for_cf_internal(
     let mut skip_same_key = false;
     iter.seek_async(start).await;
     while iter.valid() && iter.key() < end {
-        let mut val = iter.value();
         let key = iter.key();
         // See if we need to skip this key.
         if key.deref() == last_key {
@@ -7215,6 +7214,7 @@ async fn compact_for_cf_internal(
             skip_same_key = false;
         }
 
+        let mut val = iter.value();
         // Only consider the versions which are below the minReadTs, otherwise, we might
         // end up discarding the only valid version for a running transaction.
         if cf == LOCK_CF || val.version <= gc_safe_point {

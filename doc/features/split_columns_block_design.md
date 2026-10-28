@@ -1,213 +1,377 @@
 # SplitColumnsBlock
 
-## Background and Goals
+## Background
 
-SplitColumnsBlock is an SST data-block format for CSE. It groups selected
-fields across rows to reduce repeated row metadata and improve compression,
-while retaining the existing key-value and iterator interfaces. Readers
-reconstruct the original TiDB RowV2 value when it is requested.
+CSE row SSTs serve point reads, range scans, MVCC version lookup, and compaction.
+BlockV1 stores complete values together with their keys. For TiDB RowV2 values,
+each row repeats column IDs, offsets, and NULL information. Values from the same
+column are separated by other fields, which can limit block compression.
 
-The design targets smaller complete SSTs with bounded read and write overhead.
-The initial read targets, relative to BlockV1 on the same workload, are scan
-CPU within 2x and point-read latency around 1.3x. Row reconstruction is an
-accepted cost; these targets must be checked through the complete read path.
+SplitColumnsBlock separates navigation metadata from value data and groups
+selected columns across rows. It reduces repeated row structure and exposes
+similar bytes to the block compressor. Readers reconstruct the original RowV2
+when a caller requests a complete value. The existing KV interface is preserved;
+compression, checksums, encryption, caching, and IO remain at block granularity.
 
-This document describes the current implementation. Detailed byte layouts,
-earlier designs, benchmark results, and reproduction commands are preserved
-in the [design history and experiments](split_columns_block_experiments.md).
+## Overview
+
+An SST records its data block format in its properties. Its current and old
+version sections use the same codec; different SSTs in an LSM tree may use
+different codecs. SplitColumnsBlock changes the data block body and reuses the
+existing SST indexes, filters, properties, and footer.
+
+Split has two block modes:
+
+| Mode | Representation |
+| --- | --- |
+| Raw | Ordinary values retain their original bytes. Tombstones and BlobRefs use separate record kinds. |
+| Hybrid | Convertible RowV2 values share a block-level column selection. Selected fields live in the column area; the remaining fields live in row records. |
+
+Raw is a mode within SplitColumnsBlock and uses its header and navigation
+metadata. It does not change an individual block into BlockV1.
+
+Hybrid requires all keys in the block to share one recognized table-record
+prefix. A block crossing table prefixes uses Raw unless the writer closes the
+previous block before admitting the next table. This restriction removes the
+need for a table directory. Table identity remains part of the stored key.
+A single-table block may still use Raw because of size or resource limits.
+
+Column selection applies to the whole block. Selecting no columns gives row
+storage; selecting all observed columns gives column storage; selecting a
+subset gives mixed storage. These are cases of the same Hybrid layout. A row
+can obtain some fields from its row record and others from the column area.
+
+The column directory contains selected IDs observed in this block. It is not a
+complete table schema. The codec preserves missing fields, explicit NULLs, and
+encoded cell bytes without applying schema defaults or interpreting SQL types. The KV
+interface does not expose column projection or independent column IO.
 
 ## Architecture
 
-Split changes the data-block body inside the existing SST pipeline. The
-block remains the unit of compression, checksum, cache, and IO. Current and
-old-version data sections use the same selected format within an SST.
-
-```mermaid
-flowchart LR
-    B["SST builder"] --> S["Split block builder"]
-    S --> W["BlockWriter"]
-    W --> F["SST"]
-    F --> T["SsTable"]
-    T --> I["Split block iterator"]
-    I --> V["Split block view"]
-```
+Format policy is captured by flush and compaction tasks and passed to the SST
+builder. The codec does not read runtime configuration. Local execution, remote
+execution, and local fallback use the format recorded in the task.
 
 | Component | Responsibility |
 | --- | --- |
-| [SST builder and BlockWriter](../../components/kvengine/src/table/sstable/builder.rs) | Select the format and provide compression settings; retain shared checksum, encryption, block addressing, and index handling. |
-| [Split block builder](../../components/kvengine/src/table/sstable/split_columns_block_builder.rs) | Collect row and column statistics, choose placement, and encode candidate bodies. Reuse the shared compressor and pass the encoded winner to BlockWriter. |
-| [Split block view](../../components/kvengine/src/table/sstable/split_columns_block_codec.rs) | Own layout interpretation, validation, field lookup, and row reconstruction. |
-| [Block iterator](../../components/kvengine/src/table/sstable/block_iterator.rs) | Own navigation and the lifetime of the reconstructed row. |
-| [SsTable](../../components/kvengine/src/table/sstable/sstable.rs) | Dispatch reads by persisted format and retain the common point-read, cache, and iterator contracts. |
+| [SST builder](../../components/kvengine/src/table/sstable/builder.rs) | Dispatches the format, manages current and old version sections, and writes the shared block frame and indexes. |
+| [Split block builder](../../components/kvengine/src/table/sstable/split_columns_block_builder.rs) | Classifies input, tracks column statistics, selects a layout, and serializes the body. |
+| [Split block codec](../../components/kvengine/src/table/sstable/split_columns_block_codec.rs) | Defines the body representation, validates accessed data, locates cells, and reconstructs RowV2. |
+| [Block iterator](../../components/kvengine/src/table/sstable/block_iterator.rs) | Owns the current position, row preparation buffer, and forward column cursors. |
+| [SST reader](../../components/kvengine/src/table/sstable/sstable.rs) | Selects the codec and uses shared block loading, caching, and version lookup. |
 
-Format-specific offsets, column states, and placement decisions stay inside
-these private block components. Callers continue to consume keys, versions,
-metadata, and complete values through the existing SST interfaces.
+The generic SST writer owns compression, checksum framing, and encryption.
+When layout selection has already compressed a winning candidate, the writer
+uses those bytes directly instead of compressing the body again.
 
 ## Block Layout
 
-The body separates key navigation, row metadata, user metadata, original
-values, BlobRefs, and old-version links into streams. It has two modes:
+The uncompressed body has the following organization. Section offsets are
+relative to the start of the body.
 
-| Mode | Value representation |
+```text
++------------------------------------------------------------+
+| Header: mode, row count, widths, version base, section ends  |
++------------------------------------------------------------+
+| Common key prefix                                          |
++------------------------------------------------------------+
+| Row metadata: key ends, version deltas, tags, raw ends, rank |
++------------------------------------------------------------+
+| Mode section 1: optional row ends, then column directory     |
++------------------------------------------------------------+
+| Mode section 2: optional row records, then column data       |
++------------------------------------------------------------+
+| Key suffix bytes                                           |
++------------------------------------------------------------+
+| Sparse old-version links                                   |
++------------------------------------------------------------+
+| User metadata                                              |
++------------------------------------------------------------+
+| Raw value bytes                                            |
++------------------------------------------------------------+
+| BlobRefs                                                   |
++------------------------------------------------------------+
+```
+
+Raw leaves both mode sections empty. In Hybrid, row-only storage has row ends
+and row records; column-only storage has a directory and column data; mixed
+storage has both. The header identifies which sections are present.
+
+### Shared row metadata
+
+Each physical record has a key suffix, version delta, and record tag. The tag
+distinguishes RawValue, RowV2Columns, Tombstone, and BlobRef, and indicates
+whether an old-version link exists. A record represents one version of a key,
+so older versions occupy their own records in the old version section.
+
+Raw values, BlobRefs, and old-version links use sparse streams. A checkpoint
+every 64 records stores the counts preceding that group; tags within the group
+determine the selected record's ordinal. Raw ends locate variable-length
+payloads. BlobRefs use fixed-size records. Old-version links contain timestamps
+used by the existing SST version lookup path.
+
+Versions are stored relative to the block's minimum version. Key ends, version
+deltas, raw ends, row ends, and variable-length column ends use byte planes:
+the first byte of every element is stored together, followed by the second byte,
+and so on. Rank checkpoints and user metadata offsets use ordinary little-endian
+integers. Key ends, raw ends, row ends, and variable-length column ends mostly
+store lengths, with an absolute end every 64 entries. This preserves small repeated numbers while
+bounding the work needed to recover an offset.
+
+User metadata is omitted when empty, stored at a fixed width when every record
+has the same nonzero length, or addressed through an offset array otherwise.
+RowV2Columns records do not persist their original logical value length; readers
+derive it from field states and lengths.
+
+### Hybrid row records
+
+A row record contains only present fields whose columns were not selected for
+the column area. Entries are ordered by column ID and use unsigned
+variable-length integers for counts, ID deltas, and lengths:
+
+```text
+present field count
+    column ID delta + NULL flag
+    value length + encoded cell bytes    // non-NULL fields only
+    ...
+```
+
+A missing field has no entry. An explicit NULL has an ID and NULL flag but no
+value bytes. A non-NULL empty value has an ID and a value length of zero; it
+remains distinct from both missing and NULL.
+
+Selected column IDs are removed from every converted row record, including
+rows where the selected field is NULL. The column state determines whether
+that field exists in a particular row. Fields have exactly one owner, and a
+reader rejects an ID appearing in both the row record and column directory.
+
+When a row-record area exists, an empty converted row stores a zero field count.
+RawValue, Tombstone, and BlobRef records consume no row-record bytes.
+
+### Column directory and states
+
+The directory is ordered by column ID. Each entry describes the state encoding,
+value encoding, non-NULL value count, and lengths of its state, rank, and value
+streams. Stream starts are derived from these lengths. Short constant values
+can be stored directly in the directory.
+
+Column states are indexed by the physical row number:
+
+| State encoding | Representation |
 | --- | --- |
-| Raw | Keep original value bytes. This supports arbitrary keys and values, including blocks spanning tables. |
-| Hybrid | Use a column area, a compact row-record area, or both for eligible row values. |
+| AllValue | Every physical row has a non-NULL value. No bitmap or rank stream is stored; the value ordinal is the row number. |
+| AllNull | Every physical row is NULL. No bitmap, rank stream, or value payload is stored. |
+| Bitmaps | Separate value and NULL bitmaps describe mixed states. Neither bit set means missing; both bits set is invalid. |
 
-Raw still uses the shared block compressor. It is a mode inside Split; the
-SST remains a SplitColumnsBlock SST.
+RawValue, Tombstone, and BlobRef records are missing from each selected column
+and do not consume column values. AllValue and AllNull therefore describe all
+physical records, not just converted rows.
 
-Hybrid is eligible only when the block's keys share one recognized table
-record prefix. The writer checks this while collecting rows. The block
-stores no table directory, and the reader locates data by the block's row
-number. Single-table eligibility does not itself require choosing Hybrid.
+For mixed states, only non-NULL values occupy the value stream. A `u32` rank
+checkpoint every 64 rows records the number of preceding values. For row `r`:
 
-### Field Ownership
+```text
+group = floor(r / 64)
+value ordinal = rank[group] + popcount(value_bits[group * 64 .. r])
+```
 
-Placement is decided for an entire column within one block. A selected
-column owns that field for every eligible row; its ID does not appear again
-in row records. Other fields stay in their row records. Another block can
-choose a different column set for the same table.
+The range excludes `r`. NULL and missing states have no value ordinal. The
+uncompressed state and rank cost for a mixed column with `N` physical rows is
+`2 * ceil(N / 8) + 4 * ceil(N / 64)` bytes. AllValue and AllNull avoid this cost,
+which matters when many columns are present in every row.
 
-| Selected columns in a block containing A, B, C | Row area | Column area | Resulting Hybrid layout |
-| --- | --- | --- | --- |
-| None | A, B, C | Empty | Pure row |
-| A, B, C | Empty | A, B, C | Pure column |
-| A, C | B | A, C | Mixed row and column |
+### Column values
 
-Pure row and pure column are the two endpoints of the same Hybrid layout.
-A mixed row can obtain some fields from each area.
+Non-NULL values retain physical row order. State and rank associate them with
+rows; no value-sorted row mapping is stored.
 
-The column directory contains selected IDs observed in this block. It does
-not require or represent the complete table schema. Each column distinguishes
-a stored value, an explicit NULL, and a missing field for each physical row.
-Columns with a value in every row, or NULL in every row, use a uniform state
-without per-row bitmaps. Other columns carry state and value-position data.
+| Encoding | Representation |
+| --- | --- |
+| NoValues | No non-NULL payload. |
+| Constant | One copy of the value, inlined into the directory when short. |
+| FixedWidth | Equal-width values stored as byte planes. |
+| Offset16 / Offset32 | Bounded end offsets followed by the original variable-length bytes. |
+| Dictionary | Distinct values with offsets, followed by dictionary indexes in row order. |
 
-Row records contain only their actual fields in column-ID order. Missing
-fields have no row entry. A column-area field's state determines whether it
-is missing, NULL, or has a value. Reconstruction preserves these distinctions;
-it does not fill missing fields with NULL or schema defaults.
+Dictionary entries may be sorted by bytes; their indexes preserve the original
+row association. Encoding selection uses lengths, distinct-value counts, byte
+overlap, and repetition distance. A dictionary can remove repeated values,
+while a fixed-width or offset representation can preserve periodic patterns for
+the outer compressor. Cell bytes remain opaque to the codec.
 
-Column values retain row order. Constant, dictionary, fixed-width, and
-variable-width encodings reduce their storage before whole-block compression.
-Dictionary entries may be reordered internally while the value-index stream
-preserves row association.
+## Writing and Layout Selection
 
-## Write Path
+The writer first classifies tombstones and BlobRefs, then attempts to parse
+ordinary values as RowV2. Unsupported ordinary values retain their original
+bytes. Invalid record metadata, malformed BlobRefs, and tombstones with payloads
+are rejected. Original values remain available during building so selection
+can return to Raw or another valid layout.
 
-### Collect Rows and Choose Block Boundaries
+### Block boundaries and resource limits
 
-The builder retains original values while collecting statistics for eligible
-rows. It tracks field presence, NULLs, value sizes, repetition, and bounded
-byte similarity. It also projects Raw, pure-row Hybrid, and pure-column
-Hybrid sizes to guide block rotation and choose an initial layout.
+The builder projects body size before admitting the next record. At an allowed
+key boundary, it closes a nonempty block when the projected body exceeds the
+target. It may also close a Hybrid block when the next key crosses tables and
+the current projected size exceeds one quarter of the target. Keeping table
+boundaries between blocks allows more blocks to remain eligible for Hybrid.
 
-Only valid supported row encodings participate in the transformation.
-Unsupported values retain their original bytes; tombstones and BlobRefs keep
-their own record kinds. Mixed-table keys and resource limits can require a
-whole Raw block. At a table boundary, the writer may close a substantial
-Hybrid block to preserve its layout, while small ranges can share a Raw block.
-Rotation respects user-key boundaries so versions of one key remain together.
+The target is a soft limit. A group of old versions for the same key is not
+split solely to meet it. The final body must satisfy the configured hard limit.
+The rotation estimate is monotonic and separate from the exact serialized size.
 
-### Select Columns at Block Finalization
+Conversion has bounded input and state budgets. Current limits include 8 MiB
+of convertible RowV2 input, 65,535 physical rows and observed columns, and
+16,777,216 cells for both present-field accounting and the row-by-column state
+grid.
+These constrain conversion work, not the size of every Raw block or total
+process memory. Ineligible blocks retain a Raw representation.
 
-The finalizer uses a bounded selection process:
+### Choosing columns
 
-1. **Keep an initial layout.** Start with the projected Raw, pure-row, or
-   pure-column layout. Hybrid initially needs to save at least 32
-   uncompressed bytes over Raw. A pure-column baseline with excessive
-   missing-field checks is reconsidered as pure row, subject to the hard
-   block-size limit.
-2. **Generate a column set.** For each column, compare the row-record bytes
-   removable with the cost of its column directory, state, navigation, and
-   encoded values. Rank positive savings and select columns within the read
-   work and resource budgets. This produces one candidate layout.
-3. **Compare complete encoded bodies.** Use the SST's configured compressor
-   and level. Replace the current layout only when the candidate saves at
-   least 32 encoded bytes. Reuse the winning bytes when writing the block.
-   Identical pure-column choices need no duplicate trial.
-4. **Optionally try one extension.** With compression enabled, byte similarity
-   can justify adding columns excluded by the first size estimate. Apply the
-   same budgets and require another actual 32-byte saving before replacing
-   the current winner.
+During building, the size model compares Raw, row-only Hybrid, and column-only
+Hybrid. Hybrid must save at least 32 uncompressed bytes over Raw to enter the
+initial selection. At finalization, each column's contribution is estimated:
 
-The missing-field budget limits the sum of missing-field checks across
-selected columns to the number of actual fields in eligible rows, including
-explicit NULLs. It limits total work spent checking missing fields across
-eligible rows; it does not bound checks or latency for an individual row.
-A separate cap bounds the total column-state grid. Both guards apply when
-building the candidate set.
+```text
+saving(c) = row-record bytes removed by moving column c
+cost(c)   = column directory + states + ranks + encoded values
+net(c)    = saving(c) - cost(c)
+```
 
-Per-column savings guide candidate generation; the whole-block comparison
-decides the result. A pure-column baseline may remain even when some of its
-columns would not independently enter the candidate set. The process compares
-at most the baseline, a size-selected candidate, and one extension, with
-shortcuts when choices coincide. It does not search every column subset or
-compare every possible layout with compressed Raw on every block.
+The estimate includes count and length fields, ID encoding, and the change to
+the following ID delta after removing a field. Column costs include length
+fields and use a conservative directory ID width. Individual savings are local
+estimates; moving several columns can change their combined cost.
 
-This policy combines storage estimates, a read-work guard, and actual
-compression. Byte similarity is a reason to try a layout, not a prediction
-of compressed size. The policy has no calibrated read-CPU or write-CPU model.
+Let `E` be the number of convertible rows, `P(c)` the number containing column
+`c` including NULLs, `F` the total present-field count, and `N` the physical
+record count. Positive-net columns are considered in descending net savings,
+with column ID breaking ties. The candidate set `S` must satisfy:
 
-## Read Path
+```text
+sum(E - P(c), c in S) <= F
+N * |S| <= maximum column state cells
+```
 
-A cache miss loads, verifies, and decompresses the selected block through
-the existing SST path. The Split view validates the block structure and
-locates rows without reconstructing every value. Cache entries can retain
-the parsed view together with its backing bytes.
+The first condition limits missing-field checks during reconstruction relative
+to the actual fields stored. The second bounds the state grid. When an initial
+column-only selection exceeds the missing-field budget, the builder prefers a
+row-only baseline if it fits the hard body limit. Otherwise it keeps the original
+valid selection. The budget guides candidate generation; it is not a per-row
+latency guarantee or an unconditional property of every final block.
 
-For a requested row:
+### Comparing encoded candidates
 
-- Raw returns the original value from the block.
-- Hybrid reads the row-owned fields and the selected columns' states and
-  values, then merges the ordered column IDs to rebuild the original row.
-- Pure-row and pure-column Hybrid use the same contract with one area empty.
+With compression enabled, bounded byte-overlap estimates can nominate one
+additional column set even when its uncompressed estimate does not win. The
+estimate considers redundancy remaining after column value encoding and uses
+the same missing-field and state budgets.
 
-Only the requested row is reconstructed. The iterator retains that value
-until navigation invalidates it. The current interface returns a complete
-row; physical column grouping does not expose a projected-column read API.
-Checksums protect stored bytes, structural validation occurs at block open,
-and payload validation continues when rows are accessed. Decode failures
-must remain errors rather than becoming missing keys or iterator EOF.
+The finalizer compares a limited set: the baseline, one candidate from positive
+net savings, and at most one overlap extension. It uses the configured block
+compressor and level. A replacement must fit the uncompressed hard limit and
+save at least 32 encoded bytes over the current winner:
 
-## Integration and Compatibility
+```text
+encoded_size(candidate) + 32 <= encoded_size(winner)
+```
 
-`kvengine.block-format` selects the format for new WRITE_CF SSTs through the
-flush and compaction paths. BlockV1 remains the default; LOCK_CF and EXTRA_CF
-retain their existing format. Local and remote compaction carry the selected
-format through the existing request and builder boundaries.
+Identical layouts or the absence of candidates can bypass trial compression.
+The selector does not enumerate all column subsets or compare every block
+against compressed Raw. Size estimates guide the search; actual encoded size
+decides a candidate replacement.
 
-This branch replaces the previous Split body in place. Existing Split bytes
-are outside its compatibility scope, so matching readers and writers must
-be deployed together with data prepared for this format. BlockV1 remains a
-separate supported format. A private referenced-value layout is retained
-for tests; normal writes use the field ownership described above.
+## Reading
 
-## Validation and Current Limits
+The SST reader locates a block through the existing index, loads or reuses its
+decompressed body, and selects a record by key and version. Navigation and
+version selection use shared row metadata before requesting field data.
 
-Correctness checks compare reconstructed bytes and key/version behavior with
-BlockV1 across point reads, forward and reverse iteration, old versions,
-missing fields, explicit NULLs, and mixed row/column layouts. They also cover
-compression, checksum, cache, fallback records, and invalid data. The main
-entry points are the [block builder tests](../../components/kvengine/src/table/sstable/tests/split_columns_block_builder.rs),
-[SST format tests](../../components/kvengine/src/table/sstable/tests/test_split_columns.rs),
-and [CSE RPC benchmark](../../tests/cloud_engine/engine_basic/test_split_rpc_benchmark.rs).
+The [iterator interface](../../components/kvengine/src/table/table.rs) separates
+these operations:
 
-Performance evaluation uses identical logical inputs and reports complete
-SST bytes, block count, read latency/CPU, build CPU, and temporary memory.
-Block-level timings explain encoding costs; end-to-end reads establish the
-product targets. Different block-rotation policies can change block counts,
-so fixed-block comparisons alone do not establish whole-SST savings.
+| Operation | Work for a converted Split row |
+| --- | --- |
+| `version()` / `meta()` | Read version or flags without parsing fields or encoding RowV2. |
+| `value_len()` | Prepare field descriptors and calculate the exact logical payload length, excluding the Value header and user metadata. No RowV2 encoding. |
+| `value()` | Reuse prepared descriptors and encode the complete RowV2 payload when needed. |
 
-The measurements below were taken on the pingkaicloud implementation captured
-by `70c4ba177`; they have not been remeasured after merging tidbcloud main.
-The read targets are not yet met across all measured workloads. In the
-1,000-column, fully populated TPC-E-derived RPC fixture, warm-cache scan CPU
-is 1.62x BlockV1 and point-read P50 is 1.65x. All-present columns avoid
-missing-field checks, but reconstructing a wide row still costs CPU. The
-fixture's approximately 55% SST saving is specific to its generated values.
-See the [measurement and scope](split_columns_block_experiments.md#tpc-e-derived-wide-rpc-results-2026-10-27).
-Write cost and temporary memory also remain acceptance concerns when candidate
-encoding adds work. The format remains opt-in while those tradeoffs are
-evaluated.
+Table, Concat, Merge, and prefixed-row iterators delegate these operations to the
+active child. Ordering and MVCC filtering use metadata; statistics use logical
+length. Length accounting can still prepare a row that is later skipped, but it
+does not require copying that row into RowV2. `has_newer` shares the LSM lookup
+order and checks SST version metadata without reconstructing a value or
+resolving its BlobRef. A lookup returning the value still performs the required
+reconstruction or blob read.
+
+### Preparing and reconstructing a row
+
+Preparation reads the row record, checks selected columns at the physical row
+number, and locates their values through rank and offsets. It merges both
+sources by column ID and computes the RowV2 layout. Encoding then writes the
+non-NULL IDs, NULL IDs, offsets, and original cell bytes.
+
+The iterator owns three states for its current row: unprepared, prepared, and
+materialized. Repeated length requests reuse the layout; a later value request
+reuses its descriptors; repeated value requests reuse encoded bytes. Logical
+payload length is separate from valid output length so a prepared row cannot
+expose an older row's buffer.
+
+Successful preparation commits forward column cursors once. Reading the exact
+next physical row can reuse them; skips, seeks, reverse movement, block changes,
+EOF, and errors invalidate reuse at the relevant boundary. Navigation clears
+the current row state while retaining reusable allocations. Point gets encode
+directly into caller-owned output without an intermediate complete value.
+
+Raw values can borrow block bytes. Tombstones return an empty payload, and
+BlobRefs use the existing blob resolution path. Converted rows still require
+field traversal and output copying when a full value is requested.
+
+### Block cache and validation
+
+The cache can retain an immutable `Arc<SplitColumnsBlockView>` and its backing
+body. Its charge includes backing bytes, the view, and shared allocation
+overhead. Column descriptors, prepared rows, and mutable cursors belong to each
+iterator. The shared view does not predecode every directory or value. Disabling
+cache insertion can reuse existing hits; a miss creates a view without inserting
+it.
+
+Block loading checks the checksum and opens the view by validating its header,
+section extents, and fixed structural constraints. Field access validates the
+directory entries, row records, states, ordinals, offsets, and dictionary indexes
+it uses. Opening a view does not prove every row payload valid. Rank checkpoint
+contents also rely on the outer checksum for integrity.
+
+Only `Error::Eof` represents a normal iterator boundary. Decode errors propagate
+through fallible interfaces or fail stop where the iterator contract has no
+error result; they never become a missing key or an early end of scan. A failed
+add or finalization invalidates the builder, which the caller must discard.
+
+Metadata access avoids row reconstruction, but a cache miss still loads,
+checks, and decompresses the whole block. The IO unit is unchanged.
+
+## Configuration and Compatibility
+
+`kvengine.block-format` selects `block` (BlockV1, the default) or
+`split-columns-block`. It applies to WRITE_CF flush, ordinary row compaction,
+and relevant legacy restore paths. LOCK_CF and EXTRA_CF retain BlockV1.
+Bulk load and the cloud worker's `/write_sst` path use the public BlockV1 builder;
+later compaction can rewrite those files. Changing the setting affects new
+output and does not rewrite existing SSTs.
+
+The SST property `data_block_format = 2` selects SplitColumnsBlock; a missing
+property selects BlockV1. Unknown format IDs are errors. The Split body uses
+`SPLT` magic and mode values `Raw = 0` and `Hybrid = 4`.
+
+The current Split body replaces an earlier layout while retaining format ID 2
+and `SPLT`. Earlier Split files are unsupported, and these identifiers cannot
+distinguish the two layouts. Those files must be removed or rewritten by a
+compatible reader before deploying this layout. Existing BlockV1 files remain
+readable.
+
+All readers must support Split before it is enabled. Remote compaction requires
+request protocol 4 to write Split; protocol 3 can only write BlockV1. The block
+format can change online, while the compaction request version requires a store
+restart. Upgrade readers and workers before enabling the writer policy. Once
+Split SSTs exist, disabling new Split output alone does not make older readers
+safe to deploy.

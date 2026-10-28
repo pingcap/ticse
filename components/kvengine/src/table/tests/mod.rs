@@ -2,6 +2,7 @@
 
 mod test_blob;
 mod test_merge_iter;
+mod test_metadata;
 
 use std::{cmp::Ordering::*, iter::Iterator as _, ops::Deref};
 

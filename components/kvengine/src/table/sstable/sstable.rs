@@ -170,20 +170,12 @@ impl SsTable {
         &self,
         key: InnerKey<'_>,
         version: u64,
-        mut key_hash: u64,
+        key_hash: u64,
         out_val_owner: &mut Vec<u8>,
         level: usize,
     ) -> table::Value {
-        // For small value on level 3, load the filter is not cost-effective.
-        // TODO: avoid build filter on level 3 small value table.
-        let small_value = self.kv_size < self.entries as u64 * SMALL_VALUE_SIZE;
-        let skip_filter = small_value && level == 3;
-        self.maybe_update_key_hash(key, &mut key_hash);
-        if self.filter_size() > 0 && !skip_filter {
-            let filter = self.get_filter();
-            if !filter.contains(&key_hash) {
-                return table::Value::new();
-            }
+        if !self.may_contain_key(key, key_hash, level) {
+            return table::Value::new();
         }
         match self.data_block_format() {
             BlockFormat::BlockV1 => {
@@ -220,6 +212,15 @@ impl SsTable {
         }
         it.encode_value_into(out_val_owner);
         Value::decode(out_val_owner.as_slice())
+    }
+
+    fn may_contain_key(&self, key: InnerKey<'_>, mut key_hash: u64, level: usize) -> bool {
+        // For small value on level 3, load the filter is not cost-effective.
+        // TODO: avoid build filter on level 3 small value table.
+        let small_value = self.kv_size < self.entries as u64 * SMALL_VALUE_SIZE;
+        let skip_filter = small_value && level == 3;
+        self.maybe_update_key_hash(key, &mut key_hash);
+        self.filter_size() == 0 || skip_filter || self.get_filter().contains(&key_hash)
     }
 
     fn maybe_update_key_hash(&self, key: InnerKey<'_>, key_hash: &mut u64) {
@@ -292,6 +293,38 @@ impl SsTable {
             return val;
         }
         table::Value::new()
+    }
+
+    /// Checks for a newer version, including a tombstone, without materializing
+    /// its value. Uses the same point-get filtering and block lookup as `get`.
+    #[maybe_async::both]
+    pub async fn has_newer(
+        &self,
+        key: InnerKey<'_>,
+        version: u64,
+        key_hash: u64,
+        level: usize,
+    ) -> bool {
+        if self.max_ts <= version || !self.may_contain_key(key, key_hash, level) {
+            return false;
+        }
+        match self.data_block_format() {
+            BlockFormat::BlockV1 => self.has_newer_with::<BlockV1Iterator>(key, version).await,
+            BlockFormat::SplitColumnsBlock => {
+                self.has_newer_with::<SplitColumnsBlockIterator>(key, version)
+                    .await
+            }
+        }
+    }
+
+    #[maybe_async::both]
+    async fn has_newer_with<BlockIter: SstBlockIterator>(
+        &self,
+        key: InnerKey<'_>,
+        version: u64,
+    ) -> bool {
+        let mut it = TableIterator::<BlockIter>::new(self.clone(), false, true);
+        it.seek_for_point_get(key).await && it.value_version() > version
     }
 
     pub(crate) fn clone_smallest(&self) -> Bytes {

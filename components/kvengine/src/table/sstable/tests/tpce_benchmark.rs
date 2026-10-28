@@ -41,6 +41,9 @@ use crate::table::{
 const BLOCK_SIZE: usize = 64 * 1024;
 const VERSION: u64 = 1;
 
+#[path = "metadata_read_benchmark.rs"]
+mod metadata_read_benchmark;
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum ColumnKind {
     Int,

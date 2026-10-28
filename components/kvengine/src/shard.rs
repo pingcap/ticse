@@ -4760,15 +4760,29 @@ impl LevelHandler {
         key_hash: u64,
         out_val_owner: &mut Vec<u8>,
     ) -> table::Value {
-        if self.max_ts <= version {
-            return table::Value::new();
-        }
-        if let Some(tbl) = self.get_table(key) {
+        if let Some(tbl) = self.get_newer_table(key, version) {
             return tbl
                 .get_newer(key, version, key_hash, out_val_owner, self.level)
                 .await;
         }
         table::Value::new()
+    }
+
+    /// Checks the matching SST for a newer version without materializing its
+    /// value.
+    #[maybe_async::both]
+    pub(crate) async fn has_newer(&self, key: InnerKey<'_>, version: u64, key_hash: u64) -> bool {
+        match self.get_newer_table(key, version) {
+            Some(tbl) => tbl.has_newer(key, version, key_hash, self.level).await,
+            None => false,
+        }
+    }
+
+    fn get_newer_table(&self, key: InnerKey<'_>, version: u64) -> Option<&SsTable> {
+        if self.max_ts <= version {
+            return None;
+        }
+        self.get_table(key)
     }
 
     pub(crate) fn get_data_bound(&self) -> Option<DataBound<'_>> {
