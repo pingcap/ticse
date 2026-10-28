@@ -959,13 +959,14 @@ Why:
 
 - Compaction resolves effective safe points through
   [`get_gc_safe_point`](src/compaction.rs). Keyspace id comes from the shard range
-  prefix; raw state snapshots are for diagnostics.
+  prefix; raw scope safe points are for metrics.
 - Watch returns zero for missing scopes, including default. Known unified-GC
   scopes use null's point when present, otherwise their own. Complete polling
   snapshots retain the default-missing fallback to null.
 - Engine construction fixes Watch or polling mode. Watch readers may observe
-  partial cache publication. Updates to existing entries must not decrease either
-  GC or transaction safe points; rejecting an update does not stop synchronization.
+  partial cache publication. Received PD states replace earlier values in order,
+  including lower safe points. The cache is not a historical high-water mark;
+  accepting a decrease cannot restore deleted data or retract issued compactions.
 
 Why:
 

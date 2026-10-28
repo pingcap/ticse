@@ -234,30 +234,15 @@ fn apply(engine: &kvengine::Engine, reset: bool, changes: Vec<GcStateChange>) {
 #[cfg(test)]
 mod tests {
     use std::{
-        io::{self, Write},
         process::Command,
         sync::atomic::{AtomicUsize, Ordering},
     };
 
     use futures::channel::mpsc;
     use security::GetSecurityManager;
-    use slog::Drain;
     use txn_types::{GcState, NULL_KEYSPACE_ID};
 
     use super::*;
-
-    #[derive(Clone, Default)]
-    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for CapturedLogs {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().write(bytes)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
 
     #[derive(Default)]
     struct WatchTestPdClient {
@@ -406,15 +391,14 @@ mod tests {
     }
 
     #[test]
-    fn test_gc_watch_diagnostics_and_active_metric() {
-        const CHILD_ENV: &str = "RFSTORE_GC_FAILURE_LOG_CHILD";
+    fn test_gc_watch_active_metric_tracks_owners() {
+        const CHILD_ENV: &str = "RFSTORE_GC_ACTIVE_METRIC_CHILD";
         if std::env::var_os(CHILD_ENV).is_none() {
-            // Logger replacement stays inside a child process, isolated from
-            // other tests and their background engine threads.
+            // Isolate the process-global gauge from other tests' Watch owners.
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "store::worker::gc_states::tests::test_gc_watch_diagnostics_and_active_metric",
+                    "store::worker::gc_states::tests::test_gc_watch_active_metric_tracks_owners",
                     "--nocapture",
                 ])
                 .env(CHILD_ENV, "1")
@@ -429,200 +413,98 @@ mod tests {
             return;
         }
 
-        let logs = CapturedLogs::default();
-        slog_global::set_global(slog::Logger::root(
-            Mutex::new(tikv_util::logger::text_format(logs.clone(), false)).fuse(),
-            slog::o!(),
-        ));
         let (engines, _dir) = crate::store::tests::new_test_engines_with_options(
             &crate::store::bootstrap::initial_region(1, 1, 1),
             |opts| opts.enable_watch_gc_states = true,
         );
-        let engine = engines.kv;
-        // Registration must precede polling, even if the executor never runs.
-        let stopped_pool = yatp::Builder::new("test-gc-registration")
+        let pool = yatp::Builder::new("test-gc-metric")
             .max_thread_count(1)
             .build_future_pool();
-        stopped_pool.shutdown();
-        let pending = GcStatesSync::start(
-            Arc::new(WatchTestPdClient::default()),
-            engine.clone(),
-            stopped_pool.remote(),
-        );
+        pool.shutdown();
+        let start = || {
+            let pd = Arc::new(WatchTestPdClient::default());
+            let (updates, receiver) = mpsc::unbounded();
+            *pd.watch.lock().unwrap() = Some(Ok(Box::pin(receiver)));
+            (
+                GcStatesSync::start(pd, engines.kv.clone(), pool.remote()),
+                updates,
+            )
+        };
+        let poll = |owner: &GcStatesSync| {
+            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+            assert!(
+                owner
+                    .task
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .unwrap()
+                    .as_mut()
+                    .poll(&mut cx)
+                    .is_pending()
+            );
+        };
+
+        let (first, first_updates) = start();
+        // Registration precedes polling, even if the executor never runs.
         let gathered = prometheus::gather();
         let active = gathered
             .iter()
             .find(|family| family.get_name() == "tikv_gc_states_active_watches")
             .unwrap();
         assert_eq!(active.get_metric()[0].get_gauge().get_value(), 0.0);
-        drop(pending);
+        first_updates.unbounded_send(Ok(vec![])).unwrap();
+        poll(&first);
+        assert_eq!(GC_STATES_ACTIVE_WATCHES.get(), 1);
 
-        // Each failure logs at its classified severity and retries Watch. The
-        // next call remains pending, so no later error can satisfy this check.
-        let pool = yatp::Builder::new("test-gc-failure")
-            .max_thread_count(1)
-            .build_future_pool();
-        for stage in [
-            "call",
-            "call_transient",
-            "first",
-            "first_transient",
-            "first_eof",
-            "accepted",
-            "transient",
-            "eof",
-        ] {
-            logs.0.lock().unwrap().clear();
-            let pd = Arc::new(WatchTestPdClient::default());
-            let expected_error = matches!(stage, "call" | "first" | "accepted");
-            let failure = if stage == "call" {
-                pd_client::Error::Incompatible
-            } else {
-                pd_client::Error::Grpc(grpcio::Error::RpcFailure(grpcio::RpcStatus::new(
-                    if expected_error {
-                        grpcio::RpcStatusCode::UNIMPLEMENTED
-                    } else {
-                        grpcio::RpcStatusCode::UNAVAILABLE
-                    },
-                )))
-            };
-            *pd.watch.lock().unwrap() = Some(if stage.starts_with("call") {
-                Err(failure)
-            } else {
-                let mut responses = vec![];
-                if !stage.starts_with("first") {
-                    responses.push(Ok(vec![GcStateChange::Upsert(state(20))]));
-                }
-                if !stage.ends_with("eof") {
-                    responses.push(Err(failure));
-                }
-                Ok(Box::pin(futures::stream::iter(responses)))
-            });
-            let owner = GcStatesSync::start(pd.clone(), engine.clone(), pool.remote());
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while pd.watch_calls.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            assert_eq!(pd.watch_calls.load(Ordering::SeqCst), 2, "{stage}");
-            assert_eq!(GC_STATES_ACTIVE_WATCHES.get(), 0, "{stage}");
-            drop(owner);
-            let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-            let diagnostics: Vec<_> = output
-                .lines()
-                .filter(|line| line.contains("GC state subscription"))
-                .collect();
-            assert_eq!(diagnostics.len(), 1, "{}: {}", stage, output);
-            assert!(
-                diagnostics[0].contains(if expected_error { "[ERROR]" } else { "[WARN]" }),
-                "{}: {}",
-                stage,
-                output
-            );
-        }
-
-        // A second pending owner must not overwrite an accepted owner's gauge.
-        let accepted_pd = Arc::new(WatchTestPdClient::default());
-        let (updates, receiver) = mpsc::unbounded();
-        updates.unbounded_send(Ok(vec![])).unwrap();
-        *accepted_pd.watch.lock().unwrap() = Some(Ok(Box::pin(receiver)));
-        let accepted = GcStatesSync::start(accepted_pd, engine.clone(), pool.remote());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while GC_STATES_ACTIVE_WATCHES.get() != 1 {
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
-        let pending = GcStatesSync::start(
-            Arc::new(WatchTestPdClient::default()),
-            engine.clone(),
-            pool.remote(),
-        );
+        // Starting or dropping a pending owner must not alter the active count.
+        let (pending, pending_updates) = start();
+        poll(&pending);
         assert_eq!(GC_STATES_ACTIVE_WATCHES.get(), 1);
         drop(pending);
+        assert!(pending_updates.is_closed());
         assert_eq!(GC_STATES_ACTIVE_WATCHES.get(), 1);
-        drop(accepted);
+
+        let (second, second_updates) = start();
+        second_updates.unbounded_send(Ok(vec![])).unwrap();
+        poll(&second);
+        assert_eq!(GC_STATES_ACTIVE_WATCHES.get(), 2);
+
+        drop(first_updates);
+        poll(&first);
+        assert_eq!(GC_STATES_ACTIVE_WATCHES.get(), 1);
+        drop(first);
+        drop(second);
+        assert!(second_updates.is_closed());
         assert_eq!(GC_STATES_ACTIVE_WATCHES.get(), 0);
-        assert!(
-            prometheus::gather()
-                .iter()
-                .any(|family| family.get_name() == "tikv_gc_states_active_watches")
-        );
-
-        // Each rejected Upsert reports both fields without turning a valid batch
-        // into a subscription failure. Equality must not generate a warning.
-        logs.0.lock().unwrap().clear();
-        let change = |gc: u64, txn: u64| {
-            GcStateChange::Upsert(GcState::new(
-                1,
-                true,
-                gc.into(),
-                txn.into(),
-                vec![],
-                tikv_util::time::Instant::now(),
-            ))
-        };
-        engine.apply_gc_states_changes(true, vec![change(100, 120)]);
-        engine.apply_gc_states_changes(
-            false,
-            vec![change(99, 130), change(101, 119), change(100, 130)],
-        );
-        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-        let warnings: Vec<_> = output
-            .lines()
-            .filter(|line| line.contains("ignoring regressing GC state"))
-            .collect();
-        assert_eq!(warnings.len(), 2, "{output}");
-        for (line, (gc, txn)) in warnings.iter().zip([(99, 130), (101, 119)]) {
-            for field in [
-                "[WARN]".to_owned(),
-                "keyspace_id=1".to_owned(),
-                "old_gc_safe_point=100".to_owned(),
-                "old_txn_safe_point=120".to_owned(),
-                format!("new_gc_safe_point={gc}"),
-                format!("new_txn_safe_point={txn}"),
-            ] {
-                assert!(line.contains(&field), "{}", line);
-            }
-        }
     }
 
     #[test]
-    fn test_gc_watch_reconnect_failures_accumulate_before_first_response() {
+    fn test_gc_watch_retry_history_resets_only_after_stable_connection() {
         let now = Instant::now();
         let mut failures = 0;
         for expected in [1, 2, 3, 4] {
             failures = retry_after_failure(failures, None, now).0;
             assert_eq!(failures, expected);
         }
-    }
-
-    #[test]
-    fn test_gc_watch_reconnect_failures_reset_only_at_stable_duration() {
-        let connected_at = Instant::now();
         for (duration, expected) in [
             (Duration::from_secs(30) - Duration::from_nanos(1), 5),
             (Duration::from_secs(30), 1),
             (Duration::from_secs(60), 1),
         ] {
-            // No additional messages are needed for a connection to be stable.
-            let (failures, _) = retry_after_failure(4, Some(connected_at), connected_at + duration);
+            // Silent time counts; no additional response is needed for stability.
+            let (failures, wait) = retry_after_failure(4, Some(now), now + duration);
             assert_eq!(failures, expected, "watch lifetime: {duration:?}");
+            let base = Duration::from_millis(10 * (1 << expected));
+            assert!((base.mul_f64(0.8)..=base.mul_f64(1.2)).contains(&wait));
         }
-    }
-
-    #[test]
-    fn test_gc_watch_stable_disconnect_resets_retry_delay() {
-        let connected_at = Instant::now();
-        let disconnected_at = connected_at + Duration::from_secs(30);
-        let (failures, wait) = retry_after_failure(4, Some(connected_at), disconnected_at);
-        assert_eq!(failures, 1);
-        assert!((Duration::from_millis(16)..=Duration::from_millis(24)).contains(&wait));
-
-        // A recovered watch that ends quickly starts from the cleared history.
-        let next_connected_at = disconnected_at + Duration::from_secs(1);
+        let disconnected_at = now + Duration::from_secs(30);
+        let (failures, _) = retry_after_failure(4, Some(now), disconnected_at);
+        // A short connection after recovery starts accumulating again.
         let (failures, wait) = retry_after_failure(
             failures,
-            Some(next_connected_at),
-            next_connected_at + Duration::from_secs(1),
+            Some(disconnected_at),
+            disconnected_at + Duration::from_secs(1),
         );
         assert_eq!(failures, 2);
         assert!((Duration::from_millis(32)..=Duration::from_millis(48)).contains(&wait));

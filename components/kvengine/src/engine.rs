@@ -38,7 +38,7 @@ use tikv_util::{
     time::{Instant, monotonic_raw_now, timespec_to_ns},
 };
 use txn_chunk_manager::with_pool_size;
-use txn_types::{ClusterGcStates, GcState};
+use txn_types::{ClusterGcStates, TimeStamp};
 
 use crate::{
     apply::ChangeSet,
@@ -1950,9 +1950,15 @@ fn is_critical_low_space(capacity: u64, available: u64) -> bool {
     available * PERCENT_DENOMINATOR < capacity * CRITICAL_LOW_SPACE_AVAILABLE_PERCENT
 }
 
+/// The fields needed to resolve a watched scope's GC boundary.
+pub(crate) struct WatchedGcState {
+    pub is_keyspace_level_gc: bool,
+    pub gc_safe_point: TimeStamp,
+}
+
 /// Startup fixes both the publisher and missing-scope read policy.
 pub(crate) enum GcStatesCache {
-    Watch(DashMap<u32, GcState>),
+    Watch(DashMap<u32, WatchedGcState>),
     Polling {
         states: RollingRetriever<Arc<ClusterGcStates>>,
         fallback_to_legacy: AtomicBool,

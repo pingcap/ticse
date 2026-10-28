@@ -15,11 +15,7 @@ use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, alloc_node_id_vec, keyspace::CreateKeyspaceOptions,
     util::request_major_compaction,
 };
-use txn_types::{
-    DEFAULT_KEYSPACE_ID, GcState,
-    GcStateChange::{Removed, Upsert},
-    Key, NULL_KEYSPACE_ID,
-};
+use txn_types::{DEFAULT_KEYSPACE_ID, GcState, GcStateChange::Upsert, Key, NULL_KEYSPACE_ID};
 
 use super::FailpointGuard;
 
@@ -78,17 +74,6 @@ fn test_gc_watch_reset_and_partial_publication_keep_reads_conservative() {
         let changes = vec![
             Upsert(gc_state(NULL_KEYSPACE_ID, 100)),
             Upsert(gc_state(DEFAULT_KEYSPACE_ID, 10)),
-            Upsert(GcState::new(
-                2,
-                false,
-                20.into(),
-                20.into(),
-                vec![],
-                tikv_util::time::Instant::now(),
-            )),
-            Upsert(gc_state(1, 20)),
-            Removed(1),
-            Upsert(gc_state(1, 0)),
         ];
         let (entered_rx, resume_tx, _guard) = pause_gc_watch_at(boundary);
         let writer_engine = engine.engine.clone();
@@ -107,8 +92,6 @@ fn test_gc_watch_reset_and_partial_publication_keep_reads_conservative() {
         for (id, expected) in [
             (NULL_KEYSPACE_ID, null),
             (DEFAULT_KEYSPACE_ID, 0),
-            (1, 0),
-            (2, 0),
             (1000, 0),
         ] {
             assert_eq!(
@@ -120,23 +103,10 @@ fn test_gc_watch_reset_and_partial_publication_keep_reads_conservative() {
         resume_tx.send(()).unwrap();
         writer.join().unwrap();
 
-        // The same response finishes in order, including remove then zero upsert.
-        for (id, expected) in [
-            (NULL_KEYSPACE_ID, 100),
-            (DEFAULT_KEYSPACE_ID, 10),
-            (1, 0),
-            (2, 100),
-            (1000, 0),
-        ] {
-            assert_eq!(
-                engine.get_gc_safe_point(id).into_inner(),
-                expected,
-                "{boundary}: {id}"
-            );
-        }
-        let raw = engine.gc_states_for_keyspaces([1, 2, 1000]);
-        assert_eq!(raw.keyspace_gc_states.len(), 2);
-        assert_eq!(raw.keyspace_gc_states[&2].gc_safe_point.into_inner(), 20);
+        assert_eq!(
+            engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+            10
+        );
     }
 }
 

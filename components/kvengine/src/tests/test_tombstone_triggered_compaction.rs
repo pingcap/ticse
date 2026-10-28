@@ -438,11 +438,6 @@ fn test_gc_watch_default_compaction_preserves_versions_until_its_state_arrives()
     drop(snap);
 
     // Default's own safe point authorizes normal reclamation once it advances.
-    engine.apply_gc_states_changes(false, vec![Upsert(gc_state(DEFAULT_KEYSPACE_ID, true, 10))]);
-    assert_eq!(
-        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
-        10
-    );
     engine.apply_gc_states_changes(
         false,
         vec![Upsert(gc_state(DEFAULT_KEYSPACE_ID, true, 100))],

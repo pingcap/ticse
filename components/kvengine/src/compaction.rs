@@ -63,7 +63,7 @@ use crate::{
     },
     Iterator, LOCK_CF, WRITE_CF, dfs,
     dfs::FileType,
-    engine::GcStatesCache,
+    engine::{GcStatesCache, WatchedGcState},
     metrics::{
         ENGINE_COMPACTION_PROCESS_BYTES_TOTAL, ENGINE_COMPACTION_PROCESS_ROWS_TOTAL,
         ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT,
@@ -1344,9 +1344,9 @@ impl Engine {
 
     /// Applies ordered Watch changes. The first valid response resets the
     /// cache; readers may observe missing scopes or a partially applied
-    /// response.
+    /// response. PD is authoritative: later changes replace earlier values even
+    /// when their safe points decrease.
     pub fn apply_gc_states_changes(&self, reset: bool, changes: Vec<txn_types::GcStateChange>) {
-        use dashmap::mapref::entry::Entry;
         use txn_types::GcStateChange::{Removed, Upsert};
 
         let GcStatesCache::Watch(states) = &self.cluster_gc_states else {
@@ -1367,26 +1367,13 @@ impl Engine {
                     {
                         error!("changed keyspace is still using unified GC"; "keyspace_id" => state.keyspace_id);
                     }
-                    match states.entry(state.keyspace_id) {
-                        Entry::Vacant(entry) => {
-                            entry.insert(state);
-                        }
-                        Entry::Occupied(mut entry) => {
-                            let old = entry.get();
-                            if state.gc_safe_point < old.gc_safe_point
-                                || state.txn_safe_point < old.txn_safe_point
-                            {
-                                warn!("ignoring regressing GC state";
-                                    "keyspace_id" => state.keyspace_id,
-                                    "old_gc_safe_point" => old.gc_safe_point.into_inner(),
-                                    "new_gc_safe_point" => state.gc_safe_point.into_inner(),
-                                    "old_txn_safe_point" => old.txn_safe_point.into_inner(),
-                                    "new_txn_safe_point" => state.txn_safe_point.into_inner());
-                            } else {
-                                entry.insert(state);
-                            }
-                        }
-                    }
+                    states.insert(
+                        state.keyspace_id,
+                        WatchedGcState {
+                            is_keyspace_level_gc: state.is_keyspace_level_gc,
+                            gc_safe_point: state.gc_safe_point,
+                        },
+                    );
                 }
                 Removed(id) => {
                     states.remove(&id);
@@ -1397,17 +1384,22 @@ impl Engine {
         }
     }
 
-    /// Copies only requested raw scope states for bounded metrics or
-    /// diagnostics. GC decisions must use `get_gc_safe_point` to resolve
-    /// unified/default scopes.
-    pub fn gc_states_for_keyspaces(
+    /// Copies requested raw scope safe points for bounded metrics reads.
+    /// Missing scopes are omitted; cached zero values are retained. GC
+    /// decisions must use `get_gc_safe_point` to resolve unified/default
+    /// scopes.
+    pub fn gc_safe_points_for_keyspaces(
         &self,
         keyspaces: impl IntoIterator<Item = u32>,
-    ) -> ClusterGcStates {
-        let states = match &self.cluster_gc_states {
+    ) -> Vec<(u32, u64)> {
+        match &self.cluster_gc_states {
             GcStatesCache::Watch(states) => keyspaces
                 .into_iter()
-                .filter_map(|id| states.get(&id).map(|state| (id, state.clone())))
+                .filter_map(|id| {
+                    states
+                        .get(&id)
+                        .map(|state| (id, state.gc_safe_point.into_inner()))
+                })
                 .collect(),
             GcStatesCache::Polling { states, .. } => states.read(|snapshot| {
                 keyspaces
@@ -1416,12 +1408,11 @@ impl Engine {
                         snapshot
                             .keyspace_gc_states
                             .get(&id)
-                            .map(|state| (id, state.clone()))
+                            .map(|state| (id, state.gc_safe_point.into_inner()))
                     })
                     .collect()
             }),
-        };
-        ClusterGcStates::new(states, tikv_util::time::Instant::now())
+        }
     }
 
     /// Returns the cached scope count; Watch's shard counts are not one atomic
