@@ -4205,9 +4205,16 @@ mod tests {
         cfg.server.labels.insert("zone".into(), "test".into());
         cfg.raft_store.raft_log_gc_count_limit = Some(123);
 
+        cfg.pessimistic_txn.in_memory = Some(false);
         let flattened = to_flatten_config_info(&cfg);
+        let in_memory = flattened
+            .iter()
+            .find(|v| v["Name"] == "pessimistic-txn.in-memory")
+            .unwrap();
+        assert_eq!(in_memory["DefaultValue"], Value::Null);
 
         let mut expected = HashMap::new();
+        expected.insert("pessimistic-txn.in-memory", Value::Bool(false));
         let mut labels = Map::new();
         labels.insert("zone".into(), Value::String("test".into()));
         expected.insert("server.labels", Value::Object(labels));

@@ -126,7 +126,10 @@ pub use self::{
     },
 };
 use self::{
-    kv::SnapContext, metrics::tls_maybe_take_sync_read_stats, test_util::latest_feature_gate,
+    kv::SnapContext,
+    metrics::tls_maybe_take_sync_read_stats,
+    test_util::latest_feature_gate,
+    txn::{AtomicInMemoryPessimisticLockSetting, InMemoryPessimisticLockSetting},
 };
 use crate::{
     read_pool::{
@@ -2088,7 +2091,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
 pub struct DynamicConfigs {
     pub pipelined_pessimistic_lock: Arc<AtomicBool>,
-    pub in_memory_pessimistic_lock: Arc<AtomicBool>,
+    pub in_memory_pessimistic_lock: Arc<AtomicInMemoryPessimisticLockSetting>,
     pub wake_up_delay_duration_ms: Arc<AtomicU64>,
     pub in_memory_peer_size_limit: Arc<AtomicU64>,
     pub in_memory_instance_size_limit: Arc<AtomicU64>,
@@ -2192,7 +2195,7 @@ pub struct TestStorageBuilder<E: Engine, L: LockManager, F: KvFormat> {
     engine: E,
     config: Config,
     pipelined_pessimistic_lock: Arc<AtomicBool>,
-    in_memory_pessimistic_lock: Arc<AtomicBool>,
+    in_memory_pessimistic_lock: Arc<AtomicInMemoryPessimisticLockSetting>,
     wake_up_delay_duration_ms: Arc<AtomicU64>,
     in_memory_peer_size_limit: Arc<AtomicU64>,
     in_memory_instance_size_limit: Arc<AtomicU64>,
@@ -2334,7 +2337,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
             engine,
             config,
             pipelined_pessimistic_lock: Arc::new(AtomicBool::new(false)),
-            in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+            in_memory_pessimistic_lock: Arc::new(AtomicInMemoryPessimisticLockSetting::new(
+                InMemoryPessimisticLockSetting::Disabled,
+            )),
             // Make it very large to avoid tests being affected by the delayed-waking-up behavior.
             wake_up_delay_duration_ms: Arc::new(AtomicU64::new(100000)),
             in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
@@ -2365,8 +2370,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
     }
 
     pub fn in_memory_pessimistic_lock(self, enabled: bool) -> Self {
-        self.in_memory_pessimistic_lock
-            .store(enabled, atomic::Ordering::Relaxed);
+        self.in_memory_pessimistic_lock.store(Some(enabled).into());
         self
     }
 
@@ -3086,7 +3090,9 @@ mod tests {
             ConcurrencyManager::new(1.into()),
             DynamicConfigs {
                 pipelined_pessimistic_lock: Arc::new(AtomicBool::new(false)),
-                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                in_memory_pessimistic_lock: Arc::new(AtomicInMemoryPessimisticLockSetting::new(
+                    InMemoryPessimisticLockSetting::Disabled,
+                )),
                 wake_up_delay_duration_ms: Arc::new(AtomicU64::new(100_000)),
                 in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
                 in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),

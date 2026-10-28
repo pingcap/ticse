@@ -1013,7 +1013,7 @@ fn test_restore_keyspace_with_leftover_pessimistic_lock(#[case] async_commit: bo
             // This test verifies restoring leftover pessimistic locks that were
             // persisted in LOCK_CF. In-memory locks are intentionally cleared
             // on restore and do not produce the expected WriteType::Lock record.
-            conf.pessimistic_txn.in_memory = false;
+            conf.pessimistic_txn.in_memory = Some(false);
         })
         .pd(pd_wrapper)
         .build();
