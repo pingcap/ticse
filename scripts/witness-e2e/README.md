@@ -5,7 +5,7 @@ witness feature. Push this code to its draft PR before building images,
 allocating a testbed, or running any validation. No execution result is claimed
 by adding these scripts.
 
-The bounded profile requests 23 application CPUs, leaving approximately 0.5 CPU
+The bounded profile requests 23.5 application CPUs, leaving approximately 0.5 CPU
 for test-infra helpers. RMS creates one TidbMonitor per TidbCluster even when
 monitoring is omitted, so this profile explicitly sets both monitors to zero
 replicas, disables their persistence and sets all four monitor containers' CPU
@@ -47,7 +47,7 @@ smaller W host; smaller Pod requests alone can never produce `verified`.
   fastDisk field does not describe live RMS disk capacity.
 - The simulated scheduler request is recomputed from the rendered manifest:
   TCMS rounds fractional container CPUs up and accounts for one synthetic
-  monitor per cluster plus the SDK. The legacy fixture uses 26.5 CPU / 90612
+  monitor per cluster plus the SDK. The legacy fixture uses 27.5 CPU / 91636
   MiB / 5 fast disks; grouped shapes have different envelopes listed in the
   heterogeneous plan. All three resources must be free immediately before
   submission. Discovery compares actual Pod requests with that run's unrounded
@@ -110,6 +110,13 @@ current head. Other ancestors are rejected because they may predate the client
 routing fix. The compiled module replacement must be client-go commit
 `04e7c80322f31101702b8c431c0a7241a0ae5ff3` from
 [release draft 2149](https://github.com/tikv/client-go/pull/2149).
+
+NextGen TiDB resolves its keyspace through PD's independently registered router
+service. The manifest therefore runs one lightweight `pd-server router` workload
+against `tc-pd` and advertises it as `http://router:3379`. This is a required
+control-plane dependency, not a TiFlash data replica. An empty router registry
+causes TiDB to exit before opening its SQL port even when the keyspace itself was
+successfully pre-allocated by PD.
 
 The TiDB builder pins domestic Go 1.25.12 / Debian digests, keeps
 `GOTOOLCHAIN=local`, and explicitly runs `NEXT_GEN=1 CGO_ENABLED=1 make server`

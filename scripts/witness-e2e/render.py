@@ -345,6 +345,15 @@ def render(args) -> tuple[dict, dict]:
     items.append(node("tikv-worker", args.worker_image, "1", "2Gi",
                       ["/tikv-worker", "--pd-endpoints=http://tc-pd:2379", "--register=false"],
                       env=worker_env, ports=[{"name": "http", "port": 19000}]))
+    # NextGen TiDB resolves a keyspace through PD's independently registered
+    # router service. Without this lightweight control-plane process TiDB sees
+    # an empty router registry and exits before opening its SQL port.
+    items.append(node("router", args.pd_image, "500m", "1Gi",
+                      ["/pd-server", "router", "--name=router-0",
+                       "--backend-endpoints=http://tc-pd:2379",
+                       "--listen-addr=http://0.0.0.0:3379",
+                       "--advertise-listen-addr=http://router:3379"],
+                      ports=[{"name": "grpc", "port": 3379}]))
     items.append(node("minio", args.minio_image, "250m", "512Mi",
                       ["sh", "-ec", f"mkdir -p /data/{bucket}; exec minio server /data --console-address :9001"],
                       env={"MINIO_ROOT_USER": credentials["WITNESS_S3_KEY_ID"],

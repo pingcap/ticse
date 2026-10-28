@@ -180,8 +180,8 @@ class ManifestTests(unittest.TestCase):
                 else:
                     self.assertIn('resources',spec['container'])
                     total += cpu(spec['container']['resources']['requests']['cpu'])
-            self.assertEqual(total, 23)
-            self.assertEqual(total+identity['sdk_cpu_budget'],23.5)
+            self.assertEqual(total, 23.5)
+            self.assertEqual(total+identity['sdk_cpu_budget'],24)
             self.assertEqual({component_config(spec, 'tikv')['dfs']['s3-endpoint'] for spec in [full,logs]}, {'http://minio:9000'})
             worker=items['tikv-worker']['spec']['container']
             self.assertEqual(worker['image'],identity['images']['worker'])
@@ -191,6 +191,12 @@ class ManifestTests(unittest.TestCase):
             for env,key in [('DFS_BACKEND','backend'),('DFS_PREFIX','prefix'),('DFS_S3_BUCKET','s3-bucket'),
                             ('DFS_S3_ENDPOINT','s3-endpoint'),('DFS_S3_REGION','s3-region')]:
                 self.assertEqual(worker['env'][env],full_config['dfs'][key])
+            router=items['router']['spec']['container']
+            self.assertEqual(router['image'],identity['images']['pd'])
+            self.assertEqual(router['resources']['requests'],{'cpu':'500m','memory':'1Gi'})
+            self.assertEqual(router['ports'],[{'name':'grpc','port':3379}])
+            self.assertIn('--backend-endpoints=http://tc-pd:2379',router['command'])
+            self.assertIn('--advertise-listen-addr=http://router:3379',router['command'])
 
     def test_immutable_domestic_references_round_trip_without_losing_digest(self):
         examples=[
@@ -271,8 +277,8 @@ class GroupedProfileTests(unittest.TestCase):
             for q in payload['requests']])
 
     def test_four_shapes_preserve_group_density_and_distinct_data_raft_volumes(self):
-        matrix={'2:2:1':(4,1,23.5,27,91636,5),'2:2:2':(6,0,27.5,31,108020,6),
-                '3:3:1':(6,1,31.5,35,124404,7),'3:3:3':(9,0,39.5,43,157172,9)}
+        matrix={'2:2:1':(4,1,24,28,92660,5),'2:2:2':(6,0,28,32,109044,6),
+                '3:3:1':(6,1,32,36,125428,7),'3:3:3':(9,0,40,44,158196,9)}
         for name,(full,witness,actual,cpu,memory,disks) in matrix.items():
             with self.subTest(shape=name),tempfile.TemporaryDirectory() as raw:
                 _,manifest,identity=self.render_profile(Path(raw),name)
@@ -1110,8 +1116,8 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(result['cost']['status'],'unmeasured')
             self.assertEqual(result['fault_recovery']['live-pd']['status'],'not-run')
             self.assertEqual(result['matched_evidence']['total_region_count'],6)
-            self.assertEqual(result['resource_requests']['actual']['cpu']['witness'],23.5)
-            self.assertEqual(result['resource_requests']['actual']['cpu']['control'],27.5)
+            self.assertEqual(result['resource_requests']['actual']['cpu']['witness'],24.0)
+            self.assertEqual(result['resource_requests']['actual']['cpu']['control'],28.0)
             self.assertEqual(result['volume_capacity']['comparison']['data']['requested_bytes']['delta'],
                              -35*1024**3)
             self.assertEqual(result['volume_capacity']['comparison']['raft']['requested_bytes']['delta'],
