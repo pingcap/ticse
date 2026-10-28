@@ -47,17 +47,20 @@ jobs:
           repository: jiadebin/pd
           ref: ${{ steps.source.outputs.pd_sha }}
           path: pd-source
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
 
-      - name: Resolve a valid PD release version
+      - name: Validate the PD compatibility release version
         id: version
+        env:
+          # The exact source identity is verified separately through PD_SHA. This
+          # ancestor release is only used as semver-compatible PD build metadata.
+          PD_RELEASE_VERSION: v9.0.0-beta.2.pre
         run: |
           set -euo pipefail
-          release_version="$(git -C pd-source describe --tags --abbrev=0 --match 'v[0-9]*')"
-          printf '%s\n' "$release_version" \
+          printf '%s\n' "$PD_RELEASE_VERSION" \
             | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
-          echo "release_version=$release_version" >> "$GITHUB_OUTPUT"
+          echo "release_version=$PD_RELEASE_VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Build only the companion PD binaries
         env:
