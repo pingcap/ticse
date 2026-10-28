@@ -1167,8 +1167,8 @@ Flow stats reporting.
   sampled key range, and `RegionInfo` does not retain telemetry `Peer` state.
 - Point gets create the deferred guard only when their actual read task starts
   and borrow the request key until recording, so queued or in-flight reads do
-  not retain another encoded point range. Redirected snapshot errors queue
-  query accounting on the read pool; rejected accounting tasks lose that sample.
+  not retain another encoded point range. Redirected snapshot errors return
+  without read-pool work or regional query accounting because no value read ran.
   Tasks rejected before execution do not enter load-split sampling.
 - The producer enable check is a lock-free projection published by
   `SplitConfigManager`; read requests capture it once and never lock the split

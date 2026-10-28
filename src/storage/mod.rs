@@ -762,7 +762,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             let (snapshot, bypass_locks, access_locks, command_duration) = match snapshot_result {
                 Ok(result) => result,
                 Err(err) => {
-                    let record_query = move || {
+                    // A redirected snapshot may wake this future on a Raft
+                    // thread, whose storage TLS has no reporting ticker.
+                    // Failed snapshots do not perform a value read.
+                    if snapshot_ready_inline {
                         if defer_read_query {
                             tls_collect_query(
                                 ctx.get_region_id(),
@@ -774,19 +777,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         } else {
                             tls_collect_query_count(ctx.get_region_id(), QueryKind::Get, 1);
                         }
-                    };
-                    if snapshot_ready_inline {
-                        record_query();
-                    } else if let GetExecution::Request { read_pool, .. } = execution {
-                        // A redirected snapshot may wake this future on a Raft
-                        // thread, whose storage TLS has no reporting ticker.
-                        let _ = read_pool.spawn_with_options(
-                            async move { record_query() },
-                            priority,
-                            keyspace_id,
-                            task_id,
-                            ReadPoolTaskOptions::default(),
-                        );
                     }
                     return Err(err);
                 }
@@ -3083,32 +3073,30 @@ mod tests {
         assert_eq!(*engine.snapshot_tracker.lock(), Some(token));
         assert_eq!(*engine.snapshot_trace.lock(), trace.trace_id);
 
-        // Also flush after the asynchronous error-accounting task has had a
-        // chance to run. Use a deadline so a regression fails instead of hangs.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while reporter.read_stats.lock().is_empty() {
-            let recorder = reporter.clone();
-            block_on(read_pool_handle.spawn_handle(
-                async move { metrics::tls_flush(&recorder) },
-                CommandPri::Normal,
-                0,
-                0,
-            ))
-            .unwrap();
-            assert!(std::time::Instant::now() < deadline);
-        }
+        // Flush the single read-pool worker after completion. Failed redirected
+        // snapshots must not enqueue query accounting or leave read statistics.
+        let recorder = reporter.clone();
+        block_on(read_pool_handle.spawn_handle(
+            async move { metrics::tls_flush(&recorder) },
+            CommandPri::Normal,
+            0,
+            0,
+        ))
+        .unwrap();
         let read_stats = reporter.read_stats.lock();
-        let query_count: u64 = read_stats
-            .iter()
-            .map(|stats| stats.region_infos[&42].query_stats.get_read_query_num())
-            .sum();
-        assert_eq!(query_count, 1);
-        let region = &read_stats[0].region_infos[&42];
-        if !error {
+        if error {
+            assert!(read_stats.is_empty());
+        } else {
+            let query_count: u64 = read_stats
+                .iter()
+                .map(|stats| stats.region_infos[&42].query_stats.get_read_query_num())
+                .sum();
+            assert_eq!(query_count, 1);
+            let region = &read_stats[0].region_infos[&42];
             assert!(region.flow.read_keys > 0);
             assert!(region.flow.read_bytes > 0);
+            assert_eq!(!region.key_ranges.is_empty(), load_split);
         }
-        assert_eq!(!region.key_ranges.is_empty(), load_split);
         tracker::GLOBAL_TRACKERS.remove(token);
     }
 
@@ -3118,7 +3106,7 @@ mod tests {
     }
 
     #[test]
-    fn test_get_redirected_snapshot_error_counts_once() {
+    fn test_get_redirected_snapshot_error_does_not_record_read_stats() {
         assert_redirected_get(true, false);
     }
 
