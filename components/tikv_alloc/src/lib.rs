@@ -128,7 +128,7 @@ mod imp;
 
 pub use crate::{
     imp::*,
-    memory_tracker::{MemoryCharge, MemoryTracker},
+    memory_tracker::{CopRequestMemoryTracker, MemoryCharge, MemoryTracker},
     trace::*,
 };
 

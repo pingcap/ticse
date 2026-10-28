@@ -117,7 +117,7 @@ pub struct HandlerOutput {
     state: HandlerOutputState,
 }
 
-fn response_tracked_heap_size(response: &coppb::Response) -> usize {
+pub(crate) fn response_tracked_heap_size(response: &coppb::Response) -> usize {
     response
         .get_batch_responses()
         .iter()
@@ -146,6 +146,26 @@ impl HandlerOutput {
         if tidb_query_datatype::codec::batch::copr_memory_tracking_enabled() {
             response.retrack(
                 &tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY,
+                response_tracked_heap_size(&response),
+            );
+        }
+        Self {
+            response,
+            state: HandlerOutputState::Ready,
+        }
+    }
+
+    /// A finished coprocessor response charged to both global and request
+    /// memory trackers until the response is dropped.
+    pub(crate) fn ready_for_cop_request(
+        response: coppb::Response,
+        request_tracker: &Arc<tikv_alloc::CopRequestMemoryTracker>,
+    ) -> Self {
+        let mut response: TracedResponse = response.into();
+        if tidb_query_datatype::codec::batch::copr_memory_tracking_enabled() {
+            response.retrack_for_cop_request(
+                &tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY,
+                request_tracker,
                 response_tracked_heap_size(&response),
             );
         }

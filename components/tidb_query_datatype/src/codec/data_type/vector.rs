@@ -37,6 +37,8 @@ impl VectorValue {
             VectorValue::DateTime(v) => Some(v.estimated_heap_size()),
             VectorValue::Duration(v) => Some(v.estimated_heap_size()),
             VectorValue::Bytes(v) => Some(v.estimated_heap_size()),
+            // TODO: Add capacity estimates before counting these variants;
+            // Set must deduplicate its shared Arc<BufferVec> backing.
             VectorValue::Json(_)
             | VectorValue::Enum(_)
             | VectorValue::Set(_)

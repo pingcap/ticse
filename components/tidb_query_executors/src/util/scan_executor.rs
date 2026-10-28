@@ -256,7 +256,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
         assert!(!self.is_ended);
         assert!(scan_rows > 0);
 
-        let (logical_columns, is_drained) =
+        let (mut logical_columns, is_drained) =
             if let Some(columnar_scanner) = self.columnar_scanner.as_mut() {
                 // TODO: columnar scans are not rate-limited yet.
                 columnar_scanner.scan(scan_rows).await
@@ -267,7 +267,18 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
             };
 
         logical_columns.assert_columns_equal_length();
-        let logical_rows = (0..logical_columns.rows_len()).collect();
+        let logical_rows: Vec<usize> = (0..logical_columns.rows_len()).collect();
+        let request_memory_tracker = self
+            .imp
+            .mut_context()
+            .cfg
+            .cop_request_memory_tracker
+            .clone();
+        logical_columns.track_memory(
+            tidb_query_datatype::codec::batch::COPR_SCAN_BATCH_MEMORY.clone(),
+            request_memory_tracker,
+            logical_rows.capacity(),
+        );
 
         // TODO
         // If `is_drained.is_err()`, it means that there is an error after

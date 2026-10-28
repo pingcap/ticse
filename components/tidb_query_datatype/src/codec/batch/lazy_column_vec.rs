@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use tikv_alloc::{MemoryCharge, MemoryTracker};
+use tikv_alloc::{CopRequestMemoryTracker, MemoryCharge, MemoryTracker};
 use tipb::FieldType;
 
 use super::LazyBatchColumn;
@@ -31,6 +31,7 @@ pub struct LazyBatchColumnVec {
     extra_common_handle_keys: Option<Vec<Vec<u8>>>,
 
     memory_tracker: Option<Arc<MemoryTracker>>,
+    cop_request_memory_tracker: Option<Arc<CopRequestMemoryTracker>>,
     memory_charge: Option<MemoryCharge>,
     logical_rows_bytes: usize,
 }
@@ -41,6 +42,7 @@ impl Clone for LazyBatchColumnVec {
             columns: self.columns.clone(),
             extra_common_handle_keys: self.extra_common_handle_keys.clone(),
             memory_tracker: self.memory_tracker.clone(),
+            cop_request_memory_tracker: self.cop_request_memory_tracker.clone(),
             memory_charge: None,
             logical_rows_bytes: self.logical_rows_bytes,
         };
@@ -56,6 +58,7 @@ impl From<Vec<LazyBatchColumn>> for LazyBatchColumnVec {
             columns,
             extra_common_handle_keys: None,
             memory_tracker: None,
+            cop_request_memory_tracker: None,
             memory_charge: None,
             logical_rows_bytes: 0,
         }
@@ -69,6 +72,7 @@ impl From<Vec<VectorValue>> for LazyBatchColumnVec {
             columns: columns.into_iter().map(LazyBatchColumn::from).collect(),
             extra_common_handle_keys: None,
             memory_tracker: None,
+            cop_request_memory_tracker: None,
             memory_charge: None,
             logical_rows_bytes: 0,
         }
@@ -87,6 +91,7 @@ impl LazyBatchColumnVec {
             columns: Vec::new(),
             extra_common_handle_keys: None,
             memory_tracker: None,
+            cop_request_memory_tracker: None,
             memory_charge: None,
             logical_rows_bytes: 0,
         }
@@ -108,6 +113,7 @@ impl LazyBatchColumnVec {
                 .as_ref()
                 .map(|_| Vec::with_capacity(capacity)),
             memory_tracker: None,
+            cop_request_memory_tracker: None,
             memory_charge: None,
             logical_rows_bytes: 0,
         }
@@ -127,6 +133,7 @@ impl LazyBatchColumnVec {
             columns,
             extra_common_handle_keys: None,
             memory_tracker: None,
+            cop_request_memory_tracker: None,
             memory_charge: None,
             logical_rows_bytes: 0,
         }
@@ -141,6 +148,7 @@ impl LazyBatchColumnVec {
             columns,
             extra_common_handle_keys,
             memory_tracker: None,
+            cop_request_memory_tracker: None,
             memory_charge: None,
             logical_rows_bytes: 0,
         }
@@ -148,11 +156,17 @@ impl LazyBatchColumnVec {
 
     /// Starts tracking this owner, including the logical row-index backing
     /// that is consumed alongside the columns by batch executors.
-    pub fn track_memory(&mut self, tracker: Arc<MemoryTracker>, logical_rows_capacity: usize) {
+    pub fn track_memory(
+        &mut self,
+        tracker: Arc<MemoryTracker>,
+        request_tracker: Option<Arc<CopRequestMemoryTracker>>,
+        logical_rows_capacity: usize,
+    ) {
         if !super::copr_memory_tracking_enabled() {
             return;
         }
         self.memory_tracker = Some(tracker);
+        self.cop_request_memory_tracker = request_tracker;
         self.logical_rows_bytes =
             logical_rows_capacity.saturating_mul(std::mem::size_of::<usize>());
         self.refresh_memory_charge();
@@ -190,9 +204,12 @@ impl LazyBatchColumnVec {
             super::COPR_MEMORY_UNSUPPORTED_COLUMNS
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        match &mut self.memory_charge {
-            Some(charge) => charge.resize(bytes as u64),
-            None => self.memory_charge = Some(tracker.charge(bytes as u64)),
+        match (&mut self.memory_charge, &self.cop_request_memory_tracker) {
+            (Some(charge), _) => charge.resize(bytes as u64),
+            (None, Some(request_tracker)) => {
+                self.memory_charge = Some(tracker.charge_for_request(bytes as u64, request_tracker))
+            }
+            (None, None) => self.memory_charge = Some(tracker.charge(bytes as u64)),
         }
     }
 

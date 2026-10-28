@@ -21,6 +21,7 @@ use tidb_query_common::{
     },
 };
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
+use tikv_alloc::CopRequestMemoryTracker;
 use tikv_util::quota_limiter::QuotaLimiter;
 use tipb::{DagRequest, SelectResponse, StreamResponse};
 
@@ -51,6 +52,7 @@ where
     quota_limiter: Option<Arc<QuotaLimiter>>,
     reschedule: ScanRescheduleOptions,
     scan_limiter: Option<ScanLimiterRef>,
+    cop_request_memory_tracker: Arc<CopRequestMemoryTracker>,
 }
 
 impl<R, S> DagHandlerBuilder<R, S>
@@ -86,6 +88,7 @@ where
             quota_limiter: None,
             reschedule,
             scan_limiter: None,
+            cop_request_memory_tracker: Arc::default(),
         }
     }
 
@@ -125,6 +128,7 @@ where
             self.paging_size_bytes,
             self.max_resp_size,
             self.quota_limiter,
+            self.cop_request_memory_tracker,
             self.reschedule,
         )?
         .into_boxed())
@@ -179,6 +183,8 @@ where
 pub struct BatchDagHandler {
     runner: tidb_query_executors::runner::BatchExecutorsRunner<Statistics>,
     data_version: Option<u64>,
+    cop_request_memory_tracker: Arc<CopRequestMemoryTracker>,
+    streaming_output_charge: Option<tikv_alloc::MemoryCharge>,
 }
 
 impl BatchDagHandler {
@@ -211,6 +217,7 @@ impl BatchDagHandler {
             paging_size_bytes,
             max_resp_size,
             None,
+            Arc::default(),
             reschedule,
         )
     }
@@ -229,6 +236,7 @@ impl BatchDagHandler {
         paging_size_bytes: Option<u64>,
         max_resp_size: u64,
         quota_limiter: Option<Arc<QuotaLimiter>>,
+        cop_request_memory_tracker: Arc<CopRequestMemoryTracker>,
         reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
         let snap = store.get_kvengine_snap();
@@ -250,10 +258,13 @@ impl BatchDagHandler {
                 paging_size_bytes,
                 max_resp_size,
                 quota_limiter,
+                Some(cop_request_memory_tracker.clone()),
                 snap,
                 reschedule,
             )?,
             data_version,
+            cop_request_memory_tracker,
+            streaming_output_charge: None,
         })
     }
 }
@@ -262,12 +273,30 @@ impl BatchDagHandler {
 impl RequestHandler for BatchDagHandler {
     async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let result = self.runner.handle_request().await;
-        handle_qe_response(result, self.runner.can_be_cached(), self.data_version)
-            .map(HandlerOutput::ready)
+        handle_qe_response(
+            result,
+            self.runner.can_be_cached(),
+            self.data_version,
+            Some(&self.cop_request_memory_tracker),
+        )
+        .map(|response| {
+            HandlerOutput::ready_for_cop_request(response, &self.cop_request_memory_tracker)
+        })
     }
 
     async fn handle_streaming_request(&mut self) -> Result<(Option<Response>, bool)> {
-        handle_qe_stream_response(self.runner.handle_streaming_request().await)
+        self.streaming_output_charge.take();
+        let result = handle_qe_stream_response(self.runner.handle_streaming_request().await)?;
+        if let Some(response) = &result.0 {
+            if tidb_query_datatype::codec::batch::copr_memory_tracking_enabled() {
+                let bytes = crate::coprocessor::response_tracked_heap_size(response) as u64;
+                self.streaming_output_charge = Some(
+                    tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY
+                        .charge_for_request(bytes, &self.cop_request_memory_tracker),
+                );
+            }
+        }
+        Ok(result)
     }
 
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
@@ -307,6 +336,7 @@ fn handle_qe_response(
     result: tidb_query_common::Result<(SelectResponse, Option<IntervalRange>)>,
     can_be_cached: bool,
     data_version: Option<u64>,
+    cop_request_memory_tracker: Option<&Arc<CopRequestMemoryTracker>>,
 ) -> Result<Response> {
     use tidb_query_common::error::{ErrorInner, EvaluateError};
 
@@ -315,9 +345,11 @@ fn handle_qe_response(
     match result {
         Ok((sel_resp, range)) => {
             let _output_charge = tidb_query_datatype::codec::batch::copr_memory_tracking_enabled()
-                .then(|| {
-                    tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY
-                        .charge(sel_resp.compute_size() as u64)
+                .then(|| match cop_request_memory_tracker {
+                    Some(request_tracker) => tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY
+                        .charge_for_request(sel_resp.compute_size() as u64, request_tracker),
+                    None => tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY
+                        .charge(sel_resp.compute_size() as u64),
                 });
             let mut resp = Response::default();
             if let Some(range) = range {
@@ -401,7 +433,7 @@ mod tests {
     fn test_handle_qe_response() {
         // Ok Response
         let ok_res = Ok((SelectResponse::default(), None));
-        let res = handle_qe_response(ok_res, true, Some(1)).unwrap();
+        let res = handle_qe_response(ok_res, true, Some(1), None).unwrap();
         assert!(res.can_be_cached);
         assert_eq!(res.get_cache_last_version(), 1);
         let mut select_res = SelectResponse::new();
@@ -410,18 +442,18 @@ mod tests {
 
         // Storage Error
         let storage_err = CommonError::from(StorageError(anyhow!("unknown")));
-        let res = handle_qe_response(Err(storage_err), false, None);
+        let res = handle_qe_response(Err(storage_err), false, None, None);
         assert!(matches!(res, Err(Error::Other(_))));
 
         // Evaluate Error
         let err = CommonError::from(EvaluateError::DeadlineExceeded);
-        let res = handle_qe_response(Err(err), false, None);
+        let res = handle_qe_response(Err(err), false, None, None);
         assert!(matches!(res, Err(Error::DeadlineExceeded)));
 
         let err = CommonError::from(EvaluateError::InvalidCharacterString {
             charset: "test".into(),
         });
-        let res = handle_qe_response(Err(err), false, None).unwrap();
+        let res = handle_qe_response(Err(err), false, None, None).unwrap();
         let mut select_res = SelectResponse::new();
         Message::merge_from_bytes(&mut select_res, res.get_data()).unwrap();
         assert_eq!(select_res.get_error().get_code(), 1300);

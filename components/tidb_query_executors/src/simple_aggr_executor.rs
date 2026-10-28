@@ -17,7 +17,7 @@ use tidb_query_datatype::{
     match_template_evaltype,
 };
 use tidb_query_expr::RpnStackNode;
-use tikv_alloc::MemoryCharge;
+use tikv_alloc::{CopRequestMemoryTracker, MemoryCharge};
 use tipb::{Aggregation, Expr, FieldType};
 
 use crate::{interface::*, util::aggr_executor::*};
@@ -130,6 +130,7 @@ impl<Src: BatchExecutor> BatchSimpleAggregationExecutor<Src> {
         let aggr_impl = SimpleAggregationImpl {
             states: Vec::new(),
             state_memory_charge: None,
+            request_memory_tracker: config.cop_request_memory_tracker.clone(),
             has_input_rows: false,
         };
 
@@ -146,6 +147,7 @@ impl<Src: BatchExecutor> BatchSimpleAggregationExecutor<Src> {
 pub struct SimpleAggregationImpl {
     states: Vec<Box<dyn AggrFunctionState>>,
     state_memory_charge: Option<MemoryCharge>,
+    request_memory_tracker: Option<Arc<CopRequestMemoryTracker>>,
     // To fix https://github.com/pingcap/tidb/issues/30923
     // for aggregation without group by, it should return at least 1 row even if
     // there is no input row, however, the aggregation executed in TiKV is always
@@ -281,7 +283,11 @@ impl SimpleAggregationImpl {
         match &mut self.state_memory_charge {
             Some(charge) => charge.resize(bytes as u64),
             None => {
-                self.state_memory_charge = Some(COPR_SIMPLE_AGGR_STATE_MEMORY.charge(bytes as u64))
+                self.state_memory_charge = Some(match &self.request_memory_tracker {
+                    Some(request_tracker) => COPR_SIMPLE_AGGR_STATE_MEMORY
+                        .charge_for_request(bytes as u64, request_tracker),
+                    None => COPR_SIMPLE_AGGR_STATE_MEMORY.charge(bytes as u64),
+                })
             }
         }
     }

@@ -298,6 +298,22 @@ impl<T: Default> MemoryTraceGuard<T> {
             None => self.memory_charge = Some(tracker.charge(size as u64)),
         }
     }
+
+    /// Adds or resizes a current-memory charge for both the global tracker and
+    /// the coprocessor request that owns the guarded item.
+    pub fn retrack_for_cop_request(
+        &mut self,
+        tracker: &Arc<crate::MemoryTracker>,
+        request_tracker: &Arc<crate::CopRequestMemoryTracker>,
+        size: usize,
+    ) {
+        match &mut self.memory_charge {
+            Some(charge) => charge.resize(size as u64),
+            None => {
+                self.memory_charge = Some(tracker.charge_for_request(size as u64, request_tracker))
+            }
+        }
+    }
 }
 
 impl<T: Default> Drop for MemoryTraceGuard<T> {

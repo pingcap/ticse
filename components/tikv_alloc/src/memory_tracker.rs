@@ -12,6 +12,44 @@ pub struct MemoryTracker {
     current_bytes: AtomicU64,
 }
 
+/// Current and peak estimated memory held by one coprocessor request.
+#[derive(Debug, Default)]
+pub struct CopRequestMemoryTracker {
+    current_bytes: AtomicU64,
+    peak_bytes: AtomicU64,
+}
+
+impl CopRequestMemoryTracker {
+    /// Returns the estimated bytes currently held by this request.
+    pub fn current_bytes(&self) -> u64 {
+        self.current_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Returns the peak estimated bytes held by this request.
+    pub fn peak_bytes(&self) -> u64 {
+        self.peak_bytes.load(Ordering::Relaxed)
+    }
+
+    fn add(&self, bytes: u64) {
+        let current = self
+            .current_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(bytes)
+            })
+            .expect("coprocessor request memory byte count overflow")
+            + bytes;
+        self.peak_bytes.fetch_max(current, Ordering::Relaxed);
+    }
+
+    fn subtract(&self, bytes: u64) {
+        self.current_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_sub(bytes)
+            })
+            .expect("coprocessor request memory byte count underflow");
+    }
+}
+
 impl MemoryTracker {
     /// Returns the number of bytes currently charged to this tracker.
     pub fn current_bytes(&self) -> u64 {
@@ -23,6 +61,22 @@ impl MemoryTracker {
         self.add(bytes);
         MemoryCharge {
             tracker: Arc::clone(self),
+            request_tracker: None,
+            bytes,
+        }
+    }
+
+    /// Charges this global tracker and the owning coprocessor request.
+    pub fn charge_for_request(
+        self: &Arc<Self>,
+        bytes: u64,
+        request_tracker: &Arc<CopRequestMemoryTracker>,
+    ) -> MemoryCharge {
+        self.add(bytes);
+        request_tracker.add(bytes);
+        MemoryCharge {
+            tracker: Arc::clone(self),
+            request_tracker: Some(Arc::clone(request_tracker)),
             bytes,
         }
     }
@@ -48,6 +102,7 @@ impl MemoryTracker {
 #[derive(Debug)]
 pub struct MemoryCharge {
     tracker: Arc<MemoryTracker>,
+    request_tracker: Option<Arc<CopRequestMemoryTracker>>,
     bytes: u64,
 }
 
@@ -56,8 +111,14 @@ impl MemoryCharge {
     pub fn resize(&mut self, bytes: u64) {
         if bytes > self.bytes {
             self.tracker.add(bytes - self.bytes);
+            if let Some(request_tracker) = &self.request_tracker {
+                request_tracker.add(bytes - self.bytes);
+            }
         } else if bytes < self.bytes {
             self.tracker.subtract(self.bytes - bytes);
+            if let Some(request_tracker) = &self.request_tracker {
+                request_tracker.subtract(self.bytes - bytes);
+            }
         }
         self.bytes = bytes;
     }
@@ -71,5 +132,8 @@ impl MemoryCharge {
 impl Drop for MemoryCharge {
     fn drop(&mut self) {
         self.tracker.subtract(self.bytes);
+        if let Some(request_tracker) = &self.request_tracker {
+            request_tracker.subtract(self.bytes);
+        }
     }
 }
