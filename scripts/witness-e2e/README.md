@@ -70,7 +70,7 @@ Record the run URL and build source SHA. The worker must use the same source.
 
 PD's ordinary `PD Docker Image` workflow only builds an image. The scoped
 `Witness PD companion image` workflow publishes only
-`hub.pingcap.net/sunxiaoguang/serverless/pd:pd-logonly-<full-PD-SHA>-amd64`.
+`hub.pingcap.net/sunxiaoguang/serverless/pd:pd-logonly-<full-PD-SHA>-amd64-r2`.
 It fixes the source repository to `jiadebin/pd`, verifies the requested commit
 against public open draft PR 11370's head/ancestry, and builds only the binaries.
 The PD Dockerfile's ordinary default `make` target also runs tests, so this

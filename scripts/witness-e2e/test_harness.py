@@ -1531,7 +1531,7 @@ class PdImageSourceTests(unittest.TestCase):
     def test_public_draft_head_and_ancestor_are_accepted(self):
         api=mock.Mock(return_value=self.pull())
         value=pd_source.verify(PD_SHA,api)
-        self.assertEqual(value['image'],'hub.pingcap.net/sunxiaoguang/serverless/pd:pd-logonly-'+PD_SHA+'-amd64')
+        self.assertEqual(value['image'],'hub.pingcap.net/sunxiaoguang/serverless/pd:pd-logonly-'+PD_SHA+'-amd64-r2')
         api.assert_called_once_with('repos/tikv/pd/pulls/11370')
         api=mock.Mock(side_effect=[self.pull(),{'status':'ahead','merge_base_commit':{'sha':SHA}}])
         self.assertEqual(pd_source.verify(SHA,api)['pr_head_sha'],PD_SHA)
@@ -1735,7 +1735,8 @@ class TidbImageSourceTests(unittest.TestCase):
 
 class CompanionImageAbsenceTests(unittest.TestCase):
     def image(self,component='tidb'):
-        return 'hub.pingcap.net/sunxiaoguang/serverless/'+component+':'+component+'-logonly-'+SHA+'-amd64'
+        revision='-r2' if component=='pd' else ''
+        return 'hub.pingcap.net/sunxiaoguang/serverless/'+component+':'+component+'-logonly-'+SHA+'-amd64'+revision
 
     def test_only_exact_harbor_or_docker_missing_response_is_accepted(self):
         for component in ['pd','tidb']:

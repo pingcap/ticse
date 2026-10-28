@@ -64,7 +64,9 @@ def image(value: str) -> tuple[str, str]:
     repository, separator, version = value.rpartition(":")
     if not separator or "/" in version:
         raise ValueError("image must have an immutable SHA tag or digest")
-    if not re.fullmatch(r"(?:pd-logonly-)?[0-9a-f]{40}(?:-amd64)?", version):
+    if not re.fullmatch(
+            r"(?:[0-9a-f]{40}(?:-amd64)?|pd-logonly-[0-9a-f]{40}-amd64(?:-r[1-9][0-9]*)?)",
+            version):
         raise ValueError("image must have a full source SHA tag or sha256 digest")
     return repository, version
 

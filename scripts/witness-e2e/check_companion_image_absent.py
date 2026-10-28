@@ -12,7 +12,8 @@ import sys
 def check_absent(image: str, run) -> None:
     """Probe only scoped immutable companion tags; never infer absence on errors."""
     match = re.fullmatch(
-        r"hub[.]pingcap[.]net/sunxiaoguang/serverless/(pd|tidb):([a-z]+)-logonly-([0-9a-f]{40})-amd64", image)
+        r"hub[.]pingcap[.]net/sunxiaoguang/serverless/(pd|tidb):([a-z]+)-logonly-"
+        r"([0-9a-f]{40})-amd64(?:-r[1-9][0-9]*)?", image)
     if match is None or match.group(1) != match.group(2):
         raise ValueError("expected a scoped PD or TiDB companion tag with an exact source SHA")
     result = run(["docker", "manifest", "inspect", image],
