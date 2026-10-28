@@ -1576,14 +1576,18 @@ class PdImageSourceTests(unittest.TestCase):
             fi
         }
 '''
-        exact='Git Commit Hash: '+PD_SHA
-        fixtures=[('exact',exact,0,0,0),('wrong','Git Commit Hash: '+SHA,0,0,1),
-                  ('short','Git Commit Hash: '+PD_SHA[:12],0,0,1),
-                  ('duplicate',exact+'\n'+exact,0,0,1),('missing','Release Version: fixture',0,0,1),
+        release='v9.0.0-beta.2.pre'
+        exact='Release Version: '+release+'\nGit Commit Hash: '+PD_SHA
+        fixtures=[('exact',exact,0,0,0),('wrong','Release Version: '+release+'\nGit Commit Hash: '+SHA,0,0,1),
+                  ('short','Release Version: '+release+'\nGit Commit Hash: '+PD_SHA[:12],0,0,1),
+                  ('duplicate',exact+'\nGit Commit Hash: '+PD_SHA,0,0,1),
+                  ('wrong release','Release Version: v0.0.0\nGit Commit Hash: '+PD_SHA,0,0,1),
+                  ('missing','Git Commit Hash: '+PD_SHA,0,0,1),
                   ('version process failed',exact,17,0,17),('checksum process failed',exact,0,19,19)]
         for name,version,version_exit,hash_exit,expected in fixtures:
             with self.subTest(name=name):
                 environment={**os.environ,'PD_SHA':PD_SHA,'PD_IMAGE':'fixture-local-only',
+                             'PD_RELEASE_VERSION':release,
                              'WITNESS_FAKE_VERSION':version,'WITNESS_FAKE_VERSION_EXIT':str(version_exit),
                              'WITNESS_FAKE_HASH_EXIT':str(hash_exit)}
                 result=subprocess.run(['bash','-c',docker+script],capture_output=True,text=True,env=environment)
@@ -1595,6 +1599,8 @@ class PdImageSourceTests(unittest.TestCase):
         self.assertNotIn('pull_request:',workflow)
         self.assertNotIn('schedule:',workflow)
         self.assertIn('repository: jiadebin/pd',workflow)
+        self.assertIn('fetch-depth: 0',workflow)
+        self.assertIn("git -C pd-source describe --tags --abbrev=0 --match 'v[0-9]*'",workflow)
         uses=re.findall(r'uses:\s+(\S+)',workflow)
         self.assertTrue(uses)
         self.assertTrue(all(re.fullmatch(r'actions/checkout@[0-9a-f]{40}',item) for item in uses))
@@ -1606,13 +1612,15 @@ class PdImageSourceTests(unittest.TestCase):
         self.assertIn('--pull=never --network none --platform linux/amd64',runtime)
         self.assertIn('"$PD_IMAGE" --version',runtime)
         self.assertIn('test "$actual_sha" = "$PD_SHA"',runtime)
+        self.assertIn('test "$actual_release" = "$PD_RELEASE_VERSION"',runtime)
         self.assertIn('--entrypoint sha256sum "$PD_IMAGE" /pd-server',runtime)
         self.assertNotIn('HARBOR_TOKEN',runtime)
         self.assertNotIn('GH_TOKEN',runtime)
         self.assertIn('check_companion_image_absent.py',workflow)
         self.assertIn('group: witness-pd-image-publication',workflow)
         dockerfile=(SOURCE/'Dockerfile.pd').read_text()
-        self.assertIn('make DASHBOARD=0 SWAGGER=0 build',dockerfile)
+        self.assertIn('make DASHBOARD=0 SWAGGER=0 RELEASE_VERSION="$PD_RELEASE_VERSION" build',dockerfile)
+        self.assertIn('ARG PD_RELEASE_VERSION',dockerfile)
         self.assertIn('FROM registry-mirror.pingcap.net/library/golang:1.27.3-alpine@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS builder',dockerfile)
         self.assertNotIn('ARG GITHUB_TOKEN',dockerfile)
         self.assertNotIn('ARG HARBOR',dockerfile)

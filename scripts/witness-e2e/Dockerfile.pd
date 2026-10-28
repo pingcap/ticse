@@ -5,8 +5,11 @@ RUN apk add --no-cache make git bash curl gcc g++ binutils-gold
 WORKDIR /pd
 COPY . .
 ARG EXPECTED_PD_SHA
+ARG PD_RELEASE_VERSION
 RUN test "$(git rev-parse HEAD)" = "$EXPECTED_PD_SHA" \
-    && make DASHBOARD=0 SWAGGER=0 build
+    && printf '%s\n' "$PD_RELEASE_VERSION" \
+        | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$' \
+    && make DASHBOARD=0 SWAGGER=0 RELEASE_VERSION="$PD_RELEASE_VERSION" build
 
 FROM registry-mirror.pingcap.net/library/alpine:3.22@sha256:2e0b81d60597f449baa56dc25d355367869d2dca4cd57e866f1e2b52af3eb55f
 RUN apk add --no-cache curl

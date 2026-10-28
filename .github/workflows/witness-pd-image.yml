@@ -47,19 +47,30 @@ jobs:
           repository: jiadebin/pd
           ref: ${{ steps.source.outputs.pd_sha }}
           path: pd-source
-          fetch-depth: 1
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Resolve a valid PD release version
+        id: version
+        run: |
+          set -euo pipefail
+          release_version="$(git -C pd-source describe --tags --abbrev=0 --match 'v[0-9]*')"
+          printf '%s\n' "$release_version" \
+            | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
+          echo "release_version=$release_version" >> "$GITHUB_OUTPUT"
 
       - name: Build only the companion PD binaries
         env:
           PD_SHA: ${{ steps.source.outputs.pd_sha }}
           PD_IMAGE: ${{ steps.source.outputs.image }}
+          PD_RELEASE_VERSION: ${{ steps.version.outputs.release_version }}
         run: |
           set -euo pipefail
           test "$(git -C pd-source rev-parse HEAD)" = "$PD_SHA"
           docker build --platform linux/amd64 \
             --file harness/scripts/witness-e2e/Dockerfile.pd \
             --build-arg EXPECTED_PD_SHA="$PD_SHA" \
+            --build-arg PD_RELEASE_VERSION="$PD_RELEASE_VERSION" \
             --label org.opencontainers.image.source=https://github.com/jiadebin/pd \
             --label org.opencontainers.image.revision="$PD_SHA" \
             --tag "$PD_IMAGE" pd-source
@@ -68,12 +79,15 @@ jobs:
         env:
           PD_SHA: ${{ steps.source.outputs.pd_sha }}
           PD_IMAGE: ${{ steps.source.outputs.image }}
+          PD_RELEASE_VERSION: ${{ steps.version.outputs.release_version }}
         run: |
           set -euo pipefail
           version="$(docker run --rm --pull=never --network none --platform linux/amd64 "$PD_IMAGE" --version)"
           printf '%s\n' "$version"
           actual_sha="$(printf '%s\n' "$version" | sed -n 's/^Git Commit Hash: //p')"
+          actual_release="$(printf '%s\n' "$version" | sed -n 's/^Release Version: //p')"
           test "$actual_sha" = "$PD_SHA"
+          test "$actual_release" = "$PD_RELEASE_VERSION"
           docker run --rm --pull=never --network none --platform linux/amd64 \
             --entrypoint sha256sum "$PD_IMAGE" /pd-server
 
