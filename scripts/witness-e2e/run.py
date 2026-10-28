@@ -85,6 +85,38 @@ with c:
   cur.execute('SELECT COUNT(*) AS n, COALESCE(SUM(OCTET_LENGTH(v)),0) AS payload_bytes, COALESCE(SUM(CRC32(v)),0) AS checksum, COALESCE(SUM(version),0) AS versions, MIN(id) AS min_id, MAX(id) AS max_id FROM `'+p['database']+'`.`density_probe`')
   print(json.dumps(cur.fetchall(),default=str))
 '''
+DENSITY_LAYOUT_SCRIPT = r'''
+import json,re,sys,pymysql
+p=json.load(sys.stdin)
+if not re.fullmatch(r'witness_e2e_[a-z0-9_]+',p['database']):raise ValueError('unsafe database identifier')
+for key in ('target','rows'):
+ if not isinstance(p[key],int) or isinstance(p[key],bool) or p[key]<1:raise ValueError('invalid '+key)
+if p['target']>10000 or p['rows']<p['target'] or not isinstance(p['incomplete_ok'],bool):raise ValueError('invalid density layout bounds')
+c=pymysql.connect(host=p['host'],port=4000,user=p['user'],password=p['password'],autocommit=True,connect_timeout=10,read_timeout=110,write_timeout=60)
+with c:
+ with c.cursor(pymysql.cursors.DictCursor) as cur:
+  cur.execute('SHOW TABLE `'+p['database']+'`.`density_probe` REGIONS');raw=cur.fetchall()
+if p['incomplete_ok'] and len(raw)<p['target']:
+ print('null');sys.exit(0)
+if len(raw)!=p['target']:raise RuntimeError('SHOW TABLE does not match the frozen density Region count')
+regions=[]
+for item in raw:
+ if not isinstance(item,dict):raise RuntimeError('SHOW TABLE returned an invalid Region row')
+ values={str(key).lower():value for key,value in item.items()}
+ try:region_id=int(values['region_id']);start=str(values['start_key']);end=str(values['end_key'])
+ except (KeyError,TypeError,ValueError) as error:raise RuntimeError('SHOW TABLE omitted Region range fields') from error
+ regions.append((region_id,start,end))
+ids=[region_id for region_id,_,_ in regions]
+if any(region_id<=0 for region_id in ids) or len(set(ids))!=p['target']:raise RuntimeError('SHOW TABLE returned invalid or duplicate Region IDs')
+def handle(value):
+ match=re.fullmatch(r't_[0-9]+_r(?:_(-?[0-9]+))?',value)
+ return None if match is None or match.group(1) is None else int(match.group(1))
+boundaries=[(p['rows']*index)//p['target'] for index in range(p['target']+1)]
+for index,(_,start,end) in enumerate(regions):
+ if index and handle(start)!=boundaries[index]:raise RuntimeError('SHOW TABLE Region order differs from the frozen split boundaries')
+ if index+1<p['target'] and handle(end)!=boundaries[index+1]:raise RuntimeError('SHOW TABLE Region end differs from the frozen split boundaries')
+print(json.dumps(ids,separators=(',',':')))
+'''
 STEADY_WORKLOAD_SCRIPT = r'''
 import json,math,random,re,sys,threading,time,pymysql
 p=json.load(sys.stdin)
@@ -240,6 +272,7 @@ DENSITY_SEED = "witness-density-v1"
 STEADY_WORKLOAD_SEED = "witness-steady-v1"
 DENSITY_SPLIT_BATCH = 256
 DENSITY_SPLIT_RETRIES = 5
+DENSITY_LAYOUT_RETRIES = 5
 PD_INVENTORY_RETRIES = 5
 DENSITY_MAX_REGIONS = 10_000
 DENSITY_MAX_PAYLOAD_BYTES = 1024**3
@@ -1093,39 +1126,24 @@ class Experiment:
 
     def _density_table_regions(self, target, row_count, *, incomplete_ok=False):
         """Return Region IDs only after proving every deterministic split boundary."""
-        raw = self.sql(f"SHOW TABLE `{self.database}`.`{DENSITY_TABLE}` REGIONS")
-        if not isinstance(raw, list):
-            raise RuntimeError("SHOW TABLE returned an invalid density Region list")
-        if incomplete_ok and len(raw) < target:
-            return None
-        if len(raw) != target:
-            raise RuntimeError("SHOW TABLE does not match the frozen density Region count")
-        regions = []
-        for item in raw:
-            if not isinstance(item, dict):
-                raise RuntimeError("SHOW TABLE returned an invalid Region row")
-            values = {key.lower(): value for key, value in item.items()}
+        request = {"host": SQL_HOST, "user": os.environ.get("WITNESS_SQL_USER", "root"),
+                   "password": os.environ["WITNESS_SQL_PASSWORD"], "database": self.database,
+                   "target": target, "rows": row_count, "incomplete_ok": incomplete_ok}
+        for attempt in range(1, DENSITY_LAYOUT_RETRIES + 1):
             try:
-                region_id = int(values["region_id"])
-                start = str(values["start_key"])
-                end = str(values["end_key"])
-            except (KeyError, TypeError, ValueError) as error:
-                raise RuntimeError("SHOW TABLE omitted Region range fields") from error
-            regions.append((region_id, start, end))
-        ids = [region_id for region_id, _, _ in regions]
-        if any(region_id <= 0 for region_id in ids) or len(set(ids)) != target:
-            raise RuntimeError("SHOW TABLE returned invalid or duplicate Region IDs")
-
-        def handle(value):
-            match = re.fullmatch(r"t_[0-9]+_r(?:_(-?[0-9]+))?", value)
-            return None if match is None or match.group(1) is None else int(match.group(1))
-
-        boundaries = [(row_count * index) // target for index in range(target + 1)]
-        for index, (_, start, end) in enumerate(regions):
-            if index and handle(start) != boundaries[index]:
-                raise RuntimeError("SHOW TABLE Region order differs from the frozen split boundaries")
-            if index + 1 < target and handle(end) != boundaries[index + 1]:
-                raise RuntimeError("SHOW TABLE Region end differs from the frozen split boundaries")
+                ids = json.loads(self.remote(DENSITY_LAYOUT_SCRIPT, request))
+                break
+            except (json.JSONDecodeError, RuntimeError) as error:
+                if attempt == DENSITY_LAYOUT_RETRIES:
+                    raise RuntimeError("density layout transport failed after retries") from error
+                self.record("density-layout-read-retry", attempt=attempt, reason=str(error)[:500])
+                time.sleep(min(2**(attempt - 1), 5))
+        if ids is None and incomplete_ok:
+            return None
+        if (not isinstance(ids, list) or len(ids) != target
+                or any(isinstance(region_id, bool) or not isinstance(region_id, int) or region_id <= 0
+                       for region_id in ids) or len(set(ids)) != target):
+            raise RuntimeError("density layout script returned invalid Region IDs")
         return ids
 
     def fault_probe_rows(self, affected_region_ids):

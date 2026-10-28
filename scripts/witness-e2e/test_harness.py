@@ -579,15 +579,11 @@ class GroupedProfileTests(unittest.TestCase):
             exp,_=self.grouped(Path(raw))
             exp.save('density.json',{'target_regions':2,'rows':16,
                                      'table_region_ids':[100,101]})
-            ranges=[{'REGION_ID':'100','START_KEY':'t_42_r','END_KEY':'t_42_r_8'},
-                    {'REGION_ID':'101','START_KEY':'t_42_r_8','END_KEY':'t_43_'}]
-            with mock.patch.object(exp,'sql',return_value=ranges):
+            with mock.patch.object(exp,'_density_table_regions',return_value=[100,101]):
                 self.assertEqual(exp.fault_probe_rows({101}),{101:8})
                 self.assertEqual(exp.fault_probe_rows({100,101}),{100:0,101:8})
-            changed=copy.deepcopy(ranges);changed[1]['START_KEY']='t_42_r_9'
-            with mock.patch.object(exp,'sql',return_value=changed),self.assertRaisesRegex(RuntimeError,'split boundaries'):
-                exp.fault_probe_rows({101})
-            with mock.patch.object(exp,'sql',return_value=ranges),self.assertRaisesRegex(RuntimeError,'no density-table Region'):
+            with mock.patch.object(exp,'_density_table_regions',return_value=[100,101]), \
+                    self.assertRaisesRegex(RuntimeError,'no density-table Region'):
                 exp.fault_probe_rows({999})
 
     def test_density_loader_requires_exact_summary_and_keeps_credentials_off_argv(self):
@@ -614,6 +610,70 @@ class GroupedProfileTests(unittest.TestCase):
                 self.assertEqual(exp.sql('SELECT 1'),[])
             self.assertIs(remote.call_args.args[0],run.SQL_SCRIPT)
             self.assertEqual(remote.call_args.args[1]['host'],run.SQL_HOST)
+
+    def test_density_layout_is_verified_remotely_and_returned_compactly(self):
+        class Cursor:
+            def __init__(self,rows):
+                self.rows=rows
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self,*_):
+                return False
+
+            def execute(self,statement):
+                self.statement=statement
+
+            def fetchall(self):
+                return self.rows
+
+        class Connection:
+            def __init__(self,rows):
+                self.rows=rows
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self,*_):
+                return False
+
+            def cursor(self,*_):
+                return Cursor(self.rows)
+
+        rows=[{'REGION_ID':100,'START_KEY':'t_42_r','END_KEY':'t_42_r_8'},
+              {'REGION_ID':101,'START_KEY':'t_42_r_8','END_KEY':'t_43_'}]
+        pymysql=types.ModuleType('pymysql')
+        pymysql.cursors=types.SimpleNamespace(DictCursor=object())
+        request={'host':run.SQL_HOST,'user':'root','password':'',
+                 'database':'witness_e2e_test','target':2,'rows':16,
+                 'incomplete_ok':False}
+
+        def execute(values):
+            pymysql.connect=lambda **_:Connection(values)
+            output=io.StringIO()
+            with mock.patch.dict(sys.modules,{'pymysql':pymysql}), \
+                    mock.patch('sys.stdin',io.StringIO(json.dumps(request))), \
+                    contextlib.redirect_stdout(output):
+                exec(compile(run.DENSITY_LAYOUT_SCRIPT,'density-layout.py','exec'),{})
+            return output.getvalue()
+
+        self.assertEqual(json.loads(execute(rows)),[100,101])
+        changed=copy.deepcopy(rows);changed[1]['START_KEY']='t_42_r_9'
+        with self.assertRaisesRegex(RuntimeError,'split boundaries'):
+            execute(changed)
+
+    def test_density_layout_read_retries_an_empty_transport_response(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw),'high')
+            with mock.patch.dict(os.environ,{'WITNESS_SQL_PASSWORD':''}), \
+                    mock.patch.object(exp,'remote',side_effect=['','[100,101]']) as remote, \
+                    mock.patch.object(exp,'record') as record, \
+                    mock.patch.object(run.time,'sleep') as sleep:
+                self.assertEqual(exp._density_table_regions(2,16),[100,101])
+            self.assertIs(remote.call_args.args[0],run.DENSITY_LAYOUT_SCRIPT)
+            record.assert_called_once()
+            sleep.assert_called_once_with(1)
 
     def workload_result(self,**overrides):
         value={'schema_version':1,'seed':run.STEADY_WORKLOAD_SEED,'rows':16,'seconds':1,
