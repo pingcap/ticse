@@ -193,6 +193,9 @@ nothing remotely. The profile uses two heterogeneous `TIDB_CLUSTER` resources:
 `tc` owns PD, TiDB and three Full TiKV Stores; `logs` joins `tc` with two
 LogOnly Stores. `store-class` labels are placement hints; immutable
 `cse-store-capability` is advertised from TiKV's local configuration.
+Component configs are emitted as literal TOML strings because the deployed RMS
+generic JSON-config path converts integer values to floats; using the map form
+would make PD and TiKV reject integer-only options during startup.
 The typed test-infra `TiDBClusterComponentSpec` omits node selectors and extended
 volume/affinity fields, but its creation path deliberately merges the raw spec
 into an unstructured TiDBCluster and the pinned Operator CRD supports

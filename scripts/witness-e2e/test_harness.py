@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from unittest import mock
 from urllib.error import HTTPError
@@ -39,6 +40,11 @@ PD_SHA = 'b' * 40
 TIDB_SHA = 'a5d81bc883742c66a38ab33a99bfd4bff17b36ef'
 IMAGE = 'hub.pingcap.net/example/tikv:' + SHA + '-amd64'
 DIGEST = 'hub.pingcap.net/example/base@sha256:' + 'c' * 64
+
+
+def component_config(spec, name):
+    value = spec[name]['config']
+    return tomllib.loads(value) if isinstance(value, str) else value
 
 
 def write_slo_policy(directory):
@@ -135,10 +141,16 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(full['tikv']['replicas'], 3); self.assertEqual(logs['tikv']['replicas'], 2)
             self.assertEqual(full['tikv']['requests']['memory'], '4Gi')
             self.assertEqual(logs['tikv']['requests']['memory'], '2Gi')
-            self.assertEqual(full['tikv']['config']['raftstore']['store-capability'], 'full')
-            self.assertEqual(logs['tikv']['config']['raftstore']['store-capability'], 'log-only')
-            self.assertEqual(full['tikv']['config']['server']['labels']['store-class'], 'full')
-            self.assertEqual(logs['tikv']['config']['server']['labels']['store-class'], 'log')
+            full_config = component_config(full, 'tikv')
+            log_config = component_config(logs, 'tikv')
+            self.assertEqual(full_config['raftstore']['store-capability'], 'full')
+            self.assertEqual(log_config['raftstore']['store-capability'], 'log-only')
+            self.assertEqual(full_config['server']['labels']['store-class'], 'full')
+            self.assertEqual(log_config['server']['labels']['store-class'], 'log')
+            self.assertIsInstance(log_config['storage']['api-version'], int)
+            self.assertIsInstance(log_config['log']['file']['max-size'], int)
+            self.assertIsInstance(log_config['log']['file']['max-backups'], int)
+            self.assertIsInstance(component_config(full, 'pd')['schedule']['max-merge-region-size'], int)
             self.assertEqual(full['tikv']['storageClassName'], 'fast-disks')
             self.assertEqual(logs['tikv']['storageClassName'], 'local-path')
             for spec in [full, logs]:
@@ -150,8 +162,9 @@ class ManifestTests(unittest.TestCase):
                     self.assertEqual(monitor['requests'], {'cpu':'0','memory':'0'})
                     self.assertEqual(monitor['limits'], monitor['requests'])
                 self.assertEqual(spec['tikv']['storageVolumes'][0]['mountPath'], '/var/lib/raft')
-                self.assertTrue(spec['tikv']['config']['dfs']['immutable-gc'])
-                self.assertEqual(spec['tikv']['config']['dfs']['s3-bucket'], identity['dfs_bucket'])
+                parsed_config = component_config(spec, 'tikv')
+                self.assertTrue(parsed_config['dfs']['immutable-gc'])
+                self.assertEqual(parsed_config['dfs']['s3-bucket'], identity['dfs_bucket'])
             self.assertEqual(full['tikv']['storageVolumes'][0]['storageClassName'],'local-path')
             self.assertEqual(full['tikv']['storageVolumes'][0]['storageSize'],'5Gi')
             self.assertEqual(logs['tikv']['storageVolumes'][0]['storageClassName'],'fast-disks')
@@ -167,14 +180,14 @@ class ManifestTests(unittest.TestCase):
                     total += cpu(spec['container']['resources']['requests']['cpu'])
             self.assertEqual(total, 6.5)
             self.assertEqual(total+identity['sdk_cpu_budget'],7)
-            self.assertEqual({spec['tikv']['config']['dfs']['s3-endpoint'] for spec in [full,logs]}, {'http://minio:9000'})
+            self.assertEqual({component_config(spec, 'tikv')['dfs']['s3-endpoint'] for spec in [full,logs]}, {'http://minio:9000'})
             worker=items['tikv-worker']['spec']['container']
             self.assertEqual(worker['image'],identity['images']['worker'])
             self.assertEqual(worker['env']['DFS_IMMUTABLE_GC'],'true')
             self.assertIsInstance(worker['env']['DFS_IMMUTABLE_GC'],str)
             for env,key in [('DFS_BACKEND','backend'),('DFS_PREFIX','prefix'),('DFS_S3_BUCKET','s3-bucket'),
                             ('DFS_S3_ENDPOINT','s3-endpoint'),('DFS_S3_REGION','s3-region')]:
-                self.assertEqual(worker['env'][env],full['tikv']['config']['dfs'][key])
+                self.assertEqual(worker['env'][env],full_config['dfs'][key])
 
     def test_immutable_domestic_references_round_trip_without_losing_digest(self):
         examples=[
@@ -267,7 +280,7 @@ class GroupedProfileTests(unittest.TestCase):
                 self.assertEqual(envelope['scheduler'],{'cpu':cpu,'memory':memory*1024**2,'fastDisk':disks})
                 full_count=log_count=0
                 for item in clusters:
-                    value=item['spec']['tikv'];config=value['config']
+                    value=item['spec']['tikv'];config=component_config(item['spec'], 'tikv')
                     if config['raftstore']['store-capability']=='log-only':
                         log_count+=value['replicas']
                         self.assertEqual(value['requests']['storage'],'5Gi')

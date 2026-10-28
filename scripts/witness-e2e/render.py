@@ -76,6 +76,51 @@ def limits(cpu: str, memory: str, storage: str | None = None) -> dict:
     return {"requests": resource, "limits": dict(resource)}
 
 
+def toml_config(config: dict) -> str:
+    """Encode the supported component config subset as literal TOML.
+
+    RMS decodes JSON objects into ``map[string]interface{}``, which turns every
+    JSON number into ``float64`` before its generic config writer produces TOML.
+    Passing literal TOML keeps integer-only fields such as ``api-version`` and
+    ``max-backups`` as integers all the way to PD and TiKV.
+    """
+    bare_key = re.compile(r"[A-Za-z0-9_-]+")
+    lines = []
+
+    def key(value: str) -> str:
+        if not bare_key.fullmatch(value):
+            raise ValueError(f"unsupported TOML config key: {value!r}")
+        return value
+
+    def scalar(value) -> str:
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if isinstance(value, int):
+            return str(value)
+        if isinstance(value, str):
+            return json.dumps(value)
+        if isinstance(value, list) and all(isinstance(item, str) for item in value):
+            return "[" + ", ".join(json.dumps(item) for item in value) + "]"
+        raise ValueError(f"unsupported TOML config value: {value!r}")
+
+    def table(path: tuple[str, ...], value: dict) -> None:
+        scalars = [(name, item) for name, item in value.items() if not isinstance(item, dict)]
+        children = [(name, item) for name, item in value.items() if isinstance(item, dict)]
+        if path:
+            lines.append("[" + ".".join(key(part) for part in path) + "]")
+        for name, item in scalars:
+            lines.append(f"{key(name)} = {scalar(item)}")
+        if path or scalars:
+            lines.append("")
+        for name, item in children:
+            table(path + (name,), item)
+
+    if not isinstance(config, dict):
+        raise ValueError("component config must be a mapping")
+    table((), config)
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def parse_node_selector(values) -> dict:
     """Parse a deliberately small, repeatable KEY=VALUE selector surface."""
     def label_name(value):
@@ -299,6 +344,16 @@ def render(args) -> tuple[dict, dict]:
     items[-1]["spec"]["container"]["resources"]["requests"]["storage"] = "10Gi"
     items.append(node("benchtoolset", args.client_image, "250m", "512Mi",
                       ["tail", "-f", "/dev/null"]))
+    # The RMS generic-config JSON path loses integer types. Its string path
+    # parses TOML directly, so serialize only after all shape-specific config
+    # mutations are complete.
+    for item in items:
+        if item["type"] != "TIDB_CLUSTER":
+            continue
+        for component_name in ("pd", "tikv", "tidb"):
+            component_spec = item["spec"].get(component_name)
+            if component_spec and isinstance(component_spec.get("config"), dict):
+                component_spec["config"] = toml_config(component_spec["config"])
     manifest = {"generateName": "witness-e2e-" + args.run_id + "-", "resourcePool": POOL,
                 "creationWaitTimeout": "30m", "creationRetryCnt": 0, "teardownWaitTimeout": "30m",
                 "reclaimPolicy": {"lease": "4h", "locked": False}, "items": items}
