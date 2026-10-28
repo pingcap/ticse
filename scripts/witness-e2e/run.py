@@ -427,7 +427,7 @@ def command(args, *, input_data=None, timeout=120, cwd=None):
 def reader_dfs_config(dfs, identity):
     """Return only public reader-mode evidence for this run's immutable namespace."""
     expected = {"backend": "s3", "prefix": identity["dfs_prefix"],
-                "s3-endpoint": "http://minio:9000", "s3-bucket": identity["dfs_bucket"],
+                "s3-endpoint": "http://minio-peer:9000", "s3-bucket": identity["dfs_bucket"],
                 "s3-region": "us-east-1", "immutable-gc": True}
     if not isinstance(dfs, dict):
         raise RuntimeError("missing effective DFS reader configuration")
@@ -860,7 +860,7 @@ class Experiment:
         if container.get("image") != self.identity["images"]["worker"]:
             raise RuntimeError("worker pod image differs from the frozen run image")
         expected_env = {"DFS_BACKEND": "s3", "DFS_PREFIX": self.identity["dfs_prefix"],
-                        "DFS_S3_BUCKET": self.identity["dfs_bucket"], "DFS_S3_ENDPOINT": "http://minio:9000",
+                        "DFS_S3_BUCKET": self.identity["dfs_bucket"], "DFS_S3_ENDPOINT": "http://minio-peer:9000",
                         "DFS_S3_REGION": "us-east-1", "DFS_IMMUTABLE_GC": "true"}
         environment = {item["name"]: item.get("value") for item in container.get("env", [])
                        if item.get("name") in expected_env}
@@ -880,7 +880,7 @@ class Experiment:
         logs = self.kubectl(["logs", name, "-c", "tikv-worker", "--timestamps=true", "--since-time=" + started])
         config = worker_startup_config(logs)
         effective = reader_dfs_config(config.get("dfs"), self.identity)
-        self.http("http://tikv-worker:19000/metrics", json_response=False)
+        self.http("http://tikv-worker-peer:19000/metrics", json_response=False)
         return {"at": utc(), "pod": name, "pod_uid": pod["metadata"]["uid"],
                 "container_id": status["containerID"], "container_started_at": started,
                 "image": declared_image, "image_id": image_id, "binary_sha": self.identity["tikv_sha"],

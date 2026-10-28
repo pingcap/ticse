@@ -113,7 +113,7 @@ routing fix. The compiled module replacement must be client-go commit
 
 NextGen TiDB resolves its keyspace through PD's independently registered router
 service. The manifest therefore runs one lightweight `pd-server services router` workload
-against `tc-pd` and advertises it as `http://router:3379`. This is a required
+against `tc-pd` and advertises it as `http://router-peer:3379`. This is a required
 control-plane dependency, not a TiFlash data replica. An empty router registry
 causes TiDB to exit before opening its SQL port even when the keyspace itself was
 successfully pre-allocated by PD.

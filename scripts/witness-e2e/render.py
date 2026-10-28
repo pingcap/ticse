@@ -245,13 +245,13 @@ def render(args) -> tuple[dict, dict]:
         raise ValueError("set WITNESS_S3_KEY_ID and WITNESS_S3_SECRET_KEY in the environment")
     bucket = "witness-" + args.run_id
     # Only this run's MinIO bucket/prefix is eligible for destructive GC tests.
-    dfs = {"backend": "s3", "prefix": args.run_id, "s3-endpoint": "http://minio:9000",
+    dfs = {"backend": "s3", "prefix": args.run_id, "s3-endpoint": "http://minio-peer:9000",
            "s3-bucket": bucket, "s3-region": "us-east-1", "immutable-gc": True,
            "s3-key-id": credentials["WITNESS_S3_KEY_ID"],
            "s3-secret-key": credentials["WITNESS_S3_SECRET_KEY"],
-           "remote-compactor-addr": "http://tikv-worker:19000/compact"}
+           "remote-compactor-addr": "http://tikv-worker-peer:19000/compact"}
     common = {"storage": {"api-version": 2, "enable-ttl": True}, "dfs": dfs,
-              "kvengine": {"remote-worker-addr": "http://tikv-worker:19000/coprocessor"},
+              "kvengine": {"remote-worker-addr": "http://tikv-worker-peer:19000/coprocessor"},
               "log": {"format": "json", "file": {"filename": "/var/lib/tikv/log/tikv.log"}},
               "raftstore": {"hibernate-regions": False, "raft-log-gc-tick-interval": "100ms",
                             "raft-log-gc-size-limit": "64KiB", "max-peer-down-duration": "1s"}}
@@ -336,7 +336,7 @@ def render(args) -> tuple[dict, dict]:
                     "cluster": {"name": "tc"}, "version": tikv_tag,
                     "enableDynamicConfiguration": True, "monitor": copy.deepcopy(monitor), "tikv": value}})
     worker_env = {"DFS_BACKEND": "s3", "DFS_PREFIX": args.run_id,
-                  "DFS_S3_BUCKET": bucket, "DFS_S3_ENDPOINT": "http://minio:9000",
+                  "DFS_S3_BUCKET": bucket, "DFS_S3_ENDPOINT": "http://minio-peer:9000",
                   "DFS_S3_KEY_ID": credentials["WITNESS_S3_KEY_ID"],
                   "DFS_S3_SECRET_KEY": credentials["WITNESS_S3_SECRET_KEY"],
                   "DFS_S3_REGION": "us-east-1", "DFS_IMMUTABLE_GC": "true"}
@@ -352,7 +352,7 @@ def render(args) -> tuple[dict, dict]:
                       ["/pd-server", "services", "router", "--name=router-0",
                        "--backend-endpoints=http://tc-pd:2379",
                        "--listen-addr=http://0.0.0.0:3379",
-                       "--advertise-listen-addr=http://router:3379"],
+                       "--advertise-listen-addr=http://router-peer:3379"],
                       ports=[{"name": "grpc", "port": 3379}]))
     items.append(node("minio", args.minio_image, "250m", "512Mi",
                       ["sh", "-ec", f"mkdir -p /data/{bucket}; exec minio server /data --console-address :9001"],

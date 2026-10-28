@@ -182,7 +182,11 @@ class ManifestTests(unittest.TestCase):
                     total += cpu(spec['container']['resources']['requests']['cpu'])
             self.assertEqual(total, 23.5)
             self.assertEqual(total+identity['sdk_cpu_budget'],24)
-            self.assertEqual({component_config(spec, 'tikv')['dfs']['s3-endpoint'] for spec in [full,logs]}, {'http://minio:9000'})
+            self.assertEqual({component_config(spec, 'tikv')['dfs']['s3-endpoint'] for spec in [full,logs]}, {'http://minio-peer:9000'})
+            self.assertEqual(full_config['dfs']['remote-compactor-addr'],
+                             'http://tikv-worker-peer:19000/compact')
+            self.assertEqual(full_config['kvengine']['remote-worker-addr'],
+                             'http://tikv-worker-peer:19000/coprocessor')
             worker=items['tikv-worker']['spec']['container']
             self.assertEqual(worker['image'],identity['images']['worker'])
             self.assertEqual(worker['resources']['requests']['cpu'],'1')
@@ -197,7 +201,7 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(router['ports'],[{'name':'grpc','port':3379}])
             self.assertEqual(router['command'][:3],['/pd-server','services','router'])
             self.assertIn('--backend-endpoints=http://tc-pd:2379',router['command'])
-            self.assertIn('--advertise-listen-addr=http://router:3379',router['command'])
+            self.assertIn('--advertise-listen-addr=http://router-peer:3379',router['command'])
 
     def test_immutable_domestic_references_round_trip_without_losing_digest(self):
         examples=[
@@ -1800,7 +1804,7 @@ class DfsReaderEvidenceTests(unittest.TestCase):
                 'imageID':'hub.pingcap.net/example/tikv@sha256:'+'c'*64,
                 'state':{'running':{'startedAt':'2026-10-27T00:00:00Z'}}}]}}
         config={'dfs':{'backend':'s3','prefix':exp.identity['dfs_prefix'],'s3-bucket':exp.identity['dfs_bucket'],
-                       's3-endpoint':'http://minio:9000','s3-region':'us-east-1','immutable-gc':True,
+                       's3-endpoint':'http://minio-peer:9000','s3-region':'us-east-1','immutable-gc':True,
                        's3-secret-key':'fixture-reader-secret'},'cop-addr':'0.0.0.0:9500'}
         return exp,pod,config
 
@@ -1837,7 +1841,7 @@ class DfsReaderEvidenceTests(unittest.TestCase):
             self.assertNotIn('fixture-reader-secret',json.dumps(evidence))
             self.assertNotIn('fixture-secret',json.dumps(evidence))
             self.assertNotIn('DFS_S3_SECRET_KEY',evidence['environment'])
-            http.assert_called_once_with('http://tikv-worker:19000/metrics',json_response=False)
+            http.assert_called_once_with('http://tikv-worker-peer:19000/metrics',json_response=False)
 
     def test_worker_wrong_source_mode_namespace_environment_or_container_fails(self):
         with tempfile.TemporaryDirectory() as raw:
