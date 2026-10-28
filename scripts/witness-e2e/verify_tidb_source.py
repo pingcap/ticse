@@ -58,7 +58,7 @@ def verify(sha: str, api) -> dict[str, str]:
             raise ValueError("tidb_sha is not the draft head or one of its ancestors")
     return {"tidb_sha": sha, "pr_head_sha": head_sha, "source_repository": TIDB_REPOSITORY,
             "client_go_sha": CLIENT_GO_SHA, "client_go_version": CLIENT_GO_VERSION,
-            "image": IMAGE_REPOSITORY + ":tidb-logonly-" + sha + "-amd64"}
+            "image": IMAGE_REPOSITORY + ":tidb-logonly-" + sha + "-amd64-r2"}
 
 
 def main():

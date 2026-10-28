@@ -141,6 +141,8 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(full['tikv']['replicas'], 3); self.assertEqual(logs['tikv']['replicas'], 2)
             self.assertEqual(full['tikv']['requests']['memory'], '4Gi')
             self.assertEqual(logs['tikv']['requests']['memory'], '2Gi')
+            self.assertEqual(full['tikv']['requests']['cpu'], '1')
+            self.assertEqual(logs['tikv']['requests']['cpu'], '1')
             full_config = component_config(full, 'tikv')
             log_config = component_config(logs, 'tikv')
             self.assertEqual(full_config['raftstore']['store-capability'], 'full')
@@ -178,11 +180,12 @@ class ManifestTests(unittest.TestCase):
                 else:
                     self.assertIn('resources',spec['container'])
                     total += cpu(spec['container']['resources']['requests']['cpu'])
-            self.assertEqual(total, 6.5)
-            self.assertEqual(total+identity['sdk_cpu_budget'],7)
+            self.assertEqual(total, 8)
+            self.assertEqual(total+identity['sdk_cpu_budget'],8.5)
             self.assertEqual({component_config(spec, 'tikv')['dfs']['s3-endpoint'] for spec in [full,logs]}, {'http://minio:9000'})
             worker=items['tikv-worker']['spec']['container']
             self.assertEqual(worker['image'],identity['images']['worker'])
+            self.assertEqual(worker['resources']['requests']['cpu'],'1')
             self.assertEqual(worker['env']['DFS_IMMUTABLE_GC'],'true')
             self.assertIsInstance(worker['env']['DFS_IMMUTABLE_GC'],str)
             for env,key in [('DFS_BACKEND','backend'),('DFS_PREFIX','prefix'),('DFS_S3_BUCKET','s3-bucket'),
@@ -268,8 +271,8 @@ class GroupedProfileTests(unittest.TestCase):
             for q in payload['requests']])
 
     def test_four_shapes_preserve_group_density_and_distinct_data_raft_volumes(self):
-        matrix={'2:2:1':(4,1,7.5,12,28148,5),'2:2:2':(6,0,9,13,34292,6),
-                '3:3:1':(6,1,9.5,14,36340,7),'3:3:3':(9,0,12,16,46580,9)}
+        matrix={'2:2:1':(4,1,8.5,12,28148,5),'2:2:2':(6,0,9.5,13,34292,6),
+                '3:3:1':(6,1,10.5,14,36340,7),'3:3:3':(9,0,12.5,16,46580,9)}
         for name,(full,witness,actual,cpu,memory,disks) in matrix.items():
             with self.subTest(shape=name),tempfile.TemporaryDirectory() as raw:
                 _,manifest,identity=self.render_profile(Path(raw),name)
@@ -1107,8 +1110,8 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(result['cost']['status'],'unmeasured')
             self.assertEqual(result['fault_recovery']['live-pd']['status'],'not-run')
             self.assertEqual(result['matched_evidence']['total_region_count'],6)
-            self.assertEqual(result['resource_requests']['actual']['cpu']['witness'],7.5)
-            self.assertEqual(result['resource_requests']['actual']['cpu']['control'],9.0)
+            self.assertEqual(result['resource_requests']['actual']['cpu']['witness'],8.5)
+            self.assertEqual(result['resource_requests']['actual']['cpu']['control'],9.5)
             self.assertEqual(result['volume_capacity']['comparison']['data']['requested_bytes']['delta'],
                              -35*1024**3)
             self.assertEqual(result['volume_capacity']['comparison']['raft']['requested_bytes']['delta'],
@@ -1651,7 +1654,7 @@ class TidbImageSourceTests(unittest.TestCase):
         api=mock.Mock(return_value=self.pull())
         value=tidb_source.verify(TIDB_SHA,api)
         self.assertEqual(value['tidb_sha'],TIDB_SHA)
-        self.assertEqual(value['image'],'hub.pingcap.net/sunxiaoguang/serverless/tidb:tidb-logonly-'+TIDB_SHA+'-amd64')
+        self.assertEqual(value['image'],'hub.pingcap.net/sunxiaoguang/serverless/tidb:tidb-logonly-'+TIDB_SHA+'-amd64-r2')
         self.assertEqual(value['client_go_sha'],'04e7c80322f31101702b8c431c0a7241a0ae5ff3')
         self.assertEqual(value['client_go_version'],'v2.0.8-0.20261027055253-04e7c80322f3')
         api.assert_called_once_with('repos/pingcap/tidb/pulls/72434')
@@ -1722,7 +1725,9 @@ class TidbImageSourceTests(unittest.TestCase):
         self.assertIn('vcs.revision=$EXPECTED_TIDB_SHA',dockerfile)
         self.assertIn('vcs.modified=false',dockerfile)
         self.assertIn('github.com/jiadebin/client-go/v2',dockerfile)
-        self.assertIn('RUN /tidb-server -V',dockerfile)
+        self.assertIn('ln -sf bash /bin/sh',dockerfile)
+        self.assertIn("/bin/sh -c 'set -o pipefail'",dockerfile)
+        self.assertIn('&& /tidb-server -V',dockerfile)
         rules=(SOURCE/'Dockerfile.tidb.dockerignore').read_text().splitlines()
         self.assertFalse([line for line in rules if line.strip() and not line.lstrip().startswith('#')],
                          'the exact public tracked tree must stay available for the VCS stamp')
@@ -1736,8 +1741,7 @@ class TidbImageSourceTests(unittest.TestCase):
 
 class CompanionImageAbsenceTests(unittest.TestCase):
     def image(self,component='tidb'):
-        revision='-r2' if component=='pd' else ''
-        return 'hub.pingcap.net/sunxiaoguang/serverless/'+component+':'+component+'-logonly-'+SHA+'-amd64'+revision
+        return 'hub.pingcap.net/sunxiaoguang/serverless/'+component+':'+component+'-logonly-'+SHA+'-amd64-r2'
 
     def test_only_exact_harbor_or_docker_missing_response_is_accepted(self):
         for component in ['pd','tidb']:

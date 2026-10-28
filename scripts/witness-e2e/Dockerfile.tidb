@@ -24,6 +24,12 @@ COPY --from=builder /usr/lib/x86_64-linux-gnu/libstdc++.so.6* /usr/lib/x86_64-li
 COPY --from=builder /lib/x86_64-linux-gnu/libgcc_s.so.1 /lib/x86_64-linux-gnu/libgcc_s.so.1
 COPY --from=builder /tidb/bin/tidb-server /tidb-server
 COPY --from=builder /tidb-build-info.txt /usr/share/witness-e2e/tidb-build-info.txt
-RUN /tidb-server -V
+# TiDB Operator runs its generated startup script explicitly with /bin/sh and
+# that script requires pipefail. Debian defaults /bin/sh to dash, so make the
+# companion image satisfy the operator contract and verify it during the build.
+RUN test -x /bin/bash \
+    && ln -sf bash /bin/sh \
+    && /bin/sh -c 'set -o pipefail' \
+    && /tidb-server -V
 EXPOSE 4000 10080
 ENTRYPOINT ["/tidb-server"]

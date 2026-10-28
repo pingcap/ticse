@@ -279,7 +279,10 @@ def render(args) -> tuple[dict, dict]:
         "labelSelector": {"matchLabels": {"app.kubernetes.io/instance": "tc",
                                              "app.kubernetes.io/component": "tikv"}},
         "topologyKey": "kubernetes.io/hostname"}]}}
-    log_component = component(tikv_repo, tikv_tag, 2, "500m", "2Gi", config=log,
+    # TiKV currently truncates a fractional CPU quota to zero while validating
+    # RocksDB background jobs. Keep the functional W profile at the minimum
+    # viable whole core; it is equal to, and never larger than, a Full Store.
+    log_component = component(tikv_repo, tikv_tag, 2, "1", "2Gi", config=log,
                               storageClassName="local-path", storageVolumes=witness_raft_volume)
     log_component["requests"]["storage"] = "5Gi"
     log_component["limits"]["storage"] = "5Gi"
@@ -334,7 +337,9 @@ def render(args) -> tuple[dict, dict]:
                   "DFS_S3_KEY_ID": credentials["WITNESS_S3_KEY_ID"],
                   "DFS_S3_SECRET_KEY": credentials["WITNESS_S3_SECRET_KEY"],
                   "DFS_S3_REGION": "us-east-1", "DFS_IMMUTABLE_GC": "true"}
-    items.append(node("tikv-worker", args.worker_image, "500m", "2Gi",
+    # cloud_worker also truncates a fractional quota when deriving Tokio worker
+    # threads. One core is its minimum viable functional-test request.
+    items.append(node("tikv-worker", args.worker_image, "1", "2Gi",
                       ["/tikv-worker", "--pd-endpoints=http://tc-pd:2379", "--register=false"],
                       env=worker_env, ports=[{"name": "http", "port": 19000}]))
     items.append(node("minio", args.minio_image, "250m", "512Mi",

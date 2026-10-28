@@ -5,13 +5,16 @@ witness feature. Push this code to its draft PR before building images,
 allocating a testbed, or running any validation. No execution result is claimed
 by adding these scripts.
 
-The bounded profile requests 6.5 application CPUs, leaving approximately 0.5 CPU
+The bounded profile requests 8 application CPUs, leaving approximately 0.5 CPU
 for test-infra helpers. RMS creates one TidbMonitor per TidbCluster even when
 monitoring is omitted, so this profile explicitly sets both monitors to zero
 replicas, disables their persistence and sets all four monitor containers' CPU
 and memory requests/limits to zero. TCMS otherwise estimates its default monitor
 resources even though no monitor Pod should run. Three Full Stores use 1 CPU / 4 GiB each; two Log Stores
-use 0.5 CPU / 2 GiB each. It is a functional deployment check, not a hardware or
+use 1 CPU / 2 GiB each. The equal CPU request is the current minimum viable
+functional profile: fractional quotas are truncated to zero by TiKV background-job
+and cloud-worker thread derivation. W CPU therefore never exceeds Full CPU, but
+this fixture does not yet demonstrate CPU savings. It is a functional deployment check, not a hardware or
 performance SLO acceptance test. Full replicas use separate fast-disk data PVCs
 and 5GiB local-path Raft PVCs. Log Stores use 5GiB local-path data PVCs and
 independent 20GiB fast-disk Raft PVCs because one W Store concentrates more
@@ -46,7 +49,7 @@ smaller W host; smaller Pod requests alone can never produce `verified`.
 - The simulated scheduler request is recomputed from the rendered manifest:
   TCMS rounds fractional container CPUs up and accounts for one synthetic
   monitor per cluster plus the SDK. The legacy fixture uses 11.5 CPU / 25076
-  MiB / 3 fast disks; grouped shapes have different envelopes listed in the
+  MiB / 5 fast disks; grouped shapes have different envelopes listed in the
   heterogeneous plan. All three resources must be free immediately before
   submission. Discovery compares actual Pod requests with that run's unrounded
   manifest envelope. Passing capacity checks does not bypass higher-priority
@@ -123,7 +126,7 @@ After source and offline tests are pushed to the TiKV draft, manually dispatch
 with the exact `tidb_sha`, or push the reviewed harness commit to
 `codex/witness-tidb-image-a5d81bc883742c66a38ab33a99bfd4bff17b36ef` when draft-only
 workflows are not yet registered. It publishes only
-`hub.pingcap.net/sunxiaoguang/serverless/tidb:tidb-logonly-<full-TiDB-SHA>-amd64`
+`hub.pingcap.net/sunxiaoguang/serverless/tidb:tidb-logonly-<full-TiDB-SHA>-amd64-r2`
 and applies the same password-stdin, private Docker config, immutable-tag and
 no-daily-update rules as PD. Record the resulting digest before rendering the
 testbed; an earlier unpatched TiDB image is not a fallback acceptance image.
