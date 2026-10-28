@@ -1336,7 +1336,7 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
 
         region_ids = self.wait(complete_table_layout,
                                "density table did not converge to its exact replica layout", timeout=600)
-        census = self.census()
+        census = self.census(layout_timeout=600)
         counts_by_group = {}
         for store_id, count in census["peer_counts"].items():
             group = self.state["stores"][store_id]["group"]
@@ -1715,8 +1715,11 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
                 raise RuntimeError("incomplete or inconsistent local peer evidence: " + str(value.get("error", request)))
         return values
 
-    def census(self):
+    def census(self, layout_timeout=30):
         """Persist every owned Region/peer, with a stable-membership observation window."""
+        if (isinstance(layout_timeout, bool) or not isinstance(layout_timeout, int)
+                or layout_timeout <= 0):
+            raise ValueError("census layout timeout must be a positive integer")
         started = time.monotonic()
         last_regions = []
         def settled_layout():
@@ -1726,7 +1729,7 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
         try:
             regions = self.wait(settled_layout,
                                 "all Regions must converge to the requested replica groups before census",
-                                timeout=30)
+                                timeout=layout_timeout)
         except RuntimeError:
             self.save("artifacts/incomplete-region-layout.json", {"at": utc(), "regions": last_regions})
             raise

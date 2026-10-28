@@ -443,6 +443,9 @@ class GroupedProfileTests(unittest.TestCase):
                 exp.census()
             with mock.patch.object(exp,'remote',return_value='[]'),self.assertRaisesRegex(RuntimeError,'omitted'):
                 exp.peer_batch([(100,regions[0]['peers'][0])])
+            with mock.patch.object(exp,'pd') as pd,self.assertRaises(ValueError):
+                exp.census(0)
+            pd.assert_not_called()
 
     def test_prepare_density_freezes_data_regions_and_proves_w_multiplier(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -459,13 +462,14 @@ class GroupedProfileTests(unittest.TestCase):
                     mock.patch.object(exp,'table_regions',return_value=[100,101,102,103]), \
                     mock.patch.object(exp,'region_inventory',return_value=regions), \
                     mock.patch.object(exp,'compatible',return_value=True), \
-                    mock.patch.object(exp,'census',return_value=census), \
+                    mock.patch.object(exp,'census',return_value=census) as census_call, \
                     mock.patch.object(exp,'record'):
                 result=exp.prepare_density(4,16,8)
             statements=[call.args[0] for call in sql.call_args_list]
             self.assertIn('DROP TABLE IF EXISTS',statements[1])
             self.assertEqual(statements[-1].split(' BY ',1)[1],'(4), (8), (12)')
             load.assert_called_once_with(16,8)
+            census_call.assert_called_once_with(layout_timeout=600)
             self.assertEqual(result['actual_table_regions'],4)
             self.assertEqual(result['total_region_count'],6)
             self.assertEqual(result['witness_to_mean_full_peer_multiplier'],2)
