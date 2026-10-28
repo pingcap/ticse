@@ -956,6 +956,10 @@ mod tests {
         cfg.wal_sync_dir = sync_wal_path.to_str().unwrap().to_owned();
         cfg.wal_secondary_dir = wal_secondary_path.to_str().unwrap().to_owned();
         let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+        assert_eq!(
+            engine.sync_wal_dirs(),
+            vec![sync_wal_path.as_path(), wal_secondary_path.as_path()]
+        );
         prepare_rfengine(&engine);
         // Stop the worker to make compaction fall behind, to cover the case that two
         // writers on different epoch.

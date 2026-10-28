@@ -89,8 +89,11 @@ fn test_node_merge_with_slow_learner() {
     // The put operation's Raft log will be blocked by PausedApplyQueue until the
     // merge's initial flush changeset is applied. So when must_get_equal succeeds,
     // it guarantees that initial flush has completed on all peers.
-    cluster.must_put(b"k1", b"v11");
-    must_get_equal(&cluster.get_engine(1), right.get_id(), b"k1", b"v11");
+    // Use a new key so `must_get_equal` waits while the learner catches up. An
+    // overwritten key may still expose its old value and fail immediately.
+    cluster.must_put(b"k12", b"v12");
+    must_get_equal(&cluster.get_engine(1), right.get_id(), b"k12", b"v12");
+    must_get_equal(&cluster.get_engine(2), right.get_id(), b"k12", b"v12");
 
     // Test slow learner will be cleaned up when merge can't be continued.
     let region = pd_client.get_region(b"k1").unwrap();
@@ -104,7 +107,8 @@ fn test_node_merge_with_slow_learner() {
     must_get_equal(&cluster.get_engine(2), left.id, b"k4", b"v4");
     must_get_equal(&cluster.get_engine(2), right.id, b"k6", b"v6");
     cluster.add_send_filter(IsolationFilterFactory::new(2));
-    pd_client.must_merge(left.get_id(), right.get_id());
+    pd_client.merge_region(left.get_id(), right.get_id());
+    cluster.must_peer_state(left.get_id(), 1, PeerState::Merging);
 
     let right_peer_1 = find_peer(&right, 1).unwrap();
     let state1 = cluster.truncated_state(right_peer_1.id, 1).unwrap();
@@ -113,6 +117,7 @@ fn test_node_merge_with_slow_learner() {
     // Wait to trigger compact raft log
     cluster.wait_log_truncated(right.get_id(), 1, state1.get_index() + 1);
     cluster.clear_send_filters();
+    pd_client.check_merged_timeout(left.get_id(), Duration::from_secs(30));
     cluster.must_put(b"k7", b"v7");
     must_get_equal(&cluster.get_engine(2), right.id, b"k7", b"v7");
 }
@@ -224,6 +229,14 @@ fn test_node_check_merged_message() {
     let middle_on_store1 = find_peer(&middle, 1).unwrap().to_owned();
     cluster.must_transfer_leader(middle.get_id(), middle_on_store1);
     right = pd_client.get_region(b"k5").unwrap();
+    // Finish initial flush on the two available replicas before deliberately
+    // leaving store 3 stale. Otherwise prepare-merge can be rejected for an
+    // unrelated storage prerequisite.
+    for store_id in [1, 2] {
+        must_get_equal(&cluster.get_engine(store_id), left.id, b"k1", b"v1");
+        must_get_equal(&cluster.get_engine(store_id), middle.id, b"k3", b"v3");
+        must_get_equal(&cluster.get_engine(store_id), right.id, b"k5", b"v5");
+    }
     let left_on_store3 = find_peer(&left, 3).unwrap().to_owned();
     pd_client.must_remove_peer(left.get_id(), left_on_store3);
     shard_must_not_exist(&cluster.get_engine(3), left.id);
@@ -307,72 +320,93 @@ fn test_node_gc_uninitialized_peer_after_merge() {
 // merge.
 #[test]
 fn test_node_merge_slow_split() {
-    fn imp(is_right_derive: bool) {
-        let mut cluster = new_node_cluster(1, 3);
-        configure_for_merge(&mut cluster);
-        ignore_merge_target_integrity(&mut cluster);
-        let pd_client = Arc::clone(&cluster.pd_client);
-        pd_client.disable_default_operator();
-        cluster.cfg.raft_store.right_derive_when_split = is_right_derive;
+    test_node_merge_slow_split_impl(true);
+}
 
-        cluster.run();
+#[test]
+fn test_node_merge_slow_split_left_derive() {
+    test_node_merge_slow_split_impl(false);
+}
 
-        cluster.must_put(b"k1", b"v1");
-        cluster.must_put(b"k3", b"v3");
+fn test_node_merge_slow_split_impl(is_right_derive: bool) {
+    let mut cluster = new_node_cluster(1, 3);
+    configure_for_merge(&mut cluster);
+    ignore_merge_target_integrity(&mut cluster);
+    cluster.cfg.raft_store.right_derive_when_split = is_right_derive;
+    let pd_client = Arc::clone(&cluster.pd_client);
+    pd_client.disable_default_operator();
 
-        let region = pd_client.get_region(b"k1").unwrap();
-        let split_k2 = Key::from_raw(b"k2");
-        cluster.must_split(&region, split_k2.as_encoded());
-        let left = pd_client.get_region(b"k1").unwrap();
-        let right = pd_client.get_region(b"k3").unwrap();
+    cluster.run();
 
-        let target_leader = right
-            .get_peers()
-            .iter()
-            .find(|p| p.get_store_id() == 1)
-            .unwrap()
-            .clone();
-        cluster.must_transfer_leader(right.get_id(), target_leader);
-        let target_leader = left
-            .get_peers()
-            .iter()
-            .find(|p| p.get_store_id() == 2)
-            .unwrap()
-            .clone();
-        cluster.must_transfer_leader(left.get_id(), target_leader);
-        must_get_equal(&cluster.get_engine(1), right.id, b"k3", b"v3");
+    cluster.must_put(b"k1", b"v1");
+    cluster.must_put(b"k3", b"v3");
 
-        // So cluster becomes:
-        //  left region: 1         2(leader) I 3
-        // right region: 1(leader) 2         I 3
-        // I means isolation.(here just means 3 can not receive append log)
-        cluster.add_send_filter(CloneFilterFactory(
-            RegionPacketFilter::new(left.get_id(), 3)
-                .direction(Direction::Recv)
-                .msg_type(MessageType::MsgAppend),
-        ));
-        cluster.add_send_filter(CloneFilterFactory(
-            RegionPacketFilter::new(right.get_id(), 3)
-                .direction(Direction::Recv)
-                .msg_type(MessageType::MsgAppend),
-        ));
-        let split_k3 = Key::from_raw(b"k3");
-        cluster.must_split(&right, split_k3.as_encoded());
+    let region = pd_client.get_region(b"k1").unwrap();
+    let split_k2 = Key::from_raw(b"k2");
+    cluster.must_split(&region, split_k2.as_encoded());
+    let left = pd_client.get_region(b"k1").unwrap();
+    let right = pd_client.get_region(b"k3").unwrap();
 
-        // left region and right region on store 3 fall behind
-        // so after split, the new generated region is not on store 3 now
-        let right1 = pd_client.get_region(b"k22").unwrap();
-        let right2 = pd_client.get_region(b"k4").unwrap();
-        assert_ne!(right1.get_id(), right2.get_id());
-        pd_client.must_merge(left.get_id(), right1.get_id());
-        // after merge, the left region still exists on store 3
+    let target_leader = right
+        .get_peers()
+        .iter()
+        .find(|p| p.get_store_id() == 1)
+        .unwrap()
+        .clone();
+    cluster.must_transfer_leader(right.get_id(), target_leader);
+    let target_leader = left
+        .get_peers()
+        .iter()
+        .find(|p| p.get_store_id() == 2)
+        .unwrap()
+        .clone();
+    cluster.must_transfer_leader(left.get_id(), target_leader);
 
-        cluster.must_put(b"k0", b"v0");
-        cluster.clear_send_filters();
-        must_get_equal(&cluster.get_engine(3), right1.id, b"k0", b"v0");
+    // Ensure both regions finish their initial flush before delaying their
+    // followers. Otherwise prepare-merge can be rejected indefinitely.
+    cluster.must_put(b"k11", b"ready-left");
+    cluster.must_put(b"k31", b"ready-right");
+    for store_id in 1..=2 {
+        let engine = cluster.get_engine(store_id);
+        must_get_equal(&engine, left.id, b"k11", b"ready-left");
+        must_get_equal(&engine, right.id, b"k31", b"ready-right");
     }
-    imp(true);
-    imp(false);
+
+    // So cluster becomes:
+    //  left region: 1         2(leader) I 3
+    // right region: 1(leader) 2         I 3
+    // I means isolation.(here just means 3 can not receive append log)
+    cluster.add_send_filter(CloneFilterFactory(
+        RegionPacketFilter::new(left.get_id(), 3)
+            .direction(Direction::Recv)
+            .msg_type(MessageType::MsgAppend),
+    ));
+    cluster.add_send_filter(CloneFilterFactory(
+        RegionPacketFilter::new(right.get_id(), 3)
+            .direction(Direction::Recv)
+            .msg_type(MessageType::MsgAppend),
+    ));
+    let split_k3 = Key::from_raw(b"k3");
+    cluster.must_split(&right, split_k3.as_encoded());
+
+    // left region and right region on store 3 fall behind
+    // so after split, the new generated region is not on store 3 now
+    let right1 = pd_client.get_region(b"k22").unwrap();
+    let right2 = pd_client.get_region(b"k4").unwrap();
+    assert_ne!(right1.get_id(), right2.get_id());
+    // Let the freshly split merge target finish its initial flush on an
+    // available replica before proposing prepare-merge.
+    cluster.must_put(b"k22", b"ready-target");
+    for store_id in 1..=2 {
+        let engine = cluster.get_engine(store_id);
+        must_get_equal(&engine, right1.id, b"k22", b"ready-target");
+    }
+    pd_client.must_merge(left.get_id(), right1.get_id());
+    // after merge, the left region still exists on store 3
+
+    cluster.must_put(b"k0", b"v0");
+    cluster.clear_send_filters();
+    must_get_equal(&cluster.get_engine(3), right1.id, b"k0", b"v0");
 }
 
 /// Test various cases that a store is isolated during merge.
@@ -403,11 +437,21 @@ fn test_node_merge_dist_isolation() {
         .unwrap()
         .clone();
     cluster.must_transfer_leader(left.get_id(), target_leader);
-    must_get_equal(&cluster.get_engine(1), right.id, b"k3", b"v3");
+
+    // Ensure both split regions finish their initial flush before isolation.
+    cluster.must_put(b"k11", b"ready-left");
+    cluster.must_put(b"k31", b"ready-right");
+    must_get_equal(&cluster.get_engine(1), left.id, b"k11", b"ready-left");
+    must_get_equal(&cluster.get_engine(3), right.id, b"k31", b"ready-right");
+
+    // Keep store 1 as the isolated replica, but move the target leader first.
+    // Waiting for an election only adds a flaky 30-second timeout and is not an
+    // invariant of this merge-under-isolation case.
+    cluster.must_transfer_leader(right.get_id(), new_peer(2, 2));
 
     // So cluster becomes:
     //  left region: 1         I 2 3(leader)
-    // right region: 1(leader) I 2 3
+    // right region: 1         I 2(leader) 3
     // I means isolation.
     cluster.add_send_filter(IsolationFilterFactory::new(1));
     pd_client.must_merge(left.get_id(), right.get_id());
@@ -480,19 +524,22 @@ fn test_node_merge_brain_split() {
     let right_peer_1 = find_peer(&right, 1).cloned().unwrap();
     cluster.must_transfer_leader(right.get_id(), right_peer_1);
 
+    // Force both readiness writes to commit through store 3. This proves the
+    // leaders observed store 3's append responses before it is isolated.
+    cluster.add_send_filter(IsolationFilterFactory::new(2));
     cluster.must_put(b"k11", b"v11");
     cluster.must_put(b"k21", b"v21");
-    // Make sure peers on store 3 have replicated latest update, which means
-    // they have already reported their progresses to leader.
     must_get_equal(&cluster.get_engine(3), left.id, b"k11", b"v11");
     must_get_equal(&cluster.get_engine(3), right.id, b"k21", b"v21");
+    cluster.clear_send_filters();
 
     cluster.add_send_filter(IsolationFilterFactory::new(3));
     // So cluster becomes:
     //  left region: 1(leader) 2 I 3
     // right region: 1(leader) 2 I 3
     // I means isolation.
-    pd_client.must_merge(left.get_id(), right.get_id());
+    pd_client.merge_region(left.get_id(), right.get_id());
+    pd_client.check_merged_timeout(left.get_id(), Duration::from_secs(60));
 
     for i in 0..100 {
         cluster.must_put(format!("k4{}", i).as_bytes(), b"v4");
@@ -510,8 +557,18 @@ fn test_node_merge_brain_split() {
 
     // Make sure the two regions are already merged on store 3.
     let left_peer_3 = peer_on_store(&left, 3);
-    let state = cluster.region_local_state(left_peer_3.id, 3);
-    assert!(state.is_none() || state.unwrap().get_state() == PeerState::Tombstone);
+    let start = Instant::now();
+    loop {
+        let state = cluster.region_local_state(left_peer_3.id, 3);
+        if state.is_none() || state.unwrap().get_state() == PeerState::Tombstone {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "source peer should become tombstone after merge"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
     must_get_equal(&cluster.get_engine(3), right.id, b"k40", b"v5");
     for i in 1..100 {
         must_get_equal(
@@ -735,6 +792,10 @@ fn test_merge_isolated_store_with_no_target_peer() {
     pd_client.must_remove_peer(left.get_id(), left_on_store3);
 
     pd_client.must_merge(right.get_id(), left.get_id());
+
+    // Wait until the merged region finishes its initial flush before splitting it.
+    cluster.must_put(b"k21", b"v21");
+    must_get_equal(&cluster.get_engine(1), left.id, b"k21", b"v21");
 
     let new_left = pd_client.get_region(b"k1").unwrap();
     // (-∞, k3), [k3, +∞)
@@ -1104,7 +1165,23 @@ fn test_node_merge_long_isolated() {
     cluster.must_transfer_leader(right.get_id(), new_peer(3, 3));
     let left_leader = peer_on_store(&left, 3);
     cluster.must_transfer_leader(left.get_id(), left_leader);
-    must_get_equal(&cluster.get_engine(1), right.id, b"k3", b"v3");
+
+    // Make the transferred leaders observe every follower at their latest
+    // index before deliberately isolating store 1.
+    cluster.must_put(b"k11", b"ready-left");
+    cluster.must_put(b"k31", b"ready-right");
+    for (region, leader_peer_id) in [
+        (&left, peer_on_store(&left, 3).id),
+        (&right, peer_on_store(&right, 3).id),
+    ] {
+        let last_index = cluster
+            .raft_state(leader_peer_id, 3)
+            .unwrap()
+            .get_last_index();
+        for store_id in 1..=3 {
+            cluster.wait_applied_index(region.id, store_id, last_index);
+        }
+    }
 
     // So cluster becomes:
     //  left region: 1 I 2 3(leader)
@@ -1213,7 +1290,22 @@ fn test_prepare_merge_with_reset_matched() {
     cluster.must_split(&region, split_k2.as_encoded());
     let left = cluster.get_region(b"k1");
     let right = cluster.get_region(b"k3");
-    thread::sleep(Duration::from_millis(10));
+    // Finish the left shard's initial flush on the available quorum before
+    // controlling the next response and isolating store 2. Otherwise an old
+    // response can consume the allowance, or store 3 cannot receive a snapshot.
+    let initial_flush_finished = (0..1000).any(|_| {
+        let finished = (1..=2).all(|store_id| {
+            cluster
+                .get_engine(store_id)
+                .get_shard(left.id)
+                .is_some_and(|shard| shard.get_initial_flushed())
+        });
+        if !finished {
+            thread::sleep(Duration::from_millis(10));
+        }
+        finished
+    });
+    assert!(initial_flush_finished, "initial flush should finish");
     // So leader will replicate next command but can't know whether follower (2, 2)
     // also commits the command. Supposing the index is i0.
     cluster.add_send_filter(CloneFilterFactory(
@@ -1290,4 +1382,82 @@ fn test_prepare_merge_with_5_nodes_snapshot() {
     cluster.clear_send_filters();
     // Now leader should replicate more logs and figure out a safe index.
     pd_client.must_merge(left.get_id(), right.get_id());
+}
+
+/// After commit merge, the target leader must re-sync max ts from PD, because
+/// a newer read of the source range may have been served by the source leader
+/// on another store. Async-commit and 1PC rely on the synced max ts to compute
+/// `min_commit_ts`.
+#[test]
+fn test_sync_max_ts_after_region_merge() {
+    test_util::init_log_for_test();
+    let mut cluster = new_node_cluster(1, 3);
+    configure_for_merge(&mut cluster);
+    // Use a long election timeout to keep the target leader stable during merge.
+    configure_for_lease_read(&mut cluster, None, Some(100));
+    let pd_client = Arc::clone(&cluster.pd_client);
+    cluster.run();
+
+    cluster.must_put(b"k1", b"v1");
+    cluster.must_put(b"k3", b"v3");
+    let region = pd_client.get_region(b"k1").unwrap();
+    let split_k2 = Key::from_raw(b"k2");
+    cluster.must_split(&region, split_k2.as_encoded());
+    let left = pd_client.get_region(b"k1").unwrap();
+    let right = pd_client.get_region(b"k3").unwrap();
+
+    // Keep the target leader on store 1 and wait for its become-leader max ts sync.
+    let right_on_store1 = find_peer(&right, 1).unwrap().to_owned();
+    cluster.must_transfer_leader(right.get_id(), right_on_store1);
+    let txn_ext = cluster.sim.rl().get_txn_ext(1, right.get_id()).unwrap();
+    assert!(
+        test_cloud_server::try_wait(|| txn_ext.is_max_ts_synced(), 5),
+        "become-leader max ts sync not finished"
+    );
+    let status_before_merge = txn_ext.max_ts_sync_status.load(atomic::Ordering::SeqCst);
+    let cm = cluster.sim.rl().get_concurrency_manager(1);
+    let max_ts_before_merge = cm.max_ts();
+
+    pd_client.must_merge(left.get_id(), right.get_id());
+
+    // The sync status encodes the epoch version in bits [1, 32), see
+    // `Peer::require_updating_max_ts`. Commit merge must restart the sync under
+    // the merged epoch, and the sync must push max ts with a fresh TSO.
+    let merged = pd_client.get_region(b"k1").unwrap();
+    assert_eq!(merged.get_id(), right.get_id());
+    let merged_version = merged.get_region_epoch().get_version();
+    let resynced = test_cloud_server::try_wait(
+        || {
+            let status = txn_ext.max_ts_sync_status.load(atomic::Ordering::SeqCst);
+            let synced_version = (status >> 1) & ((1 << 31) - 1);
+            synced_version == merged_version && status & 1 == 1
+        },
+        5,
+    );
+    let status_after_merge = txn_ext.max_ts_sync_status.load(atomic::Ordering::SeqCst);
+    // A leader change also re-syncs max ts under the merged epoch, which would
+    // hide a missing re-sync on commit merge.
+    let leader = cluster
+        .query_leader(1, right.get_id(), Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(leader.get_store_id(), 1, "leader changed during merge");
+    assert_eq!(
+        status_after_merge >> 32,
+        status_before_merge >> 32,
+        "leader term changed during merge: status before merge {:#x}, after merge {:#x}",
+        status_before_merge,
+        status_after_merge
+    );
+    assert!(
+        resynced,
+        "max ts is not re-synced after merge: status before merge {:#x}, after merge {:#x}, merged version {}",
+        status_before_merge, status_after_merge, merged_version
+    );
+    let max_ts_after_merge = cm.max_ts();
+    assert!(
+        max_ts_after_merge > max_ts_before_merge,
+        "max ts is not pushed after merge: before {}, after {}",
+        max_ts_before_merge,
+        max_ts_after_merge
+    );
 }

@@ -10,7 +10,7 @@ use std::{
 
 use api_version::{
     ApiV2,
-    api_v2::{KEYSPACE_PREFIX_LEN, is_whole_keyspace_range},
+    api_v2::{KEYSPACE_PREFIX_LEN, is_one_or_multi_whole_keyspace_range, is_whole_keyspace_range},
 };
 use bytes::{Buf, Bytes};
 use fail::fail_point;
@@ -29,7 +29,7 @@ use super::*;
 use crate::{
     dfs::FileType,
     table::{
-        BoundedDataSet, DataBound, InnerKey, SnapVersion,
+        BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, SnapVersion,
         fts::{TrackedFtsIndexMap, new_legacy_tracked_index_meta},
     },
     table_id::{
@@ -37,6 +37,108 @@ use crate::{
     },
     util::{TxnFileLocks, TxnFileRefPropertyHelper, is_matched_vector_index, is_same_vector_index},
 };
+
+/// An owned LSM layout used for legacy ingest level selection.
+///
+/// The normal path copies WRITE_CF ranges from one applied [`ShardData`]
+/// snapshot so L0 and L1+ cannot describe different compaction states. The
+/// timeout fallback copies one [`ShardMeta`] snapshot and conservatively uses
+/// all-CF physical ranges for L0 because its metadata does not retain CF
+/// ranges.
+pub(crate) struct LegacyIngestLevelSnapshot {
+    l0_bounds: Vec<(OwnedInnerKey, OwnedInnerKey)>,
+    topmost_level: u8,
+    topmost_level_bounds: Vec<(OwnedInnerKey, OwnedInnerKey)>,
+}
+
+impl LegacyIngestLevelSnapshot {
+    pub(crate) fn from_shard_data(shard_data: &ShardData) -> Self {
+        let l0_bounds = shard_data
+            .l0_tbls
+            .iter()
+            .filter_map(|l0| l0.get_cf(WRITE_CF).as_ref())
+            .map(|write_cf| (write_cf.smallest().into(), write_cf.biggest().into()))
+            .collect();
+        let (topmost_level, topmost_level_bounds) = shard_data
+            .get_cf(WRITE_CF)
+            .levels
+            .iter()
+            .find(|level| !level.tables.is_empty())
+            .map(|level| {
+                (
+                    level.level as u8,
+                    level
+                        .tables
+                        .iter()
+                        .map(|table| (table.smallest().into(), table.biggest().into()))
+                        .collect(),
+                )
+            })
+            .unwrap_or((WRITE_CF_BOTTOM_LEVEL as u8, Vec::new()));
+        Self {
+            l0_bounds,
+            topmost_level,
+            topmost_level_bounds,
+        }
+    }
+
+    pub(crate) fn from_shard_meta(meta: &ShardMeta) -> Self {
+        let l0_bounds = meta
+            .files
+            .values()
+            .filter(|file| file.file_type == FileType::Sst && file.level == 0)
+            .map(|file| {
+                let bound = file.data_bound();
+                (bound.lower_bound.into(), bound.upper_bound.into())
+            })
+            .collect();
+        let topmost_level = meta
+            .files
+            .values()
+            .filter(|file| {
+                file.file_type == FileType::Sst && file.level > 0 && file.cf == WRITE_CF as i8
+            })
+            .map(|file| file.level)
+            .min()
+            .unwrap_or(WRITE_CF_BOTTOM_LEVEL as u8);
+        let topmost_level_bounds = meta
+            .files
+            .values()
+            .filter(|file| {
+                file.file_type == FileType::Sst
+                    && file.level == topmost_level
+                    && file.cf == WRITE_CF as i8
+            })
+            .map(|file| {
+                let bound = file.data_bound();
+                (bound.lower_bound.into(), bound.upper_bound.into())
+            })
+            .collect();
+        Self {
+            l0_bounds,
+            topmost_level,
+            topmost_level_bounds,
+        }
+    }
+
+    /// Finds the WRITE_CF ingest level represented by this single LSM
+    /// snapshot.
+    pub(crate) fn get_ingest_level(&self, table_bound: DataBound<'_>) -> u32 {
+        if Self::overlaps(&self.l0_bounds, table_bound) {
+            return 0;
+        }
+        if Self::overlaps(&self.topmost_level_bounds, table_bound) {
+            return self.topmost_level.saturating_sub(1) as u32;
+        }
+        self.topmost_level as u32
+    }
+
+    fn overlaps(bounds: &[(OwnedInnerKey, OwnedInnerKey)], table_bound: DataBound<'_>) -> bool {
+        bounds.iter().any(|(smallest, biggest)| {
+            table_bound.overlap_bound(DataBound::new(smallest.as_ref(), biggest.as_ref(), true))
+        })
+    }
+}
 
 #[derive(Default, Clone, Debug)]
 pub struct ShardMeta {
@@ -218,12 +320,13 @@ impl ShardMeta {
         match indexes.get_mut(&index_id) {
             Some(existing) => {
                 if existing.get_field_layout() == FtsFieldLayout::FtsFieldLayoutUnspecified
-                    || (existing.get_col_ids().is_empty() && !meta.get_col_ids().is_empty())
+                    || (existing.get_index_fields().is_empty()
+                        && !meta.get_index_fields().is_empty())
                 {
                     existing.set_field_layout(meta.get_field_layout());
                 }
-                if existing.get_col_ids().is_empty() && !meta.get_col_ids().is_empty() {
-                    existing.set_col_ids(meta.get_col_ids().to_vec());
+                if existing.get_index_fields().is_empty() && !meta.get_index_fields().is_empty() {
+                    existing.set_index_fields(meta.get_index_fields().to_vec().into());
                 } else if existing != &meta {
                     debug_assert!(
                         false,
@@ -802,7 +905,9 @@ impl ShardMeta {
             && ingest_files.get_blob_creates().is_empty()
     }
 
-    pub fn check_overlap_for_load_data(
+    /// Returns an existing and incoming file ID when an ingest would create
+    /// overlapping WRITE_CF files at the same L1+ level.
+    pub fn check_overlap_for_ingest(
         &self,
         ingest_files: &pb::IngestFiles,
     ) -> Option<(
@@ -1189,7 +1294,8 @@ impl ShardMeta {
                 meta.data_sequence = initial_seq;
                 meta.seq = initial_seq;
             }
-            if is_whole_keyspace_range(&meta.range.outer_start, &meta.range.outer_end) {
+            if is_one_or_multi_whole_keyspace_range(&meta.range.outer_start, &meta.range.outer_end)
+            {
                 new_shards.push(meta);
                 continue;
             }
@@ -1210,7 +1316,10 @@ impl ShardMeta {
             new_shards.push(meta);
         }
         for new_shard in &mut new_shards {
-            if is_whole_keyspace_range(&new_shard.range.outer_start, &new_shard.range.outer_end) {
+            if is_one_or_multi_whole_keyspace_range(
+                &new_shard.range.outer_start,
+                &new_shard.range.outer_end,
+            ) {
                 continue;
             }
             let has_columnar_tables = !new_shard.columnar_table_ids.is_empty();
@@ -1621,14 +1730,44 @@ impl ShardMeta {
     }
 
     pub fn to_change_set(&self) -> pb::ChangeSet {
+        self.build_change_set(None)
+    }
+
+    /// Converts this metadata into a change set while retaining only SSTs
+    /// overlapping the half-open outer-key range hint. Other file types are
+    /// retained unchanged, and SSTs without complete bounds are retained
+    /// conservatively.
+    pub fn to_change_set_with_sst_range_hint(
+        &self,
+        outer_start: &[u8],
+        outer_end: &[u8],
+    ) -> pb::ChangeSet {
+        let range_hint = DataBound::new(
+            InnerKey::from_outer_key(outer_start),
+            InnerKey::from_outer_end_key(outer_end),
+            false,
+        );
+        self.build_change_set(Some(range_hint))
+    }
+
+    fn build_change_set(&self, sst_range_hint: Option<DataBound<'_>>) -> pb::ChangeSet {
         let mut cs = new_change_set(self.id, self.ver);
         cs.set_sequence(self.seq);
         let mut snap = self.new_snapshop_pb();
+        let mut retained_l0s = sst_range_hint.map(|_| HashSet::new());
         for (&k, v) in self.files.iter() {
             match v.file_type {
                 FileType::Sst => {
+                    if let Some(range_hint) = sst_range_hint {
+                        if !range_hint.overlap_bound(v.data_bound()) {
+                            continue;
+                        }
+                    }
                     if v.get_level() == 0 {
                         snap.mut_l0_creates().push(v.to_l0_create(k));
+                        if let Some(retained_l0s) = &mut retained_l0s {
+                            retained_l0s.insert(k);
+                        }
                     } else {
                         snap.mut_table_creates().push(v.to_table_create(k));
                     }
@@ -1646,6 +1785,10 @@ impl ShardMeta {
                 FileType::EncryptionDict => {}
             }
         }
+        if let Some(retained_l0s) = retained_l0s {
+            snap.mut_unconverted_l0s()
+                .retain(|id| retained_l0s.contains(id));
+        }
         // Put schema file to the changeset to trigger load schema file.
         if self.schema.file_id() > 0 {
             let mut schema_meta = SchemaMeta::new();
@@ -1656,7 +1799,7 @@ impl ShardMeta {
         }
         cs.set_snapshot(snap);
         if let Some(parent) = &self.parent {
-            cs.set_parent(parent.to_change_set());
+            cs.set_parent(parent.build_change_set(sst_range_hint));
         }
         cs
     }
@@ -1724,35 +1867,6 @@ impl ShardMeta {
 
         // No overlap found at any level, ingest at the bottom level
         WRITE_CF_BOTTOM_LEVEL
-    }
-
-    /// Finds the ingest level for legacy BR without skipping below the topmost
-    /// existing SST level. Legacy BR does not revalidate overlap at apply time,
-    /// so this keeps the original conservative placement across all CFs and
-    /// prevents an in-flight compaction from producing conflicting files below
-    /// that level.
-    pub(crate) fn get_ingest_level_legacy(&self, table_bound: DataBound<'_>) -> u32 {
-        let mut ingest_level = self
-            .files
-            .values()
-            .filter(|f| f.file_type == FileType::Sst)
-            .map(|f| f.level)
-            .min()
-            .unwrap_or(WRITE_CF_BOTTOM_LEVEL as u8);
-        if ingest_level == 0 {
-            return 0;
-        }
-        let overlap = self
-            .files
-            .values()
-            .filter(|f| {
-                f.file_type == FileType::Sst && f.level == ingest_level && f.cf == WRITE_CF as i8
-            })
-            .any(|file| table_bound.overlap_bound(file.data_bound()));
-        if overlap {
-            ingest_level -= 1;
-        }
-        ingest_level as u32
     }
 
     pub(crate) fn data_version(&self) -> u64 {
@@ -1858,11 +1972,20 @@ impl ShardMeta {
             );
         }
 
-        if self.range.outer_end == source.range.outer_start {
-            self.range.outer_end = source.range.outer_end.clone();
+        let (outer_start, outer_end) = if self.range.outer_end == source.range.outer_start {
+            (
+                self.range.outer_start.clone(),
+                source.range.outer_end.clone(),
+            )
         } else {
-            self.range.outer_start = source.range.outer_start.clone();
-        }
+            (
+                source.range.outer_start.clone(),
+                self.range.outer_end.clone(),
+            )
+        };
+        // Rebuild the range instead of updating a bound in place, so the cached
+        // `keyspace_id` follows the merged `outer_start`.
+        self.range = ShardRange::from_bytes(outer_start, outer_end);
         self.ver = max(self.ver, source.ver) + 1;
         let source_mem_tbl_version = source.base_version + source.seq;
         let target_mem_tbl_version = self.base_version + sequence;
@@ -2092,9 +2215,11 @@ impl ShardMeta {
             if v.file_type == FileType::Sst && v.get_level() > 0 && v.get_cf() as usize == WRITE_CF
             {
                 snap.mut_table_creates().push(v.to_table_create(k));
+            } else if v.file_type == FileType::Blob {
+                snap.mut_blob_creates().push(v.to_blob_create(k));
             }
         }
-        if snap.table_creates.is_empty() {
+        if snap.table_creates.is_empty() && snap.blob_creates.is_empty() {
             return None;
         }
         Some(snap)
@@ -2139,7 +2264,9 @@ impl BoundedDataSet for ShardMeta {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
 pub struct FileMeta {
     pub cf: i8,
     pub level: u8,
@@ -2222,6 +2349,18 @@ impl FileMeta {
             FileType::Blob => true,
             _ => false,
         }
+    }
+
+    /// Whether compaction may read this file by segment; used
+    /// through `CompactionRequest::streamed_input_metas`. A `table_meta_off` of
+    /// 0 is old metadata that `fix_table_meta_offset` has not filled in
+    /// yet, or a request that carried none.
+    pub fn can_stream_for_compaction(&self) -> bool {
+        self.table_meta_off != 0
+            && self.can_use_ia()
+            // Columnar / VectorIndex / FTS pass `can_use_ia` but compaction
+            // reads them whole; adding one here needs a matching loader.
+            && matches!(self.file_type, FileType::Sst | FileType::Blob)
     }
 
     pub fn get_snap_version(&self) -> SnapVersion {
@@ -2392,6 +2531,7 @@ impl FileMeta {
         blob_create.set_id(id);
         blob_create.set_smallest(self.smallest.to_vec());
         blob_create.set_biggest(self.biggest.to_vec());
+        blob_create.set_meta_offset(self.table_meta_off);
         blob_create
     }
 }
@@ -2523,12 +2663,33 @@ impl SchemaFileMeta {
 
 #[cfg(test)]
 mod tests {
-    use std::iter::{FromIterator, Iterator};
+    use std::{
+        iter::{FromIterator, Iterator},
+        sync::Arc,
+    };
 
+    use kvenginepb::fts::FullTextIndexFieldDef;
     use tidb_query_datatype::codec::table::encode_row_key;
 
     use super::*;
-    use crate::table::fts::new_tracked_index_meta;
+    use crate::{
+        EncryptionState,
+        limiter::{LimiterOptions, RegionLimiter},
+        shard::ShardDataBuilder,
+        table::{
+            ChecksumType, Value,
+            file::InMemFile,
+            fts::new_tracked_index_meta,
+            memtable::MemTableImplementation,
+            sstable::{BlockCache, L0Builder, L0Table},
+        },
+    };
+
+    fn tracked_field(col_id: i64) -> FullTextIndexFieldDef {
+        let mut field = FullTextIndexFieldDef::new();
+        field.set_col_id(col_id);
+        field
+    }
 
     // Helper to create a ShardMeta with files for testing.
     // files: (id, cf, level, smallest, biggest)
@@ -2547,6 +2708,44 @@ mod tests {
             meta.add_file(id, file_meta);
         }
         meta
+    }
+
+    fn empty_shard_data() -> ShardData {
+        ShardData::new_empty(
+            ShardRange::default(),
+            0,
+            RegionLimiter::new(LimiterOptions::default(), LimiterOptions::default()),
+            MemTableImplementation::Crossbeam,
+        )
+    }
+
+    fn shard_data_with_l0(l0: L0Table) -> ShardData {
+        let mut builder = ShardDataBuilder::new(empty_shard_data());
+        builder.set_l0_tbls(vec![l0]);
+        builder.build()
+    }
+
+    fn build_l0(id: u64, entries: &[(usize, &[u8])]) -> L0Table {
+        let mut builder = L0Builder::new(id, 1024, 1.into(), ChecksumType::Crc32c, None);
+        for (cf, key) in entries {
+            builder
+                .add(
+                    *cf,
+                    InnerKey::from_inner_buf(key),
+                    &Value::new_with_version(b"value", 1),
+                    None,
+                )
+                .unwrap();
+        }
+        let (_, data) = builder.finish().unwrap();
+        L0Table::new(
+            Arc::new(InMemFile::new(id, data)),
+            BlockCache::None,
+            false,
+            EncryptionState::Disabled,
+        )
+        .unwrap()
+        .unwrap()
     }
 
     #[test]
@@ -2596,7 +2795,7 @@ mod tests {
             .push(new_tracked_index_meta(
                 10,
                 3,
-                vec![1001],
+                vec![tracked_field(1001)],
                 pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody,
             ));
 
@@ -2608,7 +2807,7 @@ mod tests {
             .get(&10)
             .and_then(|indexes| indexes.get(&3))
             .unwrap();
-        assert_eq!(tracked_meta.get_col_ids(), &[1001]);
+        assert_eq!(tracked_meta.get_index_fields()[0].get_col_id(), 1001);
         assert_eq!(
             tracked_meta.get_field_layout(),
             pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody
@@ -2633,8 +2832,8 @@ mod tests {
             .push(new_tracked_index_meta(
                 10,
                 3,
-                vec![1001, 1002],
-                pb::fts::FtsFieldLayout::FtsFieldLayoutColIdString,
+                vec![tracked_field(1001), tracked_field(1002)],
+                pb::fts::FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
             ));
 
         meta.apply_fts_update(&update);
@@ -2646,17 +2845,18 @@ mod tests {
             .get(&10)
             .and_then(|indexes| indexes.get(&3))
             .unwrap();
-        assert_eq!(tracked_meta.get_col_ids(), &[1001, 1002]);
+        assert_eq!(tracked_meta.get_index_fields()[0].get_col_id(), 1001);
+        assert_eq!(tracked_meta.get_index_fields()[1].get_col_id(), 1002);
         assert_eq!(
             tracked_meta.get_field_layout(),
-            pb::fts::FtsFieldLayout::FtsFieldLayoutColIdString
+            pb::fts::FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
         );
         let legacy_meta = meta
             .fts_index_metas
             .get(&10)
             .and_then(|indexes| indexes.get(&4))
             .unwrap();
-        assert!(legacy_meta.get_col_ids().is_empty());
+        assert!(legacy_meta.get_index_fields().is_empty());
         assert_eq!(
             legacy_meta.get_field_layout(),
             pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody
@@ -2664,15 +2864,15 @@ mod tests {
     }
 
     #[test]
-    fn test_insert_fts_index_meta_upgrades_placeholder_to_col_id_string_layout() {
+    fn test_insert_fts_index_meta_upgrades_placeholder_to_ordinal_layout() {
         let mut meta = ShardMeta::default();
 
         meta.insert_fts_index_meta(new_legacy_tracked_index_meta(10, 3));
         meta.insert_fts_index_meta(new_tracked_index_meta(
             10,
             3,
-            vec![1001, 1002],
-            pb::fts::FtsFieldLayout::FtsFieldLayoutColIdString,
+            vec![tracked_field(1001), tracked_field(1002)],
+            pb::fts::FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
         ));
 
         let tracked_meta = meta
@@ -2680,10 +2880,11 @@ mod tests {
             .get(&10)
             .and_then(|indexes| indexes.get(&3))
             .unwrap();
-        assert_eq!(tracked_meta.get_col_ids(), &[1001, 1002]);
+        assert_eq!(tracked_meta.get_index_fields()[0].get_col_id(), 1001);
+        assert_eq!(tracked_meta.get_index_fields()[1].get_col_id(), 1002);
         assert_eq!(
             tracked_meta.get_field_layout(),
-            pb::fts::FtsFieldLayout::FtsFieldLayoutColIdString
+            pb::fts::FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
         );
     }
 
@@ -2703,7 +2904,7 @@ mod tests {
             .get(&10)
             .and_then(|indexes| indexes.get(&7))
             .unwrap();
-        assert!(tracked_meta.get_col_ids().is_empty());
+        assert!(tracked_meta.get_index_fields().is_empty());
         assert_eq!(
             tracked_meta.get_field_layout(),
             pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody
@@ -2716,7 +2917,7 @@ mod tests {
         meta.insert_fts_index_meta(new_tracked_index_meta(
             70,
             9,
-            vec![42],
+            vec![tracked_field(42)],
             pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody,
         ));
 
@@ -2727,7 +2928,7 @@ mod tests {
         let tracked_meta = &snap.get_fts_index_metas()[0];
         assert_eq!(tracked_meta.get_table_id(), 70);
         assert_eq!(tracked_meta.get_index_id(), 9);
-        assert_eq!(tracked_meta.get_col_ids(), &[42]);
+        assert_eq!(tracked_meta.get_index_fields()[0].get_col_id(), 42);
         assert_eq!(
             tracked_meta.get_field_layout(),
             pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody
@@ -2853,10 +3054,9 @@ mod tests {
         };
 
         // L1+ overlap is only meaningful within WRITE_CF for the regular
-        // selector. Legacy BR preserves the old all-CF topmost-level rule.
+        // selector.
         let meta = make_meta_with_files(&[(1, EXTRA_CF as i32, 1, b"1000", b"2000")]);
         assert_eq!(meta.get_ingest_level(table_bound()), WRITE_CF_BOTTOM_LEVEL);
-        assert_eq!(meta.get_ingest_level_legacy(table_bound()), 1);
 
         // Ignore the EXTRA_CF L1 file and choose the level above the actual
         // WRITE_CF overlap at L2.
@@ -2870,11 +3070,44 @@ mod tests {
         // so its overlap must still be considered.
         let meta = make_meta_with_files(&[(1, -1, 0, b"1000", b"2000")]);
         assert_eq!(meta.get_ingest_level(table_bound()), 0);
-        assert_eq!(meta.get_ingest_level_legacy(table_bound()), 0);
     }
 
     #[test]
-    fn test_legacy_ingest_level_stays_at_topmost_sst_level() {
+    fn test_legacy_ingest_level_ignores_other_cfs_and_preserves_topmost_level() {
+        let table_bound = || {
+            DataBound::new(
+                InnerKey::from_inner_buf(b"1500"),
+                InnerKey::from_inner_buf(b"1600"),
+                true,
+            )
+        };
+        let ingest_level = |meta: &ShardMeta| {
+            LegacyIngestLevelSnapshot::from_shard_meta(meta).get_ingest_level(table_bound())
+        };
+
+        // A non-overlapping WRITE_CF L1 still keeps legacy ingest at L1 to
+        // avoid racing with a concurrent compaction.
+        let meta = make_meta_with_files(&[(1, WRITE_CF as i32, 1, b"3000", b"4000")]);
+        assert_eq!(ingest_level(&meta), 1);
+
+        // An L1 file from another CF does not impose the legacy guard.
+        let meta = make_meta_with_files(&[(1, EXTRA_CF as i32, 1, b"1000", b"2000")]);
+        assert_eq!(ingest_level(&meta), WRITE_CF_BOTTOM_LEVEL);
+
+        // EXTRA_CF files do not affect the topmost WRITE_CF level.
+        let meta = make_meta_with_files(&[
+            (1, EXTRA_CF as i32, 1, b"1000", b"2000"),
+            (2, WRITE_CF as i32, 2, b"3000", b"4000"),
+        ]);
+        assert_eq!(ingest_level(&meta), 2);
+
+        // An overlapping WRITE_CF L2 file chooses L1.
+        let meta = make_meta_with_files(&[(1, WRITE_CF as i32, 2, b"1000", b"2000")]);
+        assert_eq!(ingest_level(&meta), 1);
+    }
+
+    #[test]
+    fn test_legacy_ingest_level_uses_write_cf_l0_range() {
         let table_bound = || {
             DataBound::new(
                 InnerKey::from_inner_buf(b"1500"),
@@ -2883,32 +3116,28 @@ mod tests {
             )
         };
 
-        // The regular selector can skip below a non-overlapping L1 file and
-        // place at the bottom level. Legacy BR must stay at L1 to avoid racing
-        // with a compaction whose output is not visible yet.
-        let meta = make_meta_with_files(&[(1, WRITE_CF as i32, 1, b"3000", b"4000")]);
-        assert_eq!(meta.get_ingest_level(table_bound()), WRITE_CF_BOTTOM_LEVEL);
-        assert_eq!(meta.get_ingest_level_legacy(table_bound()), 1);
+        // The physical L0 range overlaps, but only LOCK_CF covers the ingest
+        // range. The WRITE_CF range is elsewhere and must not force L0.
+        let shard_data = shard_data_with_l0(build_l0(
+            1,
+            &[
+                (LOCK_CF, b"1000"),
+                (LOCK_CF, b"2000"),
+                (WRITE_CF, b"3000"),
+                (WRITE_CF, b"4000"),
+            ],
+        ));
+        let level_snapshot = LegacyIngestLevelSnapshot::from_shard_data(&shard_data);
+        assert_eq!(
+            level_snapshot.get_ingest_level(table_bound()),
+            WRITE_CF_BOTTOM_LEVEL
+        );
 
-        // An overlap at the topmost WRITE_CF level moves legacy ingest one
-        // level up.
-        let meta = make_meta_with_files(&[(1, WRITE_CF as i32, 1, b"1000", b"2000")]);
-        assert_eq!(meta.get_ingest_level_legacy(table_bound()), 0);
-
-        // Legacy BR preserves the original all-CF topmost-level rule, even
-        // though its converted output is in WRITE_CF.
-        let meta = make_meta_with_files(&[
-            (1, EXTRA_CF as i32, 1, b"1000", b"2000"),
-            (2, WRITE_CF as i32, 2, b"3000", b"4000"),
-        ]);
-        assert_eq!(meta.get_ingest_level_legacy(table_bound()), 1);
-
-        // Any L0 file keeps legacy ingest at L0 even when its range does not
-        // overlap, because L0 does not retain per-CF membership and legacy BR
-        // has no apply-time overlap revalidation.
-        let meta = make_meta_with_files(&[(1, -1, 0, b"3000", b"4000")]);
-        assert_eq!(meta.get_ingest_level(table_bound()), WRITE_CF_BOTTOM_LEVEL);
-        assert_eq!(meta.get_ingest_level_legacy(table_bound()), 0);
+        // A WRITE_CF L0 range overlap still requires an L0 ingest.
+        let shard_data =
+            shard_data_with_l0(build_l0(1, &[(WRITE_CF, b"1000"), (WRITE_CF, b"2000")]));
+        let level_snapshot = LegacyIngestLevelSnapshot::from_shard_data(&shard_data);
+        assert_eq!(level_snapshot.get_ingest_level(table_bound()), 0);
     }
 
     #[test]
@@ -2920,7 +3149,6 @@ mod tests {
                 true,
             )
         };
-
         for level in [1, 2] {
             let mut meta = make_meta_with_files(&[(1, WRITE_CF as i32, level, b"3000", b"4000")]);
             let mut columnar = pb::ColumnarCreate::new();
@@ -2930,7 +3158,8 @@ mod tests {
             columnar.set_biggest(b"2000".to_vec());
             meta.add_file(2, FileMeta::from_columnar_table(&columnar));
 
-            assert_eq!(meta.get_ingest_level_legacy(table_bound()), level);
+            let level_snapshot = LegacyIngestLevelSnapshot::from_shard_meta(&meta);
+            assert_eq!(level_snapshot.get_ingest_level(table_bound()), level);
         }
     }
 
@@ -3143,6 +3372,31 @@ mod tests {
     }
 
     #[test]
+    fn test_blob_meta_offset_survives_change_set_round_trip() {
+        // IA opens a blob file by reading its table meta at `meta_offset`, so the
+        // offset must survive every metadata round trip (raft snapshot, split,
+        // restart recovery).
+        let mut blob_create = kvenginepb::BlobCreate::new();
+        blob_create.set_id(7);
+        blob_create.set_smallest(b"a".to_vec());
+        blob_create.set_biggest(b"z".to_vec());
+        blob_create.set_meta_offset(4096);
+        let mut meta = ShardMeta::default();
+        meta.add_file(7, FileMeta::from_blob_table(&blob_create));
+
+        let snap_blobs = meta
+            .to_change_set()
+            .get_snapshot()
+            .get_blob_creates()
+            .to_vec();
+
+        assert_eq!(snap_blobs.len(), 1);
+        assert_eq!(snap_blobs[0].get_meta_offset(), 4096);
+        let recovered = FileMeta::from_blob_table(&snap_blobs[0]);
+        assert_eq!(recovered.table_meta_off, 4096);
+    }
+
+    #[test]
     fn test_dedup_ingest_files() {
         let make_ingest_files = |l0: &[u64], ln: &[u64], blob: &[u64]| -> pb::IngestFiles {
             let mut ingest_files = pb::IngestFiles::default();
@@ -3209,7 +3463,7 @@ mod tests {
     }
 
     #[test]
-    fn test_check_overlap_for_load_data() {
+    fn test_check_overlap_for_ingest() {
         let make_smallest_biggest = |t: &(usize, usize)| {
             (
                 format!("{:04}", t.0).into_bytes(),
@@ -3266,7 +3520,7 @@ mod tests {
 
         for (idx, (existed_files, expected)) in cases.into_iter().enumerate() {
             let meta = make_meta(&existed_files);
-            let overlap = meta.check_overlap_for_load_data(&ingest_files);
+            let overlap = meta.check_overlap_for_ingest(&ingest_files);
             assert_eq!(overlap, expected, "case {}", idx);
         }
 
@@ -3280,7 +3534,7 @@ mod tests {
         col.set_smallest(smallest);
         col.set_biggest(biggest);
         meta.add_file(100, FileMeta::from_columnar_table(&col));
-        assert_eq!(meta.check_overlap_for_load_data(&ingest_files), None);
+        assert_eq!(meta.check_overlap_for_ingest(&ingest_files), None);
     }
 
     #[test]
@@ -3602,6 +3856,76 @@ mod tests {
             "L2 files belonging to other tables should be removed"
         );
         assert_eq!(target.fts_l0_snap_version, source.fts_l0_snap_version);
+    }
+
+    #[test]
+    fn test_commit_merge_updates_keyspace_id_with_merged_range() {
+        let whole_keyspace_meta = |keyspace_id: u32, shard_id: u64| {
+            let mut meta = new_shard_meta_for_range(keyspace_id, 70, 0, 100, shard_id);
+            meta.range = ShardRange::new(
+                &ApiV2::get_txn_keyspace_prefix(keyspace_id),
+                &ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+            );
+            meta
+        };
+
+        // A source on the left moves the merged start into the source keyspace.
+        let mut target = whole_keyspace_meta(43, 20);
+        target.commit_merge(&whole_keyspace_meta(42, 30), 500);
+        assert_eq!(
+            target.range,
+            ShardRange::new(
+                &ApiV2::get_txn_keyspace_prefix(42),
+                &ApiV2::get_txn_keyspace_prefix(44),
+            )
+        );
+        assert_eq!(target.range.keyspace_id, 42);
+
+        // A source on the right keeps the target keyspace.
+        let mut target = whole_keyspace_meta(42, 20);
+        target.commit_merge(&whole_keyspace_meta(43, 30), 500);
+        assert_eq!(
+            target.range,
+            ShardRange::new(
+                &ApiV2::get_txn_keyspace_prefix(42),
+                &ApiV2::get_txn_keyspace_prefix(44),
+            )
+        );
+        assert_eq!(target.range.keyspace_id, 42);
+    }
+
+    #[test]
+    fn test_split_cross_keyspace_children_discard_file_metadata() {
+        let mut parent = new_shard_meta_for_range(42, 70, 0, 100, 20);
+        parent.range = ShardRange::new(
+            &ApiV2::get_txn_keyspace_prefix(42),
+            &ApiV2::get_txn_keyspace_prefix(46),
+        );
+        let mut l0 = kvenginepb::L0Create::new();
+        l0.set_id(100);
+        l0.set_smallest(b"a".to_vec());
+        l0.set_biggest(b"z".to_vec());
+        l0.set_size(1024);
+        parent.add_file(l0.id, FileMeta::from_l0_table(&l0));
+        parent.unconverted_l0s.push(l0.id);
+        parent.fts_indexes.insert((70, 1));
+
+        let mut split = kvenginepb::Split::new();
+        split.mut_keys().push(ApiV2::get_txn_keyspace_prefix(44));
+        for id in [parent.id + 1, parent.id] {
+            let mut props = kvenginepb::Properties::new();
+            props.set_shard_id(id);
+            split.mut_new_shards().push(props);
+        }
+
+        // Check preprocessing directly, before initial flush can replace the
+        // child metadata with a snapshot generated by the live engine.
+        for child in parent.apply_split(&split, 500, 400) {
+            assert!(child.files.is_empty());
+            assert!(child.unconverted_l0s.is_empty());
+            assert!(child.columnar_table_ids.is_empty());
+            assert!(child.fts_indexes.is_empty());
+        }
     }
 
     #[test]
@@ -4279,5 +4603,74 @@ mod tests {
             None,
             "Non-Major Case 5: Should ignore overlap with columnar files"
         );
+    }
+
+    #[test]
+    fn test_file_meta_json_round_trip_keeps_every_field() {
+        let original = FileMeta::new(
+            WRITE_CF as i32,
+            2,
+            FileType::Columnar,
+            b"smallest",
+            b"biggest",
+            17,
+            4096,
+            Some(SnapVersion::from(9)),
+        );
+        let decoded: FileMeta =
+            serde_json::from_str(&serde_json::to_string(&original).unwrap()).unwrap();
+        assert_eq!(decoded.cf, original.cf);
+        assert_eq!(decoded.level, original.level);
+        assert_eq!(decoded.file_type, original.file_type);
+        assert_eq!(decoded.smallest, original.smallest);
+        assert_eq!(decoded.biggest, original.biggest);
+        assert_eq!(decoded.l0_size, original.l0_size);
+        assert_eq!(decoded.table_meta_off, original.table_meta_off);
+        assert_eq!(decoded.snap_version, original.snap_version);
+    }
+
+    // Pinned here rather than derived from `can_use_ia`, which admits file types
+    // compaction has no loader for.
+    #[test]
+    fn test_can_stream_for_compaction_admits_only_l1_plus_write_ssts_and_blobs() {
+        let meta = |cf: usize, level: u8, file_type: FileType| FileMeta {
+            cf: cf as i8,
+            level,
+            file_type,
+            table_meta_off: 4096,
+            ..Default::default()
+        };
+
+        assert!(meta(WRITE_CF, 1, FileType::Sst).can_stream_for_compaction());
+        assert!(meta(WRITE_CF, 3, FileType::Sst).can_stream_for_compaction());
+        assert!(!meta(WRITE_CF, 0, FileType::Sst).can_stream_for_compaction());
+        assert!(!meta(LOCK_CF, 1, FileType::Sst).can_stream_for_compaction());
+        assert!(!meta(EXTRA_CF, 1, FileType::Sst).can_stream_for_compaction());
+
+        assert!(meta(WRITE_CF, 1, FileType::Blob).can_stream_for_compaction());
+
+        // Types `can_use_ia` admits for the IA cache but compaction reads
+        // whole.
+        for file_type in [
+            FileType::Columnar,
+            FileType::VectorIndex,
+            FileType::FtsPackedFile,
+            FileType::FtsDedicatedFile,
+        ] {
+            let fm = meta(WRITE_CF, 1, file_type);
+            assert!(
+                fm.can_use_ia(),
+                "{:?} should still pass can_use_ia",
+                file_type
+            );
+            assert!(!fm.can_stream_for_compaction(), "{:?}", file_type);
+        }
+
+        // Legacy metadata with no meta offset is never eligible.
+        for file_type in [FileType::Sst, FileType::Blob] {
+            let mut fm = meta(WRITE_CF, 1, file_type);
+            fm.table_meta_off = 0;
+            assert!(!fm.can_stream_for_compaction(), "{:?}", file_type);
+        }
     }
 }

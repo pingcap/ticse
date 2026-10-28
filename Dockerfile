@@ -19,7 +19,7 @@
 
 
 # The prepare image avoid ruining the cache of the builder
-FROM amazonlinux:2023.5.20241001.1 as prepare
+FROM amazonlinux:2023.12.20260918.0 as prepare
 WORKDIR /tikv
 
 RUN yum install -y findutils
@@ -35,7 +35,7 @@ RUN for component in $(find . -type f -name 'Cargo.toml' -exec dirname {} \; | s
   ; done
 
 
-FROM amazonlinux:2023.5.20241001.1 as builder
+FROM amazonlinux:2023.12.20260918.0 as builder
 
 ARG GITHUB_TOKEN=
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
@@ -95,8 +95,10 @@ COPY src/ ./src/
 # Build binaries now
 ARG GIT_FALLBACK="Unknown (no git or not git repo)"
 ARG GIT_HASH=${GIT_FALLBACK}
+ARG GIT_TAG
 ARG GIT_BRANCH=${GIT_FALLBACK}
 ENV TIKV_BUILD_GIT_HASH=${GIT_HASH}
+ENV TIKV_BUILD_GIT_TAG=${GIT_TAG}
 ENV TIKV_BUILD_GIT_BRANCH=${GIT_BRANCH}
 
 # Use --mount=type=cache for the dependencies. Ref: https://github.com/moby/buildkit/blob/v0.10/frontend/dockerfile/docs/syntax.md#run---mounttypecache
@@ -109,9 +111,23 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
   && cp /tikv/target/release/tikv-worker /tikv-worker
 
 # Export to a clean image
-FROM amazonlinux:2023.5.20241001.1
+FROM amazonlinux:2023.12.20260918.0
 
-RUN dnf update -y && dnf install -y procps-ng
+RUN dnf update -y && dnf install -y procps-ng ca-certificates p11-kit-trust
+
+# Distrust the roots of the compromised eMudhra intermediates for OpenSSL clients.
+# AL2023 pins its repository version, so dnf update still uses the old CA bundle.
+# Remove this workaround once the base image includes the fix and rejects all affected chains.
+# https://emudhra.we-have-a-problem.com/
+RUN d=/etc/pki/ca-trust/source/blocklist; \
+    [ -d "$d" ] || d=/etc/pki/ca-trust/source/blacklist; \
+    trust extract --overwrite --format=pem-bundle \
+      --filter='pkcs11:object=Comodo%20AAA%20Services%20root;type=cert' \
+      "$d/Comodo_AAA_Services_root.pem" && \
+    trust extract --overwrite --format=pem-bundle \
+      --filter='pkcs11:object=emSign%20ECC%20Root%20CA%20-%20G3;type=cert' \
+      "$d/emSign_ECC_Root_CA_-_G3.pem" && \
+    update-ca-trust
 
 # Enable profiling
 ENV MALLOC_CONF="prof:true,prof_active:false"

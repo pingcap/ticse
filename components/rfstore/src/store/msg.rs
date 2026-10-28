@@ -19,11 +19,10 @@ use kvengine::{
 };
 use kvenginepb::TxnFileRef;
 use kvproto::{
-    kvrpcpb::ExtraOp as TxnExtraOp,
+    kvrpcpb::{ExtraOp as TxnExtraOp, KeyRange},
     metapb, pdpb,
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse},
-    raft_serverpb as rspb,
-    raft_serverpb::RaftMessage,
+    raft_serverpb::{self as rspb, RaftMessage},
 };
 use pd_client::{BucketMeta, BucketStat};
 use protobuf::Message;
@@ -38,7 +37,7 @@ use trace_event::types::TraceContext;
 use tracker::{TrackerToken, get_tls_tracker_token};
 use uuid::Uuid;
 
-use super::{Peer, PeerInbox, RaftApplyState};
+use super::{Peer, RaftApplyState};
 use crate::store::{
     ApplyMetrics, ExecResult, Proposal, RegionIdVer, RegionSnapshot, TrimOverBoundParameter,
     util::KeysInfoFormatter,
@@ -79,9 +78,6 @@ pub enum PeerMsg {
     ColdRegionTick(u64 /* sweep id */),
     ColdReadIndexTimeout,
     ColdLeaderProbeTimeout,
-    Idle(PeerInbox),
-    WakeUp(PeerInbox),
-    StoreMsgForWakeUp(StoreMsg),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,35 +118,7 @@ impl PeerMsg {
                 }
                 0
             }
-            PeerMsg::Idle(inbox) | PeerMsg::WakeUp(inbox) => {
-                inbox.msgs.iter().map(|msg| msg.size()).sum()
-            }
             _ => 0,
-        }
-    }
-
-    pub(crate) fn type_str(&self) -> &str {
-        match self {
-            PeerMsg::RaftMessage(_) => "RaftMessage",
-            PeerMsg::RaftCommand(_) => "RaftCommand",
-            PeerMsg::Tick => "Tick",
-            PeerMsg::Start => "Start",
-            PeerMsg::ApplyResult(_) => "ApplyResult",
-            PeerMsg::CasualMessage(_) => "CasualMessage",
-            PeerMsg::SignificantMsg(_) => "SignificantMsg",
-            PeerMsg::GenerateEngineChangeSet(..) => "GenerateEngineChangeSet",
-            PeerMsg::ApplySnapshotResult(_) => "ApplySnapshotResult",
-            PeerMsg::PrepareChangeSetResult(..) => "PrepareChangeSetResult",
-            PeerMsg::PrepareCommitMergeResult(..) => "PrepareCommitMergeResult",
-            PeerMsg::PrepareTxnFileResult { .. } => "PrepareTxnFileResult",
-            PeerMsg::Persisted(_) => "Persisted",
-            PeerMsg::RaftlogFetched(_) => "RaftlogFetched",
-            PeerMsg::ColdRegionTick(_) => "ColdRegionTick",
-            PeerMsg::ColdReadIndexTimeout => "ColdReadIndexTimeout",
-            PeerMsg::ColdLeaderProbeTimeout => "ColdLeaderProbeTimeout",
-            PeerMsg::Idle(_) => "Idle",
-            PeerMsg::WakeUp(_) => "WakeUp",
-            PeerMsg::StoreMsgForWakeUp(_) => "StoreMsgForWakeUp",
         }
     }
 
@@ -173,9 +141,6 @@ impl PeerMsg {
             PeerMsg::ColdRegionTick(_) => 18,
             PeerMsg::ColdReadIndexTimeout => 19,
             PeerMsg::ColdLeaderProbeTimeout => 20,
-            PeerMsg::Idle(_) => 14,
-            PeerMsg::WakeUp(_) => 15,
-            PeerMsg::StoreMsgForWakeUp(_) => 16,
         }
     }
 }
@@ -753,6 +718,11 @@ pub enum CasualMessage {
         policy: pdpb::CheckPolicy,
         source: SplitSource,
     },
+    /// Half split the target region within the given key range.
+    HalfSplitKeyRange {
+        region_epoch: metapb::RegionEpoch,
+        key_range: KeyRange,
+    },
     DeletePrefix {
         region_version: u64,
         prefix: Vec<u8>,
@@ -766,6 +736,9 @@ pub enum CasualMessage {
     /// Restore from backup data.
     RestoreShard {
         cs: kvenginepb::ChangeSet,
+        /// Expected target membership captured when the RestoreShard payload
+        /// was generated. `None` preserves compatibility for offline restore.
+        expected_conf_ver: Option<u64>,
         callback: Callback,
     },
     TriggerTrimOverBound(TrimOverBoundParameter),
@@ -806,6 +779,7 @@ impl fmt::Debug for CasualMessage {
             CasualMessage::HalfSplitRegion { source, .. } => {
                 write!(fmt, "Half Split from {}", source)
             }
+            CasualMessage::HalfSplitKeyRange { .. } => write!(fmt, "Half Split Key Range"),
             CasualMessage::DeletePrefix { prefix, .. } => {
                 write!(fmt, "delete prefix {:?}", prefix)
             }

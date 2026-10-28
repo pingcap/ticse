@@ -9,7 +9,7 @@ use std::{
 };
 
 use bytes::BufMut;
-use file_system::IoRateLimiter;
+use file_system::{IoRateLimiter, IoType};
 use rfenginepb::{PeerMeta, RaftLogFile};
 use tikv_util::{
     sys::SysQuota,
@@ -246,6 +246,7 @@ fn write_raft_log_file(
             &mut file,
             &buf,
             rate_limiter,
+            IoType::Compaction,
             WRITE_RLOG_BATCH_SIZE,
         )?;
         let remained_size = buf.len() - synced_size;
@@ -338,7 +339,7 @@ mod tests {
     fn test_compact_epoch_with_empty_batches() {
         let dir = tempdir().unwrap();
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
-        let rlog_cache = Arc::new(RwLock::new(RlogCache::none()));
+        let rlog_cache = Arc::new(RwLock::new(RlogCache::new(0, 0)));
         let pool = SubCompactionPool::new(1);
 
         let result = pool
@@ -362,7 +363,7 @@ mod tests {
         init_logger();
         let dir = tempdir().unwrap();
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
-        let rlog_cache = Arc::new(RwLock::new(RlogCache::none()));
+        let rlog_cache = Arc::new(RwLock::new(RlogCache::new(0, 0)));
         let pool = SubCompactionPool::new(2);
 
         let mut pb1 = PeerBatch::new(1, 11, 1);
@@ -395,7 +396,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let missing_dir = dir.path().join("missing");
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
-        let rlog_cache = Arc::new(RwLock::new(RlogCache::none()));
+        let rlog_cache = Arc::new(RwLock::new(RlogCache::new(0, 0)));
         let pool = SubCompactionPool::new(2);
 
         let mut pb1 = PeerBatch::new(1, 11, 1);

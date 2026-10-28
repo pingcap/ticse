@@ -1,7 +1,8 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
+mod concurrency_limiter;
 mod deadline;
 mod tracker;
 
-pub use self::{deadline::check_deadline, tracker::track};
+pub use self::{concurrency_limiter::limit_concurrency, deadline::check_deadline, tracker::track};

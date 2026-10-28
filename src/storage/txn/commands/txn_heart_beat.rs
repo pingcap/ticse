@@ -104,6 +104,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnHeartBeat 
             txn_status: TxnStatus::uncommitted(lock, false),
         };
 
+        let shared_lock_upgrade_hints = txn.take_shared_lock_upgrade_hints();
         let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::Heartbeat);
@@ -117,6 +118,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnHeartBeat 
             lock_info: vec![],
             released_locks: ReleasedLocks::new(),
             new_acquired_locks: vec![],
+            shared_lock_upgrade_hints,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             known_txn_status: vec![],
@@ -126,6 +128,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnHeartBeat 
 
 #[cfg(test)]
 pub mod tests {
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use concurrency_manager::ConcurrencyManager;
     use kvproto::kvrpcpb::Context;
     use tikv_util::deadline::Deadline;
@@ -158,15 +161,14 @@ pub mod tests {
                 TimeStamp::zero(),
             ))
             .unwrap();
-        write(
-            engine,
-            &Context::default(),
-            tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
-                engine_traits::CF_LOCK,
-                Key::from_raw(key),
-                shared_locks.to_bytes(),
-            )]),
-        );
+        let mut data = tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
+            engine_traits::CF_LOCK,
+            Key::from_raw(key),
+            shared_locks.to_bytes(),
+        )]);
+        data.extra.req_type = txn_types::ReqType::PessimisticLock;
+        data.set_shared_lock_lifecycle(true);
+        write(engine, &Context::default(), data);
     }
 
     #[cfg(test)]
@@ -290,7 +292,7 @@ pub mod tests {
 
     #[test]
     fn test_txn_heart_beat_rejects_shared_secondary_lock() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let key = b"k-shared-heartbeat";
         write_shared_locks(&engine, key, 5);
 

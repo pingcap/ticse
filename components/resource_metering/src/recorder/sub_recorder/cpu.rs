@@ -154,13 +154,7 @@ mod tests {
 
     #[test]
     fn test_record() {
-        let info = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            key_ranges: vec![],
-            extra_attachment: Arc::new(b"abc".to_vec()),
-        });
+        let info = Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"abc".to_vec())));
         let store = LocalStorage {
             attached_tag: SharedTagInfos::new(info),
             ..Default::default()

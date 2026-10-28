@@ -196,6 +196,13 @@ Read pool selection.
   the keyspace fair queue; gRPC request decoding and response encoding remain
   on the gRPC side.
 
+Write scheduler selection.
+- `storage.scheduler-keyspace-fairness.enabled` requires a separated YATP pool.
+  It is startup-only and default off. The server passes the write fairness
+  policy into `SchedPool::new_yatp`; read CPU gates and read-pool task limits
+  are not attached to this pool. See the
+  [write scheduler contract](../../doc/features/scheduler-keyspace-fairness.md).
+
 Design rationale.
 - Keep admin and debug work off the data plane.
 - Avoid blocking gRPC threads with heavy IO.
@@ -257,6 +264,8 @@ Key steps.
 - Create background workers (worker pool, resolver worker).
 - Initialize concurrency manager using PD TSO.
 - Initialize resource controller.
+- Build the startup-fixed legacy admission runtime. Quota and overload objects
+  are constructed only when read-pool keyspace fairness is disabled.
 - Lock in storage-size metric label schemas via `init_store_size_metric` and
   `init_keyspace_size_metric` before any emit.
 
@@ -298,6 +307,7 @@ Key shutdown steps.
 - Stop rfstore node and region info accessor.
 - Stop lock manager, background workers, and status server.
 - Close rfengine writer and stop its worker.
+- Stop the legacy overload protector worker when it exists.
 - Stop resource controller.
 - Release lock files (best effort).
 
@@ -310,6 +320,8 @@ It is created during init_config and passed to status server and modules.
 
 Registration highlights.
 - Resource metering config manager updates recorder and reporter behavior.
+- Quota and overload config managers are registered only when read-pool
+  keyspace fairness was disabled at startup.
 - Resource control config manager updates resource controller policy.
 - Backup endpoint config manager allows runtime tuning of backup settings.
 
@@ -366,10 +378,14 @@ Key wiring steps.
 - Build unified read pool (tokio or yatp).
 - Create debug thread pool shared by diagnostics service.
 - Initialize resource metering recorder, reporter, and sink workers.
-- Register ConfigController modules for resource metering.
+- Register ConfigController modules for resource metering and the
+  startup-allowed legacy admission mechanisms.
 - Create Storage backed by RaftKv and ConcurrencyManager.
 - Register ReplicaReadLockChecker in CoprocessorHost.
 - Create coprocessor Endpoint and configure remote execution settings.
+- Share StorageRuntimeConfig's lock-hint policy with the Endpoint so online
+  origin-policy changes atomically affect both entry points. Filter hints before
+  memory-lock checks and forwarding; retain each request's initial decision.
 - Create Server with gRPC environment, transport, and read pool.
 - Initialize SstImporter and set compression types for CFs.
 - Start Node with transports, store meta, and importer.
@@ -499,6 +515,42 @@ Key design points.
 `ResourceController` coordinates resource control subscriptions.
 It registers subscribers for read and transfer leader tasks.
 
+The legacy Starter read limiter and the newer RC mechanisms share the
+resource-controller umbrella but have separate runtime switches:
+
+| Deployment posture | Legacy scan limiter | CPU-token throttle | Read-pool fairness |
+| --- | --- | --- | --- |
+| Starter | `resource-control.read-enabled = true` | `resource-control.cpu-throttle.enabled = false` | `readpool.unified.keyspace-fairness.enabled = false` |
+| RC-enabled tier | `resource-control.read-enabled = false` | rollout-controlled | rollout-controlled |
+
+`enable-qps-bytes-limiter` controls adaptive QPS/bytes calculation only after
+the legacy `read-enabled` path is active. These are runtime configuration
+boundaries, not product-tier Cargo features. Keep the postures mutually
+exclusive in deployment configuration so the legacy per-scan waits cannot
+stack with RC CPU admission or fair scheduling. Config validation warns when
+`resource-control.read-enabled = true` and
+`resource-control.cpu-throttle.enabled = true` are both set, but preserves the
+pre-fairness behavior of accepting the configuration.
+
+`LegacyAdmissionRuntime` is the hard boundary for the older global quota and
+transaction overload protector. With keyspace fairness disabled, it restores
+the historical behavior: Storage receives the configured quota limiter,
+Coprocessor receives its separate default limiter, and an overload worker plus
+both online config managers are available. The quota defaults to unlimited and
+overload protection defaults to disabled.
+
+With keyspace fairness enabled, the runtime keeps all three request-path
+objects absent, starts no overload worker, and registers neither legacy config
+manager. Non-default quota or enabled overload settings are ignored with a
+warning. This construction-time `None` boundary is deliberate: an online
+config update cannot reactivate observation, delay, metrics, task-stat
+reporting, or rejection in the fair path. Remote cloud workers likewise enter
+the restored coprocessor code with no legacy quota object.
+
+The legacy quota is instance-wide rather than per-keyspace, and overload state
+is keyed by transaction start timestamp. Neither mechanism creates persistent
+per-keyspace state or metric labels on the million-keyspace default path.
+
 Where it matters.
 - The unified read pool uses read limiter subscriptions.
 - Transfer leader operations are throttled to avoid cluster churn.
@@ -506,12 +558,34 @@ Where it matters.
   (`refill-interval`). Both settings are restart-only. Fair-queue dispatch,
   legacy request admission, and runtime token allocation retry at the exact
   absolute deadline of the bucket that blocked them.
+- With keyspace fairness disabled, `resource-control.max-read-cpu-ratio`
+  remains online-adjustable for the legacy read limiter, including the
+  historical CPU-throttle posture; it does not resize an existing global
+  token bucket. With fairness enabled, it is the startup bucket anchor and
+  changes require restart. Use the fairness-specific ratio for online fair-path
+  adjustment.
+- `resource-control.max-read-wait-time` preserves the historical `50ms`
+  startup limit. An online update changes the legacy scan limiter afterward;
+  the setting has no effect while keyspace fairness is enabled.
 - The `100ms` burst-window default preserves the effective bucket capacity from
   before this separation. Raising it to `300ms` or `500ms` would allow three or
   five times as many cached tokens and therefore requires explicit burst/cap
   validation instead of being treated as a refill-cadence optimization.
 - `enable-fair-allocation` is a legacy-throttle burst-share guard. It is not the
   read-pool keyspace fairness switch.
+
+### Coprocessor concurrency compatibility
+`server.end-point-max-concurrency` retains the pre-fairness concurrency bound
+for the regular YATP read pool. Unary coprocessor work may run for up to 5ms
+without a permit; work that remains active after that must hold one of the
+configured permits. Streaming work acquires a permit before execution. The
+default permit count is the larger of the available CPU count and four.
+
+When keyspace fairness is enabled, the endpoint does not install this
+process-global semaphore. The fair YATP path instead uses
+`readpool.unified.keyspace-fairness.max-tasks-per-keyspace`, so a global waiter
+cannot sit in front of keyspace selection. Tokio read pools keep their existing
+behavior and do not install the semaphore.
 
 ### Concurrency manager and lock tracking
 ConcurrencyManager is initialized using PD TSO.
@@ -697,12 +771,9 @@ This transport is implemented by `RaftClient` and `ServerTransport`.
 It forwards `send`, `need_flush`, and `flush` to `RaftClient`.
 rfstore owns a boxed Transport and calls these methods.
 
-Two transports are created.
-- `trans` for normal traffic.
-- `trans_idle` for idle or lower priority traffic.
-
-The separation helps rfstore differentiate workloads.
-It also provides independent RaftClient instances for scheduling.
+One transport is shared by the main, auxiliary, and IO workers through
+cloned `ServerTransport` handles. All peers use the same `RaftClient` batching
+and connection management, including Cold heartbeat traffic.
 
 ### Address resolver
 `PdStoreAddrResolver` resolves store ids to addresses using PD.
@@ -910,10 +981,16 @@ Heuristics used.
 - Only batch normal priority GETs.
 - Batch size is capped by MAX_BATCH_GET_REQUEST_COUNT.
 - Batching depends on pool size and queue size.
+- Batches are always partitioned by keyspace. While load-based split is
+  enabled, they are also partitioned by Region so one shared read-pool future
+  has one Region CPU owner. The resulting resource tag carries every point key
+  in that Region batch and charges the future CPU once.
 
 Design rationale.
 - Batch GET only helps when enough requests are present.
 - Over batching can harm tail latency and fairness.
+- Keeping cross-Region batching when load-based split is disabled preserves the
+  existing snapshot batching behavior.
 
 ### Coprocessor requests
 Coprocessor requests are handled by the Endpoint.
@@ -1057,18 +1134,31 @@ Cluster and region operations.
 - Major compaction and flush control.
 
 Storage engine operations.
-- rfengine backup and WAL progress tracking.
+- `/rfengine/backup` captures a regular lightweight-backup WAL boundary; the
+  DFS worker must already be enabled and healthy.
+- `/encryption/sync-latest` structurally validates and resolves the candidate
+  current data key on the handling Region leader before proposing the metadata
+  through Raft. Cloud/KMS request failures return HTTP 503 without proposing a
+  change and receive bounded rollout retries. They also remain in master-key
+  cache backoff so a keyspace can recover without a process restart. An
+  already-synced request remains an idempotent no-op.
+- `/rfengine/track_wal_progress` reports async WAL progress.
+- `GET /rfengine/dfs_worker` reports runtime `enabled`, `running`, and
+  `healthy`. Runtime enable and disable use `POST /config` with the
+  `rfengine.lightweight-backup` field; there is no DFS-worker-specific POST.
 - Restore shard (ChangeSet based).
 - Online snapshot Store prepare and full-CF Region capture.
 - Metadata-only typed Region file-reference dumps.
-- Source-keyspace `RestoreShard` fence leases.
 - DFS file read and write helpers.
 - Columnar build and cleanup.
+- Storage-class status counts local replicas whose immediate tier matches the
+  target and which have no pending or transiting entry in the schema worker.
+  Lifecycle rules govern future file transitions and do not affect the requested
+  immediate tier.
 
 Backup and WAL tracking notes.
 - rfengine backup validates cluster id from StoreIdent.
 - Optional backup_ts waits are coordinated via ConcurrencyManager.
-- WAL progress is returned asynchronously via rfengine callbacks.
 
 Recovery and blacklist.
 - Recovery mode management (/recovery/*).
@@ -1080,7 +1170,8 @@ Design note.
 
 ### Concurrency control in status server
 Some endpoints limit concurrency explicitly.
-The DFS file read path uses a semaphore to bound concurrency.
+The DFS file read path combines a configurable in-flight request limit with
+kvengine's non-blocking cache-read memory admission.
 Online `capture` and `file_refs` dumps share a separate per-Store semaphore
 sized to half of the Store's CPU quota, rounded down with a minimum concurrency
 of one, and a 512 MiB response limit. Capture also uses a 1 GiB weighted memory
@@ -1097,26 +1188,29 @@ Online snapshot control endpoints:
   Branch timestamps must exclude the zero and maximum sentinels.
 - `GET /kvengine/online-snapshot/capture/<region>` requires that Store prepare
   and returns V3 full-CF memtable data without entering the legacy snapshot
-  cache path.
+  cache path. Capture validates the local Region version; the native-BR caller
+  checks each source Region version again at that Region's final file-reference
+  observation.
 - `GET /kvengine/online-snapshot/file-refs/<region>` returns typed references
   from one stable `SnapAccess` without entering the snapshot dump path.
-- `PUT`/`DELETE /restore-shard/fence/<keyspace>` install or remove an
-  owner/TTL-scoped fence. Installation first blocks new requests and waits for
-  existing `RestoreShard` activity to drain. A `renew=true` request succeeds
-  only when the same owner's unexpired fence still exists; a Store restart or
-  lease gap is therefore reported to the branch attempt instead of silently
-  creating a new fence. Caller-controlled waits are capped at ten minutes and
-  TTLs at one day; fence expiration uses checked timer arithmetic.
+- Online `POST /restore-shard` requests carry `expected_conf_ver`; the status
+  server preserves it when routing to the Region leader, while legacy restore
+  requests omit it and retain their existing version-only behavior.
 
-Successful prepare and fence control requests use the HTTP status as their
-complete acknowledgement and return an empty body. Capture responses likewise
-do not echo request identity in headers; consumers validate the structured
-payload and the V3 memtable format instead.
+Successful prepare requests use the HTTP status as their complete
+acknowledgement and return an empty body. Capture responses likewise do not echo
+request identity in headers; consumers validate the structured payload and the
+V3 memtable format instead.
 
 Why.
 - DFS file reads can be large and block the runtime.
-- Limiting concurrency avoids memory spikes and IO starvation.
+- Request count bounds per-request overhead; byte admission bounds full source
+  buffers using spare process headroom without consuming required-load quota.
+- Larger cache reservations preserve the complete future required-load quota in
+  the process headroom check; rejected reads return HTTP 503 for fallback.
 - DFS reads are executed via spawn_blocking to avoid reactor stalls.
+- Request and byte guards are acquired before allocating the source buffer and
+  stay with the response body until completion, cancellation, or drop.
 
 ### Store info cache
 Store stats are cached with a TTL.
@@ -1177,7 +1271,31 @@ Design note.
 Observability is built into each layer.
 cloud_server emits metrics and logs for critical paths.
 
+### Cloud volume capacity observation
+
+The default-on, restart-only observer maps DATA/Raft paths to devices, queries the
+selected cloud provider, and publishes capacity and specification-change facts.
+It has no limiter dependency; instance budgets and cross-volume coordination
+remain outside its scope. See [the observer](src/io_capacity.rs) and
+[provider contracts](../cloud/src/io_capacity.rs).
+Cloud workers reuse this observer for their local `data_dir`, without Raft paths.
+
+- Match volumes through unique stable serials/IDs. Missing or ambiguous mappings
+  prevent snapshot replacement; kernel device names are not authoritative.
+- Normalize kernel-declared partitions to their parent disk before reading serials
+  and merging roles. Keep the original filesystem `st_dev`; do not traverse stacked devices.
+- Modification-query failure preserves newly fetched capacity, clears old
+  transition facts, and publishes modification state as `unknown`. The round
+  stays partial; the last-success timestamp advances only for a complete round.
+- Keep provider semantics: AWS reports original/target capacity; Aliyun reports
+  processing state only. Unknown dimensions stay absent and burst stays separate
+  from sustained capacity.
+- Query stages have bounded timeouts. The observer owns outcome metrics and
+  refresh/backoff scheduling; detailed errors stay in logs.
+
 Key metric groups.
+- Shared `tikv_server_is_busy_total{type}` counts busy responses constructed for clients
+  when service and lower storage layers construct them.
 - gRPC request latency and failure counts.
 - Raft message batching and flush counters.
 - Async write and snapshot counters.
@@ -1282,7 +1400,9 @@ If status endpoints fail.
 For backup.
 - Confirm cluster id match in backup config.
 - Ensure concurrency manager backup ts is advanced.
-- Check if lightweight backup is enabled when requested.
+- Temporary backup orchestration is client-side. It changes the normal DFS
+  worker through `/config`, polls health, invokes the ordinary cloud-worker
+  instant backup, and restores the initial disabled state.
 
 For restore.
 - Validate ChangeSet input and shard range coverage.

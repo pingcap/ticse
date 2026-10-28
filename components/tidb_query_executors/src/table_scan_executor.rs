@@ -17,7 +17,8 @@ use tidb_query_datatype::{
     EvalType, FieldTypeAccessor,
     codec::{
         batch::{LazyBatchColumn, LazyBatchColumnVec},
-        row, table,
+        row,
+        table::{self, EXTRA_COMMIT_TS_COL_ID},
     },
     expr::{EvalConfig, EvalContext},
 };
@@ -25,7 +26,10 @@ use tikv_util::error;
 use tipb::{FieldType, TableScan};
 
 use super::util::scan_executor::*;
-use crate::{interface::*, util::columnar_scanner::build_columnar_scanner};
+use crate::{
+    interface::*,
+    util::columnar_scanner::{build_columnar_scanner, table_scan_uses_cse_columnar_features},
+};
 
 pub struct BatchTableScanExecutor<S: Storage, F>(ScanExecutor<S, TableScanExecutorImpl, F>);
 
@@ -37,11 +41,33 @@ impl BatchTableScanExecutor<Box<dyn Storage<Statistics = ()>>, ()> {
     /// Checks whether this executor can be used.
     #[inline]
     pub fn check_supported(descriptor: &TableScan) -> Result<()> {
-        check_columns_info_supported(descriptor.get_columns())
+        check_columns_info_supported(descriptor.get_columns())?;
+        check_commit_ts_with_columnar_features(descriptor)?;
+        Ok(())
     }
 }
 
+fn check_commit_ts_with_columnar_features(table_scan: &TableScan) -> Result<bool> {
+    let load_commit_ts = table_scan
+        .get_columns()
+        .iter()
+        .any(|column| column.get_column_id() == EXTRA_COMMIT_TS_COL_ID);
+    if load_commit_ts && table_scan_uses_cse_columnar_features(table_scan) {
+        return Err(other_err!(
+            "TableScan cannot output _tidb_commit_ts with CSE columnar-only features"
+        ));
+    }
+    Ok(load_commit_ts)
+}
+
 impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
+    /// Keeps each visible row with probability `keep_rate`, after MVCC
+    /// visibility is resolved and before column vectors are filled. The
+    /// scanner still counts every visible row.
+    pub fn sample_rows(&mut self, keep_rate: f64) {
+        self.0.sample_rows(keep_rate)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         storage: S,
@@ -49,12 +75,16 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         mut table_scan: TableScan,
         key_ranges: Vec<KeyRange>,
         snap: Option<SnapAccess>,
+        scan_limiter: Option<Arc<dyn ScanLimiter>>,
         allow_columnar_scanner: bool,
         reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
+        let load_commit_ts = check_commit_ts_with_columnar_features(&table_scan)?;
         // Byte-budget paging relies on row-store scanned range and byte
         // accounting. CSE columnar scans use different batch boundaries.
-        let columnar_scanner = if allow_columnar_scanner {
+        // The row-store scanner is also required when the virtual commit-ts
+        // column is projected because columnar files don't expose it here.
+        let columnar_scanner = if allow_columnar_scanner && !load_commit_ts {
             build_columnar_scanner(
                 snap.as_ref(),
                 &key_ranges,
@@ -124,6 +154,8 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
                 is_backward,
                 is_key_only,
                 accept_prefix_next_point: no_common_handle,
+                load_commit_ts,
+                scan_limiter,
                 reschedule,
             },
             columnar_scanner,
@@ -331,6 +363,7 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
             .column_id_index
             .get(&table::EXTRA_PHYSICAL_TABLE_ID_COL_ID)
             .copied();
+        let commit_ts_column_idx = self.column_id_index.get(&EXTRA_COMMIT_TS_COL_ID).copied();
         let mut last_index = 0usize;
         for handle_index in &self.handle_indices {
             // `handle_indices` is expected to be sorted.
@@ -338,7 +371,7 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
 
             // Fill last `handle_index - 1` columns.
             for i in last_index..*handle_index {
-                if Some(i) == physical_table_id_column_idx {
+                if Some(i) == physical_table_id_column_idx || Some(i) == commit_ts_column_idx {
                     columns.push(LazyBatchColumn::decoded_with_capacity_and_tp(
                         scan_rows,
                         EvalType::Int,
@@ -363,7 +396,7 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
         // on 0..columns_len. For the example above, this loop will push:
         // [non-pk, non-pk]
         for i in last_index..columns_len {
-            if Some(i) == physical_table_id_column_idx {
+            if Some(i) == physical_table_id_column_idx || Some(i) == commit_ts_column_idx {
                 columns.push(LazyBatchColumn::decoded_with_capacity_and_tp(
                     scan_rows,
                     EvalType::Int,
@@ -382,6 +415,7 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
         key: &[u8],
         value: &[u8],
         columns: &mut LazyBatchColumnVec,
+        commit_ts: Option<u64>,
     ) -> Result<()> {
         use tidb_query_datatype::codec::datum;
 
@@ -438,6 +472,14 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
         if let Some(idx) = some_physical_table_id_column_index {
             let table_id = table::decode_table_id(key)?;
             columns[*idx].mut_decoded().push_int(Some(table_id));
+            self.is_column_filled[*idx] = true;
+        }
+
+        if let Some(idx) = self.column_id_index.get(&EXTRA_COMMIT_TS_COL_ID) {
+            let commit_ts = commit_ts.ok_or_else(|| {
+                other_err!("Query asks for _tidb_commit_ts, but the data is missing")
+            })?;
+            columns[*idx].mut_decoded().push_int(Some(commit_ts as i64));
             self.is_column_filled[*idx] = true;
         }
 
@@ -766,6 +808,7 @@ mod tests {
             table_scan,
             ranges,
             None,
+            None,
             true,
             ScanRescheduleOptions::default(),
         )
@@ -840,6 +883,49 @@ mod tests {
     }
 
     #[test]
+    fn test_analyze_row_sampling() {
+        let helper = TableScanTestHelper::new();
+        for selected in [false, true] {
+            let mut executor = BatchTableScanExecutor::<_, ApiV1>::new(
+                helper.store(),
+                Arc::new(EvalConfig::default()),
+                new_table_scan(helper.columns_info.clone()),
+                helper.mixed_ranges_for_whole_table(),
+                None,
+                None,
+                true,
+                ScanRescheduleOptions::default(),
+            )
+            .unwrap();
+            executor.sample_rows(u8::from(selected) as f64);
+            let mut count = 0;
+            loop {
+                let result = block_on(executor.next_batch(2));
+                let mut stats = ExecuteStats::new(0);
+                executor.collect_exec_stats(&mut stats);
+                let visible_rows: usize = stats.scanned_rows_per_range.iter().sum();
+                // Even a batch with no selected rows must make bounded progress.
+                assert!(visible_rows <= 2);
+                if selected {
+                    helper.expect_table_values(
+                        &[0, 1, 2],
+                        count,
+                        visible_rows,
+                        result.physical_columns,
+                    );
+                } else {
+                    assert!(result.logical_rows.is_empty());
+                }
+                count += visible_rows;
+                if result.is_drained.unwrap().stop() {
+                    break;
+                }
+            }
+            assert_eq!(count, helper.data.len());
+        }
+    }
+
+    #[test]
     fn test_execution_summary() {
         let helper = TableScanTestHelper::new();
         let table_scan = new_table_scan(helper.columns_info.clone());
@@ -848,6 +934,7 @@ mod tests {
             Arc::new(EvalConfig::default()),
             table_scan,
             vec![helper.whole_table_range()],
+            None,
             None,
             true,
             ScanRescheduleOptions::default(),
@@ -992,6 +1079,7 @@ mod tests {
                     key_range_point[corrupted_row_index].clone(),
                 ],
                 None,
+                None,
                 true,
                 ScanRescheduleOptions::default(),
             )
@@ -1099,6 +1187,7 @@ mod tests {
                     key_range_point[2].clone(),
                 ],
                 None,
+                None,
                 true,
                 ScanRescheduleOptions::default(),
             )
@@ -1147,6 +1236,7 @@ mod tests {
                     key_range_point[2].clone(),
                 ],
                 None,
+                None,
                 true,
                 ScanRescheduleOptions::default(),
             )
@@ -1189,6 +1279,7 @@ mod tests {
                     key_range_point[2].clone(),
                 ],
                 None,
+                None,
                 true,
                 ScanRescheduleOptions::default(),
             )
@@ -1228,6 +1319,7 @@ mod tests {
                 table_scan,
                 vec![key_range_point[1].clone(), key_range_point[2].clone()],
                 None,
+                None,
                 true,
                 ScanRescheduleOptions::default(),
             )
@@ -1248,6 +1340,7 @@ mod tests {
                 Arc::new(EvalConfig::default()),
                 table_scan,
                 vec![key_range_point[2].clone(), key_range_point[0].clone()],
+                None,
                 None,
                 true,
                 ScanRescheduleOptions::default(),
@@ -1282,6 +1375,7 @@ mod tests {
                 Arc::new(EvalConfig::default()),
                 table_scan,
                 vec![key_range_point[1].clone()],
+                None,
                 None,
                 true,
                 ScanRescheduleOptions::default(),
@@ -1332,6 +1426,7 @@ mod tests {
             Arc::new(EvalConfig::default()),
             table_scan,
             vec![key_range],
+            None,
             None,
             true,
             ScanRescheduleOptions::default(),
@@ -1441,6 +1536,7 @@ mod tests {
             Arc::new(EvalConfig::default()),
             table_scan,
             vec![key_range],
+            None,
             None,
             true,
             ScanRescheduleOptions::default(),
@@ -1622,6 +1718,7 @@ mod tests {
             Arc::new(EvalConfig::default()),
             table_scan,
             vec![key_range],
+            None,
             None,
             true,
             ScanRescheduleOptions::default(),

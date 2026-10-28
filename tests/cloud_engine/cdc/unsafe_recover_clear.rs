@@ -132,13 +132,13 @@ impl UnsafeRecoverFixture {
         let mut client = cluster.new_client();
         let (keyspace_id, table_id) =
             create_keyspace_with_one_table(&backup_rt, &cluster, &mut client, test_name);
-        split_table_rows(&cluster, &mut client, keyspace_id, table_id, &[50, 100]);
+        split_table_rows(&cluster, &mut client, keyspace_id, table_id, &[10, 20]);
         Self::write_keyspace_rows_with_runtime(
             &backup_rt,
             &cluster,
             keyspace_id,
             table_id,
-            0..150,
+            0..30,
             "value",
         );
 
@@ -172,8 +172,8 @@ impl UnsafeRecoverFixture {
             enabled: true,
             grpc_addr: format!("127.0.0.1:{}", alloc_port()),
             advertise_addr: String::new(),
-            sync_interval: ReadableDuration::secs(1),
-            report_region_interval: ReadableDuration::secs(1),
+            sync_interval: ReadableDuration::millis(100),
+            report_region_interval: ReadableDuration::millis(100),
             include_only_store_addr_keywords: group1_store_addrs,
             ..Default::default()
         };
@@ -241,10 +241,6 @@ impl UnsafeRecoverFixture {
         }
     }
 
-    fn primary_region_ids(&self) -> Vec<u64> {
-        self.primary.region_ids()
-    }
-
     fn scan_keyspace_regions(&self, keyspace_id: u32) -> Vec<RawRegion> {
         let mut client = self.cluster.new_client();
         scan_keyspace_regions_upstream(&mut client, keyspace_id)
@@ -285,7 +281,7 @@ impl UnsafeRecoverFixture {
             table_id,
             split_points,
         );
-        self.write_keyspace_rows(keyspace_id, table_id, 0..150, value_prefix);
+        self.write_keyspace_rows(keyspace_id, table_id, 0..30, value_prefix);
 
         let mut regions = scan_keyspace_regions_upstream(&mut client, keyspace_id);
         assert_regions_on_store_group(&regions, &self.group0_store_ids);
@@ -480,12 +476,38 @@ impl Drop for UnsafeRecoverFixture {
 }
 
 #[test]
-fn test_replication_worker_unsafe_recover_clear_region_and_dry_run() {
+fn test_replication_worker_unsafe_recover_clear() {
     init_log_for_test();
 
-    // Build a replicated fixture and choose one target region to clear.
-    let fixture = UnsafeRecoverFixture::new("test_unsafe_recover_clear_region_");
-    let region_ids = fixture.primary_region_ids();
+    // All scenarios need the same six-node topology, backup, and replication
+    // worker. Keep destructive scenarios isolated with dedicated keyspaces
+    // instead of rebuilding that expensive fixture for every assertion group.
+    let mut fixture = UnsafeRecoverFixture::new("test_unsafe_recover_clear_");
+    check_region_and_dry_run(&fixture, &fixture.primary);
+
+    // Active CDC cleanup needs an independently registered keyspace because a
+    // preceding unsafe clear invalidates the original keyspace registration.
+    // One region is sufficient to cover the stream-cleanup invariant.
+    let active_cdc = fixture.create_replicated_keyspace(
+        "test-unsafe-recover-clear-active-cdc",
+        &[],
+        "active-cdc",
+    );
+    check_active_cdc_request_cleanup(&fixture, &active_cdc);
+
+    let atomic_target = fixture.create_replicated_keyspace(
+        "test-unsafe-recover-clear-atomic-target",
+        &[10],
+        "atomic-target",
+    );
+    let reload =
+        fixture.create_replicated_keyspace("test-unsafe-recover-clear-reload", &[], "reload");
+    check_keyspace_atomicity_and_dependency_closure(&fixture, &atomic_target, &reload);
+    check_keyspace_reload_after_moving_back(&fixture, &reload);
+}
+
+fn check_region_and_dry_run(fixture: &UnsafeRecoverFixture, target: &ManagedKeyspace) {
+    let region_ids = target.region_ids();
     let target_region_id = region_ids[1];
     let other_region_ids = region_ids
         .iter()
@@ -535,13 +557,8 @@ fn test_replication_worker_unsafe_recover_clear_region_and_dry_run() {
     fixture.wait_local_shards_present(&other_region_ids);
 }
 
-#[test]
-fn test_replication_worker_unsafe_recover_clear_active_cdc_request_cleanup() {
-    init_log_for_test();
-
-    // Build a replicated fixture and pick a region to subscribe to.
-    let fixture = UnsafeRecoverFixture::new("test_unsafe_recover_clear_active_cdc_");
-    let target_region = fixture.primary.regions[1].clone();
+fn check_active_cdc_request_cleanup(fixture: &UnsafeRecoverFixture, target: &ManagedKeyspace) {
+    let target_region = target.regions[0].clone();
     let request_id = 1;
 
     // Open a CDC stream and register an active feed for the target region.
@@ -564,20 +581,13 @@ fn test_replication_worker_unsafe_recover_clear_active_cdc_request_cleanup() {
     wait_for_cdc_region_not_found(&mut rx, target_region.id, request_id);
 }
 
-#[test]
-fn test_replication_worker_unsafe_recover_clear_keyspace_atomicity() {
-    init_log_for_test();
-
-    // Build the primary fixture and another replicated keyspace that should remain
-    // untouched.
-    let mut fixture = UnsafeRecoverFixture::new("test_unsafe_recover_clear_keyspace_");
-    let untouched = fixture.create_replicated_keyspace(
-        "test-unsafe-recover-clear-untouched",
-        &[50, 100],
-        "untouched",
-    );
-
-    let region_ids = fixture.primary_region_ids();
+fn check_keyspace_atomicity_and_dependency_closure(
+    fixture: &UnsafeRecoverFixture,
+    target: &ManagedKeyspace,
+    untouched: &ManagedKeyspace,
+) {
+    let region_ids = target.region_ids();
+    assert_eq!(region_ids.len(), 2, "atomic target should have two regions");
     let initially_blocked_region_id = *region_ids.last().unwrap();
     let initially_clearable_region_ids = region_ids[..region_ids.len() - 1].to_vec();
 
@@ -587,10 +597,8 @@ fn test_replication_worker_unsafe_recover_clear_keyspace_atomicity() {
     fixture.wait_local_shards_present(&untouched.region_ids());
 
     // Verify keyspace clear is rejected until every region becomes clearable.
-    let (reject_status, reject_body) = fixture.post_clear_via_scheduler(
-        &format!("keyspace_id={}", fixture.primary.keyspace_id),
-        false,
-    );
+    let (reject_status, reject_body) =
+        fixture.post_clear_via_scheduler(&format!("keyspace_id={}", target.keyspace_id), false);
     assert_eq!(reject_status, StatusCode::BAD_REQUEST);
     assert!(!reject_body["success"].as_bool().unwrap());
     assert!(
@@ -603,13 +611,29 @@ fn test_replication_worker_unsafe_recover_clear_keyspace_atomicity() {
     fixture.wait_local_shards_present(&region_ids);
     fixture.wait_local_shards_present(&untouched.region_ids());
 
-    // Move the remaining blocked region out and clear the whole keyspace
-    // atomically.
+    // Move the remaining blocked region out. Before clearing the keyspace,
+    // verify that a single-region request cannot omit its dependent shard.
     fixture.move_region_ids_to_group0(&[initially_blocked_region_id]);
-    let (status, body) = fixture.post_clear_via_scheduler(
-        &format!("keyspace_id={}", fixture.primary.keyspace_id),
-        false,
+    let parent_region_id = region_ids[0];
+    let child_region_id = region_ids[1];
+    fixture.inject_dependency(parent_region_id, child_region_id);
+    let (dependency_status, dependency_body) =
+        fixture.post_clear_via_scheduler(&format!("region_id={parent_region_id}"), false);
+    assert_eq!(dependency_status, StatusCode::BAD_REQUEST);
+    assert!(!dependency_body["success"].as_bool().unwrap());
+    assert!(
+        dependency_body["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("dependent regions outside request")),
+        "unexpected body: {:?}",
+        dependency_body,
     );
+    fixture.wait_local_shards_present(&region_ids);
+
+    // The full-keyspace request includes the dependency closure and clears
+    // both regions atomically.
+    let (status, body) =
+        fixture.post_clear_via_scheduler(&format!("keyspace_id={}", target.keyspace_id), false);
     assert_eq!(status, StatusCode::OK);
     assert!(body["success"].as_bool().unwrap());
     assert_eq!(body["region_ids"], serde_json::json!(region_ids));
@@ -620,90 +644,26 @@ fn test_replication_worker_unsafe_recover_clear_keyspace_atomicity() {
     assert_shard_stats_eventually_match(&fixture.cluster, &fixture.rep_kv, &untouched.regions);
 }
 
-#[test]
-fn test_replication_worker_unsafe_recover_clear_dependency_closure() {
-    init_log_for_test();
-
-    // Build a dependent keyspace and make its shards locally available first.
-    let mut fixture = UnsafeRecoverFixture::new("test_unsafe_recover_clear_dependency_");
-    let dependent_keyspace = fixture.create_replicated_keyspace(
-        "test-unsafe-recover-clear-dependent",
-        &[50],
-        "dependency",
-    );
-    let dependent_region_ids = dependent_keyspace.region_ids();
-    assert_eq!(
-        dependent_region_ids.len(),
-        2,
-        "expected one split keyspace to create exactly two regions"
-    );
-    fixture.wait_local_shards_present(&dependent_region_ids);
-    fixture.move_region_ids_to_group0(&dependent_region_ids);
-    let parent_region_id = dependent_region_ids[0];
-    let child_region_id = dependent_region_ids[1];
-    fixture.inject_dependency(parent_region_id, child_region_id);
-
-    // Verify a single-region clear is rejected when dependent regions are omitted.
-    let (reject_status, reject_body) =
-        fixture.post_clear_via_scheduler(&format!("region_id={parent_region_id}"), false);
-    assert_eq!(reject_status, StatusCode::BAD_REQUEST);
-    assert!(!reject_body["success"].as_bool().unwrap());
-    assert!(
-        reject_body["reason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("dependent regions outside request")),
-        "unexpected body: {:?}",
-        reject_body,
-    );
-    fixture.wait_local_shards_present(&dependent_region_ids);
-
-    // Clear the whole keyspace so the dependency closure is included.
-    let (status, body) = fixture.post_clear_via_scheduler(
-        &format!("keyspace_id={}", dependent_keyspace.keyspace_id),
-        false,
-    );
-    assert_eq!(status, StatusCode::OK);
-    assert!(body["success"].as_bool().unwrap());
-    assert_eq!(body["region_ids"], serde_json::json!(dependent_region_ids));
-    assert!(
-        dependent_region_ids.contains(&child_region_id),
-        "child region {} must be part of the keyspace clear set {:?}",
-        child_region_id,
-        dependent_region_ids,
-    );
-
-    // Confirm every dependent shard is removed from downstream state.
-    fixture.wait_local_shards_absent(&dependent_region_ids);
-}
-
-#[test]
-fn test_replication_worker_unsafe_recover_clear_keyspace_reload_after_moving_back() {
-    init_log_for_test();
-
-    // Build a replicated fixture and move the keyspace out of the included stores.
-    let fixture = UnsafeRecoverFixture::new("test_unsafe_recover_clear_reload_");
-    let region_ids = fixture.primary_region_ids();
+fn check_keyspace_reload_after_moving_back(
+    fixture: &UnsafeRecoverFixture,
+    target: &ManagedKeyspace,
+) {
+    let region_ids = target.region_ids();
 
     fixture.move_region_ids_to_group0(&region_ids);
 
     // Write new upstream data so downstream shard stats become stale.
     fixture.write_keyspace_rows(
-        fixture.primary.keyspace_id,
-        fixture.primary.table_id,
-        150..220,
+        target.keyspace_id,
+        target.table_id,
+        30..45,
         "value-after-move-out",
     );
-    assert_shard_stats_eventually_differ(
-        &fixture.cluster,
-        &fixture.rep_kv,
-        &fixture.primary.regions,
-    );
+    assert_shard_stats_eventually_differ(&fixture.cluster, &fixture.rep_kv, &target.regions);
 
     // Clear the moved-out keyspace from downstream state.
-    let (status, body) = fixture.post_clear_via_scheduler(
-        &format!("keyspace_id={}", fixture.primary.keyspace_id),
-        false,
-    );
+    let (status, body) =
+        fixture.post_clear_via_scheduler(&format!("keyspace_id={}", target.keyspace_id), false);
     assert_eq!(status, StatusCode::OK);
     assert!(body["success"].as_bool().unwrap());
 
@@ -711,7 +671,7 @@ fn test_replication_worker_unsafe_recover_clear_keyspace_reload_after_moving_bac
 
     // Move the keyspace back and verify the worker reloads fresh shard state.
     fixture.move_region_ids_to_group1(&region_ids);
-    let refreshed_regions = fixture.scan_keyspace_regions(fixture.primary.keyspace_id);
+    let refreshed_regions = fixture.scan_keyspace_regions(target.keyspace_id);
     assert_shard_stats_eventually_match(&fixture.cluster, &fixture.rep_kv, &refreshed_regions);
 }
 

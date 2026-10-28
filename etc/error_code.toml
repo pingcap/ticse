@@ -98,6 +98,26 @@ error = '''
 KV:Coprocessor:MaxPendingTasksExceeded
 '''
 
+["KV:Coprocessor:OverloadProtection"]
+error = '''
+KV:Coprocessor:OverloadProtection
+'''
+
+["KV:Coprocessor:RemoteNetwork"]
+error = '''
+KV:Coprocessor:RemoteNetwork
+'''
+
+["KV:Coprocessor:RemoteServiceUnavailable"]
+error = '''
+KV:Coprocessor:RemoteServiceUnavailable
+'''
+
+["KV:Coprocessor:MemoryQuotaExceeded"]
+error = '''
+KV:Coprocessor:MemoryQuotaExceeded
+'''
+
 ["KV:Coprocessor:InvalidDataType"]
 error = '''
 KV:Coprocessor:InvalidDataType
@@ -136,6 +156,11 @@ KV:Coprocessor:StorageError
 ["KV:Coprocessor:InvalidCharacterString"]
 error = '''
 KV:Coprocessor:InvalidCharacterString
+'''
+
+["KV:Coprocessor:InvalidMaxTsUpdate"]
+error = '''
+KV:Coprocessor:InvalidMaxTsUpdate
 '''
 
 ["KV:Encryption:Rocks"]
@@ -261,6 +286,31 @@ KV:Pd:StoreTombstone
 ["KV:Pd:GlobalConfigNotFound"]
 error = '''
 KV:Pd:GlobalConfigNotFound
+'''
+
+["KV:Pd:DataCompacted"]
+error = '''
+KV:Pd:DataCompacted
+'''
+
+["KV:Pd:StaleServiceGcSafePoint"]
+error = '''
+KV:Pd:StaleServiceGcSafePoint
+'''
+
+["KV:Pd:ChannelDrop"]
+error = '''
+KV:Pd:ChannelDrop
+'''
+
+["KV:Pd:TsoServerNotFound"]
+error = '''
+KV:Pd:TsoServerNotFound
+'''
+
+["KV:Pd:SplitRegionsNotFinished"]
+error = '''
+KV:Pd:SplitRegionsNotFinished
 '''
 
 ["KV:Pd:Unknown"]
@@ -443,6 +493,11 @@ error = '''
 KV:Raftstore:FlashbackNotPrepared
 '''
 
+["KV:Raftstore:MismatchPeerId"]
+error = '''
+KV:Raftstore:MismatchPeerId
+'''
+
 ["KV:Raftstore:SnapAbort"]
 error = '''
 KV:Raftstore:SnapAbort
@@ -553,6 +608,11 @@ error = '''
 KV:SstImporter:InvalidKeyMode
 '''
 
+["KV:SstImporter:ResourceNotEnough"]
+error = '''
+KV:SstImporter:ResourceNotEnough
+'''
+
 ["KV:Storage:Timeout"]
 error = '''
 KV:Storage:Timeout
@@ -658,6 +718,16 @@ error = '''
 KV:Storage:InvalidKeyMode
 '''
 
+["KV:Storage:InvalidMaxTsUpdate"]
+error = '''
+KV:Storage:InvalidMaxTsUpdate
+'''
+
+["KV:Storage:TxnProtocolIncompatible"]
+error = '''
+KV:Storage:TxnProtocolIncompatible
+'''
+
 ["KV:Storage:Committed"]
 error = '''
 KV:Storage:Committed
@@ -691,6 +761,16 @@ KV:Storage:WriteConflict
 ["KV:Storage:Deadlock"]
 error = '''
 KV:Storage:Deadlock
+'''
+
+["KV:Storage:LockUpgradeConflict"]
+error = '''
+KV:Storage:LockUpgradeConflict
+'''
+
+["KV:Storage:SharedLockLost"]
+error = '''
+KV:Storage:SharedLockLost
 '''
 
 ["KV:Storage:AlreadyExist"]
@@ -731,6 +811,11 @@ KV:Storage:AssertionFailed
 ["KV:Storage:LockIfExistsFailed"]
 error = '''
 KV:Storage:LockIfExistsFailed
+'''
+
+["KV:Storage:Undetermined"]
+error = '''
+KV:Storage:Undetermined
 '''
 
 ["KV:Storage:PrimaryMismatch"]

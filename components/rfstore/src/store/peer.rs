@@ -650,7 +650,6 @@ pub(crate) struct Peer {
     /// entry cannot be decrypted.
     pub(crate) encryption_paused_index: Option<u64>,
     pub(crate) encryption_buf: Vec<u8>,
-    pub(crate) last_active_time: tikv_util::time::Instant,
     // TODO: finished the implementation of read_progress
     pub read_progress: Arc<RegionReadProgress>,
     pub txn_extra_op: Arc<AtomicCell<TxnExtraOp>>,
@@ -780,7 +779,6 @@ impl Peer {
             encryption_state,
             encryption_paused_index: None,
             encryption_buf: vec![],
-            last_active_time: tikv_util::time::Instant::now_coarse(),
             read_progress: Arc::new(RegionReadProgress::new(
                 region,
                 applied_index,
@@ -1358,11 +1356,7 @@ impl Peer {
     #[inline]
     pub fn send_raft_messages(&mut self, ctx: &mut RaftContext, msgs: Vec<RaftMessage>) {
         let start = tikv_util::time::Instant::now_coarse();
-        let trans = if ctx.worker_type == WorkerType::Idle {
-            &mut ctx.global.trans_idle
-        } else {
-            &mut ctx.global.trans
-        };
+        let trans = &mut ctx.global.trans;
         for msg in msgs {
             let msg_type = msg.get_message().get_msg_type();
             if msg_type == MessageType::MsgSnapshot {
@@ -2425,14 +2419,6 @@ impl Peer {
         if !ready.snapshot().is_empty() {
             self.mut_store().on_apply_snapshot_msgs = std::mem::take(&mut persist_messages);
         }
-        if ctx.worker_type == WorkerType::Idle {
-            // avoid persist ready message to wake up idle peer.
-            self.send_raft_messages(ctx, persist_messages);
-            let ready_number = ready.number();
-            self.raft_group.advance_append_async(ready);
-            self.on_persist_ready(ctx, ready_number);
-            return;
-        }
         ctx.persist_readies.push(PersistReady {
             region_id: self.region_id,
             ready_number: ready.number(),
@@ -2467,7 +2453,7 @@ impl Peer {
             .get_store()
             .restored_snapshot
             .as_ref()
-            .map(|(_, number)| *number == ready_number)
+            .map(|snapshot| snapshot.1 == ready_number)
             .unwrap_or_default();
         if is_snapshot_ready {
             let change_set = self.mut_store().restored_snapshot.take().unwrap().0;
@@ -2792,14 +2778,13 @@ impl PreprocessRef<'_> {
                 "region" => tag,
                 "seq" => cs.get_sequence(),
             );
-        } else if cs.has_ingest_files()
-            && kvengine::is_legacy_ingest(cs.get_ingest_files()).is_none()
-        {
-            // Legacy BR instead uses the conservative all-CF topmost-level
-            // placement in `ShardMeta::get_ingest_level_legacy`; see
-            // `Ingest::convert_sst`.
+        } else if cs.has_ingest_files() {
+            let ingest_files = cs.get_ingest_files();
+            // Level selection happens before proposal, so a compaction can
+            // create a same-level WRITE_CF overlap while an ingest SST is
+            // being built. Revalidate both load-data and legacy ingest here.
             if let Some((existed_file_id, ingest_file_id)) =
-                shard_meta.check_overlap_for_load_data(cs.get_ingest_files())
+                shard_meta.check_overlap_for_ingest(ingest_files)
             {
                 warn!(
                     "shard meta is overlapped ingest files";
@@ -2817,24 +2802,26 @@ impl PreprocessRef<'_> {
                 };
             }
 
-            let encode_key = |key: &[u8]| {
-                let outer_key = shard_meta.range.to_outer_key(InnerKey::from_inner_buf(key));
-                Key::from_raw(&outer_key).into_encoded()
-            };
-            let region = self.get_preprocessed_region();
-            if let Err(err) = check_ingest_files_bounds(cs.get_ingest_files(), region, encode_key) {
-                warn!(
-                    "check ingest files bounds failed";
-                    "region" => tag,
-                    "keyspace_id" => shard_meta.range.keyspace_id,
-                    "region_start_key" => ?region.get_start_key(),
-                    "region_end_key" => ?region.get_end_key(),
-                    "err" => ?err,
-                );
-                return PreprocessResult::Rejected {
-                    reason: RejectedReason::PreprocessError,
-                    report_err: Some(err),
+            if kvengine::is_legacy_ingest(ingest_files).is_none() {
+                let encode_key = |key: &[u8]| {
+                    let outer_key = shard_meta.range.to_outer_key(InnerKey::from_inner_buf(key));
+                    Key::from_raw(&outer_key).into_encoded()
                 };
+                let region = self.get_preprocessed_region();
+                if let Err(err) = check_ingest_files_bounds(ingest_files, region, encode_key) {
+                    warn!(
+                        "check ingest files bounds failed";
+                        "region" => tag,
+                        "keyspace_id" => shard_meta.range.keyspace_id,
+                        "region_start_key" => ?region.get_start_key(),
+                        "region_end_key" => ?region.get_end_key(),
+                        "err" => ?err,
+                    );
+                    return PreprocessResult::Rejected {
+                        reason: RejectedReason::PreprocessError,
+                        report_err: Some(err),
+                    };
+                }
             }
         } else if cs.has_compaction() || cs.has_major_compaction() {
             // Check if compaction output overlaps with existing files
@@ -4829,6 +4816,7 @@ impl Peer {
                 Vec::with_capacity(4 + buf.len() + encryption_key.encryption_block_size());
             data.put_u32(encryption_key.encryption_header());
             encryption_key.encrypt(buf, self.region_id, propose_index as u32, &mut data);
+            release_oversized_crypt_buf(buf);
             if !encryption_key.is_noop() {
                 RAFT_ENTRY_CRYPT_DURATION
                     .encrypt

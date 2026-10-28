@@ -63,6 +63,7 @@ pub mod memory;
 pub mod merge_range;
 pub mod metrics;
 pub mod mpsc;
+pub mod quota_limiter;
 pub mod retry;
 pub mod rolling_retriever;
 pub mod store;
@@ -92,7 +93,7 @@ pub async fn cooperative_checkpoint() {
     task_reschedule::reschedule_if_time_slice_exhausted(&mut now).await;
 }
 
-/// Returns whether the current task can reach cooperative read safe points.
+/// Returns whether the current task can reach cooperative storage safe points.
 ///
 /// Callers use this helper to enable their checkpoint cadence and to select an
 /// async operation when its synchronous counterpart cannot reach the required

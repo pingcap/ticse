@@ -68,6 +68,7 @@ use crate::{
 
 const MAX_WAIT_LOCK_DURATION: Duration = Duration::from_millis(500);
 const SCAN_REGIONS_MAX_BATCH_SIZE: usize = 1024;
+const TEST_PESSIMISTIC_LOCK_TTL: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug)]
 pub struct PrewriteOptions {
@@ -278,6 +279,7 @@ pub type GenIndexFn = Box<dyn Fn(u64 /* start_ts */, &[Mutation]) -> Vec<(Bytes,
 pub struct MutateOptions {
     pub start_ts: Option<TimeStamp>,
     pub for_update_ts: Option<TimeStamp>,
+    pub lock_ttl: Duration,
     pub commit_action: CommitAction,
     pub write_method: TxnWriteMethod,
     pub gen_index: Option<GenIndexFn>,
@@ -289,6 +291,7 @@ impl Default for MutateOptions {
         Self {
             start_ts: None,
             for_update_ts: None,
+            lock_ttl: TEST_PESSIMISTIC_LOCK_TTL,
             commit_action: CommitAction::SyncCommit,
             write_method: TxnWriteMethod::Normal,
             gen_index: None,
@@ -445,7 +448,7 @@ impl ClusterClient {
         let start_ts = *options.start_ts.get_or_insert_with(|| self.get_ts());
         let mut txn = self.begin_transaction(options.start_ts);
         let primary_region_prewrite_finished = txn.primary_region_prewrite_finished.clone();
-        let lock_ttl = Duration::from_secs(20);
+        let lock_ttl = options.lock_ttl;
         let (hb_tx, hb_rx) = std::sync::mpsc::channel::<()>();
 
         let mut pessi_actions = vec![];
@@ -472,9 +475,9 @@ impl ClusterClient {
         ))?;
         let secondaries = txn.async_commit.then(|| txn_muts.secondaries());
         let mut prewrite_ext = PrewriteExt::default();
+        prewrite_ext.lock_ttl = lock_ttl;
         if let Some(ts) = options.for_update_ts {
             prewrite_ext.for_update_ts = ts;
-            prewrite_ext.lock_ttl = lock_ttl;
         }
 
         self.kv_prewrite_ext(
@@ -609,7 +612,7 @@ impl ClusterClient {
             }
         }
         assert!(!lock_keys.is_empty());
-        let lock_ttl = Duration::from_secs(20);
+        let lock_ttl = options.lock_ttl;
         let mut txn = self.begin_transaction(Some(start_ts));
         let (hb_tx, hb_rx) = std::sync::mpsc::channel::<()>();
         if let Some(update_ts) = for_update_ts {
@@ -630,8 +633,8 @@ impl ClusterClient {
         let no_verify = options.no_verify;
         let put_time = Instant::now();
         let mut prewrite_ext = PrewriteExt::default();
+        prewrite_ext.lock_ttl = lock_ttl;
         if let Some(update_ts) = for_update_ts {
-            prewrite_ext.lock_ttl = lock_ttl;
             prewrite_ext.for_update_ts = update_ts;
         }
         let commit_ts = self.prewrite_pessimistic_and_commit(
@@ -3109,8 +3112,7 @@ impl ClusterTxnClient {
         let limit = ref_cnt + 1; // +1 to check if there are more keys
         let kv_pairs = self
             .kv_scan(range, limit, Duration::from_secs(60))
-            .await
-            .unwrap()
+            .await?
             .collect::<Vec<_>>();
 
         let mut db_cnt = 0;
@@ -3362,6 +3364,7 @@ impl ClusterTxnClient {
             | tikv_client::Error::GrpcAPI(_)
             | tikv_client::Error::Channel(_) => true,
             tikv_client::Error::RegionError(_) => true,
+            tikv_client::Error::LeaderNotFound { .. } => true,
             tikv_client::Error::PessimisticLockError { inner, .. } => {
                 Self::is_kv_error_retryable(tag, inner, retry_undetermined_error)
             }

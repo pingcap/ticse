@@ -5,7 +5,7 @@
 use std::{cell::RefCell, mem, sync::Arc, time::Duration};
 
 use collections::HashMap;
-use kvproto::{kvrpcpb::KeyRange, metapb, pdpb::QueryKind};
+use kvproto::{kvrpcpb::KeyRange, pdpb::QueryKind};
 use lazy_static::lazy_static;
 use pd_client::BucketMeta;
 use prometheus::*;
@@ -38,7 +38,6 @@ thread_local! {
 /// Dropping the guard still records the attempted query.
 pub(crate) struct ReadQueryGuard<'a> {
     region_id: u64,
-    peer: metapb::Peer,
     key_ranges: Option<QueryRanges<'a>>,
     kind: QueryKind,
 }
@@ -49,29 +48,17 @@ enum QueryRanges<'a> {
 }
 
 impl<'a> ReadQueryGuard<'a> {
-    pub(crate) fn new(
-        region_id: u64,
-        peer: &metapb::Peer,
-        key_range: KeyRange,
-        kind: QueryKind,
-    ) -> Self {
+    pub(crate) fn new(region_id: u64, key_range: KeyRange, kind: QueryKind) -> Self {
         Self {
             region_id,
-            peer: peer.clone(),
             key_ranges: Some(QueryRanges::One(key_range)),
             kind,
         }
     }
 
-    pub(crate) fn new_batch(
-        region_id: u64,
-        peer: &metapb::Peer,
-        keys: &'a [Key],
-        kind: QueryKind,
-    ) -> Self {
+    pub(crate) fn new_batch(region_id: u64, keys: &'a [Key], kind: QueryKind) -> Self {
         Self {
             region_id,
-            peer: peer.clone(),
             key_ranges: Some(QueryRanges::Batch(keys)),
             kind,
         }
@@ -87,14 +74,14 @@ impl<'a> ReadQueryGuard<'a> {
         };
         match key_ranges {
             QueryRanges::One(key_range) => {
-                tls_collect_query_range(self.region_id, &self.peer, key_range, self.kind)
+                tls_collect_query_range(self.region_id, key_range, self.kind)
             }
             QueryRanges::Batch(keys) => {
                 let key_ranges = keys
                     .iter()
                     .map(|key| build_key_range(key.as_encoded(), key.as_encoded(), false))
                     .collect();
-                tls_collect_query_batch(self.region_id, &self.peer, key_ranges, self.kind)
+                tls_collect_query_batch(self.region_id, key_ranges, self.kind)
             }
         }
     }
@@ -194,7 +181,6 @@ pub fn tls_collect_read_flow(
 
 pub fn tls_collect_query(
     region_id: u64,
-    peer: &metapb::Peer,
     start_key: &[u8],
     end_key: &[u8],
     reverse_scan: bool,
@@ -202,35 +188,34 @@ pub fn tls_collect_query(
 ) {
     tls_collect_query_range(
         region_id,
-        peer,
         build_key_range(start_key, end_key, reverse_scan),
         kind,
     );
 }
 
-fn tls_collect_query_range(
-    region_id: u64,
-    peer: &metapb::Peer,
-    key_range: KeyRange,
-    kind: QueryKind,
-) {
+fn tls_collect_query_range(region_id: u64, key_range: KeyRange, kind: QueryKind) {
     TLS_STORAGE_METRICS.with(|m| {
         m.borrow_mut()
             .local_read_stats
-            .add_query_num(region_id, peer, key_range, kind);
+            .add_query_num(region_id, key_range, kind);
     });
 }
 
-pub fn tls_collect_query_batch(
-    region_id: u64,
-    peer: &metapb::Peer,
-    key_ranges: Vec<KeyRange>,
-    kind: QueryKind,
-) {
+pub fn tls_collect_query_batch(region_id: u64, key_ranges: Vec<KeyRange>, kind: QueryKind) {
     TLS_STORAGE_METRICS.with(|m| {
         let mut m = m.borrow_mut();
         m.local_read_stats
-            .add_query_num_batch(region_id, peer, key_ranges, kind);
+            .add_query_num_batch(region_id, key_ranges, kind);
+    });
+}
+
+/// Adds query counts to the current TLS reporting window without sampling
+/// ranges.
+pub fn tls_collect_query_count(region_id: u64, kind: QueryKind, query_num: u64) {
+    TLS_STORAGE_METRICS.with(|m| {
+        m.borrow_mut()
+            .local_read_stats
+            .add_query_count(region_id, kind, query_num);
     });
 }
 
@@ -252,11 +237,8 @@ mod tests {
     fn test_take_sync_read_stats_preserves_complete_observation() {
         reset_tls_storage_metrics();
 
-        let mut peer = metapb::Peer::default();
-        peer.set_id(42);
-        peer.set_store_id(7);
         for _ in 0..4 {
-            tls_collect_query(1, &peer, b"a", b"z", false, QueryKind::Get);
+            tls_collect_query(1, b"a", b"z", false, QueryKind::Get);
         }
         let mut statistics = Statistics::default();
         statistics.write.flow_stats.read_keys = 3;
@@ -272,7 +254,6 @@ mod tests {
 
         assert_eq!(region_info.query_stats.get_read_query_num(), 4);
         assert!(region_info.get_read_qps() <= 2);
-        assert_eq!(region_info.peer, peer);
         assert!(!region_info.key_ranges.is_empty());
         assert!(
             region_info
@@ -291,11 +272,9 @@ mod tests {
     fn test_read_query_guard_records_once_on_record_or_drop() {
         reset_tls_storage_metrics();
 
-        let peer = metapb::Peer::default();
-        ReadQueryGuard::new(1, &peer, build_key_range(b"a", b"b", false), QueryKind::Get).record();
+        ReadQueryGuard::new(1, build_key_range(b"a", b"b", false), QueryKind::Get).record();
         drop(ReadQueryGuard::new(
             1,
-            &peer,
             build_key_range(b"b", b"c", false),
             QueryKind::Get,
         ));
@@ -303,11 +282,10 @@ mod tests {
             Key::from_encoded(b"c".to_vec()),
             Key::from_encoded(b"d".to_vec()),
         ];
-        ReadQueryGuard::new_batch(1, &peer, &batch_keys, QueryKind::Get).record();
+        ReadQueryGuard::new_batch(1, &batch_keys, QueryKind::Get).record();
         let dropped_batch_keys = vec![Key::from_encoded(b"e".to_vec())];
         drop(ReadQueryGuard::new_batch(
             1,
-            &peer,
             &dropped_batch_keys,
             QueryKind::Get,
         ));
@@ -418,6 +396,9 @@ make_auto_flush_static_metric! {
         seek_tombstone,
         seek_for_prev_tombstone,
         raw_value_tombstone,
+        bypass_resolved,
+        readthrough,
+        readthrough_used,
     }
 
     pub label_enum CheckMemLockResult {
@@ -515,6 +496,10 @@ make_auto_flush_static_metric! {
         "result" => CheckMemLockResult,
     }
 
+    pub struct TxnCommandThrottleTimeCounterVec: LocalIntCounter {
+        "type" => CommandKind,
+    }
+
     pub struct InMemoryPessimisticLockingCounter: LocalIntCounter {
         "result" => InMemoryPessimisticLockingResult,
     }
@@ -570,11 +555,21 @@ impl From<ServerGcKeysDetail> for GcKeysDetail {
             ServerGcKeysDetail::seek_tombstone => GcKeysDetail::seek_tombstone,
             ServerGcKeysDetail::seek_for_prev_tombstone => GcKeysDetail::seek_for_prev_tombstone,
             ServerGcKeysDetail::raw_value_tombstone => GcKeysDetail::raw_value_tombstone,
+            ServerGcKeysDetail::bypass_resolved => GcKeysDetail::bypass_resolved,
+            ServerGcKeysDetail::readthrough => GcKeysDetail::readthrough,
+            ServerGcKeysDetail::readthrough_used => GcKeysDetail::readthrough_used,
         }
     }
 }
 
 make_static_metric! {
+    pub struct LockUpgradeConflictCounter: IntCounter {
+        "reason" => {
+            duplicate_in_flight,
+            second_upgrader,
+        },
+    }
+
     pub struct LockWaitQueueEntriesGauge: IntGauge {
         "type" => {
             waiters,
@@ -879,6 +874,16 @@ lazy_static! {
     pub static ref CHECK_MEM_LOCK_DURATION_HISTOGRAM_VEC: CheckMemLockHistogramVec =
         auto_flush_from!(CHECK_MEM_LOCK_DURATION_HISTOGRAM, CheckMemLockHistogramVec);
 
+    pub static ref TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_txn_command_throttle_time_total",
+        "Total throttle time (microsecond) of txn commands.",
+        &["type"]
+    )
+    .unwrap();
+
+    pub static ref TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC: TxnCommandThrottleTimeCounterVec =
+        auto_flush_from!(TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC, TxnCommandThrottleTimeCounterVec);
+
     pub static ref IN_MEMORY_PESSIMISTIC_LOCKING_COUNTER: IntCounterVec = register_int_counter_vec!(
         "tikv_in_memory_pessimistic_locking",
         "Count of different types of in-memory pessimistic locking",
@@ -893,6 +898,21 @@ lazy_static! {
         "tikv_lock_wait_queue_entries_gauge_vec",
         "Statistics of the lock wait queue's state",
         &["type"]
+    )
+    .unwrap();
+
+    pub static ref LOCK_UPGRADE_CONFLICT_COUNTER_VEC: LockUpgradeConflictCounter = register_static_int_counter_vec!(
+        LockUpgradeConflictCounter,
+        "tikv_lock_upgrade_conflict_total",
+        "Total number of shared-lock upgrade conflicts by reason",
+        &["reason"]
+    )
+    .unwrap();
+
+    pub static ref SHARED_LOCK_HOLDER_COUNT_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_shared_lock_holder_count",
+        "Holder count observed when writing a non-empty shared-lock wrapper",
+        exponential_buckets(1.0, 2.0, 16).unwrap()
     )
     .unwrap();
 

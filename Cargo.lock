@@ -100,6 +100,7 @@ dependencies = [
  "serde_json",
  "sha1 0.10.6",
  "tokio",
+ "uuid 0.8.2",
  "workspace-hack",
 ]
 
@@ -613,6 +614,7 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-credential-types",
+ "aws-sdk-ec2",
  "aws-sdk-kms",
  "aws-sdk-s3",
  "aws-smithy-runtime",
@@ -634,6 +636,8 @@ dependencies = [
  "md5",
  "prometheus",
  "rusoto_credential",
+ "serde",
+ "serde_json",
  "slog",
  "slog-global",
  "thiserror 1.0.69",
@@ -706,6 +710,30 @@ dependencies = [
  "pin-project-lite",
  "tracing",
  "uuid 1.2.2",
+]
+
+[[package]]
+name = "aws-sdk-ec2"
+version = "1.96.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eca1dc40d52f385619d63b9855ed624b69dfb7f17cace6c764a6b015c1fba389"
+dependencies = [
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http 0.60.12",
+ "aws-smithy-json 0.61.2",
+ "aws-smithy-query",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-xml",
+ "aws-types",
+ "fastrand 2.3.0",
+ "http 0.2.9",
+ "once_cell",
+ "regex-lite",
+ "tracing",
 ]
 
 [[package]]
@@ -1720,39 +1748,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
 
 [[package]]
-name = "causal_ts"
-version = "0.0.1"
-dependencies = [
- "api_version",
- "async-trait",
- "criterion 0.3.6",
- "engine_traits",
- "enum_dispatch",
- "error_code",
- "fail 0.5.0",
- "futures 0.3.28",
- "kvproto",
- "lazy_static",
- "log_wrappers",
- "parking_lot 0.12.5",
- "pd_client",
- "prometheus",
- "prometheus-static-metric",
- "raft",
- "serde",
- "serde_derive",
- "slog",
- "slog-global",
- "test_pd_client",
- "thiserror 1.0.69",
- "tikv_alloc",
- "tikv_util",
- "tokio",
- "txn_types",
- "workspace-hack",
-]
-
-[[package]]
 name = "cbor-diag"
 version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1790,7 +1785,6 @@ dependencies = [
  "api_version",
  "bitflags 1.3.2",
  "bytes",
- "causal_ts",
  "cloud_encryption",
  "cloud_server",
  "collections",
@@ -2100,9 +2094,11 @@ name = "clara_fts"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "base64 0.13.0",
  "charabia",
  "fastrand 2.3.0",
  "flate2",
+ "kvenginepb",
  "lazy_static",
  "memmap2 0.9.5",
  "once_cell",
@@ -2110,10 +2106,12 @@ dependencies = [
  "paste",
  "prost 0.13.5",
  "prost-build 0.13.5",
+ "serde",
  "serde_json",
  "stable_deref_trait",
  "tantivy",
  "tempfile",
+ "tidb_query_datatype",
  "tipb",
  "workspace-hack",
 ]
@@ -2129,9 +2127,11 @@ dependencies = [
  "futures-io",
  "kvproto",
  "lazy_static",
+ "libc",
  "openssl",
  "prometheus",
  "protobuf 2.8.0",
+ "tempfile",
  "thiserror 1.0.69",
  "tikv_util",
  "url",
@@ -2150,6 +2150,7 @@ dependencies = [
  "dashmap 5.5.3",
  "derive_more",
  "fxhash",
+ "gcp",
  "hmac 0.10.1",
  "kvenginepb",
  "kvproto",
@@ -2178,16 +2179,18 @@ dependencies = [
 name = "cloud_server"
 version = "0.0.1"
 dependencies = [
+ "aliyun",
  "api_version",
  "async-stream 0.2.0",
+ "aws",
  "backtrace",
  "backup",
  "builtin_dfs",
  "bytes",
- "causal_ts",
  "cdc",
  "chrono",
  "clap 2.34.0",
+ "cloud",
  "cloud_encryption",
  "collections",
  "concurrency_manager",
@@ -2225,6 +2228,7 @@ dependencies = [
  "num_cpus",
  "online_config",
  "openssl",
+ "overload_protector",
  "papaya",
  "paste",
  "pd_client",
@@ -2245,6 +2249,7 @@ dependencies = [
  "rfengine",
  "rfenginepb",
  "rfstore",
+ "schema",
  "seahash",
  "security",
  "serde",
@@ -2296,6 +2301,7 @@ dependencies = [
  "crc32fast",
  "dashmap 5.5.3",
  "encryption_conf_change",
+ "fail 0.5.0",
  "file_system",
  "flate2",
  "fs2",
@@ -2323,7 +2329,6 @@ dependencies = [
  "rand 0.8.5",
  "replication_worker",
  "resource_metering",
- "rfengine",
  "rfenginepb",
  "rfstore",
  "schema",
@@ -2350,6 +2355,7 @@ dependencies = [
  "tracker",
  "url",
  "workspace-hack",
+ "yatp",
 ]
 
 [[package]]
@@ -3445,18 +3451,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "enum_dispatch"
-version = "0.3.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa18ce2bc66555b3218614519ac839ddb759a7d6720732f979ef8d13be147ecd"
-dependencies = [
- "once_cell",
- "proc-macro2",
- "quote",
- "syn 2.0.104",
-]
-
-[[package]]
 name = "env_filter"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4190,6 +4184,7 @@ name = "gcp"
 version = "0.0.1"
 dependencies = [
  "async-trait",
+ "base64 0.13.0",
  "cloud",
  "futures-util",
  "http 0.2.9",
@@ -4199,10 +4194,14 @@ dependencies = [
  "kvproto",
  "matches",
  "pin-project",
+ "rusoto_credential",
+ "serde",
+ "serde_json",
  "slog",
  "slog-global",
  "tame-gcs",
  "tame-oauth",
+ "thiserror 1.0.69",
  "tikv_util",
  "tokio",
  "url",
@@ -5444,6 +5443,7 @@ dependencies = [
  "bytemuck",
  "byteorder",
  "bytes",
+ "chrono",
  "clara_fts",
  "cloud_encryption",
  "codec",
@@ -5464,6 +5464,7 @@ dependencies = [
  "fs2",
  "fslock",
  "futures 0.3.28",
+ "gcp",
  "hex 0.4.3",
  "http 0.2.9",
  "hyper 0.14.26",
@@ -5543,7 +5544,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git?rev=683dad8fa3689deb243f2ff8ab5847c97af53e38#683dad8fa3689deb243f2ff8ab5847c97af53e38"
+source = "git+https://github.com/pingcap/kvproto.git?rev=d80b6c5e7821b55f78092caead501ab0f00102da#d80b6c5e7821b55f78092caead501ab0f00102da"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -6381,6 +6382,7 @@ name = "native_br"
 version = "0.0.1"
 dependencies = [
  "api_version",
+ "async-stream 0.2.0",
  "async-trait",
  "bstr",
  "byteorder",
@@ -6860,9 +6862,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
+name = "overload_protector"
+version = "0.1.0"
+dependencies = [
+ "online_config",
+ "serde",
+ "serde_derive",
+ "slog",
+ "slog-global",
+ "tikv_util",
+ "txn_types",
+ "workspace-hack",
+]
+
+[[package]]
 name = "ownedbytes"
 version = "0.7.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
 dependencies = [
  "stable_deref_trait",
 ]
@@ -8331,7 +8347,10 @@ dependencies = [
  "slog",
  "slog-global",
  "tikv_util",
+ "toml",
+ "tracker",
  "workspace-hack",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -8364,6 +8383,7 @@ dependencies = [
  "log_wrappers",
  "lz4",
  "matches",
+ "online_config",
  "papaya",
  "prometheus",
  "prometheus-static-metric",
@@ -8388,6 +8408,7 @@ dependencies = [
  "tikv_util",
  "tokio",
  "tracker",
+ "uuid 0.8.2",
  "workspace-hack",
 ]
 
@@ -8421,6 +8442,7 @@ dependencies = [
  "derivative",
  "dyn-clone",
  "encryption",
+ "encryption_conf_change",
  "engine_traits",
  "error_code",
  "fail 0.5.0",
@@ -8780,9 +8802,9 @@ dependencies = [
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.13"
+version = "0.103.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61c429a8649f110dddef65e2a5ad240f747e85f7758a6bccc7e5777bd33f756e"
+checksum = "4443b1b6d39d7c663139942cc4558262562d2c84123bb6282ef177009ca8b281"
 dependencies = [
  "ring",
  "rustls-pki-types",
@@ -10122,7 +10144,7 @@ dependencies = [
 [[package]]
 name = "tantivy"
 version = "0.22.1"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
 dependencies = [
  "aho-corasick",
  "arc-swap 1.7.1",
@@ -10172,7 +10194,7 @@ dependencies = [
 [[package]]
 name = "tantivy-bitpacker"
 version = "0.6.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
 dependencies = [
  "bitpacking",
 ]
@@ -10180,7 +10202,7 @@ dependencies = [
 [[package]]
 name = "tantivy-columnar"
 version = "0.3.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
 dependencies = [
  "downcast-rs",
  "fastdivide",
@@ -10195,7 +10217,7 @@ dependencies = [
 [[package]]
 name = "tantivy-common"
 version = "0.7.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
 dependencies = [
  "async-trait",
  "byteorder",
@@ -10218,7 +10240,7 @@ dependencies = [
 [[package]]
 name = "tantivy-query-grammar"
 version = "0.22.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
 dependencies = [
  "nom 7.1.3",
 ]
@@ -10226,7 +10248,7 @@ dependencies = [
 [[package]]
 name = "tantivy-sstable"
 version = "0.3.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
 dependencies = [
  "tantivy-bitpacker",
  "tantivy-common",
@@ -10237,7 +10259,7 @@ dependencies = [
 [[package]]
 name = "tantivy-stacker"
 version = "0.3.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
 dependencies = [
  "murmurhash32",
  "rand_distr",
@@ -10247,7 +10269,7 @@ dependencies = [
 [[package]]
 name = "tantivy-tokenizer-api"
 version = "0.3.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
 dependencies = [
  "serde",
 ]
@@ -10353,7 +10375,6 @@ dependencies = [
  "bstr",
  "builtin_dfs",
  "bytes",
- "causal_ts",
  "chrono",
  "cloud_server",
  "cloud_worker",
@@ -10472,12 +10493,16 @@ dependencies = [
  "fail 0.5.0",
  "futures 0.3.28",
  "grpcio",
+ "hex 0.4.3",
+ "http 0.2.9",
+ "hyper 0.14.26",
  "keys",
  "kvproto",
  "log_wrappers",
  "pd_client",
  "raft",
  "security",
+ "serde",
  "serde_json",
  "slog",
  "slog-global",
@@ -10727,6 +10752,7 @@ dependencies = [
  "pd_client",
  "procinfo",
  "profiler",
+ "prometheus",
  "proptest",
  "protobuf 2.8.0",
  "raft",
@@ -10769,6 +10795,7 @@ dependencies = [
  "tidb_query_expr",
  "tikv",
  "tikv-client",
+ "tikv_alloc",
  "tikv_kv",
  "tikv_util",
  "tipb",
@@ -10964,6 +10991,7 @@ dependencies = [
  "log_wrappers",
  "match-template",
  "protobuf 2.8.0",
+ "rand 0.8.5",
  "slog",
  "slog-global",
  "smallvec",
@@ -11020,10 +11048,11 @@ dependencies = [
 
 [[package]]
 name = "tikv"
-version = "8.5.4"
+version = "26.3.99"
 dependencies = [
  "anyhow",
  "api_version",
+ "arc-swap 1.7.1",
  "async-channel",
  "async-stream 0.2.0",
  "async-trait",
@@ -11033,7 +11062,6 @@ dependencies = [
  "byteorder",
  "bytes",
  "case_macros",
- "causal_ts",
  "chrono",
  "cloud_server",
  "codec",
@@ -11098,6 +11126,7 @@ dependencies = [
  "num_cpus",
  "online_config",
  "openssl",
+ "overload_protector",
  "panic_hook",
  "papaya",
  "parking_lot 0.12.5",
@@ -11174,7 +11203,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.4.0"
-source = "git+https://github.com/tikv/client-rust.git?rev=dda06dbf58f34e9c7633b8a55dc7a1141683cafe#dda06dbf58f34e9c7633b8a55dc7a1141683cafe"
+source = "git+https://github.com/tikv/client-rust.git?rev=ab4be1c2cdd58d4e593202991fb520221c83bdfd#ab4be1c2cdd58d4e593202991fb520221c83bdfd"
 dependencies = [
  "async-recursion 0.3.2",
  "async-trait",
@@ -11510,7 +11539,7 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 [[package]]
 name = "tipb"
 version = "0.0.1"
-source = "git+https://github.com/pingcap/tipb.git#9fd33ded6f2c94633e601104cde26f2bdb5147d5"
+source = "git+https://github.com/pingcap/tipb.git#59b678398b175538bba2599a1aefd3b4ecb1fd3d"
 dependencies = [
  "futures 0.3.28",
  "grpcio",
@@ -12025,7 +12054,7 @@ version = "1.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "97fee6b57c6a41524a810daee9286c02d7752c4253064d0b05472833a438f675"
 dependencies = [
- "cfg-if 1.0.0",
+ "cfg-if 0.1.10",
  "rand 0.8.5",
  "static_assertions",
 ]
@@ -12045,6 +12074,7 @@ dependencies = [
  "panic_hook",
  "rand 0.8.5",
  "slog",
+ "slog-global",
  "thiserror 1.0.69",
  "tikv_alloc",
  "tikv_util",
@@ -12443,9 +12473,9 @@ dependencies = [
 
 [[package]]
 name = "webpki-roots"
-version = "1.0.7"
+version = "1.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52f5ee44c96cf55f1b349600768e3ece3a8f26010c05265ab73f945bb1a2eb9d"
+checksum = "1c1c8e20c8a38fc7d65abfe74eb7280e4aa667e8eec8bc84996d2874810748d9"
 dependencies = [
  "rustls-pki-types",
 ]
@@ -12769,7 +12799,6 @@ dependencies = [
  "proc-macro2",
  "prost 0.11.9",
  "protobuf 2.8.0",
- "protobuf-build",
  "rand 0.8.5",
  "rand_core 0.6.4",
  "regex",

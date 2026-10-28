@@ -15,7 +15,7 @@ use kvengine::{
         txn_file::{TxnCtx, TxnFile, TxnFileId},
     },
 };
-use kvenginepb::TxnFileRef;
+use kvenginepb::{TableCreate, TxnFileRef};
 use kvproto::{
     errorpb, metapb,
     pdpb::{CheckPolicy, SplitReason},
@@ -2488,6 +2488,8 @@ fn test_validate_split_region() {
     let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
     let valid_epoch = fsm.peer.region().get_region_epoch().clone();
     let valid_split_keys = vec![encode_bytes(b"valid_key")];
+    let mut split_key_with_trailing_bytes = encode_bytes(b"valid_key");
+    split_key_with_trailing_bytes.push(0);
 
     // ─────────────────────────────────────────────────────────────────────────────
     // SCENARIO: invalid split_keys
@@ -2498,6 +2500,10 @@ fn test_validate_split_region() {
             (vec![], "no split key is specified"),
             (vec![vec![]], "split key should not be empty"),
             (vec![b"\xFF\x00".to_vec()], "split key decode failed"),
+            (
+                vec![split_key_with_trailing_bytes],
+                "split key decode failed",
+            ),
         ];
 
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
@@ -2838,6 +2844,46 @@ fn test_on_update_schema_file(
 }
 
 #[rstest]
+#[case::cleared_schema_version(0, 10, None, false, false)]
+#[case::cleared_restore_version(0, 0, None, false, false)]
+#[case::unchanged_restore_version(0, 10, Some(100), false, false)]
+#[case::new_restore_version(0, 10, Some(101), false, true)]
+#[case::active_schema(99, 10, None, false, true)]
+#[case::remaining_fts_index(0, 10, None, true, true)]
+fn test_clear_columnar_proposes_only_for_pending_state(
+    #[case] schema_file_id: u64,
+    #[case] schema_file_version: i64,
+    #[case] restore_version: Option<u64>,
+    #[case] has_fts_index: bool,
+    #[case] expected_proposal: bool,
+) {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.r.state = Leader;
+    let shard_meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
+    shard_meta
+        .schema
+        .update_by_restore(schema_file_id, schema_file_version, 100);
+    if has_fts_index {
+        shard_meta.fts_indexes.insert((1, 1));
+    }
+
+    let before = fsm.peer.raft_group.raft.raft_log.last_index();
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![PeerMsg::CasualMessage(CasualMessage::ClearColumnar {
+            restore_version,
+        })],
+    );
+    let after = fsm.peer.raft_group.raft.raft_log.last_index();
+    assert_eq!(after - before, u64::from(expected_proposal));
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[rstest]
 #[case::not_leader(Follower, false, false, callback_expect_not_leader)]
 #[case::leader_not_applied(Leader, true, false, callback_expect_not_leader)]
 #[case::epoch_mismatch(Leader, false, true, callback_expect_epoch_not_match)]
@@ -2933,6 +2979,8 @@ fn test_on_ingest_files(
     true,
     false,
     false,
+    false,
+    false,
     Some("invalid changeset"),
     false,
     callback_expect_no_error
@@ -2942,13 +2990,49 @@ fn test_on_ingest_files(
     false,
     true,
     false,
+    false,
+    false,
     Some("invalid snapshot range"),
     false,
     callback_expect_no_error
 )]
-#[case::not_leader(Follower, false, false, false, None, false, callback_expect_not_leader)]
+#[case::not_leader(
+    Follower,
+    false,
+    false,
+    false,
+    false,
+    false,
+    None,
+    false,
+    callback_expect_not_leader
+)]
 #[case::epoch_mismatch(
     Leader,
+    false,
+    false,
+    true,
+    false,
+    false,
+    None,
+    false,
+    callback_expect_epoch_not_match
+)]
+#[case::conf_ver_mismatch(
+    Leader,
+    false,
+    false,
+    false,
+    true,
+    false,
+    None,
+    false,
+    callback_expect_epoch_not_match
+)]
+#[case::pending_conf_change(
+    Leader,
+    false,
+    false,
     false,
     false,
     true,
@@ -2956,12 +3040,24 @@ fn test_on_ingest_files(
     false,
     callback_expect_epoch_not_match
 )]
-#[case::leader_success(Leader, false, false, false, None, true, callback_expect_no_error)]
+#[case::leader_success(
+    Leader,
+    false,
+    false,
+    false,
+    false,
+    false,
+    None,
+    true,
+    callback_expect_no_error
+)]
 fn test_on_restore_shard(
     #[case] role: raft::StateRole,
     #[case] invalid_command: bool,
     #[case] invalid_snap_range: bool,
     #[case] epoch_mismatch: bool,
+    #[case] conf_ver_mismatch: bool,
+    #[case] pending_conf_change: bool,
     #[case] expect_err_msg: Option<&str>,
     #[case] expect_proposal: bool,
     #[case] cb_factory: fn() -> Callback,
@@ -2992,6 +3088,11 @@ fn test_on_restore_shard(
     region.set_start_key(encode_bytes(b"k00000"));
     region.set_end_key(encode_bytes(b"k99999"));
     fsm.peer.mut_store().set_region(region.clone());
+    let expected_conf_ver = (conf_ver_mismatch || pending_conf_change)
+        .then(|| region.get_region_epoch().get_conf_ver() + u64::from(conf_ver_mismatch));
+    if pending_conf_change {
+        fsm.peer.raft_group.raft.pending_conf_index = fsm.peer.get_store().applied_index() + 1;
+    }
 
     if !invalid_command {
         let rs = cs.mut_restore_shard();
@@ -3007,7 +3108,7 @@ fn test_on_restore_shard(
 
     let old_propose_count = raft_ctx.raft_metrics.propose.all.get();
     let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-    handler.on_restore_shard(cs, cb);
+    handler.on_restore_shard(cs, expected_conf_ver, cb);
     if role == Follower {
         assert!(
             handler
@@ -3631,6 +3732,81 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
         meta2.get_current().get_data_key_id()
     );
     key1.switch_if_header_mismatch(header2).unwrap();
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_preprocess_change_set_rejects_legacy_ingest_overlap() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+
+    let region_id = fsm.peer.region().get_id();
+    let (shard_ver, meta_seq) = {
+        let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
+        (meta.ver, meta.seq)
+    };
+    let new_table = |id: u64| {
+        let mut table = TableCreate::new();
+        table.set_id(id);
+        table.set_level(1);
+        table.set_cf(kvengine::WRITE_CF as i32);
+        table.set_smallest(b"1000".to_vec());
+        table.set_biggest(b"2000".to_vec());
+        table
+    };
+
+    // Simulate a compaction output that was preprocessed after legacy
+    // conversion selected L1 but before its ChangeSet reached preprocess.
+    let mut existing = kvengine::new_change_set(region_id, shard_ver);
+    existing.set_sequence(meta_seq + 1);
+    existing
+        .mut_ingest_files()
+        .mut_table_creates()
+        .push(new_table(100));
+    fsm.peer
+        .mut_store()
+        .shard_meta
+        .as_mut()
+        .unwrap()
+        .apply_change_set(&existing);
+
+    // Build a legacy ingest ChangeSet that targets the same L1 range.
+    let mut legacy_ingest = kvengine::new_change_set(region_id, shard_ver);
+    let ingest_files = legacy_ingest.mut_ingest_files();
+    kvengine::set_shard_property(
+        kvengine::INGEST_ID_KEY,
+        ingest_files.mut_properties(),
+        b"legacy-ingest".to_vec(),
+    );
+    ingest_files.mut_table_creates().push(new_table(101));
+
+    let mut custom_builder = CustomBuilder::new();
+    custom_builder.set_change_set(&legacy_ingest);
+    let custom_req = custom_builder.build();
+
+    let mut entry = raft::eraftpb::Entry::default();
+    entry.set_index(meta_seq + 2);
+    entry.set_term(fsm.peer.term());
+
+    // The committed-entry preprocess must reject the stale level decision.
+    let mut preprocess_ctx = PreprocessContext::from_raft_context(&mut raft_ctx);
+    let result = {
+        let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
+        preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, &custom_req)
+    };
+    assert!(matches!(
+        result,
+        PreprocessResult::Rejected {
+            reason: RejectedReason::PreprocessError,
+            report_err: Some(Error::IngestOverlap {
+                region_id: rejected_region_id,
+                existed_file_id: 100,
+                ingest_file_id: 101,
+            }),
+        } if rejected_region_id == region_id
+    ));
 
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();

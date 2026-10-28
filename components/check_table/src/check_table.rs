@@ -109,14 +109,16 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
             if key_str.contains("/keyspaces/meta/") {
                 let mut keyspace_meta = KeyspaceMeta::default();
                 let res = keyspace_meta.merge_from_bytes(v);
-                if res.is_ok()
-                    && keyspace_meta.state == KeyspaceState::Enabled
-                    && !skip_keyspace_ids.contains(&keyspace_meta.id)
-                    && params
-                        .starts_from_keyspace_id
-                        .is_none_or(|id| keyspace_meta.id >= id)
-                {
-                    all_keyspace_ids.push(keyspace_meta.id);
+                if res.is_ok() {
+                    let keyspace_id = keyspace_meta.get_id();
+                    if keyspace_meta.state == KeyspaceState::Enabled
+                        && !skip_keyspace_ids.contains(&keyspace_id)
+                        && params
+                            .starts_from_keyspace_id
+                            .is_none_or(|id| keyspace_id >= id)
+                    {
+                        all_keyspace_ids.push(keyspace_id);
+                    }
                 }
             }
         }
@@ -142,7 +144,6 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
         false,
         None,
         true,
-        None,
         None,
     )
     .unwrap();
@@ -537,6 +538,7 @@ impl BackupReader {
             txn_chunk_manager,
             ia_ctx: IaCtx::Disabled(kv.transition_limiter()),
             prepare_type: PrepareType::All,
+            prepare_on_caller: false,
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024),
             columnar_meta_cache: ColumnarMetaCache::default(),

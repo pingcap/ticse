@@ -1,7 +1,15 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{cmp, ops::Mul, sync::Arc, time::Duration};
+use std::{
+    cmp,
+    ops::Mul,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use collections::HashMap;
 use grpcio::{CompressionAlgorithms, ResourceQuota};
@@ -10,7 +18,7 @@ use online_config::{ConfigChange, ConfigManager, OnlineConfig};
 pub use raftstore::store::Config as RaftStoreConfig;
 use regex::Regex;
 use tikv_util::{
-    config::{self, ReadableDuration, ReadableSize, VersionTrack},
+    config::{self, ReadableDuration, ReadableSize, VersionTrack, cpu_tier_for_default_config},
     sys::SysQuota,
 };
 
@@ -25,14 +33,8 @@ const DEFAULT_STATUS_ADDR: &str = "127.0.0.1:20180";
 
 fn calculate_cpu_quota_base_num(cpu_quota: f64) -> usize {
     // Use 8c as the default quota unit for the limit calculations
-    const DEFAULT_CPU_QUOTA_UNIT: f64 = 8.0;
-    // For example, a 16-core TiDB X machine reserves one core for sidecars,
-    // leaving a 15-core quota for TiKV.
-    const RESERVED_CPU_CORES: f64 = 1.0;
-
-    // TiDB X reserves one machine core for sidecars. Add it back before applying
-    // the original floor-based tier calculation.
-    ((cpu_quota + RESERVED_CPU_CORES) / DEFAULT_CPU_QUOTA_UNIT).floor() as usize
+    const DEFAULT_CPU_QUOTA_UNIT: usize = 8;
+    cpu_tier_for_default_config(cpu_quota, DEFAULT_CPU_QUOTA_UNIT)
 }
 
 fn calculate_grpc_concurrency() -> usize {
@@ -57,12 +59,17 @@ lazy_static! {
 
     static ref DEFAULT_GRPC_CONCURRENCY: usize = calculate_grpc_concurrency();
 }
+
+// At least 4 long coprocessor requests are allowed to run concurrently.
+const MIN_ENDPOINT_MAX_CONCURRENCY: usize = 4;
+
 const DEFAULT_GRPC_CONCURRENT_STREAM: i32 = 10 * 1024;
 const DEFAULT_GRPC_MEMORY_POOL_QUOTA: u64 = isize::MAX as u64;
 const DEFAULT_GRPC_STREAM_INITIAL_WINDOW_SIZE: u64 = 2 * 1024 * 1024;
 const DEFAULT_GRPC_GZIP_COMPRESSION_LEVEL: usize = 2;
 const DEFAULT_GRPC_MIN_MESSAGE_SIZE_TO_COMPRESS: usize = 4096;
 const DEFAULT_GRPC_CONNECTION_IDLE_SECS: u64 = 30 * 60;
+const DEFAULT_DFS_FILE_READ_CONCURRENCY: usize = 64;
 
 // Number of rows in each chunk.
 const DEFAULT_ENDPOINT_BATCH_ROW_LIMIT: usize = 64;
@@ -112,6 +119,36 @@ pub enum GrpcCompressionType {
     Gzip,
 }
 
+/// Shared runtime state for transaction-protocol admission.
+///
+/// The state remains separate from the persisted server configuration so KV
+/// request handling can read it without taking the config tracker's lock.
+#[derive(Clone, Debug)]
+pub struct TxnProtocolAdmissionConfig {
+    enabled: Arc<AtomicBool>,
+}
+
+impl TxnProtocolAdmissionConfig {
+    /// Creates runtime state initialized from the persisted configuration.
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled: Arc::new(AtomicBool::new(enabled)),
+        }
+    }
+
+    /// Returns whether incompatible transaction-protocol declarations are
+    /// rejected.
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// Updates the admission policy after an online configuration change.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+}
+
 /// OnlineConfig for the `server` module.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
@@ -141,6 +178,9 @@ pub struct Config {
 
     #[online_config(skip)]
     pub status_thread_pool_size: usize,
+
+    /// Maximum number of concurrent `/dfs/<file_id>` read responses.
+    pub dfs_file_read_concurrency: usize,
 
     pub max_grpc_send_msg_len: i32,
 
@@ -210,6 +250,8 @@ pub struct Config {
     pub end_point_enable_batch_if_possible: bool,
     #[online_config(skip)]
     pub end_point_request_max_handle_duration: ReadableDuration,
+    #[online_config(skip)]
+    pub end_point_max_concurrency: usize,
     // Deprecated for next-gen
     pub snap_max_write_bytes_per_sec: ReadableSize,
     pub end_point_memory_quota: ReadableSize,
@@ -223,6 +265,11 @@ pub struct Config {
     pub heavy_load_wait_duration: Option<ReadableDuration>,
     #[online_config(skip)]
     pub enable_request_batch: bool,
+    /// Rejects transaction RPCs whose protocol declaration is incompatible.
+    ///
+    /// Disable only as an emergency escape hatch after confirming that the
+    /// callers are safe to execute with this server's protocol semantics.
+    pub enable_txn_protocol_admission: bool,
     #[online_config(skip)]
     pub enable_index_lookup_pushdown: bool,
     #[online_config(skip)]
@@ -285,13 +332,6 @@ pub struct Config {
     #[serde(skip_serializing)]
     #[online_config(skip)]
     pub end_point_max_tasks: Option<usize>,
-
-    // deprecated. The coprocessor concurrency limiter was removed; this knob is
-    // no longer used and is ignored.
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    #[online_config(skip)]
-    pub end_point_max_concurrency: Option<usize>,
 }
 
 impl Default for Config {
@@ -306,6 +346,7 @@ impl Default for Config {
             status_addr: DEFAULT_STATUS_ADDR.to_owned(),
             advertise_status_addr: DEFAULT_ADVERTISE_LISTENING_ADDR.to_owned(),
             status_thread_pool_size: 2,
+            dfs_file_read_concurrency: DEFAULT_DFS_FILE_READ_CONCURRENCY,
             max_grpc_send_msg_len: DEFAULT_MAX_GRPC_SEND_MSG_LEN,
             raft_client_grpc_send_msg_buffer: 512 * 1024,
             raft_client_queue_size: 16384,
@@ -329,10 +370,9 @@ impl Default for Config {
             cop_max_resp_size: ReadableSize::mb(32),
             concurrent_send_snap_limit: 32,
             concurrent_recv_snap_limit: 32,
-            end_point_concurrency: None,     // deprecated
-            end_point_max_tasks: None,       // deprecated
-            end_point_stack_size: None,      // deprecated
-            end_point_max_concurrency: None, // deprecated
+            end_point_concurrency: None, // deprecated
+            end_point_max_tasks: None,   // deprecated
+            end_point_stack_size: None,  // deprecated
             end_point_recursion_limit: 1000,
             end_point_stream_channel_size: 8,
             end_point_batch_row_limit: DEFAULT_ENDPOINT_BATCH_ROW_LIMIT,
@@ -341,6 +381,7 @@ impl Default for Config {
             end_point_request_max_handle_duration: ReadableDuration::secs(
                 DEFAULT_ENDPOINT_REQUEST_MAX_HANDLE_SECS,
             ),
+            end_point_max_concurrency: cmp::max(cpu_num as usize, MIN_ENDPOINT_MAX_CONCURRENCY),
             snap_max_write_bytes_per_sec: ReadableSize(DEFAULT_SNAP_MAX_BYTES_PER_SEC),
             end_point_memory_quota: *DEFAULT_ENDPOINT_MEMORY_QUOTA,
             snap_max_total_size: ReadableSize(0),
@@ -350,6 +391,7 @@ impl Default for Config {
             heavy_load_threshold: 75,
             heavy_load_wait_duration: None,
             enable_request_batch: true,
+            enable_txn_protocol_admission: true,
             enable_index_lookup_pushdown: false,
             reject_messages_on_memory_ratio: 0.2,
             background_thread_count,
@@ -435,6 +477,7 @@ impl Config {
                 "grpc-memory-pool-quota",
                 self.grpc_memory_pool_quota.0 as usize,
             ),
+            ("dfs-file-read-concurrency", self.dfs_file_read_concurrency),
         ];
         for (label, value) in non_zero_entries {
             if value == 0 {
@@ -518,6 +561,7 @@ impl Config {
 pub struct ServerConfigManager {
     config: Arc<VersionTrack<Config>>,
     grpc_mem_quota: ResourceQuota,
+    txn_protocol_admission: TxnProtocolAdmissionConfig,
     // for handling `cop_max_resp_size` and `end_point_memory_quota`
     copr_config_manager: Box<dyn ConfigManager>,
 }
@@ -529,11 +573,13 @@ impl ServerConfigManager {
     pub fn new(
         config: Arc<VersionTrack<Config>>,
         grpc_mem_quota: ResourceQuota,
+        txn_protocol_admission: TxnProtocolAdmissionConfig,
         copr_config_manager: Box<dyn ConfigManager>,
     ) -> ServerConfigManager {
         ServerConfigManager {
             config,
             grpc_mem_quota,
+            txn_protocol_admission,
             copr_config_manager,
         }
     }
@@ -550,6 +596,11 @@ impl ConfigManager for ServerConfigManager {
             self.grpc_mem_quota
                 .clone()
                 .resize_memory(mem_quota.0 as usize);
+        }
+        if let Some(online_config::ConfigValue::Bool(enabled)) =
+            c.get("enable_txn_protocol_admission")
+        {
+            self.txn_protocol_admission.set_enabled(*enabled);
         }
 
         // Dispatch coprocessor config. Propagate errors so a failed online

@@ -83,14 +83,14 @@ fn test_replication_worker_ensure_pinned_shards_event_driven() {
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
         skip_keyspace_meta: true,
-        backup_delay: ReadableDuration::secs(1),
+        backup_delay: ReadableDuration::millis(1),
         ..Default::default()
     };
     let backup_worker = backup_worker::BackupWorker::new(
         backup_config,
         pd_client.clone(),
-        Duration::from_secs(2),
-        Duration::from_secs(2),
+        Duration::ZERO,
+        Duration::from_secs(1),
     );
     rt.block_on(backup_worker.instant_backup())
         .expect("instant_backup");
@@ -104,6 +104,7 @@ fn test_replication_worker_ensure_pinned_shards_event_driven() {
         .unwrap();
 
     let mut worker_conf = cloud_worker::Config::default();
+    worker_conf.io_capacity.enabled = false;
     worker_conf.addr = format!("127.0.0.1:{worker_port}");
     worker_conf.pd = PdConfig::new(cluster.pd_endpoints().to_vec());
     worker_conf.dfs = dfs_config.clone();

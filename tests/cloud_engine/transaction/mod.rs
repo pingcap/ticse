@@ -4,8 +4,8 @@
 mod util;
 mod check_txn_status;
 mod commit;
-mod extra_cf_compat;
 mod extra_cf_differential;
+mod extra_cf_encoding;
 pub mod helper;
 mod ia;
 mod in_memory_pessimistic_lock;
@@ -17,6 +17,7 @@ mod shared_lock_matrix;
 mod shared_lock_scan;
 mod txn;
 mod txn_file;
+mod txn_protocol;
 mod write_conflict;
 
 use bytes::Bytes;

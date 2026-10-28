@@ -143,7 +143,7 @@ async fn check_columnar(
     config: &CheckColumnarConfig,
     max_concurrency: usize,
 ) {
-    let (stores, _) = schema_manager.get_tikv_stores();
+    let stores = schema_manager.get_tikv_stores();
     if stores.is_empty() {
         panic!("no tikv stores found");
     }
@@ -445,6 +445,7 @@ async fn request_snapshot_from_shard(
         txn_chunk_manager,
         ia_ctx: IaCtx::Enabled(ia_mgr, Arc::new(vec![working_dir.to_path_buf()])),
         prepare_type,
+        prepare_on_caller: false,
         read_columnar: true,
         columnar_meta_cache: ctx.columnar_meta_cache.clone(),
         encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
