@@ -754,16 +754,21 @@ mod tests {
         let mut compact = rfstore::store::rlog::CustomBuilder::new();
         compact.set_change_set(&compaction);
 
-        // Model a hard-limit source switch at 7, which has no SwitchMemTable
-        // record. The flush arrives in another archive batch after a commit.
+        // Split the flushed memtable's writes across archive batches. Model a
+        // hard-limit switch after the write at 7; its flush record arrives in
+        // a later batch after a commit to the new memtable.
+        publish_segment(
+            &env,
+            1000,
+            &initial,
+            vec![lock_entry(701, 6, &committed)],
+            true,
+        );
         publish_segment(
             &env,
             1001,
             &initial,
-            vec![
-                lock_entry(701, 6, &committed),
-                one_pc_entry(701, 7, &key(42, b"a"), b"original flush", 30),
-            ],
+            vec![one_pc_entry(701, 7, &key(42, b"a"), b"original flush", 30)],
             true,
         );
         publish_segment(
