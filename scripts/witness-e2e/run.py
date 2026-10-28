@@ -862,8 +862,7 @@ class Experiment:
         expected_env = {"DFS_BACKEND": "s3", "DFS_PREFIX": self.identity["dfs_prefix"],
                         "DFS_S3_BUCKET": self.identity["dfs_bucket"], "DFS_S3_ENDPOINT": "http://minio-peer:9000",
                         "DFS_S3_REGION": "us-east-1", "DFS_IMMUTABLE_GC": "true"}
-        environment = {item["name"]: item.get("value") for item in container.get("env", [])
-                       if item.get("name") in expected_env}
+        environment = self.resolve_declared_environment(container, expected_env)
         if environment != expected_env:
             raise RuntimeError("worker pod lacks the exact immutable-reader environment")
         status = next(c for c in pod["status"]["containerStatuses"] if c["name"] == "tikv-worker")
@@ -888,6 +887,32 @@ class Experiment:
                 "evidence_source": "current-container startup config after environment override",
                 "http_ready": True,
                 "consumer_config_contract": "shared worker DFS and native BR backup/restore config clones"}
+
+    def resolve_declared_environment(self, container, expected):
+        """Resolve exact, non-secret Pod env declarations after RMS normalization."""
+        environment = {}
+        config_maps = {}
+        for item in container.get("env", []):
+            name = item.get("name")
+            if name not in expected:
+                continue
+            if name in environment:
+                raise RuntimeError("worker pod has duplicate immutable-reader environment")
+            if "value" in item:
+                environment[name] = item["value"]
+                continue
+            reference = item.get("valueFrom", {}).get("configMapKeyRef", {})
+            config_map = reference.get("name")
+            key = reference.get("key")
+            if not config_map or not key or reference.get("optional") is True:
+                raise RuntimeError("worker pod has unresolved immutable-reader environment")
+            if config_map not in config_maps:
+                raw = self.kubectl(["get", "configmap", config_map, "-o", "json"])
+                config_maps[config_map] = json.loads(raw).get("data", {})
+            if key not in config_maps[config_map]:
+                raise RuntimeError("worker pod has unresolved immutable-reader environment")
+            environment[name] = config_maps[config_map][key]
+        return environment
 
     def verify_gc_readers(self, collector, collector_config):
         """Recheck every deployed reader immediately before concurrent GC starts."""
@@ -1619,14 +1644,20 @@ for path in /var/lib/tikv /var/lib/raft; do
 done
 du -sk /var/lib/tikv
 printf 'DATA_FILES device bytes blocks512 path\n'
-find /var/lib/tikv -xdev -type f -exec stat -c 'FILE %d %s %b %n' {} +
+root_device=$(stat -c %d /var/lib/tikv)
+shopt -s globstar nullglob dotglob
+for file in /var/lib/tikv/**/*; do
+  test -f "$file" || continue
+  test "$(stat -c %d "$file")" = "$root_device" || continue
+  stat -c 'FILE %d %s %b %n' "$file"
+done
 for path in /proc/diskstats /sys/fs/cgroup/io.stat /sys/fs/cgroup/cpu.stat /sys/fs/cgroup/memory.current; do
   printf 'COUNTER %s\n' "$path"
   if test -r "$path"; then cat "$path"; else echo unavailable; fi
 done"""
         totals = {}
         for store_id, store in self.state["stores"].items():
-            text = self.kubectl(["exec", store["pod"], "-c", "tikv", "--", "sh", "-ec", script])
+            text = self.kubectl(["exec", store["pod"], "-c", "tikv", "--", "bash", "-ec", script])
             path = directory / (store_id + ".txt")
             path.write_text(self.redact_text(text)); path.chmod(0o600)
             total = {"data_file_bytes": 0, "data_allocated_bytes": 0, "tikv_log_bytes": 0, "files": 0,

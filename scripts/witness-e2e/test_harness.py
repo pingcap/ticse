@@ -814,8 +814,12 @@ class GroupedProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             exp,_=self.grouped(Path(raw));exp.state['stores']={'5':exp.state['stores']['5']}
             files='DEVICE 7 /var/lib/tikv\nSTATFS block_size=4096 blocks=2097152 free=100 available=90 fsid=1 fs_type=xfs path=/var/lib/tikv\nDEVICE 8 /var/lib/raft\nSTATFS block_size=4096 blocks=5242880 free=100 available=90 fsid=2 fs_type=xfs path=/var/lib/raft\n123 /var/lib/tikv\nFILE 7 100 1 /var/lib/tikv/log/tikv.log\nFILE 7 200 2 /var/lib/tikv/meta\n'
-            with mock.patch.object(exp,'kubectl',return_value=files),mock.patch.object(exp,'http',return_value={'log':{'file':{'filename':'/var/lib/tikv/log/tikv.log','max-size':100,'max-backups':3}}}):
+            with mock.patch.object(exp,'kubectl',return_value=files) as kubectl,mock.patch.object(exp,'http',return_value={'log':{'file':{'filename':'/var/lib/tikv/log/tikv.log','max-size':100,'max-backups':3}}}):
                 result=exp.capture_storage('steady')
+            command=kubectl.call_args.args[0]
+            self.assertEqual(command[5:7],['bash','-ec'])
+            self.assertIn('shopt -s globstar nullglob dotglob',command[7])
+            self.assertNotIn('find ',command[7])
             total=result['stores']['5']
             self.assertEqual(total['data_file_bytes'],300)
             self.assertEqual(total['data_allocated_bytes'],1536)
@@ -1820,9 +1824,11 @@ class DfsReaderEvidenceTests(unittest.TestCase):
                        's3-secret-key':'fixture-reader-secret'},'cop-addr':'0.0.0.0:9500'}
         return exp,pod,config
 
-    def kube(self,config,version=SHA,pods=None):
+    def kube(self,config,version=SHA,pods=None,config_map=None):
         def request(args,**kwargs):
             if args[:2]==['get','pods']:return json.dumps({'items':pods})
+            if args[:3]==['get','configmap','tikv-worker-config']:
+                return json.dumps({'data':config_map})
             if args[0]=='exec':return 'Git Commit Hash: '+version
             if args[0]=='logs':
                 self.assertIn('--since-time=2026-10-27T00:00:00Z',args)
@@ -1854,6 +1860,34 @@ class DfsReaderEvidenceTests(unittest.TestCase):
             self.assertNotIn('fixture-secret',json.dumps(evidence))
             self.assertNotIn('DFS_S3_SECRET_KEY',evidence['environment'])
             http.assert_called_once_with('http://tikv-worker-peer:19000/metrics',json_response=False)
+
+    def test_worker_evidence_resolves_rms_config_map_environment(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,pod,config=self.fixture(Path(raw))
+            config_map={item['name']:item.pop('value') for item in pod['spec']['containers'][0]['env']}
+            for item in pod['spec']['containers'][0]['env']:
+                item['valueFrom']={'configMapKeyRef':{'name':'tikv-worker-config','key':item['name']}}
+            with mock.patch.object(exp,'kubectl',side_effect=self.kube(config,config_map=config_map)),mock.patch.object(exp,'http',return_value='metrics'):
+                evidence=exp.worker_reader_evidence(pod)
+            self.assertEqual(evidence['environment']['DFS_IMMUTABLE_GC'],'true')
+            self.assertEqual(evidence['environment']['DFS_PREFIX'],exp.identity['dfs_prefix'])
+
+    def test_worker_environment_rejects_unresolved_optional_or_duplicate_refs(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,pod,_=self.fixture(Path(raw))
+            expected={'DFS_IMMUTABLE_GC':'true'}
+            reference={'name':'DFS_IMMUTABLE_GC','valueFrom':{'configMapKeyRef':{
+                'name':'tikv-worker-config','key':'DFS_IMMUTABLE_GC'}}}
+            with mock.patch.object(exp,'kubectl',return_value=json.dumps({'data':{}})):
+                with self.assertRaisesRegex(RuntimeError,'unresolved'):
+                    exp.resolve_declared_environment({'env':[reference]},expected)
+            optional=copy.deepcopy(reference)
+            optional['valueFrom']['configMapKeyRef']['optional']=True
+            with self.assertRaisesRegex(RuntimeError,'unresolved'):
+                exp.resolve_declared_environment({'env':[optional]},expected)
+            duplicate={'env':[{'name':'DFS_IMMUTABLE_GC','value':'true'},reference]}
+            with self.assertRaisesRegex(RuntimeError,'duplicate'):
+                exp.resolve_declared_environment(duplicate,expected)
 
     def test_worker_wrong_source_mode_namespace_environment_or_container_fails(self):
         with tempfile.TemporaryDirectory() as raw:
