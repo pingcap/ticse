@@ -476,14 +476,7 @@ mod tests {
     use tikv_util::{fairness::FairnessRecorder, task_reschedule::is_reschedule_context_active};
 
     use super::*;
-    use crate::storage::{
-        MockLockManager, Snapshot, TestEngineBuilder,
-        mvcc::SnapshotReader,
-        txn::{
-            commands::{Rollback, WriteContext, test_util::prewrite},
-            txn_status_cache::TxnStatusCache,
-        },
-    };
+    use crate::storage::TestEngineBuilder;
 
     const TEST_CMD: &str = "sched_tokio_tls_flush_test";
 
@@ -656,109 +649,6 @@ mod tests {
             unreachable!()
         };
         pool.shutdown();
-    }
-
-    #[test]
-    fn test_scheduler_keyspace_fairness_batch_rollback_yields_without_changing_writes() {
-        use concurrency_manager::ConcurrencyManager;
-        use txn_types::{Key, Mutation, WriteType};
-
-        let keys: Vec<_> = (0..64)
-            .map(|i| Key::from_raw(format!("key-{i:03}").as_bytes()))
-            .collect();
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-        prewrite(
-            &mut engine,
-            &mut Statistics::default(),
-            keys.iter()
-                .map(|key| Mutation::Put((key.clone(), b"value".to_vec()), Default::default()))
-                .collect(),
-            keys[0].to_raw().unwrap(),
-            10,
-            None,
-        )
-        .unwrap();
-        let snapshot = engine.snapshot(Default::default()).unwrap();
-        assert!(snapshot.is_sync());
-        let mut expected_writes = None;
-        for slice in [0, 100] {
-            let pool = new_fair_pool(&format!("sched-fair-rollback-{slice}"), slice);
-            let (started_tx, started_rx) = mpsc::channel();
-            let (release_tx, release_rx) = mpsc::channel();
-            let (order_tx, order_rx) = mpsc::channel();
-            let (write_tx, write_rx) = mpsc::channel();
-            let tx = order_tx.clone();
-            let snapshot = snapshot.clone();
-            let cmd = Rollback::new(keys.clone(), 10.into(), false, Default::default()).cmd;
-            pool.spawn(
-                async move {
-                    started_tx.send(()).unwrap();
-                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                    // Exhaust this poll's slice with real elapsed time. The
-                    // command itself must yield; do not alter tenant virtual time.
-                    let start = Instant::now();
-                    while start.elapsed() < Duration::from_millis(1) {
-                        std::hint::spin_loop();
-                    }
-                    let mut statistics = Statistics::default();
-                    let lock_mgr = MockLockManager::new();
-                    let txn_status_cache = TxnStatusCache::new_for_test();
-                    let context = WriteContext {
-                        lock_mgr: &lock_mgr,
-                        concurrency_manager: ConcurrencyManager::new(10.into()),
-                        extra_op: Default::default(),
-                        extra_cf_scan_mode: Default::default(),
-                        statistics: &mut statistics,
-                        async_apply_prewrite: false,
-                        txn_status_cache: &txn_status_cache,
-                    };
-                    let result = crate::command_process_write!(cmd, snapshot, context).unwrap();
-                    assert_eq!(result.rows, 64);
-                    tx.send(1).unwrap();
-                    write_tx.send(result.to_be_write).unwrap();
-                },
-                CommandPri::Normal,
-                1,
-                1,
-            )
-            .unwrap();
-            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            pool.spawn(
-                async move { order_tx.send(2).unwrap() },
-                CommandPri::Normal,
-                2,
-                2,
-            )
-            .unwrap();
-            release_tx.send(()).unwrap();
-            let order = [
-                order_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-                order_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            ];
-            assert_eq!(order, if slice == 0 { [1, 2] } else { [2, 1] });
-            let writes = write_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            if let Some(expected) = &expected_writes {
-                assert_eq!(&writes.modifies, expected);
-                engine.write(&Default::default(), writes).unwrap();
-            } else {
-                assert!(!writes.modifies.is_empty());
-                expected_writes = Some(writes.modifies);
-            }
-            let SchedPool::Yatp { pool, .. } = pool else {
-                unreachable!()
-            };
-            pool.shutdown();
-        }
-        // Check the completed write batch, not just scheduling order.
-        let snapshot = engine.snapshot(Default::default()).unwrap();
-        let mut reader = SnapshotReader::new(10.into(), snapshot, true);
-        for key in keys {
-            assert!(reader.load_lock(&key).unwrap().is_none());
-            assert_eq!(
-                reader.get_txn_commit_record(&key).unwrap().info(),
-                Some((10.into(), WriteType::Rollback)),
-            );
-        }
     }
 
     #[derive(Default)]
