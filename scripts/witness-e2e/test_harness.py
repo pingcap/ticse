@@ -560,6 +560,14 @@ class GroupedProfileTests(unittest.TestCase):
         value.update(overrides)
         return value
 
+    def scheduler_journal(self):
+        original={"leader-schedule-limit":4,"region-schedule-limit":2048,
+                  "hot-region-schedule-limit":4}
+        return {"state":"restored","original":original,
+                "frozen":{key:0 for key in original},
+                "frozen_at":"2026-10-28T00:00:00+00:00",
+                "restored_at":"2026-10-28T00:01:00+00:00"}
+
     def metric_snapshot(self, exp, ordinal=0):
         values={}
         for store_id,store in exp.state['stores'].items():
@@ -635,6 +643,8 @@ class GroupedProfileTests(unittest.TestCase):
             workload=self.workload_result()
             metric_sample=self.metric_snapshot(exp)
             with mock.patch.object(exp,'census',side_effect=[census,census]), \
+                    mock.patch.object(exp,'freeze_steady_scheduling') as freeze, \
+                    mock.patch.object(exp,'restore_steady_scheduling',return_value=self.scheduler_journal()) as restore, \
                     mock.patch.object(exp,'capture_volumes') as volumes, \
                     mock.patch.object(exp,'capture_metrics',return_value=metric_sample) as metrics, \
                     mock.patch.object(exp,'capture_storage',return_value=sample) as storage, \
@@ -644,6 +654,7 @@ class GroupedProfileTests(unittest.TestCase):
                     mock.patch.object(exp,'record'):
                 result=exp.steady(1,1,2,20)
             volumes.assert_called_once();metrics.assert_called_once_with('steady-workload')
+            freeze.assert_called_once_with('default');restore.assert_called_once_with()
             storage.assert_called_once_with('steady-workload');runner.assert_called_once_with(16,1,2,20)
             self.assertEqual(result['samples'],1)
             self.assertEqual(result['runtime_metrics']['sample_count'],1)
@@ -673,6 +684,8 @@ class GroupedProfileTests(unittest.TestCase):
             census.assert_not_called();exp.suspended=[]
             first={'membership_sha256':'before'};after={'membership_sha256':'after'}
             with mock.patch.object(exp,'census',side_effect=[first,after]), \
+                    mock.patch.object(exp,'freeze_steady_scheduling'), \
+                    mock.patch.object(exp,'restore_steady_scheduling',return_value=self.scheduler_journal()), \
                     mock.patch.object(exp,'capture_volumes'),mock.patch.object(exp,'capture_metrics'), \
                     mock.patch.object(exp,'capture_storage',return_value={'stores':{}}), \
                     mock.patch.object(exp,'run_steady_workload',return_value=self.workload_result()), \
@@ -699,6 +712,8 @@ class GroupedProfileTests(unittest.TestCase):
             workload['latency_microseconds']['read']['count']=5
             workload['latency_microseconds']['write']['count']=5
             with mock.patch.object(exp,'census',side_effect=[census,census]), \
+                    mock.patch.object(exp,'freeze_steady_scheduling'), \
+                    mock.patch.object(exp,'restore_steady_scheduling',return_value=self.scheduler_journal()), \
                     mock.patch.object(exp,'capture_volumes'), \
                     mock.patch.object(exp,'capture_metrics',return_value=self.metric_snapshot(exp)), \
                     mock.patch.object(exp,'capture_storage',return_value=sample), \
@@ -711,6 +726,33 @@ class GroupedProfileTests(unittest.TestCase):
             self.assertEqual(result['density_label'],'regions-4')
             self.assertEqual(result['steady_label'],'write50')
             self.assertEqual(json.loads((exp.directory/'steady-write50.json').read_text())['workload'],workload)
+
+    def test_steady_scheduler_window_journals_freezes_drains_and_restores(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw),'high')
+            original={"leader-schedule-limit":4,"region-schedule-limit":2048,
+                      "hot-region-schedule-limit":4}
+            frozen={key:0 for key in original}
+            def config(limits):
+                return {"schedule":limits}
+            replies=[config(original),"The config is updated.",config(frozen),[],
+                     "The config is updated.",config(original)]
+            with mock.patch.object(exp,'verify_owner'),mock.patch.object(exp,'record'), \
+                    mock.patch.object(exp,'pd',side_effect=replies) as pd:
+                journal=exp.freeze_steady_scheduling('write50')
+                self.assertEqual(journal['state'],'frozen')
+                restored=exp.restore_steady_scheduling()
+            self.assertEqual(restored['state'],'restored')
+            self.assertEqual(restored['original'],original)
+            self.assertEqual(json.loads((exp.directory/run.STEADY_SCHEDULER_JOURNAL).read_text())['state'],
+                             'restored')
+            self.assertEqual(pd.call_args_list,[
+                mock.call('/pd/api/v1/config'),
+                mock.call('/pd/api/v1/config','POST',frozen),
+                mock.call('/pd/api/v1/config'),
+                mock.call('/pd/api/v1/operators'),
+                mock.call('/pd/api/v1/config','POST',original),
+                mock.call('/pd/api/v1/config')])
 
     def test_steady_remote_result_is_source_bound_and_fail_closed(self):
         with tempfile.TemporaryDirectory() as raw:

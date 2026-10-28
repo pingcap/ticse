@@ -408,6 +408,14 @@ The steady result rejects a TiKV restart, counter rollback or missing sample;
 it derives per-Store average CPU over the uninterrupted window, sampled peak
 RSS and counter deltas, then aggregates them by Full/W role.
 
+To keep PD background balancing out of the resource window, `steady` journals
+the exact leader, Region and hot-Region schedule limits, sets those three limits
+to zero, and waits for the PD operator inventory to drain before the first
+census. It restores and verifies the original limits in a `finally` path on
+both success and failure. `steady-scheduler-journal.json` remains as crash and
+restoration evidence; a retry restores any non-restored journal before it
+starts a new window. Replica repair scheduling is not disabled.
+
 After at least two independently frozen high-density runs of one shape, build
 the operating-limit report with the same policy file:
 

@@ -260,6 +260,12 @@ STEADY_COUNTER_METRICS = (
     "rfstore_witness_pressure_write_rejections_total",
     "rfstore_witness_pressure_flush_requests_total",
 )
+STEADY_SCHEDULE_LIMITS = (
+    "leader-schedule-limit",
+    "region-schedule-limit",
+    "hot-region-schedule-limit",
+)
+STEADY_SCHEDULER_JOURNAL = "steady-scheduler-journal.json"
 STORE_MOUNTS = {"data": "/var/lib/tikv", "raft": "/var/lib/raft"}
 
 
@@ -1403,6 +1409,134 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
                     raise RuntimeError("steady workload returned invalid latency values")
         return result
 
+    def schedule_limits(self):
+        """Read the exact PD limits which can move peers or leaders during a sample window."""
+        config = self.pd("/pd/api/v1/config")
+        schedule = config.get("schedule") if isinstance(config, dict) else None
+        if not isinstance(schedule, dict):
+            raise RuntimeError("PD config omitted the schedule section")
+        limits = {key: schedule.get(key) for key in STEADY_SCHEDULE_LIMITS}
+        if any(isinstance(value, bool) or not isinstance(value, int) or value < 0
+               for value in limits.values()):
+            raise RuntimeError("PD config contains invalid steady-workload schedule limits")
+        return limits
+
+    def update_schedule_limits(self, limits):
+        if (not isinstance(limits, dict) or set(limits) != set(STEADY_SCHEDULE_LIMITS)
+                or any(isinstance(value, bool) or not isinstance(value, int) or value < 0
+                       for value in limits.values())):
+            raise RuntimeError("invalid steady-workload schedule limit update")
+        response = self.pd("/pd/api/v1/config", "POST", limits)
+        if response != "The config is updated.":
+            raise RuntimeError("PD did not acknowledge the schedule limit update")
+        observed = self.schedule_limits()
+        if observed != limits:
+            raise RuntimeError("PD schedule limit update did not take effect exactly")
+        return observed
+
+    def freeze_steady_scheduling(self, steady_label):
+        """Journal and freeze background topology movement for one resource sample window."""
+        self.verify_owner()
+        journal_path = self.directory / STEADY_SCHEDULER_JOURNAL
+        if journal_path.exists():
+            previous = json.loads(journal_path.read_text())
+            if previous.get("state") != "restored":
+                self.restore_steady_scheduling()
+        original = self.schedule_limits()
+        frozen = {key: 0 for key in STEADY_SCHEDULE_LIMITS}
+        journal = {**{key: self.state.get(key, self.identity.get(key)) for key in IDENTITY_FIELDS},
+                   "schema_version": 1, "state": "freezing", "at": utc(),
+                   "steady_label": steady_label, "original": original, "frozen": frozen}
+        self.save(STEADY_SCHEDULER_JOURNAL, journal)
+        self.update_schedule_limits(frozen)
+        def no_pending_operators():
+            operators = self.pd("/pd/api/v1/operators")
+            if not isinstance(operators, list):
+                raise RuntimeError("PD returned an invalid operator inventory")
+            return True if not operators else None
+        self.wait(no_pending_operators,
+                  "PD operators did not drain after freezing steady-workload scheduling",
+                  timeout=60)
+        journal.update(state="frozen", frozen_at=utc())
+        self.save(STEADY_SCHEDULER_JOURNAL, journal)
+        self.record("steady-scheduling-frozen", steady_label=steady_label,
+                    original=original, frozen=frozen)
+        return journal
+
+    def restore_steady_scheduling(self):
+        """Restore an exact journaled PD scheduler configuration after success, failure, or retry."""
+        journal_path = self.directory / STEADY_SCHEDULER_JOURNAL
+        if not journal_path.exists():
+            return None
+        journal = json.loads(journal_path.read_text())
+        expected_identity = {key: self.state.get(key, self.identity.get(key)) for key in IDENTITY_FIELDS}
+        if (journal.get("schema_version") != 1
+                or any(journal.get(key) != value for key, value in expected_identity.items())
+                or journal.get("state") not in ("freezing", "frozen", "restored")):
+            raise RuntimeError("steady scheduler journal identity or state is invalid")
+        original = journal.get("original")
+        if (not isinstance(original, dict) or set(original) != set(STEADY_SCHEDULE_LIMITS)
+                or any(isinstance(value, bool) or not isinstance(value, int) or value < 0
+                       for value in original.values())):
+            raise RuntimeError("steady scheduler journal has invalid original limits")
+        if journal["state"] == "restored":
+            return journal
+        self.verify_owner()
+        self.update_schedule_limits(original)
+        journal.update(state="restored", restored_at=utc())
+        self.save(STEADY_SCHEDULER_JOURNAL, journal)
+        self.record("steady-scheduling-restored", steady_label=journal.get("steady_label"),
+                    restored=original)
+        return journal
+
+    def collect_steady_window(self, rows, payload_bytes, seconds, interval, concurrency,
+                              write_percent, verification_sql):
+        """Collect one immutable-topology workload and process-resource observation window."""
+        before = self.census()
+        self.capture_volumes()
+        peaks = {}
+        metric_samples = []
+        storage_samples = []
+        samples = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            workload = pool.submit(self.run_steady_workload, rows, seconds, concurrency, write_percent)
+            while True:
+                metric_samples.append(self.capture_metrics("steady-workload"))
+                sample = self.capture_storage("steady-workload")
+                storage_samples.append(sample)
+                for store_id, values in sample["stores"].items():
+                    peak = peaks.setdefault(store_id, {})
+                    for key in ("data_file_bytes", "data_allocated_bytes", "tikv_log_bytes"):
+                        peak[key] = max(peak.get(key, 0), values[key])
+                samples += 1
+                if workload.done():
+                    break
+                time.sleep(interval)
+            workload_result = workload.result()
+        after = self.census()
+        if before["membership_sha256"] != after["membership_sha256"]:
+            raise RuntimeError("Region layout changed during the steady workload")
+        summary = self.sql(verification_sql)
+        if not isinstance(summary, list) or len(summary) != 1:
+            raise RuntimeError("steady workload data verification returned an invalid summary")
+        values = {key.lower(): value for key, value in summary[0].items()}
+        try:
+            data_after = {key: int(values[key]) for key in ("n", "payload_bytes", "versions")}
+        except (KeyError, TypeError, ValueError) as error:
+            raise RuntimeError("steady workload data verification omitted fields") from error
+        if (data_after["n"] != rows or data_after["payload_bytes"] != payload_bytes
+                or data_after["versions"] != workload_result["writes"]):
+            raise RuntimeError("steady workload did not preserve the frozen data set")
+        runtime_metrics = summarize_runtime_metrics(
+            metric_samples, self.state["stores"], before.get("peer_counts") or None)
+        return {"at": utc(), "density_membership_sha256": before["membership_sha256"],
+                "samples": samples, "sample_interval_seconds": interval,
+                "sampled_file_peaks": peaks, "workload": workload_result,
+                "runtime_metrics": runtime_metrics,
+                "sampled_mounts": summarize_mount_observations(storage_samples, self.state["stores"]),
+                "data_after": data_after,
+                "peak_scope": "sampled upper observations only; continuous peaks require external telemetry"}
+
     def steady(self, seconds, interval, concurrency, write_percent, *,
                density_label="default", steady_label="default"):
         """Run the frozen workload while collecting resource samples."""
@@ -1457,57 +1591,26 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
             raise RuntimeError("steady workload requires an uncontaminated frozen data set")
 
         self.phase_name = "steady-workload"
-        before = self.census()
-        self.capture_volumes()
-        peaks = {}
-        metric_samples = []
-        storage_samples = []
-        samples = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            workload = pool.submit(self.run_steady_workload, rows, seconds, concurrency, write_percent)
-            while True:
-                metric_samples.append(self.capture_metrics("steady-workload"))
-                sample = self.capture_storage("steady-workload")
-                storage_samples.append(sample)
-                for store_id, values in sample["stores"].items():
-                    peak = peaks.setdefault(store_id, {})
-                    for key in ("data_file_bytes", "data_allocated_bytes", "tikv_log_bytes"):
-                        peak[key] = max(peak.get(key, 0), values[key])
-                samples += 1
-                if workload.done():
-                    break
-                time.sleep(interval)
-            workload_result = workload.result()
-        after = self.census()
-        if before["membership_sha256"] != after["membership_sha256"]:
-            raise RuntimeError("Region layout changed during the steady workload")
-        summary = self.sql(verification_sql)
-        if not isinstance(summary, list) or len(summary) != 1:
-            raise RuntimeError("steady workload data verification returned an invalid summary")
-        values = {key.lower(): value for key, value in summary[0].items()}
+        scheduler = None
         try:
-            data_after = {key: int(values[key]) for key in ("n", "payload_bytes", "versions")}
-        except (KeyError, TypeError, ValueError) as error:
-            raise RuntimeError("steady workload data verification omitted fields") from error
-        if (data_after["n"] != rows or data_after["payload_bytes"] != payload_bytes
-                or data_after["versions"] != workload_result["writes"]):
-            raise RuntimeError("steady workload did not preserve the frozen data set")
-        runtime_metrics = summarize_runtime_metrics(
-            metric_samples, self.state["stores"], before.get("peer_counts") or None)
-        result = {"at": utc(), "density_membership_sha256": before["membership_sha256"],
-                  "samples": samples, "sample_interval_seconds": interval,
-                  "sampled_file_peaks": peaks, "workload": workload_result,
-                  "runtime_metrics": runtime_metrics,
-                  "sampled_mounts": summarize_mount_observations(storage_samples, self.state["stores"]),
-                  "data_before": data_before, "data_after": data_after,
-                  "peak_scope": "sampled upper observations only; continuous peaks require external telemetry"}
+            self.freeze_steady_scheduling(steady_label)
+            result = self.collect_steady_window(rows, payload_bytes, seconds, interval, concurrency,
+                                                write_percent, verification_sql)
+        finally:
+            scheduler = self.restore_steady_scheduling()
+        if scheduler is None or scheduler.get("state") != "restored":
+            raise RuntimeError("steady workload did not restore PD scheduling")
+        result.update(data_before=data_before,
+                      scheduler_window={key: scheduler[key] for key in
+                                        ("original", "frozen", "frozen_at", "restored_at")})
         if density_label != "default" or steady_label != "default":
             result.update(density_label=density_label, steady_label=steady_label)
         self.save(result_name, result)
+        workload_result = result["workload"]
         self.record("steady-workload-complete", operations=workload_result["operations"],
                     throughput_ops_per_second=workload_result["throughput_ops_per_second"],
                     reads=workload_result["reads"], writes=workload_result["writes"],
-                    samples=samples, density_label=density_label, steady_label=steady_label)
+                    samples=result["samples"], density_label=density_label, steady_label=steady_label)
         return result
 
     def region(self, region_id):
