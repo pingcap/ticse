@@ -405,7 +405,10 @@ impl LockResolver {
             unreachable!()
         };
 
-        let custom_req = modifies_to_requests(&kvrpcpb::Context::default(), &mut write_data);
+        let custom_req = modifies_to_requests(&kvrpcpb::Context::default(), &mut write_data)
+            .map_err(|err| -> Error {
+                box_err!("failed to encode restored lock resolution: {}", err)
+            })?;
         let guard = self.apply_locks.lock(shard.id).await;
         rfstore::store::apply_custom_log_in_recover(
             &self.en,

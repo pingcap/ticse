@@ -16,6 +16,7 @@ mod test_cdc;
 mod test_cold_region;
 mod test_committed_lock_scan;
 mod test_compaction;
+mod test_custom_log_encoding;
 mod test_disk_usage;
 mod test_encryption_auto_rotate;
 mod test_load_data;
