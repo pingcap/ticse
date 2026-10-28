@@ -459,7 +459,7 @@ class GroupedProfileTests(unittest.TestCase):
                     'membership_sha256':'membership'}
             with mock.patch.object(exp,'sql',return_value=[]) as sql, \
                     mock.patch.object(exp,'load_density_rows',return_value=data) as load, \
-                    mock.patch.object(exp,'table_regions',return_value=[100,101,102,103]), \
+                    mock.patch.object(exp,'_density_table_regions',return_value=[100,101,102,103]), \
                     mock.patch.object(exp,'region_inventory',return_value=regions), \
                     mock.patch.object(exp,'compatible',return_value=True), \
                     mock.patch.object(exp,'census',return_value=census) as census_call, \
@@ -512,6 +512,45 @@ class GroupedProfileTests(unittest.TestCase):
                                            attempt=1,reason='connection reset')
             sleep.assert_called_once_with(1)
 
+    def test_prepare_density_resumes_only_an_exact_prepared_table(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw),'high')
+            intent={'schema_version':1,'table':run.DENSITY_TABLE,'seed':run.DENSITY_SEED,
+                    'target_regions':4,'rows':16,'value_bytes':8,'payload_bytes':128,
+                    'key_range':[0,16],'density_label':'resume'}
+            exp.save('density-intent-resume.json',intent)
+            data={'n':16,'payload_bytes':128,'checksum':1234,'versions':0,
+                  'min_id':0,'max_id':15}
+            regions=[{'id':rid,'peers':[]} for rid in range(100,104)]
+            census={'region_count':6,'peer_counts':{'1':3,'2':3,'3':3,'4':3,'5':6},
+                    'membership_sha256':'membership'}
+            with mock.patch.object(exp,'_density_table_regions',return_value=[100,101,102,103]) as layout, \
+                    mock.patch.object(exp,'load_density_rows',return_value=data) as load, \
+                    mock.patch.object(exp,'region_inventory',return_value=regions), \
+                    mock.patch.object(exp,'compatible',return_value=True), \
+                    mock.patch.object(exp,'census',return_value=census), \
+                    mock.patch.object(exp,'sql') as sql, mock.patch.object(exp,'record'):
+                result=exp.prepare_density(4,16,8,density_label='resume')
+            sql.assert_not_called()
+            load.assert_called_once_with(16,8)
+            self.assertEqual(layout.call_args_list,[mock.call(4,16),
+                                                    mock.call(4,16,incomplete_ok=True)])
+            self.assertEqual(result['actual_table_regions'],4)
+
+    def test_region_inventory_retries_a_truncated_transport_response(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,regions=self.grouped(Path(raw),'high')
+            truncated=json.JSONDecodeError('truncated','{',1)
+            with mock.patch.object(exp,'pd',side_effect=[truncated,
+                                                        {'count':len(regions),'regions':regions}]), \
+                    mock.patch.object(exp,'record') as record, \
+                    mock.patch.object(run.time,'sleep') as sleep:
+                self.assertEqual([region['id'] for region in exp.region_inventory()],
+                                 sorted(region['id'] for region in regions))
+            record.assert_called_once_with('pd-region-inventory-retry',attempt=1,
+                                           reason=str(truncated))
+            sleep.assert_called_once_with(1)
+
     def test_named_density_stage_preserves_default_evidence(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,_=self.grouped(Path(raw),'high')
@@ -525,7 +564,7 @@ class GroupedProfileTests(unittest.TestCase):
             exp.save('density.json',{'immutable':'default'})
             with mock.patch.object(exp,'sql',return_value=[]), \
                     mock.patch.object(exp,'load_density_rows',return_value=data), \
-                    mock.patch.object(exp,'table_regions',return_value=[100,101,102,103]), \
+                    mock.patch.object(exp,'_density_table_regions',return_value=[100,101,102,103]), \
                     mock.patch.object(exp,'region_inventory',return_value=regions), \
                     mock.patch.object(exp,'compatible',return_value=True), \
                     mock.patch.object(exp,'census',return_value=census), \

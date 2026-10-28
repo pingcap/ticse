@@ -240,6 +240,7 @@ DENSITY_SEED = "witness-density-v1"
 STEADY_WORKLOAD_SEED = "witness-steady-v1"
 DENSITY_SPLIT_BATCH = 256
 DENSITY_SPLIT_RETRIES = 5
+PD_INVENTORY_RETRIES = 5
 DENSITY_MAX_REGIONS = 10_000
 DENSITY_MAX_PAYLOAD_BYTES = 1024**3
 SQL_HOST = "tc-tidb-0.tc-tidb-peer"
@@ -1090,6 +1091,43 @@ class Experiment:
             raise RuntimeError("SHOW TABLE returned invalid or duplicate Region IDs")
         return region_ids
 
+    def _density_table_regions(self, target, row_count, *, incomplete_ok=False):
+        """Return Region IDs only after proving every deterministic split boundary."""
+        raw = self.sql(f"SHOW TABLE `{self.database}`.`{DENSITY_TABLE}` REGIONS")
+        if not isinstance(raw, list):
+            raise RuntimeError("SHOW TABLE returned an invalid density Region list")
+        if incomplete_ok and len(raw) < target:
+            return None
+        if len(raw) != target:
+            raise RuntimeError("SHOW TABLE does not match the frozen density Region count")
+        regions = []
+        for item in raw:
+            if not isinstance(item, dict):
+                raise RuntimeError("SHOW TABLE returned an invalid Region row")
+            values = {key.lower(): value for key, value in item.items()}
+            try:
+                region_id = int(values["region_id"])
+                start = str(values["start_key"])
+                end = str(values["end_key"])
+            except (KeyError, TypeError, ValueError) as error:
+                raise RuntimeError("SHOW TABLE omitted Region range fields") from error
+            regions.append((region_id, start, end))
+        ids = [region_id for region_id, _, _ in regions]
+        if any(region_id <= 0 for region_id in ids) or len(set(ids)) != target:
+            raise RuntimeError("SHOW TABLE returned invalid or duplicate Region IDs")
+
+        def handle(value):
+            match = re.fullmatch(r"t_[0-9]+_r(?:_(-?[0-9]+))?", value)
+            return None if match is None or match.group(1) is None else int(match.group(1))
+
+        boundaries = [(row_count * index) // target for index in range(target + 1)]
+        for index, (_, start, end) in enumerate(regions):
+            if index and handle(start) != boundaries[index]:
+                raise RuntimeError("SHOW TABLE Region order differs from the frozen split boundaries")
+            if index + 1 < target and handle(end) != boundaries[index + 1]:
+                raise RuntimeError("SHOW TABLE Region end differs from the frozen split boundaries")
+        return ids
+
     def fault_probe_rows(self, affected_region_ids):
         """Choose one existing row from every affected density-table Region."""
         density_path = self.directory / "density.json"
@@ -1105,37 +1143,12 @@ class Experiment:
                 or any(isinstance(value, bool) or not isinstance(value, int) or value <= 0
                        for value in frozen_ids) or len(set(frozen_ids)) != target):
             raise RuntimeError("density result has no exact application Region layout")
-        raw = self.sql(f"SHOW TABLE `{self.database}`.`{DENSITY_TABLE}` REGIONS")
-        if not isinstance(raw, list) or len(raw) != target:
-            raise RuntimeError("SHOW TABLE no longer matches the frozen density Region count")
-        regions = []
-        for item in raw:
-            if not isinstance(item, dict):
-                raise RuntimeError("SHOW TABLE returned an invalid Region row")
-            values = {key.lower(): value for key, value in item.items()}
-            try:
-                region_id = int(values["region_id"])
-                start = str(values["start_key"])
-                end = str(values["end_key"])
-            except (KeyError, TypeError, ValueError) as error:
-                raise RuntimeError("SHOW TABLE omitted Region range fields") from error
-            regions.append((region_id, start, end))
-        ids = [region_id for region_id, _, _ in regions]
-        if len(set(ids)) != target or set(ids) != set(frozen_ids):
+        ids = self._density_table_regions(target, row_count)
+        if set(ids) != set(frozen_ids):
             raise RuntimeError("application Region identity changed after density preparation")
-
-        def handle(value):
-            match = re.fullmatch(r"t_[0-9]+_r(?:_(-?[0-9]+))?", value)
-            return None if match is None or match.group(1) is None else int(match.group(1))
-
         boundaries = [(row_count * index) // target for index in range(target + 1)]
-        for index, (_, start, end) in enumerate(regions):
-            if index and handle(start) != boundaries[index]:
-                raise RuntimeError("SHOW TABLE Region order differs from the frozen split boundaries")
-            if index + 1 < target and handle(end) != boundaries[index + 1]:
-                raise RuntimeError("SHOW TABLE Region end differs from the frozen split boundaries")
         representatives = {region_id: boundaries[index]
-                           for index, (region_id, _, _) in enumerate(regions)}
+                           for index, region_id in enumerate(ids)}
         selected = {region_id: representatives[region_id]
                     for region_id in ids if region_id in affected_region_ids}
         if not selected:
@@ -1331,33 +1344,38 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
         if density_label != "default":
             intent["density_label"] = density_label
         intent_path = self.directory / intent_name
-        if intent_path.exists() and json.loads(intent_path.read_text()) != intent:
+        resume = intent_path.exists()
+        if resume and json.loads(intent_path.read_text()) != intent:
             raise RuntimeError("density intent is immutable for one run directory")
         if (self.directory / result_name).exists():
             raise RuntimeError("density stage result already frozen; use a new density label")
-        if not intent_path.exists():
+        if not resume:
             self.save(intent_name, intent)
 
         self.phase_name = "prepare-density"
-        self.sql(f"CREATE DATABASE IF NOT EXISTS `{self.database}`")
-        self.sql(f"DROP TABLE IF EXISTS `{self.database}`.`{DENSITY_TABLE}`")
-        self.sql(f"CREATE TABLE `{self.database}`.`{DENSITY_TABLE}` "
-                 "(id BIGINT PRIMARY KEY, v VARBINARY(32768), version BIGINT NOT NULL DEFAULT 0)")
-        boundaries = [(rows * index) // target_regions for index in range(1, target_regions)]
-        if len(boundaries) != len(set(boundaries)) or any(value <= 0 or value >= rows for value in boundaries):
-            raise RuntimeError("density split boundaries are not exact and unique")
-        for start in range(0, len(boundaries), DENSITY_SPLIT_BATCH):
-            values = ", ".join(f"({value})" for value in boundaries[start:start + DENSITY_SPLIT_BATCH])
-            self._split_density_batch(
-                f"SPLIT TABLE `{self.database}`.`{DENSITY_TABLE}` BY {values}", start)
+        if resume:
+            # A previous attempt may have completed the expensive deterministic
+            # split but failed while transferring the large PD inventory. Never
+            # adopt a partial or differently split table.
+            self._density_table_regions(target_regions, rows)
+        else:
+            self.sql(f"CREATE DATABASE IF NOT EXISTS `{self.database}`")
+            self.sql(f"DROP TABLE IF EXISTS `{self.database}`.`{DENSITY_TABLE}`")
+            self.sql(f"CREATE TABLE `{self.database}`.`{DENSITY_TABLE}` "
+                     "(id BIGINT PRIMARY KEY, v VARBINARY(32768), version BIGINT NOT NULL DEFAULT 0)")
+            boundaries = [(rows * index) // target_regions for index in range(1, target_regions)]
+            if len(boundaries) != len(set(boundaries)) or any(value <= 0 or value >= rows for value in boundaries):
+                raise RuntimeError("density split boundaries are not exact and unique")
+            for start in range(0, len(boundaries), DENSITY_SPLIT_BATCH):
+                values = ", ".join(f"({value})" for value in boundaries[start:start + DENSITY_SPLIT_BATCH])
+                self._split_density_batch(
+                    f"SPLIT TABLE `{self.database}`.`{DENSITY_TABLE}` BY {values}", start)
 
         data = self.load_density_rows(rows, value_bytes)
 
         def complete_table_layout():
-            region_ids = self.table_regions(DENSITY_TABLE)
-            if len(region_ids) > target_regions:
-                raise RuntimeError("density table has more Regions than the frozen target")
-            if len(region_ids) < target_regions:
+            region_ids = self._density_table_regions(target_regions, rows, incomplete_ok=True)
+            if region_ids is None:
                 return None
             inventory = {region["id"]: region for region in self.region_inventory()}
             if any(region_id not in inventory for region_id in region_ids):
@@ -1706,7 +1724,15 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
 
     def region_inventory(self):
         """Read every Region from this isolated PD, rejecting partial/duplicate lists."""
-        payload = self.pd("/pd/api/v1/regions")
+        for attempt in range(1, PD_INVENTORY_RETRIES + 1):
+            try:
+                payload = self.pd("/pd/api/v1/regions")
+                break
+            except (json.JSONDecodeError, RuntimeError, urllib.error.URLError) as error:
+                if attempt == PD_INVENTORY_RETRIES:
+                    raise RuntimeError("PD Region inventory transport failed after retries") from error
+                self.record("pd-region-inventory-retry", attempt=attempt, reason=str(error)[:500])
+                time.sleep(min(2**(attempt - 1), 5))
         regions = payload.get("regions")
         if not isinstance(regions, list) or not regions or payload.get("count") != len(regions):
             raise RuntimeError("PD did not return a complete nonempty Region inventory")
