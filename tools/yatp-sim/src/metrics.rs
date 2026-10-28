@@ -122,9 +122,8 @@ impl KeyspaceMetricStore {
         let create_queue_length = queue_length.clone();
         let keyspace_metrics = KeyspaceMetrics::new(
             fair_queue_keyspace_count,
-            move |keyspace_id| {
-                let keyspace_id = keyspace_id.to_string();
-                let labels = [keyspace_id.as_str()];
+            move |keyspace_id: &str| {
+                let labels = [keyspace_id];
                 KeyspaceInnerMetrics::new(
                     create_queue_length.with_label_values(&labels),
                     queue_task_slice_waits.with_label_values(&labels),
@@ -1398,7 +1397,7 @@ fn task_runtime_label(task: &TaskMetricsReport) -> String {
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use tikv_util::config::ReadableDuration;
+    use tikv_util::{config::ReadableDuration, yatp_pool::KeyspaceMetricsKey};
 
     use super::*;
 
@@ -1473,7 +1472,9 @@ slice-cpu-us = 5
         config.read_pool.keyspace_fairness.enabled = true;
         let (keyspaces, tasks) = descriptors();
         let metric_store = KeyspaceMetricStore::new().unwrap();
-        let keyspace_metrics = metric_store.keyspace_metrics().get_keyspace_metrics(1);
+        let keyspace_metrics = metric_store
+            .keyspace_metrics()
+            .get_keyspace_metrics(KeyspaceMetricsKey::Keyspace(1));
         let mut recorder = MetricsRecorder::new(
             &config,
             keyspaces,

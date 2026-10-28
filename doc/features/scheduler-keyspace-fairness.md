@@ -34,6 +34,11 @@ The read pool keeps its own configuration, workers and virtual-time ledger.
 - `max-time-slice-us` controls cooperative wall-time rescheduling independently
   of the accounting clock. The allowed range is 100 through 100000 microseconds.
   Zero disables installation of the cooperative context for queue-only tests.
+- `max-active-keyspaces` bounds the fair queue's groups for nodes with many
+  keyspaces: 0 (the default) gives every keyspace its own group, and a value K
+  from 2 through 32 keeps at most K heavy keyspaces in their own groups and
+  hashes all others into K / 2 shared lanes. See
+  [the design](large-scale-keyspace-fairness.md).
 
 ## Execution contract
 
@@ -44,7 +49,9 @@ a tenant context retain the default keyspace; tenant continuations retain their
 command context. The metadata survives async waits and wakeups.
 
 The pool reuses `YatpKeyspaceFairQueue`, with a multilevel queue inside each
-keyspace, and `KeyspaceFairnessRecorder`, shared with the read pool. Every poll
+group, and `KeyspaceFairnessRecorder`, shared with the read pool. With
+`max-active-keyspaces`, keyspaces in one shared lane share its multilevel queue.
+Slices queued before promotion migrate to the dedicated group when popped. Every poll
 is charged, including internal work and work after a pipelined RPC response.
 Async snapshot, flow-control and raft waits between polls are excluded. No read
 CPU controller or per-keyspace task cap is installed. Existing scheduler
