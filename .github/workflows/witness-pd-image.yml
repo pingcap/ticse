@@ -89,8 +89,10 @@ jobs:
           printf '%s\n' "$version"
           actual_sha="$(printf '%s\n' "$version" | sed -n 's/^Git Commit Hash: //p')"
           actual_release="$(printf '%s\n' "$version" | sed -n 's/^Release Version: //p')"
+          actual_kernel="$(printf '%s\n' "$version" | sed -n 's/^Kernel Type: //p')"
           test "$actual_sha" = "$PD_SHA"
           test "$actual_release" = "$PD_RELEASE_VERSION"
+          test "$actual_kernel" = "Next Generation"
           docker run --rm --pull=never --network none --platform linux/amd64 \
             --entrypoint sha256sum "$PD_IMAGE" /pd-server
 

@@ -153,6 +153,8 @@ class ManifestTests(unittest.TestCase):
             self.assertIsInstance(log_config['log']['file']['max-size'], int)
             self.assertIsInstance(log_config['log']['file']['max-backups'], int)
             self.assertIsInstance(component_config(full, 'pd')['schedule']['max-merge-region-size'], int)
+            self.assertEqual(component_config(full, 'pd')['schedule']['low-space-ratio'], 1.0)
+            self.assertEqual(component_config(full, 'pd')['schedule']['high-space-ratio'], 0.99)
             self.assertEqual(full['tikv']['storageClassName'], 'fast-disks')
             self.assertEqual(logs['tikv']['storageClassName'], 'local-path')
             for spec in [full, logs]:
@@ -1545,7 +1547,7 @@ class PdImageSourceTests(unittest.TestCase):
     def test_public_draft_head_and_ancestor_are_accepted(self):
         api=mock.Mock(return_value=self.pull())
         value=pd_source.verify(PD_SHA,api)
-        self.assertEqual(value['image'],'hub.pingcap.net/sunxiaoguang/serverless/pd:pd-logonly-'+PD_SHA+'-amd64-r2')
+        self.assertEqual(value['image'],'hub.pingcap.net/sunxiaoguang/serverless/pd:pd-logonly-'+PD_SHA+'-amd64-r3')
         api.assert_called_once_with('repos/tikv/pd/pulls/11370')
         api=mock.Mock(side_effect=[self.pull(),{'status':'ahead','merge_base_commit':{'sha':SHA}}])
         self.assertEqual(pd_source.verify(SHA,api)['pr_head_sha'],PD_SHA)
@@ -1591,10 +1593,11 @@ class PdImageSourceTests(unittest.TestCase):
         }
 '''
         release='v9.0.0-beta.2.pre'
-        exact='Release Version: '+release+'\nGit Commit Hash: '+PD_SHA
+        exact='Release Version: '+release+'\nKernel Type: Next Generation\nGit Commit Hash: '+PD_SHA
         fixtures=[('exact',exact,0,0,0),('wrong','Release Version: '+release+'\nGit Commit Hash: '+SHA,0,0,1),
                   ('short','Release Version: '+release+'\nGit Commit Hash: '+PD_SHA[:12],0,0,1),
                   ('duplicate',exact+'\nGit Commit Hash: '+PD_SHA,0,0,1),
+                  ('classic kernel',exact.replace('Next Generation','Classic'),0,0,1),
                   ('wrong release','Release Version: v0.0.0\nGit Commit Hash: '+PD_SHA,0,0,1),
                   ('missing','Git Commit Hash: '+PD_SHA,0,0,1),
                   ('version process failed',exact,17,0,17),('checksum process failed',exact,0,19,19)]
@@ -1628,13 +1631,14 @@ class PdImageSourceTests(unittest.TestCase):
         self.assertIn('"$PD_IMAGE" --version',runtime)
         self.assertIn('test "$actual_sha" = "$PD_SHA"',runtime)
         self.assertIn('test "$actual_release" = "$PD_RELEASE_VERSION"',runtime)
+        self.assertIn('test "$actual_kernel" = "Next Generation"',runtime)
         self.assertIn('--entrypoint sha256sum "$PD_IMAGE" /pd-server',runtime)
         self.assertNotIn('HARBOR_TOKEN',runtime)
         self.assertNotIn('GH_TOKEN',runtime)
         self.assertIn('check_companion_image_absent.py',workflow)
         self.assertIn('group: witness-pd-image-publication',workflow)
         dockerfile=(SOURCE/'Dockerfile.pd').read_text()
-        self.assertIn('make DASHBOARD=0 SWAGGER=0 RELEASE_VERSION="$PD_RELEASE_VERSION" build',dockerfile)
+        self.assertIn('make NEXT_GEN=1 DASHBOARD=0 SWAGGER=0 RELEASE_VERSION="$PD_RELEASE_VERSION" build',dockerfile)
         self.assertIn('ARG PD_RELEASE_VERSION',dockerfile)
         self.assertIn('FROM registry-mirror.pingcap.net/library/golang:1.27.3-alpine@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS builder',dockerfile)
         self.assertNotIn('ARG GITHUB_TOKEN',dockerfile)

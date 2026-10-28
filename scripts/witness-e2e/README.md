@@ -72,16 +72,16 @@ Record the run URL and build source SHA. The worker must use the same source.
 
 PD's ordinary `PD Docker Image` workflow only builds an image. The scoped
 `Witness PD companion image` workflow publishes only
-`hub.pingcap.net/sunxiaoguang/serverless/pd:pd-logonly-<full-PD-SHA>-amd64-r2`.
+`hub.pingcap.net/sunxiaoguang/serverless/pd:pd-logonly-<full-PD-SHA>-amd64-r3`.
 It fixes the source repository to `jiadebin/pd`, verifies the requested commit
 against public open draft PR 11370's head/ancestry, and builds only the binaries.
 The PD Dockerfile's ordinary default `make` target also runs tests, so this
-workflow uses the reviewed `Dockerfile.pd` with explicit `make ... build`.
+workflow uses the reviewed `Dockerfile.pd` with explicit `NEXT_GEN=1 make ... build`.
 Before publication, a network-isolated container runs the final image binary
 and must report the exact full source SHA and the configured semver-compatible
 release metadata. The release metadata uses the source commit's validated
 ancestor release; source identity remains the independently checked full SHA.
-CI records `/pd-server` SHA256 so an
+CI also requires `Kernel Type: Next Generation` and records `/pd-server` SHA256 so an
 independent digest-based rootfs export can confirm the published binary matches.
 The builder uses Go 1.27.3, matching the companion PD source requirement; its
 domestic digest is independently checked for linux/amd64 and the declared Go
@@ -208,6 +208,11 @@ LogOnly Stores. `store-class` labels are placement hints; immutable
 Component configs are emitted as literal TOML strings because the deployed RMS
 generic JSON-config path converts integer values to floats; using the map form
 would make PD and TiKV reject integer-only options during startup.
+The resource pool's local PVs share an unquotaed host filesystem, so TiKV's
+small declared PVC capacity can report zero logical available bytes after host
+usage is subtracted. This isolated, payload-capped fixture sets PD
+`low-space-ratio=1.0` and `high-space-ratio=0.99` to keep replica scheduling
+functional; this test-only override must not be copied to production.
 The typed test-infra `TiDBClusterComponentSpec` omits node selectors and extended
 volume/affinity fields, but its creation path deliberately merges the raw spec
 into an unstructured TiDBCluster and the pinned Operator CRD supports

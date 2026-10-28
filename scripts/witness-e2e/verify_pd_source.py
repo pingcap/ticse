@@ -15,7 +15,7 @@ import urllib.request
 PD_REPOSITORY = "jiadebin/pd"
 UPSTREAM_PR = "repos/tikv/pd/pulls/11370"
 IMAGE_REPOSITORY = "hub.pingcap.net/sunxiaoguang/serverless/pd"
-IMAGE_REVISION = 2
+IMAGE_REVISION = 3
 
 
 def resolve_sha(event_name: str, ref: str, requested_sha: str) -> str:

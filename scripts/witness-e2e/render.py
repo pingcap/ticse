@@ -8,6 +8,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -103,6 +104,8 @@ def toml_config(config: dict) -> str:
             return "true" if value else "false"
         if isinstance(value, int):
             return str(value)
+        if isinstance(value, float) and math.isfinite(value):
+            return repr(value)
         if isinstance(value, str):
             return json.dumps(value)
         if isinstance(value, list) and all(isinstance(item, str) for item in value):
@@ -295,7 +298,12 @@ def render(args) -> tuple[dict, dict]:
         value["livenessProbe"] = {"initialDelaySeconds": 3600}
     pd = component(pd_repo, pd_tag, 1, "500m", "1Gi", storageClassName="local-path",
                    config={"schedule": {"enable-witness": True, "max-merge-region-size": 0,
-                                          "max-store-down-time": "1h"},
+                                          "max-store-down-time": "1h",
+                                          # The test pool's local PVs share an unquotaed host filesystem.
+                                          # TiKV therefore reports zero logical available bytes when host
+                                          # usage exceeds the small requested PVC capacity. Disable PD's
+                                          # target-space filter only for this payload-capped fixture.
+                                          "low-space-ratio": 1.0, "high-space-ratio": 0.99},
                            "replication": {"enable-placement-rules": True},
                            "keyspace": {"pre-alloc": ["witness_e2e"]}},
                    livenessProbe={"initialDelaySeconds": 3600})
