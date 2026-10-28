@@ -859,14 +859,6 @@ Property handling during flush:
 - Apply flush verifies last memtable SnapVersion matches L0 SnapVersion.
 - Mismatch is fatal to avoid silent divergence.
 - After apply, the flushed memtable is freed asynchronously.
-- `flush_shard_for_replay` synchronously flushes an inactive, initial-flushed
-  shard while its caller pauses writes and owns `ShardMeta`. It uses the current
-  source write sequence and applies only the physical flush, preserving both
-  metadata sequences. It bypasses background ChangeSet notification and does
-  not publish a checkpoint; callers must release snapshots pinning memtables.
-- Replay flush opens files from build buffers before applying the flush. With
-  IA enabled, large split Write CF L0s keep only local metadata; mixed L0s and
-  Lock/Extra CF stay local. Snapshots and async merges account for IA L0s.
 
 Why:
 

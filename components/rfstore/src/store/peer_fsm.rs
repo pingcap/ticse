@@ -902,8 +902,9 @@ impl<'a> PeerMsgHandler<'a> {
                 current_size,
                 callback,
             } => self.on_force_switch_mem_table(current_size, callback),
-            // TODO: unify name of the following four messages.
-            // RaftLogExport is legacy name.
+            // TODO: Group these four operations under one CasualMessage variant carrying
+            // a raft_group_backup-owned message enum, and move their dispatch into that
+            // module. Use RaftGroupBackup naming consistently; RaftLogExport is legacy.
             CasualMessage::ExportRaftGroupBackup {
                 requested,
                 ready,

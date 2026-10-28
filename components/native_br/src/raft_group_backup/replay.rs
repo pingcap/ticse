@@ -29,8 +29,9 @@ use crate::{
 pub type BatchId = u64;
 
 /// Replay progress last reported by a Region worker. The export retains the
-/// source identity and target; its snapshot represents the last successful
-/// flush, which can precede the consumed index.
+/// source identity and target; its snapshot describes the current file layout
+/// and properties. Once the Region reaches its target, tail memtables remain
+/// in the session's engine.
 pub struct RegionProgress {
     pub consumed_index: u64,
     pub export: RegionExport,
@@ -49,7 +50,7 @@ struct ReplayRegion {
 
 struct PendingBatch {
     remaining: usize,
-    // Replay submissions retain their source through the last apply and flush.
+    // Replay submissions retain their source until every input is consumed.
     // Snapshot loads have no archive batch to retain.
     _batch: Option<ReplayBatch>,
 }
@@ -103,7 +104,8 @@ impl ReplaySession {
     /// Submits initial snapshots for new Regions as one batch. Loading uses the
     /// existing workers alongside submitted replay work. Collect its completion
     /// before submitting inputs for these Regions. Region IDs must be new to
-    /// the session, including IDs reserved by earlier loads.
+    /// the session, including IDs reserved by earlier loads. Shards already
+    /// loaded from these snapshots by the restore cluster are reused.
     pub fn load(&mut self, exports: Vec<RegionExport>) -> Result<BatchId> {
         self.ensure_healthy()?;
         let mut region_ids = HashSet::with_capacity(exports.len());
@@ -128,6 +130,7 @@ impl ReplaySession {
             }
             let metas = prepared
                 .iter()
+                .filter(|(id, _)| engine.get_shard(**id).is_none())
                 .map(|(&id, (_, _, meta))| (id, meta.clone()))
                 .collect();
             engine.load_shards(
@@ -143,7 +146,7 @@ impl ReplaySession {
                     shard.update_write_sequence_on_recover(snapshot_index);
                     meta.engine_id = engine.get_engine_id();
                     // Normalize self-contained snapshots even when the input
-                    // already covers its target and no replay flush occurs.
+                    // already covers its target.
                     export.mut_state().mut_initial_snapshot().snapshot_data =
                         encode_snap_data(&region, &meta.to_change_set()).to_vec();
                     let replayer = Replayer::new(
@@ -255,18 +258,17 @@ impl ReplaySession {
                 ReplayCompletion::Applied {
                     region_id,
                     batch_id,
-                    mut replayer,
+                    replayer,
                     result,
                 } => {
                     let region = self.regions.get_mut(&region_id).unwrap().as_mut().unwrap();
                     region.progress.consumed_index = replayer.consumed_index();
-                    if let Some(snapshot) = replayer.take_flushed_snapshot() {
-                        let state = region.progress.export.mut_state();
-                        let mut dependencies = state.take_dependency_objects().into_vec();
-                        dependencies.retain(|dependency| dependency.index > snapshot.index);
-                        state.set_dependency_objects(dependencies.into());
-                        state.set_initial_snapshot(snapshot);
-                    }
+                    let snapshot = replayer.snapshot();
+                    let state = region.progress.export.mut_state();
+                    let mut dependencies = state.take_dependency_objects().into_vec();
+                    dependencies.retain(|dependency| dependency.index > snapshot.index);
+                    state.set_dependency_objects(dependencies.into());
+                    state.set_initial_snapshot(snapshot);
                     region.execution = RegionExecution::Ready(replayer);
                     if let Err(err) = result {
                         self.failed = true;
@@ -292,9 +294,7 @@ impl ReplaySession {
         self.batches.len()
     }
 
-    /// Borrows loaded Regions' latest execution and flushed export states.
-    /// Reading progress neither flushes data nor changes the session's
-    /// lifecycle.
+    /// Borrows loaded Regions' latest execution and metadata states.
     pub fn regions(&self) -> impl Iterator<Item = &RegionProgress> + '_ {
         self.regions
             .values()
@@ -359,7 +359,7 @@ impl ReplaySession {
     }
 }
 
-fn validate_export(export: &RegionExport) -> Result<(metapb::Region, ShardMeta)> {
+pub(super) fn validate_export(export: &RegionExport) -> Result<(metapb::Region, ShardMeta)> {
     let region_id = export.region_id;
     let state = export.get_state();
     if !state.has_initial_snapshot() {

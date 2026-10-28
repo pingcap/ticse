@@ -7,24 +7,19 @@ use std::{fs, future::Future, path::PathBuf, sync::Arc};
 
 use api_version::ApiV2;
 use cloud_encryption::MasterKey;
-use cloud_server::TikvServer;
-use file_system::{IoRateLimitMode, IoRateLimiter};
 use futures::{
     Stream, StreamExt, TryStreamExt,
     stream::{FusedStream, FuturesOrdered},
 };
-use kvengine::{dfs::Dfs, limiter::StoreLimiter};
+use kvengine::{Engine, ShardMeta, dfs::Dfs};
 use pd_client::{PdClient, pd_control::PdControl};
 use rfenginepb::RaftGroupBackupMeta;
 use tempfile::Builder as TempDirBuilder;
-use tikv::config::TikvConfig;
-use tikv_util::defer;
 use tokio::runtime::Runtime;
 
 use super::{
-    SHARD_META_ENGINE_ID,
     manifest::load_backup_meta,
-    replay::ReplaySession,
+    replay::{ReplaySession, validate_export},
     source::{ReplayBatch, SegmentDownloader},
 };
 use crate::{
@@ -33,9 +28,8 @@ use crate::{
     region_scan::keyspace_region_range,
     restore::RestoreConfig,
     restore_keyspace::{
-        BackupCluster, MetaIterator, ReportRestoreStepTrait, RestoreStep, RestoredKeyspace,
-        SnapshotNoopRecovery, replay_engine_config, resolve_flush_and_restore_cluster,
-        resolve_master_key,
+        BackupCluster, ReportRestoreStepTrait, RestoreStep, RestoredKeyspace,
+        resolve_flush_and_restore_cluster, resolve_master_key,
     },
 };
 
@@ -51,9 +45,9 @@ pub struct RestoreContext {
 
 /// Restores one keyspace from a self-contained raft-group backup meta.
 ///
-/// Segment replay produces durable snapshots in its own KVEngine. The remaining
-/// lock resolution, flush, region alignment, snapshot delivery, and file
-/// retention stages are shared with normal native BR restoration.
+/// Segment replay uses the restore cluster's KVEngine. Lock resolution, final
+/// flush, region alignment, snapshot delivery, and file retention are shared
+/// with normal native BR restoration.
 pub fn restore_keyspace(
     keyspace_id: u32,
     target_keyspace_id: u32,
@@ -103,31 +97,11 @@ pub fn restore_keyspace(
     let source_cluster_id = backup_meta.cluster_id;
     let master_key =
         resolve_master_key(&context.dfs, &context.config.security, context.master_key)?;
-    reporter.report_step(RestoreStep::ReplayRaftGroupBackup);
-    let replay_config =
-        replay_engine_config(&working_path.join("replay"), &context.config.security);
-    let backup_meta = replay_backup(
-        backup_meta,
-        &replay_config,
-        context.pd_client.clone(),
-        context.dfs.clone(),
-        master_key.clone(),
-        context.config.raft_group_backup_prefetch,
-        reporter.clone(),
-    )?;
     let snapshots = backup_meta
         .regions
         .iter()
-        .map(|region| {
-            rfstore::store::peer_storage::decode_snap_data(
-                &region.get_state().get_initial_snapshot().snapshot_data,
-            )
-            // The session validates loaded snapshots and encodes every replay
-            // flush itself. replay_backup also checks final target coverage.
-            .expect("replay snapshot must retain a valid encoding")
-            .1
-        })
-        .collect::<Vec<_>>();
+        .map(|export| validate_export(export).map(|(_, meta)| meta.to_change_set()))
+        .collect::<Result<Vec<_>>>()?;
     reporter.report_step(RestoreStep::ExtractBackupShards);
     let mut cluster = BackupCluster::of_snapshots(
         source_cluster_id,
@@ -143,6 +117,16 @@ pub fn restore_keyspace(
         Some(master_key),
     )?;
 
+    reporter.report_step(RestoreStep::ReplayRaftGroupBackup);
+    let metas = replay_backup(
+        backup_meta,
+        cluster.get_kvengine(),
+        context.dfs.clone(),
+        context.config.raft_group_backup_prefetch,
+        reporter.clone(),
+    )?;
+    cluster.update_shard_metas_before_flush(metas);
+
     resolve_flush_and_restore_cluster(
         &mut cluster,
         context.config,
@@ -155,67 +139,42 @@ pub fn restore_keyspace(
     )
 }
 
-/// Materializes the selected Regions in an independently owned temporary
-/// engine. The caller's restore policy requires every flushed snapshot to cover
-/// its target; the session itself only executes explicitly submitted batches.
+/// Replays selected Regions in the restore engine and returns their current
+/// metadata. The caller retains the engine's memtables until the common final
+/// flush. Coverage is checked against consumed indexes rather than flushes.
 fn replay_backup(
     mut backup_meta: RaftGroupBackupMeta,
-    config: &TikvConfig,
-    pd_client: Arc<dyn PdClient>,
+    engine: Engine,
     dfs: Arc<dyn Dfs>,
-    master_key: MasterKey,
     file_concurrency: usize,
     reporter: Arc<dyn ReportRestoreStepTrait>,
-) -> Result<RaftGroupBackupMeta> {
-    let mut meta_iter = MetaIterator::new(SHARD_META_ENGINE_ID, Vec::new(), Default::default());
-    let rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
-    rate_limiter.set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
-    let security_mgr = pd_client.get_security_mgr();
-    let (engine, _sender, _receiver) = TikvServer::init_kv_engine(
-        pd_client,
-        config,
-        dfs.clone(),
-        rate_limiter,
-        Arc::new(StoreLimiter::dummy()),
-        &mut meta_iter,
-        SnapshotNoopRecovery,
-        true,
-        master_key,
-        security_mgr,
-    )?;
-    defer!(engine.close());
+) -> Result<Vec<ShardMeta>> {
     dfs.get_runtime().block_on(async {
         let downloader = SegmentDownloader::new(dfs.clone(), &backup_meta, reporter);
         let mut session = ReplaySession::new(
-            engine.clone(),
+            engine,
             recovery_concurrency().min(backup_meta.regions.len().max(1)),
         );
-        session.load(backup_meta.regions.to_vec())?;
+        session.load(backup_meta.take_regions().into_vec())?;
         session.next_completed().await?;
         let segment_ids = downloader.list_segments().await?;
         let files = downloader.read_blocks(segment_ids, file_concurrency);
         drive_replay(files, &mut session, file_concurrency).await?;
-        for progress in session.regions() {
-            let state = progress.export.get_state();
-            if state.get_initial_snapshot().index < state.exported_index {
-                return Err(RaftGroupBackupError::IncompleteBackup(format!(
-                    "Region {} is incomplete: consumed index {}, snapshot index {}, exported index {}",
-                    progress.export.region_id,
-                    progress.consumed_index,
-                    state.get_initial_snapshot().index,
-                    state.exported_index,
-                )).into());
-            }
-        }
-        for export in backup_meta.regions.iter_mut() {
-            *export = session.region(export.region_id).unwrap().export.clone();
-            // Complete snapshots own all remaining file references, including
-            // inputs that were already past their target before replay began.
-            export.mut_state().dependency_objects.clear();
-        }
-        Ok::<_, crate::error::Error>(())
-    })?;
-    Ok(backup_meta)
+        session
+            .regions()
+            .map(|progress| {
+                let state = progress.export.get_state();
+                if progress.consumed_index < state.exported_index {
+                    return Err(RaftGroupBackupError::IncompleteBackup(format!(
+                        "Region {} is incomplete: consumed index {}, exported index {}",
+                        progress.export.region_id, progress.consumed_index, state.exported_index,
+                    ))
+                    .into());
+                }
+                validate_export(&progress.export).map(|(_, meta)| meta)
+            })
+            .collect()
+    })
 }
 
 // This full-restore adapter owns admission and EOF policy. Other hosts can
@@ -281,13 +240,15 @@ mod tests {
     };
     use rfstore::store::{
         TERM_KEY,
-        peer_storage::{decode_snap_data, encode_snap_data},
+        peer_storage::encode_snap_data,
         raft_group_backup::format::{SegmentDataFileWriter, encode_segment},
     };
 
     use super::*;
     use crate::{
-        raft_group_backup::{segment_trace::SegmentObjectTrace, source::ReplayInput},
+        raft_group_backup::{
+            SHARD_META_ENGINE_ID, segment_trace::SegmentObjectTrace, source::ReplayInput,
+        },
         restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
         snapshot_test::{SnapshotTestEnv, key},
     };
@@ -384,11 +345,20 @@ mod tests {
         let mut request = kvproto::raft_cmdpb::RaftCmdRequest::default();
         request.mut_header().mut_region_epoch().set_version(1);
         request.set_custom_request(builder.build());
+        let custom = rfstore::store::rlog::get_custom_log(&request).unwrap();
+        let context = if custom.get_type() == rfstore::store::rlog::CustomRaftLogType::EngineMeta
+            || custom.is_txn_file_ref()
+        {
+            rfstore::store::peer::ProposalContext::PRE_PROCESS.to_vec()
+        } else {
+            Vec::new()
+        };
         (
             region_id,
             Entry {
                 index,
                 term: 1,
+                context: context.into(),
                 data: request.write_to_bytes().unwrap().into(),
                 ..Default::default()
             },
@@ -500,36 +470,52 @@ mod tests {
         custom_entry(id, index, builder)
     }
 
-    // This adapter preserves the production ownership boundary: only manifests
-    // and DFS survive the call; no replay engine is available to the oracle.
+    // This adapter preserves the production ownership boundary: only flushed
+    // snapshots and DFS survive the call; no replay engine is available to the
+    // oracle.
     fn replay_snapshots(
         env: &SnapshotTestEnv,
         input: RaftGroupBackupMeta,
         concurrency: usize,
     ) -> Vec<kvenginepb::ChangeSet> {
-        let config = crate::restore_keyspace::replay_engine_config(
-            &env.path.path().join(format!("replay-{concurrency}")),
-            &Default::default(),
-        );
-        let output = replay_backup(
-            input,
-            &config,
-            env.pd.clone(),
-            env.dfs.clone(),
-            env.master_key.clone(),
-            concurrency,
-            Arc::new(TestReporter),
-        )
-        .unwrap();
+        let mut output = Vec::new();
+        for keyspace in [42, 7] {
+            let (start, end) = keyspace_region_range(keyspace);
+            let mut selected = input.clone();
+            selected.regions = selected
+                .take_regions()
+                .into_iter()
+                .filter(|region| region.start_key >= start && region.end_key <= end)
+                .collect();
+            let snapshots = selected
+                .regions
+                .iter()
+                .map(|export| validate_export(export).unwrap().1.to_change_set())
+                .collect::<Vec<_>>();
+            let mut cluster = env.cluster(
+                keyspace,
+                &snapshots,
+                &format!("replay-{concurrency}-{keyspace}"),
+            );
+            let metas = replay_backup(
+                selected,
+                cluster.get_kvengine(),
+                env.dfs.clone(),
+                concurrency,
+                Arc::new(TestReporter),
+            )
+            .unwrap();
+            cluster.update_shard_metas_before_flush(metas);
+            cluster
+                .flush_shards(std::time::Duration::from_secs(30))
+                .unwrap();
+            output.extend(
+                snapshots
+                    .iter()
+                    .map(|cs| cluster.get_shard(cs.shard_id).unwrap().meta.to_change_set()),
+            );
+        }
         output
-            .regions
-            .iter()
-            .map(|export| {
-                decode_snap_data(&export.get_state().get_initial_snapshot().snapshot_data)
-                    .unwrap()
-                    .1
-            })
-            .collect()
     }
 
     // Store real archive objects so the test exercises selection, ranged I/O,
@@ -729,6 +715,122 @@ mod tests {
                 Error::RaftGroupBackup(RaftGroupBackupError::IncompleteBackup(_))
             ));
         });
+    }
+
+    #[test]
+    fn test_replay_reuses_original_flush_and_restore_flushes_tail() {
+        use kvengine::test_engine::{SnapshotTestData, new_test_lock};
+
+        let env = SnapshotTestEnv::start();
+        let initial = env.materialize(&SnapshotTestData::default());
+        let mut flushed = SnapshotTestData::default();
+        flushed.put(&key(42, b"a"), 30, b"original flush");
+        let committed = new_test_lock(&key(42, b"b"), 20, b"committed before flush record");
+        flushed.lock(&committed.primary, &committed.to_bytes());
+        let source = env.materialize_at(&flushed, 7);
+        let source_shard = source.iter().find(|cs| cs.shard_id == 701).unwrap();
+        let files = source_shard.get_snapshot().get_l0_creates();
+        assert!(!files.is_empty());
+        let mut flush = kvengine::new_change_set(701, 1);
+        flush.mut_flush().version = source_shard.get_snapshot().base_version + 7;
+        flush.mut_flush().max_ts = 30;
+        flush.mut_flush().l0_creates = files.to_vec().into();
+        let mut metadata = rfstore::store::rlog::CustomBuilder::new();
+        metadata.set_change_set(&flush);
+        let mut commit = rfstore::store::rlog::CustomBuilder::new();
+        commit.set_type(rfstore::store::rlog::CustomRaftLogType::Commit);
+        commit.append_commit(&committed.primary, 35);
+        let pending = new_test_lock(&key(42, b"c"), 50, b"unresolved tail lock");
+        let mut compaction = kvengine::new_change_set(701, 1);
+        compaction.mut_compaction().level = 0;
+        compaction.mut_compaction().top_deletes = files.iter().map(|file| file.id).collect();
+        compaction
+            .mut_compaction()
+            .mut_table_creates()
+            .push(kvenginepb::TableCreate {
+                id: 999_999,
+                ..Default::default()
+            });
+        let mut compact = rfstore::store::rlog::CustomBuilder::new();
+        compact.set_change_set(&compaction);
+
+        // Model a hard-limit source switch at 7, which has no SwitchMemTable
+        // record. The flush arrives in another archive batch after a commit.
+        publish_segment(
+            &env,
+            1001,
+            &initial,
+            vec![
+                lock_entry(701, 6, &committed),
+                one_pc_entry(701, 7, &key(42, b"a"), b"original flush", 30),
+            ],
+            true,
+        );
+        publish_segment(
+            &env,
+            1002,
+            &initial,
+            vec![custom_entry(701, 8, commit), custom_entry(701, 9, metadata)],
+            true,
+        );
+        // Compaction outputs are deliberately absent from DFS. The original
+        // flush inputs and both sides of the delayed record must survive.
+        publish_segment(
+            &env,
+            1003,
+            &initial,
+            vec![
+                one_pc_entry(701, 10, &key(42, b"a"), b"tail", 40),
+                lock_entry(701, 11, &pending),
+                custom_entry(701, 12, compact),
+            ],
+            true,
+        );
+        let selected = initial
+            .iter()
+            .filter(|cs| cs.shard_id != 1203)
+            .collect::<Vec<_>>();
+        let mut cluster = env.cluster(42, selected.iter().copied(), "original-flush");
+        let mut input = RaftGroupBackupMeta::default();
+        input.regions = selected
+            .iter()
+            .map(|cs| snapshot_export(cs, 5, if cs.shard_id == 701 { 12 } else { 5 }))
+            .collect();
+        let engine = cluster.get_kvengine();
+        let metas = replay_backup(
+            input,
+            engine.clone(),
+            env.dfs.clone(),
+            2,
+            Arc::new(TestReporter),
+        )
+        .unwrap();
+        let replayed = metas.iter().find(|meta| meta.id == 701).unwrap();
+        assert_eq!(replayed.data_sequence, 7);
+        assert_eq!(replayed.all_files().len(), files.len());
+        assert!(
+            files
+                .iter()
+                .all(|file| replayed.all_files().contains_key(&file.id))
+        );
+        // The shared restore flush must persist the tail before the engine closes.
+        cluster.update_shard_metas_before_flush(metas);
+        cluster
+            .flush_shards(std::time::Duration::from_secs(30))
+            .unwrap();
+        let mut snapshots = selected
+            .iter()
+            .map(|cs| cluster.get_shard(cs.shard_id).unwrap().meta.to_change_set())
+            .collect::<Vec<_>>();
+        snapshots.extend(initial.iter().filter(|cs| cs.shard_id == 1203).cloned());
+        drop(engine);
+        drop(cluster);
+        let mut expected = SnapshotTestData::default();
+        expected.put(&key(42, b"a"), 30, b"original flush");
+        expected.put(&key(42, b"a"), 40, b"tail");
+        expected.put(&committed.primary, 35, b"committed before flush record");
+        expected.lock(&pending.primary, &pending.to_bytes());
+        env.verify_cluster(&snapshots, &expected, "original-flush-result");
     }
 
     #[test]

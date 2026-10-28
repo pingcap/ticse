@@ -48,66 +48,6 @@ const EXTRA_CF_KVENGINE_DEFAULT_ROUNDS: usize = 8;
 const EXTRA_CF_KVENGINE_CASES_PER_ROUND: usize = 64;
 const EXTRA_CF_KVENGINE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
-#[test]
-fn test_replay_flush_keeps_write_cf_in_ia() {
-    ::test_util::init_log_for_test();
-    let (engine, _) = new_test_engine_opt_with_custom_options(false, 512, "", |opts| {
-        opts.table_builder_options.max_table_size = 1024;
-        opts.ia.mem_cap = (16 * 1024 * 1024_u64).into();
-        opts.ia.disk_cap = (16 * 1024 * 1024_u64).into();
-        opts.ia.disable_sync_read = true;
-    });
-    let shard = engine.get_shard(1).unwrap();
-    engine.set_shard_active(shard.id, false);
-    let mut meta = ShardMeta::new(engine.get_engine_id(), &new_initial_cs(false));
-    let value = vec![b'x'; 4096];
-
-    // Split the large Write CF from a lock that must stay synchronously readable.
-    let mut wb = WriteBatch::new(shard.id);
-    wb.set_sequence(2);
-    wb.put(WRITE_CF, b"k", b"old", 0, &[], 5);
-    wb.put(WRITE_CF, b"k", &value, 0, &[], 10);
-    wb.put(LOCK_CF, b"lock", b"lock-value", 0, &[], 0);
-    engine.write(&mut wb, &[]);
-    engine.flush_shard_for_replay(&shard, &mut meta).unwrap();
-    let data = shard.get_data();
-    let (local, ia) = data.get_local_sst_files(true);
-    assert_eq!(local.len(), 1);
-    assert_eq!(ia.len(), 1);
-    assert!(!engine.local_file_path(ia[0], dfs::FileType::Sst).exists());
-    assert_eq!(data.mem_tbls.len(), 1);
-
-    // A small subsequent flush remains local and merges with the IA L0.
-    let mut wb = WriteBatch::new(shard.id);
-    wb.set_sequence(3);
-    wb.put(WRITE_CF, b"z", b"tail", 0, &[], 11);
-    engine.write(&mut wb, &[]);
-    engine.flush_shard_for_replay(&shard, &mut meta).unwrap();
-    let snap = shard.try_new_snap_access().unwrap();
-    assert!(!snap.is_sync());
-    assert_eq!(snap.get(LOCK_CF, b"lock", 0).get_value(), b"lock-value");
-    engine.get_dfs().get_runtime().block_on(async {
-        assert_eq!(snap.get_async(WRITE_CF, b"k", 10).await.get_value(), value);
-        assert_eq!(snap.get_async(WRITE_CF, b"k", 5).await.get_value(), b"old");
-        for reversed in [false, true] {
-            let mut iter = snap
-                .new_iterator_async(WRITE_CF, reversed, false, None, false)
-                .await;
-            iter.seek_async(if reversed { b"z" } else { b"k" }).await;
-            let mut keys = vec![];
-            while iter.valid() {
-                keys.push(iter.key().to_vec());
-                iter.next_async().await;
-            }
-            let mut expected = vec![b"k".to_vec(), b"z".to_vec()];
-            if reversed {
-                expected.reverse();
-            }
-            assert_eq!(keys, expected);
-        }
-    });
-}
-
 // NOTE: In async test, access underlying file with async methods is not
 // checked, as `load_data` can only generate tables with `LocalFile`.
 // TODO: generate sstables with `IaFile`.

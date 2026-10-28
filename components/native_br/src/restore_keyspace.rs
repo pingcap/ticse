@@ -2385,57 +2385,6 @@ pub fn resolve_master_key(
     ))
 }
 
-/// Builds the temporary engine configuration for raft-group backup replay.
-/// The path belongs to one engine instance.
-/// Initialization also persists the configuration and sets process-wide panic
-/// and memory settings through `TikvServer::init_config`.
-pub fn replay_engine_config(path: &Path, security_conf: &SecurityConfig) -> TikvConfig {
-    // Use the server defaults expected by init_kv_engine and config validation.
-    let mut config = TikvConfig::default();
-    // Isolate this engine's cache files, LOCK, and persisted configuration from
-    // other replay/restore engines in the same process.
-    config.storage.data_dir = path.to_str().unwrap().to_string();
-    // Keep reconstructed Raft data under the same working directory.
-    // TODO: Verify the need for this override; infer_raft_db_path already
-    // derives data_dir/raft when raftdb_path is empty.
-    config.raft_store.raftdb_path = path.join("raft").to_str().unwrap().to_string();
-    // init_kv_engine parses this directly, so the default empty string is
-    // unusable. Match the remote worker's level for SSTs uploaded to DFS.
-    // TODO: Measure replay CPU cost and upload bytes at level 5 versus 3.
-    config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL.to_string();
-    // TODO: Verify the effect of this compactor limit; it maps to KVEngine's
-    // num_compactors, but for_restore disables background compaction.
-    config.rocksdb.max_background_jobs = 2;
-    // Keep RocksDB config validation satisfied after lowering background jobs:
-    // max_sub_compactions must be positive and no greater than that limit.
-    // TODO: Verify any effect beyond validation; KVEngine does not read this.
-    config.rocksdb.max_sub_compactions = 1;
-    // Preserve the caller's TLS settings during config validation.
-    // TODO: Verify whether this copy is needed; the engine receives its master
-    // key and security manager separately from the restore caller.
-    config.security = security_conf.clone();
-    // Restore-side RfEngines should not publish lightweight backups.
-    // TODO: Verify any effect of this override; false is already the default,
-    // and reconstructed RfEngines are opened without a DFS publisher.
-    config.rfengine.lightweight_backup = false;
-    // Snapshots can exceed local disk capacity. Prepare IA-eligible WRITE_CF
-    // SSTs for on-demand reads even when the source storage class is Standard;
-    // IA-ineligible files, including LOCK_CF SSTs, still load locally.
-    config.kvengine.ia.force_ia = true;
-    // Leave memory for replay memtables and non-IA caches.
-    // TODO: Validate the 5% memory-quota budget under concurrent replays;
-    // this bounds each engine's IA memory queue independently.
-    config.kvengine.ia.mem_cap = AbsoluteOrPercentSize::Percent(5.0);
-    // Bound transient IA disk-cache growth alongside other worker data.
-    // TODO: Validate the 20% filesystem-capacity budget against restore cache
-    // hit rates and disk usage; dynamic sizing also accounts for non-IA usage.
-    config.kvengine.ia.disk_cap = AbsoluteOrPercentSize::Percent(20.0);
-    // Normalize and validate paths before opening engines.
-    // TODO: Verify the need for full server initialization, which also persists
-    // config and changes process-wide panic/memory settings for temporary engines.
-    TikvServer::init_config(config).get_current()
-}
-
 impl BackupCluster {
     pub fn reset_keyspace(&mut self, keyspace_id: u32, target_keyspace_id: u32) -> Result<()> {
         let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
@@ -4182,6 +4131,26 @@ impl BackupCluster {
             shards.push(backup_shard.meta.clone());
         }
         shards
+    }
+
+    /// Installs metadata produced by direct replay in this cluster's engine.
+    /// Tail memtables are flushed by the normal restore pipeline after lock
+    /// resolution. Replay workers must have stopped before this call.
+    pub fn update_shard_metas_before_flush(&mut self, metas: impl IntoIterator<Item = ShardMeta>) {
+        let engine = self.kv_engine.as_ref().unwrap();
+        let mut guard = self.meta_applier.as_ref().unwrap().shards.wl();
+        let shards = guard.as_mut().unwrap();
+        for mut meta in metas {
+            let id = meta.id;
+            let engine_shard = engine.get_shard(id).unwrap();
+            meta.engine_id = engine.get_engine_id();
+            meta.max_ts = meta.max_ts.max(engine_shard.get_max_ts());
+            if meta.max_ts >= self.truncate_ts {
+                self.shards_need_truncate.insert(id);
+            }
+            shards.get_mut(&id).unwrap().meta = meta;
+            self.shards_need_flush.insert(id);
+        }
     }
 
     pub fn get_kvengine(&self) -> kvengine::Engine {

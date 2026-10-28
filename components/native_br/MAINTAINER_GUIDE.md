@@ -515,24 +515,22 @@ requirements for the replay/restore boundary:
   current single-keyspace backup scope is a collection policy, never a restore
   restriction. Keyspace selection and coverage checks belong to the requested
   keyspace restore operation, while replay operates on individual Region epochs.
-- Replay exchanges `RegionExport` states, preserving source identities and
-  captured targets. `ReplaySession` starts empty; callers submit snapshot loads
+- Replay exchanges `RegionExport` checkpoint states, preserving source identities
+  and captured targets. Keep this representation for future serialization.
+  `ReplaySession` starts empty; callers submit snapshot loads
   for new Regions and replay batches through the same completion protocol,
-  then decide when their goal is met. Its exported snapshot is frozen at the
-  last successful flush, separately from consumed progress. Final restore
-  requires snapshots at or beyond their same-epoch targets with required MVCC
-  and transaction history. Locks remain unresolved; split/merge dependency
-  positions remain exact.
+  then decide when their goal is met. Consumed progress is independent of the
+  persisted data sequence: metadata snapshots describe files and properties,
+  while tail memtables remain in the caller's engine. Final restore requires
+  consumed indexes at or beyond their same-epoch targets. Locks remain
+  unresolved; split/merge dependency positions remain exact.
 - Cluster identity validation belongs exclusively to the top-level API. Replay
   tasks and snapshot wire representations carry operational state, without
   cluster/keyspace identity fields added solely for validation. Restore policy
   receives any required source identity through trusted runtime context. Segment
   readers and object addressing are independent of stored cluster IDs.
-- Replay engine configuration requires separate validation; keep it independent
-  of the established restore engine configuration.
 
-Restore finishes replay in an independently owned temporary KVEngine, then
-loads the materialized snapshots into the keyspace pipeline
+Restore replays directly in the keyspace pipeline's temporary KVEngine
 ([implementation](src/raft_group_backup/restore.rs)):
 - Raft-group backup is an explicit backup type. Ordinary backup requests do
   not request Raft-group export or return export positions.
@@ -564,8 +562,10 @@ loads the materialized snapshots into the keyspace pipeline
   The driver bounds concurrent downloads and replay batches; this count limit
   does not bound metadata or total process memory. Selected blocks retain their
   downloaded bytes until worker-side decoding; batches retain source traces
-  through apply and flush. Complete snapshots require no archive reads. Apply
-  resolves table and transaction-file references.
+  until their inputs are consumed. Decoded entries above the latest data
+  sequence remain owned by their Replayer until the Region reaches its target.
+  Complete snapshots require no archive reads. Apply resolves table and
+  transaction-file references.
 - Segment discovery uses DFS's ordered ID enumeration. Metadata byte statistics
   come from bytes already downloaded, keeping storage inventory out of the
   discovery interface.
@@ -582,9 +582,12 @@ loads the materialized snapshots into the keyspace pipeline
   exact, gap-free keyspace tree. It must not read segments or add per-Region
   content preflight checks unless a concrete end-to-end failure can violate the
   export-state contract. Segment content and integrity validation belong to restore.
-- Recovery applies user writes, transaction-file references, ingest, and property
-  changes. It skips Raft admin and physical layout records and fails closed on
-  unexpected topology or encryption state.
+- Replay reconstructs SST metadata from original flushes, ingest and properties,
+  then loads it before replaying entries above its data sequence, as recovery
+  does. This boundary requires careful review: source hard-limit switches can
+  precede their flush records across batches, with intervening tail writes.
+  Compaction outputs are unavailable; backup retention keeps their inputs.
+  Unexpected topology or encryption state fails closed.
 - [`RaftGroupBackupError`](src/error.rs) variants must describe reusable failure
   classes or a specific condition that a caller explicitly needs to identify.
   Preserve diagnostic context and decode causes within those classes. Validation
@@ -596,12 +599,10 @@ loads the materialized snapshots into the keyspace pipeline
   stays in the replay adapter. Online snapshots retain their captured Region
   metadata and memtables; `is_online_snapshot` gates source-voter placement,
   required scheduling guards, and target epoch fences.
-- Replay owns its shard metadata and synchronously flushes at complete entry
-  boundaries after 256 MiB of applied KV writes per Region, plus the final
-  tail. Flush preserves source log and metadata sequence semantics. Its output
-  must survive engine replacement, including consumed empty-entry progress and
-  lock-only transaction-file references. The replay engine closes before cluster
-  construction. Intermediate flushes limit memtable growth and publish no checkpoint.
+- Replay installs its resulting metadata before entering shared lock resolution
+  and `BackupCluster::flush_shards`. The engine stays open across this boundary,
+  preserving tail writes, empty-entry progress, and lock-only transaction-file
+  references. Final flush uses the established restore path.
 - The Raft-group backup timestamp is the MVCC cutoff; each region's exported
   index is the Raft replay ceiling. Lock resolution, flush, region alignment,
   snapshot delivery, and retained-file handling remain shared with native BR.

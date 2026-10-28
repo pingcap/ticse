@@ -4,10 +4,7 @@ use std::{
     collections::HashSet,
     io::Write as _,
     path::Path,
-    sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex, RwLock, atomic::Ordering},
     time::Duration,
 };
 
@@ -146,36 +143,6 @@ fn test_random_all_impl(options: RandomTestOptions) {
         enable_raft_log_export,
     } = options;
     init_logger();
-    // Exercise intermediate replay flushes with the random test's small Regions.
-    let replay_flush_bytes = env_param("RAFT_GROUP_BACKUP_REPLAY_FLUSH_BYTES", 16 * 1024_u64);
-    assert!(replay_flush_bytes > 0);
-    fail::cfg(
-        "raft_group_backup_replay_flush_bytes",
-        &format!("return({replay_flush_bytes})"),
-    )
-    .unwrap();
-    tikv_util::defer!(fail::remove("raft_group_backup_replay_flush_bytes"));
-    let replay_flushes = Arc::new(AtomicUsize::new(0));
-    let replay_commands = Arc::new(AtomicUsize::new(0));
-    for (name, count) in [
-        (
-            "raft_group_backup_replay_memtable_flushed",
-            replay_flushes.clone(),
-        ),
-        (
-            "raft_group_backup_replay_command_applied",
-            replay_commands.clone(),
-        ),
-    ] {
-        fail::cfg_callback(name, move || {
-            count.fetch_add(1, Ordering::Relaxed);
-        })
-        .unwrap();
-    }
-    tikv_util::defer!({
-        fail::remove("raft_group_backup_replay_memtable_flushed");
-        fail::remove("raft_group_backup_replay_command_applied");
-    });
     let prepare_time = Instant::now_coarse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -493,20 +460,6 @@ fn test_random_all_impl(options: RandomTestOptions) {
     let stats = WorkloadStats::collect();
     let region_number = pd_client.get_regions_number();
     let stdout = std::io::stdout();
-    // Count completed memtable flushes, including the tail, rather than no-op
-    // flush calls. Commands exclude empty entries and skipped physical logs.
-    let flushes = replay_flushes.load(Ordering::Relaxed);
-    let commands = replay_commands.load(Ordering::Relaxed);
-    let ratio = if commands == 0 {
-        "n/a".to_owned()
-    } else {
-        format!("{:.2}%", 100.0 * flushes as f64 / commands as f64)
-    };
-    writeln!(
-        stdout.lock(),
-        "REPLAY FLUSH STATS: threshold_bytes={}, memtable_flushes={}, applied_commands={}, flushes/commands={}",
-        replay_flush_bytes, flushes, commands, ratio,
-    ).unwrap();
     writeln!(
         stdout.lock(),
         "{} TEST SUCCEED: elapsed {:?},{:?}, region {}, verified_records {}, {:?}",

@@ -91,7 +91,7 @@ impl PeerContext {
             let snapshot_region = decode_snap_region(&snapshot.snapshot_data)
                 .expect("rfstore writes valid export snapshots");
             snapshot_region.get_region_epoch().version != region.get_region_epoch().version
-                || (state.exported_index <= peer.get_store().truncated_index()
+                || (state.exported_index < peer.get_store().truncated_index()
                     && snapshot.index < meta.data_sequence)
         });
         if renew_snapshot {
@@ -471,6 +471,8 @@ fn encode_export_state(state: &RegionExportState) -> Vec<u8> {
     state.write_to_bytes().unwrap()
 }
 
+// TODO: Remove Published in favor of rfenginepb::RegionExportState and reuse
+// the existing join semantics for publication results and peer gossip.
 /// The incremental contribution of one completed publication.
 pub struct Published {
     pub exported_index: u64,

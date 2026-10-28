@@ -531,6 +531,8 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
 - Explicit snapshot rotation must not force a data flush or discard the
   published replay tail. Snapshot restore and Peer destruction proceed
   independently of export. Cold-fetch memory and locking belong to rfengine.
+  GC reaching the exported index preserves the next replay entry, so ordinary
+  flushes must retain the initial snapshot while Region identity stays stable.
 - Data files precede segment metadata. Upload retries reuse encoded bytes and
   object IDs. Completion releases the Store publication slot independently of
   Peer installation. No entry data is retained between publications.
@@ -561,6 +563,8 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
 - Dependencies comprise both incremental entry references and the initial
   snapshot's files, retaining their original cluster identity. External services
   own object retention and GC; export never archives or collects those objects.
+  Flush SSTs remain dependencies so replay can reuse their physical output.
+  Compaction outputs stay outside this set because replay retains their inputs.
 
 ## Apply pipeline (applier and apply pool)
 Apply is the state machine execution path for committed entries.
@@ -1117,17 +1121,15 @@ Recover handler overview.
   remaining work to live apply so the process can start and the affected region
   can enter encryption apply pause.
 - `raft_group_backup::replay::Replayer` is a separate fail-closed path for native
-  BR. It accepts finite entry batches after initial_snapshot shards are loaded into
-  KVEngine, enforces gap-free per-Region index order, replays only logical
-  changes, and owns the replay-side shard metadata. At entry boundaries it
-  flushes each 256 MiB of applied KV writes and each completed Region's tail,
-  releasing cached snapshots and locks first. Flush preserves source sequences;
-  final metadata includes lock-only transaction-file references even when no
-  SST was flushed. Consumed Raft progress can exceed the data sequence after
-  empty or property-only entries. Each successful flush freezes an exportable
-  snapshot before later entries mutate metadata. Source Region identity stays
-  in this snapshot while apply uses synthetic peers. The native BR session owns
-  each replayer exclusively, transferring it to a finite worker job and back.
+  BR. Its recovery boundary requires careful review: source hard-limit switches
+  have no corresponding Raft command, and a flush record can follow later writes
+  in another batch. Replay therefore accumulates the retained SST metadata first,
+  discards buffered entries through its data sequence, and applies the remaining
+  tail after reaching the Region's target. Compaction outputs are unavailable;
+  their inputs remain in the snapshot. Final persistence uses the shared restore
+  flush. Source Region identity stays in the checkpoint while apply uses synthetic
+  peers. The native BR session owns each replayer exclusively, transferring it
+  to a finite worker job and back.
   `raft_group_backup::replay::Pool` reuses one scratch `ApplyContext` per worker
   and joins workers on drop; the session's caller owns admission and completion
   policy.

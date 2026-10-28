@@ -7,26 +7,18 @@ use std::sync::Arc;
 
 use api_version::ApiV2;
 use cloud_encryption::MasterKey;
-use cloud_server::TikvServer;
-use file_system::IoRateLimiter;
 use kvengine::{
     ShardMeta,
     dfs::{Dfs, new_dfs_from_config},
-    limiter::StoreLimiter,
     test_engine::{SnapshotTestData, new_initial_cs, new_test_lock},
 };
 use kvenginepb::ChangeSet;
 use rfstore::store::TERM_KEY;
-use security::GetSecurityManager;
 use tempfile::TempDir;
 use test_cloud_server::oss::{ObjectStorageService, prepare_dfs};
 use test_pd_client::TestPdClient;
-use tikv_util::defer;
 
-use crate::{
-    restore::RestoreConfig,
-    restore_keyspace::{BackupCluster, MetaIterator, SnapshotNoopRecovery, replay_engine_config},
-};
+use crate::{restore::RestoreConfig, restore_keyspace::BackupCluster};
 
 /// An outer key in a non-default keyspace.
 pub fn key(keyspace: u32, suffix: &[u8]) -> Vec<u8> {
@@ -85,54 +77,79 @@ impl SnapshotTestEnv {
         }
     }
 
+    /// Opens a restore cluster with this fixture's DFS, encryption and MVCC
+    /// cutoff.
+    pub fn cluster<'a>(
+        &self,
+        keyspace: u32,
+        snapshots: impl IntoIterator<Item = &'a ChangeSet>,
+        name: &str,
+    ) -> BackupCluster {
+        BackupCluster::of_snapshots(
+            1,
+            keyspace,
+            snapshots,
+            self.path.path().join(name),
+            self.pd.clone(),
+            None,
+            self.dfs.clone(),
+            RestoreConfig::default(),
+            keyspace,
+            100,
+            Some(self.master_key.clone()),
+        )
+        .unwrap()
+    }
+
     /// Builds durable snapshots through direct engine writes, independently of
     /// the raft-group backup encoder and replayer. The producing engine is
     /// closed.
     pub fn materialize(&self, data: &SnapshotTestData) -> Vec<ChangeSet> {
+        self.materialize_at(data, 5)
+    }
+
+    /// Materializes data at a chosen source flush sequence.
+    pub fn materialize_at(&self, data: &SnapshotTestData, sequence: u64) -> Vec<ChangeSet> {
         let snapshots = empty_snapshots();
-        let mut iter = MetaIterator::new(
-            0,
-            snapshots.iter().map(|cs| cs.shard_id).collect(),
-            snapshots
+        let mut result = Vec::new();
+        for keyspace in [42, 7] {
+            let (start, end) = ApiV2::get_keyspace_range_by_id(keyspace);
+            let selected = snapshots
                 .iter()
-                .map(|cs| (cs.shard_id, cs.clone()))
-                .collect(),
-        );
-        let config = replay_engine_config(&self.path.path().join("source"), &Default::default());
-        let (engine, _sender, _receiver) = TikvServer::init_kv_engine(
-            self.pd.clone(),
-            &config,
-            self.dfs.clone(),
-            Arc::new(IoRateLimiter::new_for_test()),
-            Arc::new(StoreLimiter::dummy()),
-            &mut iter,
-            SnapshotNoopRecovery,
-            true,
-            self.master_key.clone(),
-            self.pd.get_security_mgr(),
-        )
-        .unwrap();
-        defer!(engine.close());
-        snapshots
-            .into_iter()
-            .map(|cs| {
-                let shard = engine.get_shard(cs.shard_id).unwrap();
-                engine.set_shard_active(shard.id, false);
-                let mut meta = ShardMeta::new(0, &cs);
+                .filter(|cs| {
+                    cs.get_snapshot().outer_start >= start && cs.get_snapshot().outer_end <= end
+                })
+                .collect::<Vec<_>>();
+            let mut cluster = self.cluster(
+                keyspace,
+                selected.iter().copied(),
+                &format!("source-{keyspace}-{sequence}"),
+            );
+            let engine = cluster.get_kvengine();
+            for cs in &selected {
                 let mut batch = kvengine::WriteBatch::default();
-                batch.reset(shard.id);
-                batch.set_sequence(5);
+                batch.reset(cs.shard_id);
+                // Restore flush seals the memtable at the next sequence.
+                batch.set_sequence(sequence - 1);
                 data.write_to(
                     &mut batch,
                     &cs.get_snapshot().outer_start,
                     &cs.get_snapshot().outer_end,
                 );
                 engine.write_checked(&mut batch, &[]).unwrap();
-                drop(batch);
-                engine.flush_shard_for_replay(&shard, &mut meta).unwrap();
-                meta.to_change_set()
-            })
-            .collect()
+            }
+            cluster
+                .add_shards_need_flush(&selected.iter().map(|cs| cs.shard_id).collect::<Vec<_>>());
+            cluster
+                .flush_shards(std::time::Duration::from_secs(30))
+                .unwrap();
+            result.extend(
+                selected
+                    .iter()
+                    .map(|cs| cluster.get_shard(cs.shard_id).unwrap().meta.to_change_set()),
+            );
+        }
+        result
     }
 
     /// Loads one keyspace using only its generic snapshots, then applies the
@@ -147,20 +164,7 @@ impl SnapshotTestEnv {
                 })
                 .collect::<Vec<_>>();
             let ids = selected.iter().map(|cs| cs.shard_id).collect::<Vec<_>>();
-            let cluster = BackupCluster::of_snapshots(
-                1,
-                keyspace,
-                selected,
-                self.path.path().join(format!("{name}-{keyspace}")),
-                self.pd.clone(),
-                None,
-                self.dfs.clone(),
-                RestoreConfig::default(),
-                keyspace,
-                100,
-                Some(self.master_key.clone()),
-            )
-            .unwrap();
+            let cluster = self.cluster(keyspace, selected, &format!("{name}-{keyspace}"));
             data.in_range(&start, &end)
                 .verify(&cluster.get_kvengine(), &ids);
         }

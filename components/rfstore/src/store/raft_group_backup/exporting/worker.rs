@@ -99,10 +99,9 @@ fn to_dependencies(
         .collect()
 }
 
-// Ingest is encoded as an engine-meta ChangeSet. Replaying its ingest_files
-// opens the referenced SST/blob objects, while replaying a txn-file command
-// opens its chunks. Flush and compaction also use engine-meta ChangeSets, but
-// their files are physical outputs rather than entry dependencies.
+// Replay opens the original flush SSTs, ingest SST/blob objects, and txn
+// chunks. Compaction outputs are omitted because replay keeps the uncompacted
+// inputs.
 fn record_dependencies(entry: &Entry, dependencies: &mut BTreeMap<(u32, u64), u64>) -> Result<()> {
     // File references are PRE_PROCESS commands, which rfstore proposes and
     // preprocesses as plaintext. Ordinary encrypted entries need no parsing.
@@ -124,6 +123,20 @@ fn record_dependencies(entry: &Entry, dependencies: &mut BTreeMap<(u32, u64), u6
         let change_set = custom.get_change_set()?;
         for file in dependencies_from_ingest_files(change_set.get_ingest_files()) {
             record(file);
+        }
+        let flush = change_set.get_flush();
+        if let Some(file) = flush.l0_create.as_ref() {
+            record(dependency(FileType::Sst, file.id));
+        }
+        for file in flush.get_l0_creates() {
+            record(dependency(FileType::Sst, file.id));
+        }
+        let initial_flush = change_set.get_initial_flush();
+        for file in initial_flush.get_l0_creates() {
+            record(dependency(FileType::Sst, file.id));
+        }
+        for file in initial_flush.get_table_creates() {
+            record(dependency(FileType::Sst, file.id));
         }
     }
     Ok(())
@@ -569,6 +582,54 @@ mod tests {
         preprocess_entry(index, |log| log.set_change_set(&cs))
     }
 
+    #[test]
+    fn test_flush_dependencies_retain_all_ssts_and_latest_reference() {
+        let mut dependencies = BTreeMap::new();
+        record_dependencies(&flush_entry(11, 811), &mut dependencies).unwrap();
+
+        let mut cs = kvengine::new_change_set(301, 19);
+        for id in [811, 823] {
+            cs.mut_flush().mut_l0_creates().push(kvenginepb::L0Create {
+                id,
+                ..Default::default()
+            });
+        }
+        let entry = preprocess_entry(13, |log| log.set_change_set(&cs));
+        record_dependencies(&entry, &mut dependencies).unwrap();
+
+        let mut cs = kvengine::new_change_set(301, 19);
+        cs.mut_initial_flush()
+            .mut_l0_creates()
+            .push(kvenginepb::L0Create {
+                id: 839,
+                ..Default::default()
+            });
+        cs.mut_initial_flush()
+            .mut_table_creates()
+            .push(kvenginepb::TableCreate {
+                id: 853,
+                ..Default::default()
+            });
+        let entry = preprocess_entry(17, |log| log.set_change_set(&cs));
+        record_dependencies(&entry, &mut dependencies).unwrap();
+
+        // An empty flush must not retain a default SST ID.
+        let mut cs = kvengine::new_change_set(301, 19);
+        cs.mut_flush();
+        let entry = preprocess_entry(19, |log| log.set_change_set(&cs));
+        record_dependencies(&entry, &mut dependencies).unwrap();
+
+        assert_eq!(
+            dependencies,
+            BTreeMap::from([
+                (dependency(FileType::Sst, 811), 13),
+                (dependency(FileType::Sst, 823), 13),
+                (dependency(FileType::Sst, 839), 17),
+                (dependency(FileType::Sst, 853), 17),
+            ])
+        );
+    }
+
     fn references(files: &[(FileType, u64, u64)]) -> References {
         files
             .iter()
@@ -646,7 +707,7 @@ mod tests {
         let gap = target(313, 521, 29, 42);
         let caught_up = target(317, 523, 17, 50);
 
-        // Ingest and txn chunks are replay dependencies; flush output is physical.
+        // Retain original flush outputs alongside ingest files and txn chunks.
         let committed = vec![
             ingest_entry(11, 811, 823, 811),
             txn_file_entry(12, &[839, 853]),
@@ -678,6 +739,7 @@ mod tests {
         let files = references(&[
             (Sst, 811, 14),
             (Sst, 823, 14),
+            (Sst, 877, 13),
             (Blob, 811, 14),
             (TxnChunk, 839, 12),
             (TxnChunk, 853, 12),
