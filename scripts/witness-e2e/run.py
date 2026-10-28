@@ -139,7 +139,7 @@ def summary(kind):
   for key,value in sorted(merged[kind].items()):
    seen+=value
    if seen>=target:return 1 if key==0 else 1.01**(key+1)
- return maximum[kind]
+  return maximum[kind]
  return {'count':count,'mean':None if count==0 else total_us[kind]/count,'min':minimum[kind],'max':maximum[kind],
          'p50_upper':quantile(.50),'p95_upper':quantile(.95),'p99_upper':quantile(.99)}
 elapsed=finished-clock['started_monotonic'];operations=counts['read']+counts['write']

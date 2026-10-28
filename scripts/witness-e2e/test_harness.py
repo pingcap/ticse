@@ -2,9 +2,11 @@
 # Copyright 2026 PingCAP, Inc.
 """Offline protocol/deployment contract checks: every external side effect is mocked."""
 import argparse
+import contextlib
 import copy
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -14,6 +16,7 @@ import sys
 import tempfile
 import textwrap
 import tomllib
+import types
 import unittest
 from unittest import mock
 from urllib.error import HTTPError
@@ -730,6 +733,45 @@ class GroupedProfileTests(unittest.TestCase):
                 with self.subTest(value=value),mock.patch.dict(os.environ,{'WITNESS_SQL_PASSWORD':''}), \
                         mock.patch.object(exp,'remote',return_value=json.dumps(value)),self.assertRaises(RuntimeError):
                     exp.run_steady_workload(16,1,2,20)
+
+    def test_steady_workload_script_emits_latency_summaries(self):
+        class Cursor:
+            rowcount=1
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self,*_):
+                return False
+
+            def execute(self,*_):
+                self.rowcount=1
+
+            def fetchone(self):
+                return (0,1)
+
+        class Connection:
+            def cursor(self):
+                return Cursor()
+
+            def close(self):
+                pass
+
+        pymysql=types.ModuleType('pymysql')
+        pymysql.connect=lambda **_:Connection()
+        request={'host':'tc-tidb','user':'root','password':'','database':'witness_e2e_test',
+                 'seed':run.STEADY_WORKLOAD_SEED,'rows':16,'seconds':1,
+                 'concurrency':2,'write_percent':20}
+        output=io.StringIO()
+        with mock.patch.dict(sys.modules,{'pymysql':pymysql}), \
+                mock.patch('sys.stdin',io.StringIO(json.dumps(request))), \
+                contextlib.redirect_stdout(output):
+            exec(compile(run.STEADY_WORKLOAD_SCRIPT,'steady-workload.py','exec'),{})
+        result=json.loads(output.getvalue())
+        self.assertEqual(result['latency_microseconds']['read']['count'],result['reads'])
+        self.assertEqual(result['latency_microseconds']['write']['count'],result['writes'])
+        self.assertGreater(result['latency_microseconds']['read']['p99_upper'],0)
+        self.assertGreater(result['latency_microseconds']['write']['p99_upper'],0)
 
     def test_sql_rto_remote_result_is_target_bound_and_fail_closed(self):
         with tempfile.TemporaryDirectory() as raw:
