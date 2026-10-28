@@ -1489,10 +1489,12 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
                     restored=original)
         return journal
 
-    def collect_steady_window(self, rows, payload_bytes, seconds, interval, concurrency,
-                              write_percent, verification_sql):
+    def collect_steady_window(self, rows, payload_bytes, expected_membership_sha256,
+                              seconds, interval, concurrency, write_percent, verification_sql):
         """Collect one immutable-topology workload and process-resource observation window."""
         before = self.census()
+        if before["membership_sha256"] != expected_membership_sha256:
+            raise RuntimeError("Region layout changed since the selected density stage")
         self.capture_volumes()
         peaks = {}
         metric_samples = []
@@ -1561,10 +1563,13 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
         density = json.loads(density_path.read_text())
         rows = density.get("rows")
         payload_bytes = density.get("payload_bytes")
+        expected_membership_sha256 = density.get("membership_sha256")
         if (isinstance(rows, bool) or not isinstance(rows, int) or rows <= 0
                 or isinstance(payload_bytes, bool) or not isinstance(payload_bytes, int)
-                or payload_bytes <= 0):
-            raise RuntimeError("density result has no valid data size")
+                or payload_bytes <= 0
+                or not isinstance(expected_membership_sha256, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", expected_membership_sha256)):
+            raise RuntimeError("density result has no valid data or membership identity")
         intent = {"schema_version": 1, "seed": STEADY_WORKLOAD_SEED, "rows": rows,
                   "payload_bytes": payload_bytes, "seconds": seconds,
                   "interval": interval, "concurrency": concurrency,
@@ -1594,8 +1599,9 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
         scheduler = None
         try:
             self.freeze_steady_scheduling(steady_label)
-            result = self.collect_steady_window(rows, payload_bytes, seconds, interval, concurrency,
-                                                write_percent, verification_sql)
+            result = self.collect_steady_window(
+                rows, payload_bytes, expected_membership_sha256, seconds, interval,
+                concurrency, write_percent, verification_sql)
         finally:
             scheduler = self.restore_steady_scheduling()
         if scheduler is None or scheduler.get("state") != "restored":

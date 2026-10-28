@@ -624,8 +624,9 @@ class GroupedProfileTests(unittest.TestCase):
     def test_steady_workload_samples_resources_and_preserves_fixed_data(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,_=self.grouped(Path(raw),'high')
-            exp.save('density.json',{'rows':16,'payload_bytes':128})
-            census={'membership_sha256':'stable','region_count':6,'peer_counts':{}}
+            exp.save('density.json',{'rows':16,'payload_bytes':128,
+                                     'membership_sha256':'a'*64})
+            census={'membership_sha256':'a'*64,'region_count':6,'peer_counts':{}}
             sample={'stores':{}}
             for store_id,store in exp.state['stores'].items():
                 witness=store['capability']=='log-only-v1'
@@ -677,12 +678,22 @@ class GroupedProfileTests(unittest.TestCase):
             with mock.patch.object(exp,'census') as census,self.assertRaisesRegex(RuntimeError,'density'):
                 exp.steady(1,1,2,20)
             census.assert_not_called()
-            exp.save('density.json',{'rows':16,'payload_bytes':128})
+            exp.save('density.json',{'rows':16,'payload_bytes':128,
+                                     'membership_sha256':'a'*64})
             exp.suspended=[{'owned':'fault'}]
             with mock.patch.object(exp,'census') as census,self.assertRaisesRegex(RuntimeError,'fault journal'):
                 exp.steady(1,1,2,20)
             census.assert_not_called();exp.suspended=[]
-            first={'membership_sha256':'before'};after={'membership_sha256':'after'}
+            stale={'membership_sha256':'c'*64}
+            with mock.patch.object(exp,'census',return_value=stale), \
+                    mock.patch.object(exp,'freeze_steady_scheduling'), \
+                    mock.patch.object(exp,'restore_steady_scheduling',return_value=self.scheduler_journal()), \
+                    mock.patch.object(exp,'capture_volumes') as volumes, \
+                    mock.patch.object(exp,'sql',return_value=[{'n':16,'payload_bytes':128,'versions':0}]), \
+                    self.assertRaisesRegex(RuntimeError,'selected density stage'):
+                exp.steady(1,1,2,20)
+            volumes.assert_not_called()
+            first={'membership_sha256':'a'*64};after={'membership_sha256':'b'*64}
             with mock.patch.object(exp,'census',side_effect=[first,after]), \
                     mock.patch.object(exp,'freeze_steady_scheduling'), \
                     mock.patch.object(exp,'restore_steady_scheduling',return_value=self.scheduler_journal()), \
@@ -697,9 +708,10 @@ class GroupedProfileTests(unittest.TestCase):
     def test_named_steady_stage_uses_selected_density_without_overwrite(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,_=self.grouped(Path(raw),'high')
-            exp.save('density-regions-4.json',{'rows':16,'payload_bytes':128})
+            exp.save('density-regions-4.json',{'rows':16,'payload_bytes':128,
+                                               'membership_sha256':'a'*64})
             exp.save('steady.json',{'immutable':'default'})
-            census={'membership_sha256':'stable','region_count':6,'peer_counts':{}}
+            census={'membership_sha256':'a'*64,'region_count':6,'peer_counts':{}}
             sample={'stores':{}}
             for store_id in exp.state['stores']:
                 sample['stores'][store_id]={'data_file_bytes':10,'data_allocated_bytes':20,
