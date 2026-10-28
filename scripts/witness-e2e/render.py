@@ -343,6 +343,15 @@ def render(args) -> tuple[dict, dict]:
                 items.append({"name": name, "type": "TIDB_CLUSTER", "spec": {
                     "cluster": {"name": "tc"}, "version": tikv_tag,
                     "enableDynamicConfiguration": True, "monitor": copy.deepcopy(monitor), "tikv": value}})
+    # A user-keyspace TiDB waits for the reserved SYSTEM keyspace to be
+    # bootstrapped. Run the corresponding SYSTEM service against the same PD;
+    # it is a SQL/control-plane dependency and adds no TiKV data replica.
+    system_tidb = copy.deepcopy(tidb)
+    system_tidb["config"] = {"keyspace-name": "SYSTEM"}
+    items.append({"name": "system", "type": "TIDB_CLUSTER", "spec": {
+        "cluster": {"name": "tc"}, "version": tikv_tag,
+        "enableDynamicConfiguration": True, "monitor": copy.deepcopy(monitor),
+        "tidb": system_tidb}})
     worker_env = {"DFS_BACKEND": "s3", "DFS_PREFIX": args.run_id,
                   "DFS_S3_BUCKET": bucket, "DFS_S3_ENDPOINT": "http://minio-peer:9000",
                   "DFS_S3_KEY_ID": credentials["WITNESS_S3_KEY_ID"],

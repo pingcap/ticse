@@ -5,9 +5,9 @@ witness feature. Push this code to its draft PR before building images,
 allocating a testbed, or running any validation. No execution result is claimed
 by adding these scripts.
 
-The bounded profile requests 23.5 application CPUs, leaving approximately 0.5 CPU
+The bounded profile requests 24.5 application CPUs, leaving approximately 0.5 CPU
 for test-infra helpers. RMS creates one TidbMonitor per TidbCluster even when
-monitoring is omitted, so this profile explicitly sets both monitors to zero
+monitoring is omitted, so this profile explicitly sets all three monitors to zero
 replicas, disables their persistence and sets all four monitor containers' CPU
 and memory requests/limits to zero. TCMS otherwise estimates its default monitor
 resources even though no monitor Pod should run. Three Full Stores and two Log
@@ -47,7 +47,7 @@ smaller W host; smaller Pod requests alone can never produce `verified`.
   fastDisk field does not describe live RMS disk capacity.
 - The simulated scheduler request is recomputed from the rendered manifest:
   TCMS rounds fractional container CPUs up and accounts for one synthetic
-  monitor per cluster plus the SDK. The legacy fixture uses 27.5 CPU / 91636
+  monitor per cluster plus the SDK. The legacy fixture uses 29 CPU / 94708
   MiB / 5 fast disks; grouped shapes have different envelopes listed in the
   heterogeneous plan. All three resources must be free immediately before
   submission. Discovery compares actual Pod requests with that run's unrounded
@@ -117,6 +117,10 @@ against `tc-pd` and advertises it as `http://router-peer:3379`. This is a requir
 control-plane dependency, not a TiFlash data replica. An empty router registry
 causes TiDB to exit before opening its SQL port even when the keyspace itself was
 successfully pre-allocated by PD.
+The user-keyspace TiDB also waits for the reserved SYSTEM keyspace bootstrap.
+The manifest therefore runs one additional 1 CPU / 2 GiB SYSTEM TiDB against
+the same PD before the user service becomes ready. It is not TiFlash and adds no
+TiKV or Raft replica.
 
 The TiDB builder pins domestic Go 1.25.12 / Debian digests, keeps
 `GOTOOLCHAIN=local`, and explicitly runs `NEXT_GEN=1 CGO_ENABLED=1 make server`

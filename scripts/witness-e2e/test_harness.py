@@ -136,8 +136,12 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(manifest['reclaimPolicy']['lease'], '4h')
             self.assertEqual(manifest['creationRetryCnt'], 0)
             full = items['tc']['spec']; logs = items['logs']['spec']
+            system = items['system']['spec']
             self.assertEqual(logs['cluster']['name'], 'tc')
             self.assertNotIn('pd', logs); self.assertNotIn('tidb', logs)
+            self.assertEqual(system['cluster']['name'], 'tc')
+            self.assertNotIn('pd', system); self.assertNotIn('tikv', system)
+            self.assertEqual(component_config(system, 'tidb')['keyspace-name'], 'SYSTEM')
             self.assertEqual(full['tikv']['replicas'], 3); self.assertEqual(logs['tikv']['replicas'], 2)
             self.assertEqual(full['tikv']['requests']['memory'], '16Gi')
             self.assertEqual(logs['tikv']['requests']['memory'], '16Gi')
@@ -182,8 +186,8 @@ class ManifestTests(unittest.TestCase):
                 else:
                     self.assertIn('resources',spec['container'])
                     total += cpu(spec['container']['resources']['requests']['cpu'])
-            self.assertEqual(total, 23.5)
-            self.assertEqual(total+identity['sdk_cpu_budget'],24)
+            self.assertEqual(total, 24.5)
+            self.assertEqual(total+identity['sdk_cpu_budget'],25)
             self.assertEqual({component_config(spec, 'tikv')['dfs']['s3-endpoint'] for spec in [full,logs]}, {'http://minio-peer:9000'})
             self.assertEqual(full_config['dfs']['remote-compactor-addr'],
                              'http://tikv-worker-peer:19000/compact')
@@ -284,18 +288,21 @@ class GroupedProfileTests(unittest.TestCase):
             for q in payload['requests']])
 
     def test_four_shapes_preserve_group_density_and_distinct_data_raft_volumes(self):
-        matrix={'2:2:1':(4,1,24,28,92660,5),'2:2:2':(6,0,28,32,109044,6),
-                '3:3:1':(6,1,32,36,125428,7),'3:3:3':(9,0,40,44,158196,9)}
+        matrix={'2:2:1':(4,1,25,29.5,95732,5),'2:2:2':(6,0,29,33.5,112116,6),
+                '3:3:1':(6,1,33,37.5,128500,7),'3:3:3':(9,0,41,45.5,161268,9)}
         for name,(full,witness,actual,cpu,memory,disks) in matrix.items():
             with self.subTest(shape=name),tempfile.TemporaryDirectory() as raw:
                 _,manifest,identity=self.render_profile(Path(raw),name)
                 clusters=[i for i in manifest['items'] if i['type']=='TIDB_CLUSTER']
-                self.assertEqual(len(clusters),3)
+                self.assertEqual(len(clusters),4)
                 envelope=identity['resource_envelope']
                 self.assertEqual(envelope['actual']['cpu'],actual)
                 self.assertEqual(envelope['scheduler'],{'cpu':cpu,'memory':memory*1024**2,'fastDisk':disks})
                 full_count=log_count=0
                 for item in clusters:
+                    if 'tikv' not in item['spec']:
+                        self.assertEqual(item['name'],'system')
+                        continue
                     value=item['spec']['tikv'];config=component_config(item['spec'], 'tikv')
                     if config['raftstore']['store-capability']=='log-only':
                         log_count+=value['replicas']
@@ -390,7 +397,8 @@ class GroupedProfileTests(unittest.TestCase):
                 control,_=render.render(args)
             self.assertTrue(all(item['spec']['tikv']['nodeSelector'] ==
                                 {'node.kubernetes.io/instance-type':'full.large'}
-                                for item in control['items'] if item['type']=='TIDB_CLUSTER'))
+                                for item in control['items']
+                                if item['type']=='TIDB_CLUSTER' and 'tikv' in item['spec']))
             args.witness_node_selector=['node.kubernetes.io/instance-type=log.small']
             with mock.patch.dict(os.environ,environment),self.assertRaisesRegex(
                     ValueError,'all-Full'):
@@ -1123,8 +1131,8 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(result['cost']['status'],'unmeasured')
             self.assertEqual(result['fault_recovery']['live-pd']['status'],'not-run')
             self.assertEqual(result['matched_evidence']['total_region_count'],6)
-            self.assertEqual(result['resource_requests']['actual']['cpu']['witness'],24.0)
-            self.assertEqual(result['resource_requests']['actual']['cpu']['control'],28.0)
+            self.assertEqual(result['resource_requests']['actual']['cpu']['witness'],25.0)
+            self.assertEqual(result['resource_requests']['actual']['cpu']['control'],29.0)
             self.assertEqual(result['volume_capacity']['comparison']['data']['requested_bytes']['delta'],
                              -35*1024**3)
             self.assertEqual(result['volume_capacity']['comparison']['raft']['requested_bytes']['delta'],
