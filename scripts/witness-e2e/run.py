@@ -523,6 +523,20 @@ class Experiment:
         temporary.chmod(0o600)
         temporary.replace(path)
 
+    @staticmethod
+    def active_assignments(response):
+        """Keep every non-ERROR TCMS assignment; unknown states remain active and ambiguous."""
+        if not isinstance(response, dict) or not isinstance(response.get("data"), list):
+            raise RuntimeError("TCMS returned an invalid testbed assignment inventory")
+        items = response["data"]
+        total = response.get("total")
+        if (total is not None and (isinstance(total, bool) or not isinstance(total, int)
+                                   or total < 0 or total != len(items))):
+            raise RuntimeError("TCMS returned an incomplete testbed assignment inventory")
+        if any(not isinstance(item, dict) for item in items):
+            raise RuntimeError("TCMS returned an invalid testbed assignment record")
+        return [item for item in items if item.get("status") != "ERROR"]
+
     def kubectl(self, args, **kwargs):
         namespace = self.state.get("namespace")
         if not namespace or not namespace.startswith("witness-e2e-" + self.identity["run_id"] + "-"):
@@ -702,8 +716,8 @@ class Experiment:
             self.save("allocation.json", journal)
         deadline = time.monotonic() + 1800
         while True:
-            response = self.tcms(f"/api/v1/testbeds/info?plan_exec_id={execution_id}&count=2")
-            items = response.get("data") or []
+            response = self.tcms(f"/api/v1/testbeds/info?plan_exec_id={execution_id}&count=100")
+            items = self.active_assignments(response)
             if len(items) > 1:
                 raise RuntimeError("execution allocated multiple testbeds; refusing ambiguous takeover")
             if items:
@@ -2502,8 +2516,8 @@ echo resumed'''
     def cleanup(self):
         if not self.state.get("assignment_verified") or not self.state.get("execution_id"):
             raise RuntimeError("no verified assignment to delete; adopt the submitted execution first")
-        response = self.tcms(f"/api/v1/testbeds/info?plan_exec_id={self.state['execution_id']}&count=2")
-        items = response.get("data") or []
+        response = self.tcms(f"/api/v1/testbeds/info?plan_exec_id={self.state['execution_id']}&count=100")
+        items = self.active_assignments(response)
         if len(items) != 1 or items[0].get("name") != self.state["namespace"]:
             raise RuntimeError("cleanup assignment identity mismatch")
         pool = items[0].get("resourcePool", {})

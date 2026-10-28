@@ -1527,7 +1527,9 @@ class RuntimeTests(unittest.TestCase):
                 if args[:2]==['get','configmap']:
                     return json.dumps({'metadata':{'uid':'owner-uid'},'data':{k:exp.state[k] for k in run.IDENTITY_FIELDS}})
                 raise AssertionError('unexpected kubectl operation')
-            with mock.patch.object(exp,'tcms',return_value={'data':[assigned]}),mock.patch.object(exp,'rms',return_value={'name':namespace,'resourcepool':'ksyun-benchbot'}),mock.patch.object(exp,'kubectl',side_effect=kube),mock.patch.object(run,'command',side_effect=cmd):
+            history={'name':namespace+'-old','status':'ERROR',
+                     'resourcePool':{'id':240005,'name':'ksyun-benchbot'}}
+            with mock.patch.object(exp,'tcms',return_value={'total':2,'data':[assigned,history]}),mock.patch.object(exp,'rms',return_value={'name':namespace,'resourcepool':'ksyun-benchbot'}),mock.patch.object(exp,'kubectl',side_effect=kube),mock.patch.object(run,'command',side_effect=cmd):
                 exp.adopt()
             journal=json.loads((exp.directory/'allocation.json').read_text())
             self.assertEqual(journal['execution_id'],123)
@@ -1549,6 +1551,23 @@ class RuntimeTests(unittest.TestCase):
             exp.save('allocation.json',{'run_id':exp.identity['run_id'],'manifest_sha256':hashlib.sha256((exp.directory/'testbed.json').read_bytes()).hexdigest()})
             (exp.directory/'create.log').write_text('no execution URL returned')
             with self.assertRaisesRegex(RuntimeError,'exactly one'):exp.adopt()
+
+    def test_adopt_rejects_multiple_non_error_assignments(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp=self.setup_exp(Path(raw));exp.state={}
+            exp.save('allocation.json',{'run_id':exp.identity['run_id'],'execution_id':123,
+                'manifest_sha256':hashlib.sha256((exp.directory/'testbed.json').read_bytes()).hexdigest()})
+            assigned={'name':'witness-e2e-offline-20261027-tps-123-1-a','status':'READY',
+                      'resourcePool':{'id':240005,'name':'ksyun-benchbot'}}
+            initiating={**assigned,'name':'witness-e2e-offline-20261027-tps-123-1-b',
+                        'status':'INITIATING'}
+            with mock.patch.object(exp,'tcms',return_value={'total':2,'data':[assigned,initiating]}), \
+                    mock.patch.object(run,'command') as command,self.assertRaisesRegex(RuntimeError,'multiple'):
+                exp.adopt()
+            command.assert_not_called()
+            for invalid in ({}, {'data':{}}, {'total':2,'data':[assigned]}, {'data':[1]}):
+                with self.subTest(invalid=invalid),self.assertRaises(RuntimeError):
+                    run.Experiment.active_assignments(invalid)
 
     def test_cleanup_checks_assignment_and_waits_for_absence(self):
         with tempfile.TemporaryDirectory() as raw:
