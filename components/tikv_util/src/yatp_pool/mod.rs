@@ -32,7 +32,7 @@ pub use future_pool::{Full, FuturePool};
 use lazy_static::lazy_static;
 pub use metrics::{YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS, create_keyspace_metrics};
 use parking_lot::{Mutex, RwLock};
-pub use poll_fairness::KeyspaceFairnessRecorder;
+pub use poll_fairness::{KeyspaceFairnessLedger, KeyspaceFairnessRecorder, PollCharge};
 use prometheus::{Counter, Histogram, IntGauge, local::LocalHistogram};
 use rand::prelude::*;
 pub use task_metrics::KeyspaceTaskObserver;
@@ -1311,27 +1311,29 @@ fn route_keyspace(
     }
 }
 
-/// Charges a keyspace's virtual time to the group that currently schedules
-/// it, and reports measured usage to the active-set classifier.
-///
-/// Routing is resolved on every charge, so a promotion takes effect for tasks
-/// that are already running.
-struct KeyspaceGroupRecorder {
+/// Keyspace fair queue's ledger for task polls: charges virtual time to
+/// groups and reports measured usage to the active-set classifier.
+struct KeyspaceGroupLedger {
     groups: Arc<KeyspaceGroupQueue>,
     classifier: Option<Arc<ActiveKeyspaceClassifier>>,
 }
 
-impl FairnessRecorder<u32> for KeyspaceGroupRecorder {
+impl FairnessRecorder<KeyspaceGroupKey> for KeyspaceGroupLedger {
     #[inline]
-    fn increase_vt(&self, keyspace_id: u32, vt: u64) {
-        let group = route_keyspace(self.classifier.as_deref(), keyspace_id);
+    fn increase_vt(&self, group: KeyspaceGroupKey, vt: u64) {
         self.groups.increase_vt(group, vt);
     }
 
     #[inline]
-    fn decrease_vt(&self, keyspace_id: u32, vt: u64) {
-        let group = route_keyspace(self.classifier.as_deref(), keyspace_id);
+    fn decrease_vt(&self, group: KeyspaceGroupKey, vt: u64) {
         self.groups.decrease_vt(group, vt);
+    }
+}
+
+impl KeyspaceFairnessLedger for KeyspaceGroupLedger {
+    #[inline]
+    fn route(&self, keyspace_id: u32) -> KeyspaceGroupKey {
+        route_keyspace(self.classifier.as_deref(), keyspace_id)
     }
 
     #[inline]
@@ -1373,10 +1375,10 @@ enum PoppedTask {
 ///
 /// Virtual time is accounted in microseconds. This queue does not charge
 /// virtual time by itself. Instead,
-/// [`YatpKeyspaceFairQueue::get_fairness_recorder`] returns a
-/// [`FairnessRecorder`] to the read pool, and `ObserveReadPoolTaskFuture`
-/// charges configured precharge plus measured CPU time or wall time in
-/// microseconds.
+/// [`YatpKeyspaceFairQueue::get_fairness_ledger`] returns a
+/// [`KeyspaceFairnessLedger`] to the pool, and each task's
+/// [`KeyspaceFairnessRecorder`] charges configured precharge plus measured CPU
+/// time or wall time in microseconds to the group its dispatch popped it from.
 /// `KEYSPACE_FAIR_MAX_VT_LAG` is therefore a microsecond lag window.
 ///
 /// The queue owns the lifecycle of group queues. Periodic maintenance
@@ -1388,8 +1390,8 @@ pub struct YatpKeyspaceFairQueue {
     inner: Arc<KeyspaceGroupQueue>,
     /// Active-set classifier, present only when the group count is bounded.
     classifier: Option<Arc<ActiveKeyspaceClassifier>>,
-    /// Recorder handed to task futures; shares `inner` and `classifier`.
-    recorder: Arc<KeyspaceGroupRecorder>,
+    /// Ledger handed to task futures; shares `inner` and `classifier`.
+    ledger: Arc<KeyspaceGroupLedger>,
     /// Metrics used by keyspace-level read-pool observability.
     keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
     /// Number of task slices popped from the keyspace fair queue for
@@ -1445,14 +1447,14 @@ impl YatpKeyspaceFairQueue {
                 ActiveKeyspaceMetrics::new(pool_name),
             ))
         });
-        let recorder = Arc::new(KeyspaceGroupRecorder {
+        let ledger = Arc::new(KeyspaceGroupLedger {
             groups: inner.clone(),
             classifier: classifier.clone(),
         });
         Self {
             inner,
             classifier,
-            recorder,
+            ledger,
             keyspace_metrics,
             fair_queue_popped_task_count,
             last_maintenance_secs: AtomicU64::new(now_secs),
@@ -1461,8 +1463,8 @@ impl YatpKeyspaceFairQueue {
         }
     }
 
-    pub fn get_fairness_recorder(&self) -> Arc<dyn FairnessRecorder<u32>> {
-        self.recorder.clone()
+    pub fn get_fairness_ledger(&self) -> Arc<dyn KeyspaceFairnessLedger> {
+        self.ledger.clone()
     }
 
     /// Returns a snapshot of the number of scheduling groups, including idle
@@ -1508,12 +1510,12 @@ impl YatpKeyspaceFairQueue {
     /// shared lane although their keyspace has been promoted.
     ///
     /// Such slices were queued before the promotion. Running them from the
-    /// lane would keep the promoted keyspace on the lane's turns, because their
-    /// charges go to its own group and the lane's virtual time stays low. At
-    /// most `MAX_LANE_MIGRATIONS_PER_POP` slices move per call; a slice beyond
-    /// that runs from the lane. A moved slice stays counted by the queue, so a
-    /// concurrent `pop` can only miss it if it is the last queued slice, which
-    /// the moving worker then pops itself.
+    /// lane would keep the lane's other keyspaces waiting behind the promoted
+    /// keyspace's backlog and spend the lane's share on it. At most
+    /// `MAX_LANE_MIGRATIONS_PER_POP` slices move per call; a slice beyond that
+    /// runs from the lane and is charged to the lane. A moved slice stays
+    /// counted by the queue, so a concurrent `pop` can only miss it if it
+    /// is the last queued slice, which the moving worker then pops itself.
     ///
     /// Moving a slice is not a dispatch: dispatch accounting is recorded only
     /// for the slice returned to the worker, by the queue it is popped from.
@@ -1672,6 +1674,7 @@ impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
             Some(task) => {
                 YatpDispatchContext::prepare(YatpDispatchPrepareContext {
                     fair_queue_waited_task_slices: task.current_pop_waits,
+                    fair_queue_group: Some(task.group),
                 });
                 let mut task_cell = task.into_task_cell();
                 self.admit_popped_task(&mut task_cell);
@@ -2402,11 +2405,11 @@ mod tests {
             KeyspaceQueuePolicy::Multilevel,
             0,
         );
-        let recorder = queue.get_fairness_recorder();
+        let recorder = queue.get_fairness_ledger();
 
         queue.push(new_test_task(1, None));
         queue.push(new_test_task(2, Some(2)));
-        recorder.increase_vt(DEFAULT_TASK_KEYSPACE_ID, 10);
+        recorder.increase_vt(KeyspaceGroupKey::Keyspace(DEFAULT_TASK_KEYSPACE_ID), 10);
 
         assert_eq!(pop_task_id(&queue), 2);
         assert_eq!(pop_task_id(&queue), 1);
@@ -2418,11 +2421,11 @@ mod tests {
         for policy in [KeyspaceQueuePolicy::Multilevel, KeyspaceQueuePolicy::Fifo] {
             let queue =
                 YatpKeyspaceFairQueue::new("test-keyspace-fair-queue", None, None, policy, 0);
-            let recorder = queue.get_fairness_recorder();
+            let recorder = queue.get_fairness_ledger();
 
             queue.push(new_test_task(1, Some(1)));
             queue.push(new_test_task(2, Some(2)));
-            recorder.increase_vt(1, 10);
+            recorder.increase_vt(KeyspaceGroupKey::Keyspace(1), 10);
 
             assert_eq!(pop_task_id(&queue), 2);
             assert_eq!(pop_task_id(&queue), 1);
@@ -2465,13 +2468,13 @@ mod tests {
             KeyspaceQueuePolicy::Multilevel,
             0,
         );
-        let recorder = queue.get_fairness_recorder();
+        let recorder = queue.get_fairness_ledger();
 
         for task_id in 0..=WORKER_COUNT {
             queue.push(new_test_task(task_id, Some(NOISY_KEYSPACE_ID)));
         }
         queue.push(new_test_task(100, Some(VICTIM_KEYSPACE_ID)));
-        recorder.increase_vt(VICTIM_KEYSPACE_ID, 1);
+        recorder.increase_vt(KeyspaceGroupKey::Keyspace(VICTIM_KEYSPACE_ID), 1);
 
         // Simulate workers popping before any popped noisy task reports its CPU
         // charge. The noisy keyspace can overshoot within this worker window.
@@ -2485,7 +2488,10 @@ mod tests {
         assert_eq!(popped_noisy_tasks, WORKER_COUNT);
 
         for _ in 0..popped_noisy_tasks {
-            recorder.increase_vt(NOISY_KEYSPACE_ID, NOISY_TASK_CHARGE_US);
+            recorder.increase_vt(
+                KeyspaceGroupKey::Keyspace(NOISY_KEYSPACE_ID),
+                NOISY_TASK_CHARGE_US,
+            );
         }
 
         // Once the popped noisy tasks are charged, the remaining queued noisy
@@ -3125,13 +3131,13 @@ mod tests {
     fn test_active_set_promotion_starts_group_without_credit_and_resets_lane() {
         const HEAVY_KEYSPACE_ID: u32 = 1;
         let queue = new_test_active_set_queue(4);
-        let recorder = queue.get_fairness_recorder();
+        let recorder = queue.get_fairness_ledger();
         let neighbor = lane_neighbor(&queue, HEAVY_KEYSPACE_ID);
 
         // The heavy keyspace's usage is charged to its lane before promotion.
         queue.push(new_test_task(1, Some(HEAVY_KEYSPACE_ID)));
         assert_eq!(pop_task_id(&queue), 1);
-        recorder.increase_vt(HEAVY_KEYSPACE_ID, 500_000);
+        recorder.increase_vt(queue.route(HEAVY_KEYSPACE_ID), 500_000);
         recorder.record_usage(HEAVY_KEYSPACE_ID, 500_000);
         tick_active_set(&queue);
         assert_eq!(
@@ -3156,7 +3162,7 @@ mod tests {
     fn test_active_set_pop_moves_promoted_backlog_out_of_lane() {
         const HEAVY_KEYSPACE_ID: u32 = 1;
         let queue = new_test_active_set_queue(4);
-        let recorder = queue.get_fairness_recorder();
+        let recorder = queue.get_fairness_ledger();
         let neighbor = lane_neighbor(&queue, HEAVY_KEYSPACE_ID);
         let migrations = &queue
             .classifier
@@ -3172,7 +3178,7 @@ mod tests {
             queue.push(new_test_task(task_id, Some(HEAVY_KEYSPACE_ID)));
         }
         queue.push(new_test_task(10, Some(neighbor)));
-        recorder.increase_vt(HEAVY_KEYSPACE_ID, 500_000);
+        recorder.increase_vt(queue.route(HEAVY_KEYSPACE_ID), 500_000);
         recorder.record_usage(HEAVY_KEYSPACE_ID, 500_000);
         tick_active_set(&queue);
 
@@ -3205,6 +3211,71 @@ mod tests {
         assert!(queue.pop().is_empty());
     }
 
+    /// Pops one slice and charges `used` wall time for it the way a pool
+    /// worker does: within the slice's dispatch context, through its task's
+    /// keyspace recorder. Returns the slice's keyspace.
+    fn dispatch_and_charge(queue: &YatpKeyspaceFairQueue, used: Duration) -> u32 {
+        match queue.pop() {
+            PopResult::Ready(mut task) => {
+                let keyspace_id = task_keyspace_id(&mut task.task_cell);
+                let _ctx_guard = YatpDispatchContext::install(&mut task.task_cell);
+                let recorder = KeyspaceFairnessRecorder::new(
+                    keyspace_id,
+                    queue.get_fairness_ledger(),
+                    true,
+                    0,
+                    Duration::from_millis(1),
+                );
+                recorder.precharge().complete(Duration::ZERO, used);
+                keyspace_id
+            }
+            _ => panic!("the queue should have a ready task"),
+        }
+    }
+
+    #[test]
+    fn test_active_set_evicted_backlog_is_charged_to_its_dispatch_group() {
+        const EVICTED_KEYSPACE_ID: u32 = 1;
+        const PROMOTED_KEYSPACE_ID: u32 = 2;
+        const BUSY_KEYSPACE_ID: u32 = 3;
+        const TAIL_KEYSPACE_ID: u32 = 5;
+        let queue = new_test_active_set_queue(2);
+        let ledger = queue.get_fairness_ledger();
+
+        // Fill both active slots.
+        ledger.record_usage(EVICTED_KEYSPACE_ID, 1_000_000);
+        ledger.record_usage(BUSY_KEYSPACE_ID, 1_000_000);
+        tick_active_set(&queue);
+
+        // A backlog queues in a member's dedicated group, and the member is
+        // replaced because it was idle in the window.
+        for task_id in 0..50 {
+            queue.push(new_test_task(task_id, Some(EVICTED_KEYSPACE_ID)));
+        }
+        ledger.record_usage(BUSY_KEYSPACE_ID, 1_000_000);
+        ledger.record_usage(PROMOTED_KEYSPACE_ID, 1_000_000);
+        tick_active_set(&queue);
+        assert!(matches!(
+            queue.route(EVICTED_KEYSPACE_ID),
+            KeyspaceGroupKey::Lane(_)
+        ));
+
+        // The backlog competes with an active keyspace and a lane keyspace.
+        // Each slice is charged to the group it was dispatched from, so the old
+        // group's virtual time advances and its backlog does not run ahead.
+        for task_id in 100..120 {
+            queue.push(new_test_task(task_id, Some(BUSY_KEYSPACE_ID)));
+            queue.push(new_test_task(task_id + 100, Some(TAIL_KEYSPACE_ID)));
+        }
+        let dispatched: Vec<u32> = (0..30)
+            .map(|_| dispatch_and_charge(&queue, Duration::from_millis(1)))
+            .collect();
+        let count = |keyspace_id: u32| dispatched.iter().filter(|id| **id == keyspace_id).count();
+        assert!(count(EVICTED_KEYSPACE_ID) <= 15, "{:?}", dispatched);
+        assert!(count(BUSY_KEYSPACE_ID) >= 5, "{:?}", dispatched);
+        assert!(count(TAIL_KEYSPACE_ID) >= 5, "{:?}", dispatched);
+    }
+
     #[test]
     fn test_active_set_membership_changes_do_not_lose_concurrent_tasks() {
         const PRODUCER_COUNT: u64 = 4;
@@ -3221,7 +3292,7 @@ mod tests {
             let queue = queue.clone();
             let done = done.clone();
             std::thread::spawn(move || {
-                let recorder = queue.get_fairness_recorder();
+                let recorder = queue.get_fairness_ledger();
                 let mut keyspace_id = 0;
                 while !done.load(Ordering::Acquire) {
                     recorder.record_usage(keyspace_id, 1_000_000);

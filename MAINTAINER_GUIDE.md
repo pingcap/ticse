@@ -529,7 +529,10 @@ Keyspace fairness and admission:
   fewer than K: a keyspace inside a lane cannot exceed the lane's share, so it
   could never reach the threshold otherwise. A promoted group starts without catch-up
   credit, its lane drops to the lag floor, and `pop` moves slices queued in the
-  lane before the promotion into the new group. Lane keyspaces share the
+  lane before the promotion into the new group. Each poll is charged to the
+  group its dispatch popped the task from (`YatpDispatchContext`), not to the
+  keyspace's current group, so membership changes never misattribute queued
+  work. Lane keyspaces share the
   `keyspace_id="tail"` metrics. See
   [the design](doc/features/large-scale-keyspace-fairness.md).
 - Per-keyspace read-pool metrics are disabled by default. When

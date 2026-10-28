@@ -95,9 +95,11 @@ impl<F: Future> Future for ObserveSchedFuture<F> {
         if let Some(metrics) = this.metrics.as_mut() {
             metrics.on_poll_start();
         }
-        if let Some(recorder) = this.recorder.as_ref() {
-            recorder.precharge();
-        }
+        // Charge this poll to the group its dispatch popped the task from.
+        let charge = this
+            .recorder
+            .as_ref()
+            .map(KeyspaceFairnessRecorder::precharge);
         // Observability alone must not enable cooperative checkpoints. Zero
         // retains the write pool's queue-only fairness policy.
         let guard = this
@@ -110,8 +112,8 @@ impl<F: Future> Future for ObserveSchedFuture<F> {
         drop(guard);
         let cpu_time = cpu_start.elapsed();
         let wall_time = wall_start.elapsed();
-        if let Some(recorder) = this.recorder.as_ref() {
-            recorder.observe_poll(cpu_time, wall_time);
+        if let Some(charge) = charge {
+            charge.complete(cpu_time, wall_time);
         }
         if let Some(metrics) = this.metrics.as_mut() {
             metrics.on_poll_end(cpu_time, wall_time, result.is_ready());
@@ -335,7 +337,7 @@ impl SchedPool {
                     queue.maintain_queue_if_needed();
                     KeyspaceFairnessRecorder::new(
                         keyspace_id,
-                        queue.get_fairness_recorder(),
+                        queue.get_fairness_ledger(),
                         fairness_config.use_wall_time,
                         fairness_config.slice_precharge_us,
                         Duration::from_micros(fairness_config.max_time_slice_us),
@@ -479,7 +481,11 @@ mod tests {
     use engine_traits::CF_LOCK;
     use futures::{channel::oneshot, future::poll_fn, task::noop_waker};
     use raftstore::store::ReadStats;
-    use tikv_util::{fairness::FairnessRecorder, task_reschedule::is_reschedule_context_active};
+    use tikv_util::{
+        fairness::FairnessRecorder,
+        task_reschedule::is_reschedule_context_active,
+        yatp_pool::{KeyspaceFairnessLedger, KeyspaceGroupKey},
+    };
     use yatp::{
         queue::{PopResult, TaskCell as _, TaskQueue},
         task::future::TaskCell,
@@ -664,7 +670,9 @@ mod tests {
             else {
                 panic!("expected a fair YATP pool");
             };
-            queue.get_fairness_recorder().increase_vt(1, 1_000_000);
+            queue
+                .get_fairness_ledger()
+                .increase_vt(KeyspaceGroupKey::Keyspace(1), 1_000_000);
             release_tx.send(()).unwrap();
             assert_eq!(
                 result_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -825,15 +833,23 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct PollCharges(Mutex<Vec<(u32, bool)>>);
+    struct PollCharges(Mutex<Vec<(KeyspaceGroupKey, bool)>>);
 
-    impl FairnessRecorder<u32> for PollCharges {
-        fn increase_vt(&self, keyspace: u32, _vt: u64) {
-            self.0.lock().unwrap().push((keyspace, true));
+    impl FairnessRecorder<KeyspaceGroupKey> for PollCharges {
+        fn increase_vt(&self, group: KeyspaceGroupKey, _vt: u64) {
+            self.0.lock().unwrap().push((group, true));
         }
-        fn decrease_vt(&self, keyspace: u32, _vt: u64) {
-            self.0.lock().unwrap().push((keyspace, false));
+        fn decrease_vt(&self, group: KeyspaceGroupKey, _vt: u64) {
+            self.0.lock().unwrap().push((group, false));
         }
+    }
+
+    impl KeyspaceFairnessLedger for PollCharges {
+        fn route(&self, keyspace_id: u32) -> KeyspaceGroupKey {
+            KeyspaceGroupKey::Keyspace(keyspace_id)
+        }
+
+        fn record_usage(&self, _keyspace_id: u32, _used_us: u64) {}
     }
 
     #[test]
@@ -865,12 +881,16 @@ mod tests {
             let mut cx = Context::from_waker(&waker);
             assert!(future.as_mut().poll(&mut cx).is_pending());
             assert!(!is_reschedule_context_active());
-            assert_eq!(*charges.0.lock().unwrap(), vec![(42, true), (42, false)]);
+            let group = KeyspaceGroupKey::Keyspace(42);
+            assert_eq!(
+                *charges.0.lock().unwrap(),
+                vec![(group, true), (group, false)]
+            );
             assert!(future.as_mut().poll(&mut cx).is_ready());
             assert!(!is_reschedule_context_active());
             assert_eq!(
                 *charges.0.lock().unwrap(),
-                vec![(42, true), (42, false), (42, true), (42, false)]
+                vec![(group, true), (group, false), (group, true), (group, false)]
             );
         }
     }

@@ -115,9 +115,10 @@ would retain the heavy tenant's historical charge and delay light neighbors.
 
 Tasks remember the group selected at enqueue. When a pop finds a lane task
 whose keyspace is now active, it moves that task to the dedicated group and
-continues selecting. This keeps a pre-promotion burst from continuing to run
-with lane priority. Each pop moves at most 32 slices; beyond that budget it
-dispatches the selected slice to bound migration work.
+continues selecting. This keeps a pre-promotion burst from holding the lane's
+turns while the lane's other keyspaces wait behind it. Each pop moves at most
+32 slices; beyond that budget it dispatches the selected slice from the lane to
+bound migration work.
 
 Transfers preserve the original enqueue timestamp and dispatch-counter
 snapshot. Only slices returned to workers update dispatch counts, waited-slice
@@ -126,8 +127,14 @@ registry read lock is released, avoiding reentry or group creation under it.
 The moving worker remains responsible for progress if it temporarily removes
 the last queued slice; task conservation is unchanged.
 
-An evicted member's queued tasks finish in their old dedicated group. A push
-using an old snapshot may still reach or recreate that group. Idle groups use
+Each poll is charged to the group its dispatch popped the task from, which the
+queue records in the dispatch context; a poll outside a keyspace fair-queue
+dispatch falls back to the keyspace's current group. A poll's precharge and
+completion both use that group, so a membership change cannot split one poll's
+charge. An evicted member's queued tasks therefore finish in their old
+dedicated group while advancing its VT, instead of running ahead of other groups
+and charging their new lane. A push using an old snapshot may still reach or
+recreate that group. Idle groups use
 normal inactive cleanup, including groups belonging to idle active members.
 Retired groups and metric handles can outlive membership changes: K+S groups
 and K+1 metric targets describe current membership, not strict instantaneous
@@ -140,8 +147,6 @@ minutes after they drain.
 Old and new slices may interleave across promotion. Scheduler correctness
 continues to rely on latches; FIFO is per group, not across a lane-to-keyspace
 move. See the [write-scheduler contract](scheduler-keyspace-fairness.md).
-Precharge and poll completion can straddle a membership change, so VT
-corrections across that boundary remain approximate.
 
 ## Metrics and validation
 

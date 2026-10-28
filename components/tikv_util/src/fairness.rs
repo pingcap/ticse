@@ -724,14 +724,6 @@ pub trait FairnessRecorder<K: FairRegistryKey>: Send + Sync {
 
     /// Decreases the virtual time of `k` by `vt`.
     fn decrease_vt(&self, k: K, vt: u64);
-
-    /// Records the measured usage of one poll of `k`, independent of virtual
-    /// time.
-    ///
-    /// Virtual-time charges include precharges and lag clamping, so callers
-    /// that need actual usage, such as a classifier that decides which keys
-    /// own dedicated groups, observe it here. The default ignores it.
-    fn record_usage(&self, _k: K, _used: u64) {}
 }
 
 impl<K: FairRegistryKey, V: FairRegistryValue> FairnessRecorder<K> for FairRegistry<K, V> {
