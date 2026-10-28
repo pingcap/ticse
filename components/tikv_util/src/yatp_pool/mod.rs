@@ -3080,9 +3080,13 @@ mod tests {
         );
     }
 
-    fn new_test_active_set_queue(max_active_keyspaces: usize) -> YatpKeyspaceFairQueue {
+    // Use a distinct pool name per test to isolate global Prometheus counters.
+    fn new_test_active_set_queue(
+        pool_name: &str,
+        max_active_keyspaces: usize,
+    ) -> YatpKeyspaceFairQueue {
         YatpKeyspaceFairQueue::new(
-            "test-active-set-fair-queue",
+            pool_name,
             None,
             None,
             KeyspaceQueuePolicy::Fifo,
@@ -3112,7 +3116,7 @@ mod tests {
 
     #[test]
     fn test_active_set_routes_long_tail_keyspaces_into_bounded_lanes() {
-        let queue = new_test_active_set_queue(4);
+        let queue = new_test_active_set_queue("test-active-set-routes-long-tail", 4);
 
         // Many distinct keyspaces share the two lanes of a K=4 active set and
         // report to the aggregated tail metrics target.
@@ -3130,7 +3134,7 @@ mod tests {
     #[test]
     fn test_active_set_promotion_starts_group_without_credit_and_resets_lane() {
         const HEAVY_KEYSPACE_ID: u32 = 1;
-        let queue = new_test_active_set_queue(4);
+        let queue = new_test_active_set_queue("test-active-set-promotion", 4);
         let recorder = queue.get_fairness_ledger();
         let neighbor = lane_neighbor(&queue, HEAVY_KEYSPACE_ID);
 
@@ -3161,7 +3165,7 @@ mod tests {
     #[test]
     fn test_active_set_pop_moves_promoted_backlog_out_of_lane() {
         const HEAVY_KEYSPACE_ID: u32 = 1;
-        let queue = new_test_active_set_queue(4);
+        let queue = new_test_active_set_queue("test-active-set-backlog-migration", 4);
         let recorder = queue.get_fairness_ledger();
         let neighbor = lane_neighbor(&queue, HEAVY_KEYSPACE_ID);
         let migrations = &queue
@@ -3239,7 +3243,7 @@ mod tests {
         const PROMOTED_KEYSPACE_ID: u32 = 2;
         const BUSY_KEYSPACE_ID: u32 = 3;
         const TAIL_KEYSPACE_ID: u32 = 5;
-        let queue = new_test_active_set_queue(2);
+        let queue = new_test_active_set_queue("test-active-set-evicted-backlog", 2);
         let ledger = queue.get_fairness_ledger();
 
         // Fill both active slots.
@@ -3282,7 +3286,10 @@ mod tests {
         const TASKS_PER_PRODUCER: u64 = 2_000;
         const KEYSPACE_COUNT: u64 = 64;
         let total_tasks = PRODUCER_COUNT * TASKS_PER_PRODUCER;
-        let queue = Arc::new(new_test_active_set_queue(4));
+        let queue = Arc::new(new_test_active_set_queue(
+            "test-active-set-concurrent-membership",
+            4,
+        ));
         let done = Arc::new(AtomicBool::new(false));
 
         // Keep promoting a different heavy keyspace, so that groups are
