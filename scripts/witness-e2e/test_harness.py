@@ -499,6 +499,19 @@ class GroupedProfileTests(unittest.TestCase):
                     exp.prepare_density(4,16,8,density_label=label)
                 sql.assert_not_called()
 
+    def test_density_split_retries_the_idempotent_batch_after_transport_failure(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw),'high')
+            statement='SPLIT TABLE `db`.`density_probe` BY (4), (8)'
+            with mock.patch.object(exp,'sql',side_effect=[RuntimeError('connection reset'),[]]) as sql, \
+                    mock.patch.object(exp,'record') as record, \
+                    mock.patch.object(run.time,'sleep') as sleep:
+                self.assertEqual(exp._split_density_batch(statement,256),[])
+            self.assertEqual(sql.call_args_list,[mock.call(statement),mock.call(statement)])
+            record.assert_called_once_with('density-split-retry',boundary_offset=256,
+                                           attempt=1,reason='connection reset')
+            sleep.assert_called_once_with(1)
+
     def test_named_density_stage_preserves_default_evidence(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,_=self.grouped(Path(raw),'high')

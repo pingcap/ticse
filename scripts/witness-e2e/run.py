@@ -239,6 +239,7 @@ DENSITY_TABLE = "density_probe"
 DENSITY_SEED = "witness-density-v1"
 STEADY_WORKLOAD_SEED = "witness-steady-v1"
 DENSITY_SPLIT_BATCH = 256
+DENSITY_SPLIT_RETRIES = 5
 DENSITY_MAX_REGIONS = 10_000
 DENSITY_MAX_PAYLOAD_BYTES = 1024**3
 SQL_HOST = "tc-tidb-0.tc-tidb-peer"
@@ -1291,6 +1292,19 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
             raise RuntimeError("density loader did not produce the frozen data set")
         return observed
 
+    def _split_density_batch(self, statement, boundary_offset):
+        """Retry only the idempotent density split operation after transport failures."""
+        for attempt in range(1, DENSITY_SPLIT_RETRIES + 1):
+            try:
+                return self.sql(statement)
+            except RuntimeError as error:
+                if attempt == DENSITY_SPLIT_RETRIES:
+                    raise
+                self.record("density-split-retry", boundary_offset=boundary_offset,
+                            attempt=attempt, reason=str(error)[:500])
+                time.sleep(min(2**(attempt - 1), 5))
+        raise AssertionError("unreachable density split retry state")
+
     def prepare_density(self, target_regions, rows, value_bytes, *, density_label="default"):
         """Create one fixed-size data set and prove its complete Region layout."""
         intent_name = stage_file("density-intent", density_label)
@@ -1334,7 +1348,8 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
             raise RuntimeError("density split boundaries are not exact and unique")
         for start in range(0, len(boundaries), DENSITY_SPLIT_BATCH):
             values = ", ".join(f"({value})" for value in boundaries[start:start + DENSITY_SPLIT_BATCH])
-            self.sql(f"SPLIT TABLE `{self.database}`.`{DENSITY_TABLE}` BY {values}")
+            self._split_density_batch(
+                f"SPLIT TABLE `{self.database}`.`{DENSITY_TABLE}` BY {values}", start)
 
         data = self.load_density_rows(rows, value_bytes)
 
