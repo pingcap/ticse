@@ -719,6 +719,11 @@ class GroupedProfileTests(unittest.TestCase):
                 self.assertEqual(exp.run_steady_workload(16,1,2,20)['operations'],10)
             self.assertIs(remote.call_args.args[0],run.STEADY_WORKLOAD_SCRIPT)
             self.assertEqual(remote.call_args.args[1]['password'],'private-password')
+            self.assertEqual(remote.call_args.kwargs['timeout'],120)
+            with mock.patch.dict(os.environ,{'WITNESS_SQL_PASSWORD':''}), \
+                    mock.patch.object(exp,'remote',return_value=json.dumps({**result,'seconds':300})) as remote:
+                exp.run_steady_workload(16,300,2,20)
+            self.assertEqual(remote.call_args.kwargs['timeout'],330)
             bad=copy.deepcopy(result);bad['latency_microseconds']['read']['count']=7
             for value in ({**result,'seed':'other'}, {**result,'operations':9}, bad,
                           {**result,'throughput_ops_per_second':float('nan')}):

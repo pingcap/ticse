@@ -1370,7 +1370,7 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
             "password": os.environ["WITNESS_SQL_PASSWORD"], "database": self.database,
             "seed": STEADY_WORKLOAD_SEED, "rows": rows, "seconds": seconds,
             "concurrency": concurrency, "write_percent": write_percent,
-        }))
+        }, timeout=max(120, seconds + 30)))
         expected = {"schema_version": 1, "seed": STEADY_WORKLOAD_SEED, "rows": rows,
                     "seconds": seconds, "concurrency": concurrency, "write_percent": write_percent}
         if not isinstance(result, dict) or any(result.get(key) != value for key, value in expected.items()):
