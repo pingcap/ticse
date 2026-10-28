@@ -89,10 +89,45 @@ INSERT INTO t VALUES (1, 'ok') ON DUPLICATE KEY UPDATE v = VALUES(v);
 SELECT * FROM t;
 ```
 
+## Monitoring
+
+Prometheus and Grafana start with the rest of the compose stack:
+
+```text
+Prometheus: http://127.0.0.1:9090
+Grafana:    http://127.0.0.1:3000
+```
+
+Grafana allows anonymous read access. To make local dashboard changes, sign in
+with username `admin` and password `admin`. The provisioned `TiDB Compose`
+folder contains:
+
+- TiKV Details
+- PD
+- TiDB
+- TiDB Runtime
+- TiDB Resource Control
+
+No manual datasource or dashboard import is required. Prometheus scrapes PD,
+all TiKV stores, both TiKV workers, and both TiDB frontends. It attaches the
+`k8s_cluster=local` and `tidb_cluster=compose` labels required by the dashboards.
+The TiKV scrape job disables HTTP compression because compressing the large
+metrics response is disproportionately expensive in local debug builds.
+
+TiKV Details is loaded from this checkout's
+`metrics/grafana/tikv_details.json`. The PD and TiDB dashboards are vendored
+from PingCAP monitoring commit
+[`1906ee1cb5494fadab9314392a37b50b6371f1f8`](https://github.com/pingcap/monitoring/tree/1906ee1cb5494fadab9314392a37b50b6371f1f8/monitor-snapshot/master/operator/dashboards).
+Grafana rewrites only the datasource placeholder and `Test-Cluster` title prefix
+when it starts; the source dashboard JSON remains unchanged.
+
 ## Validation
 
 ```bash
 docker compose ps
+curl --noproxy '*' -fsS http://127.0.0.1:9090/-/healthy
+curl --noproxy '*' -fsS http://127.0.0.1:9090/api/v1/targets
+curl --noproxy '*' -fsS http://127.0.0.1:3000/api/health
 docker compose logs -f pd
 docker compose logs -f tikv-1
 docker compose logs -f tikv-worker

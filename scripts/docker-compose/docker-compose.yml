@@ -5,8 +5,8 @@ x-no-proxy-env: &no-proxy-env
   http_proxy: ""
   https_proxy: ""
   all_proxy: ""
-  NO_PROXY: localhost,127.0.0.1,::1,pd,minio,tikv-1,tikv-2,tikv-3,tikv-worker,copr-worker,tidb-system,tidb-normal
-  no_proxy: localhost,127.0.0.1,::1,pd,minio,tikv-1,tikv-2,tikv-3,tikv-worker,copr-worker,tidb-system,tidb-normal
+  NO_PROXY: localhost,127.0.0.1,::1,pd,minio,prometheus,grafana,tikv-1,tikv-2,tikv-3,tikv-worker,copr-worker,tidb-system,tidb-normal
+  no_proxy: localhost,127.0.0.1,::1,pd,minio,prometheus,grafana,tikv-1,tikv-2,tikv-3,tikv-worker,copr-worker,tidb-system,tidb-normal
 
 x-common-env: &common-env
   <<: *no-proxy-env
@@ -264,6 +264,63 @@ services:
       timeout: 5s
       retries: 120
 
+  prometheus:
+    image: docker.io/prom/prometheus:v3.13.1
+    environment: *no-proxy-env
+    ports:
+      - "9090:9090"
+    volumes:
+      - prometheus-data:/prometheus
+      - ./configs/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:9090/-/healthy >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  grafana:
+    image: docker.io/grafana/grafana:13.1.0
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        mkdir -p /tmp/grafana-dashboards
+        find /tmp/grafana-dashboards -maxdepth 1 -type f -name '*.json' -delete
+        for dashboard_source in /var/lib/grafana/dashboard-sources/*.json /var/lib/grafana/dashboard-sources/component/*.json; do
+          dashboard_name="$$(basename "$${dashboard_source}")"
+          sed \
+            -e 's/$${DS_TEST-CLUSTER}/tidb-cluster/g' \
+            -e 's/Test-Cluster-/Local-Compose-/g' \
+            "$${dashboard_source}" > "/tmp/grafana-dashboards/$${dashboard_name}"
+        done
+        exec /run.sh
+    environment:
+      <<: *no-proxy-env
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /tmp/grafana-dashboards/tikv_details.json
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./configs/grafana/provisioning/datasources/prometheus.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+      - ./configs/grafana/provisioning/dashboards/tidb.yml:/etc/grafana/provisioning/dashboards/tidb.yml:ro
+      - ../../metrics/grafana/tikv_details.json:/var/lib/grafana/dashboard-sources/tikv_details.json:ro
+      - ./dashboards:/var/lib/grafana/dashboard-sources/component:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:3000/api/health >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
 volumes:
   pd-data:
   tikv-1-data:
@@ -275,3 +332,5 @@ volumes:
   tikv-worker-data:
   copr-worker-data:
   minio-data:
+  prometheus-data:
+  grafana-data:
