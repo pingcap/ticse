@@ -349,7 +349,7 @@ def render(args) -> tuple[dict, dict]:
     # router service. Without this lightweight control-plane process TiDB sees
     # an empty router registry and exits before opening its SQL port.
     items.append(node("router", args.pd_image, "500m", "1Gi",
-                      ["/pd-server", "router", "--name=router-0",
+                      ["/pd-server", "services", "router", "--name=router-0",
                        "--backend-endpoints=http://tc-pd:2379",
                        "--listen-addr=http://0.0.0.0:3379",
                        "--advertise-listen-addr=http://router:3379"],

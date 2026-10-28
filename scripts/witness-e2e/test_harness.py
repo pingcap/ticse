@@ -195,6 +195,7 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(router['image'],identity['images']['pd'])
             self.assertEqual(router['resources']['requests'],{'cpu':'500m','memory':'1Gi'})
             self.assertEqual(router['ports'],[{'name':'grpc','port':3379}])
+            self.assertEqual(router['command'][:3],['/pd-server','services','router'])
             self.assertIn('--backend-endpoints=http://tc-pd:2379',router['command'])
             self.assertIn('--advertise-listen-addr=http://router:3379',router['command'])
 
