@@ -424,6 +424,15 @@ class GroupedProfileTests(unittest.TestCase):
             self.assertEqual(result['peer_counts'],{'1':2,'2':0,'3':2,'4':0,'5':2})
             lines=(exp.directory/result['peer_samples']).read_text().splitlines()
             self.assertEqual(len(lines),6)
+            flapping=copy.deepcopy(regions)
+            flapping[0]['down_peers']=[{'peer':flapping[0]['peers'][0],'down_seconds':1}]
+            with mock.patch.object(exp,'pd',side_effect=[{'count':2,'regions':flapping},
+                                                        {'count':2,'regions':regions},
+                                                        {'count':2,'regions':regions}]), \
+                    mock.patch.object(exp,'remote',side_effect=lambda script,value:self.batch(value)), \
+                    mock.patch.object(exp,'record'):
+                recovered=exp.census()
+            self.assertEqual(recovered['membership_sha256'],result['membership_sha256'])
             with mock.patch.object(exp,'pd',return_value={'count':3,'regions':regions}),self.assertRaisesRegex(RuntimeError,'complete'):
                 exp.census()
             changed=copy.deepcopy(regions);changed[0]['epoch']['version']=2
@@ -478,6 +487,33 @@ class GroupedProfileTests(unittest.TestCase):
             with mock.patch.object(exp,'sql') as sql,self.assertRaisesRegex(RuntimeError,'immutable'):
                 exp.prepare_density(4,16,8)
             sql.assert_not_called()
+            for label in ('../escape','UPPER','', 'a'*33):
+                with self.subTest(label=label),mock.patch.object(exp,'sql') as sql,self.assertRaises(ValueError):
+                    exp.prepare_density(4,16,8,density_label=label)
+                sql.assert_not_called()
+
+    def test_named_density_stage_preserves_default_evidence(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw),'high')
+            regions=[{'id':rid,'peers':[{'id':rid*10+1,'store_id':1},
+                                        {'id':rid*10+3,'store_id':3},
+                                        {'id':rid*10+5,'store_id':5,'is_witness':True}]}
+                     for rid in range(100,104)]
+            data={'n':16,'payload_bytes':128,'checksum':1234,'versions':0,'min_id':0,'max_id':15}
+            census={'region_count':6,'peer_counts':{'1':3,'2':3,'3':3,'4':3,'5':6},
+                    'membership_sha256':'membership'}
+            exp.save('density.json',{'immutable':'default'})
+            with mock.patch.object(exp,'sql',return_value=[]), \
+                    mock.patch.object(exp,'load_density_rows',return_value=data), \
+                    mock.patch.object(exp,'table_regions',return_value=[100,101,102,103]), \
+                    mock.patch.object(exp,'region_inventory',return_value=regions), \
+                    mock.patch.object(exp,'compatible',return_value=True), \
+                    mock.patch.object(exp,'census',return_value=census), \
+                    mock.patch.object(exp,'record'):
+                result=exp.prepare_density(4,16,8,density_label='regions-4')
+            self.assertEqual(json.loads((exp.directory/'density.json').read_text()),{'immutable':'default'})
+            self.assertEqual(result['density_label'],'regions-4')
+            self.assertEqual(json.loads((exp.directory/'density-regions-4.json').read_text())['data'],data)
 
     def test_fault_probe_rows_bind_every_affected_region_to_a_real_split_range(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -541,15 +577,23 @@ class GroupedProfileTests(unittest.TestCase):
             text='\n'.join(f'{name} {index}' for index,name in enumerate(run.STEADY_RUNTIME_METRICS,1))
             parsed=run.prometheus_scalars('# help\n'+text+'\nunrelated 9\n')
             self.assertEqual(set(parsed),set(run.STEADY_RUNTIME_METRICS))
+            lazy='\n'.join(f'{name} {index}' for index,name in enumerate(run.STEADY_REQUIRED_METRICS,1))
+            parsed=run.prometheus_scalars(lazy)
+            self.assertEqual(parsed['rfstore_witness_peer_count'],0)
             with self.assertRaisesRegex(RuntimeError,'missing'):
-                run.prometheus_scalars(text.rsplit('\n',1)[0])
+                run.prometheus_scalars('\n'.join(lazy.splitlines()[1:]))
             first=self.metric_snapshot(exp,0);second=self.metric_snapshot(exp,1)
-            summary=run.summarize_runtime_metrics([first,second],exp.state['stores'])
+            peer_counts={store_id:(2 if store['capability']=='log-only-v1' else 1)
+                         for store_id,store in exp.state['stores'].items()}
+            summary=run.summarize_runtime_metrics([first,second],exp.state['stores'],peer_counts)
             self.assertEqual(summary['sample_count'],2)
             self.assertEqual(summary['by_role']['witness']['store_count'],1)
             self.assertEqual(summary['by_role']['witness']['max_witness_peer_count'],2)
             self.assertEqual(summary['by_role']['witness']['counter_deltas'][
                 'rfstore_witness_log_only_applied_entries_total'],10)
+            self.assertEqual(summary['by_role']['witness']['total_region_peers'],2)
+            self.assertAlmostEqual(summary['by_role']['witness'][
+                'average_cpu_cores_per_1000_peers'],500)
             restarted=copy.deepcopy(second)
             restarted['stores']['5']['metrics']['process_start_time_seconds']=101
             with self.assertRaisesRegex(RuntimeError,'restarted'):
@@ -633,6 +677,37 @@ class GroupedProfileTests(unittest.TestCase):
                     self.assertRaisesRegex(RuntimeError,'layout changed'):
                 exp.steady(1,1,2,20)
             sql.assert_called_once()
+
+    def test_named_steady_stage_uses_selected_density_without_overwrite(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw),'high')
+            exp.save('density-regions-4.json',{'rows':16,'payload_bytes':128})
+            exp.save('steady.json',{'immutable':'default'})
+            census={'membership_sha256':'stable','region_count':6,'peer_counts':{}}
+            sample={'stores':{}}
+            for store_id in exp.state['stores']:
+                sample['stores'][store_id]={'data_file_bytes':10,'data_allocated_bytes':20,
+                    'tikv_log_bytes':30,'mounts':{
+                        '/var/lib/tikv':{'capacity_bytes':8*1024**3,'available_bytes':8*1024**3-100,
+                            'device_id':int(store_id)*2,'fsid':'data-'+store_id,'fs_type':'xfs'},
+                        '/var/lib/raft':{'capacity_bytes':20*1024**3,'available_bytes':20*1024**3-200,
+                            'device_id':int(store_id)*2+1,'fsid':'raft-'+store_id,'fs_type':'xfs'}}}
+            workload=self.workload_result(write_percent=50,reads=5,writes=5)
+            workload['latency_microseconds']['read']['count']=5
+            workload['latency_microseconds']['write']['count']=5
+            with mock.patch.object(exp,'census',side_effect=[census,census]), \
+                    mock.patch.object(exp,'capture_volumes'), \
+                    mock.patch.object(exp,'capture_metrics',return_value=self.metric_snapshot(exp)), \
+                    mock.patch.object(exp,'capture_storage',return_value=sample), \
+                    mock.patch.object(exp,'run_steady_workload',return_value=workload), \
+                    mock.patch.object(exp,'sql',side_effect=[[{'n':'16','payload_bytes':'128','versions':'0'}],
+                                                             [{'n':'16','payload_bytes':'128','versions':'5'}]]), \
+                    mock.patch.object(exp,'record'):
+                result=exp.steady(1,1,2,50,density_label='regions-4',steady_label='write50')
+            self.assertEqual(json.loads((exp.directory/'steady.json').read_text()),{'immutable':'default'})
+            self.assertEqual(result['density_label'],'regions-4')
+            self.assertEqual(result['steady_label'],'write50')
+            self.assertEqual(json.loads((exp.directory/'steady-write50.json').read_text())['workload'],workload)
 
     def test_steady_remote_result_is_source_bound_and_fail_closed(self):
         with tempfile.TemporaryDirectory() as raw:

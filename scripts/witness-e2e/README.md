@@ -349,6 +349,13 @@ python3 scripts/witness-e2e/run.py prepare-density --directory "$RUN_DIR" \
   --target-regions 256 --rows 16384 --value-bytes 1024
 python3 scripts/witness-e2e/run.py steady --directory "$RUN_DIR" \
   --seconds 300 --interval 15 --concurrency 4 --write-percent 10
+# Reuse the same owned testbed for an additional immutable density/workload
+# stage. Labels preserve prior evidence instead of overwriting it.
+python3 scripts/witness-e2e/run.py prepare-density --directory "$RUN_DIR" \
+  --density-label regions-1024 --target-regions 1024 --rows 65536 --value-bytes 1024
+python3 scripts/witness-e2e/run.py steady --directory "$RUN_DIR" \
+  --density-label regions-1024 --steady-label regions-1024-write50 \
+  --seconds 300 --interval 15 --concurrency 4 --write-percent 50
 # Run after both isolated arms complete the same density and steady workload.
 python3 scripts/witness-e2e/compare.py \
   --witness "$WITNESS_RUN_DIR" --control "$CONTROL_RUN_DIR" \
@@ -375,8 +382,17 @@ group placement, then runs the all-Region census and saves `density-intent.json`
 and `density.json`. The latter contains the application and total Region counts,
 checksum, per-Store/group peer distribution, and the measured W-to-mean-Full
 peer multiplier. A completed density level is immutable; use a new run directory
-for another level. High-density runs use only this preparation plus steady-state
-observation—never the fault commands below.
+or a new `--density-label` for another level. High-density runs use only this
+preparation plus steady-state observation—never the fault commands below.
+
+`--density-label` and `--steady-label` allow sequential exploratory stages on
+one still-owned testbed. Each lowercase label creates a separate immutable
+intent/result file; the default labels retain the legacy `density.json` and
+`steady.json` names. A later density stage intentionally recreates
+`density_probe`, so finish every workload for the current density before
+starting the next one. Stages from one testbed are correlated capacity-curve
+samples, not independent runs, and therefore do not satisfy `calibrate.py`'s
+independent-run requirement by themselves.
 
 `steady` runs a fixed-seed, closed-loop point workload against the frozen table
 while collecting the same Store metrics and data/Raft filesystem samples. Reads

@@ -250,6 +250,11 @@ STEADY_RUNTIME_METRICS = (
     "rfstore_witness_pressure_write_rejections_total",
     "rfstore_witness_pressure_flush_requests_total",
 )
+STEADY_REQUIRED_METRICS = (
+    "process_start_time_seconds",
+    "process_cpu_seconds_total",
+    "process_resident_memory_bytes",
+)
 STEADY_COUNTER_METRICS = (
     "rfstore_witness_log_only_applied_entries_total",
     "rfstore_witness_pressure_write_rejections_total",
@@ -258,12 +263,19 @@ STEADY_COUNTER_METRICS = (
 STORE_MOUNTS = {"data": "/var/lib/tikv", "raft": "/var/lib/raft"}
 
 
+def stage_file(prefix, label):
+    """Return one immutable evidence filename for a run-local stage."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", label):
+        raise ValueError("stage label must be 1-32 lowercase letters, digits or hyphens")
+    return prefix + (".json" if label == "default" else "-" + label + ".json")
+
+
 def utc() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat()
 
 
 def prometheus_scalars(text):
-    """Read exact, unlabelled process/store metrics without aggregating series."""
+    """Read exact scalars, accepting lazy zero-valued witness collectors."""
     values = {}
     expected = set(STEADY_RUNTIME_METRICS)
     for raw in text.splitlines():
@@ -283,17 +295,24 @@ def prometheus_scalars(text):
         if not math.isfinite(value) or value < 0:
             raise RuntimeError("runtime metric is not finite and non-negative: " + name)
         values[name] = value
-    missing = expected - set(values)
+    missing = set(STEADY_REQUIRED_METRICS) - set(values)
     if missing:
         raise RuntimeError("runtime metrics are missing: " + ", ".join(sorted(missing)))
+    for name in expected:
+        values.setdefault(name, 0.0)
     return values
 
 
-def summarize_runtime_metrics(samples, stores):
+def summarize_runtime_metrics(samples, stores, region_peer_counts=None):
     """Summarize one continuous process window for every discovered Store."""
     if not isinstance(samples, list) or not samples:
         raise RuntimeError("steady workload has no runtime metric samples")
     store_ids = set(stores)
+    if region_peer_counts is not None and (not isinstance(region_peer_counts, dict)
+            or set(region_peer_counts) != store_ids
+            or any(isinstance(value, bool) or not isinstance(value, int) or value < 0
+                   for value in region_peer_counts.values())):
+        raise RuntimeError("runtime normalization requires exact non-negative peer counts")
     if any(not isinstance(sample, dict) or not isinstance(sample.get("stores"), dict)
            or set(sample["stores"]) != store_ids
            for sample in samples):
@@ -331,6 +350,10 @@ def summarize_runtime_metrics(samples, stores):
         role = "witness" if stores[store_id]["capability"] == "log-only-v1" else "full"
         if role == "full" and any(peer_counts):
             raise RuntimeError("Full Store exported a non-zero witness peer count")
+        region_peer_count = None if region_peer_counts is None else region_peer_counts[store_id]
+        if role == "witness" and region_peer_count is not None and any(
+                int(value) != region_peer_count for value in peer_counts):
+            raise RuntimeError("Witness peer metric differs from the all-Region census")
         result[store_id] = {
             "role": role,
             "sample_count": len(points),
@@ -340,6 +363,9 @@ def summarize_runtime_metrics(samples, stores):
             "peak_rss_bytes": max(value["process_resident_memory_bytes"] for value in metrics),
             "witness_peer_count_min": int(min(peer_counts)),
             "witness_peer_count_max": int(max(peer_counts)),
+            "region_peer_count": region_peer_count,
+            "average_cpu_cores_per_1000_peers": (
+                None if cpu is None or not region_peer_count else cpu * 1000 / region_peer_count),
             "counter_deltas": {name: metrics[-1][name] - metrics[0][name]
                                for name in STEADY_COUNTER_METRICS},
         }
@@ -349,12 +375,16 @@ def summarize_runtime_metrics(samples, stores):
         cpu_values = [value["average_cpu_cores"] for value in values]
         total_cpu = None if any(value is None for value in cpu_values) else sum(cpu_values)
         total_rss = sum(value["peak_rss_bytes"] for value in values)
+        total_peers = None if region_peer_counts is None else sum(value["region_peer_count"] for value in values)
         by_role[role] = {
             "store_count": len(values),
             "total_average_cpu_cores": total_cpu,
             "mean_average_cpu_cores_per_store": None if total_cpu is None or not values else total_cpu / len(values),
             "sum_per_store_peak_rss_bytes": total_rss,
             "mean_per_store_peak_rss_bytes": None if not values else total_rss / len(values),
+            "total_region_peers": total_peers,
+            "average_cpu_cores_per_1000_peers": (
+                None if total_cpu is None or not total_peers else total_cpu * 1000 / total_peers),
             "max_witness_peer_count": max((value["witness_peer_count_max"] for value in values), default=0),
             "counter_deltas": {name: sum(value["counter_deltas"][name] for value in values)
                                for name in STEADY_COUNTER_METRICS},
@@ -1240,8 +1270,10 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
             raise RuntimeError("density loader did not produce the frozen data set")
         return observed
 
-    def prepare_density(self, target_regions, rows, value_bytes):
+    def prepare_density(self, target_regions, rows, value_bytes, *, density_label="default"):
         """Create one fixed-size data set and prove its complete Region layout."""
+        intent_name = stage_file("density-intent", density_label)
+        result_name = stage_file("density", density_label)
         profile = shape(self.identity.get("shape", "legacy"))
         if profile["group_size"] is None:
             raise RuntimeError("prepare-density requires a grouped comparison profile")
@@ -1261,13 +1293,15 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
         intent = {"schema_version": 1, "table": DENSITY_TABLE, "seed": DENSITY_SEED,
                   "target_regions": target_regions, "rows": rows, "value_bytes": value_bytes,
                   "payload_bytes": rows * value_bytes, "key_range": [0, rows]}
-        intent_path = self.directory / "density-intent.json"
+        if density_label != "default":
+            intent["density_label"] = density_label
+        intent_path = self.directory / intent_name
         if intent_path.exists() and json.loads(intent_path.read_text()) != intent:
             raise RuntimeError("density intent is immutable for one run directory")
-        if (self.directory / "density.json").exists():
-            raise RuntimeError("density result already frozen; use a new run for another level")
+        if (self.directory / result_name).exists():
+            raise RuntimeError("density stage result already frozen; use a new density label")
         if not intent_path.exists():
-            self.save("density-intent.json", intent)
+            self.save(intent_name, intent)
 
         self.phase_name = "prepare-density"
         self.sql(f"CREATE DATABASE IF NOT EXISTS `{self.database}`")
@@ -1321,11 +1355,11 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
                   "peer_counts": census["peer_counts"], "group_summary": group_summary,
                   "witness_to_mean_full_peer_multiplier": witness_multiplier,
                   "membership_sha256": census["membership_sha256"]}
-        self.save("density.json", result)
+        self.save(result_name, result)
         self.record("density-prepared", target_regions=target_regions,
                     actual_table_regions=len(region_ids), total_region_count=census["region_count"],
                     payload_bytes=rows * value_bytes, checksum=data["checksum"],
-                    witness_peer_multiplier=witness_multiplier)
+                    witness_peer_multiplier=witness_multiplier, density_label=density_label)
         return result
 
     def run_steady_workload(self, rows, seconds, concurrency, write_percent):
@@ -1369,8 +1403,12 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
                     raise RuntimeError("steady workload returned invalid latency values")
         return result
 
-    def steady(self, seconds, interval, concurrency, write_percent):
+    def steady(self, seconds, interval, concurrency, write_percent, *,
+               density_label="default", steady_label="default"):
         """Run the frozen workload while collecting resource samples."""
+        density_name = stage_file("density", density_label)
+        intent_name = stage_file("steady-intent", steady_label)
+        result_name = stage_file("steady", steady_label)
         for name, value in (("seconds", seconds), ("interval", interval),
                             ("concurrency", concurrency), ("write-percent", write_percent)):
             if isinstance(value, bool) or not isinstance(value, int):
@@ -1381,11 +1419,11 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
             raise ValueError("workload concurrency or write percentage is out of bounds")
         if self.suspended or self.policies:
             raise RuntimeError("steady workload refuses an active or unresolved fault journal")
-        density_path = self.directory / "density.json"
+        density_path = self.directory / density_name
         if not density_path.exists():
-            raise RuntimeError("steady workload requires a frozen density result")
-        if (self.directory / "steady.json").exists():
-            raise RuntimeError("steady workload result already frozen; use a new density run")
+            raise RuntimeError("steady workload requires the selected frozen density stage")
+        if (self.directory / result_name).exists():
+            raise RuntimeError("steady workload stage already frozen; use a new steady label")
         density = json.loads(density_path.read_text())
         rows = density.get("rows")
         payload_bytes = density.get("payload_bytes")
@@ -1397,11 +1435,13 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
                   "payload_bytes": payload_bytes, "seconds": seconds,
                   "interval": interval, "concurrency": concurrency,
                   "write_percent": write_percent}
-        intent_path = self.directory / "steady-intent.json"
+        if density_label != "default" or steady_label != "default":
+            intent.update(density_label=density_label, steady_label=steady_label)
+        intent_path = self.directory / intent_name
         if intent_path.exists() and json.loads(intent_path.read_text()) != intent:
             raise RuntimeError("steady workload intent is immutable for one run directory")
         if not intent_path.exists():
-            self.save("steady-intent.json", intent)
+            self.save(intent_name, intent)
 
         verification_sql = (f"SELECT COUNT(*) AS n, COALESCE(SUM(OCTET_LENGTH(v)),0) AS payload_bytes, "
                             f"COALESCE(SUM(version),0) AS versions FROM `{self.database}`.`{DENSITY_TABLE}`")
@@ -1452,18 +1492,22 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
         if (data_after["n"] != rows or data_after["payload_bytes"] != payload_bytes
                 or data_after["versions"] != workload_result["writes"]):
             raise RuntimeError("steady workload did not preserve the frozen data set")
+        runtime_metrics = summarize_runtime_metrics(
+            metric_samples, self.state["stores"], before.get("peer_counts") or None)
         result = {"at": utc(), "density_membership_sha256": before["membership_sha256"],
                   "samples": samples, "sample_interval_seconds": interval,
                   "sampled_file_peaks": peaks, "workload": workload_result,
-                  "runtime_metrics": summarize_runtime_metrics(metric_samples, self.state["stores"]),
+                  "runtime_metrics": runtime_metrics,
                   "sampled_mounts": summarize_mount_observations(storage_samples, self.state["stores"]),
                   "data_before": data_before, "data_after": data_after,
                   "peak_scope": "sampled upper observations only; continuous peaks require external telemetry"}
-        self.save("steady.json", result)
+        if density_label != "default" or steady_label != "default":
+            result.update(density_label=density_label, steady_label=steady_label)
+        self.save(result_name, result)
         self.record("steady-workload-complete", operations=workload_result["operations"],
                     throughput_ops_per_second=workload_result["throughput_ops_per_second"],
                     reads=workload_result["reads"], writes=workload_result["writes"],
-                    samples=samples)
+                    samples=samples, density_label=density_label, steady_label=steady_label)
         return result
 
     def region(self, region_id):
@@ -1565,10 +1609,18 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
     def census(self):
         """Persist every owned Region/peer, with a stable-membership observation window."""
         started = time.monotonic()
-        regions = self.region_inventory()
-        if any(not self.compatible(region) for region in regions):
-            self.save("artifacts/incomplete-region-layout.json", {"at": utc(), "regions": regions})
-            raise RuntimeError("all Regions must converge to the requested replica groups before census")
+        last_regions = []
+        def settled_layout():
+            nonlocal last_regions
+            last_regions = self.region_inventory()
+            return last_regions if all(self.compatible(region) for region in last_regions) else None
+        try:
+            regions = self.wait(settled_layout,
+                                "all Regions must converge to the requested replica groups before census",
+                                timeout=30)
+        except RuntimeError:
+            self.save("artifacts/incomplete-region-layout.json", {"at": utc(), "regions": last_regions})
+            raise
         relative = Path("artifacts") / ("census-" + str(time.time_ns()) + ".jsonl")
         path = self.directory / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -2391,6 +2443,8 @@ def main():
     parser.add_argument("--value-bytes", type=int, default=1024)
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--write-percent", type=int, default=10)
+    parser.add_argument("--density-label", default="default")
+    parser.add_argument("--steady-label", default="default")
     parser.add_argument("--replace-full", action="store_true", help="with live PD, keep the Full fault until every affected Region proves an on-group replacement")
     args = parser.parse_args()
     experiment = Experiment(args.directory)
@@ -2415,11 +2469,13 @@ def main():
         experiment.verify_owner()
         if args.target_regions is None:
             parser.error("prepare-density requires --target-regions")
-        experiment.prepare_density(args.target_regions, args.rows, args.value_bytes)
+        experiment.prepare_density(args.target_regions, args.rows, args.value_bytes,
+                                   density_label=args.density_label)
         return
     if args.command == "steady":
         experiment.verify_owner()
-        experiment.steady(args.seconds, args.interval, args.concurrency, args.write_percent)
+        experiment.steady(args.seconds, args.interval, args.concurrency, args.write_percent,
+                          density_label=args.density_label, steady_label=args.steady_label)
         return
     if args.command != "cleanup":
         experiment.verify_owner()
