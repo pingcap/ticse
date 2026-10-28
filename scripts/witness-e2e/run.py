@@ -241,6 +241,7 @@ STEADY_WORKLOAD_SEED = "witness-steady-v1"
 DENSITY_SPLIT_BATCH = 256
 DENSITY_MAX_REGIONS = 10_000
 DENSITY_MAX_PAYLOAD_BYTES = 1024**3
+SQL_HOST = "tc-tidb-0.tc-tidb-peer"
 STEADY_RUNTIME_METRICS = (
     "process_start_time_seconds",
     "process_cpu_seconds_total",
@@ -787,7 +788,7 @@ class Experiment:
     def sql(self, text):
         if "WITNESS_SQL_PASSWORD" not in os.environ:
             raise RuntimeError("set WITNESS_SQL_PASSWORD explicitly; an empty password is allowed for this isolated test")
-        return json.loads(self.remote(SQL_SCRIPT, {"host": "tc-tidb", "user": os.environ.get("WITNESS_SQL_USER", "root"),
+        return json.loads(self.remote(SQL_SCRIPT, {"host": SQL_HOST, "user": os.environ.get("WITNESS_SQL_USER", "root"),
                                                   "password": os.environ["WITNESS_SQL_PASSWORD"], "sql": text}))
 
     def discover(self):
@@ -1163,7 +1164,7 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
 
     def run_sql_rto_probe(self, rows, timeout, token):
         result = json.loads(self.remote(SQL_RTO_PROBE_SCRIPT, {
-            "host": "tc-tidb", "user": os.environ.get("WITNESS_SQL_USER", "root"),
+            "host": SQL_HOST, "user": os.environ.get("WITNESS_SQL_USER", "root"),
             "password": os.environ["WITNESS_SQL_PASSWORD"], "database": self.database,
             "rows": rows, "timeout": timeout, "token": token,
         }, timeout=timeout + 60))
@@ -1272,7 +1273,7 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
         if "WITNESS_SQL_PASSWORD" not in os.environ:
             raise RuntimeError("set WITNESS_SQL_PASSWORD explicitly; an empty password is allowed for this isolated test")
         result = json.loads(self.remote(DENSITY_LOAD_SCRIPT, {
-            "host": "tc-tidb", "user": os.environ.get("WITNESS_SQL_USER", "root"),
+            "host": SQL_HOST, "user": os.environ.get("WITNESS_SQL_USER", "root"),
             "password": os.environ["WITNESS_SQL_PASSWORD"], "database": self.database,
             "rows": rows, "value_bytes": value_bytes,
         }))
@@ -1386,7 +1387,7 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
         if "WITNESS_SQL_PASSWORD" not in os.environ:
             raise RuntimeError("set WITNESS_SQL_PASSWORD explicitly; an empty password is allowed for this isolated test")
         result = json.loads(self.remote(STEADY_WORKLOAD_SCRIPT, {
-            "host": "tc-tidb", "user": os.environ.get("WITNESS_SQL_USER", "root"),
+            "host": SQL_HOST, "user": os.environ.get("WITNESS_SQL_USER", "root"),
             "password": os.environ["WITNESS_SQL_PASSWORD"], "database": self.database,
             "seed": STEADY_WORKLOAD_SEED, "rows": rows, "seconds": seconds,
             "concurrency": concurrency, "write_percent": write_percent,

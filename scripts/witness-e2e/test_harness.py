@@ -546,12 +546,22 @@ class GroupedProfileTests(unittest.TestCase):
                     mock.patch.object(exp,'remote',return_value=summary) as remote:
                 self.assertEqual(exp.load_density_rows(4,8)['checksum'],99)
             self.assertIs(remote.call_args.args[0],run.DENSITY_LOAD_SCRIPT)
+            self.assertEqual(remote.call_args.args[1]['host'],run.SQL_HOST)
             self.assertEqual(remote.call_args.args[1]['password'],'private-password')
             for bad in ('[]','[{"n":4}]','[{"n":3,"payload_bytes":24,"checksum":1,"versions":0,"min_id":0,"max_id":2}]',
                         '[{"n":4,"payload_bytes":32,"checksum":1,"versions":1,"min_id":0,"max_id":3}]'):
                 with self.subTest(bad=bad),mock.patch.dict(os.environ,{'WITNESS_SQL_PASSWORD':''}), \
                         mock.patch.object(exp,'remote',return_value=bad),self.assertRaises(RuntimeError):
                     exp.load_density_rows(4,8)
+
+    def test_sql_uses_the_single_tidb_headless_endpoint(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw),'high')
+            with mock.patch.dict(os.environ,{'WITNESS_SQL_PASSWORD':''}), \
+                    mock.patch.object(exp,'remote',return_value='[]') as remote:
+                self.assertEqual(exp.sql('SELECT 1'),[])
+            self.assertIs(remote.call_args.args[0],run.SQL_SCRIPT)
+            self.assertEqual(remote.call_args.args[1]['host'],run.SQL_HOST)
 
     def workload_result(self,**overrides):
         value={'schema_version':1,'seed':run.STEADY_WORKLOAD_SEED,'rows':16,'seconds':1,
@@ -781,6 +791,7 @@ class GroupedProfileTests(unittest.TestCase):
                     mock.patch.object(exp,'remote',return_value=json.dumps(result)) as remote:
                 self.assertEqual(exp.run_steady_workload(16,1,2,20)['operations'],10)
             self.assertIs(remote.call_args.args[0],run.STEADY_WORKLOAD_SCRIPT)
+            self.assertEqual(remote.call_args.args[1]['host'],run.SQL_HOST)
             self.assertEqual(remote.call_args.args[1]['password'],'private-password')
             self.assertEqual(remote.call_args.kwargs['timeout'],120)
             with mock.patch.dict(os.environ,{'WITNESS_SQL_PASSWORD':''}), \
@@ -853,6 +864,7 @@ class GroupedProfileTests(unittest.TestCase):
                     mock.patch.object(exp,'remote',return_value=json.dumps(result)) as remote:
                 self.assertEqual(exp.run_sql_rto_probe([0],10,token)['complete'],True)
             self.assertIs(remote.call_args.args[0],run.SQL_RTO_PROBE_SCRIPT)
+            self.assertEqual(remote.call_args.args[1]['host'],run.SQL_HOST)
             self.assertEqual(remote.call_args.kwargs['timeout'],70)
             bad=copy.deepcopy(result);bad['results']['0']['write']['rto_upper_bound_seconds']=2
             for value in ({**result,'token':'b'*24}, {**result,'complete':False}, bad):
