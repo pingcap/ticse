@@ -101,7 +101,7 @@ pub(crate) fn valid_owner_store_state(batch: &WriteBatch, expect_marker: bool) -
             root_seen = true;
             if !value.is_empty() {
                 let mut roots = kvenginepb::ChangeSets::default();
-                valid &= roots.merge_from_bytes(&value).is_ok()
+                valid &= roots.merge_from_bytes(value).is_ok()
                     && roots.get_unknown_fields().iter().next().is_none();
             }
         } else {
