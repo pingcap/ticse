@@ -170,7 +170,7 @@ fn pre_step_message(fsm: &PeerFsm, source_index: u64, entry: Entry) -> (RaftMess
 }
 
 #[test]
-fn test_witness_pre_step_prices_sealed_source_and_rejects_unknown_future_business() {
+fn test_witness_pre_step_prices_append_and_heartbeat_and_rejects_future_business() {
     let (engines, mut fsm, _directory) = fixture_with_io_budget(true);
     let before = durable_states(&engines.raft);
     let base_index = fsm.peer.get_store().last_index();
@@ -181,7 +181,7 @@ fn test_witness_pre_step_prices_sealed_source_and_rejects_unknown_future_busines
     let (message, plan_id) = pre_step_message(&fsm, base_index, control);
     let admission = WitnessMetadataAdmission::default();
     let frontier = admission.capture(|_| {});
-    let projection = project_witness_pre_step_append(
+    let projection = project_witness_pre_step_message(
         &mut fsm.peer,
         &engines.raft,
         &Config::default(),
@@ -205,12 +205,53 @@ fn test_witness_pre_step_prices_sealed_source_and_rejects_unknown_future_busines
     assert!(candidate.limits().io.ready_batches > 1);
     assert_eq!(durable_states(&engines.raft), before);
 
+    // Full publishes the plan only after W has acknowledged the sealed source.
+    // The next ordinary Raft packet is therefore a Heartbeat, not necessarily
+    // another Append. Future flush entries keep the total owner log bound
+    // nonzero even though this triggering packet carries no entries.
+    let mut heartbeat_control = Entry::default();
+    heartbeat_control.set_index(base_index + 1);
+    heartbeat_control.set_term(fsm.peer.term());
+    let (mut heartbeat, heartbeat_plan_id) = pre_step_message(&fsm, base_index, heartbeat_control);
+    heartbeat
+        .mut_message()
+        .set_msg_type(eraftpb::MessageType::MsgHeartbeat);
+    heartbeat.mut_message().clear_entries();
+    heartbeat.mut_message().set_index(0);
+    heartbeat.mut_message().set_log_term(0);
+    heartbeat.mut_message().set_commit(base_index);
+    let heartbeat_projection = project_witness_pre_step_message(
+        &mut fsm.peer,
+        &engines.raft,
+        &Config::default(),
+        &std::collections::HashSet::new(),
+        &frontier,
+        WitnessSuffixEntries {
+            base_index,
+            base_term,
+            entries: vec![],
+            encoded_bytes: 0,
+        },
+        &heartbeat,
+    )
+    .unwrap();
+    assert_eq!(heartbeat_projection.plan_id(), heartbeat_plan_id);
+    assert!(
+        heartbeat_projection
+            .into_candidate()
+            .limits()
+            .io
+            .log_entries
+            > 0
+    );
+    assert_eq!(durable_states(&engines.raft), before);
+
     let mut business = Entry::default();
     business.set_index(base_index + 1);
     business.set_term(fsm.peer.term());
     business.set_data(vec![1].into());
     let (message, _) = pre_step_message(&fsm, base_index, business);
-    project_witness_pre_step_append(
+    project_witness_pre_step_message(
         &mut fsm.peer,
         &engines.raft,
         &Config::default(),
@@ -230,7 +271,7 @@ fn test_witness_pre_step_prices_sealed_source_and_rejects_unknown_future_busines
     control.set_index(base_index + 1);
     control.set_term(fsm.peer.term());
     let (message, _) = pre_step_message(&fsm, base_index + 1, control);
-    project_witness_pre_step_append(
+    project_witness_pre_step_message(
         &mut fsm.peer,
         &engines.raft,
         &Config::default(),

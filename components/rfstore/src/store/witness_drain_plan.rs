@@ -317,9 +317,6 @@ impl ValidatedWitnessDrainPlan {
     ) -> Result<OwnerIoLimits> {
         let (triggering, triggering_has_store) =
             exact_ready_io_limits(raft, exact.triggering_ready)?;
-        if triggering.log_entries == 0 {
-            return Err(invalid_plan("Witness triggering Ready has no entries"));
-        }
         validate_terminal_ready(exact.terminal_bound, exact.region_id, exact.peer_id)?;
         let (terminal, terminal_has_store) = exact_ready_io_limits(raft, exact.terminal_bound)?;
         if terminal.log_entries != 0 || terminal.ready_batches != 1 {
@@ -742,6 +739,24 @@ mod tests {
         assert_eq!(limits.ready_batches, 1 + 6 + 32 + 3 + 1);
         assert!(limits.uncompressed_bytes > 1024);
         assert!(limits.manifest_growth_bytes > 1024);
+
+        let mut heartbeat_trigger = WriteBatch::new();
+        heartbeat_trigger.set_state(1, 1, 0, b"heartbeat-hard-state", &[0; 32]);
+        let heartbeat_limits = validated
+            .complete_owner_io_limits(
+                &engine,
+                WitnessOwnerFiniteBatches {
+                    triggering_ready: &heartbeat_trigger,
+                    terminal_bound: &terminal,
+                    region_id: 1,
+                    peer_id: 1,
+                },
+                1024,
+                2,
+            )
+            .unwrap();
+        assert_eq!(heartbeat_limits.log_entries, 3); // future flush commands only
+        assert!(heartbeat_limits.ready_batches > 1);
 
         let mut invalid_terminal = WriteBatch::new();
         crate::store::peer_storage::write_peer_state(

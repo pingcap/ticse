@@ -164,14 +164,15 @@ impl WitnessPreStepOwnerPlan {
     }
 }
 
-/// Reconcile one parked Append with complete asynchronous local suffix
+/// Reconcile one parked leader message with complete asynchronous local suffix
 /// evidence, project its committed metadata without stepping Raft, and price
-/// the complete finite owner episode. The Full plan is accepted only when its
-/// sealed source is already present locally; entries after that source must be
-/// control. This keeps unknown future catch-up/business logs outside owner
-/// admission.
+/// the complete finite owner episode. A matched W normally receives the drain
+/// plan on a Heartbeat; an Append retry is also supported. The Full plan is
+/// accepted only when its sealed source is already present locally, and entries
+/// after that source must be control. This keeps unknown future catch-up and
+/// business logs outside owner admission.
 #[allow(dead_code)]
-pub(crate) fn project_witness_pre_step_append(
+pub(crate) fn project_witness_pre_step_message(
     peer: &mut super::Peer,
     raft: &RfEngine,
     cfg: &Config,
@@ -199,11 +200,13 @@ pub(crate) fn project_witness_pre_step_append(
         return Err(box_err!("invalid witness pre-step envelope"));
     }
     let raft_message = message.get_message();
-    if raft_message.get_msg_type() != eraftpb::MessageType::MsgAppend
-        || raft_message.get_entries().is_empty()
-        || raft_message.get_term() < peer.term()
-    {
-        return Err(box_err!("invalid witness pre-step Append"));
+    let append = match raft_message.get_msg_type() {
+        eraftpb::MessageType::MsgAppend if !raft_message.get_entries().is_empty() => true,
+        eraftpb::MessageType::MsgHeartbeat if raft_message.get_entries().is_empty() => false,
+        _ => return Err(box_err!("invalid witness pre-step leader message")),
+    };
+    if raft_message.get_term() < peer.term() {
+        return Err(box_err!("stale witness pre-step leader message"));
     }
     let plan = validate_witness_drain_plan(message.get_witness_log_pressure().get_drain_plan())?;
     let (
@@ -238,10 +241,18 @@ pub(crate) fn project_witness_pre_step_append(
     {
         return Err(box_err!("stale witness pre-step suffix"));
     }
-    let mut combined = reconcile_witness_append(suffix, raft_message)?;
+    let mut combined = if append {
+        reconcile_witness_append(suffix, raft_message)?
+    } else {
+        validate_witness_suffix(&suffix)?;
+        suffix.entries
+    };
     let final_last_index = combined
         .last()
         .map_or(base_index, |entry| entry.get_index());
+    if !append && final_last_index != store_last_index {
+        return Err(box_err!("stale witness pre-step Heartbeat suffix"));
+    }
     let final_commit = cmp::max(
         store_commit_index,
         cmp::min(raft_message.get_commit(), final_last_index),
@@ -357,9 +368,8 @@ fn reconcile_witness_append(
     suffix: WitnessSuffixEntries,
     message: &eraftpb::Message,
 ) -> Result<Vec<Entry>> {
-    if suffix.entries.iter().enumerate().any(|(offset, entry)| {
-        entry.get_index() != suffix.base_index + offset as u64 + 1 || entry.get_term() == 0
-    }) || message
+    validate_witness_suffix(&suffix)?;
+    if message
         .get_entries()
         .iter()
         .enumerate()
@@ -401,6 +411,17 @@ fn reconcile_witness_append(
         }
     }
     Ok(combined)
+}
+
+fn validate_witness_suffix(suffix: &WitnessSuffixEntries) -> Result<()> {
+    if suffix.base_term == 0
+        || suffix.entries.iter().enumerate().any(|(offset, entry)| {
+            entry.get_index() != suffix.base_index + offset as u64 + 1 || entry.get_term() == 0
+        })
+    {
+        return Err(box_err!("non-contiguous witness pre-step suffix"));
+    }
+    Ok(())
 }
 
 /// Project a complete, contiguous pending suffix without mutating the peer,
