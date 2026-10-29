@@ -578,6 +578,49 @@ fn committed_ready_with_new_tail(
     fsm.peer.raft_group.ready()
 }
 
+fn assert_ready_writes_equal(expected: &WriteBatch, actual: &WriteBatch) {
+    let identities = |batch: &WriteBatch| {
+        let mut result = BTreeMap::new();
+        batch.iterate_peers(|peer, region, keyspace| {
+            result.insert(peer, (region, keyspace));
+        });
+        result
+    };
+    let expected_ids = identities(expected);
+    assert_eq!(expected_ids, identities(actual));
+    for peer_id in expected_ids.into_keys() {
+        assert_eq!(
+            expected.get_truncated_idx(peer_id),
+            actual.get_truncated_idx(peer_id),
+            "peer {peer_id} truncation differs"
+        );
+        for (left, right) in [(expected, actual), (actual, expected)] {
+            left.iterate_peer_states(peer_id, |key, value| {
+                let other = right.get_state(peer_id, key);
+                assert!(
+                    Some(value) == other,
+                    "peer {peer_id} key {key:?}: lengths {} / {:?}, first difference {:?}",
+                    value.len(),
+                    other.map(<[u8]>::len),
+                    other.and_then(|other| value.iter().zip(other).position(|(a, b)| a != b))
+                );
+            });
+        }
+        expected.read_peer_logs(peer_id, |left| actual.read_peer_logs(peer_id, |right| {
+            assert_eq!(left.len(), right.len(), "peer {peer_id} log count differs");
+            for (left, right) in left.iter().zip(right) {
+                assert!(left == right,
+                    "peer {peer_id} log differs: index {} / {}, term {} / {}, type {} / {}, context {} / {}, data length {} / {}",
+                    left.index, right.index, left.term, right.term, left.e_type, right.e_type,
+                    left.context, right.context, left.data.len(), right.data.len());
+            }
+        }));
+    }
+    // Also checks identity fields (including keyspace) not exposed by the
+    // diagnostic iterators. Comparison never ignores the exact write bytes.
+    assert!(expected.same_writes(actual), "Ready write identity differs");
+}
+
 fn compare_ready_with_online(
     engines: &Engines,
     fsm: &mut PeerFsm,
@@ -607,13 +650,14 @@ fn compare_ready_with_online(
     assert_eq!(durable_states(&engines.raft), before);
     assert_eq!(fsm.peer.region(), &region);
     assert_eq!(fsm.peer.preprocessed_index, cursor);
-    assert_eq!(
+    assert!(
         fsm.peer
             .get_store()
             .shard_meta
             .as_ref()
-            .map(ShardMeta::marshal),
-        metadata
+            .map(ShardMeta::marshal)
+            == metadata,
+        "Ready projection changed live metadata"
     );
     let mut context = crate::store::tests::new_test_raft_ctx(engines.clone(), None);
     context.global.store.set_id(1);
@@ -624,12 +668,11 @@ fn compare_ready_with_online(
     fsm.peer
         .mut_store()
         .handle_raft_ready(&mut context, &mut ready, last_applying);
-    assert!(
-        projection.batch().same_writes(&context.raft_wb),
-        "prospective and actual Ready differ: projected {:?}, actual {:?}",
-        states(projection.batch()),
-        states(&context.raft_wb)
-    );
+    // This is the future owner prepare contract, not a claim that ordinary
+    // Ready metadata bytes are deterministic without canonicalization.
+    canonicalize_witness_ready_metadata(&mut context.raft_wb, &mut context.dfs_file_adoptions)
+        .unwrap();
+    assert_ready_writes_equal(projection.batch(), &context.raft_wb);
     assert_eq!(
         projection.effects().dfs_file_adoptions,
         context.dfs_file_adoptions
@@ -975,4 +1018,217 @@ fn test_witness_ready_projects_snapshot_and_unstable_tail_in_one_batch() {
         Some(6_u64.to_le_bytes().as_slice())
     );
     mark_shutdown();
+}
+
+#[test]
+fn test_rejected_witness_projection_preserves_live_merge_properties_and_parent() {
+    let (engines, mut fsm, _directory) = fixture();
+    let store = fsm.peer.mut_store();
+    let mut parent = store.shard_meta.as_ref().unwrap().clone();
+    parent.id = 99;
+    store.shard_meta.as_mut().unwrap().parent = Some(Box::new(parent));
+    let before = store.shard_meta.as_ref().unwrap().marshal();
+    let mut request = RaftCmdRequest::default();
+    request.mut_header().set_region_id(1);
+    request
+        .mut_header()
+        .set_region_epoch(fsm.peer.region().get_region_epoch().clone());
+    request
+        .mut_admin_request()
+        .set_cmd_type(AdminCmdType::PrepareMerge);
+    request
+        .mut_admin_request()
+        .mut_prepare_merge()
+        .set_min_index(6);
+    request
+        .mut_admin_request()
+        .mut_prepare_merge()
+        .set_target(super::super::initial_region(1, 10, 10));
+    let mut prepare = Entry::default();
+    prepare.set_index(6);
+    prepare.set_term(6);
+    prepare.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
+    prepare.set_data(request.write_to_bytes().unwrap().into());
+    let mut malformed = Entry::default();
+    malformed.set_index(7);
+    malformed.set_term(6);
+    malformed.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
+    malformed.set_data(vec![0xff].into());
+    assert!(project(&mut fsm, &engines, &[prepare, malformed]).is_err());
+    assert!(
+        fsm.peer.get_store().shard_meta.as_ref().unwrap().marshal() == before,
+        "failed projection changed live root or recursive parent properties"
+    );
+    assert!(fsm.peer.pending_merge_state.is_none());
+    assert_eq!(fsm.peer.preprocessed_index, 0);
+    mark_shutdown();
+}
+
+fn unordered_metadata(reverse: bool) -> kvenginepb::ChangeSet {
+    let mut metadata = kvengine::new_change_set(1, 1);
+    metadata.mut_unknown_fields().add_varint(1000, 17);
+    let snapshot = metadata.mut_snapshot();
+    snapshot
+        .mut_unknown_fields()
+        .add_length_delimited(1001, b"future".to_vec());
+    let ids = if reverse { [2, 1] } else { [1, 2] };
+    for id in ids {
+        snapshot
+            .mut_properties()
+            .mut_keys()
+            .push(format!("property-{id}"));
+        snapshot.mut_properties().mut_values().push(vec![id as u8]);
+        let mut row = kvenginepb::L0Create::default();
+        row.set_id(id);
+        snapshot.mut_l0_creates().push(row);
+        let mut table = kvenginepb::TableCreate::default();
+        table.set_id(id);
+        snapshot.mut_table_creates().push(table);
+        let mut blob = kvenginepb::BlobCreate::default();
+        blob.set_id(id);
+        snapshot.mut_blob_creates().push(blob);
+        let mut columnar = kvenginepb::ColumnarCreate::default();
+        columnar.set_id(id);
+        snapshot.mut_columnar_creates().push(columnar);
+        let mut index = kvenginepb::fts::TableIndexId::default();
+        index.set_table_id(1);
+        index.set_index_id(id as i64);
+        snapshot.mut_fts_indexes().push(index);
+        let mut tracked = kvenginepb::fts::FtsTrackedIndexMeta::default();
+        tracked.set_table_id(1);
+        tracked.set_index_id(id as i64);
+        // Field ordinals have semantic order and must not be sorted.
+        for col_id in [9, 3] {
+            let mut field = kvenginepb::fts::FullTextIndexFieldDef::default();
+            field.set_col_id(col_id);
+            tracked.mut_index_fields().push(field);
+        }
+        snapshot.mut_fts_index_metas().push(tracked);
+        snapshot.mut_fts_pending_l0_ids().push(id);
+        let mut packed = kvenginepb::FtsPackedFileInfo::default();
+        packed.set_id(id);
+        snapshot.mut_fts_l0_files().push(packed.clone());
+        snapshot.mut_fts_l1_files().push(packed);
+        let mut dedicated = kvenginepb::FtsDedFileInfo::default();
+        dedicated.set_id(id);
+        snapshot.mut_fts_l2_files().push(dedicated);
+    }
+    let mut parent = metadata.clone();
+    parent.set_shard_id(99);
+    metadata.set_parent(parent);
+    metadata
+}
+
+#[test]
+fn test_witness_ready_canonical_metadata_preserves_identity_unknowns_and_log_bytes() {
+    let first = unordered_metadata(false);
+    let second = unordered_metadata(true);
+    let make_batch = |metadata: &kvenginepb::ChangeSet| {
+        let mut batch = WriteBatch::new();
+        // Distinct peers sharing a Region must not collapse during iteration.
+        for peer in [1, 2] {
+            batch.set_state(
+                peer,
+                10,
+                30,
+                rfengine::KV_ENGINE_META_KEY,
+                &metadata.write_to_bytes().unwrap(),
+            );
+            batch.set_state(
+                peer,
+                10,
+                30,
+                rfengine::KV_ENGINE_META_DIFF_KEY,
+                b"keep diff order",
+            );
+        }
+        let mut entry = Entry::default();
+        entry.set_index(7);
+        entry.set_term(6);
+        entry.set_data(b"keep Raft payload".to_vec().into());
+        batch.append_raft_log(1, 10, 30, &entry);
+        batch
+    };
+    let mut expected = make_batch(&first);
+    let mut actual = make_batch(&second);
+    let mut expected_adoptions = vec![first.clone()];
+    let mut actual_adoptions = vec![second];
+    canonicalize_witness_ready_metadata(&mut expected, &mut expected_adoptions).unwrap();
+    canonicalize_witness_ready_metadata(&mut actual, &mut actual_adoptions).unwrap();
+    assert_ready_writes_equal(&expected, &actual);
+    assert_eq!(expected_adoptions, actual_adoptions);
+    let canonical: kvenginepb::ChangeSet =
+        protobuf::parse_from_bytes(expected.get_state(1, rfengine::KV_ENGINE_META_KEY).unwrap())
+            .unwrap();
+    assert_eq!(canonical.get_unknown_fields(), first.get_unknown_fields());
+    assert_eq!(
+        canonical.get_snapshot().get_unknown_fields(),
+        first.get_snapshot().get_unknown_fields()
+    );
+    assert_eq!(
+        canonical.get_parent().get_unknown_fields(),
+        first.get_parent().get_unknown_fields()
+    );
+    assert_eq!(
+        canonical.get_snapshot().get_fts_index_metas()[0]
+            .get_index_fields()
+            .iter()
+            .map(|field| field.get_col_id())
+            .collect::<Vec<_>>(),
+        vec![9, 3]
+    );
+    assert_eq!(
+        expected.get_state(1, rfengine::KV_ENGINE_META_DIFF_KEY),
+        Some(b"keep diff order".as_slice())
+    );
+    expected.read_peer_logs(1, |logs| {
+        assert_eq!(logs[0].data.as_ref(), b"keep Raft payload")
+    });
+
+    // Canonicalization must not turn same-length content changes into equality.
+    let mut changed = canonical;
+    changed.mut_snapshot().mut_properties().mut_values()[0][0] ^= 1;
+    actual.set_state(
+        1,
+        10,
+        30,
+        rfengine::KV_ENGINE_META_KEY,
+        &changed.write_to_bytes().unwrap(),
+    );
+    canonicalize_witness_ready_metadata(&mut actual, &mut actual_adoptions).unwrap();
+    assert!(!expected.same_writes(&actual));
+}
+
+#[test]
+fn test_witness_ready_canonical_metadata_preserves_duplicates_and_rejects_mismatched_properties() {
+    let mut metadata = kvengine::new_change_set(1, 1);
+    let properties = metadata.mut_snapshot().mut_properties();
+    properties.set_keys(vec!["dup".into(), "a".into(), "dup".into()].into());
+    properties.set_values(vec![vec![1], vec![0], vec![2]].into());
+    canonicalize_metadata(&mut metadata).unwrap();
+    assert_eq!(
+        metadata.get_snapshot().get_properties().get_keys(),
+        &["a", "dup", "dup"]
+    );
+    assert_eq!(
+        metadata.get_snapshot().get_properties().get_values(),
+        &[vec![0], vec![1], vec![2]]
+    );
+    assert!(
+        metadata
+            .mut_snapshot()
+            .mut_properties()
+            .mut_values()
+            .pop()
+            .is_some()
+    );
+    let mut batch = WriteBatch::new();
+    batch.set_state(
+        1,
+        1,
+        0,
+        rfengine::KV_ENGINE_META_KEY,
+        &metadata.write_to_bytes().unwrap(),
+    );
+    assert!(canonicalize_witness_ready_metadata(&mut batch, &mut []).is_err());
 }

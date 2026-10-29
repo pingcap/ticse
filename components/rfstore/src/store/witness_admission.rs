@@ -18,6 +18,7 @@ use kvproto::{
     raft_cmdpb::{AdminCmdType, RaftCmdRequest},
     raft_serverpb::{MergeState, PeerState},
 };
+use protobuf::Message;
 use raft_proto::eraftpb::{self, Entry, EntryType};
 use rfengine::{RfEngine, WriteBatch};
 use tikv_util::box_err;
@@ -300,7 +301,9 @@ pub fn project_witness_snapshot(
 /// Complete writes and deferred topology effects of one Raft Ready, before any
 /// live metadata is changed. This is a plan, not permission to persist: the
 /// existing owner must fund it, and the actual Ready must produce identical
-/// writes and effects before the funded batch is published.
+/// writes and effects before the funded batch is published. Both sides use
+/// `canonicalize_witness_ready_metadata`; raw ShardMeta encodings can differ
+/// because their property and file maps have no stable iteration order.
 ///
 /// The private constructor prevents a caller from authorizing arbitrary peer
 /// IDs. Split children, merge sources and Store-zero keys are authorized only
@@ -480,11 +483,113 @@ pub(crate) fn project_witness_ready(
         })?;
         write_raft_state(&mut batch, peer_id, metadata, &shadow.raft_state);
     }
+    canonicalize_witness_ready_metadata(&mut batch, &mut effects.dfs_file_adoptions)?;
     Ok(WitnessReadyProjection {
         batch,
         number: ready.number(),
         effects,
     })
+}
+
+/// Encode the unordered parts of an owner Ready's metadata consistently.
+///
+/// This is part of the future owner prepare contract: run on the prospective
+/// batch BEFORE funding, and on the independent actual batch BEFORE strict
+/// `same_writes`/effect comparison. Publish the original prepaid batch only
+/// after equality. Ordinary non-owner writes are unchanged; this helper has
+/// no production caller yet. It never changes peer identity, Raft payloads,
+/// metadata diff order, or ordered index fields. Unknown protobuf fields and
+/// duplicate elements are retained; stable sorting preserves duplicate order.
+pub fn canonicalize_witness_ready_metadata(
+    batch: &mut WriteBatch,
+    adoptions: &mut [kvenginepb::ChangeSet],
+) -> Result<()> {
+    let mut identities = Vec::new();
+    batch.iterate_peers(|peer, region, keyspace| identities.push((peer, region, keyspace)));
+    for (peer, region, keyspace) in identities {
+        let Some(value) = batch.get_state(peer, rfengine::KV_ENGINE_META_KEY) else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        let mut metadata: kvenginepb::ChangeSet = protobuf::parse_from_bytes(value)?;
+        canonicalize_metadata(&mut metadata)?;
+        batch.set_state(
+            peer,
+            region,
+            keyspace,
+            rfengine::KV_ENGINE_META_KEY,
+            &metadata.write_to_bytes()?,
+        );
+    }
+    for adoption in adoptions {
+        canonicalize_metadata(adoption)?;
+    }
+    Ok(())
+}
+
+fn canonicalize_metadata(metadata: &mut kvenginepb::ChangeSet) -> Result<()> {
+    if metadata.has_snapshot() {
+        canonicalize_snapshot(metadata.mut_snapshot())?;
+    }
+    if metadata.has_initial_flush() {
+        canonicalize_snapshot(metadata.mut_initial_flush())?;
+    }
+    if metadata.has_restore_shard() {
+        canonicalize_snapshot(metadata.mut_restore_shard())?;
+    }
+    if metadata.has_parent() {
+        canonicalize_metadata(metadata.mut_parent())?;
+    }
+    Ok(())
+}
+
+fn canonicalize_snapshot(snapshot: &mut kvenginepb::Snapshot) -> Result<()> {
+    if snapshot.has_properties() {
+        let properties = snapshot.mut_properties();
+        if properties.get_keys().len() != properties.get_values().len() {
+            return Err(box_err!(
+                "witness metadata properties have mismatched keys and values"
+            ));
+        }
+        let mut pairs: Vec<_> = properties
+            .take_keys()
+            .into_iter()
+            .zip(properties.take_values())
+            .collect();
+        pairs.sort_by(|left, right| left.0.cmp(&right.0));
+        let (keys, values): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+        properties.set_keys(keys.into());
+        properties.set_values(values.into());
+    }
+    snapshot.mut_l0_creates().sort_by_key(|file| file.get_id());
+    snapshot
+        .mut_table_creates()
+        .sort_by_key(|file| file.get_id());
+    snapshot
+        .mut_blob_creates()
+        .sort_by_key(|file| file.get_id());
+    snapshot
+        .mut_columnar_creates()
+        .sort_by_key(|file| file.get_id());
+    snapshot
+        .mut_fts_indexes()
+        .sort_by_key(|index| (index.get_table_id(), index.get_index_id()));
+    snapshot
+        .mut_fts_index_metas()
+        .sort_by_key(|index| (index.get_table_id(), index.get_index_id()));
+    snapshot.mut_fts_pending_l0_ids().sort();
+    snapshot
+        .mut_fts_l0_files()
+        .sort_by_key(|file| file.get_id());
+    snapshot
+        .mut_fts_l1_files()
+        .sort_by_key(|file| file.get_id());
+    snapshot
+        .mut_fts_l2_files()
+        .sort_by_key(|file| file.get_id());
+    Ok(())
 }
 
 // Own every mutable PreprocessRef field. Restoring fields after a failed
@@ -515,7 +620,7 @@ impl ShadowMetadata {
             region: view.region.clone(),
             preprocessed_region: view.preprocessed_region.clone(),
             peer: view.peer.clone(),
-            shard_meta: view.shard_meta.clone(),
+            shard_meta: view.shard_meta.as_ref().map(ShardMeta::detached_clone),
             raft_state: *view.raft_state,
             raft_hard_state: view.raft_hard_state.clone(),
             is_leader: view.is_leader,

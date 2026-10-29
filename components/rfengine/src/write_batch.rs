@@ -219,6 +219,14 @@ impl WriteBatch {
         }
     }
 
+    /// Visit every peer identity without collapsing peers sharing a Region.
+    /// Callers that rewrite state values must preserve these original IDs.
+    pub fn iterate_peers(&self, mut visit: impl FnMut(u64, u64, u32)) {
+        for (&peer_id, peer) in &self.peers {
+            visit(peer_id, peer.region_id, peer.keyspace_id);
+        }
+    }
+
     pub fn get_region_peer_map(&self) -> HashMap<u64, u64> {
         self.peers.iter().map(|(k, v)| (v.region_id, *k)).collect()
     }
