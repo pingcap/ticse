@@ -536,6 +536,48 @@ fn append_ready(fsm: &mut PeerFsm, entries: Vec<Entry>, commit: u64) -> raft::Re
     fsm.peer.raft_group.ready()
 }
 
+fn committed_ready_with_new_tail(
+    engines: &Engines,
+    fsm: &mut PeerFsm,
+    entries: Vec<Entry>,
+) -> raft::Ready {
+    let committed = entries.last().unwrap().index;
+    let mut ready = append_ready(fsm, entries, committed);
+    // raft-rs only releases committed entries after their append is durable.
+    // Exercise that actual boundary before projecting their metadata effects.
+    assert!(ready.committed_entries().is_empty());
+    let ready_number = ready.number();
+    let mut context = crate::store::tests::new_test_raft_ctx(engines.clone(), None);
+    let last_applying = fsm.peer.last_applying_idx;
+    fsm.peer
+        .mut_store()
+        .handle_raft_ready(&mut context, &mut ready, last_applying);
+    engines
+        .raft
+        .write(std::mem::take(&mut context.raft_wb))
+        .unwrap();
+    fsm.peer.raft_group.advance_append_async(ready);
+    fsm.peer.raft_group.on_persist_ready(ready_number);
+
+    // The next Ready combines committed topology with a new unstable suffix
+    // and a newer HardState; projection must include all three components.
+    let mut entry = Entry::default();
+    entry.set_index(committed + 1);
+    entry.set_term(7);
+    entry.set_data(b"new uncommitted tail".to_vec().into());
+    let mut message = eraftpb::Message::default();
+    message.set_msg_type(eraftpb::MessageType::MsgAppend);
+    message.set_from(2);
+    message.set_to(1);
+    message.set_term(7);
+    message.set_index(committed);
+    message.set_log_term(6);
+    message.set_commit(committed);
+    message.set_entries(vec![entry].into());
+    fsm.peer.raft_group.step(message).unwrap();
+    fsm.peer.raft_group.ready()
+}
+
 fn compare_ready_with_online(
     engines: &Engines,
     fsm: &mut PeerFsm,
@@ -603,7 +645,7 @@ fn compare_ready_with_online(
 fn test_witness_ready_projects_split_children_logs_and_final_hard_state() {
     let (engines, mut fsm, _directory) = fixture();
     let split = split_entry(fsm.peer.region());
-    let ready = append_ready(&mut fsm, vec![split], 6);
+    let ready = committed_ready_with_new_tail(&engines, &mut fsm, vec![split]);
     assert_eq!(ready.committed_entries().len(), 1);
     let projection = compare_ready_with_online(&engines, &mut fsm, ready);
     assert_eq!(projection.effects().add_dependents.len(), 4);
@@ -619,7 +661,7 @@ fn test_witness_ready_projects_split_children_logs_and_final_hard_state() {
     }
     projection.batch().read_peer_logs(1, |logs| {
         assert_eq!(logs.len(), 1);
-        assert_eq!(logs[0].index, 6);
+        assert_eq!(logs[0].index, 7);
     });
     mark_shutdown();
 }
@@ -883,7 +925,7 @@ fn test_witness_ready_projects_merge_source_tombstone_and_membership() {
     entry.set_index(7);
     entry.set_term(6);
     entry.set_data(conf_change.write_to_bytes().unwrap().into());
-    let ready = append_ready(&mut fsm, vec![merge, entry], 7);
+    let ready = committed_ready_with_new_tail(&engines, &mut fsm, vec![merge, entry]);
     let projection = compare_ready_with_online(&engines, &mut fsm, ready);
     assert_eq!(
         projection
