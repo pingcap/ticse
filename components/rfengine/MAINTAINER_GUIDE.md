@@ -689,6 +689,11 @@ Invariant:
   Session sealing quiesces further owned Ready IO through this short clear
   transition. Restart discards RAM capabilities and recovers the durable marker
   and usage; callbacks from earlier engine generations cannot submit the clear.
+- A reclaimed owner bundle may remain as the Store's idle physical window. A
+  later owner whose finite quote exceeds that window requotes it only while it
+  is unassigned and has zero usage. The ledger rollover holds the old claims
+  until a fresh all-device sample admits the component-wise larger quote; an
+  active owner can never use this path to replenish immutable limits.
 
 ## Service worker: concurrency and task flow
 

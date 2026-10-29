@@ -1733,10 +1733,15 @@ a drain plan. Heartbeat admission is required because Full publishes the plan
 only after W has acknowledged the sealed source, when normal Raft replication
 has no new entry to send. A
 denied, timed-out or stale selection reopens the frontier only after dropping
-that retransmittable trigger and every later Raft network message already in
-the same peer inbox; local ticks, apply results and callbacks remain queued.
-This prevents both a Store-wide fail-stop on ordinary capacity denial and a
-later Append from bypassing the rejected owner's IO decision.
+that retransmittable trigger and every later state-changing Raft network
+message already in the same peer inbox; local ticks, apply results and
+callbacks remain queued. A same-term leader heartbeat whose effective commit
+is capped by W's local last index may be retained for quorum liveness. Its
+denied drain plan is removed while the pressure session remains, so it reaches
+Raft instead of immediately re-entering owner admission. Store work received
+behind a peer-triggered frontier is unrelated and remains queued. This prevents
+both a Store-wide fail-stop on ordinary capacity denial and a later Append from
+bypassing the rejected owner's IO decision.
 An asynchronous success arriving after timeout, or after the peer fence became
 stale, must cancel the exact owner ID only while it has never funded/published
 a write. Its complete reservation moves back to the Store idle slot rather

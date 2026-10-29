@@ -593,13 +593,7 @@ impl StoreDrainOwner {
         }
         let mut idle = self.idle_bundle.lock().unwrap();
         if let Some(previous) = idle.as_ref() {
-            let held = previous.limits();
-            if !plan_covers(held, candidate.limits.io) {
-                return Err(tikv_util::box_err!(
-                    "next witness plan exceeds the held physical window"
-                ));
-            }
-            candidate.limits.io = held;
+            candidate.limits.io = covering_plan(previous.limits(), candidate.limits.io);
         }
         let mut held = idle.take();
         drop(idle);
@@ -630,8 +624,13 @@ impl StoreDrainOwner {
         // Regions can inspect the phase and fail promptly without waiting on IO.
         let selected = (|| -> Result<_> {
             let session = raft.register_owner_io(id, candidate.peer_id)?;
-            let bundle = match held.take() {
-                Some(bundle) => bundle,
+            let bundle = match held.as_mut() {
+                Some(bundle) => {
+                    if !plan_covers(bundle.limits(), candidate.limits.io) {
+                        raft.requote_idle_owner_io(bundle, candidate.limits.io)?;
+                    }
+                    held.take().unwrap()
+                }
                 None => raft.reserve_owner_io(candidate.limits.io, candidate.io_used)?,
             };
             Ok((bundle, session))
@@ -1504,6 +1503,18 @@ fn plan_covers(held: OwnerIoLimits, required: OwnerIoLimits) -> bool {
         && held.manifest_growth_bytes >= required.manifest_growth_bytes
 }
 
+fn covering_plan(current: OwnerIoLimits, required: OwnerIoLimits) -> OwnerIoLimits {
+    OwnerIoLimits {
+        uncompressed_bytes: current.uncompressed_bytes.max(required.uncompressed_bytes),
+        log_entries: current.log_entries.max(required.log_entries),
+        peer_images: current.peer_images.max(required.peer_images),
+        ready_batches: current.ready_batches.max(required.ready_batches),
+        manifest_growth_bytes: current
+            .manifest_growth_bytes
+            .max(required.manifest_growth_bytes),
+    }
+}
+
 fn validate_partitioned_io(
     limits: DrainLimits,
     io_used: OwnerIoUsage,
@@ -2291,13 +2302,30 @@ mod tests {
         assert!(owner.record().is_none());
         assert!(engine.get_state(0, DRAIN_OWNER_STATE_KEY).is_none());
         assert!(owner.idle_bundle.lock().unwrap().is_some());
-        // A larger candidate cannot steal or discard the already-held next
-        // physical window; a fitting Region reuses it without re-reserving.
-        let mut too_large = candidate(2, 6);
-        too_large.limits.io.uncompressed_bytes *= 2;
-        owner.try_select(too_large, &engine).unwrap_err();
+        // A failed atomic requote cannot steal or discard the already-held
+        // next physical window.
+        let mut impossible = candidate(2, 6);
+        impossible.limits.io.uncompressed_bytes = u64::MAX;
+        owner.try_select(impossible, &engine).unwrap_err();
         assert!(owner.record().is_none());
         assert!(owner.idle_bundle.lock().unwrap().is_some());
+
+        // A later Region may need a larger finite plan. Grow only the missing
+        // dimensions against a fresh sample without an unreserved gap.
+        let mut larger = candidate(2, 6);
+        larger.limits.io.uncompressed_bytes *= 2;
+        let larger_id = larger.id();
+        let required_bytes = larger.limits.io.uncompressed_bytes;
+        assert_eq!(
+            owner.try_select(larger, &engine).unwrap(),
+            DrainSelection::Selected(larger_id)
+        );
+        assert!(owner.record().unwrap().limits.io.uncompressed_bytes >= required_bytes);
+        assert!(owner.cancel_unpublished(larger_id).unwrap());
+        assert!(owner.record().is_none());
+        assert!(owner.idle_bundle.lock().unwrap().is_some());
+
+        // A fitting Region reuses the grown window without re-reserving.
         let next = candidate(2, 6);
         let next_id = next.id();
         assert_eq!(

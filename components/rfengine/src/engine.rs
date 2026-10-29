@@ -495,6 +495,21 @@ impl RfEngineCore {
         Ok(runtime.reserve_owner(original, used)?)
     }
 
+    /// Atomically grow or replace a fully reclaimed Store owner window before
+    /// assigning it to another owner. Active owners cannot use this API to
+    /// replenish their immutable IO limits.
+    pub fn requote_idle_owner_io(
+        &self,
+        owner: &mut OwnerIoBundle,
+        limits: OwnerIoLimits,
+    ) -> Result<()> {
+        let runtime = self
+            .io_runtime
+            .as_ref()
+            .ok_or_else(|| Error::Other("physical IO admission is not enabled".to_owned()))?;
+        Ok(runtime.requote_idle_owner(owner, limits)?)
+    }
+
     /// Returns the exact physical-admission limits for one complete
     /// `WriteBatch` without reserving device space or mutating owner state.
     ///

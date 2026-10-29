@@ -758,6 +758,63 @@ impl IoRuntime {
         Ok(bundle)
     }
 
+    /// Atomically replace a quiescent, unassigned owner window with a larger
+    /// complete quote. This is only valid between owners: an active owner must
+    /// never replenish its immutable limits. The old device claims remain in
+    /// the ledger until the new quote is accepted against a fresh sample.
+    pub(crate) fn requote_idle_owner(
+        self: &Arc<Self>,
+        owner: &mut OwnerIoBundle,
+        limits: OwnerIoLimits,
+    ) -> Result<(), BudgetError> {
+        if owner
+            .runtime
+            .upgrade()
+            .is_none_or(|runtime| runtime.identity != self.identity)
+            || owner.owner.is_some()
+            || owner.usage != OwnerIoUsage::default()
+        {
+            return Err(BudgetError::Invalid(
+                "only an idle owner IO window can be requoted",
+            ));
+        }
+        let quote = self.layout.quote_owner(limits)?;
+        let fence = self.budget.require_fresh_sample();
+        self.layout.refresh_space(&self.budget);
+        let backend_before = {
+            let backend = owner
+                .backend
+                .as_mut()
+                .ok_or(BudgetError::Invalid("idle owner backend plan missing"))?;
+            let before = backend.reservation.charges().to_vec();
+            owner.reservation.merge(backend.reservation.take_all())?;
+            before
+        };
+        let mut original = owner.reservation.take_all();
+        let reservation = match original.rollover(&quote.charges(), &[], &fence) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                owner.backend.as_mut().unwrap().reservation = original
+                    .split(&backend_before)
+                    .expect("unchanged idle owner backend partition");
+                owner.reservation = original;
+                return Err(error);
+            }
+        };
+        let mut replacement = OwnerIoBundle {
+            quote,
+            reservation,
+            runtime: Arc::downgrade(self),
+            usage: OwnerIoUsage::default(),
+            backend: None,
+            owner: None,
+        };
+        self.initialize_backend(&mut replacement)
+            .expect("complete idle owner quote contains its backend plan");
+        *owner = replacement;
+        Ok(())
+    }
+
     fn initialize_backend(&self, bundle: &mut OwnerIoBundle) -> Result<(), BudgetError> {
         let rotations = bundle.quote.backend_rotations;
         let backend = self.layout.quote(
