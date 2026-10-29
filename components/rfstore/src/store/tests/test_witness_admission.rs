@@ -742,6 +742,32 @@ fn test_witness_ready_projects_split_children_logs_and_final_hard_state() {
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].index, 7);
     });
+    let terminal = projection.terminal_bound();
+    assert_eq!(
+        terminal.get_truncated_idx(1),
+        Some(rfengine::TRUNCATE_ALL_INDEX)
+    );
+    let tombstone = terminal.get_latest_peer_state(1).unwrap();
+    assert_eq!(tombstone.get_state(), PeerState::Tombstone);
+    assert_eq!(tombstone.get_region().get_id(), 1);
+    assert_eq!(
+        terminal.get_state(0, rfengine::WITNESS_DFS_GC_FENCE_KEY),
+        Some(&[1][..])
+    );
+    for key in [
+        rfengine::KV_ENGINE_META_KEY,
+        rfengine::KV_ENGINE_META_DIFF_KEY,
+        rfengine::KV_ENGINE_META_SNAP_DIFF_KEY,
+        rfengine::RAFT_TRUNCATED_STATE_KEY,
+        rfengine::WITNESS_APPLY_STATE_KEY,
+        crate::store::witness_log_budget::REQUIRED_KEY,
+    ] {
+        assert_eq!(terminal.get_state(1, key), Some(&[][..]));
+    }
+    let peers = terminal.get_region_peer_map();
+    assert_eq!(peers.len(), 2);
+    assert_eq!(peers.get(&0), Some(&0));
+    assert_eq!(peers.get(&1), Some(&1));
     mark_shutdown();
 }
 

@@ -1678,7 +1678,7 @@ for each Full target it charges all eight growing pin images and all eight
 late-ACK shrinking images (N² full ChangeSet payloads), plus their Region/Store
 state batches and a per-Ready WAL limit check. The typed complete-quote builder
 combines those bounds with the exact projected triggering Ready/local suffix,
-the exact projected terminal tombstone, future flush work, and an initial GC
+a conservative key-complete terminal tombstone bound, future flush work, and an initial GC
 round plus one checkpoint-driven GC round per future ChangeSet. Constructing
 that quote does not reserve capacity; the production selector must still build
 and revalidate both exact batches before reserving one all-copy RFEngine owner
@@ -1722,6 +1722,11 @@ retained identities exist for exact owner-effect comparison.
 Normalization is owner-only and preserves log payloads and diff/field order.
 The owner schema rejects unknown fields/nonempty maps before constructing ShardMeta;
 matching byte counts or a peer-ID wildcard is unsafe.
+The same detached Ready shadow emits a terminal bound without changing live
+state. It tombstones every durable/projected peer key plus the fixed keys that
+future flush, control and GC work may create, truncates all logs, writes the
+peer tombstone and retains the Store DFS fence. This is a capacity bound, not a
+terminal write to publish early.
 An unfunded projection is not an IO ticket. `handle_raft_ready` uses this path
 only for an already active Store owner: it first drains the earlier Store batch,
 holds the Store-wide frontier through projection and the online pass, and then

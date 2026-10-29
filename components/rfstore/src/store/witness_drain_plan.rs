@@ -40,12 +40,13 @@ const RECOVERY_ROOT_ITEM_FRAMING_BYTES: u64 = 16;
 // truncation cursor. The dynamic final ShardMeta image is charged separately.
 const WITNESS_GC_READY_FIXED_BYTES: u64 = 4096;
 
-/// Exact batches that the W selector can construct only after projecting the
-/// bounded local suffix and triggering Append. Future flush, snapshot-root and
+/// Finite batches that the W selector can construct only after projecting the
+/// bounded local suffix and triggering Append. The trigger is exact; terminal
+/// state is a conservative key-complete bound. Future flush, snapshot-root and
 /// GC sequences are derived from the immutable drain plan instead.
-pub(crate) struct WitnessOwnerExactBatches<'a> {
+pub(crate) struct WitnessOwnerFiniteBatches<'a> {
     pub(crate) triggering_ready: &'a WriteBatch,
-    pub(crate) terminal_ready: &'a WriteBatch,
+    pub(crate) terminal_bound: &'a WriteBatch,
     pub(crate) region_id: u64,
     pub(crate) peer_id: u64,
 }
@@ -300,8 +301,9 @@ impl ValidatedWitnessDrainPlan {
     /// Compose one complete finite physical owner quote without reserving it.
     ///
     /// The triggering Ready already contains the bounded local suffix plus the
-    /// parked Append and exact projected topology effects. The terminal batch
-    /// is the selector's projected all-log truncation and peer tombstone. This
+    /// parked Append and exact projected topology effects. The terminal bound
+    /// is the selector's projected all-log truncation and peer tombstone,
+    /// including every state key that finite future work may create. This
     /// method adds future flush, outgoing snapshot-root and GC sequences, then
     /// overlays the durable Store owner marker on every batch exactly once.
     /// Snapshot-root batches already contain a Store0 image, so their marker
@@ -309,7 +311,7 @@ impl ValidatedWitnessDrainPlan {
     pub(crate) fn complete_owner_io_limits(
         self,
         raft: &RfEngine,
-        exact: WitnessOwnerExactBatches<'_>,
+        exact: WitnessOwnerFiniteBatches<'_>,
         current_shard_meta_bytes: u64,
         maximum_full_snapshot_targets: u64,
     ) -> Result<OwnerIoLimits> {
@@ -318,8 +320,8 @@ impl ValidatedWitnessDrainPlan {
         if triggering.log_entries == 0 {
             return Err(invalid_plan("Witness triggering Ready has no entries"));
         }
-        validate_terminal_ready(exact.terminal_ready, exact.region_id, exact.peer_id)?;
-        let (terminal, terminal_has_store) = exact_ready_io_limits(raft, exact.terminal_ready)?;
+        validate_terminal_ready(exact.terminal_bound, exact.region_id, exact.peer_id)?;
+        let (terminal, terminal_has_store) = exact_ready_io_limits(raft, exact.terminal_bound)?;
         if terminal.log_entries != 0 || terminal.ready_batches != 1 {
             return Err(invalid_plan("invalid Witness terminal Ready footprint"));
         }
@@ -725,9 +727,9 @@ mod tests {
         let limits = validated
             .complete_owner_io_limits(
                 &engine,
-                WitnessOwnerExactBatches {
+                WitnessOwnerFiniteBatches {
                     triggering_ready: &triggering,
-                    terminal_ready: &terminal,
+                    terminal_bound: &terminal,
                     region_id: 1,
                     peer_id: 1,
                 },
@@ -752,9 +754,9 @@ mod tests {
         validated
             .complete_owner_io_limits(
                 &engine,
-                WitnessOwnerExactBatches {
+                WitnessOwnerFiniteBatches {
                     triggering_ready: &triggering,
-                    terminal_ready: &invalid_terminal,
+                    terminal_bound: &invalid_terminal,
                     region_id: 1,
                     peer_id: 1,
                 },

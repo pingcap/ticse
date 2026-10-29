@@ -317,6 +317,7 @@ pub fn project_witness_snapshot(
 /// by their exact writes in this projection, never by a wildcard peer scope.
 pub struct WitnessReadyProjection {
     batch: WriteBatch,
+    terminal_bound: WriteBatch,
     number: u64,
     epoch: metapb::RegionEpoch,
     effects: WitnessReadyEffects,
@@ -337,6 +338,13 @@ impl WitnessReadyProjection {
     /// Exact Ready writes, excluding the owner marker added by owner funding.
     pub fn batch(&self) -> &WriteBatch {
         &self.batch
+    }
+
+    /// Conservative terminal peer-removal batch after every finite future
+    /// owner write. It includes current/projected keys and the fixed key set
+    /// that future flush, control and GC work may create.
+    pub fn terminal_bound(&self) -> &WriteBatch {
+        &self.terminal_bound
     }
 
     /// Raft Ready identity to bind to the owner's write token.
@@ -509,6 +517,7 @@ pub(crate) fn project_witness_ready(
         write_raft_state(&mut batch, peer_id, metadata, &shadow.raft_state);
     }
     canonicalize_witness_ready_metadata(&mut batch, &mut effects.dfs_file_adoptions)?;
+    let terminal_bound = project_witness_terminal_bound(raft, &batch, &shadow)?;
     let epoch = shadow
         .preprocessed_region
         .as_ref()
@@ -517,10 +526,81 @@ pub(crate) fn project_witness_ready(
         .clone();
     Ok(WitnessReadyProjection {
         batch,
+        terminal_bound,
         number: ready.number(),
         epoch,
         effects,
     })
+}
+
+/// Bound the isolated terminal batch that `Peer::destroy` may publish after
+/// this projected Ready and every finite future owner command. Current durable
+/// and projected state keys are explicit tombstones. Fixed future keys are
+/// included even if this episode never creates them; over-deleting an absent
+/// key costs bytes but cannot underfund a later real terminal write.
+fn project_witness_terminal_bound(
+    raft: &RfEngine,
+    projected_ready: &WriteBatch,
+    shadow: &ShadowMetadata,
+) -> Result<WriteBatch> {
+    let region = shadow
+        .preprocessed_region
+        .as_ref()
+        .unwrap_or(&shadow.region);
+    let metadata = shadow
+        .shard_meta
+        .as_ref()
+        .ok_or_else(|| crate::Error::Other(box_err!("witness terminal bound has no ShardMeta")))?;
+    let peer_id = shadow.peer.get_id();
+    let region_id = region.get_id();
+    let keyspace_id = metadata.range.keyspace_id;
+    let mut terminal = WriteBatch::new();
+    raft.iterate_peer_states(peer_id, false, |key, _| {
+        terminal.set_state(peer_id, region_id, keyspace_id, key, &[]);
+        true
+    });
+    projected_ready.iterate_peer_states_bytes(peer_id, |key, _| {
+        terminal.set_state(peer_id, region_id, keyspace_id, key, &[]);
+    });
+    for key in [
+        rfengine::KV_ENGINE_META_KEY,
+        rfengine::KV_ENGINE_META_DIFF_KEY,
+        rfengine::KV_ENGINE_META_SNAP_DIFF_KEY,
+        rfengine::RAFT_TRUNCATED_STATE_KEY,
+        rfengine::WITNESS_APPLY_STATE_KEY,
+        super::witness_log_budget::REQUIRED_KEY,
+    ] {
+        terminal.set_state(peer_id, region_id, keyspace_id, key, &[]);
+    }
+    let version = region.get_region_epoch().get_version();
+    terminal.set_state(
+        peer_id,
+        region_id,
+        keyspace_id,
+        &rfengine::raft_state_key(version),
+        &[],
+    );
+    terminal.set_state(
+        peer_id,
+        region_id,
+        keyspace_id,
+        &rfengine::region_state_key(version),
+        &[],
+    );
+    terminal.truncate_raft_log(
+        peer_id,
+        region_id,
+        keyspace_id,
+        rfengine::TRUNCATE_ALL_INDEX,
+    );
+    write_peer_state(
+        &mut terminal,
+        peer_id,
+        region,
+        PeerState::Tombstone,
+        shadow.pending_merge_state.clone(),
+    );
+    Ok(terminal)
 }
 
 /// Encode the unordered parts of an owner Ready's metadata consistently.
