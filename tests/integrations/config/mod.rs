@@ -102,7 +102,6 @@ fn test_serde_custom_tikv_config() {
         end_point_concurrency: None,
         end_point_max_tasks: None,
         end_point_stack_size: None,
-        end_point_max_concurrency: None,
         end_point_recursion_limit: 100,
         end_point_stream_channel_size: 16,
         end_point_batch_row_limit: 64,

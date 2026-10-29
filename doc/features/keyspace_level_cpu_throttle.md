@@ -447,7 +447,6 @@ enabled = true
 stats-interval = "1s"
 window-size = "1m"
 max-read-cpu-ratio = 0.6
-enable-qps-bytes-limiter = true
 
 [resource-control.cpu-throttle]
 enabled = true

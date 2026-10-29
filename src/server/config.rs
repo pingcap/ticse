@@ -326,13 +326,6 @@ pub struct Config {
     #[serde(skip_serializing)]
     #[online_config(skip)]
     pub end_point_max_tasks: Option<usize>,
-
-    // deprecated. The coprocessor concurrency limiter was removed; this knob is
-    // no longer used and is ignored.
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    #[online_config(skip)]
-    pub end_point_max_concurrency: Option<usize>,
 }
 
 impl Default for Config {
@@ -371,10 +364,9 @@ impl Default for Config {
             cop_max_resp_size: ReadableSize::mb(32),
             concurrent_send_snap_limit: 32,
             concurrent_recv_snap_limit: 32,
-            end_point_concurrency: None,     // deprecated
-            end_point_max_tasks: None,       // deprecated
-            end_point_stack_size: None,      // deprecated
-            end_point_max_concurrency: None, // deprecated
+            end_point_concurrency: None, // deprecated
+            end_point_max_tasks: None,   // deprecated
+            end_point_stack_size: None,  // deprecated
             end_point_recursion_limit: 1000,
             end_point_stream_channel_size: 8,
             end_point_batch_row_limit: DEFAULT_ENDPOINT_BATCH_ROW_LIMIT,
