@@ -617,6 +617,33 @@ pub struct OwnerIoUsage {
 }
 
 impl OwnerIoLimits {
+    /// Appends another finite sequence of Ready batches to this owner's plan.
+    ///
+    /// Cumulative limits are added, while `peer_images` remains the maximum
+    /// number of peer images in any single Ready. This only combines bounds;
+    /// it neither reserves device space nor replenishes an existing owner.
+    pub fn checked_add(self, next: Self) -> Result<Self, BudgetError> {
+        Ok(Self {
+            uncompressed_bytes: self
+                .uncompressed_bytes
+                .checked_add(next.uncompressed_bytes)
+                .ok_or(BudgetError::Invalid("owner encoded byte bound overflow"))?,
+            log_entries: self
+                .log_entries
+                .checked_add(next.log_entries)
+                .ok_or(BudgetError::Invalid("owner entry bound overflow"))?,
+            peer_images: self.peer_images.max(next.peer_images),
+            ready_batches: self
+                .ready_batches
+                .checked_add(next.ready_batches)
+                .ok_or(BudgetError::Invalid("owner Ready bound overflow"))?,
+            manifest_growth_bytes: self
+                .manifest_growth_bytes
+                .checked_add(next.manifest_growth_bytes)
+                .ok_or(BudgetError::Invalid("owner metadata bound overflow"))?,
+        })
+    }
+
     /// Requotes only unfinished work after recovery; completed/partial writes
     /// are already reflected by fresh filesystem samples. No counter resets.
     pub fn remaining(self, used: OwnerIoUsage) -> Result<Self, BudgetError> {
@@ -1645,6 +1672,87 @@ mod tests {
         engine.write(wb).unwrap_err();
         assert!(engine.get_state(7, b"metadata").is_none());
         engine.stop_worker(true);
+    }
+
+    #[test]
+    fn test_owner_limits_append_finite_ready_sequences() {
+        let first = OwnerIoLimits {
+            uncompressed_bytes: 10,
+            log_entries: 2,
+            peer_images: 4,
+            ready_batches: 3,
+            manifest_growth_bytes: 5,
+        };
+        let second = OwnerIoLimits {
+            uncompressed_bytes: 20,
+            log_entries: 7,
+            peer_images: 2,
+            ready_batches: 11,
+            manifest_growth_bytes: 13,
+        };
+        let combined = first.checked_add(second).unwrap();
+        assert_eq!(combined.uncompressed_bytes, 30);
+        assert_eq!(combined.log_entries, 9);
+        assert_eq!(combined.peer_images, 4);
+        assert_eq!(combined.ready_batches, 14);
+        assert_eq!(combined.manifest_growth_bytes, 18);
+
+        for overflowing in [
+            OwnerIoLimits {
+                uncompressed_bytes: u64::MAX,
+                ..first
+            },
+            OwnerIoLimits {
+                log_entries: u64::MAX,
+                ..first
+            },
+            OwnerIoLimits {
+                ready_batches: u64::MAX,
+                ..first
+            },
+            OwnerIoLimits {
+                manifest_growth_bytes: u64::MAX,
+                ..first
+            },
+        ] {
+            overflowing.checked_add(first).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn test_engine_reports_exact_owner_io_footprint_without_reserving() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::Config::new(1 << 20);
+        let engine = crate::RfEngine::open_with_io_budget(
+            dir.path(),
+            &cfg,
+            None,
+            None,
+            crate::IoAdmissionConfig {
+                minimum_free: 0,
+                admission_headroom: 0,
+            },
+        )
+        .unwrap();
+        let mut wb = WriteBatch::new();
+        wb.set_state(7, 7, 0, b"metadata", &[5; 128]);
+        wb.append_raft_log(7, 7, 0, &crate::test_util::make_log_data(10, 128));
+        let footprint = engine.owner_io_footprint(&wb).unwrap();
+        assert_eq!(footprint.uncompressed_bytes, wb.estimated_size() as u64);
+        assert_eq!(footprint.log_entries, 1);
+        assert_eq!(footprint.peer_images, 1);
+        assert_eq!(footprint.ready_batches, 1);
+        assert!(footprint.manifest_growth_bytes > 128);
+
+        // A quote is read-only. The same batch can still be admitted normally.
+        engine.prepare_io(&mut wb).unwrap();
+        engine.write(wb).unwrap();
+        engine.stop_worker(true);
+
+        let disabled_dir = tempfile::tempdir().unwrap();
+        let disabled = crate::RfEngine::open(disabled_dir.path(), &cfg, None, None).unwrap();
+        disabled.owner_io_footprint(&WriteBatch::new()).unwrap_err();
+        disabled.stop_worker(true);
     }
 
     #[test]

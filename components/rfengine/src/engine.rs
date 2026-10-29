@@ -495,6 +495,20 @@ impl RfEngineCore {
         Ok(runtime.reserve_owner(original, used)?)
     }
 
+    /// Returns the exact physical-admission limits for one complete
+    /// `WriteBatch` without reserving device space or mutating owner state.
+    ///
+    /// Callers may combine this footprint with conservative future Ready
+    /// bounds, but the resulting complete plan must still be reserved once
+    /// through [`Self::reserve_owner_io`] before any write is accepted.
+    pub fn owner_io_footprint(&self, wb: &WriteBatch) -> Result<OwnerIoLimits> {
+        let runtime = self
+            .io_runtime
+            .as_ref()
+            .ok_or_else(|| Error::Other("physical IO admission is not enabled".to_owned()))?;
+        Ok(runtime.footprint(wb)?.0)
+    }
+
     /// Prepays an internal/normal producer before engine apply. A drain owner
     /// must fund from its original bundle instead of calling this method.
     pub fn prepare_io(&self, wb: &mut WriteBatch) -> Result<()> {

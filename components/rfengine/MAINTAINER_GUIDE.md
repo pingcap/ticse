@@ -653,6 +653,13 @@ Invariant:
   A physical plan's per-device quote, retained image escrow and OS floor must
   fit the actual Log Store disk; a configured logical one-GiB drain threshold
   alone does not prove a three-copy worst-case plan can be paid.
+- The engine can report the exact admission footprint of an already projected
+  complete WriteBatch without reserving space. A caller may append finite
+  future Ready bounds to it using checked arithmetic: encoded bytes, entries,
+  Ready count and metadata growth are cumulative, while peer images are the
+  maximum for any one Ready. Combining limits is not authorization; the whole
+  immutable plan must still enter one atomic backend owner reservation before
+  Raft accepts work, and an existing owner cannot use it to replenish limits.
 - Drain-owner IO uses an engine-issued session and monotonic write revision.
   WriteBatch merging preserves its tokens. A later write invalidates an older
   barrier; old engine incarnations cannot release a restarted owner. Proof
