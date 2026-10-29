@@ -222,7 +222,10 @@ pub fn project_witness_snapshot(
     snapshot: &eraftpb::Snapshot,
 ) -> Result<WitnessMetadataProjection> {
     let shadow = ShadowMetadata::new(view)?;
+    require_known_metadata(snapshot)?;
     let (region, change_set) = decode_snap_data(snapshot.get_data())?;
+    require_known_metadata(&region)?;
+    require_known_metadata(&change_set)?;
     let peer_id = shadow.peer.get_id();
     let target = region
         .get_peers()
@@ -498,14 +501,17 @@ pub(crate) fn project_witness_ready(
 /// `same_writes`/effect comparison. Publish the original prepaid batch only
 /// after equality. Ordinary non-owner writes are unchanged; this helper has
 /// no production caller yet. It never changes peer identity, Raft payloads,
-/// metadata diff order, or ordered index fields. Unknown protobuf fields and
-/// duplicate elements are retained; stable sorting preserves duplicate order.
+/// metadata diff order, or ordered index fields. This owner capability rejects
+/// unknown protobuf fields and nonempty protobuf maps, including nested ones;
+/// it never drops them or treats them as empty metadata. Stable sorting retains
+/// duplicates and their relative order. This is not forward compatibility.
 pub fn canonicalize_witness_ready_metadata(
     batch: &mut WriteBatch,
     adoptions: &mut [kvenginepb::ChangeSet],
 ) -> Result<()> {
     let mut identities = Vec::new();
     batch.iterate_peers(|peer, region, keyspace| identities.push((peer, region, keyspace)));
+    let mut decoded = Vec::new();
     for (peer, region, keyspace) in identities {
         let Some(value) = batch.get_state(peer, rfengine::KV_ENGINE_META_KEY) else {
             continue;
@@ -513,7 +519,17 @@ pub fn canonicalize_witness_ready_metadata(
         if value.is_empty() {
             continue;
         }
-        let mut metadata: kvenginepb::ChangeSet = protobuf::parse_from_bytes(value)?;
+        let metadata: kvenginepb::ChangeSet = protobuf::parse_from_bytes(value)?;
+        require_known_metadata(&metadata)?;
+        decoded.push((peer, region, keyspace, metadata));
+    }
+    // Reject unsupported schemas before modifying any original input. Ordinary
+    // writers retain their existing behavior; this restriction belongs only to
+    // the not-yet-activated finite owner protocol.
+    for adoption in adoptions.iter() {
+        require_known_metadata(adoption)?;
+    }
+    for (peer, region, keyspace, mut metadata) in decoded {
         canonicalize_metadata(&mut metadata)?;
         batch.set_state(
             peer,
@@ -525,6 +541,40 @@ pub fn canonicalize_witness_ready_metadata(
     }
     for adoption in adoptions {
         canonicalize_metadata(adoption)?;
+    }
+    Ok(())
+}
+
+fn require_known_metadata(message: &dyn Message) -> Result<()> {
+    use protobuf::reflect::{ProtobufValueRef, ReflectFieldRef};
+
+    if message.get_unknown_fields().iter().next().is_some() {
+        return Err(box_err!(
+            "unsupported witness metadata schema: unknown fields in {}",
+            message.descriptor().name()
+        ));
+    }
+    for field in message.descriptor().fields() {
+        match field.get_reflect(message) {
+            ReflectFieldRef::Optional(Some(ProtobufValueRef::Message(nested))) => {
+                require_known_metadata(nested)?;
+            }
+            ReflectFieldRef::Repeated(values) => {
+                for index in 0..values.len() {
+                    if let ProtobufValueRef::Message(nested) = values.get(index).as_ref() {
+                        require_known_metadata(nested)?;
+                    }
+                }
+            }
+            ReflectFieldRef::Map(values) if values.len() != 0 => {
+                return Err(box_err!(
+                    "unsupported witness metadata schema: map field {}.{}",
+                    message.descriptor().name(),
+                    field.name()
+                ));
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -619,6 +669,11 @@ impl ShadowMetadata {
         if !view.peer.get_is_witness() {
             return Err(box_err!("metadata projection requires a LogOnly peer"));
         }
+        require_known_metadata(view.region)?;
+        require_known_metadata(view.peer)?;
+        if let Some(region) = view.preprocessed_region.as_ref() {
+            require_known_metadata(region)?;
+        }
         Ok(Self {
             region: view.region.clone(),
             preprocessed_region: view.preprocessed_region.clone(),
@@ -671,13 +726,16 @@ impl ShadowMetadata {
             }
             EntryType::EntryConfChange => {
                 let change = protobuf::parse_from_bytes::<eraftpb::ConfChange>(entry.get_data())?;
+                require_known_metadata(&change)?;
                 protobuf::parse_from_bytes::<RaftCmdRequest>(change.get_context())?
             }
             EntryType::EntryConfChangeV2 => {
                 let change = protobuf::parse_from_bytes::<eraftpb::ConfChangeV2>(entry.get_data())?;
+                require_known_metadata(&change)?;
                 protobuf::parse_from_bytes::<RaftCmdRequest>(change.get_context())?
             }
         };
+        require_known_metadata(&request)?;
         if request.has_custom_request() {
             let data = request.get_custom_request().get_data();
             if data.len() < 2 {
@@ -685,9 +743,9 @@ impl ShadowMetadata {
             }
             let log = CustomRaftLog::new_from_data(data);
             if is_engine_meta_log(data) {
-                log.get_change_set()?;
+                require_known_metadata(&log.get_change_set()?)?;
             } else if is_txn_file_ref(data) {
-                log.get_txn_file_ref()?;
+                require_known_metadata(&log.get_txn_file_ref()?)?;
             }
         }
         let region = self.preprocessed_region.as_ref().unwrap_or(&self.region);
@@ -734,7 +792,9 @@ impl ShadowMetadata {
             {
                 return Err(box_err!("merge source omits local witness"));
             }
-            protobuf::parse_from_bytes::<kvenginepb::ChangeSet>(merge.get_source_meta())?;
+            let source =
+                protobuf::parse_from_bytes::<kvenginepb::ChangeSet>(merge.get_source_meta())?;
+            require_known_metadata(&source)?;
         }
         Ok(())
     }

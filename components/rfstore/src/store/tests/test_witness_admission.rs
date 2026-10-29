@@ -624,7 +624,16 @@ fn assert_ready_writes_equal(expected: &WriteBatch, actual: &WriteBatch) {
 fn compare_ready_with_online(
     engines: &Engines,
     fsm: &mut PeerFsm,
+    ready: raft::Ready,
+) -> WitnessReadyProjection {
+    compare_ready_with_config(engines, fsm, ready, &Config::default())
+}
+
+fn compare_ready_with_config(
+    engines: &Engines,
+    fsm: &mut PeerFsm,
     mut ready: raft::Ready,
+    config: &Config,
 ) -> WitnessReadyProjection {
     let admission = WitnessMetadataAdmission::default();
     let frontier = admission.capture(|_| {});
@@ -640,7 +649,7 @@ fn compare_ready_with_online(
     let projection = project_witness_ready(
         &mut fsm.peer,
         &engines.raft,
-        &Config::default(),
+        config,
         &Default::default(),
         &frontier,
         &ready,
@@ -661,6 +670,7 @@ fn compare_ready_with_online(
     );
     let mut context = crate::store::tests::new_test_raft_ctx(engines.clone(), None);
     context.global.store.set_id(1);
+    context.cfg = config.clone();
     let role = ready.ss().map(|state| state.raft_state);
     fsm.peer
         .handle_raft_committed_entries(&mut context, ready.take_committed_entries(), role);
@@ -1066,11 +1076,7 @@ fn test_rejected_witness_projection_preserves_live_merge_properties_and_parent()
 
 fn unordered_metadata(reverse: bool) -> kvenginepb::ChangeSet {
     let mut metadata = kvengine::new_change_set(1, 1);
-    metadata.mut_unknown_fields().add_varint(1000, 17);
     let snapshot = metadata.mut_snapshot();
-    snapshot
-        .mut_unknown_fields()
-        .add_length_delimited(1001, b"future".to_vec());
     let ids = if reverse { [2, 1] } else { [1, 2] };
     for id in ids {
         snapshot
@@ -1121,7 +1127,7 @@ fn unordered_metadata(reverse: bool) -> kvenginepb::ChangeSet {
 }
 
 #[test]
-fn test_witness_ready_canonical_metadata_preserves_identity_unknowns_and_log_bytes() {
+fn test_witness_ready_canonical_metadata_preserves_identity_and_log_bytes() {
     let first = unordered_metadata(false);
     let second = unordered_metadata(true);
     let make_batch = |metadata: &kvenginepb::ChangeSet| {
@@ -1161,15 +1167,6 @@ fn test_witness_ready_canonical_metadata_preserves_identity_unknowns_and_log_byt
     let canonical: kvenginepb::ChangeSet =
         protobuf::parse_from_bytes(expected.get_state(1, rfengine::KV_ENGINE_META_KEY).unwrap())
             .unwrap();
-    assert_eq!(canonical.get_unknown_fields(), first.get_unknown_fields());
-    assert_eq!(
-        canonical.get_snapshot().get_unknown_fields(),
-        first.get_snapshot().get_unknown_fields()
-    );
-    assert_eq!(
-        canonical.get_parent().get_unknown_fields(),
-        first.get_parent().get_unknown_fields()
-    );
     assert_eq!(
         canonical.get_snapshot().get_fts_index_metas()[0]
             .get_index_fields()
@@ -1232,4 +1229,131 @@ fn test_witness_ready_canonical_metadata_preserves_duplicates_and_rejects_mismat
         &metadata.write_to_bytes().unwrap(),
     );
     assert!(canonicalize_witness_ready_metadata(&mut batch, &mut []).is_err());
+}
+
+#[test]
+fn test_witness_ready_rejects_unknown_metadata_recursively_without_modifying_inputs() {
+    for location in ["root-one", "root-many", "parent", "fts-option"] {
+        let mut unsupported = unordered_metadata(true);
+        let message: &mut dyn Message = match location {
+            "root-one" | "root-many" => &mut unsupported,
+            "parent" => unsupported.mut_parent().mut_parent().mut_snapshot(),
+            "fts-option" => unsupported.mut_snapshot().mut_fts_index_metas()[0].mut_index_fields()
+                [0]
+            .mut_index_field_option(),
+            _ => unreachable!(),
+        };
+        message.mut_unknown_fields().add_varint(1000, 7);
+        if location != "root-one" {
+            message
+                .mut_unknown_fields()
+                .add_length_delimited(1001, b"future".to_vec());
+        }
+        let original = unsupported.write_to_bytes().unwrap();
+        let mut batch = WriteBatch::new();
+        batch.set_state(1, 1, 0, rfengine::KV_ENGINE_META_KEY, &original);
+        assert!(
+            canonicalize_witness_ready_metadata(&mut batch, &mut []).is_err(),
+            "{location}"
+        );
+        assert_eq!(
+            batch.get_state(1, rfengine::KV_ENGINE_META_KEY),
+            Some(original.as_slice())
+        );
+        // Adoption preflight also rejects before canonicalizing other writes.
+        let known = unordered_metadata(true).write_to_bytes().unwrap();
+        batch.set_state(1, 1, 0, rfengine::KV_ENGINE_META_KEY, &known);
+        let before = unsupported.clone();
+        let mut adoptions = vec![unsupported];
+        assert!(canonicalize_witness_ready_metadata(&mut batch, &mut adoptions).is_err());
+        assert_eq!(
+            batch.get_state(1, rfengine::KV_ENGINE_META_KEY),
+            Some(known.as_slice())
+        );
+        assert_eq!(adoptions, vec![before]);
+    }
+    let mut future_map = kvenginepb::EncryptionMeta::default();
+    future_map
+        .mut_data_keys()
+        .insert(1, kvenginepb::DataKey::default());
+    assert!(require_known_metadata(&future_map).is_err());
+}
+
+#[test]
+fn test_witness_projection_rejects_unknown_inputs_before_shard_meta_decoding() {
+    let (engines, mut fsm, _directory) = fixture();
+    let before = fsm.peer.get_store().shard_meta.as_ref().unwrap().marshal();
+    let mut checkpoint = fsm
+        .peer
+        .get_store()
+        .shard_meta
+        .as_ref()
+        .unwrap()
+        .to_change_set();
+    checkpoint
+        .mut_snapshot()
+        .mut_unknown_fields()
+        .add_varint(1000, 1);
+    checkpoint
+        .mut_snapshot()
+        .mut_unknown_fields()
+        .add_varint(1001, 2);
+    let mut snapshot = eraftpb::Snapshot::default();
+    snapshot.set_data(encode_log_only_snap_data(fsm.peer.region(), &checkpoint));
+    snapshot.mut_metadata().set_index(10);
+    snapshot.mut_metadata().set_term(6);
+    let admission = WitnessMetadataAdmission::default();
+    let frontier = admission.capture(|_| {});
+    assert!(
+        project_witness_snapshot(
+            &PreprocessRef::from_peer(&mut fsm.peer),
+            &engines.raft,
+            &Config::default(),
+            &frontier,
+            &snapshot
+        )
+        .is_err()
+    );
+    drop(frontier);
+    assert!(project(&mut fsm, &engines, &[metadata_entry(&checkpoint, 6)]).is_err());
+    assert!(fsm.peer.get_store().shard_meta.as_ref().unwrap().marshal() == before);
+    assert_eq!(fsm.peer.preprocessed_index, 0);
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_ready_canonicalizes_trim_over_bound_full_metadata_rewrite() {
+    let (engines, mut fsm, _directory) = fixture();
+    let metadata = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
+    metadata.unconverted_l0s = (1..=32).rev().collect();
+    let mut batch = WriteBatch::new();
+    write_engine_meta(&mut batch, 1, metadata);
+    engines.raft.write(batch).unwrap();
+    let mut change = kvengine::new_change_set(1, 1);
+    change.set_trim_over_bound(kvenginepb::TableChange::default());
+    let ready = committed_ready_with_new_tail(&engines, &mut fsm, vec![metadata_entry(&change, 6)]);
+    let config = Config {
+        enable_kv_engine_meta_diff: true,
+        kv_engine_meta_diff_rewrite_percent: 0,
+        ..Default::default()
+    };
+    let projection = compare_ready_with_config(&engines, &mut fsm, ready, &config);
+    let rewritten: kvenginepb::ChangeSet = protobuf::parse_from_bytes(
+        projection
+            .batch()
+            .get_state(1, rfengine::KV_ENGINE_META_KEY)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        rewritten.get_snapshot().get_unconverted_l0s(),
+        &(1..=32).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        projection
+            .batch()
+            .get_state(1, rfengine::KV_ENGINE_META_DIFF_KEY),
+        Some(&[][..])
+    );
+    mark_shutdown();
 }
