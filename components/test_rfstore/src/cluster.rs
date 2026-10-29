@@ -272,6 +272,26 @@ impl<T: Simulator> Cluster<T> {
         engines
     }
 
+    /// Creates one engine per fixed Store with its immutable local capability.
+    /// This keeps test bootstrap faithful to production, where a LogOnly Store
+    /// opens RFEngine with physical IO admission before raftstore starts.
+    pub fn create_engines_with_store_capabilities(
+        &mut self,
+        capabilities: &[rfstore::store::StoreCapability],
+    ) -> Vec<(Engines, TempDir)> {
+        assert_eq!(capabilities.len(), self.count);
+        let configured = self.cfg.raft_store.store_capability;
+        let engines = capabilities
+            .iter()
+            .map(|capability| {
+                self.cfg.raft_store.store_capability = *capability;
+                self.create_engine()
+            })
+            .collect();
+        self.cfg.raft_store.store_capability = configured;
+        engines
+    }
+
     pub fn start(&mut self) -> ServerResult<()> {
         // Try recover from last shutdown.
         let mut node_ids: Vec<u64> = self.engines.keys().copied().collect();

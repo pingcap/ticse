@@ -195,7 +195,11 @@ fn start_recovery_cluster(cluster: &mut Cluster<NodeCluster>, fixed_stores: bool
     if !fixed_stores {
         return cluster.run_conf_change();
     }
-    let engines = cluster.create_engines();
+    let engines = cluster.create_engines_with_store_capabilities(&[
+        StoreCapability::Full,
+        StoreCapability::LogOnly,
+        StoreCapability::Full,
+    ]);
     let region_id = cluster.bootstrap_conf_change(engines);
     for node_id in 1..=3 {
         cluster.cfg.raft_store.store_capability = if node_id == 2 {
