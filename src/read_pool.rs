@@ -27,17 +27,16 @@ use prometheus::{IntCounter, IntGauge};
 use resource_control::{CpuThrottleManager, ReadLimiter};
 use thiserror::Error;
 use tikv_util::{
-    fairness::FairnessRecorder,
     sys::{SysQuota, cpu_time::ProcessStat, thread::ThreadBuildWrapper},
     task_reschedule::PollRescheduleContextGuard,
     time::Instant,
     worker::{Runnable, RunnableWithTimer, Scheduler, Worker},
     yatp_pool::{
         self, FairAdmitOutcome, FairCpuBudgetAction, FairCpuPermit, FairQueueAdmissionController,
-        FairQueueAdmissionResult, FuturePool, KeyspaceFairnessRecorder, KeyspaceInnerMetricsHandle,
-        KeyspaceMetrics, KeyspaceQueuePolicy, KeyspaceTaskObserver, PoolTicker,
-        ScalableTokioHandle, ScalableTokioRuntime, YatpDispatchContext, YatpKeyspaceFairQueue,
-        YatpPoolBuilder,
+        FairQueueAdmissionResult, FuturePool, KeyspaceFairnessLedger, KeyspaceFairnessRecorder,
+        KeyspaceInnerMetricsHandle, KeyspaceMetrics, KeyspaceMetricsKey, KeyspaceQueuePolicy,
+        KeyspaceTaskObserver, PoolTicker, ScalableTokioHandle, ScalableTokioRuntime,
+        YatpDispatchContext, YatpKeyspaceFairQueue, YatpPoolBuilder,
     },
 };
 use tracker::{PoolTaskMetrics, TrackedFuture, with_tls_tracker};
@@ -891,15 +890,15 @@ impl<F> ObserveReadPoolTaskFuture<F> {
     #[inline]
     fn set_fairness_recorder(
         &mut self,
-        fairness_recorder: Option<Arc<dyn FairnessRecorder<u32>>>,
+        fairness_ledger: Option<Arc<dyn KeyspaceFairnessLedger>>,
         use_wall_time: bool,
         slice_precharge_us: u64,
         max_time_slice_us: u64,
     ) {
-        self.fairness_recorder = fairness_recorder.map(|recorder| {
+        self.fairness_recorder = fairness_ledger.map(|ledger| {
             KeyspaceFairnessRecorder::new(
                 self.keyspace_id,
-                recorder,
+                ledger,
                 use_wall_time,
                 slice_precharge_us,
                 Duration::from_micros(max_time_slice_us),
@@ -996,8 +995,8 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
             return this.delegate.poll(cx);
         }
 
-        // Charge this poll to the keyspace's virtual time. The resulting charge
-        // affects which keyspace the fair queue dispatches next.
+        // Fairness charges for this poll affect which group the fair queue
+        // dispatches next.
         let fairness_recorder = this.fairness_recorder.as_ref();
         // Keep the compatibility policy at the read-pool boundary: the new
         // wall-time reschedule behavior is enabled only with keyspace
@@ -1015,6 +1014,10 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
         }
         let keyspace_inner_metrics = this.keyspace_inner_metrics.as_mut();
 
+        // Charge this poll to the group its dispatch popped the task from. The
+        // reservation is reconciled with the poll's measured time below.
+        let fairness_charge = fairness_recorder.map(KeyspaceFairnessRecorder::precharge);
+
         // Measure the delegate poll once, then feed the same execution interval
         // to request diagnostics, for example, slow query.
         Self::poll_with_profile(
@@ -1023,7 +1026,6 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
             this.req_tracker_observer,
             max_time_slice,
             |req_tracker_observer, cpu_timer, wall_timer| {
-                fairness_recorder.inspect(|r| r.precharge());
                 // Capture the request's queue, wake, and poll breakdown in TLS-backed
                 // RequestMetrics for per-request diagnostics.
                 if req_tracker_observer.enabled() {
@@ -1034,7 +1036,9 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
                 }
             },
             move |req_tracker_observer, finished, profile| {
-                fairness_recorder.inspect(|r| r.observe_poll(profile.cpu_time, profile.wall_time));
+                if let Some(charge) = fairness_charge {
+                    charge.complete(profile.cpu_time, profile.wall_time);
+                }
                 poll_cpu_recorder.inspect(|r| r.observe_poll_cpu_time(profile.cpu_time));
                 if let Some(metrics) = keyspace_inner_metrics {
                     metrics.on_poll_end(profile.cpu_time, profile.wall_time, finished);
@@ -1241,9 +1245,16 @@ impl ReadPoolHandle {
                         limiter
                             .try_acquire(keyspace_id, priority == CommandPri::High)
                             .map_err(|KeyspaceTaskLimitError::Full| {
+                                // Rejection counters are never unregistered.
+                                // An active set changes members over time, so
+                                // its rejections are not labeled by keyspace.
+                                let reject_keyspace_id = keyspace_fair_queue
+                                    .as_ref()
+                                    .filter(|queue| !queue.has_active_set())
+                                    .map(|_| keyspace_id);
                                 record_read_pool_reject(
                                     pool_name,
-                                    Some(keyspace_id),
+                                    reject_keyspace_id,
                                     READ_POOL_REJECT_REASON_KEYSPACE_FULL,
                                 );
                                 ReadPoolError::UnifiedReadPoolFull
@@ -1269,8 +1280,14 @@ impl ReadPoolHandle {
                 };
 
                 if let Some(keyspace_metrics) = keyspace_metrics.as_ref() {
+                    // In active-set mode, long-tail keyspaces share one
+                    // metrics target so label cardinality stays bounded.
+                    let metrics_key = match keyspace_fair_queue {
+                        Some(queue) => queue.metrics_key(keyspace_id),
+                        None => KeyspaceMetricsKey::Keyspace(keyspace_id),
+                    };
                     f.set_keyspace_inner_metrics(Some(
-                        keyspace_metrics.get_keyspace_metrics(keyspace_id),
+                        keyspace_metrics.get_keyspace_metrics(metrics_key),
                     ));
                 }
                 running_tasks.inc();
@@ -1288,7 +1305,7 @@ impl ReadPoolHandle {
                     // reduce the regression for old path
                     f.set_enable_req_tracker_metrics(true);
                     f.set_fairness_recorder(
-                        Some(queue.get_fairness_recorder()),
+                        Some(queue.get_fairness_ledger()),
                         fairness_use_wall_time.load(Ordering::Relaxed),
                         fairness_slice_precharge_us.load(Ordering::Relaxed),
                         fairness_max_time_slice_us.load(Ordering::Relaxed),
@@ -1725,7 +1742,9 @@ fn finish_yatp_read_pool<T: PoolTicker>(
     let keyspace_metrics = config
         .enable_yatp_keyspace_metrics
         .then(|| tikv_util::yatp_pool::create_keyspace_metrics(pool_name));
-    builder.keyspace_metrics(keyspace_metrics.clone());
+    builder
+        .keyspace_metrics(keyspace_metrics.clone())
+        .max_active_keyspaces(config.keyspace_fairness.max_active_keyspaces);
     let (pool, keyspace_fair_queue) = if config.keyspace_fairness.enabled {
         let controller = fair_global_cpu_admission_controller
             .as_ref()
@@ -2312,6 +2331,9 @@ fn try_tick_reporter_ticker_if_due() {
 }
 
 #[cfg(test)]
+mod keyspace_fairness_load_tests;
+
+#[cfg(test)]
 mod tests {
     use std::{
         future::Future,
@@ -2330,7 +2352,10 @@ mod tests {
     use futures::{channel::oneshot, executor::block_on};
     use kvproto::pdpb::QueryKind;
     use raftstore::store::{ReadStats, WriteStats};
-    use tikv_util::task_reschedule::DEFAULT_MAX_TIME_SLICE_US;
+    use tikv_util::{
+        fairness::FairnessRecorder, task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
+        yatp_pool::KeyspaceGroupKey,
+    };
     use tracker::{
         GLOBAL_TRACKERS, RequestInfo, Tracker, TrackerToken, clear_tls_tracker_token,
         set_tls_tracker_token,
@@ -2380,25 +2405,47 @@ mod tests {
         }
     }
 
+    /// Records virtual-time charges by keyspace. Every keyspace is routed to
+    /// its own group, as without an active set.
     #[derive(Default)]
     struct TestFairnessRecorder {
         charges: Mutex<Vec<(u32, i64)>>,
     }
 
-    impl FairnessRecorder<u32> for TestFairnessRecorder {
-        fn increase_vt(&self, keyspace_id: u32, vt: u64) {
-            self.charges.lock().unwrap().push((keyspace_id, vt as i64));
-        }
-
-        fn decrease_vt(&self, keyspace_id: u32, vt: u64) {
+    impl FairnessRecorder<KeyspaceGroupKey> for TestFairnessRecorder {
+        fn increase_vt(&self, group: KeyspaceGroupKey, vt: u64) {
             self.charges
                 .lock()
                 .unwrap()
-                .push((keyspace_id, -(vt as i64)));
+                .push((Self::keyspace_id(group), vt as i64));
+        }
+
+        fn decrease_vt(&self, group: KeyspaceGroupKey, vt: u64) {
+            self.charges
+                .lock()
+                .unwrap()
+                .push((Self::keyspace_id(group), -(vt as i64)));
         }
     }
 
+    impl KeyspaceFairnessLedger for TestFairnessRecorder {
+        fn route(&self, keyspace_id: u32) -> KeyspaceGroupKey {
+            KeyspaceGroupKey::Keyspace(keyspace_id)
+        }
+
+        fn record_usage(&self, _keyspace_id: u32, _used_us: u64) {}
+    }
+
     impl TestFairnessRecorder {
+        fn keyspace_id(group: KeyspaceGroupKey) -> u32 {
+            match group {
+                KeyspaceGroupKey::Keyspace(keyspace_id) => keyspace_id,
+                KeyspaceGroupKey::Lane(_) => {
+                    unreachable!("tests route keyspaces to their own groups")
+                }
+            }
+        }
+
         fn total_vt(&self) -> i64 {
             self.charges.lock().unwrap().iter().map(|(_, vt)| *vt).sum()
         }
@@ -2455,12 +2502,12 @@ mod tests {
         (read_limiter, manager)
     }
 
-    fn yatp_fairness_recorder(handle: &ReadPoolHandle) -> Arc<dyn FairnessRecorder<u32>> {
+    fn yatp_fairness_ledger(handle: &ReadPoolHandle) -> Arc<dyn KeyspaceFairnessLedger> {
         match handle {
             ReadPoolHandle::Yatp {
                 keyspace_fair_queue: Some(keyspace_fair_queue),
                 ..
-            } => keyspace_fair_queue.get_fairness_recorder(),
+            } => keyspace_fair_queue.get_fairness_ledger(),
             _ => unreachable!(),
         }
     }
@@ -3510,7 +3557,7 @@ mod tests {
             DEFAULT_KEYSPACE_ID,
         );
         fair_future.set_fairness_recorder(
-            Some(fairness_recorder as Arc<dyn FairnessRecorder<u32>>),
+            Some(fairness_recorder as Arc<dyn KeyspaceFairnessLedger>),
             false,
             0,
             DEFAULT_MAX_TIME_SLICE_US,
@@ -3556,7 +3603,7 @@ mod tests {
                 DEFAULT_KEYSPACE_ID,
             );
             f.set_fairness_recorder(
-                Some(fairness_recorder as Arc<dyn FairnessRecorder<u32>>),
+                Some(fairness_recorder as Arc<dyn KeyspaceFairnessLedger>),
                 false,
                 0,
                 max_time_slice_us,
@@ -3584,7 +3631,7 @@ mod tests {
             KEYSPACE_ID,
         );
         f.set_fairness_recorder(
-            Some(fairness_recorder.clone() as Arc<dyn FairnessRecorder<u32>>),
+            Some(fairness_recorder.clone() as Arc<dyn KeyspaceFairnessLedger>),
             false,
             SLICE_PRECHARGE_US,
             DEFAULT_MAX_TIME_SLICE_US,
@@ -3625,7 +3672,7 @@ mod tests {
         let fairness_recorder = Arc::new(TestFairnessRecorder::default());
         let mut f = ObserveReadPoolTaskFuture::new(async {}, KEYSPACE_ID);
         f.set_fairness_recorder(
-            Some(fairness_recorder.clone() as Arc<dyn FairnessRecorder<u32>>),
+            Some(fairness_recorder.clone() as Arc<dyn KeyspaceFairnessLedger>),
             false,
             SLICE_PRECHARGE_US,
             DEFAULT_MAX_TIME_SLICE_US,
@@ -3662,7 +3709,7 @@ mod tests {
             KEYSPACE_ID,
         );
         f.set_fairness_recorder(
-            Some(wall_time_recorder.clone() as Arc<dyn FairnessRecorder<u32>>),
+            Some(wall_time_recorder.clone() as Arc<dyn KeyspaceFairnessLedger>),
             true,
             0,
             DEFAULT_MAX_TIME_SLICE_US,
@@ -3677,7 +3724,7 @@ mod tests {
             KEYSPACE_ID,
         );
         f.set_fairness_recorder(
-            Some(cpu_time_recorder.clone() as Arc<dyn FairnessRecorder<u32>>),
+            Some(cpu_time_recorder.clone() as Arc<dyn KeyspaceFairnessLedger>),
             false,
             0,
             DEFAULT_MAX_TIME_SLICE_US,
@@ -4121,7 +4168,9 @@ mod tests {
             }),
             1,
         );
-        future.set_keyspace_inner_metrics(Some(metrics.get_keyspace_metrics(1)));
+        future.set_keyspace_inner_metrics(Some(
+            metrics.get_keyspace_metrics(KeyspaceMetricsKey::Keyspace(1)),
+        ));
         let mut future = Box::pin(future);
         let waker = futures::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
@@ -4922,7 +4971,7 @@ mod tests {
             KeyspaceQueuePolicy::Multilevel,
         );
         let handle = pool.handle();
-        let recorder = yatp_fairness_recorder(&handle);
+        let ledger = yatp_fairness_ledger(&handle);
         let (warmup_tx, warmup_rx) = mpsc::channel();
         handle
             .spawn(
@@ -4978,7 +5027,7 @@ mod tests {
 
         // Advance keyspace 1 only after both target tasks have been routed into
         // their groups, so the assertion does not depend on new-group VT setup.
-        recorder.increase_vt(1, 2_000_000);
+        ledger.increase_vt(KeyspaceGroupKey::Keyspace(1), 2_000_000);
         release_tx.send(()).unwrap();
 
         // Keyspace 2 has the lower VT and must be selected first. This also

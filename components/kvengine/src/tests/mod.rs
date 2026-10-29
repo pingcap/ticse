@@ -329,6 +329,146 @@ fn test_destroy_range() {
     wait_for_destroying_range();
 }
 
+fn gc_state(id: u32, independent: bool, ts: u64) -> GcState {
+    GcState::new(
+        id,
+        independent,
+        ts.into(),
+        ts.into(),
+        vec![],
+        Instant::now(),
+    )
+}
+
+#[test]
+fn test_gc_watch_default_requires_its_own_state() {
+    use txn_types::GcStateChange::{Removed, Upsert};
+
+    // Watch ignores populated legacy caches, including the null fallback.
+    let legacy = Arc::new(DashMap::new());
+    legacy.insert(7, 107);
+    let (engine, _) = new_test_engine_opt_with_legacy_gc_safe_point_cache(
+        false,
+        DEF_BLOCK_SIZE,
+        "",
+        legacy,
+        |opts| opts.enable_watch_gc_states = true,
+    );
+    #[allow(deprecated)]
+    engine.update_managed_safe_ts(110);
+    assert_eq!(engine.get_gc_safe_point(7).into_inner(), 0);
+    assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 0);
+    assert!(!engine.fallback_to_legacy_gc_api());
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
+    );
+    engine.apply_gc_states_changes(true, vec![Upsert(gc_state(NULL_KEYSPACE_ID, false, 100))]);
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
+    );
+    assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 100);
+
+    engine.apply_gc_states_changes(
+        false,
+        vec![Upsert(gc_state(DEFAULT_KEYSPACE_ID, false, 10))],
+    );
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        100
+    );
+    engine.apply_gc_states_changes(false, vec![Removed(DEFAULT_KEYSPACE_ID)]);
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
+    );
+    // Known unified scopes retain their own value when null is absent.
+    engine.apply_gc_states_changes(
+        false,
+        vec![
+            Removed(NULL_KEYSPACE_ID),
+            Upsert(gc_state(DEFAULT_KEYSPACE_ID, false, 10)),
+            Upsert(gc_state(2, false, 20)),
+        ],
+    );
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        10
+    );
+    assert_eq!(engine.get_gc_safe_point(2).into_inner(), 20);
+    assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 0);
+}
+
+#[test]
+fn test_gc_watch_changes_preserve_order_and_reset_absent_scopes() {
+    use txn_types::GcStateChange::{Removed, Upsert};
+
+    let (engine, _) = new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |opts| {
+        opts.enable_watch_gc_states = true;
+    });
+    let state = |id, independent, ts: u64| {
+        Upsert(GcState::new(
+            id,
+            independent,
+            ts.into(),
+            ts.into(),
+            vec![],
+            Instant::now(),
+        ))
+    };
+    engine.apply_gc_states_changes(
+        true,
+        vec![
+            state(1, true, 10),
+            state(NULL_KEYSPACE_ID, false, 30),
+            state(2, false, 0),
+        ],
+    );
+    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 10);
+    assert_eq!(engine.get_gc_safe_point(2).into_inner(), 30);
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
+    );
+    assert_eq!(engine.get_gc_safe_point(3).into_inner(), 0);
+    assert_eq!(engine.gc_safe_points_for_keyspaces([2, 3]), vec![(2, 0)]);
+
+    engine.apply_gc_states_changes(
+        false,
+        vec![state(1, true, 20), Removed(1), state(1, true, 25)],
+    );
+    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 25);
+    engine.apply_gc_states_changes(false, vec![Removed(1)]);
+    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 0);
+
+    // PD's latest received GC boundary wins, including decreases. A lower
+    // transaction safe point must not suppress a later GC advance.
+    for (gc, txn) in [(100, 120), (99, 130), (101, 119), (110, 140)] {
+        engine.apply_gc_states_changes(
+            false,
+            vec![Upsert(GcState::new(
+                1,
+                true,
+                gc.into(),
+                txn.into(),
+                vec![],
+                Instant::now(),
+            ))],
+        );
+        assert_eq!(engine.get_gc_safe_point(1).into_inner(), gc);
+    }
+    // Reset discards absent scopes, and removals do not retain tombstones.
+    engine.apply_gc_states_changes(true, vec![state(4, true, 40)]);
+    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 0);
+    assert_eq!(engine.get_gc_safe_point(2).into_inner(), 0);
+    assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 0);
+    assert_eq!(engine.get_gc_safe_point(4).into_inner(), 40);
+    engine.apply_gc_states_changes(false, vec![Removed(4), state(4, true, 0)]);
+    assert_eq!(engine.gc_safe_points_for_keyspaces([4, 5]), vec![(4, 0)]);
+    assert_eq!(engine.gc_states_cache_len(), 1);
+}
+
 #[test]
 fn test_get_gc_safe_point_handles_keyspace_level_and_unified_gc() {
     ::test_util::init_log_for_test();
@@ -340,6 +480,11 @@ fn test_get_gc_safe_point_handles_keyspace_level_and_unified_gc() {
         "",
         ks_safe_point_v2_cache,
         |_| {},
+    );
+    assert!(!engine.fallback_to_legacy_gc_api());
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
     );
 
     #[allow(deprecated)]
@@ -643,6 +788,29 @@ fn test_get_gc_safe_point_uses_legacy_cache_only_after_fallback() {
     assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 90);
     assert_eq!(engine.get_gc_safe_point(7).into_inner(), 107);
     assert_eq!(engine.get_gc_safe_point(8).into_inner(), 90);
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        90
+    );
+
+    let snapshot = || {
+        ClusterGcStates::new(
+            std::iter::once((NULL_KEYSPACE_ID, gc_state(NULL_KEYSPACE_ID, false, 100))).collect(),
+            Instant::now(),
+        )
+    };
+    engine.update_cluster_gc_states_cache(snapshot());
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        90
+    );
+    assert_eq!(engine.get_gc_safe_point(7).into_inner(), 107);
+    assert!(engine.set_fallback_to_legacy_gc_api(false));
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        100
+    );
+    assert_eq!(engine.get_gc_safe_point(7).into_inner(), 0);
 }
 
 #[test]

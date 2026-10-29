@@ -15,6 +15,8 @@ use std::{
 
 use yatp::{queue::TaskCell as _, task::future::TaskCell};
 
+use super::KeyspaceGroupKey;
+
 thread_local! {
     static YATP_DISPATCH_CONTEXT: RefCell<Option<YatpDispatchTlsState>> = const { RefCell::new(None) };
 }
@@ -38,6 +40,8 @@ pub(super) struct YatpDispatchPrepareContext {
     /// Number of task slices dispatched ahead of this task while it waited in
     /// the fair queue.
     pub fair_queue_waited_task_slices: Option<u64>,
+    /// Keyspace fair-queue group the task was popped from.
+    pub fair_queue_group: Option<KeyspaceGroupKey>,
 }
 
 /// Information associated with the current task dispatch on a YATP worker.
@@ -56,6 +60,8 @@ pub struct YatpDispatchContext {
     /// Number of task slices dispatched ahead of this task while it waited in
     /// the fair queue.
     fair_queue_waited_task_slices: Option<u64>,
+    /// Keyspace fair-queue group the task was popped from.
+    fair_queue_group: Option<KeyspaceGroupKey>,
 }
 
 impl YatpDispatchContext {
@@ -84,10 +90,12 @@ impl YatpDispatchContext {
                 schedule_time,
                 dispatch_start_time: Instant::now(),
                 fair_queue_waited_task_slices: None,
+                fair_queue_group: None,
             };
             match current.borrow_mut().take() {
                 Some(YatpDispatchTlsState::Prepare(p)) => {
                     ctx.fair_queue_waited_task_slices = p.fair_queue_waited_task_slices;
+                    ctx.fair_queue_group = p.fair_queue_group;
                 }
                 Some(YatpDispatchTlsState::Context(_)) => {
                     debug_assert!(false, "YATP task dispatch must not be nested");
@@ -164,6 +172,13 @@ impl YatpDispatchContext {
     pub fn fair_queue_waited_task_slices(&self) -> Option<u64> {
         self.fair_queue_waited_task_slices
     }
+
+    /// Returns the keyspace fair-queue group the task was popped from, or
+    /// `None` if the task was not dispatched by a keyspace fair queue.
+    #[inline]
+    pub fn fair_queue_group(&self) -> Option<KeyspaceGroupKey> {
+        self.fair_queue_group
+    }
 }
 
 /// Uninstalls the current task dispatch context when the dispatch finishes.
@@ -201,6 +216,7 @@ mod tests {
 
         YatpDispatchContext::prepare(YatpDispatchPrepareContext {
             fair_queue_waited_task_slices: Some(0),
+            fair_queue_group: Some(KeyspaceGroupKey::Lane(3)),
         });
         // The prepare state is supplementary and must not be exposed as a
         // complete dispatch context.
@@ -217,6 +233,7 @@ mod tests {
             assert!(ctx.dispatch_start_time() >= before_install);
             assert!(ctx.dispatch_start_time() <= after_install);
             assert_eq!(ctx.fair_queue_waited_task_slices(), Some(0));
+            assert_eq!(ctx.fair_queue_group(), Some(KeyspaceGroupKey::Lane(3)));
         });
         drop(guard);
         YatpDispatchContext::with_tls(|ctx| assert!(ctx.is_none()));
@@ -224,7 +241,9 @@ mod tests {
         let mut task_cell = new_test_task_cell(2);
         let guard = YatpDispatchContext::install(&mut task_cell);
         YatpDispatchContext::with_tls(|ctx| {
-            assert_eq!(ctx.unwrap().fair_queue_waited_task_slices(), None);
+            let ctx = ctx.unwrap();
+            assert_eq!(ctx.fair_queue_waited_task_slices(), None);
+            assert_eq!(ctx.fair_queue_group(), None);
         });
         drop(guard);
         YatpDispatchContext::with_tls(|ctx| assert!(ctx.is_none()));
