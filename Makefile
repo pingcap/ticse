@@ -583,7 +583,7 @@ UNIT_TEST_PACKAGES := \
 	cse-ctl tikv-worker cloud_worker \
 	test_cloud_server test_pd_client \
 	native_br load_data cloud_encryption \
-	cloud_server pd_client api_version \
+	cloud_server pd_client api_version security \
 	concurrency_manager cdc \
 	trace_event txn_types \
 	merged_engine replication_worker
