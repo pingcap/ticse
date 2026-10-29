@@ -1358,6 +1358,91 @@ def gRPC() -> RowPanel:
     layout.row(
         [
             graph_panel(
+                title="gRPC batch size",
+                description=r"The "
+                + OPTIONAL_QUANTILE_INPUT
+                + " of execution time of gRPC message",
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_server_grpc_req_batch_size",
+                            is_optional_quantile=True,
+                        ),
+                        legend_format=r"request-" + OPTIONAL_QUANTILE_INPUT,
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_server_grpc_resp_batch_size",
+                            is_optional_quantile=True,
+                        ),
+                        legend_format=r"response-" + OPTIONAL_QUANTILE_INPUT,
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_server_grpc_req_batch_size",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="avg request",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_server_grpc_resp_batch_size",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="avg response",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_server_request_batch_size",
+                            is_optional_quantile=True,
+                        ),
+                        legend_format=r"kv get batch-" + OPTIONAL_QUANTILE_INPUT,
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_server_request_batch_size",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="avg kv batch",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="raft message batch size",
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_server_raft_message_batch_size",
+                            is_optional_quantile=True,
+                        ),
+                        legend_format=OPTIONAL_QUANTILE_INPUT,
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_server_raft_message_batch_size",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="avg",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
                 title="gRPC request sources QPS",
                 description="The QPS of different sources of gRPC request",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
@@ -9038,8 +9123,8 @@ def BackupImport() -> RowPanel:
         + [
             graph_panel(
                 title="Backup Auto Throttle Limit",
-                description="The CPU soft limit selected by backup auto throttling",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                description="Backup thread-pool soft limit (threads) selected by auto throttling",
+                yaxes=yaxes(left_format=UNITS.SHORT),
                 targets=[
                     target(
                         expr=expr_simple("tikv_backup_softlimit"),
