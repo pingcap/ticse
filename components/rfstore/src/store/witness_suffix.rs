@@ -149,13 +149,12 @@ impl WitnessSuffixRequest {
             return WitnessSuffixFetch::Unknown(self);
         }
         let mut entries = Vec::with_capacity(count as usize);
-        let read = raft.fetch_raft_entries_to(
+        let read = raft.fetch_raft_entries_to_bounded(
             self.identity.peer_id,
             low,
             high,
-            Some(self.max_encoded_bytes as usize),
+            self.max_encoded_bytes as usize,
             &mut entries,
-            None,
         );
         if read.ok() != Some(count as usize) || entries.len() != count as usize {
             return WitnessSuffixFetch::Unknown(self);
@@ -243,12 +242,13 @@ impl WitnessSuffixFetch {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc::sync_channel;
+    use std::{fs, sync::mpsc::sync_channel, time::Duration};
 
     use kvproto::metapb::RegionEpoch;
     use raft_proto::eraftpb::Entry;
     use rfengine::{RfEngineConfig, WriteBatch};
-    use tikv_util::worker::Runnable;
+    use test_util::eventually;
+    use tikv_util::{config::ReadableSize, worker::Runnable};
 
     use super::*;
     use crate::store::{AsyncReadNotifier, FetchedLogs, ReadRunner, ReadTask};
@@ -322,8 +322,8 @@ mod tests {
             request(8, 7, 20).fetch(&engine),
             WitnessSuffixFetch::Unknown(_)
         ));
-        // RFEngine intentionally returns a first entry even above max_size;
-        // the evidence layer must reject that single oversized entry too.
+        // Unlike Raft's fetch path, bounded evidence does not return an
+        // oversized first entry.
         assert!(matches!(
             request(6, 7, 1).fetch(&engine),
             WitnessSuffixFetch::Unknown(_)
@@ -361,6 +361,50 @@ mod tests {
         compacted.identity.truncated_index = 6;
         assert!(matches!(
             compacted.fetch(&engine),
+            WitnessSuffixFetch::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn test_offloaded_suffix_is_unknown_when_byte_budget_ends_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = RfEngineConfig::default();
+        cfg.target_file_size = ReadableSize(1024);
+        cfg.rlog_soft_memory_limit = ReadableSize(1024);
+        let engine = RfEngine::open(dir.path(), &cfg, None, None).unwrap();
+
+        // Persist the witness suffix, then rotate enough WAL epochs for its
+        // immutable rlog file to be published.
+        let mut batch = WriteBatch::new();
+        for index in 6..=8 {
+            batch.append_raft_log(1, 1, 0, &entry(index, 7, 16));
+        }
+        engine.write(batch).unwrap();
+        for index in 1..=5 {
+            let mut batch = WriteBatch::new();
+            batch.append_raft_log(2, 2, 0, &entry(index, 7, 2048));
+            engine.write(batch).unwrap();
+        }
+        eventually(Duration::from_millis(50), Duration::from_secs(5), || {
+            fs::read_dir(dir.path()).unwrap().any(|path| {
+                path.unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("0000000000000001_")
+            })
+        });
+
+        // Restart so the suffix is fetched from rlog rather than in-memory
+        // WAL state. A partial bounded read is never complete owner evidence.
+        engine.stop_worker(false);
+        drop(engine);
+        let engine = RfEngine::open(dir.path(), &cfg, None, None).unwrap();
+        assert!(matches!(
+            request(8, 7, 1024).fetch(&engine),
+            WitnessSuffixFetch::Complete { .. }
+        ));
+        assert!(matches!(
+            request(8, 7, entry(6, 7, 16).compute_size() as u64).fetch(&engine),
             WitnessSuffixFetch::Unknown(_)
         ));
     }

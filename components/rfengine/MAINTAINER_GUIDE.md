@@ -427,6 +427,11 @@ Rationale:
 
 - `get_term` and `get_raft_entry` read from in-memory logs only.
 - `fetch_raft_entries_to` validates compaction and truncation boundaries.
+- `fetch_raft_entries_to_bounded` is a strict byte-limited evidence read: it
+  returns only a fitting prefix, including zero entries if the first is too
+  large. Offloaded reads inspect one rlog offset at a time and stop before
+  allocating an entry whose data cannot fit. A caller needing a complete
+  suffix must reject a short result.
 - `get_last_state_with_prefix` relies on ordered BTreeMap iteration.
 
 These APIs assume the in-memory layer is already consistent with the WAL.

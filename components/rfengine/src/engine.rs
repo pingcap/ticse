@@ -2785,6 +2785,26 @@ mod tests {
             assert_eq!(buf, peer1_entries[..=i]);
         }
 
+        // Entries at the start of peer 1 are offloaded. A strict read must
+        // stop before an entry that would exceed its encoded-byte budget.
+        buf.clear();
+        assert_eq!(
+            engine
+                .fetch_raft_entries_to_bounded(1, 1, 11, 1, &mut buf)
+                .unwrap(),
+            0
+        );
+        assert!(buf.is_empty());
+        let first_size = peer1_entries[0].compute_size() as usize;
+        assert_eq!(
+            engine
+                .fetch_raft_entries_to_bounded(1, 1, 11, first_size, &mut buf)
+                .unwrap(),
+            1
+        );
+        assert_eq!(buf, peer1_entries[..1]);
+        buf.clear();
+
         // Peer 2: entries [1, 499] are offloaded, entry at index 500 is
         // in-memory.
         assert_eq!(engine.get_term(2, 100), Some(2));

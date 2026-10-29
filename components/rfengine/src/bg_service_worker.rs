@@ -26,7 +26,8 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{BufMut, BytesMut};
 use file_system::IoRateLimiter;
 use kvengine::dfs::{Dfs, MultiPartUploader};
-use protobuf::Message;
+use protobuf::{Message, ProtobufEnum};
+use raft_proto::eraftpb::EntryType;
 use rfenginepb::{
     KeySpaceBackupMeta, RaftLogBackupFile, RaftLogFile, StoreBackupMeta, StoreRaftLogBackupMeta,
 };
@@ -1084,6 +1085,118 @@ pub(crate) fn fetch_entries_from_rlog(
     Ok(result)
 }
 
+/// Appends a prefix of an rlog range without reading its full offset table or
+/// decoding an entry whose data alone exceeds the remaining protobuf budget.
+/// Returns the number of entries appended; a short read means the size limit
+/// was reached. The caller must reject a short read if it needs a full range.
+pub(crate) fn fetch_entries_from_rlog_bounded(
+    dir: &Path,
+    peer_id: u64,
+    file_first_idx: u64,
+    file_last_idx: u64,
+    start_idx: u64,
+    end_idx: u64,
+    remaining_size: &mut usize,
+    buf: &mut Vec<raft_proto::eraftpb::Entry>,
+) -> Result<usize> {
+    if start_idx > end_idx || *remaining_size == 0 {
+        return Ok(0);
+    }
+    if start_idx < file_first_idx || end_idx > file_last_idx {
+        return Err(Error::Other(format!(
+            "peer {peer_id} index range [{start_idx}, {end_idx}] out of file range [{file_first_idx}, {file_last_idx}]"
+        )));
+    }
+
+    let file = File::open(raft_log_file_name(
+        dir,
+        peer_id,
+        file_first_idx,
+        file_last_idx,
+    ))?;
+    let file_size = file.metadata()?.len();
+    let mut reader = BufReader::new(file);
+    let mut header_buf = [0u8; RlogHeader::len()];
+    reader.read_exact(&mut header_buf)?;
+    let header = RlogHeader::decode(&header_buf)?;
+    let expected_count = file_last_idx
+        .checked_sub(file_first_idx)
+        .and_then(|count| count.checked_add(1));
+    let data_start = RlogHeader::len() as u64 + u64::from(header.count) * 4;
+    if expected_count != Some(u64::from(header.count)) || data_start > file_size {
+        return Err(Error::Other(format!(
+            "invalid rlog offset table for peer {peer_id}, file range [{file_first_idx},{file_last_idx}]"
+        )));
+    }
+
+    let first_offset = start_idx - file_first_idx;
+    let mut previous_end = 0u32;
+    if first_offset > 0 {
+        reader.seek(SeekFrom::Start(
+            RlogHeader::len() as u64 + (first_offset - 1) * 4,
+        ))?;
+        let mut offset_buf = [0u8; 4];
+        reader.read_exact(&mut offset_buf)?;
+        previous_end = LittleEndian::read_u32(&offset_buf);
+    }
+
+    let old_len = buf.len();
+    let mut log_buf = Vec::new();
+    for index in start_idx..=end_idx {
+        let offset_pos = RlogHeader::len() as u64 + (index - file_first_idx) * 4;
+        reader.seek(SeekFrom::Start(offset_pos))?;
+        let mut offset_buf = [0u8; 4];
+        reader.read_exact(&mut offset_buf)?;
+        let end = LittleEndian::read_u32(&offset_buf);
+        // A RaftLogOp has 14 fixed bytes, followed by a four-byte checksum.
+        if end <= previous_end || end - previous_end < 18 || u64::from(end) > file_size - data_start
+        {
+            return Err(Error::Other(format!(
+                "invalid rlog entry offset for peer {peer_id}, index {index}"
+            )));
+        }
+        let len = (end - previous_end) as usize;
+        if len - 18 > *remaining_size {
+            break;
+        }
+
+        reader.seek(SeekFrom::Start(data_start + u64::from(previous_end)))?;
+        log_buf.resize(len, 0);
+        reader.read_exact(&mut log_buf)?;
+        let (log_bytes, checksum_bytes) = log_buf.split_at(len - 4);
+        let checksum = LittleEndian::read_u32(checksum_bytes);
+        if checksum != crc32c::crc32c(log_bytes) {
+            return Err(Error::Other(format!(
+                "rlog checksum mismatch for peer {peer_id}, index {index}"
+            )));
+        }
+        let op = RaftLogOp::decode(log_bytes);
+        if EntryType::from_i32(i32::from(op.e_type)).is_none() {
+            return Err(Error::Other(format!(
+                "invalid rlog entry type for peer {peer_id}, index {index}"
+            )));
+        }
+        let entry = op.to_entry();
+        if entry.index != index {
+            return Err(Error::Other(format!(
+                "rlog entry index mismatch for peer {peer_id}, expected {index}, got {}",
+                entry.index
+            )));
+        }
+        let entry_size = entry.compute_size() as usize;
+        if entry_size > *remaining_size {
+            break;
+        }
+        *remaining_size -= entry_size;
+        buf.push(entry);
+        previous_end = end;
+        if *remaining_size == 0 {
+            break;
+        }
+    }
+    Ok(buf.len() - old_len)
+}
+
 pub(crate) fn wal_file_name(dir: &Path, epoch_id: u32, epoch_rotate_len: usize) -> PathBuf {
     let idx = epoch_id as usize % epoch_rotate_len;
     dir.join(format!("{}.wal", idx))
@@ -2058,5 +2171,109 @@ mod tests {
                 }
             }
         }
+
+        // Corrupt the second payload. A one-entry byte budget must return
+        // before reading or decoding it, while an unbounded read detects it.
+        let file_path = raft_log_file_name(
+            tmp_path,
+            peer_id,
+            raft_log_file.first_index,
+            raft_log_file.last_index,
+        );
+        let first_entry = fetch_entries_from_rlog(tmp_path, peer_id, 10, 20, 10, 10)
+            .unwrap()
+            .remove(0)
+            .to_entry();
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&file_path)
+            .unwrap();
+        file.seek(SeekFrom::Start(RlogHeader::len() as u64))
+            .unwrap();
+        let mut first_end_buf = [0u8; 4];
+        file.read_exact(&mut first_end_buf).unwrap();
+        let first_end = LittleEndian::read_u32(&first_end_buf);
+        let data_start = RlogHeader::len() as u64 + (raft_log_file.last_index - 9) * 4;
+        file.seek(SeekFrom::Start(data_start + u64::from(first_end)))
+            .unwrap();
+        file.write_all(&[0xff]).unwrap();
+        file.flush().unwrap();
+
+        let mut remaining = first_entry.compute_size() as usize;
+        let mut entries = Vec::new();
+        assert_eq!(
+            fetch_entries_from_rlog_bounded(
+                tmp_path,
+                peer_id,
+                10,
+                20,
+                10,
+                20,
+                &mut remaining,
+                &mut entries,
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(entries[0], first_entry);
+        assert_eq!(remaining, 0);
+        fetch_entries_from_rlog(tmp_path, peer_id, 10, 20, 10, 11).unwrap_err();
+
+        // A corrupted count cannot cause an offset-table-sized allocation.
+        file.seek(SeekFrom::Start(16)).unwrap();
+        file.write_all(&u32::MAX.to_le_bytes()).unwrap();
+        file.flush().unwrap();
+        remaining = 1;
+        entries.clear();
+        fetch_entries_from_rlog_bounded(
+            tmp_path,
+            peer_id,
+            10,
+            20,
+            10,
+            20,
+            &mut remaining,
+            &mut entries,
+        )
+        .unwrap_err();
+    }
+
+    #[test]
+    fn test_bounded_rlog_rejects_invalid_entry_type_with_valid_checksum() {
+        let dir = tempfile::tempdir().unwrap();
+        let peer_id = 1;
+        let index = 10;
+        let op = RaftLogOp {
+            index,
+            term: 1,
+            e_type: u8::MAX,
+            context: 0,
+            data: b"data".to_vec().into(),
+        };
+        let mut payload = Vec::new();
+        op.encode_to(&mut payload);
+        let checksum = crc32c::crc32c(&payload);
+        let mut file = Vec::new();
+        RlogHeader::new(1).encode_to(&mut file);
+        file.extend_from_slice(&((payload.len() + 4) as u32).to_le_bytes());
+        file.extend_from_slice(&payload);
+        file.extend_from_slice(&checksum.to_le_bytes());
+        fs::write(raft_log_file_name(dir.path(), peer_id, index, index), file).unwrap();
+
+        let mut remaining = 1024;
+        let mut entries = Vec::new();
+        fetch_entries_from_rlog_bounded(
+            dir.path(),
+            peer_id,
+            index,
+            index,
+            index,
+            index,
+            &mut remaining,
+            &mut entries,
+        )
+        .unwrap_err();
+        assert!(entries.is_empty());
     }
 }
