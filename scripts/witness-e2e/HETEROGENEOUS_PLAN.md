@@ -163,7 +163,7 @@ python3 scripts/witness-e2e/render.py ... --shape 2:2:1 --density-mode high --sl
 python3 scripts/witness-e2e/run.py preflight --directory "$NEW_PRIVATE_RUN"
 python3 scripts/witness-e2e/run.py prepare-density --directory "$OWNED_RUN" --target-regions 256 --rows 16384 --value-bytes 1024
 python3 scripts/witness-e2e/run.py census --directory "$OWNED_RUN"
-python3 scripts/witness-e2e/run.py steady --directory "$OWNED_RUN" --seconds 300 --interval 15 --concurrency 4 --write-percent 10
+python3 scripts/witness-e2e/run.py steady --directory "$OWNED_RUN" --seconds 300 --interval 15 --concurrency 4 --write-percent 50
 # 汇总同一 shape 的多个独立高密 run；只有通过+更高失败形成 bracket 才产出 K。
 python3 scripts/witness-e2e/calibrate.py --policy "$FROZEN_SLO_POLICY" --run "$DENSITY_1" --run "$DENSITY_2" --output "$PRIVATE_REPORT/calibration.json"
 # 两臂完成相同 density/steady 后，在私有目录生成配对报告。
