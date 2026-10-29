@@ -319,6 +319,8 @@ fn test_witness_pressure_startup_checks_both_joint_voter_majorities() {
     normal.set_raft_disk_available_bytes(context.cfg.witness_control_reserve.0 * 4);
     let response = pressure_response(&fsm, normal);
     fsm.peer.on_witness_pressure(&context, &response);
+    let full_response = full_heartbeat_response(&fsm);
+    assert!(!fsm.peer.on_witness_pressure(&context, &full_response));
     let witness = fsm.peer.raft_group.raft.mut_prs().get_mut(2).unwrap();
     witness.recent_active = true;
     witness.matched = committed;

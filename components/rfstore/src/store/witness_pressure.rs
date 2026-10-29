@@ -824,6 +824,21 @@ mod tests {
         assert_eq!(request.get_drain_plan(), &plan);
         let mut witness = WitnessPressure::default();
         witness.receive_request(9, &epoch, &request);
+        let (sample_id, received_bytes) = witness.start_sample(Duration::ZERO).unwrap();
+        witness.complete_sample(
+            sample_id,
+            received_bytes,
+            WitnessResourceSample {
+                usage: Some(rfengine::RetainedLogUsage {
+                    checkpoint_index: 17,
+                    last_index: 17,
+                    truncated_index: 17,
+                    ..Default::default()
+                }),
+                available: Some(cfg.witness_control_reserve.0 * 4),
+                used_percent: Some(10),
+            },
+        );
         let first = witness.response(9, &epoch, 17, 17, 17, &cfg).unwrap();
         assert!(!first.has_drain_plan());
         assert!(first.get_accepted_drain_plan_id().is_empty());
