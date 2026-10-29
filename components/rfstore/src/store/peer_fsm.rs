@@ -1366,24 +1366,6 @@ impl<'a> PeerMsgHandler<'a> {
         if (record.region_id(), record.peer_id()) != (region_id, peer_id) {
             return true;
         }
-        debug!(
-            "inspect active witness owner retirement";
-            "region_id" => region_id,
-            "peer_id" => peer_id,
-            "owner_id" => %record.id(),
-            "phase" => ?owner.phase(record.id()),
-            "initialized" => self.peer.is_initialized(),
-            "applying_snapshot" => self.peer.is_applying_snapshot(),
-            "pending_snapshot" => self.peer.has_pending_snapshot(),
-            "leader" => self.peer.is_leader(),
-            "pending_merge" => self.peer.pending_merge_state.is_some(),
-            "parent_id" => ?self.peer.get_store().parent_id(),
-            "has_dependents" => self.ctx.global.engines.raft.has_dependents(region_id),
-            "required_data_index" => record.required_data_index(),
-            "checkpoint_index" => ?self.peer.get_store().recovery_checkpoint_index(),
-            "control_applied_index" => self.peer.get_store().applied_index(),
-            "truncated_index" => self.peer.get_store().truncated_index(),
-        );
         if owner.phase(record.id()) != Some(DrainPhase::Active)
             || !self.peer.is_witness()
             || !self.peer.is_initialized()

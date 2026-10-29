@@ -236,7 +236,12 @@ impl DrainOwnerRecord {
             io_used: OwnerIoUsage::default(),
             recovery_io_used: OwnerIoUsage::default(),
             full_control_entries_used: 0,
-            required_data_index: start.last_index,
+            // Logs after the durable DFS checkpoint remain as the retained
+            // suffix. They are fenced independently by `accepted_through` and
+            // must not turn control entries (notably the ChangeSet proving
+            // this checkpoint) into an impossible newer data boundary. Only
+            // business entries accepted after owner selection advance it.
+            required_data_index: start.data_persisted_index,
             accepted_through: start.last_index,
             initial_data_index: start.data_persisted_index,
             initial_truncated_index: start.truncated_index,
@@ -1653,6 +1658,71 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_store_drain_separates_initial_data_and_control_frontiers() {
+        let (_directory, engine) = engine();
+        let mut region = crate::store::initial_region(1, 1, 1);
+        region.mut_peers()[0].set_is_witness(true);
+        let record = DrainOwnerRecord::candidate(
+            &region,
+            1,
+            6,
+            DrainStart {
+                data_persisted_index: 5,
+                truncated_index: 5,
+                last_index: 8,
+            },
+            DrainLimits {
+                business_bytes: 1024,
+                io: OwnerIoLimits {
+                    uncompressed_bytes: 1 << 20,
+                    log_entries: 64,
+                    peer_images: 2,
+                    ready_batches: 16,
+                    manifest_growth_bytes: 1 << 20,
+                },
+                recovery_io: OwnerIoLimits {
+                    uncompressed_bytes: 1 << 17,
+                    log_entries: 16,
+                    peer_images: 2,
+                    ready_batches: 4,
+                    manifest_growth_bytes: 1 << 17,
+                },
+                full_control_entries: 8,
+            },
+        )
+        .unwrap();
+        assert_eq!(record.required_data_index(), 5);
+        assert_eq!(record.accepted_through(), 8);
+
+        let id = record.id();
+        let owner = StoreDrainOwner::load(&engine).unwrap();
+        owner.try_select(record, &engine).unwrap();
+        let mut business = Entry::default();
+        business.set_index(9);
+        business.set_term(6);
+        business.set_data(vec![1; 16].into());
+        let mut batch = WriteBatch::new();
+        batch.append_raft_log(1, 1, 0, &business);
+        owner
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: 1,
+                    term: 6,
+                    epoch: region.get_region_epoch(),
+                    entries: &[business],
+                    recovery_control: false,
+                },
+                &mut batch,
+            )
+            .unwrap();
+        let record = owner.record().unwrap();
+        assert_eq!(record.required_data_index(), 9);
+        assert_eq!(record.accepted_through(), 9);
+        mark_shutdown();
     }
 
     #[test]
