@@ -15,13 +15,16 @@ unchanged; IDs must never be reused for different contents. Server-side copy cle
 storage class. Readers discover copies by a deterministic file-ID prefix;
 the bounded process-local lookup cache is only an optimization, never durable authority.
 
-Before acknowledging incoming external-file logs or installing incoming
-snapshot/topology metadata, the online IO worker creates fresh copies and waits
-for success. It then persists the Raft batch and sends the normal persisted
-acknowledgements. Failure prevents acknowledgement and retains the old recovery
-boundary. Metadata-only checkpoints reuse the copies established when their
-source entries were received. Restart protects ShardMeta and retained log
-references before peer activity or witness log truncation resumes.
+The Raft worker first applies each batch to the in-memory RfEngine, making its
+log and metadata references visible to the store's v2 GC inventory. Before
+acknowledging incoming external-file logs or installing incoming
+snapshot/topology metadata, the online IO worker then creates fresh copies and
+waits for success. It persists the Raft batch only after those copies exist,
+and sends the normal persisted acknowledgements afterward. Failure prevents
+acknowledgement and retains the old recovery boundary. Metadata-only
+checkpoints reuse the copies established when their source entries were
+received. Restart protects ShardMeta and retained log references before peer
+activity or witness log truncation resumes.
 
 An outgoing snapshot durably pins its complete ShardMeta before publication.
 These roots survive source removal and process failure. Roots with the same
@@ -43,11 +46,14 @@ For each GC page, the collector:
    physical expiry remains delegated to the existing lifecycle rules.
 
 A publisher racing step 2 creates a key that was not a step-1 candidate. If its
-key was already listed, its reference was published before collection. Thus an
-old GC request, including one still executing after collector failure, can only
-modify an old physical key. Another collector or a resumed page obeys the same
-ordering. Unreachable stores, failed/inconsistent inventories and unsupported
-capabilities abort a page; they never mean an empty reference set.
+key was already listed, its reference was applied to the store's in-memory
+RfEngine before the copy and is visible to collection. A crash before Raft
+persistence drops the unacknowledged reference; a crash after persistence
+restores it from the WAL. Thus an old GC request, including one still executing
+after collector failure, can only modify an old physical key. Another collector
+or a resumed page obeys the same ordering. Unreachable stores,
+failed/inconsistent inventories and unsupported capabilities abort a page; they
+never mean an empty reference set.
 
 ## Enabling and compatibility
 
