@@ -1478,7 +1478,8 @@ pub(crate) struct IoWorker {
 }
 
 /// Driven by the joined IO worker, including when the removed peer no longer
-/// has a mailbox. Pending backend callbacks never hold up Store shutdown.
+/// has a mailbox. Pending asynchronous callbacks never hold up Store shutdown;
+/// individual backend sync writes retain their usual blocking IO semantics.
 struct WitnessReclaimer {
     seal: Option<DrainSeal>,
     refresh: Option<tokio::sync::oneshot::Receiver<()>>,

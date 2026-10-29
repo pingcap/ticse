@@ -402,7 +402,7 @@ pub(crate) fn project_witness_ready(
             }
             // A rejected committed command still advances the real control
             // cursor. Reuse the actual rejection path and retain its writes.
-            shadow
+            let _ = shadow
                 .as_ref()
                 .preprocess_committed_entry(&mut context, entry);
         }
