@@ -5103,7 +5103,7 @@ fn test_witness_owner_gc_funds_checkpoint_and_isolates_concurrent_peer_write() {
     // durable state. It still rejects anything that could move durable state.
     let committed = fsm.peer.raft_group.raft.raft_log.committed;
     let last_index = fsm.peer.raft_group.raft.raft_log.last_index();
-    assert_eq!(committed, last_index);
+    assert!(committed < last_index);
     let mut heartbeat = RaftMessage::default();
     heartbeat
         .mut_message()
@@ -5113,17 +5113,17 @@ fn test_witness_owner_gc_funds_checkpoint_and_isolates_concurrent_peer_write() {
     heartbeat.mut_message().set_commit(committed);
     assert!(fsm.peer.bind_witness_drain_owner(&ctx, &heartbeat));
     heartbeat.mut_message().set_commit(committed + 1);
+    assert!(!fsm.peer.bind_witness_drain_owner(&ctx, &heartbeat));
+
+    // Once recovery has committed the complete local suffix, a newer leader
+    // commit is capped at last_index and cannot change W's HardState.
+    fsm.peer.raft_group.raft.raft_log.committed = last_index;
+    heartbeat.mut_message().set_commit(last_index + 1);
     assert!(fsm.peer.bind_witness_drain_owner(&ctx, &heartbeat));
 
     let mut append = heartbeat.clone();
     append.mut_message().set_msg_type(MessageType::MsgAppend);
     assert!(!fsm.peer.bind_witness_drain_owner(&ctx, &append));
-
-    // An uncommitted local suffix changes the result: accepting this heartbeat
-    // would advance W's HardState while its physical owner is frozen.
-    fsm.peer.raft_group.raft.raft_log.committed = committed - 1;
-    heartbeat.mut_message().set_commit(committed);
-    assert!(!fsm.peer.bind_witness_drain_owner(&ctx, &heartbeat));
     mark_shutdown();
 }
 
