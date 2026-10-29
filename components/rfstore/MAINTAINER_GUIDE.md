@@ -1651,10 +1651,16 @@ must be rechecked against term, epoch, incarnation and tip; the future owner
 selector must separately capture the complete pending Store state overlay.
 Unknown, partial or oversized reads authorize no owner. This raw log evidence
 neither proves metadata durability nor reserves IO.
-Its Admission scene never publishes dependency edges, resolves encryption keys,
-or dispatches data/apply work. Snapshot projection includes queued and retained
-historical state keys as tombstones. These metadata plans are not IO tickets or
-complete Ready budgets; log/cursor/owner/root writes remain separate charges.
+Its Admission scene records dependency effects without publishing them,
+resolving encryption keys, or dispatching data/apply work. The separate complete
+Ready projection requires an empty pending Store batch and follows committed
+preprocessing, snapshot, append and final HardState order. Future owner funding
+must bind its exact write set and ordered effects to the actual Ready, then
+publish the prepaid batch; matching byte counts or a peer-ID wildcard is unsafe.
+These plans are not IO tickets and production owner admission remains disabled.
+Later apply-cursor and snapshot-root writes require separate finite charges.
+Snapshot replacement clears engine-visible and pending metadata keys; it keeps
+parent dependencies until the new checkpoint and DFS references are durable.
 W preserves opaque encryption properties through topology and restart without
 resolving their keys; Full continues to resolve them in online preprocessing.
 Admission also bounds the W-specific Append window and validates recovery
