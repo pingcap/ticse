@@ -1664,6 +1664,11 @@ that retransmittable trigger and every later Raft network message already in
 the same peer inbox; local ticks, apply results and callbacks remain queued.
 This prevents both a Store-wide fail-stop on ordinary capacity denial and a
 later Append from bypassing the rejected owner's IO decision.
+An asynchronous success arriving after timeout, or after the peer fence became
+stale, must cancel the exact owner ID only while it has never funded/published
+a write. Its complete reservation moves back to the Store idle slot rather
+than being released through a capacity gap. Any published/durable owner is not
+cancellable and fails closed through the ordinary durable lifecycle.
 Its Admission scene records dependency effects without publishing them,
 resolving encryption keys, or dispatching data/apply work. The separate complete
 Ready projection requires an empty pending Store batch and follows committed

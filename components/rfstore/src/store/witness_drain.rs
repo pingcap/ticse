@@ -491,6 +491,42 @@ impl StoreDrainOwner {
         }
     }
 
+    /// Cancel only a selection that never funded or published owner IO. This
+    /// is used when the peer fence changes while asynchronous reservation is
+    /// in flight. The complete bundle remains reserved as the Store's idle
+    /// next window, so another Region cannot race through a capacity gap.
+    pub fn cancel_unpublished(&self, id: Uuid) -> Result<bool> {
+        let mut owner = self.owner.lock().unwrap();
+        let Some(current) = owner.as_ref() else {
+            return Ok(false);
+        };
+        if current.record.id != id {
+            return Ok(false);
+        }
+        if current.phase != DrainPhase::Active
+            || current.operation.is_some()
+            || current.durable
+            || current.publishing
+            || current.last_ready != 0
+            || current.last_write != 0
+            || current.clearing.is_some()
+            || current.bundle.is_none()
+        {
+            return Err(tikv_util::box_err!(
+                "published witness owner cannot be cancelled"
+            ));
+        }
+        let mut idle = self.idle_bundle.lock().unwrap();
+        if idle.is_some() {
+            return Err(tikv_util::box_err!(
+                "unpublished witness owner has conflicting idle bundle"
+            ));
+        }
+        let mut selected = owner.take().unwrap();
+        *idle = Some(selected.bundle.take().unwrap());
+        Ok(true)
+    }
+
     /// Re-fund only unfinished persisted work. Sampling and writer locks run
     /// outside the owner mutex; the Restoring phase blocks new owner IO.
     pub fn restore_bundle(&self, id: Uuid, raft: &RfEngine) -> Result<()> {
@@ -1291,6 +1327,61 @@ mod tests {
                 .count(),
             7
         );
+        mark_shutdown();
+    }
+
+    #[test]
+    fn test_store_drain_cancels_only_unpublished_selection_and_reuses_bundle() {
+        let (_directory, engine) = engine();
+        let owner = StoreDrainOwner::load(&engine).unwrap();
+        let first = candidate(1, 6);
+        let first_id = first.id();
+        assert_eq!(
+            owner.try_select(first, &engine).unwrap(),
+            DrainSelection::Selected(first_id)
+        );
+        assert!(owner.cancel_unpublished(first_id).unwrap());
+        assert!(owner.record().is_none());
+        assert!(!owner.cancel_unpublished(first_id).unwrap());
+
+        let second = candidate(2, 7);
+        let second_id = second.id();
+        assert_eq!(
+            owner.try_select(second, &engine).unwrap(),
+            DrainSelection::Selected(second_id)
+        );
+        assert_eq!(owner.record().unwrap().id(), second_id);
+        mark_shutdown();
+    }
+
+    #[test]
+    fn test_store_drain_cannot_cancel_after_first_write_is_funded() {
+        let (_directory, engine) = engine();
+        let owner = StoreDrainOwner::load(&engine).unwrap();
+        let candidate = candidate(1, 6);
+        let id = candidate.id();
+        owner.try_select(candidate, &engine).unwrap();
+        let region = crate::store::initial_region(1, 1, 1);
+        let mut entry = Entry::default();
+        entry.set_index(6);
+        entry.set_term(6);
+        let mut batch = WriteBatch::new();
+        batch.append_raft_log(1, 1, 0, &entry);
+        let _token = owner
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: 1,
+                    term: 6,
+                    epoch: region.get_region_epoch(),
+                    entries: &[entry],
+                },
+                &mut batch,
+            )
+            .unwrap();
+
+        owner.cancel_unpublished(id).unwrap_err();
+        assert_eq!(owner.record().unwrap().id(), id);
         mark_shutdown();
     }
 

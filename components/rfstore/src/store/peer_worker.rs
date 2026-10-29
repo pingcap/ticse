@@ -85,15 +85,22 @@ pub(crate) struct WitnessPreStepFence {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[allow(dead_code)] // Constructed by the finite-plan selector when it is enabled.
 pub(crate) enum WitnessPreStepResult {
-    Admitted,
+    Admitted(uuid::Uuid),
     Denied,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WitnessPreStepOutcome {
-    Admitted(WitnessPreStepFence),
+    Admitted {
+        fence: WitnessPreStepFence,
+        owner: uuid::Uuid,
+    },
     Rejected {
         fence: WitnessPreStepFence,
+        reason: &'static str,
+    },
+    OrphanedOwner {
+        owner: uuid::Uuid,
         reason: &'static str,
     },
 }
@@ -127,6 +134,7 @@ enum WitnessPreStepState {
 pub(crate) struct WitnessPreStepFrontier {
     state: WitnessPreStepState,
     next_generation: u64,
+    last_admitted: Option<(u64, uuid::Uuid)>,
     completion_tx: Sender<WitnessPreStepCompletion>,
     completion_rx: Receiver<WitnessPreStepCompletion>,
 }
@@ -137,6 +145,7 @@ impl WitnessPreStepFrontier {
         Self {
             state: WitnessPreStepState::Open,
             next_generation: 1,
+            last_admitted: None,
             completion_tx,
             completion_rx,
         }
@@ -170,15 +179,15 @@ impl WitnessPreStepFrontier {
 
     /// Poll before either normal receiver. A denied or timed-out selection
     /// explicitly rejects its parked input; it is never mistaken for approval.
-    fn poll_completion(&mut self) -> Option<WitnessPreStepOutcome> {
-        let mut outcome = None;
+    fn poll_completion(&mut self) -> Vec<WitnessPreStepOutcome> {
+        let mut outcomes = Vec::new();
         if let WitnessPreStepState::Pending {
             fence, started_at, ..
         } = self.state
         {
             if started_at.elapsed() >= WITNESS_PRE_STEP_TIMEOUT {
                 self.state = WitnessPreStepState::Open;
-                outcome = Some(WitnessPreStepOutcome::Rejected {
+                outcomes.push(WitnessPreStepOutcome::Rejected {
                     fence,
                     reason: "witness pre-step admission timed out",
                 });
@@ -188,35 +197,46 @@ impl WitnessPreStepFrontier {
             // No Store or peer receiver is drained while selection is
             // pending. Wait on this independent channel to avoid a busy loop.
             if let Ok(completion) = self.completion_rx.recv_timeout(Duration::from_millis(10)) {
-                outcome = self.accept_completion(completion);
+                outcomes.extend(self.accept_completion(completion));
             }
         }
         while let Ok(completion) = self.completion_rx.try_recv() {
-            outcome = outcome.or_else(|| self.accept_completion(completion));
+            outcomes.extend(self.accept_completion(completion));
         }
-        outcome
+        outcomes
     }
 
     fn accept_completion(
         &mut self,
         completion: WitnessPreStepCompletion,
     ) -> Option<WitnessPreStepOutcome> {
-        let WitnessPreStepState::Pending {
+        if let WitnessPreStepState::Pending {
             generation, fence, ..
         } = self.state
-        else {
+        {
+            if completion.generation == generation && completion.fence == fence {
+                self.state = WitnessPreStepState::Open;
+                return Some(match completion.result {
+                    WitnessPreStepResult::Admitted(owner) => {
+                        self.last_admitted = Some((generation, owner));
+                        WitnessPreStepOutcome::Admitted { fence, owner }
+                    }
+                    WitnessPreStepResult::Denied => WitnessPreStepOutcome::Rejected {
+                        fence,
+                        reason: "witness pre-step admission denied",
+                    },
+                });
+            }
+        }
+        let WitnessPreStepResult::Admitted(owner) = completion.result else {
             return None;
         };
-        if completion.generation != generation || completion.fence != fence {
+        if self.last_admitted == Some((completion.generation, owner)) {
             return None;
         }
-        self.state = WitnessPreStepState::Open;
-        Some(match completion.result {
-            WitnessPreStepResult::Admitted => WitnessPreStepOutcome::Admitted(fence),
-            WitnessPreStepResult::Denied => WitnessPreStepOutcome::Rejected {
-                fence,
-                reason: "witness pre-step admission denied",
-            },
+        Some(WitnessPreStepOutcome::OrphanedOwner {
+            owner,
+            reason: "witness pre-step completion arrived after its frontier closed",
         })
     }
 }
@@ -543,9 +563,9 @@ impl RaftWorker {
             let loop_start = Instant::now_coarse();
 
             self.maybe_update_cfg();
-            if self.witness_pre_step.is_blocked() {
-                self.poll_witness_pre_step_completion();
-            }
+            // Open frontiers still drain late completions so a selection that
+            // finished after timeout cannot strand an unpublished owner.
+            self.poll_witness_pre_step_completion();
             self.handle_store_msg();
             // Using global histograms is OK since this loop is single-threaded.
             // Consider switching to local histograms if parallelized.
@@ -611,23 +631,69 @@ impl RaftWorker {
     }
 
     fn poll_witness_pre_step_completion(&mut self) {
-        let Some(outcome) = self.witness_pre_step.poll_completion() else {
-            return;
-        };
-        match outcome {
-            WitnessPreStepOutcome::Admitted(fence)
-                if self.witness_pre_step_fence_is_current(fence) =>
-            {
-                self.deferred_peer_trigger = None;
-            }
-            WitnessPreStepOutcome::Admitted(fence) => self.reject_witness_pre_step_input(
-                fence,
-                "witness pre-step peer identity changed before dispatch",
-            ),
-            WitnessPreStepOutcome::Rejected { fence, reason } => {
-                self.reject_witness_pre_step_input(fence, reason)
+        for outcome in self.witness_pre_step.poll_completion() {
+            match outcome {
+                WitnessPreStepOutcome::Admitted { fence, owner }
+                    if self.witness_pre_step_fence_is_current(fence)
+                        && self.witness_pre_step_owner_is_current(fence, owner) =>
+                {
+                    self.deferred_peer_trigger = None;
+                }
+                WitnessPreStepOutcome::Admitted { fence, owner } => {
+                    self.cancel_unpublished_witness_owner(owner, "stale admitted pre-step");
+                    self.reject_witness_pre_step_input(
+                        fence,
+                        "witness pre-step peer or owner identity changed before dispatch",
+                    );
+                }
+                WitnessPreStepOutcome::Rejected { fence, reason } => {
+                    self.reject_witness_pre_step_input(fence, reason)
+                }
+                WitnessPreStepOutcome::OrphanedOwner { owner, reason } => {
+                    self.cancel_unpublished_witness_owner(owner, reason)
+                }
             }
         }
+    }
+
+    fn witness_pre_step_owner_is_current(
+        &self,
+        fence: WitnessPreStepFence,
+        owner_id: uuid::Uuid,
+    ) -> bool {
+        if self.ctx.cfg.store_capability != StoreCapability::LogOnly {
+            // Unit fixtures exercise the frontier without enabling the
+            // LogOnly Store controller. Production selection is LogOnly-only.
+            return true;
+        }
+        self.ctx
+            .global
+            .witness_drain_owner
+            .as_ref()
+            .and_then(|owner| owner.record())
+            .is_some_and(|record| {
+                record.id() == owner_id
+                    && record.region_id() == fence.region_id
+                    && record.peer_id() == fence.peer_id
+            })
+    }
+
+    fn cancel_unpublished_witness_owner(&self, owner_id: uuid::Uuid, reason: &'static str) {
+        let Some(owner) = self.ctx.global.witness_drain_owner.as_ref() else {
+            assert_ne!(
+                self.ctx.cfg.store_capability,
+                StoreCapability::LogOnly,
+                "LogOnly pre-step completion has no Store drain owner"
+            );
+            return;
+        };
+        assert!(
+            owner
+                .cancel_unpublished(owner_id)
+                .unwrap_or_else(|error| panic!("cannot cancel {}: {}", reason, error)),
+            "cannot cancel {}: selected owner identity changed",
+            reason,
+        );
     }
 
     /// Reject only retransmittable Raft network input. Local ticks, apply
@@ -2870,7 +2936,7 @@ mod tests {
             .send(WitnessPreStepCompletion {
                 generation,
                 fence: test_pre_step_fence(1, 4),
-                result: WitnessPreStepResult::Admitted,
+                result: WitnessPreStepResult::Admitted(uuid::Uuid::new_v4()),
             })
             .unwrap();
         worker.poll_witness_pre_step_completion();
@@ -2884,7 +2950,7 @@ mod tests {
             .send(WitnessPreStepCompletion {
                 generation,
                 fence,
-                result: WitnessPreStepResult::Admitted,
+                result: WitnessPreStepResult::Admitted(uuid::Uuid::new_v4()),
             })
             .unwrap();
         worker.poll_witness_pre_step_completion();
@@ -2917,7 +2983,7 @@ mod tests {
             .send(WitnessPreStepCompletion {
                 generation,
                 fence,
-                result: WitnessPreStepResult::Admitted,
+                result: WitnessPreStepResult::Admitted(uuid::Uuid::new_v4()),
             })
             .unwrap();
         worker.poll_witness_pre_step_completion();
@@ -2954,7 +3020,7 @@ mod tests {
             .send(WitnessPreStepCompletion {
                 generation,
                 fence,
-                result: WitnessPreStepResult::Admitted,
+                result: WitnessPreStepResult::Admitted(uuid::Uuid::new_v4()),
             })
             .unwrap();
         worker.poll_witness_pre_step_completion();
@@ -2968,14 +3034,21 @@ mod tests {
         let mut frontier = WitnessPreStepFrontier::new();
         let (generation, completion_tx) = frontier.begin(fence).unwrap();
         assert!(frontier.begin(test_pre_step_fence(2, 2)).is_none());
+        let orphaned_owner = uuid::Uuid::new_v4();
         completion_tx
             .send(WitnessPreStepCompletion {
                 generation: generation + 1,
                 fence,
-                result: WitnessPreStepResult::Admitted,
+                result: WitnessPreStepResult::Admitted(orphaned_owner),
             })
             .unwrap();
-        assert_eq!(frontier.poll_completion(), None);
+        assert_eq!(
+            frontier.poll_completion(),
+            vec![WitnessPreStepOutcome::OrphanedOwner {
+                owner: orphaned_owner,
+                reason: "witness pre-step completion arrived after its frontier closed",
+            }]
+        );
         assert!(frontier.is_blocked());
         completion_tx
             .send(WitnessPreStepCompletion {
@@ -2986,27 +3059,41 @@ mod tests {
             .unwrap();
         assert_eq!(
             frontier.poll_completion(),
-            Some(WitnessPreStepOutcome::Rejected {
+            vec![WitnessPreStepOutcome::Rejected {
                 fence,
                 reason: "witness pre-step admission denied",
-            })
+            }]
         );
         assert!(!frontier.is_blocked());
         assert!(frontier.begin(fence).is_some());
 
         let mut timed_out = WitnessPreStepFrontier::new();
-        let (generation, _) = timed_out.begin(fence).unwrap();
+        let (generation, completion_tx) = timed_out.begin(fence).unwrap();
         timed_out.state = WitnessPreStepState::Pending {
             generation,
             fence,
             started_at: StdInstant::now() - WITNESS_PRE_STEP_TIMEOUT,
         };
+        let late_owner = uuid::Uuid::new_v4();
+        completion_tx
+            .send(WitnessPreStepCompletion {
+                generation,
+                fence,
+                result: WitnessPreStepResult::Admitted(late_owner),
+            })
+            .unwrap();
         assert_eq!(
             timed_out.poll_completion(),
-            Some(WitnessPreStepOutcome::Rejected {
-                fence,
-                reason: "witness pre-step admission timed out",
-            })
+            vec![
+                WitnessPreStepOutcome::Rejected {
+                    fence,
+                    reason: "witness pre-step admission timed out",
+                },
+                WitnessPreStepOutcome::OrphanedOwner {
+                    owner: late_owner,
+                    reason: "witness pre-step completion arrived after its frontier closed",
+                },
+            ]
         );
         assert!(!timed_out.is_blocked());
     }
@@ -3043,8 +3130,51 @@ mod tests {
     }
 
     #[test]
+    fn test_witness_pre_step_late_success_cancels_unpublished_owner_after_timeout() {
+        let (mut worker, peer, _tmp_dir) = new_test_worker();
+        let (_owner_directory, _owner_engine, owner, _) = new_test_drain_owner();
+        let owner_id = owner.record().unwrap().id();
+        worker.ctx.cfg.store_capability = StoreCapability::LogOnly;
+        worker.ctx.global.witness_drain_owner = Some(owner.clone());
+        let fence = test_pre_step_fence_for_peer(&peer);
+        let inbox = PeerInbox {
+            peer,
+            msgs: vec![
+                Box::new(PeerMsg::RaftMessage(test_pre_step_append(fence))),
+                Box::new(PeerMsg::Tick),
+            ],
+        };
+        let (generation, completion_tx) = worker
+            .park_peer_inbox_for_witness_pre_step(inbox, 0, fence)
+            .unwrap_or_else(|_| panic!("failed to park peer inbox"));
+        worker.witness_pre_step.state = WitnessPreStepState::Pending {
+            generation,
+            fence,
+            started_at: StdInstant::now() - WITNESS_PRE_STEP_TIMEOUT,
+        };
+        completion_tx
+            .send(WitnessPreStepCompletion {
+                generation,
+                fence,
+                result: WitnessPreStepResult::Admitted(owner_id),
+            })
+            .unwrap();
+
+        worker.poll_witness_pre_step_completion();
+        assert!(!worker.witness_pre_step.is_blocked());
+        assert!(owner.record().is_none());
+        let pending = worker.deferred_peer_inboxes.front().unwrap();
+        assert_eq!(pending.msgs.len(), 1);
+        assert!(matches!(pending.msgs[0].as_ref(), PeerMsg::Tick));
+    }
+
+    #[test]
     fn test_witness_pre_step_rejects_completion_after_peer_removal() {
         let (mut worker, peer, _tmp_dir) = new_test_worker();
+        let (_owner_directory, _owner_engine, owner, _) = new_test_drain_owner();
+        let owner_id = owner.record().unwrap().id();
+        worker.ctx.cfg.store_capability = StoreCapability::LogOnly;
+        worker.ctx.global.witness_drain_owner = Some(owner.clone());
         let fence = test_pre_step_fence_for_peer(&peer);
         let inbox = PeerInbox {
             peer,
@@ -3063,12 +3193,13 @@ mod tests {
             .send(WitnessPreStepCompletion {
                 generation,
                 fence,
-                result: WitnessPreStepResult::Admitted,
+                result: WitnessPreStepResult::Admitted(owner_id),
             })
             .unwrap();
         worker.poll_witness_pre_step_completion();
         assert!(!worker.witness_pre_step.is_blocked());
         assert!(worker.deferred_peer_trigger.is_none());
+        assert!(owner.record().is_none());
         let pending = worker.deferred_peer_inboxes.front().unwrap();
         assert_eq!(pending.msgs.len(), 2);
         assert!(
