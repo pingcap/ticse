@@ -8,11 +8,21 @@
 use kvengine::{CapturedFlushDebt, CapturedFlushView};
 use kvproto::raft_serverpb::WitnessDrainPlan;
 use protobuf::Message;
+use rfengine::{MAX_PREPAID_WAL_BATCH_SIZE, OwnerIoLimits};
 use uuid::Uuid;
 
 use crate::{Error, Result};
 
-pub(crate) const WITNESS_DRAIN_PLAN_FORMAT_VERSION: u32 = 1;
+pub(crate) const WITNESS_DRAIN_PLAN_FORMAT_VERSION: u32 = 2;
+
+// One command may consume one Raft Ready and one independent witness control
+// cursor batch. This bound covers fixed RFEngine framing, the Raft command
+// envelope, fixed state keys/values and protobuf length-prefix growth. Dynamic
+// ChangeSet and ShardMeta bytes are charged separately below.
+const FUTURE_READY_FIXED_BYTES: u64 = 4096;
+// Diff mode may retain a snapshot diff and an accumulated ChangeSets value;
+// rewrite mode retains one full ShardMeta. Two final-size images cover either.
+const METADATA_IMAGES_PER_FLUSH_READY: u64 = 2;
 
 /// Full Raft frontier at the instant business input is sealed. A drain plan is
 /// valid only after every accepted entry has committed and applied.
@@ -69,6 +79,79 @@ impl ValidatedWitnessDrainPlan {
             && self.writable_write_sequence == evidence.writable.write_sequence
             && self.flush == flush)
     }
+
+    /// Quote only the future SwitchMemTable and flush-command portion of one
+    /// drain episode after W has projected its current ShardMeta.
+    ///
+    /// Each future command is allowed its own Raft Ready and apply-cursor
+    /// batch. Every flush Ready can rewrite two final-size metadata images in
+    /// diff mode. This component deliberately excludes the triggering Ready,
+    /// the already retained suffix, Store owner marker, snapshot-root writes,
+    /// physical GC/truncation and terminal lifecycle work; the selector must
+    /// quote and append those before one atomic owner reservation.
+    pub(crate) fn future_flush_io_limits(
+        self,
+        current_shard_meta_bytes: u64,
+    ) -> Result<OwnerIoLimits> {
+        if current_shard_meta_bytes == 0 {
+            return Err(invalid_plan("empty Witness ShardMeta projection"));
+        }
+        let final_meta_bytes = self
+            .flush
+            .final_shard_meta_bytes_bound(current_shard_meta_bytes)?;
+        let command_entries = self
+            .flush
+            .change_sets
+            .checked_add(1)
+            .ok_or_else(|| invalid_plan("Witness future command count overflow"))?;
+        let ready_batches = command_entries
+            .checked_mul(2)
+            .ok_or_else(|| invalid_plan("Witness future Ready count overflow"))?;
+        let fixed_bytes = ready_batches
+            .checked_mul(FUTURE_READY_FIXED_BYTES)
+            .ok_or_else(|| invalid_plan("Witness fixed Ready bytes overflow"))?;
+        let metadata_bytes = final_meta_bytes
+            .checked_mul(METADATA_IMAGES_PER_FLUSH_READY)
+            .and_then(|bytes| bytes.checked_mul(self.flush.change_sets))
+            .ok_or_else(|| invalid_plan("Witness metadata rewrite bytes overflow"))?;
+        let uncompressed_bytes = fixed_bytes
+            .checked_add(self.flush.change_set_bytes)
+            .and_then(|bytes| bytes.checked_add(metadata_bytes))
+            .ok_or_else(|| invalid_plan("Witness future Ready bytes overflow"))?;
+
+        // Aggregate bytes do not prove this invariant. The separately bound
+        // largest ChangeSet closes the per-Ready WAL encoding check.
+        let maximum_flush_ready = FUTURE_READY_FIXED_BYTES
+            .checked_add(self.flush.max_change_set_bytes)
+            .and_then(|bytes| {
+                final_meta_bytes
+                    .checked_mul(METADATA_IMAGES_PER_FLUSH_READY)
+                    .and_then(|metadata| bytes.checked_add(metadata))
+            })
+            .ok_or_else(|| invalid_plan("Witness maximum flush Ready overflow"))?;
+        if maximum_flush_ready > MAX_PREPAID_WAL_BATCH_SIZE {
+            return Err(invalid_plan("Witness flush Ready exceeds RFEngine limit"));
+        }
+
+        // MANIFEST retains at most the two final metadata values, one fixed
+        // state envelope, and one conservative rlog descriptor per command.
+        let manifest_growth_bytes = final_meta_bytes
+            .checked_mul(METADATA_IMAGES_PER_FLUSH_READY)
+            .and_then(|bytes| bytes.checked_add(FUTURE_READY_FIXED_BYTES))
+            .and_then(|bytes| {
+                command_entries
+                    .checked_mul(96)
+                    .and_then(|rlog| bytes.checked_add(rlog))
+            })
+            .ok_or_else(|| invalid_plan("Witness future MANIFEST growth overflow"))?;
+        Ok(OwnerIoLimits {
+            uncompressed_bytes,
+            log_entries: command_entries,
+            peer_images: 1,
+            ready_batches,
+            manifest_growth_bytes,
+        })
+    }
 }
 
 /// Build one immutable wire plan after Full has stopped business proposals and
@@ -103,6 +186,7 @@ pub(crate) fn build_witness_drain_plan(
     plan.set_flush_change_sets(flush.change_sets);
     plan.set_flush_change_set_bytes(flush.change_set_bytes);
     plan.set_flush_l0_files(flush.l0_files);
+    plan.set_max_flush_change_set_bytes(flush.max_change_set_bytes);
     Ok(plan)
 }
 
@@ -134,6 +218,7 @@ pub(crate) fn validate_witness_drain_plan(
         change_sets: plan.get_flush_change_sets(),
         change_set_bytes: plan.get_flush_change_set_bytes(),
         l0_files: plan.get_flush_l0_files(),
+        max_change_set_bytes: plan.get_max_flush_change_set_bytes(),
     };
     validate_flush_debt(flush)?;
     Ok(ValidatedWitnessDrainPlan {
@@ -148,8 +233,18 @@ pub(crate) fn validate_witness_drain_plan(
 }
 
 fn validate_flush_debt(flush: CapturedFlushDebt) -> Result<()> {
-    if flush.change_sets == 0 || flush.change_set_bytes == 0 || flush.l0_files == 0 {
-        return Err(invalid_plan("empty Witness flush debt"));
+    let maximum_can_cover_sum = flush
+        .max_change_set_bytes
+        .checked_mul(flush.change_sets)
+        .is_none_or(|capacity| flush.change_set_bytes <= capacity);
+    if flush.change_sets == 0
+        || flush.change_set_bytes == 0
+        || flush.l0_files == 0
+        || flush.max_change_set_bytes == 0
+        || flush.max_change_set_bytes > flush.change_set_bytes
+        || !maximum_can_cover_sum
+    {
+        return Err(invalid_plan("invalid Witness flush debt"));
     }
     Ok(())
 }
@@ -216,6 +311,7 @@ mod tests {
         assert_eq!(validated.flush.change_sets, 2);
         assert_eq!(validated.flush.change_set_bytes, 300);
         assert_eq!(validated.flush.l0_files, 5);
+        assert_eq!(validated.flush.max_change_set_bytes, 200);
         assert!(
             validated
                 .matches_full_evidence(frontier(29), &evidence)
@@ -251,7 +347,37 @@ mod tests {
         plan.set_flush_change_sets(0);
         validate_witness_drain_plan(&plan).unwrap_err();
         plan.set_flush_change_sets(2);
+        plan.set_max_flush_change_set_bytes(0);
+        validate_witness_drain_plan(&plan).unwrap_err();
+        plan.set_max_flush_change_set_bytes(200);
         plan.set_plan_id(Vec::new());
         validate_witness_drain_plan(&plan).unwrap_err();
+    }
+
+    #[test]
+    fn test_future_flush_quote_prices_batches_metadata_and_single_ready_limit() {
+        let plan = build_witness_drain_plan(Uuid::new_v4(), frontier(29), &evidence()).unwrap();
+        let validated = validate_witness_drain_plan(&plan).unwrap();
+        let limits = validated.future_flush_io_limits(1024).unwrap();
+        let final_meta = 1024 + 300 + 5 * 11 + 2 * 64;
+        assert_eq!(limits.log_entries, 3); // switch plus two ChangeSets
+        assert_eq!(limits.ready_batches, 6); // one Ready and cursor per command
+        assert_eq!(limits.peer_images, 1); // Store owner marker is priced later
+        assert_eq!(
+            limits.uncompressed_bytes,
+            6 * FUTURE_READY_FIXED_BYTES + 300 + 2 * 2 * final_meta
+        );
+        assert_eq!(
+            limits.manifest_growth_bytes,
+            2 * final_meta + FUTURE_READY_FIXED_BYTES + 3 * 96
+        );
+        validated.future_flush_io_limits(0).unwrap_err();
+        validated.future_flush_io_limits(u64::MAX).unwrap_err();
+
+        let mut oversized = plan;
+        oversized.set_flush_change_set_bytes(MAX_PREPAID_WAL_BATCH_SIZE);
+        oversized.set_max_flush_change_set_bytes(MAX_PREPAID_WAL_BATCH_SIZE);
+        let oversized = validate_witness_drain_plan(&oversized).unwrap();
+        oversized.future_flush_io_limits(1024).unwrap_err();
     }
 }

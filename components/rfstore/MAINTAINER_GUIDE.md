@@ -1661,11 +1661,16 @@ neither proves metadata durability nor reserves IO.
 The versioned Full-to-W plan is constructed only after business admission is
 closed and Full reaches `applied == commit == last`. It binds one UUID to the
 Full flush-ledger incarnation/revision, writable generation/write sequence,
-and the aggregate future ChangeSet/L0 bounds. Retransmission preserves that
-UUID only while every identity and the sealed Raft frontier still match; any
-change requires a new plan. W rejects unknown plan fields and validates the
-identity, but never treats the aggregate as physical capacity: its exact local
-suffix/metadata projection and all-copy RFEngine quote remain mandatory.
+and the aggregate future ChangeSet/L0 bounds plus the largest single ChangeSet
+bound. The maximum is required independently to prove RFEngine's per-Ready
+encoding limit. Retransmission preserves that UUID only while every identity
+and the sealed Raft frontier still match; any change requires a new plan. W
+rejects unknown plan fields and validates the identity, but never treats the
+aggregate as physical capacity. It separately prices one Ready and apply-cursor
+batch per future SwitchMemTable/flush command and two final-size ShardMeta
+images per flush Ready, then must append its exact local suffix/metadata
+projection, Store marker, GC/snapshot-root and lifecycle work before reserving
+one all-copy RFEngine owner bundle.
 Pressure responses clear the request's plan payload and acknowledge admission
 only with both the matching plan UUID and the selected Store owner UUID. A
 partial, unsent, stale-session or same-ID/different-evidence acknowledgement is

@@ -1828,6 +1828,7 @@ impl CapturedFlushView {
             change_sets: 1,
             change_set_bytes: self.writable.debt.change_set_bytes,
             l0_files: self.writable.debt.l0_files,
+            max_change_set_bytes: self.writable.debt.change_set_bytes,
         };
         if let Some(initial) = &self.initial {
             debt.add(initial.debt.change_set_bytes, initial.debt.l0_files)?;
@@ -1851,9 +1852,38 @@ pub struct CapturedFlushDebt {
     pub change_set_bytes: u64,
     /// Sum of the maximum newly described L0 files.
     pub l0_files: u64,
+    /// Largest independently proven encoded ChangeSet bound. The aggregate
+    /// byte count cannot establish RFEngine's per-Ready encoding limit.
+    pub max_change_set_bytes: u64,
 }
 
 impl CapturedFlushDebt {
+    /// Conservative final encoded ShardMeta image after every captured flush.
+    ///
+    /// ChangeSet bytes cover all externally supplied metadata. Applying a
+    /// normal flush can additionally persist one `unconverted_l0s` varint per
+    /// new file, and merging commands can grow scalar/length prefixes. The
+    /// current image is retained in the bound because initial flush may merge
+    /// existing properties even when it replaces the rest of the metadata.
+    pub fn final_shard_meta_bytes_bound(self, current_image_bytes: u64) -> crate::Result<u64> {
+        const HIDDEN_L0_ID_BYTES: u64 = 11;
+        const MERGED_COMMAND_ENVELOPE_BYTES: u64 = 64;
+
+        current_image_bytes
+            .checked_add(self.change_set_bytes)
+            .and_then(|bytes| {
+                self.l0_files
+                    .checked_mul(HIDDEN_L0_ID_BYTES)
+                    .and_then(|extra| bytes.checked_add(extra))
+            })
+            .and_then(|bytes| {
+                self.change_sets
+                    .checked_mul(MERGED_COMMAND_ENVELOPE_BYTES)
+                    .and_then(|extra| bytes.checked_add(extra))
+            })
+            .ok_or_else(captured_flush_debt_overflow)
+    }
+
     fn add(&mut self, change_set_bytes: u64, l0_files: u64) -> crate::Result<()> {
         self.change_sets = self
             .change_sets
@@ -1867,6 +1897,7 @@ impl CapturedFlushDebt {
             .l0_files
             .checked_add(l0_files)
             .ok_or_else(captured_flush_debt_overflow)?;
+        self.max_change_set_bytes = self.max_change_set_bytes.max(change_set_bytes);
         Ok(())
     }
 }
@@ -2164,8 +2195,30 @@ mod tests {
                 change_sets: 3,
                 change_set_bytes: 60,
                 l0_files: 7,
+                max_change_set_bytes: 30,
             }
         );
+    }
+
+    #[test]
+    fn test_captured_flush_debt_bounds_final_shard_meta_image() {
+        let debt = CapturedFlushDebt {
+            change_sets: 3,
+            change_set_bytes: 60,
+            l0_files: 7,
+            max_change_set_bytes: 30,
+        };
+        assert_eq!(
+            debt.final_shard_meta_bytes_bound(100).unwrap(),
+            100 + 60 + 7 * 11 + 3 * 64
+        );
+        CapturedFlushDebt {
+            change_sets: u64::MAX,
+            ..debt
+        }
+        .final_shard_meta_bytes_bound(100)
+        .unwrap_err();
+        debt.final_shard_meta_bytes_bound(u64::MAX).unwrap_err();
     }
 
     #[test]

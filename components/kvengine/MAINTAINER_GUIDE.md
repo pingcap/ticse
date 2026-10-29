@@ -465,11 +465,15 @@ and already cached txn summaries, never storage IO. Accepted-but-not-applied
 input, future writes, and complete Witness owner IO remain outside the view, so
 captured evidence alone cannot authorize owner selection.
 `CapturedFlushView::aggregate_debt` sums the future ChangeSet count, encoded
-metadata bounds, and L0 descriptors without double-counting generations owned
-by initial flush. This aggregate is still only Full semantic evidence: a drain
-plan must separately seal accepted input and charge SwitchMemTable, Raft entry
-framing, full ShardMeta images, Ready batches, WAL/rlog copies, and MANIFEST
-growth before a Witness can reserve physical IO.
+metadata bounds, largest per-command bound, and L0 descriptors without
+double-counting generations owned by initial flush. The per-command maximum is
+independent evidence for the RFEngine Ready encoding limit; the sum cannot
+prove it. `final_shard_meta_bytes_bound` conservatively adds the current image,
+all supplied metadata, hidden unconverted-L0 IDs and merged-command framing.
+This aggregate is still only Full semantic evidence: a drain plan must
+separately seal accepted input and charge SwitchMemTable, Raft entry framing,
+full ShardMeta images, Ready batches, WAL/rlog copies, and MANIFEST growth
+before a Witness can reserve physical IO.
 
 ### 7.3 Flush Scheduling
 
