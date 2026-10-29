@@ -151,6 +151,7 @@ impl BatchIoStages {
         let count =
             u8::from(primary) + u8::from(secondary) + u8::from(asynchronous) + u8::from(compaction);
         let clear = funding.iter().find_map(|funding| funding.clear.clone());
+        let is_clear = clear.is_some();
         assert!(
             funding
                 .iter()
@@ -171,7 +172,7 @@ impl BatchIoStages {
                 clear,
             }),
         });
-        if clear.is_some() {
+        if is_clear {
             debug!(
                 "created isolated witness owner clear IO pipeline";
                 "wal_copies" => u8::from(primary)
