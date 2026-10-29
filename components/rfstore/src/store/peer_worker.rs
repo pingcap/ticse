@@ -59,11 +59,178 @@ const APPLY_FUTURE_RESCHEDURE_DURATION: Duration = Duration::from_millis(5);
 const COLD_READ_INDEX_TIMEOUT_MAX_PER_TICK: usize = 64;
 const COLD_DEADLINE_HEAP_REBUILD_SLACK: usize = 1024;
 const COLD_REGION_SEGMENTS: usize = 4096;
+const WITNESS_PRE_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 
 const STARTUP_PEER_STATE_UNMANAGED: u8 = 0;
 const STARTUP_PEER_STATE_INACTIVE: u8 = 1;
 const STARTUP_PEER_STATE_ACTIVE: u8 = 2;
 const STARTUP_PEER_STATE_CONNECTED: u8 = 3;
+
+/// The peer image used to reject an async admission result from an older
+/// incarnation. A Region ID alone can be reused after split, merge, or peer
+/// replacement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct WitnessPreStepFence {
+    pub(crate) region_id: u64,
+    pub(crate) peer_id: u64,
+    pub(crate) term: u64,
+    pub(crate) version: u64,
+    pub(crate) conf_ver: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WitnessPreStepResult {
+    Admitted,
+    #[allow(dead_code)] // The production selector is deliberately not wired yet.
+    Denied,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WitnessPreStepCompletion {
+    pub(crate) generation: u64,
+    pub(crate) fence: WitnessPreStepFence,
+    pub(crate) result: WitnessPreStepResult,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WitnessPreStepState {
+    Open,
+    Pending {
+        generation: u64,
+        fence: WitnessPreStepFence,
+        started_at: StdInstant,
+    },
+    Closed {
+        generation: u64,
+        fence: WitnessPreStepFence,
+        reason: &'static str,
+    },
+}
+
+/// A single Store main-worker frontier. Selection completion uses its own
+/// channel so parked Store and peer messages cannot block the completion that
+/// releases them. There is deliberately no production selection caller yet:
+/// the full finite IO plan and all mutating paths must be covered first. The
+/// selector must drain or quote the pending Store Raft write batch before
+/// `begin`; the worker continues publishing earlier writes while paused.
+/// Denial, timeout, and a stale peer currently fail-stop the worker, so a
+/// production caller also needs an explicit safe abort and retry policy.
+pub(crate) struct WitnessPreStepFrontier {
+    state: WitnessPreStepState,
+    next_generation: u64,
+    completion_tx: Sender<WitnessPreStepCompletion>,
+    completion_rx: Receiver<WitnessPreStepCompletion>,
+}
+
+impl WitnessPreStepFrontier {
+    fn new() -> Self {
+        let (completion_tx, completion_rx) = tikv_util::mpsc::bounded(1);
+        Self {
+            state: WitnessPreStepState::Open,
+            next_generation: 1,
+            completion_tx,
+            completion_rx,
+        }
+    }
+
+    /// Begin before any Store validation, peer creation, Raft step, tick, or
+    /// apply-result dispatch for the triggering message. The caller retains
+    /// that message until the versioned completion arrives.
+    pub(crate) fn begin(
+        &mut self,
+        fence: WitnessPreStepFence,
+    ) -> Option<(u64, Sender<WitnessPreStepCompletion>)> {
+        if self.state != WitnessPreStepState::Open {
+            return None;
+        }
+        let generation = self.next_generation;
+        self.next_generation = generation
+            .checked_add(1)
+            .expect("witness pre-step generation exhausted");
+        self.state = WitnessPreStepState::Pending {
+            generation,
+            fence,
+            started_at: StdInstant::now(),
+        };
+        Some((generation, self.completion_tx.clone()))
+    }
+
+    fn is_blocked(&self) -> bool {
+        self.state != WitnessPreStepState::Open
+    }
+
+    /// Poll before either normal receiver. A denied or timed-out selection is
+    /// terminal for this worker; it must never silently wait with a message
+    /// parked forever. Future pressure policy can explicitly retry by starting
+    /// a new fenced selection instead of treating denial as approval.
+    fn poll_completion(
+        &mut self,
+    ) -> std::result::Result<Option<WitnessPreStepFence>, &'static str> {
+        let mut admitted = None;
+        if let WitnessPreStepState::Pending {
+            generation,
+            fence,
+            started_at,
+        } = self.state
+        {
+            if started_at.elapsed() >= WITNESS_PRE_STEP_TIMEOUT {
+                self.state = WitnessPreStepState::Closed {
+                    generation,
+                    fence,
+                    reason: "witness pre-step admission timed out",
+                };
+            }
+        }
+        if matches!(self.state, WitnessPreStepState::Pending { .. }) {
+            // No Store or peer receiver is drained while selection is
+            // pending. Wait on this independent channel to avoid a busy loop.
+            if let Ok(completion) = self.completion_rx.recv_timeout(Duration::from_millis(10)) {
+                admitted = self.accept_completion(completion);
+            }
+        }
+        while let Ok(completion) = self.completion_rx.try_recv() {
+            admitted = self.accept_completion(completion).or(admitted);
+        }
+        match self.state {
+            WitnessPreStepState::Closed { reason, .. } => Err(reason),
+            _ => Ok(admitted),
+        }
+    }
+
+    fn accept_completion(
+        &mut self,
+        completion: WitnessPreStepCompletion,
+    ) -> Option<WitnessPreStepFence> {
+        let WitnessPreStepState::Pending {
+            generation, fence, ..
+        } = self.state
+        else {
+            return None;
+        };
+        if completion.generation != generation || completion.fence != fence {
+            return None;
+        }
+        self.state = match completion.result {
+            WitnessPreStepResult::Admitted => WitnessPreStepState::Open,
+            WitnessPreStepResult::Denied => WitnessPreStepState::Closed {
+                generation,
+                fence,
+                reason: "witness pre-step admission denied",
+            },
+        };
+        (completion.result == WitnessPreStepResult::Admitted).then_some(fence)
+    }
+
+    fn close_stale_fence(&mut self, fence: WitnessPreStepFence) -> &'static str {
+        const REASON: &str = "witness pre-step peer identity changed before dispatch";
+        self.state = WitnessPreStepState::Closed {
+            generation: self.next_generation - 1,
+            fence,
+            reason: REASON,
+        };
+        REASON
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct StartupPeerState {
@@ -257,6 +424,9 @@ pub(crate) struct RaftWorker {
     tick_seg_idx: usize,
     tick_millis: u64,
     store_fsm: StoreFsm,
+    witness_pre_step: WitnessPreStepFrontier,
+    deferred_store_msg: Option<StoreMsg>,
+    deferred_peer_inboxes: VecDeque<PeerInbox>,
     batch_msg_count: usize,
     max_batch_msg_limit: usize,
     aux_task_senders: Vec<Sender<Vec<PeerInbox>>>,
@@ -312,6 +482,9 @@ impl RaftWorker {
             tick_seg_idx: 0,
             tick_millis,
             store_fsm,
+            witness_pre_step: WitnessPreStepFrontier::new(),
+            deferred_store_msg: None,
+            deferred_peer_inboxes: VecDeque::new(),
             batch_msg_count: 0,
             max_batch_msg_limit,
             aux_task_senders: vec![],
@@ -365,6 +538,10 @@ impl RaftWorker {
             let loop_start = Instant::now_coarse();
 
             self.maybe_update_cfg();
+            if self.witness_pre_step.is_blocked() {
+                self.poll_witness_pre_step_completion()
+                    .expect("Witness pre-step selection failed");
+            }
             self.handle_store_msg();
             // Using global histograms is OK since this loop is single-threaded.
             // Consider switching to local histograms if parallelized.
@@ -390,9 +567,7 @@ impl RaftWorker {
                 .observe(duration_to_sec(send_start.saturating_elapsed()));
 
             let process_start = Instant::now_coarse();
-            inboxes_vec.into_iter().for_each(|mut inbox| {
-                inbox.process(&mut self.ctx, &self.apply_pool, &mut inbox_peer_stats);
-            });
+            self.process_received_inboxes(inboxes_vec, &mut inbox_peer_stats);
             self.apply_peer_tick_schedule_updates();
             let process_inbox_duration = process_start.saturating_elapsed();
             STORE_PROC_MSGS_DURATION_HISTOGRAM.observe(duration_to_sec(process_inbox_duration));
@@ -429,6 +604,75 @@ impl RaftWorker {
             self.active_aux_count.min(new_cfg.aux_worker_count)
         };
         self.ctx.cfg = new_cfg;
+    }
+
+    fn poll_witness_pre_step_completion(&mut self) -> std::result::Result<(), &'static str> {
+        if let Some(fence) = self.witness_pre_step.poll_completion()? {
+            if !self.witness_pre_step_fence_is_current(fence) {
+                return Err(self.witness_pre_step.close_stale_fence(fence));
+            }
+        }
+        Ok(())
+    }
+
+    fn witness_pre_step_fence_is_current(&self, fence: WitnessPreStepFence) -> bool {
+        if let Some(peer) = self.ctx.try_get_peer(fence.region_id) {
+            let peer_fsm = peer.peer_fsm.lock().unwrap();
+            let epoch = peer_fsm.peer.region().get_region_epoch();
+            return peer_fsm.peer.peer_id() == fence.peer_id
+                && peer_fsm.peer.term() == fence.term
+                && epoch.get_version() == fence.version
+                && epoch.get_conf_ver() == fence.conf_ver;
+        }
+        // A first-message peer has no local FSM yet. Its triggering message
+        // must remain parked and exactly match the selected identity.
+        let Some(StoreMsg::RaftMessage(message)) = self.deferred_store_msg.as_ref() else {
+            return false;
+        };
+        let epoch = message.get_region_epoch();
+        message.get_region_id() == fence.region_id
+            && message.get_to_peer().get_id() == fence.peer_id
+            && message.get_message().get_term() == fence.term
+            && epoch.get_version() == fence.version
+            && epoch.get_conf_ver() == fence.conf_ver
+    }
+
+    /// Keep the triggering Store message on this worker before starting an
+    /// async selection. In particular, new-peer creation has not yet reached
+    /// `check_msg` or `maybe_create_peer`.
+    #[allow(dead_code)] // The finite-plan selector is not enabled yet.
+    fn park_store_msg_for_witness_pre_step(
+        &mut self,
+        message: StoreMsg,
+        fence: WitnessPreStepFence,
+    ) -> std::result::Result<(u64, Sender<WitnessPreStepCompletion>), StoreMsg> {
+        if self.deferred_store_msg.is_some() {
+            return Err(message);
+        }
+        let Some(selection) = self.witness_pre_step.begin(fence) else {
+            return Err(message);
+        };
+        self.deferred_store_msg = Some(message);
+        Ok(selection)
+    }
+
+    /// Keep one already received peer batch before `handle_msgs` or Ready.
+    /// `receive_msgs` stops draining the peer channel until the independent
+    /// selection completion releases this bounded batch.
+    #[allow(dead_code)] // The finite-plan selector is not enabled yet.
+    fn park_peer_inbox_for_witness_pre_step(
+        &mut self,
+        inbox: PeerInbox,
+        fence: WitnessPreStepFence,
+    ) -> std::result::Result<(u64, Sender<WitnessPreStepCompletion>), PeerInbox> {
+        if !self.deferred_peer_inboxes.is_empty() {
+            return Err(inbox);
+        }
+        let Some(selection) = self.witness_pre_step.begin(fence) else {
+            return Err(inbox);
+        };
+        self.deferred_peer_inboxes.push_back(inbox);
+        Ok(selection)
     }
 
     fn apply_peer_tick_schedule_updates(&mut self) {
@@ -554,7 +798,20 @@ impl RaftWorker {
     }
 
     fn handle_store_msg(&mut self) {
-        while let Ok(msg) = self.store_fsm.receiver.try_recv() {
+        loop {
+            let msg = match self.deferred_store_msg.take() {
+                Some(msg) => msg,
+                None => match self.store_fsm.receiver.try_recv() {
+                    Ok(msg) => msg,
+                    Err(_) => break,
+                },
+            };
+            if self.witness_pre_step.is_blocked() {
+                // Park only the first Store message. Admission completion is
+                // delivered by a separate channel, not behind this receiver.
+                self.deferred_store_msg = Some(msg);
+                break;
+            }
             self.sync_aux_worker();
             let mut store_handler = StoreMsgHandler::new(&mut self.store_fsm, &mut self.ctx);
             if let Some(apply_region) = store_handler.handle_msg(msg) {
@@ -571,8 +828,9 @@ impl RaftWorker {
                 }
             }
         }
-        if self.store_fsm.last_tick.saturating_elapsed().as_millis() as u64
-            > self.store_fsm.tick_millis
+        if !self.witness_pre_step.is_blocked()
+            && self.store_fsm.last_tick.saturating_elapsed().as_millis() as u64
+                > self.store_fsm.tick_millis
         {
             let mut store_handler = StoreMsgHandler::new(&mut self.store_fsm, &mut self.ctx);
             store_handler.handle_msg(StoreMsg::Tick);
@@ -582,6 +840,9 @@ impl RaftWorker {
 
     /// return true means channel is disconnected, return outer loop.
     fn receive_msgs(&mut self, inboxes: &mut Inboxes) -> std::result::Result<(), RecvTimeoutError> {
+        if self.witness_pre_step.is_blocked() {
+            return Ok(());
+        }
         fail_point!(
             "raft_router_before_receive_msgs_store_3",
             self.ctx.store_id() == 3,
@@ -639,6 +900,39 @@ impl RaftWorker {
         STORE_RECV_MSGS_DURATION_HISTOGRAM
             .observe(duration_to_sec(receive_time.saturating_elapsed()));
         Ok(())
+    }
+
+    fn process_inboxes(
+        &mut self,
+        inboxes: &mut VecDeque<PeerInbox>,
+        statistics: &mut [InboxPeerStat],
+    ) {
+        while let Some(mut inbox) = inboxes.pop_front() {
+            if self.witness_pre_step.is_blocked() {
+                inboxes.push_front(inbox);
+                break;
+            }
+            inbox.process(&mut self.ctx, &self.apply_pool, statistics);
+        }
+    }
+
+    fn process_received_inboxes(
+        &mut self,
+        inboxes: Vec<PeerInbox>,
+        statistics: &mut [InboxPeerStat],
+    ) {
+        if self.witness_pre_step.is_blocked() || !self.deferred_peer_inboxes.is_empty() {
+            let mut pending = mem::take(&mut self.deferred_peer_inboxes);
+            pending.extend(inboxes);
+            self.process_inboxes(&mut pending, statistics);
+            self.deferred_peer_inboxes = pending;
+        } else {
+            // Preserve the existing allocation-free hot path until a finite
+            // owner plan enables selection in production.
+            inboxes.into_iter().for_each(|mut inbox| {
+                inbox.process(&mut self.ctx, &self.apply_pool, statistics);
+            });
+        }
     }
 
     fn append_peer_ticks_for_segment(&mut self, inboxes: &mut Inboxes, seg_idx: usize) -> usize {
@@ -1540,6 +1834,8 @@ fn rebuild_cold_deadline_heap_if_needed(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use kvproto::metapb::Region;
     use raft_proto::eraftpb::Entry;
     use rfengine::{IoAdmissionConfig, OwnerIoLimits, RfEngine, RfEngineConfig};
@@ -1899,6 +2195,257 @@ mod tests {
             apply_pool,
         );
         (worker, peer, tmp_dir)
+    }
+
+    fn test_pre_step_fence(region_id: u64, peer_id: u64) -> WitnessPreStepFence {
+        WitnessPreStepFence {
+            region_id,
+            peer_id,
+            term: 1,
+            version: 1,
+            conf_ver: 1,
+        }
+    }
+
+    fn test_pre_step_fence_for_peer(peer: &PeerStates) -> WitnessPreStepFence {
+        let peer_fsm = peer.peer_fsm.lock().unwrap();
+        let epoch = peer_fsm.peer.region().get_region_epoch();
+        WitnessPreStepFence {
+            region_id: peer_fsm.peer.region_id,
+            peer_id: peer_fsm.peer.peer_id(),
+            term: peer_fsm.peer.term(),
+            version: epoch.get_version(),
+            conf_ver: epoch.get_conf_ver(),
+        }
+    }
+
+    #[test]
+    fn test_witness_pre_step_open_keeps_normal_store_and_peer_dispatch() {
+        let (mut worker, peer, _tmp_dir) = new_test_worker();
+        let store_called = Arc::new(AtomicBool::new(false));
+        let store_called_for_callback = store_called.clone();
+        worker.router.send_store(StoreMsg::GetRegionById {
+            region_id: 1,
+            callback: Box::new(move |_| {
+                store_called_for_callback.store(true, Ordering::Release);
+            }),
+        });
+        worker.handle_store_msg();
+        assert!(store_called.load(Ordering::Acquire));
+        assert!(worker.deferred_store_msg.is_none());
+
+        // This minimal fixture does not register a data-serving peer. A
+        // stopped inbox exercises the original Open dispatch branch without
+        // entering unrelated Ready and apply side effects.
+        peer.peer_fsm.lock().unwrap().stop();
+        worker.process_received_inboxes(
+            vec![PeerInbox {
+                peer,
+                msgs: vec![Box::new(PeerMsg::Tick)],
+            }],
+            &mut [],
+        );
+        assert!(worker.deferred_peer_inboxes.is_empty());
+        assert!(!worker.witness_pre_step.is_blocked());
+    }
+
+    #[test]
+    fn test_witness_pre_step_parks_store_and_peer_dispatch_until_separate_completion() {
+        let (mut worker, peer, _tmp_dir) = new_test_worker();
+        let fence = test_pre_step_fence_for_peer(&peer);
+        let (generation, completion_tx) = worker
+            .park_store_msg_for_witness_pre_step(
+                StoreMsg::ApplyResult {
+                    region_id: 1,
+                    peer_id: 1,
+                },
+                fence,
+            )
+            .unwrap();
+        worker.router.send_store(StoreMsg::ApplyResult {
+            region_id: 1,
+            peer_id: 1,
+        });
+        worker.handle_store_msg();
+        assert!(matches!(
+            &worker.deferred_store_msg,
+            Some(StoreMsg::ApplyResult { .. })
+        ));
+
+        // An entire received inbox, including its tick and Raft message, is
+        // held before handle_msgs and Ready can mutate the peer.
+        let mut inboxes = VecDeque::from([PeerInbox {
+            peer: peer.clone(),
+            msgs: vec![
+                Box::new(PeerMsg::Tick),
+                Box::new(PeerMsg::RaftMessage(
+                    kvproto::raft_serverpb::RaftMessage::default(),
+                )),
+            ],
+        }]);
+        worker.process_inboxes(&mut inboxes, &mut []);
+        assert_eq!(inboxes.len(), 1);
+        assert_eq!(inboxes.front().unwrap().msgs.len(), 2);
+        assert_eq!(peer.peer_fsm.lock().unwrap().ticker.tick_flag, 0);
+
+        // A stale async result cannot release the Store frontier, even when
+        // it has the same Region ID.
+        completion_tx
+            .send(WitnessPreStepCompletion {
+                generation,
+                fence: test_pre_step_fence(1, 4),
+                result: WitnessPreStepResult::Admitted,
+            })
+            .unwrap();
+        worker.poll_witness_pre_step_completion().unwrap();
+        assert!(worker.witness_pre_step.is_blocked());
+        worker.handle_store_msg();
+        assert!(worker.deferred_store_msg.is_some());
+
+        // Completion has its own channel, so the parked Store message does
+        // not have to execute to unblock the pending selection.
+        completion_tx
+            .send(WitnessPreStepCompletion {
+                generation,
+                fence,
+                result: WitnessPreStepResult::Admitted,
+            })
+            .unwrap();
+        worker.poll_witness_pre_step_completion().unwrap();
+        worker.handle_store_msg();
+        assert!(worker.deferred_store_msg.is_none());
+        peer.peer_fsm.lock().unwrap().stop();
+        worker.process_inboxes(&mut inboxes, &mut []);
+        assert!(inboxes.is_empty());
+    }
+
+    #[test]
+    fn test_witness_pre_step_parks_received_peer_batch_before_tick() {
+        let (mut worker, peer, _tmp_dir) = new_test_worker();
+        let fence = test_pre_step_fence_for_peer(&peer);
+        let inbox = PeerInbox {
+            peer: peer.clone(),
+            msgs: vec![Box::new(PeerMsg::Tick), Box::new(PeerMsg::Tick)],
+        };
+        let (generation, completion_tx) = worker
+            .park_peer_inbox_for_witness_pre_step(inbox, fence)
+            .unwrap_or_else(|_| panic!("failed to park peer inbox"));
+        assert_eq!(worker.deferred_peer_inboxes.len(), 1);
+        assert_eq!(worker.deferred_peer_inboxes.front().unwrap().msgs.len(), 2);
+        assert_eq!(peer.peer_fsm.lock().unwrap().ticker.tick_flag, 0);
+
+        completion_tx
+            .send(WitnessPreStepCompletion {
+                generation,
+                fence,
+                result: WitnessPreStepResult::Admitted,
+            })
+            .unwrap();
+        worker.poll_witness_pre_step_completion().unwrap();
+        let mut pending = mem::take(&mut worker.deferred_peer_inboxes);
+        peer.peer_fsm.lock().unwrap().stop();
+        worker.process_inboxes(&mut pending, &mut []);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn test_witness_pre_step_parks_new_peer_before_store_validation() {
+        let (mut worker, _peer, _tmp_dir) = new_test_worker();
+        let mut message = kvproto::raft_serverpb::RaftMessage::default();
+        message.set_region_id(2);
+        message.mut_to_peer().set_id(4);
+        message.mut_to_peer().set_is_witness(true);
+        message.mut_region_epoch().set_version(7);
+        message.mut_region_epoch().set_conf_ver(3);
+        message.mut_message().set_term(9);
+        let fence = WitnessPreStepFence {
+            region_id: 2,
+            peer_id: 4,
+            term: 9,
+            version: 7,
+            conf_ver: 3,
+        };
+        let (generation, completion_tx) = worker
+            .park_store_msg_for_witness_pre_step(StoreMsg::RaftMessage(message), fence)
+            .unwrap();
+        worker.handle_store_msg();
+        assert!(worker.ctx.try_get_peer(2).is_none());
+        assert!(matches!(
+            &worker.deferred_store_msg,
+            Some(StoreMsg::RaftMessage(_))
+        ));
+
+        completion_tx
+            .send(WitnessPreStepCompletion {
+                generation,
+                fence,
+                result: WitnessPreStepResult::Admitted,
+            })
+            .unwrap();
+        worker.poll_witness_pre_step_completion().unwrap();
+        // The test stops at the pre-step frontier; normal creation will still
+        // validate Store ID, epoch and capability when this message dispatches.
+    }
+
+    #[test]
+    fn test_witness_pre_step_denial_and_timeout_close_worker() {
+        let fence = test_pre_step_fence(1, 1);
+        let mut frontier = WitnessPreStepFrontier::new();
+        let (generation, completion_tx) = frontier.begin(fence).unwrap();
+        assert!(frontier.begin(test_pre_step_fence(2, 2)).is_none());
+        completion_tx
+            .send(WitnessPreStepCompletion {
+                generation: generation + 1,
+                fence,
+                result: WitnessPreStepResult::Admitted,
+            })
+            .unwrap();
+        frontier.poll_completion().unwrap();
+        assert!(frontier.is_blocked());
+        completion_tx
+            .send(WitnessPreStepCompletion {
+                generation,
+                fence,
+                result: WitnessPreStepResult::Denied,
+            })
+            .unwrap();
+        assert_eq!(
+            frontier.poll_completion(),
+            Err("witness pre-step admission denied")
+        );
+        assert!(frontier.begin(fence).is_none());
+
+        let mut timed_out = WitnessPreStepFrontier::new();
+        let (generation, _) = timed_out.begin(fence).unwrap();
+        timed_out.state = WitnessPreStepState::Pending {
+            generation,
+            fence,
+            started_at: StdInstant::now() - WITNESS_PRE_STEP_TIMEOUT,
+        };
+        assert_eq!(
+            timed_out.poll_completion(),
+            Err("witness pre-step admission timed out")
+        );
+    }
+
+    #[test]
+    fn test_witness_pre_step_rejects_completion_after_peer_removal() {
+        let (mut worker, peer, _tmp_dir) = new_test_worker();
+        let fence = test_pre_step_fence_for_peer(&peer);
+        let (generation, completion_tx) = worker.witness_pre_step.begin(fence).unwrap();
+        worker.ctx.remove_peer(fence.region_id);
+        completion_tx
+            .send(WitnessPreStepCompletion {
+                generation,
+                fence,
+                result: WitnessPreStepResult::Admitted,
+            })
+            .unwrap();
+        assert_eq!(
+            worker.poll_witness_pre_step_completion(),
+            Err("witness pre-step peer identity changed before dispatch")
+        );
+        assert!(worker.witness_pre_step.is_blocked());
     }
 
     #[test]
