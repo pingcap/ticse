@@ -235,10 +235,14 @@ impl NormalFlushObligationLedger {
         if shard.shard_ver != shard_ver || shard.incarnation != incarnation {
             return None;
         }
+        let became_incomplete = initial_flush_incomplete && !shard.initial_flush_incomplete;
         shard.initial_flush_incomplete |= initial_flush_incomplete;
         if shard.generations.contains_key(&snap_version) {
             // An already registered generation is at least as conservative as
             // another Unknown marker. Do not disturb its claim or phase.
+            if became_incomplete {
+                self.advance_revision();
+            }
             return None;
         }
         shard.generations.insert(
@@ -1323,6 +1327,29 @@ mod tests {
         assert_eq!(
             ledger.evidence(7, 3, 12),
             NormalFlushObligationEvidence::Unknown(NormalFlushUnknownReason::LedgerMissing)
+        );
+    }
+
+    #[test]
+    fn test_duplicate_transition_invalidates_known_evidence_when_initial_flush_changes() {
+        let ledger = NormalFlushObligationLedger::new();
+        let snap_version = SnapVersion::from(10);
+        ledger.replace_shard(7, 3, 11, false, [(snap_version, Some(debt(100)))]);
+        let NormalFlushObligationEvidence::Known(known) = ledger.evidence(7, 3, 11) else {
+            panic!("registered immutable generation should be quoted");
+        };
+
+        assert!(
+            ledger
+                .begin_transition(7, 3, 11, snap_version, true)
+                .is_none()
+        );
+        assert!(ledger.revision() > known.revision);
+        assert_eq!(
+            ledger.evidence(7, 3, 11),
+            NormalFlushObligationEvidence::Unknown(
+                NormalFlushUnknownReason::InitialFlushIncomplete
+            )
         );
     }
 }
