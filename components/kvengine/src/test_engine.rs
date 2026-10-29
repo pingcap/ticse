@@ -680,6 +680,7 @@ pub fn new_test_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::table::{InnerKey, SnapVersion, memtable::CfTable};
 
     fn incomplete_initial_fixture() -> EngineTester {
         let tester = EngineTester::new(false, DEF_BLOCK_SIZE);
