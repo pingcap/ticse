@@ -700,15 +700,33 @@ impl RfEngineCore {
             owners.len(),
             funding.len()
         );
+        eprintln!(
+            "rfengine-test: peer bytes before stages={:?}",
+            peers
+                .iter()
+                .map(|peer| peer.encoded_len())
+                .collect::<Vec<_>>()
+        );
         let mut io = BatchIoStages::new(
             funding,
             owners,
             self.wal_secondary_dir.is_some(),
             self.is_async_wal_enabled(),
         );
+        eprintln!(
+            "rfengine-test: peer bytes after stages={:?}",
+            peers
+                .iter()
+                .map(|peer| peer.encoded_len())
+                .collect::<Vec<_>>()
+        );
         let wb = Arc::new(peers);
         eprintln!("rfengine-test: lock WAL writer");
         let mut writer = self.writer.lock().unwrap();
+        eprintln!(
+            "rfengine-test: peer bytes after writer lock={:?}",
+            wb.iter().map(|peer| peer.encoded_len()).collect::<Vec<_>>()
+        );
         let old_file_off = writer.get_file_off();
         let last_rotation = self.last_rotate_time.load(Ordering::SeqCst);
         let last_rotation_gap =

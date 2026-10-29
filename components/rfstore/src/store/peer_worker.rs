@@ -2482,7 +2482,11 @@ impl IoWorker {
                     panic!("protect DFS references before Raft persistence: {:?}", err)
                 });
             #[cfg(test)]
-            eprintln!("io-worker-test: persist batch");
+            eprintln!(
+                "io-worker-test: persist batch peers={} bytes={}",
+                wb.len(),
+                wb.estimated_size()
+            );
             fail_point!(
                 "rfstore_before_save_on_store_1",
                 self.engine.get_engine_id() == 1,
