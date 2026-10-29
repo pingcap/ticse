@@ -98,6 +98,11 @@ PVC/PV/StorageClass 和 data/Raft 不同 device；任一字段被静默丢弃都
 目标异构规格仍是 Full `8C/32GiB`、W `4C/16GiB`；当前资源池无法稳定满足该
 请求时，两者统一回退到 `4C/16GiB`，W 绝不能大于 Full。该 fallback 可验证功能、
 peer 密度和运行时开销，但不能证明计算规格降本。
+renderer 的 `--full-tikv-cpu 8 --full-tikv-memory 32Gi --witness-tikv-cpu 4
+--witness-tikv-memory 16Gi` 可显式请求目标规格；默认值仍为双 4C/16GiB。
+两臂的 Full 请求必须一致，高密校准与低密故障执行的 Full/W 请求也必须完全一致。
+这些是 Pod request/limit，实际 W 节点是否为较小硬件 SKU 仍以 discovery 的节点
+capacity、类型标签和计费证据为准。
 
 W Raft 请求先大于 Full，是为了预留集中 peer 的日志空间；20GiB 仍只是候选值。最终应按保留日志峰值、raw WAL/async backlog、metadata image、compaction 临时文件、unlink/dirsync 延迟和物理 owner reserve 重新定容量及 IOPS。独立 PVC 不自动证明独立物理设备，必须核对 mount device ID/FSID；相同设备的费用与物理压力不能重复计算。 Full/W 两臂都要求 data/Raft 的 mounted device ID 可读、非 overlay 且不同；同设备记 `separation_verified=false`，缺字段或 overlay 记 unknown。新形状在 discovery/首次观测即 gate，证据不完整不能继续独立盘成本结论。即使 device ID 不同，底层磁盘层级/物理 SKU 仍需 PV 与设备证据。
 

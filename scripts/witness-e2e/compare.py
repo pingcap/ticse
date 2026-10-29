@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 import re
 
-from witness_profile import quantity, shape
+from witness_profile import quantity, shape, validate_store_resources
 
 
 PAIRS = {"2:2:1": "2:2:2", "3:3:1": "3:3:3"}
@@ -81,6 +81,10 @@ def require_equal(left, right, fields, label):
 
 
 def validate_density_contract(identity):
+    try:
+        validate_store_resources(identity.get("store_resources"))
+    except ValueError as error:
+        raise RuntimeError("run identity has invalid Store resources") from error
     mode = identity.get("density_mode")
     limit = identity.get("full_region_limit")
     calibration = identity.get("full_region_calibration_sha256")
@@ -758,6 +762,8 @@ def compare_runs(witness_directory: Path, control_directory: Path, pricing_path:
     validate_density_contract(witness_identity)
     validate_density_contract(control_identity)
     require_equal(witness_identity, control_identity, MATCHED_IDENTITY_FIELDS, "frozen identity")
+    if witness_identity["store_resources"]["full"] != control_identity["store_resources"]["full"]:
+        raise RuntimeError("Full Store resources differ between comparison arms")
     witness_selection = validate_node_selection(witness_identity, True)
     control_selection = validate_node_selection(control_identity, False)
     if witness_selection["full"] != control_selection["full"]:
@@ -869,6 +875,8 @@ def compare_runs(witness_directory: Path, control_directory: Path, pricing_path:
                                       "control": control_identity["full_region_calibration_sha256"]},
                                   "node_selection": {"witness": witness_selection,
                                                      "control": control_selection},
+                                  "store_resources": {"witness": witness_identity["store_resources"],
+                                                      "control": control_identity["store_resources"]},
                                   "steady_intent": witness_steady_intent},
             "resource_requests": requests,
             "node_hardware": {"witness": witness_nodes, "control": control_nodes,

@@ -193,6 +193,13 @@ per-Full CPU/RSS limits, permitted W pressure events, and whether a failure
 bracket is required. Do not choose or edit these thresholds after observing a
 run.
 
+For the preferred heterogeneous request, add `--full-tikv-cpu 8
+--full-tikv-memory 32Gi --witness-tikv-cpu 4 --witness-tikv-memory 16Gi`.
+The default remains 4 CPU / 16 GiB for both roles when pool capacity requires
+the fallback. Render the all-Full control with the same Full CPU/memory flags.
+The exact request profile is frozen in the run identity and calibration source;
+low-density fault tests reject a calibration made with a different profile.
+
 The `--monitor-images` input is a JSON map with exactly four keys:
 `prometheus`, `grafana`, `initializer`, `reloader`. Pin each to a domestic
 domestic full-SHA tag or sha256 digest even though replicas are zero, so the

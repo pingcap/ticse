@@ -10,6 +10,8 @@ import math
 from pathlib import Path
 import re
 
+from witness_profile import validate_store_resources
+
 
 FIELDS = {
     "schema_version",
@@ -51,6 +53,7 @@ CALIBRATION_SOURCE_FIELDS = {
     "harness_sha256",
     "slo_policy_sha256",
     "node_selection",
+    "store_resources",
 }
 
 
@@ -104,6 +107,10 @@ def load_calibration(path: Path):
     source = evidence.get("source_identity")
     if not isinstance(source, dict) or set(source) != CALIBRATION_SOURCE_FIELDS:
         raise ValueError("Full Region calibration has no exact source identity")
+    try:
+        validate_store_resources(source["store_resources"])
+    except ValueError as error:
+        raise ValueError("Full Region calibration has invalid Store resources") from error
     if not re.fullmatch(r"[0-9a-f]{64}", str(evidence.get("policy_sha256") or "")):
         raise ValueError("Full Region calibration has no policy SHA-256")
     if source.get("slo_policy_sha256") != evidence["policy_sha256"]:

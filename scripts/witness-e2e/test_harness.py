@@ -80,6 +80,11 @@ def write_calibration(directory,args,shape_name,limit=10):
                            'images':images,'monitor_images':monitors,
                            'pool':'ksyun-benchbot','pool_id':240005,
                            'harness_sha256':render.harness_sha256(),
+                           'store_resources':render.validate_store_resources({
+                               'full':{'cpu':getattr(args,'full_tikv_cpu',render.FULL_TIKV_CPU),
+                                       'memory':getattr(args,'full_tikv_memory',render.FULL_TIKV_MEMORY)},
+                               'witness':{'cpu':getattr(args,'witness_tikv_cpu',render.WITNESS_TIKV_CPU),
+                                          'memory':getattr(args,'witness_tikv_memory',render.WITNESS_TIKV_MEMORY)}}),
                            'node_selection':{
                                'full':render.parse_node_selector(getattr(args,'full_node_selector',None)),
                                'witness':render.parse_node_selector(getattr(args,'witness_node_selector',None))},

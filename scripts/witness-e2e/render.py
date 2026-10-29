@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 
 from slo_policy import load_calibration, load_policy
-from witness_profile import SHAPES, resources, shape
+from witness_profile import SHAPES, resources, shape, validate_store_resources
 
 
 POOL = "ksyun-benchbot"
@@ -173,6 +173,12 @@ def render(args) -> tuple[dict, dict]:
         if not re.fullmatch(r"[0-9a-f]{40}", getattr(args, name)):
             raise ValueError(f"{name} must be a full source commit SHA")
     profile = shape(getattr(args, "shape", "legacy"))
+    store_resources = validate_store_resources({
+        "full": {"cpu": getattr(args, "full_tikv_cpu", FULL_TIKV_CPU),
+                 "memory": getattr(args, "full_tikv_memory", FULL_TIKV_MEMORY)},
+        "witness": {"cpu": getattr(args, "witness_tikv_cpu", WITNESS_TIKV_CPU),
+                    "memory": getattr(args, "witness_tikv_memory", WITNESS_TIKV_MEMORY)},
+    })
     full_node_selector = parse_node_selector(getattr(args, "full_node_selector", None))
     witness_node_selector = parse_node_selector(getattr(args, "witness_node_selector", None))
     if profile["group_size"] is None and (full_node_selector or witness_node_selector):
@@ -225,6 +231,7 @@ def render(args) -> tuple[dict, dict]:
                            "pd_sha": args.pd_sha, "images": images,
                            "monitor_images": monitor_images, "pool": POOL, "pool_id": POOL_ID,
                            "harness_sha256": harness_source_sha256,
+                           "store_resources": store_resources,
                            "node_selection": {"full": full_node_selector,
                                               "witness": witness_node_selector}}
         source = calibration["source_identity"]
@@ -283,7 +290,8 @@ def render(args) -> tuple[dict, dict]:
     def component(repo, tag, replicas, cpu, memory, **extra):
         return {"baseImage": repo, "version": tag, "replicas": replicas,
                 "maxReplicas": replicas, **limits(cpu, memory), **extra}
-    full_component = component(tikv_repo, tikv_tag, 3, FULL_TIKV_CPU, FULL_TIKV_MEMORY, config=full,
+    full_component = component(tikv_repo, tikv_tag, 3, store_resources["full"]["cpu"],
+                               store_resources["full"]["memory"], config=full,
                                storageClassName="fast-disks", storageVolumes=full_raft_volume)
     full_component["requests"]["storage"] = "20Gi"
     full_component["limits"]["storage"] = "20Gi"
@@ -291,9 +299,10 @@ def render(args) -> tuple[dict, dict]:
         "labelSelector": {"matchLabels": {"app.kubernetes.io/instance": "tc",
                                              "app.kubernetes.io/component": "tikv"}},
         "topologyKey": "kubernetes.io/hostname"}]}}
-    # This pool-capacity fallback gives W the same compute request as Full.
-    # Keep both roles explicit so W can never be rendered larger than Full.
-    log_component = component(tikv_repo, tikv_tag, 2, WITNESS_TIKV_CPU, WITNESS_TIKV_MEMORY, config=log,
+    # The default 4C/16GiB profile is the pool-capacity fallback. Explicit
+    # requests can give Full 8C/32GiB while W stays at 4C/16GiB.
+    log_component = component(tikv_repo, tikv_tag, 2, store_resources["witness"]["cpu"],
+                              store_resources["witness"]["memory"], config=log,
                               storageClassName="local-path", storageVolumes=witness_raft_volume)
     log_component["requests"]["storage"] = "5Gi"
     log_component["limits"]["storage"] = "5Gi"
@@ -407,6 +416,7 @@ def render(args) -> tuple[dict, dict]:
                 "resource_envelope": reservation, "cluster_names": reservation["clusters"], "run_id": args.run_id, "pool": POOL, "pool_id": POOL_ID,
                 "allocation_wait_seconds": 3600,
                 "harness_sha256": harness_source_sha256,
+                "store_resources": store_resources,
                 "node_selection": {"full": full_node_selector,
                                    "witness": witness_node_selector},
                 "priority": manifest.get("priority", 50),
@@ -435,6 +445,10 @@ def main():
                         help="repeatable Kubernetes node selector for every Full Store")
     parser.add_argument("--witness-node-selector", action="append", default=[], metavar="KEY=VALUE",
                         help="repeatable Kubernetes node selector for LogOnly Stores")
+    parser.add_argument("--full-tikv-cpu", default=FULL_TIKV_CPU)
+    parser.add_argument("--full-tikv-memory", default=FULL_TIKV_MEMORY)
+    parser.add_argument("--witness-tikv-cpu", default=WITNESS_TIKV_CPU)
+    parser.add_argument("--witness-tikv-memory", default=WITNESS_TIKV_MEMORY)
     parser.add_argument("--tikv-sha", required=True)
     parser.add_argument("--pd-sha", required=True)
     for component in ("tikv", "pd", "tidb", "worker", "client", "minio"):

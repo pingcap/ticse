@@ -32,6 +32,25 @@ def quantity(value, resource):
     return int(match[1]) * {None: 1, "Ki": 1024, "Mi": 1024**2, "Gi": 1024**3, "Ti": 1024**4}[match[2]]
 
 
+def validate_store_resources(profile):
+    """Require an exact positive Full/W request profile with W no larger than Full."""
+    if (not isinstance(profile, dict) or set(profile) != {"full", "witness"}
+            or any(not isinstance(profile[role], dict)
+                   or set(profile[role]) != {"cpu", "memory"}
+                   for role in ("full", "witness"))):
+        raise ValueError("Store resources must specify Full and W CPU/memory")
+    for role in ("full", "witness"):
+        for resource in ("cpu", "memory"):
+            if not isinstance(profile[role][resource], str):
+                raise ValueError("Store resource quantities must be strings")
+            if quantity(profile[role][resource], resource) <= 0:
+                raise ValueError("Store resource quantities must be positive")
+    for resource in ("cpu", "memory"):
+        if quantity(profile["witness"][resource], resource) > quantity(profile["full"][resource], resource):
+            raise ValueError("W resource request cannot exceed Full")
+    return profile
+
+
 def resources(manifest):
     """Estimate this profile with TPS per-container CPU rounding and overhead.
 
