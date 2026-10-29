@@ -39,7 +39,7 @@ use tikv_util::{
     yatp_pool::FuturePool,
 };
 
-use super::*;
+use super::{witness_drain::StoreDrainOwner, *};
 use crate::{
     RaftRouter, RaftRouterReceiver,
     store::metrics::{
@@ -1012,6 +1012,7 @@ fn batch_end(ctx: &mut RaftContext, batch_duration: Duration) {
 
 pub(crate) struct IoWorker {
     engine: rfengine::RfEngine,
+    witness_drain_owner: Option<Arc<StoreDrainOwner>>,
     dfs: Arc<dyn kvengine::dfs::Dfs>,
     receiver: Receiver<Option<IoWorkerTask>>,
     router: RaftRouter,
@@ -1026,9 +1027,25 @@ pub(crate) struct IoWorker {
     last_raft_append_success_at_millis: Arc<AtomicU64>,
 }
 
+// Settle the Store-owned durability fence before delivering the peer callback.
+// A removed or replaced peer may never receive PeerMsg::Persisted, but its
+// persisted owner debt must still be acknowledged by the Store.
+fn settle_witness_drain_ready(
+    owner: Option<&StoreDrainOwner>,
+    ready: &mut PersistReady,
+) -> std::result::Result<(), &'static str> {
+    if ready.drain_token.is_none() {
+        return Ok(());
+    }
+    let owner = owner.ok_or("witness drain Ready persisted without a Store owner")?;
+    owner.on_persisted(ready.drain_token.take().unwrap());
+    Ok(())
+}
+
 impl IoWorker {
     pub(crate) fn new(
         engine: rfengine::RfEngine,
+        witness_drain_owner: Option<Arc<StoreDrainOwner>>,
         dfs: Arc<dyn kvengine::dfs::Dfs>,
         router: RaftRouter,
         trans: Box<dyn Transport>,
@@ -1047,6 +1064,7 @@ impl IoWorker {
         (
             Self {
                 engine,
+                witness_drain_owner,
                 dfs,
                 receiver,
                 router,
@@ -1132,6 +1150,14 @@ impl IoWorker {
         let now = StdInstant::now();
         let mut snapshots = Vec::new();
         for task in &mut tasks {
+            if task.readies.iter().any(|ready| ready.drain_token.is_some()) {
+                assert!(
+                    task.raft_wb
+                        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+                        .is_some(),
+                    "witness drain Ready is missing persisted Store owner state"
+                );
+            }
             if !task.raft_wb.is_empty() {
                 let wb = mem::take(&mut task.raft_wb);
                 self.wb.merge_write_batch(wb);
@@ -1196,6 +1222,8 @@ impl IoWorker {
             observe_write_end(&mut task.raft_wb_entry_trackers, &self.metrics, now);
 
             for mut ready in task.readies {
+                settle_witness_drain_ready(self.witness_drain_owner.as_deref(), &mut ready)
+                    .expect("witness drain persistence callback");
                 let raft_messages = mem::take(&mut ready.raft_messages);
                 for msg in raft_messages {
                     debug!(
@@ -1361,9 +1389,203 @@ fn rebuild_cold_deadline_heap_if_needed(
 
 #[cfg(test)]
 mod tests {
+    use kvproto::metapb::Region;
+    use raft_proto::eraftpb::Entry;
+    use rfengine::{IoAdmissionConfig, OwnerIoLimits, RfEngine, RfEngineConfig};
     use tempfile::TempDir;
 
     use super::*;
+    use crate::store::witness_drain::{
+        DrainLimits, DrainOwnerRecord, DrainReady, DrainReclaimProgress, DrainSelection, DrainStart,
+    };
+
+    fn new_test_drain_owner() -> (TempDir, RfEngine, Arc<StoreDrainOwner>, Region) {
+        tikv_util::thread_group::set_properties(Some(
+            tikv_util::thread_group::GroupProperties::default(),
+        ));
+        let directory = tempfile::tempdir().unwrap();
+        let engine = RfEngine::open_with_io_budget(
+            directory.path(),
+            &RfEngineConfig::default(),
+            None,
+            None,
+            IoAdmissionConfig {
+                minimum_free: 0,
+                admission_headroom: 0,
+            },
+        )
+        .unwrap();
+        let mut region = initial_region(1, 1, 1);
+        region.mut_peers()[0].set_is_witness(true);
+        let candidate = DrainOwnerRecord::candidate(
+            &region,
+            1,
+            6,
+            DrainStart {
+                data_persisted_index: 0,
+                truncated_index: 0,
+                last_index: 0,
+            },
+            DrainLimits {
+                business_bytes: 1024,
+                io: OwnerIoLimits {
+                    uncompressed_bytes: 1 << 20,
+                    log_entries: 64,
+                    peer_images: 2,
+                    ready_batches: 16,
+                    manifest_growth_bytes: 1 << 20,
+                },
+            },
+        )
+        .unwrap();
+        let id = candidate.id();
+        let owner = Arc::new(StoreDrainOwner::load(&engine).unwrap());
+        assert_eq!(
+            owner.try_select(candidate, &engine).unwrap(),
+            DrainSelection::Selected(id)
+        );
+        // Keep the directory binding before the engine: the engine's async
+        // compaction worker must finish before its files are removed.
+        (directory, engine, owner, region)
+    }
+
+    fn prepare_test_drain_ready(
+        owner: &StoreDrainOwner,
+        region: &Region,
+        number: u64,
+        term: u64,
+        entries: &[Entry],
+    ) -> (WriteBatch, PersistReady) {
+        let mut batch = WriteBatch::new();
+        for entry in entries {
+            batch.append_raft_log(1, 1, 0, entry);
+        }
+        let token = owner
+            .prepare_ready(
+                owner.record().unwrap().id(),
+                DrainReady {
+                    number,
+                    term,
+                    epoch: region.get_region_epoch(),
+                    entries,
+                },
+                &mut batch,
+            )
+            .unwrap();
+        (
+            batch,
+            PersistReady {
+                region_id: 1,
+                peer_id: 1,
+                ready_number: number,
+                _commit_idx: 0,
+                raft_messages: Vec::new(),
+                drain_token: Some(token),
+            },
+        )
+    }
+
+    fn test_drain_progress() -> DrainReclaimProgress {
+        DrainReclaimProgress {
+            data_persisted_index: 1,
+            control_applied_index: 1,
+            truncated_index: 1,
+            has_parent: false,
+            has_dependents: false,
+        }
+    }
+
+    #[test]
+    fn test_persisted_drain_ready_settles_when_peer_is_gone() {
+        let (_directory, engine, owner, region) = new_test_drain_owner();
+        let id = owner.record().unwrap().id();
+        let mut entry = Entry::default();
+        entry.set_index(1);
+        entry.set_term(6);
+        entry.set_data(vec![1; 16].into());
+        let (batch, ready) = prepare_test_drain_ready(&owner, &region, 1, 6, &[entry]);
+        assert!(!owner.logical_reclaim_ready(id, test_drain_progress()));
+
+        // The peer receiver may already be gone by the time the IO worker
+        // finishes persistence. Store debt still advances before routing.
+        let (peer_sender, peer_receiver) = crate::raft_router_peer_channel(0);
+        drop(peer_receiver);
+        let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
+        let router = RaftRouter::new(peer_sender, store_sender);
+        let (mut worker, _sender) = IoWorker::new(
+            engine.clone(),
+            Some(owner.clone()),
+            Arc::new(kvengine::dfs::InMemFs::new()),
+            router,
+            Box::new(crate::store::tests::MockTransport::new()),
+            1 << 20,
+            Duration::ZERO,
+            0,
+            false,
+            Arc::new(AtomicU64::new(0)),
+        );
+        engine.apply(&batch);
+        assert!(!owner.logical_reclaim_ready(id, test_drain_progress()));
+        worker.handle_tasks(vec![IoTask {
+            dfs_file_adoptions: Vec::new(),
+            readies: vec![ready],
+            raft_wb: batch,
+            remove_dependents: Vec::new(),
+            raft_wb_entry_trackers: Vec::new(),
+            send_time: Instant::now(),
+        }]);
+        assert!(owner.logical_reclaim_ready(id, test_drain_progress()));
+        tikv_util::thread_group::mark_shutdown();
+    }
+
+    #[test]
+    fn test_stale_drain_ready_cannot_acknowledge_restored_owner() {
+        let (_directory, engine, owner, region) = new_test_drain_owner();
+        let id = owner.record().unwrap().id();
+        let mut entry = Entry::default();
+        entry.set_index(1);
+        entry.set_term(6);
+        let (batch, mut stale_ready) = prepare_test_drain_ready(&owner, &region, 1, 6, &[entry]);
+        engine.write(batch).unwrap();
+        drop(owner);
+
+        let restored = StoreDrainOwner::load(&engine).unwrap();
+        restored.restore_bundle(id, &engine).unwrap();
+        let (batch, mut current_ready) = prepare_test_drain_ready(&restored, &region, 1, 7, &[]);
+        engine.write(batch).unwrap();
+        settle_witness_drain_ready(Some(&restored), &mut stale_ready).unwrap();
+        assert!(!restored.logical_reclaim_ready(id, test_drain_progress()));
+        settle_witness_drain_ready(Some(&restored), &mut current_ready).unwrap();
+        assert!(restored.logical_reclaim_ready(id, test_drain_progress()));
+        tikv_util::thread_group::mark_shutdown();
+    }
+
+    #[test]
+    fn test_drain_ready_without_store_owner_fails_closed() {
+        let mut ordinary_ready = PersistReady {
+            region_id: 1,
+            peer_id: 1,
+            ready_number: 1,
+            _commit_idx: 0,
+            raft_messages: Vec::new(),
+            drain_token: None,
+        };
+        assert_eq!(
+            settle_witness_drain_ready(None, &mut ordinary_ready),
+            Ok(())
+        );
+
+        let (_directory, engine, owner, region) = new_test_drain_owner();
+        let (batch, mut ready) = prepare_test_drain_ready(&owner, &region, 1, 6, &[]);
+        engine.write(batch).unwrap();
+        assert_eq!(
+            settle_witness_drain_ready(None, &mut ready),
+            Err("witness drain Ready persisted without a Store owner")
+        );
+        assert!(ready.drain_token.is_some());
+        assert!(!owner.logical_reclaim_ready(owner.record().unwrap().id(), test_drain_progress()));
+        tikv_util::thread_group::mark_shutdown();
+    }
 
     fn new_test_worker() -> (RaftWorker, PeerStates, TempDir) {
         use crate::store::tests::{new_test_engines, new_test_peer_fsm, new_test_raft_ctx};

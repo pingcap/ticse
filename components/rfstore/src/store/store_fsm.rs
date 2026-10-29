@@ -471,6 +471,7 @@ impl RaftBatchSystem {
 
         let (mut io_worker, io_sender) = IoWorker::new(
             ctx.engines.raft.clone(),
+            ctx.witness_drain_owner.clone(),
             ctx.engines.kv.get_dfs(),
             self.router.clone(),
             ctx.trans.clone(),

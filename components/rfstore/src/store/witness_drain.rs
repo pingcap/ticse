@@ -997,6 +997,12 @@ mod tests {
         };
         recovered.on_persisted(old_ack);
         assert!(!recovered.logical_reclaim_ready(id, progress()));
+        recovered.on_persisted(DrainReadyToken {
+            generation: recovered.generation,
+            owner: Uuid::nil(),
+            number: 1,
+        });
+        assert!(!recovered.logical_reclaim_ready(id, progress()));
         recovered.on_persisted(current_ack);
         assert!(recovered.logical_reclaim_ready(id, progress()));
         assert_eq!(recovered.record().unwrap().id(), id);

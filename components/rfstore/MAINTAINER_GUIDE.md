@@ -599,6 +599,10 @@ In raft thread persistence.
 IO worker flow.
 - `IoWorker` receives `IoTask` and merges write batches.
 - It persists a combined batch via `rfengine::RfEngine::persist`.
+- After successful persistence, it settles an optional Store drain Ready token
+  before routing the peer callback. Store ownership cannot depend on a peer
+  surviving until `PeerMsg::Persisted` is delivered. A token without a Store
+  owner fails closed; stale incarnation or owner identities are ignored.
 - It sends raft messages after persistence to avoid sending unpersisted logs.
 - It returns `PeerMsg::Persisted` to the raft worker for each ready.
 - It sleeps to enforce `io_worker_min_write_duration` to reduce write amplification.
