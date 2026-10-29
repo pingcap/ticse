@@ -439,21 +439,19 @@ pub fn register_coprocessor_tracked_memory_metrics() {
             use tidb_query_datatype::codec::batch::{
                 COPR_OUTPUT_MEMORY, COPR_SCAN_BATCH_MEMORY, COPR_SIMPLE_AGGR_STATE_MEMORY,
             };
-            let mut total_bytes = 0u64;
             for (category, tracker) in [
                 ("scan_batch", &*COPR_SCAN_BATCH_MEMORY),
                 ("simple_aggr_state", &*COPR_SIMPLE_AGGR_STATE_MEMORY),
                 ("output", &*COPR_OUTPUT_MEMORY),
             ] {
                 let current_bytes = tracker.current_bytes();
-                total_bytes = total_bytes.saturating_add(current_bytes);
                 self.gauges
                     .with_label_values(&[category])
                     .set(current_bytes as i64);
             }
             self.gauges
                 .with_label_values(&["total"])
-                .set(total_bytes as i64);
+                .set(coprocessor_tracked_memory_bytes() as i64);
             self.unsupported.set(
                 tidb_query_datatype::codec::batch::COPR_MEMORY_UNSUPPORTED_COLUMNS
                     .load(std::sync::atomic::Ordering::Relaxed) as i64,
@@ -483,4 +481,17 @@ pub fn register_coprocessor_tracked_memory_metrics() {
     })) {
         warn!("register coprocessor tracked memory metrics failed"; "error" => ?e);
     }
+}
+
+/// Returns the current bytes held by all coprocessor memory trackers exposed
+/// by `tikv_coprocessor_tracked_memory_bytes`.
+pub fn coprocessor_tracked_memory_bytes() -> u64 {
+    use tidb_query_datatype::codec::batch::{
+        COPR_OUTPUT_MEMORY, COPR_SCAN_BATCH_MEMORY, COPR_SIMPLE_AGGR_STATE_MEMORY,
+    };
+
+    COPR_SCAN_BATCH_MEMORY
+        .current_bytes()
+        .saturating_add(COPR_SIMPLE_AGGR_STATE_MEMORY.current_bytes())
+        .saturating_add(COPR_OUTPUT_MEMORY.current_bytes())
 }

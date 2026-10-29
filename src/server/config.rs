@@ -259,6 +259,10 @@ pub struct Config {
     /// response owners. This does not alter query behavior or memory limits.
     #[online_config(skip)]
     pub coprocessor_memory_tracking_enabled: bool,
+    /// Rejects coprocessor requests when tracked memory exceeds 95% of the
+    /// endpoint memory quota.
+    #[online_config(skip)]
+    pub coprocessor_memory_reject_enabled: bool,
     /// Test knob that delays completed coprocessor responses for one keyspace.
     /// Leave unset to disable it. The delay keeps requests and their responses
     /// in flight and can exhaust read-pool capacity when enabled under load.
@@ -397,6 +401,7 @@ impl Default for Config {
             snap_max_write_bytes_per_sec: ReadableSize(DEFAULT_SNAP_MAX_BYTES_PER_SEC),
             end_point_memory_quota: *DEFAULT_ENDPOINT_MEMORY_QUOTA,
             coprocessor_memory_tracking_enabled: true,
+            coprocessor_memory_reject_enabled: false,
             coprocessor_response_hold_keyspace_id: None,
             coprocessor_response_hold_ms: 0,
             snap_max_total_size: ReadableSize(0),
@@ -522,6 +527,12 @@ impl Config {
         {
             return Err(box_err!(
                 "server.coprocessor-response-hold-keyspace-id must be set when response hold is enabled"
+            ));
+        }
+
+        if self.coprocessor_memory_reject_enabled && !self.coprocessor_memory_tracking_enabled {
+            return Err(box_err!(
+                "server.coprocessor-memory-reject-enabled requires coprocessor-memory-tracking-enabled"
             ));
         }
 
@@ -703,6 +714,7 @@ mod tests {
         let mut cfg = Config::default();
         assert_eq!(cfg.coprocessor_response_hold_keyspace_id, None);
         assert_eq!(cfg.coprocessor_response_hold_ms, 0);
+        assert!(!cfg.coprocessor_memory_reject_enabled);
         assert!(cfg.advertise_addr.is_empty());
         assert!(cfg.advertise_status_addr.is_empty());
         cfg.validate().unwrap();
@@ -732,6 +744,11 @@ mod tests {
         valid_cfg.coprocessor_response_hold_keyspace_id = Some(0);
         valid_cfg.coprocessor_response_hold_ms = 100;
         valid_cfg.validate().unwrap();
+
+        let mut invalid_cfg = cfg.clone();
+        invalid_cfg.coprocessor_memory_tracking_enabled = false;
+        invalid_cfg.coprocessor_memory_reject_enabled = true;
+        assert!(invalid_cfg.validate().is_err());
 
         let mut invalid_cfg = cfg.clone();
         invalid_cfg.grpc_memory_pool_quota = ReadableSize::mb(0);

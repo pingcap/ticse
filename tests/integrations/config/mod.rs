@@ -111,6 +111,7 @@ fn test_serde_custom_tikv_config() {
         end_point_max_concurrency: 10,
         end_point_memory_quota: ReadableSize::mb(800),
         coprocessor_memory_tracking_enabled: true,
+        coprocessor_memory_reject_enabled: false,
         coprocessor_response_hold_keyspace_id: None,
         coprocessor_response_hold_ms: 0,
         snap_max_write_bytes_per_sec: ReadableSize::mb(10),

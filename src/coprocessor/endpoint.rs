@@ -124,6 +124,18 @@ use crate::{
 /// Requests that need less than this amount of execution time are considered
 /// light and can finish without acquiring a concurrency permit.
 const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
+const COPROCESSOR_MEMORY_REJECT_THRESHOLD_PERCENT: u128 = 95;
+
+fn coprocessor_memory_threshold_exceeded(
+    enabled: bool,
+    tracked_bytes: u64,
+    quota_capacity: usize,
+) -> bool {
+    enabled
+        && quota_capacity > 0
+        && (tracked_bytes as u128) * 100
+            > (quota_capacity as u128) * COPROCESSOR_MEMORY_REJECT_THRESHOLD_PERCENT
+}
 
 // Minimum interval between warning logs about additional CPU token checks.
 const ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS: u64 = 5;
@@ -568,6 +580,7 @@ pub struct Endpoint<E: Engine> {
 
     /// The memory quota for coprocessor requests.
     memory_quota: Arc<MemoryQuota>,
+    coprocessor_memory_reject_enabled: bool,
 
     cop_response_hold_keyspace_id: Option<u32>,
     cop_response_hold_duration: Duration,
@@ -870,6 +883,7 @@ impl<E: Engine> Endpoint<E> {
             read_pool,
             semaphore,
             memory_quota,
+            coprocessor_memory_reject_enabled: cfg.coprocessor_memory_reject_enabled,
             cop_response_hold_keyspace_id: cfg.coprocessor_response_hold_keyspace_id,
             cop_response_hold_duration: Duration::from_millis(cfg.coprocessor_response_hold_ms),
             concurrency_manager,
@@ -1986,11 +2000,15 @@ impl<E: Engine> Endpoint<E> {
             _ => ReadPoolTaskOptions::default(),
         };
         let read_pool = self.read_pool.clone();
+        let coprocessor_memory_reject_enabled = self.coprocessor_memory_reject_enabled;
+        let coprocessor_memory_quota_capacity = self.memory_quota.capacity();
         TrackedFuture::new(async move {
             Self::read_pool_spawn_with_memory_quota_check(
                 &read_pool,
                 allocated_bytes,
                 remote_dispatch_precharge_bytes,
+                coprocessor_memory_reject_enabled,
+                coprocessor_memory_quota_capacity,
                 future,
                 request_memory_quota_guard,
                 priority,
@@ -2385,6 +2403,8 @@ impl<E: Engine> Endpoint<E> {
             &self.read_pool,
             allocated_bytes,
             remote_dispatch_precharge_bytes,
+            self.coprocessor_memory_reject_enabled,
+            self.memory_quota.capacity(),
             future,
             request_memory_quota_guard,
             priority,
@@ -2460,10 +2480,19 @@ impl<E: Engine> Endpoint<E> {
             "legacy delegate coprocessor request bypasses coprocessor memory quota admission";
             "start_ts" => req.start_ts,
         );
+        let coprocessor_memory_reject_enabled = self.coprocessor_memory_reject_enabled;
+        let coprocessor_memory_quota_capacity = self.memory_quota.capacity();
         let res = self
             .read_pool
             .spawn_handle(
                 async move {
+                    if coprocessor_memory_threshold_exceeded(
+                        coprocessor_memory_reject_enabled,
+                        metrics::coprocessor_tracked_memory_bytes(),
+                        coprocessor_memory_quota_capacity,
+                    ) {
+                        return Err(Error::MemoryQuotaExceeded);
+                    }
                     check_mem_res?;
                     let snapshot =
                         unsafe { with_tls_engine(|engine| Self::async_snapshot(engine, &req_ctx)) }
@@ -2512,6 +2541,8 @@ impl<E: Engine> Endpoint<E> {
         read_pool: &ReadPoolHandle,
         allocated_bytes: usize,
         remote_dispatch_precharge_bytes: usize,
+        coprocessor_memory_reject_enabled: bool,
+        coprocessor_memory_quota_capacity: usize,
         future: F,
         request_memory_quota_guard: SharedOwnedAllocated,
         priority: kvrpcpb::CommandPri,
@@ -2522,6 +2553,14 @@ impl<E: Engine> Endpoint<E> {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        if coprocessor_memory_threshold_exceeded(
+            coprocessor_memory_reject_enabled,
+            metrics::coprocessor_tracked_memory_bytes(),
+            coprocessor_memory_quota_capacity,
+        ) {
+            return Err(Error::MemoryQuotaExceeded);
+        }
+
         let request_memory_quota_bytes =
             allocated_bytes + remote_dispatch_precharge_bytes + mem::size_of_val(&future);
         request_memory_quota_guard
@@ -9407,6 +9446,16 @@ mod tests {
             assert_eq!(key, b"key".to_vec());
             true
         });
+    }
+
+    #[test]
+    fn test_coprocessor_memory_reject_threshold() {
+        assert!(!coprocessor_memory_threshold_exceeded(
+            false, 10_000, 10_000
+        ));
+        assert!(!coprocessor_memory_threshold_exceeded(true, 950, 1_000));
+        assert!(coprocessor_memory_threshold_exceeded(true, 951, 1_000));
+        assert!(!coprocessor_memory_threshold_exceeded(true, 1, 0));
     }
 
     #[test]
