@@ -961,9 +961,11 @@ impl RaftWorker {
     /// Appends and other state-changing messages at or after the trigger are
     /// dropped: a later Append may extend the unfunded trigger and must pass a
     /// fresh pre-step itself. A current, non-advancing leader heartbeat is
-    /// retained because it cannot consume owner IO and preserves quorum.
+    /// retained because it cannot consume owner IO and preserves quorum. Its
+    /// denied drain plan is removed so the same heartbeat cannot immediately
+    /// re-enter owner admission; the pressure request itself remains intact.
     fn reject_witness_pre_step_input(&mut self, fence: WitnessPreStepFence, reason: &'static str) {
-        if self.deferred_store_msg.take().is_some() {
+        if self.deferred_peer_trigger.is_none() && self.deferred_store_msg.take().is_some() {
             warn!(
                 "discarding rejected witness pre-step Store input";
                 "region_id" => fence.region_id,
@@ -1000,15 +1002,23 @@ impl RaftWorker {
             )
         };
         let mut position = 0usize;
-        inbox.msgs.retain(|msg| {
+        inbox.msgs.retain_mut(|msg| {
             let keep = position < trigger
-                || match msg.as_ref() {
+                || match msg.as_mut() {
                     PeerMsg::RaftMessage(message) => {
                         let raft = message.get_message();
-                        raft.get_msg_type() == raft::eraftpb::MessageType::MsgHeartbeat
+                        let keep_heartbeat = raft.get_msg_type()
+                            == raft::eraftpb::MessageType::MsgHeartbeat
                             && raft.get_term() == term
                             && raft.get_from() == leader_id
-                            && min(raft.get_commit(), last_index) <= committed
+                            && min(raft.get_commit(), last_index) <= committed;
+                        if keep_heartbeat
+                            && message.has_witness_log_pressure()
+                            && message.get_witness_log_pressure().has_drain_plan()
+                        {
+                            message.mut_witness_log_pressure().clear_drain_plan();
+                        }
+                        keep_heartbeat
                     }
                     _ => true,
                 };
@@ -4291,24 +4301,19 @@ mod tests {
     fn test_witness_pre_step_denial_keeps_non_advancing_leader_heartbeat() {
         let (mut worker, peer, _tmp_dir) = new_test_worker();
         let fence = test_pre_step_fence_for_peer(&peer);
-        let (term, committed) = {
+        let committed = {
             let mut peer_fsm = peer.peer_fsm.lock().unwrap();
             peer_fsm.peer.raft_group.raft.leader_id = 2;
             let last_index = peer_fsm.peer.raft_group.raft.raft_log.last_index();
             peer_fsm.peer.raft_group.raft.raft_log.committed = last_index;
-            (peer_fsm.peer.term(), last_index)
+            last_index
         };
-        let mut heartbeat = kvproto::raft_serverpb::RaftMessage::default();
-        heartbeat
-            .mut_message()
-            .set_msg_type(raft::eraftpb::MessageType::MsgHeartbeat);
-        heartbeat.mut_message().set_from(2);
-        heartbeat.mut_message().set_term(term);
+        let (mut heartbeat, _) = test_pre_step_heartbeat_with_plan(&peer);
         heartbeat.mut_message().set_commit(committed + 1);
+        assert!(raft_message_requests_witness_owner(&heartbeat));
         let inbox = PeerInbox {
             peer,
             msgs: vec![
-                Box::new(PeerMsg::RaftMessage(test_pre_step_append(fence))),
                 Box::new(PeerMsg::RaftMessage(heartbeat)),
                 Box::new(PeerMsg::RaftMessage(test_pre_step_append(fence))),
                 Box::new(PeerMsg::Tick),
@@ -4317,6 +4322,9 @@ mod tests {
         let (generation, completion_tx) = worker
             .park_peer_inbox_for_witness_pre_step(inbox, 0, fence)
             .unwrap_or_else(|_| panic!("failed to park peer inbox"));
+        // Store work received while peer admission is blocked is unrelated to
+        // the triggering peer packet and must remain queued.
+        worker.deferred_store_msg = Some(StoreMsg::Tick);
         completion_tx
             .send(WitnessPreStepCompletion {
                 generation,
@@ -4327,14 +4335,20 @@ mod tests {
 
         worker.poll_witness_pre_step_completion();
 
+        assert!(worker.deferred_peer_trigger.is_none());
+        assert!(matches!(worker.deferred_store_msg, Some(StoreMsg::Tick)));
         let pending = worker.deferred_peer_inboxes.front().unwrap();
         assert_eq!(pending.msgs.len(), 2);
-        assert!(matches!(
-            pending.msgs[0].as_ref(),
-            PeerMsg::RaftMessage(message)
-                if message.get_message().get_msg_type()
-                    == raft::eraftpb::MessageType::MsgHeartbeat
-        ));
+        let PeerMsg::RaftMessage(heartbeat) = pending.msgs[0].as_ref() else {
+            panic!("expected retained heartbeat");
+        };
+        assert_eq!(
+            heartbeat.get_message().get_msg_type(),
+            raft::eraftpb::MessageType::MsgHeartbeat
+        );
+        assert!(heartbeat.has_witness_log_pressure());
+        assert!(!heartbeat.get_witness_log_pressure().has_drain_plan());
+        assert!(!raft_message_requests_witness_owner(heartbeat));
         assert!(matches!(pending.msgs[1].as_ref(), PeerMsg::Tick));
     }
 
