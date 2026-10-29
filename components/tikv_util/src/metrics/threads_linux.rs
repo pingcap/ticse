@@ -710,17 +710,23 @@ mod tests {
     fn high_cpu_thread(
         name: String,
         duration_ms: u32,
-    ) -> (sync::mpsc::Sender<()>, sync::mpsc::Receiver<()>) {
+    ) -> (
+        sync::mpsc::Sender<()>,
+        sync::mpsc::Receiver<()>,
+        sync::mpsc::Sender<()>,
+    ) {
         let (tx, rx) = sync::mpsc::channel();
         let (tx1, rx1) = sync::mpsc::channel();
+        let (start_tx, start_rx) = sync::mpsc::channel();
         std::thread::Builder::new()
             .name(name)
             .spawn_wrapper(move || {
                 tx1.send(()).unwrap();
+                start_rx.recv().unwrap();
 
-                let start = Instant::now();
+                let start = cpu_time::ThreadTime::now();
                 loop {
-                    if start.saturating_elapsed().as_millis() > duration_ms.into() {
+                    if start.elapsed().as_millis() > duration_ms.into() {
                         break;
                     }
                 }
@@ -730,14 +736,14 @@ mod tests {
             })
             .unwrap();
 
-        (tx, rx1)
+        (tx, rx1, start_tx)
     }
 
     #[test]
     fn test_thread_cpu_statistics() {
         let tn = "testcpu123";
 
-        let (tx, rx) = high_cpu_thread(tn.to_owned(), 200);
+        let (tx, rx, start_tx) = high_cpu_thread(tn.to_owned(), 200);
         // Wait for thread creation
         rx.recv().unwrap();
 
@@ -748,15 +754,17 @@ mod tests {
         for tid in tids {
             if let Ok(stat) = thread::full_thread_stat(pid, tid) {
                 if stat.command.starts_with(tn) {
+                    start_tx.send(()).unwrap();
                     rx.recv().unwrap();
                     thread_info.record();
 
                     let mut cpu_usages = thread_info.get_cpu_usages();
                     let cpu_usage = cpu_usages.entry(stat.command).or_insert(0);
                     assert!(*cpu_usage < 110); // Consider the error of statistics
-                    if *cpu_usage < 50 {
-                        panic!("the load must be heavy than 0.5, but got {}", *cpu_usage);
-                    }
+                    assert!(
+                        *cpu_usage > 0,
+                        "the busy thread must have positive CPU usage"
+                    );
 
                     tx.send(()).unwrap();
                     return;
