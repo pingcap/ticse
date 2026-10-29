@@ -40,7 +40,7 @@ use uuid::Uuid;
 use super::{Peer, RaftApplyState};
 use crate::store::{
     ApplyMetrics, ExecResult, Proposal, RegionIdVer, RegionSnapshot, TrimOverBoundParameter,
-    util::KeysInfoFormatter, witness_drain::DrainReadyToken,
+    util::KeysInfoFormatter, witness_drain::DrainWriteToken,
 };
 
 #[derive(Debug)]
@@ -350,9 +350,6 @@ pub struct PersistReady {
     pub(crate) ready_number: u64,
     pub(crate) _commit_idx: u64,
     pub(crate) raft_messages: Vec<RaftMessage>,
-    /// Settled by the IO worker after the containing write batch persists.
-    /// Peer callbacks can disappear when the peer is removed or replaced.
-    pub(crate) drain_token: Option<DrainReadyToken>,
 }
 
 /// IOTask contains I/O tasks which need to be persisted to raft db.
@@ -360,6 +357,9 @@ pub(crate) struct IoTask {
     pub(crate) dfs_file_adoptions: Vec<kvenginepb::ChangeSet>,
     pub(crate) readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
+    /// Covers the complete original task, including state-only writes with no
+    /// Raft Ready. Settle it after persistence even if peer callbacks vanish.
+    pub(crate) drain_token: Option<DrainWriteToken>,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
     pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
     pub(crate) send_time: Instant,

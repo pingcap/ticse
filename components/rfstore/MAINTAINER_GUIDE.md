@@ -599,18 +599,21 @@ In raft thread persistence.
 - `RaftContext` collects `raft_wb` and `persist_readies` per batch.
 - `persist_states` applies the write batch to rfengine and sends an `IoTask`.
 - `IoTask` contains persisted readies and merged write batches.
-- An owner-funded Ready bypasses generic `prepare_io` only when its IO task
-  contains at most its witness peer and the Store owner marker. RFEngine
-  validates its original funding at apply and persist; mixed peer state fails
-  before apply.
+- An owner-funded batch bypasses generic `prepare_io` only when its IO task
+  contains at most its witness peer and the Store owner marker. Its task token
+  can also cover state-only control/GC writes with no Raft Ready number, after
+  the producer constructs the prospective batch before changing live state.
+  RFEngine validates original funding at apply and persist; mixed peer state
+  fails before apply.
 
 IO worker flow.
 - `IoWorker` receives `IoTask` and merges write batches.
 - It persists a combined batch via `rfengine::RfEngine::persist`.
-- After successful persistence, it settles an optional Store drain Ready token
-  before routing the peer callback. Store ownership cannot depend on a peer
-  surviving until `PeerMsg::Persisted` is delivered. A token without a Store
-  owner fails closed; stale incarnation or owner identities are ignored.
+- After successful persistence, it settles an optional Store drain task token
+  before routing peer callbacks. Owner durability cannot depend on a peer
+  surviving until `PeerMsg::Persisted` is delivered, or on state-only writes
+  having a Ready callback. A token without a Store owner fails closed; stale
+  incarnation, owner and publication identities are ignored.
 - It sends raft messages after persistence to avoid sending unpersisted logs.
 - It returns `PeerMsg::Persisted` to the raft worker for each ready.
 - It sleeps to enforce `io_worker_min_write_duration` to reduce write amplification.

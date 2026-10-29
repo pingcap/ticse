@@ -71,7 +71,11 @@ use tikv_util::{
 };
 use trace_event::types::TraceContext;
 
-use super::{Config, witness_drain::StoreDrainOwner, *};
+use super::{
+    Config,
+    witness_drain::{DrainWriteToken, StoreDrainOwner},
+    *,
+};
 use crate::{
     RaftRouter, RaftRouterReceiver, RaftStoreRouter, Result, raft_router_peer_channel,
     store::{
@@ -1587,6 +1591,8 @@ pub(crate) struct RaftContext {
     pub(crate) persist_readies: Vec<PersistReady>,
     pub(crate) dfs_file_adoptions: Vec<kvenginepb::ChangeSet>,
     pub(crate) raft_wb: rfengine::WriteBatch,
+    /// Prepaid Store owner publication for this exact Raft write batch.
+    pub(crate) drain_token: Option<DrainWriteToken>,
     pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
     pub(crate) current_time: Option<Timespec>,
@@ -1707,6 +1713,7 @@ impl RaftContext {
             persist_readies: vec![],
             dfs_file_adoptions: vec![],
             raft_wb: rfengine::WriteBatch::new(),
+            drain_token: None,
             raft_wb_entry_trackers: vec![],
             remove_dependents: vec![],
             current_time: None,

@@ -39,7 +39,10 @@ use tikv_util::{
     yatp_pool::FuturePool,
 };
 
-use super::{witness_drain::StoreDrainOwner, *};
+use super::{
+    witness_drain::{DrainWriteToken, StoreDrainOwner},
+    *,
+};
 use crate::{
     RaftRouter, RaftRouterReceiver,
     store::metrics::{
@@ -941,16 +944,18 @@ impl RaftAuxWorker {
 }
 
 fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>>) {
-    if ctx.persist_readies.is_empty() && ctx.raft_wb.is_empty() {
+    if ctx.persist_readies.is_empty() && ctx.raft_wb.is_empty() && ctx.drain_token.is_none() {
         return;
     }
     let mut raft_wb = mem::take(&mut ctx.raft_wb);
     let readies = mem::take(&mut ctx.persist_readies);
+    let drain_token = ctx.drain_token.take();
     let dfs_file_adoptions = mem::take(&mut ctx.dfs_file_adoptions);
     let remove_dependents = mem::take(&mut ctx.remove_dependents);
     prepare_and_apply_raft_batch(
         &ctx.global.engines.raft,
         &mut raft_wb,
+        drain_token.as_ref(),
         &readies,
         &dfs_file_adoptions,
         &remove_dependents,
@@ -959,6 +964,7 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
     let io_task = IoTask {
         dfs_file_adoptions,
         raft_wb,
+        drain_token,
         readies,
         remove_dependents,
         raft_wb_entry_trackers,
@@ -967,24 +973,32 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
     io_sender.send(Some(IoWorkerTask::IoTask(io_task))).unwrap();
 }
 
-// The token can only come from StoreDrainOwner::prepare_ready, which prepays
-// this exact write batch. Do not run generic prepare_io over its Store marker.
-// Until a full metadata projection admits split/merge, restrict this boundary
-// to one witness peer and the Store owner marker.
-fn validate_prepaid_owner_ready(
+// The token can only come from StoreDrainOwner::prepare_ready or
+// prepare_state_write, which prepays this exact task. Do not run generic
+// prepare_io over its Store marker. Until a full metadata projection admits
+// split/merge, restrict this boundary to one witness peer and the marker.
+fn validate_prepaid_owner_batch(
     wb: &WriteBatch,
+    drain_token: Option<&DrainWriteToken>,
     readies: &[PersistReady],
     dfs_file_adoptions: &[kvenginepb::ChangeSet],
     remove_dependents: &[(u64, u64)],
 ) -> std::result::Result<bool, &'static str> {
-    let Some(ready) = readies.iter().find(|ready| ready.drain_token.is_some()) else {
+    let Some(token) = drain_token else {
         if wb.get_state(0, rfengine::DRAIN_OWNER_STATE_KEY).is_some() {
-            return Err("Store drain marker is missing its Ready token");
+            return Err("Store drain marker is missing its task token");
         }
         return Ok(false);
     };
-    if readies.len() != 1 || !dfs_file_adoptions.is_empty() || !remove_dependents.is_empty() {
-        return Err("Store drain Ready must have an isolated IO task");
+    if readies.len() > 1 || !dfs_file_adoptions.is_empty() || !remove_dependents.is_empty() {
+        return Err("Store drain write must have an isolated IO task");
+    }
+    let (region_id, peer_id) = token.peer();
+    if readies
+        .first()
+        .is_some_and(|ready| (ready.region_id, ready.peer_id) != (region_id, peer_id))
+    {
+        return Err("Store drain Ready belongs to another peer");
     }
     if wb
         .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
@@ -997,17 +1011,15 @@ fn validate_prepaid_owner_ready(
         store_marker_only &= key.as_ref() == rfengine::DRAIN_OWNER_STATE_KEY;
     });
     wb.read_peer_logs(0, |logs| store_marker_only &= logs.is_empty());
+    let peers = wb.get_region_peer_map();
     if !store_marker_only
         || wb.get_truncated_idx(0) != Some(0)
-        || wb
-            .get_region_peer_map()
-            .into_iter()
-            .any(|(region_id, peer_id)| {
-                (region_id, peer_id) != (0, 0)
-                    && (region_id, peer_id) != (ready.region_id, ready.peer_id)
-            })
+        || peers.len() != wb.len()
+        || peers.into_iter().any(|(region_id, peer_id)| {
+            (region_id, peer_id) != (0, 0) && (region_id, peer_id) != token.peer()
+        })
     {
-        return Err("Store drain Ready contains unrelated peer state");
+        return Err("Store drain write contains unrelated peer state");
     }
     Ok(true)
 }
@@ -1015,12 +1027,19 @@ fn validate_prepaid_owner_ready(
 fn prepare_and_apply_raft_batch(
     engine: &rfengine::RfEngine,
     wb: &mut WriteBatch,
+    drain_token: Option<&DrainWriteToken>,
     readies: &[PersistReady],
     dfs_file_adoptions: &[kvenginepb::ChangeSet],
     remove_dependents: &[(u64, u64)],
 ) {
-    let prepaid = validate_prepaid_owner_ready(wb, readies, dfs_file_adoptions, remove_dependents)
-        .expect("validate Store drain Ready isolation before apply");
+    let prepaid = validate_prepaid_owner_batch(
+        wb,
+        drain_token,
+        readies,
+        dfs_file_adoptions,
+        remove_dependents,
+    )
+    .expect("validate Store drain write isolation before apply");
     if wb.is_empty() {
         return;
     }
@@ -1109,15 +1128,15 @@ pub(crate) struct IoWorker {
 // Settle the Store-owned durability fence before delivering the peer callback.
 // A removed or replaced peer may never receive PeerMsg::Persisted, but its
 // persisted owner debt must still be acknowledged by the Store.
-fn settle_witness_drain_ready(
+fn settle_witness_drain_write(
     owner: Option<&StoreDrainOwner>,
-    ready: &mut PersistReady,
+    token: &mut Option<DrainWriteToken>,
 ) -> std::result::Result<(), &'static str> {
-    if ready.drain_token.is_none() {
+    if token.is_none() {
         return Ok(());
     }
-    let owner = owner.ok_or("witness drain Ready persisted without a Store owner")?;
-    owner.on_persisted(ready.drain_token.take().unwrap());
+    let owner = owner.ok_or("witness drain write persisted without a Store owner")?;
+    owner.on_persisted(token.take().unwrap());
     Ok(())
 }
 
@@ -1229,14 +1248,14 @@ impl IoWorker {
         let now = StdInstant::now();
         let mut snapshots = Vec::new();
         for task in &mut tasks {
-            if task.readies.iter().any(|ready| ready.drain_token.is_some()) {
-                assert!(
-                    task.raft_wb
-                        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
-                        .is_some(),
-                    "witness drain Ready is missing persisted Store owner state"
-                );
-            }
+            validate_prepaid_owner_batch(
+                &task.raft_wb,
+                task.drain_token.as_ref(),
+                &task.readies,
+                &task.dfs_file_adoptions,
+                &task.remove_dependents,
+            )
+            .expect("validate Store drain IO task before merge");
             if !task.raft_wb.is_empty() {
                 let wb = mem::take(&mut task.raft_wb);
                 self.wb.merge_write_batch(wb);
@@ -1299,10 +1318,10 @@ impl IoWorker {
         let now = StdInstant::now();
         for mut task in tasks {
             observe_write_end(&mut task.raft_wb_entry_trackers, &self.metrics, now);
+            settle_witness_drain_write(self.witness_drain_owner.as_deref(), &mut task.drain_token)
+                .expect("witness drain persistence callback");
 
             for mut ready in task.readies {
-                settle_witness_drain_ready(self.witness_drain_owner.as_deref(), &mut ready)
-                    .expect("witness drain persistence callback");
                 let raft_messages = mem::take(&mut ready.raft_messages);
                 for msg in raft_messages {
                     debug!(
@@ -1534,7 +1553,7 @@ mod tests {
         number: u64,
         term: u64,
         entries: &[Entry],
-    ) -> (WriteBatch, PersistReady) {
+    ) -> (WriteBatch, PersistReady, DrainWriteToken) {
         let mut batch = WriteBatch::new();
         for entry in entries {
             batch.append_raft_log(1, 1, 0, entry);
@@ -1559,8 +1578,8 @@ mod tests {
                 ready_number: number,
                 _commit_idx: 0,
                 raft_messages: Vec::new(),
-                drain_token: Some(token),
             },
+            token,
         )
     }
 
@@ -1582,7 +1601,7 @@ mod tests {
         entry.set_index(1);
         entry.set_term(6);
         entry.set_data(vec![1; 16].into());
-        let (mut batch, ready) = prepare_test_drain_ready(&owner, &region, 1, 6, &[entry]);
+        let (mut batch, ready, token) = prepare_test_drain_ready(&owner, &region, 1, 6, &[entry]);
         assert!(!owner.logical_reclaim_ready(id, test_drain_progress()));
 
         // The peer receiver may already be gone by the time the IO worker
@@ -1603,12 +1622,58 @@ mod tests {
             false,
             Arc::new(AtomicU64::new(0)),
         );
-        prepare_and_apply_raft_batch(&engine, &mut batch, std::slice::from_ref(&ready), &[], &[]);
+        prepare_and_apply_raft_batch(
+            &engine,
+            &mut batch,
+            Some(&token),
+            std::slice::from_ref(&ready),
+            &[],
+            &[],
+        );
         assert!(!owner.logical_reclaim_ready(id, test_drain_progress()));
         worker.handle_tasks(vec![IoTask {
             dfs_file_adoptions: Vec::new(),
             readies: vec![ready],
             raft_wb: batch,
+            drain_token: Some(token),
+            remove_dependents: Vec::new(),
+            raft_wb_entry_trackers: Vec::new(),
+            send_time: Instant::now(),
+        }]);
+        assert!(owner.logical_reclaim_ready(id, test_drain_progress()));
+        tikv_util::thread_group::mark_shutdown();
+    }
+
+    #[test]
+    fn test_persisted_state_only_drain_task_settles_without_ready() {
+        let (_directory, engine, owner, _region) = new_test_drain_owner();
+        let id = owner.record().unwrap().id();
+        let mut batch = WriteBatch::new();
+        batch.set_state(1, 1, 0, b"control-cursor", b"1");
+        let token = owner.prepare_state_write(id, &mut batch).unwrap();
+        prepare_and_apply_raft_batch(&engine, &mut batch, Some(&token), &[], &[], &[]);
+        assert!(!owner.logical_reclaim_ready(id, test_drain_progress()));
+
+        let (peer_sender, _peer_receiver) = crate::raft_router_peer_channel(0);
+        let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
+        let router = RaftRouter::new(peer_sender, store_sender);
+        let (mut worker, _sender) = IoWorker::new(
+            engine.clone(),
+            Some(owner.clone()),
+            Arc::new(kvengine::dfs::InMemFs::new()),
+            router,
+            Box::new(crate::store::tests::MockTransport::new()),
+            1 << 20,
+            Duration::ZERO,
+            0,
+            false,
+            Arc::new(AtomicU64::new(0)),
+        );
+        worker.handle_tasks(vec![IoTask {
+            dfs_file_adoptions: Vec::new(),
+            readies: Vec::new(),
+            raft_wb: batch,
+            drain_token: Some(token),
             remove_dependents: Vec::new(),
             raft_wb_entry_trackers: Vec::new(),
             send_time: Instant::now(),
@@ -1620,18 +1685,25 @@ mod tests {
     #[test]
     fn test_owner_ready_rejects_mixed_peer_state_before_apply() {
         let (_directory, engine, owner, region) = new_test_drain_owner();
-        let (mut batch, ready) = prepare_test_drain_ready(&owner, &region, 1, 6, &[]);
+        let (mut batch, ready, token) = prepare_test_drain_ready(&owner, &region, 1, 6, &[]);
         assert_eq!(
-            validate_prepaid_owner_ready(&batch, std::slice::from_ref(&ready), &[], &[]),
+            validate_prepaid_owner_batch(
+                &batch,
+                Some(&token),
+                std::slice::from_ref(&ready),
+                &[],
+                &[]
+            ),
             Ok(true)
         );
         assert_eq!(
-            validate_prepaid_owner_ready(&batch, &[], &[], &[]),
-            Err("Store drain marker is missing its Ready token")
+            validate_prepaid_owner_batch(&batch, None, &[], &[], &[]),
+            Err("Store drain marker is missing its task token")
         );
         assert_eq!(
-            validate_prepaid_owner_ready(
+            validate_prepaid_owner_batch(
                 &WriteBatch::new(),
+                Some(&token),
                 std::slice::from_ref(&ready),
                 &[],
                 &[]
@@ -1640,8 +1712,26 @@ mod tests {
         );
         batch.set_state(2, 2, 0, b"other-peer", b"unfunded");
         assert_eq!(
-            validate_prepaid_owner_ready(&batch, std::slice::from_ref(&ready), &[], &[]),
-            Err("Store drain Ready contains unrelated peer state")
+            validate_prepaid_owner_batch(
+                &batch,
+                Some(&token),
+                std::slice::from_ref(&ready),
+                &[],
+                &[]
+            ),
+            Err("Store drain write contains unrelated peer state")
+        );
+        batch.clear_peer(2);
+        batch.set_state(2, 1, 0, b"same-region-peer", b"unfunded");
+        assert_eq!(
+            validate_prepaid_owner_batch(
+                &batch,
+                Some(&token),
+                std::slice::from_ref(&ready),
+                &[],
+                &[]
+            ),
+            Err("Store drain write contains unrelated peer state")
         );
         assert!(
             engine
@@ -1650,7 +1740,7 @@ mod tests {
         );
         let mut ordinary = WriteBatch::new();
         ordinary.set_state(2, 2, 0, b"ordinary", b"value");
-        prepare_and_apply_raft_batch(&engine, &mut ordinary, &[], &[], &[]);
+        prepare_and_apply_raft_batch(&engine, &mut ordinary, None, &[], &[], &[]);
         assert_eq!(
             engine.get_state(2, b"ordinary").as_deref(),
             Some(&b"value"[..])
@@ -1665,44 +1755,36 @@ mod tests {
         let mut entry = Entry::default();
         entry.set_index(1);
         entry.set_term(6);
-        let (batch, mut stale_ready) = prepare_test_drain_ready(&owner, &region, 1, 6, &[entry]);
+        let (batch, _ready, stale_token) =
+            prepare_test_drain_ready(&owner, &region, 1, 6, &[entry]);
         engine.write(batch).unwrap();
         drop(owner);
 
         let restored = StoreDrainOwner::load(&engine).unwrap();
         restored.restore_bundle(id, &engine).unwrap();
-        let (batch, mut current_ready) = prepare_test_drain_ready(&restored, &region, 1, 7, &[]);
+        let (batch, _ready, current_token) =
+            prepare_test_drain_ready(&restored, &region, 1, 7, &[]);
         engine.write(batch).unwrap();
-        settle_witness_drain_ready(Some(&restored), &mut stale_ready).unwrap();
+        settle_witness_drain_write(Some(&restored), &mut Some(stale_token)).unwrap();
         assert!(!restored.logical_reclaim_ready(id, test_drain_progress()));
-        settle_witness_drain_ready(Some(&restored), &mut current_ready).unwrap();
+        settle_witness_drain_write(Some(&restored), &mut Some(current_token)).unwrap();
         assert!(restored.logical_reclaim_ready(id, test_drain_progress()));
         tikv_util::thread_group::mark_shutdown();
     }
 
     #[test]
     fn test_drain_ready_without_store_owner_fails_closed() {
-        let mut ordinary_ready = PersistReady {
-            region_id: 1,
-            peer_id: 1,
-            ready_number: 1,
-            _commit_idx: 0,
-            raft_messages: Vec::new(),
-            drain_token: None,
-        };
-        assert_eq!(
-            settle_witness_drain_ready(None, &mut ordinary_ready),
-            Ok(())
-        );
+        assert_eq!(settle_witness_drain_write(None, &mut None), Ok(()));
 
         let (_directory, engine, owner, region) = new_test_drain_owner();
-        let (batch, mut ready) = prepare_test_drain_ready(&owner, &region, 1, 6, &[]);
+        let (batch, _ready, token) = prepare_test_drain_ready(&owner, &region, 1, 6, &[]);
         engine.write(batch).unwrap();
+        let mut token = Some(token);
         assert_eq!(
-            settle_witness_drain_ready(None, &mut ready),
-            Err("witness drain Ready persisted without a Store owner")
+            settle_witness_drain_write(None, &mut token),
+            Err("witness drain write persisted without a Store owner")
         );
-        assert!(ready.drain_token.is_some());
+        assert!(token.is_some());
         assert!(!owner.logical_reclaim_ready(owner.record().unwrap().id(), test_drain_progress()));
         tikv_util::thread_group::mark_shutdown();
     }

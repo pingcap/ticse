@@ -3157,7 +3157,6 @@ impl Peer {
             peer_id: self.peer_id(),
             _commit_idx: self.get_store().commit_index(),
             raft_messages: persist_messages,
-            drain_token: None,
         });
         self.raft_group.advance_append_async(ready);
         let handle_end = tikv_util::time::Instant::now_coarse();

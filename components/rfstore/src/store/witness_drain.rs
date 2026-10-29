@@ -254,6 +254,7 @@ struct CurrentOwner {
     durable: bool,
     publishing: bool,
     last_ready: u64,
+    last_write: u64,
     session: Option<OwnerIoSession>,
     phase: DrainPhase,
     clearing: Option<PendingReclamation>,
@@ -308,6 +309,7 @@ impl StoreDrainOwner {
                 durable: true,
                 publishing: true,
                 last_ready: 0,
+                last_write: 0,
                 session: None,
                 phase: DrainPhase::Active,
                 clearing: None,
@@ -363,6 +365,7 @@ impl StoreDrainOwner {
             durable: false,
             publishing: false,
             last_ready: 0,
+            last_write: 0,
             session: None,
             phase: DrainPhase::Selecting,
             clearing: None,
@@ -450,7 +453,7 @@ impl StoreDrainOwner {
         id: Uuid,
         ready: DrainReady<'_>,
         batch: &mut WriteBatch,
-    ) -> Result<DrainReadyToken> {
+    ) -> Result<DrainWriteToken> {
         let mut guard = self.owner.lock().unwrap();
         let current = matching_owner(&mut guard, id)?;
         if current.phase != DrainPhase::Active {
@@ -505,6 +508,52 @@ impl StoreDrainOwner {
         }
         record.term = ready.term;
         record.epoch = ready.epoch.clone();
+        let token = self.fund_write(current, record, batch)?;
+        current.last_ready = ready.number;
+        Ok(token)
+    }
+
+    /// Fund an isolated state-only write for the current owner. The caller
+    /// must construct the prospective batch before changing PeerStorage or
+    /// publishing it to the IO worker. This covers control cursor and GC
+    /// writes that have no Raft Ready number.
+    pub fn prepare_state_write(&self, id: Uuid, batch: &mut WriteBatch) -> Result<DrainWriteToken> {
+        let mut guard = self.owner.lock().unwrap();
+        let current = matching_owner(&mut guard, id)?;
+        if current.phase != DrainPhase::Active || current.bundle.is_none() {
+            return Err(tikv_util::box_err!("witness owner is not funded or active"));
+        }
+        if batch.is_empty()
+            || batch.len() != 1
+            || batch.get_state(0, DRAIN_OWNER_STATE_KEY).is_some()
+            || batch.get_region_peer_map().get(&current.record.region_id)
+                != Some(&current.record.peer_id)
+        {
+            return Err(tikv_util::box_err!(
+                "witness owner state write must contain only its peer"
+            ));
+        }
+        let mut has_logs = false;
+        batch.read_peer_logs(current.record.peer_id, |logs| has_logs = !logs.is_empty());
+        if has_logs {
+            return Err(tikv_util::box_err!(
+                "witness owner state write cannot append Raft logs"
+            ));
+        }
+        let record = current.record.clone();
+        self.fund_write(current, record, batch)
+    }
+
+    fn fund_write(
+        &self,
+        current: &mut CurrentOwner,
+        mut record: DrainOwnerRecord,
+        batch: &mut WriteBatch,
+    ) -> Result<DrainWriteToken> {
+        let number = current
+            .last_write
+            .checked_add(1)
+            .ok_or_else(|| Error::Other(tikv_util::box_err!("witness owner write overflow")))?;
         let session = current.session.as_ref().ok_or_else(|| {
             Error::Other(tikv_util::box_err!(
                 "witness owner IO session is not restored"
@@ -529,19 +578,21 @@ impl StoreDrainOwner {
         };
         batch.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, &record.encode());
         current.record = record;
-        current.last_ready = ready.number;
+        current.last_write = number;
         current.durable = false;
         current.publishing = true;
-        Ok(DrainReadyToken {
+        Ok(DrainWriteToken {
             generation: self.generation,
-            owner: id,
-            number: ready.number,
+            owner: current.record.id,
+            region_id: current.record.region_id,
+            peer_id: current.record.peer_id,
+            number,
         })
     }
 
     /// Observe the ordinary Ready persistence callback. Stale owners cannot
     /// acknowledge a different episode, and callbacks never release disk debt.
-    pub fn on_persisted(&self, token: DrainReadyToken) {
+    pub fn on_persisted(&self, token: DrainWriteToken) {
         if token.generation != self.generation {
             return;
         }
@@ -550,7 +601,7 @@ impl StoreDrainOwner {
             .as_mut()
             .filter(|current| current.record.id == token.owner)
         {
-            if current.publishing && token.number == current.last_ready {
+            if current.publishing && token.number == current.last_write {
                 current.durable = true;
             }
         }
@@ -790,14 +841,22 @@ pub struct DrainSealToken {
 }
 
 /// Acknowledgement identity issued only while preparing the real owner batch.
-/// A pre-restart Ready callback cannot acknowledge a recovered owner, even if
-/// both processes used the same persisted owner UUID and Ready number.
+/// A pre-restart callback cannot acknowledge a recovered owner, even if both
+/// processes used the same persisted owner UUID and publication number.
 #[must_use]
 #[derive(Debug)]
-pub struct DrainReadyToken {
+pub struct DrainWriteToken {
     generation: Uuid,
     owner: Uuid,
+    region_id: u64,
+    peer_id: u64,
     number: u64,
+}
+
+impl DrainWriteToken {
+    pub(crate) fn peer(&self) -> (u64, u64) {
+        (self.region_id, self.peer_id)
+    }
 }
 
 /// Actual new entries returned by raft-rs in one Ready, before they are moved
@@ -820,7 +879,8 @@ pub struct DrainReclaimProgress {
 }
 
 fn logical_reclaim_ready(current: &CurrentOwner, progress: DrainReclaimProgress) -> bool {
-    current.durable
+    current.phase == DrainPhase::Active
+        && current.durable
         && progress.data_persisted_index >= current.record.required_data_index
         && progress.control_applied_index >= current.record.accepted_through
         && progress.truncated_index >= current.record.required_data_index
@@ -997,9 +1057,11 @@ mod tests {
         };
         recovered.on_persisted(old_ack);
         assert!(!recovered.logical_reclaim_ready(id, progress()));
-        recovered.on_persisted(DrainReadyToken {
+        recovered.on_persisted(DrainWriteToken {
             generation: recovered.generation,
             owner: Uuid::nil(),
+            region_id: 1,
+            peer_id: 1,
             number: 1,
         });
         assert!(!recovered.logical_reclaim_ready(id, progress()));
@@ -1062,10 +1124,82 @@ mod tests {
         assert!(error.to_string().contains("prepaid owner plan"));
         assert_eq!(owner.record().unwrap().encode(), before.encode());
         assert_eq!(owner.phase(id), Some(DrainPhase::Failed));
+        assert!(!owner.logical_reclaim_ready(
+            id,
+            DrainReclaimProgress {
+                data_persisted_index: 6,
+                control_applied_index: 6,
+                truncated_index: 6,
+                has_parent: false,
+                has_dependents: false,
+            }
+        ));
         assert_eq!(
             owner.try_select(candidate(2, 8), &engine).unwrap(),
             DrainSelection::Busy
         );
+        mark_shutdown();
+    }
+
+    #[test]
+    fn test_store_drain_state_write_keeps_reclaim_fenced_until_persisted() {
+        let (_directory, engine) = engine();
+        let owner = StoreDrainOwner::load(&engine).unwrap();
+        let selected = candidate(1, 6);
+        let id = selected.id();
+        owner.try_select(selected, &engine).unwrap();
+        let region = crate::store::initial_region(1, 1, 1);
+        let mut entry = Entry::default();
+        entry.set_index(6);
+        entry.set_term(6);
+        entry.set_data(vec![1; 16].into());
+        let mut ready_batch = WriteBatch::new();
+        ready_batch.append_raft_log(1, 1, 0, &entry);
+        let ready_token = owner
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: 1,
+                    term: 6,
+                    epoch: region.get_region_epoch(),
+                    entries: &[entry],
+                },
+                &mut ready_batch,
+            )
+            .unwrap();
+        engine.write(ready_batch).unwrap();
+        owner.on_persisted(ready_token);
+        let progress = DrainReclaimProgress {
+            data_persisted_index: 6,
+            control_applied_index: 6,
+            truncated_index: 6,
+            has_parent: false,
+            has_dependents: false,
+        };
+        assert!(owner.logical_reclaim_ready(id, progress));
+
+        let mut mixed = WriteBatch::new();
+        mixed.set_state(1, 1, 0, b"control-cursor", b"6");
+        mixed.set_state(2, 2, 0, b"other-peer", b"unfunded");
+        owner.prepare_state_write(id, &mut mixed).unwrap_err();
+        assert_eq!(owner.record().unwrap().io_used().ready_batches, 1);
+
+        let mut state_batch = WriteBatch::new();
+        state_batch.set_state(1, 1, 0, b"control-cursor", b"6");
+        let state_token = owner.prepare_state_write(id, &mut state_batch).unwrap();
+        assert_eq!(owner.record().unwrap().io_used().ready_batches, 2);
+        assert!(!owner.logical_reclaim_ready(id, progress));
+        engine.write(state_batch).unwrap();
+        owner.on_persisted(DrainWriteToken {
+            generation: owner.generation,
+            owner: id,
+            region_id: 1,
+            peer_id: 1,
+            number: 1,
+        });
+        assert!(!owner.logical_reclaim_ready(id, progress));
+        owner.on_persisted(state_token);
+        assert!(owner.logical_reclaim_ready(id, progress));
         mark_shutdown();
     }
 
