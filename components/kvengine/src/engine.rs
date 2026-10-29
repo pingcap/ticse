@@ -772,6 +772,36 @@ impl EngineCore {
         evidence
     }
 
+    /// Capture initial and normal immutable flush work under one ledger
+    /// revision. This intentionally does not cover the writable generation,
+    /// future/accepted input or physical owner IO and cannot directly mint an
+    /// owner permit.
+    pub fn captured_flush_evidence(&self, shard_id: u64, shard_ver: u64) -> CapturedFlushEvidence {
+        let Some(shard) = self.get_shard(shard_id) else {
+            return CapturedFlushEvidence::Unknown(CapturedFlushUnknownReason::ShardMissing);
+        };
+        if shard.ver != shard_ver {
+            return CapturedFlushEvidence::Unknown(CapturedFlushUnknownReason::ShardVersionChanged);
+        }
+        let evidence = self.flush_obligations.captured_evidence(
+            shard_id,
+            shard_ver,
+            shard.flush_incarnation(),
+        );
+        if self
+            .get_shard(shard_id)
+            .is_none_or(|current| !Arc::ptr_eq(&current, &shard))
+        {
+            return CapturedFlushEvidence::Unknown(CapturedFlushUnknownReason::ShardReplaced);
+        }
+        if let CapturedFlushEvidence::Known(known) = &evidence {
+            if self.flush_obligations.revision() != known.revision {
+                return CapturedFlushEvidence::Unknown(CapturedFlushUnknownReason::LedgerChanged);
+            }
+        }
+        evidence
+    }
+
     #[cfg(any(test, feature = "testexport"))]
     pub fn normal_flush_obligation_snapshot(&self) -> NormalFlushObligationSnapshot {
         self.flush_obligations.snapshot()
@@ -1238,6 +1268,7 @@ impl EngineCore {
 
     fn trigger_initial_flush(&self, shard: &Shard) -> Result<()> {
         let mut mem_tbls = vec![];
+        let mut consumed_memtable_versions = vec![];
         let data = shard.get_data();
         if !data.unloaded_tbls.is_empty() {
             let msg = format!(
@@ -1260,6 +1291,7 @@ impl EngineCore {
                 mem_tbl.size(),
             );
             if mem_tbl.get_snap_version() <= snap_version {
+                consumed_memtable_versions.push(mem_tbl.get_snap_version().into_inner());
                 if properties.is_none() {
                     // To persist properties of first mem-table.
                     properties = Some(mem_tbl.get_properties().unwrap_or_default());
@@ -1286,6 +1318,7 @@ impl EngineCore {
             base_version,
             data_sequence,
             memtable_versions,
+            consumed_memtable_versions,
         ) else {
             return Ok(());
         };
@@ -2323,10 +2356,18 @@ mod tests {
             engine.normal_flush_obligation_evidence(999, 1),
             NormalFlushObligationEvidence::Unknown(NormalFlushUnknownReason::ShardMissing)
         );
+        assert_eq!(
+            engine.captured_flush_evidence(999, 1),
+            CapturedFlushEvidence::Unknown(CapturedFlushUnknownReason::ShardMissing)
+        );
         let shard = engine.get_shard(1).unwrap();
         assert_eq!(
             engine.normal_flush_obligation_evidence(shard.id, shard.ver + 1),
             NormalFlushObligationEvidence::Unknown(NormalFlushUnknownReason::ShardVersionChanged)
+        );
+        assert_eq!(
+            engine.captured_flush_evidence(shard.id, shard.ver + 1),
+            CapturedFlushEvidence::Unknown(CapturedFlushUnknownReason::ShardVersionChanged)
         );
         let NormalFlushObligationEvidence::Known(known) =
             engine.normal_flush_obligation_evidence(shard.id, shard.ver)
@@ -2335,6 +2376,14 @@ mod tests {
         };
         assert_eq!(known.incarnation, shard.flush_incarnation());
         assert!(known.generations.is_empty());
+        let CapturedFlushEvidence::Known(captured) =
+            engine.captured_flush_evidence(shard.id, shard.ver)
+        else {
+            panic!("the installed test shard has a complete empty captured view");
+        };
+        assert_eq!(captured.incarnation, shard.flush_incarnation());
+        assert!(captured.initial.is_none());
+        assert!(captured.normal.is_empty());
 
         engine.flush_obligations.replace_shard(
             shard.id,
@@ -2346,6 +2395,10 @@ mod tests {
         assert_eq!(
             engine.normal_flush_obligation_evidence(shard.id, shard.ver),
             NormalFlushObligationEvidence::Unknown(NormalFlushUnknownReason::LedgerIdentityChanged)
+        );
+        assert_eq!(
+            engine.captured_flush_evidence(shard.id, shard.ver),
+            CapturedFlushEvidence::Unknown(CapturedFlushUnknownReason::LedgerIdentityChanged)
         );
     }
 

@@ -70,7 +70,8 @@ struct InitialFlushKey {
 struct InitialTaskObligation {
     key: InitialFlushKey,
     claim_id: u64,
-    memtable_versions: Vec<u64>,
+    selected_memtable_versions: Vec<u64>,
+    consumed_memtable_versions: Vec<u64>,
     debt: Option<InitialFlushDebt>,
     terminal_unknown: bool,
     phase: InitialFlushPhase,
@@ -424,7 +425,8 @@ impl FlushObligationLedger {
         incarnation: u64,
         base_version: u64,
         data_sequence: u64,
-        memtable_versions: Vec<u64>,
+        mut selected_memtable_versions: Vec<u64>,
+        mut consumed_memtable_versions: Vec<u64>,
     ) -> Option<InitialFlushObligation> {
         let mut shards = self.shards.lock().unwrap();
         let shard = shards.get_mut(&shard_id)?;
@@ -443,10 +445,15 @@ impl FlushObligationLedger {
             base_version,
             data_sequence,
         };
+        selected_memtable_versions.sort_unstable();
+        selected_memtable_versions.dedup();
+        consumed_memtable_versions.sort_unstable();
+        consumed_memtable_versions.dedup();
         shard.initial_task = Some(InitialTaskObligation {
             key,
             claim_id,
-            memtable_versions,
+            selected_memtable_versions,
+            consumed_memtable_versions,
             debt: None,
             terminal_unknown: false,
             phase: InitialFlushPhase::Queued,
@@ -534,7 +541,8 @@ impl FlushObligationLedger {
                 capture_id: task.claim_id,
                 base_version: task.key.base_version,
                 data_sequence: task.key.data_sequence,
-                memtable_versions: task.memtable_versions.clone(),
+                memtable_versions: task.selected_memtable_versions.clone(),
+                consumed_memtable_versions: task.consumed_memtable_versions.clone(),
                 phase: task.phase,
                 debt,
             })
@@ -547,6 +555,113 @@ impl FlushObligationLedger {
             incarnation,
             revision: self.revision.load(Ordering::Relaxed),
             task,
+        })
+    }
+
+    /// Capture one coherent view of the already-owned initial and normal
+    /// immutable flush work. Covered initial-flush generations are excluded
+    /// from the normal list only after their exact consumed identities have
+    /// been checked under this same ledger lock.
+    pub(crate) fn captured_evidence(
+        &self,
+        shard_id: u64,
+        shard_ver: u64,
+        incarnation: u64,
+    ) -> CapturedFlushEvidence {
+        let shards = self.shards.lock().unwrap();
+        let Some(shard) = shards.get(&shard_id) else {
+            return CapturedFlushEvidence::Unknown(CapturedFlushUnknownReason::LedgerMissing);
+        };
+        if (shard.shard_ver, shard.incarnation) != (shard_ver, incarnation) {
+            return CapturedFlushEvidence::Unknown(
+                CapturedFlushUnknownReason::LedgerIdentityChanged,
+            );
+        }
+
+        let (initial, consumed) = if shard.initial_flush_incomplete {
+            let Some(task) = shard.initial_task.as_ref() else {
+                return CapturedFlushEvidence::Unknown(
+                    CapturedFlushUnknownReason::InitialTaskNotCaptured,
+                );
+            };
+            let Some(debt) = task.debt.filter(|_| !task.terminal_unknown) else {
+                return CapturedFlushEvidence::Unknown(
+                    CapturedFlushUnknownReason::InitialTaskUnquoted,
+                );
+            };
+            if task.selected_memtable_versions.iter().any(|version| {
+                task.consumed_memtable_versions
+                    .binary_search(version)
+                    .is_err()
+            }) || task.consumed_memtable_versions.iter().any(|version| {
+                *version == 0 || !shard.generations.contains_key(&SnapVersion::from(*version))
+            }) {
+                return CapturedFlushEvidence::Unknown(
+                    CapturedFlushUnknownReason::InitialCoverageIncomplete,
+                );
+            }
+            let consumed = task.consumed_memtable_versions.clone();
+            (
+                Some(InitialFlushTaskDebt {
+                    capture_id: task.claim_id,
+                    base_version: task.key.base_version,
+                    data_sequence: task.key.data_sequence,
+                    memtable_versions: task.selected_memtable_versions.clone(),
+                    consumed_memtable_versions: consumed.clone(),
+                    phase: task.phase,
+                    debt,
+                }),
+                consumed,
+            )
+        } else {
+            (None, Vec::new())
+        };
+
+        let mut generations = shard.generations.iter().collect::<Vec<_>>();
+        generations.sort_unstable_by_key(|(snap_version, _)| **snap_version);
+        let mut normal = Vec::with_capacity(generations.len());
+        for (snap_version, generation) in generations {
+            let raw_version = snap_version.into_inner();
+            if consumed.binary_search(&raw_version).is_ok() {
+                if generation.claim_id.is_some() {
+                    return CapturedFlushEvidence::Unknown(
+                        CapturedFlushUnknownReason::InitialCoverageOverlap,
+                    );
+                }
+                continue;
+            }
+            let Some(debt) = generation
+                .debt
+                .filter(|_| !generation.debt_terminal_unknown)
+            else {
+                return CapturedFlushEvidence::Unknown(
+                    CapturedFlushUnknownReason::NormalGenerationUnquoted,
+                );
+            };
+            let Some(phase) = CapturedNormalFlushPhase::from_internal(generation.phase) else {
+                return CapturedFlushEvidence::Unknown(
+                    CapturedFlushUnknownReason::NormalGenerationTransitioning,
+                );
+            };
+            if generation.claim_id.is_some() == matches!(phase, CapturedNormalFlushPhase::Sealed) {
+                return CapturedFlushEvidence::Unknown(
+                    CapturedFlushUnknownReason::LifecycleInconsistent,
+                );
+            }
+            normal.push(CapturedNormalFlushDebt {
+                snap_version: raw_version,
+                capture_id: generation.claim_id,
+                phase,
+                debt,
+            });
+        }
+        CapturedFlushEvidence::Known(CapturedFlushView {
+            shard_id,
+            shard_ver,
+            incarnation,
+            revision: self.revision.load(Ordering::Relaxed),
+            initial,
+            normal,
         })
     }
 
@@ -1430,12 +1545,140 @@ pub struct InitialFlushTaskDebt {
     pub base_version: u64,
     /// Captured snapshot data sequence.
     pub data_sequence: u64,
-    /// Exact immutable memtables selected by this captured task.
+    /// Exact immutable memtables materialized by this captured task.
     pub memtable_versions: Vec<u64>,
+    /// Exact immutable generations removed when this initial flush applies,
+    /// including empty, property-only and out-of-range generations.
+    pub consumed_memtable_versions: Vec<u64>,
     /// Current worker/proposal lifecycle phase.
     pub phase: InitialFlushPhase,
     /// Upper bound for this one initial-flush ChangeSet only.
     pub debt: InitialFlushDebt,
+}
+
+/// One coherent, revisioned view of flush work whose immutable inputs have
+/// already been captured by this process. It deliberately excludes the
+/// writable memtable, accepted-but-not-applied input, future switches and all
+/// physical owner IO; consequently it cannot by itself authorize Witness
+/// owner selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CapturedFlushEvidence {
+    /// Initial coverage and every remaining immutable generation are proven
+    /// under one ledger lock.
+    Known(CapturedFlushView),
+    /// The captured immutable/task scope cannot be proven coherently.
+    Unknown(CapturedFlushUnknownReason),
+}
+
+/// Reason the captured immutable/task scope must remain fail-closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapturedFlushUnknownReason {
+    /// No installed shard exists.
+    ShardMissing,
+    /// The installed shard version differs from the requested version.
+    ShardVersionChanged,
+    /// The installed shard was replaced while evidence was captured.
+    ShardReplaced,
+    /// No ledger record exists for the installed shard.
+    LedgerMissing,
+    /// The ledger belongs to another version or process-local incarnation.
+    LedgerIdentityChanged,
+    /// The ledger changed after the coherent view was released.
+    LedgerChanged,
+    /// Initial flush is required but no task owns its captured snapshot.
+    InitialTaskNotCaptured,
+    /// The captured initial task has no valid result upper bound.
+    InitialTaskUnquoted,
+    /// Selected/consumed identities are inconsistent with this ledger.
+    InitialCoverageIncomplete,
+    /// A consumed generation also has independently claimed normal work.
+    InitialCoverageOverlap,
+    /// A remaining generation is still publishing its immutable quote.
+    NormalGenerationTransitioning,
+    /// A remaining generation has no valid normal-flush upper bound.
+    NormalGenerationUnquoted,
+    /// Claim ownership and lifecycle phase contradict each other.
+    LifecycleInconsistent,
+}
+
+/// Captured initial task plus normal generations not consumed by it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturedFlushView {
+    /// Installed shard identifier.
+    pub shard_id: u64,
+    /// Installed shard epoch version.
+    pub shard_ver: u64,
+    /// Process-local shard identity.
+    pub incarnation: u64,
+    /// Revision shared by the initial and normal portions of this view.
+    pub revision: u64,
+    /// Captured initial task, absent only after initial flush has applied.
+    pub initial: Option<InitialFlushTaskDebt>,
+    /// Remaining normal generations, including claimed in-flight tasks.
+    pub normal: Vec<CapturedNormalFlushDebt>,
+}
+
+/// One remaining immutable generation and its current captured-task state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapturedNormalFlushDebt {
+    /// Memtable snapshot version.
+    pub snap_version: u64,
+    /// Current claim identity, or None while the generation is merely sealed.
+    pub capture_id: Option<u64>,
+    /// Worker/proposal lifecycle for this generation.
+    pub phase: CapturedNormalFlushPhase,
+    /// Proven metadata bound for its eventual normal-flush ChangeSet.
+    pub debt: NormalFlushDebt,
+}
+
+/// Captured normal-flush lifecycle exposed by the coherent evidence view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapturedNormalFlushPhase {
+    /// Registered immutable generation not yet claimed by a task.
+    Sealed,
+    /// Task published to the worker queue.
+    Queued,
+    /// Worker is preparing or persisting the immutable input.
+    Running,
+    /// Validated result waits behind older shard work.
+    ResultReady,
+    /// Result is routed to Raft but not yet accepted.
+    Routed,
+    /// Result was accepted under this Raft proposal identity.
+    Proposed {
+        /// Raft term at local proposal acceptance.
+        term: u64,
+        /// Raft log index at local proposal acceptance.
+        index: u64,
+    },
+    /// The same proposal committed and is waiting for apply.
+    Committed {
+        /// Raft term of the committed proposal.
+        term: u64,
+        /// Raft log index of the committed proposal.
+        index: u64,
+    },
+}
+
+impl CapturedNormalFlushPhase {
+    fn from_internal(phase: ObligationPhase) -> Option<Self> {
+        Some(match phase {
+            ObligationPhase::Transitioning(_) => return None,
+            ObligationPhase::Sealed => Self::Sealed,
+            ObligationPhase::Queued => Self::Queued,
+            ObligationPhase::Running => Self::Running,
+            ObligationPhase::ResultReady => Self::ResultReady,
+            ObligationPhase::Routed => Self::Routed,
+            ObligationPhase::Proposed(id) => Self::Proposed {
+                term: id.term,
+                index: id.index,
+            },
+            ObligationPhase::Committed(id) => Self::Committed {
+                term: id.term,
+                index: id.index,
+            },
+        })
+    }
 }
 
 /// A read-only view of normal-flush metadata debt for one installed shard.
@@ -1620,6 +1863,79 @@ mod tests {
         assert_eq!(snapshot.known_generations, 1);
         assert_eq!(snapshot.unknown_generations, 1);
         assert_eq!(snapshot.change_set_bytes, 300);
+    }
+
+    #[test]
+    fn test_captured_view_unions_initial_consumed_set_and_remaining_normal_work() {
+        let ledger = FlushObligationLedger::new();
+        ledger.replace_shard(
+            7,
+            3,
+            11,
+            true,
+            [
+                (SnapVersion::from(103), Some(debt(103))),
+                (SnapVersion::from(106), Some(debt(106))),
+                (SnapVersion::from(109), Some(debt(109))),
+                (SnapVersion::from(120), Some(debt(120))),
+            ],
+        );
+        let initial = ledger
+            .claim_initial(7, 3, 11, 100, 10, vec![106, 109], vec![103, 106, 109])
+            .unwrap();
+        initial.worker_started();
+        initial.quote(Some(InitialFlushDebt {
+            change_set_bytes: 4096,
+            l0_files: 2,
+        }));
+
+        let CapturedFlushEvidence::Known(view) = ledger.captured_evidence(7, 3, 11) else {
+            panic!("exact initial coverage should produce one coherent view");
+        };
+        let initial_view = view.initial.unwrap();
+        assert_eq!(initial_view.memtable_versions, vec![106, 109]);
+        assert_eq!(initial_view.consumed_memtable_versions, vec![103, 106, 109]);
+        assert_eq!(
+            view.normal
+                .iter()
+                .map(|generation| generation.snap_version)
+                .collect::<Vec<_>>(),
+            vec![120]
+        );
+
+        let normal = ledger.claim(7, 3, 11, SnapVersion::from(120)).unwrap();
+        let CapturedFlushEvidence::Known(claimed) = ledger.captured_evidence(7, 3, 11) else {
+            panic!("a claimed remaining task is part of captured evidence");
+        };
+        assert!(claimed.normal[0].capture_id.is_some());
+        assert_eq!(claimed.normal[0].phase, CapturedNormalFlushPhase::Queued);
+        drop(normal);
+
+        let overlap = ledger.claim(7, 3, 11, SnapVersion::from(103)).unwrap();
+        assert_eq!(
+            ledger.captured_evidence(7, 3, 11),
+            CapturedFlushEvidence::Unknown(CapturedFlushUnknownReason::InitialCoverageOverlap)
+        );
+        drop(overlap);
+    }
+
+    #[test]
+    fn test_captured_view_rejects_incomplete_initial_coverage() {
+        let ledger = FlushObligationLedger::new();
+        ledger.replace_shard(7, 3, 11, true, [(SnapVersion::from(106), Some(debt(106)))]);
+        let initial = ledger
+            .claim_initial(7, 3, 11, 100, 10, vec![106], vec![106, 109])
+            .unwrap();
+        initial.worker_started();
+        initial.quote(Some(InitialFlushDebt {
+            change_set_bytes: 4096,
+            l0_files: 1,
+        }));
+
+        assert_eq!(
+            ledger.captured_evidence(7, 3, 11),
+            CapturedFlushEvidence::Unknown(CapturedFlushUnknownReason::InitialCoverageIncomplete)
+        );
     }
 
     #[test]
@@ -1878,6 +2194,10 @@ mod tests {
             ledger.snapshot().entries[0].phase,
             NormalFlushObligationPhase::Running
         );
+        let CapturedFlushEvidence::Known(running) = ledger.captured_evidence(7, 3, 11) else {
+            panic!("running normal task must remain captured");
+        };
+        assert_eq!(running.normal[0].phase, CapturedNormalFlushPhase::Running);
         let mut change = ChangeSet::new();
         change.set_shard_id(7);
         change.set_shard_ver(3);

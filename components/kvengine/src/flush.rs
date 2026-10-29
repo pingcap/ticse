@@ -1253,6 +1253,7 @@ mod tests {
                     initial.base_version,
                     initial.data_sequence,
                     vec![],
+                    vec![],
                 )
                 .unwrap()
         };

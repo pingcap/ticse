@@ -10,7 +10,7 @@ fn new_ledger() -> Arc<FlushObligationLedger> {
 
 fn claim(ledger: &Arc<FlushObligationLedger>) -> InitialFlushObligation {
     ledger
-        .claim_initial(7, 3, 11, 100, 10, vec![106, 109])
+        .claim_initial(7, 3, 11, 100, 10, vec![106, 109], vec![103, 106, 109])
         .unwrap()
 }
 
@@ -48,7 +48,7 @@ fn test_initial_flush_obligation_follows_result_proposal_and_apply() {
     let token = claim(&ledger);
     assert!(
         ledger
-            .claim_initial(7, 3, 11, 100, 10, vec![106, 109])
+            .claim_initial(7, 3, 11, 100, 10, vec![106, 109], vec![103, 106, 109],)
             .is_none()
     );
     assert_eq!(
@@ -62,6 +62,7 @@ fn test_initial_flush_obligation_follows_result_proposal_and_apply() {
     let task = running.task.unwrap();
     assert_eq!(task.phase, InitialFlushPhase::Running);
     assert_eq!(task.memtable_versions, vec![106, 109]);
+    assert_eq!(task.consumed_memtable_versions, vec![103, 106, 109]);
     assert_eq!(task.debt, debt());
     // An initial-task quote does not make normal or writable debt complete.
     assert_eq!(
@@ -180,7 +181,7 @@ fn test_initial_flush_claim_is_rebuilt_after_restart_and_replacement() {
 
     ledger.replace_shard(7, 3, 12, true, []);
     let current = ledger
-        .claim_initial(7, 3, 12, 100, 10, vec![106, 109])
+        .claim_initial(7, 3, 12, 100, 10, vec![106, 109], vec![103, 106, 109])
         .unwrap();
     current.worker_started();
     current.quote(Some(debt()));
