@@ -1862,6 +1862,7 @@ impl<E: Engine> Endpoint<E> {
         if cop_response_hold_keyspace_id == Some(tracker.req_ctx.context.get_keyspace_id())
             && !cop_response_hold_duration.is_zero()
         {
+            drop(handler);
             tikv_util::retry::sleep_async(cop_response_hold_duration).await;
         }
         Ok(output)
