@@ -374,6 +374,7 @@ pub(crate) enum IoWorkerTask {
     /// An ordered persistence fence. Completion is sent only after every IO
     /// task received before this marker has crossed the RFEngine persistence
     /// boundary. It never waits for tasks queued after the marker.
+    #[allow(dead_code)] // Constructed by the production W pre-step selector.
     Barrier {
         completion: SyncSender<()>,
     },
