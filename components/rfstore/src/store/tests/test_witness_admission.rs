@@ -1182,9 +1182,11 @@ fn test_active_owner_handle_ready_publishes_projected_split_task() {
         assert!(context.add_dependents.borrow().is_empty());
         assert!(context.remove_dependents.is_empty());
         assert_eq!(context.persist_readies.len(), 1);
+        assert_eq!(context.raft_wb_entry_trackers.len(), 1);
         assert!(io_receiver.try_recv().is_err());
         assert_eq!(owner.record().unwrap().io_used(), owner_usage);
         let persisted = context.persist_readies.pop().unwrap();
+        context.raft_wb_entry_trackers.clear();
         fsm.peer
             .on_persist_ready(&mut context, persisted.ready_number);
     }
