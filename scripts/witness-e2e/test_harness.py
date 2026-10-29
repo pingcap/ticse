@@ -1533,6 +1533,32 @@ class ComparisonTests(unittest.TestCase):
             self.assertAlmostEqual(result['runtime_process_usage']['comparison'][
                 'total_average_cpu_cores']['control'],.6)
 
+    def test_comparison_selects_matching_named_density_and_steady_stages(self):
+        with tempfile.TemporaryDirectory() as raw:
+            witness,control=self.paired(Path(raw))
+            for directory in (witness,control):
+                density_intent=json.loads((directory/'density-intent.json').read_text())
+                density={**json.loads((directory/'density.json').read_text()),
+                         'density_label':'postbalance'}
+                steady_intent={**json.loads((directory/'steady-intent.json').read_text()),
+                               'density_label':'postbalance','steady_label':'paired-write50'}
+                steady={**json.loads((directory/'steady.json').read_text()),
+                        'density_label':'postbalance','steady_label':'paired-write50'}
+                (directory/'density-intent-postbalance.json').write_text(json.dumps(
+                    {**density_intent,'density_label':'postbalance'}))
+                (directory/'density-postbalance.json').write_text(json.dumps(density))
+                (directory/'steady-intent-paired-write50.json').write_text(json.dumps(steady_intent))
+                (directory/'steady-paired-write50.json').write_text(json.dumps(steady))
+                (directory/'density.json').write_text('{}')
+                (directory/'steady.json').write_text('{}')
+            result=compare.compare_runs(
+                witness,control,density_label='postbalance',steady_label='paired-write50')
+            self.assertEqual(result['matched_evidence']['density_label'],'postbalance')
+            self.assertEqual(result['matched_evidence']['steady_label'],'paired-write50')
+            self.assertRegex(result['comparison_tool_sha256'],r'^[0-9a-f]{64}$')
+            with self.assertRaises(ValueError):
+                compare.compare_runs(witness,control,density_label='../escape')
+
     def test_comparison_includes_matched_live_pd_and_pd_down_rto(self):
         with tempfile.TemporaryDirectory() as raw:
             witness,control=self.paired(Path(raw))

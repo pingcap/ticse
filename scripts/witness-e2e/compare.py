@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import math
 import os
@@ -44,6 +45,13 @@ def load(directory: Path, name: str):
     if not isinstance(value, dict):
         raise RuntimeError(f"{name} in {directory} must be a JSON object")
     return value
+
+
+def stage_file(prefix, label):
+    """Return the immutable evidence filename selected for one comparison stage."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", label):
+        raise ValueError("stage label must be 1-32 lowercase letters, digits or hyphens")
+    return prefix + (".json" if label == "default" else "-" + label + ".json")
 
 
 def finite_number(value, name, *, positive=False):
@@ -378,9 +386,9 @@ def summarize_node_hardware(identity, environment, stores):
             "scope": evidence.get("scope")}
 
 
-def validate_density(directory, profile):
-    intent = load(directory, "density-intent.json")
-    result = load(directory, "density.json")
+def validate_density(directory, profile, label="default"):
+    intent = load(directory, stage_file("density-intent", label))
+    result = load(directory, stage_file("density", label))
     require_equal(intent, result, MATCHED_DENSITY_FIELDS, "density result and intent")
     if result.get("actual_table_regions") != intent.get("target_regions"):
         raise RuntimeError("density run did not reach its exact table Region target")
@@ -411,9 +419,9 @@ def validate_density(directory, profile):
     return intent, result
 
 
-def validate_steady(directory, density):
-    intent = load(directory, "steady-intent.json")
-    result = load(directory, "steady.json")
+def validate_steady(directory, density, label="default"):
+    intent = load(directory, stage_file("steady-intent", label))
+    result = load(directory, stage_file("steady", label))
     workload = result.get("workload")
     if not isinstance(workload, dict):
         raise RuntimeError("steady result omitted its workload summary")
@@ -730,7 +738,8 @@ def price_result(path, witness_identity, control_identity):
             "savings_percent": (control_total - witness_total) / control_total * 100}
 
 
-def compare_runs(witness_directory: Path, control_directory: Path, pricing_path: Path | None = None):
+def compare_runs(witness_directory: Path, control_directory: Path, pricing_path: Path | None = None,
+                 *, density_label="default", steady_label="default"):
     witness_directory = witness_directory.resolve()
     control_directory = control_directory.resolve()
     if witness_directory == control_directory:
@@ -764,9 +773,11 @@ def compare_runs(witness_directory: Path, control_directory: Path, pricing_path:
     witness_nodes = summarize_node_hardware(witness_identity, witness_environment, witness_stores)
     control_nodes = summarize_node_hardware(control_identity, control_environment, control_stores)
 
-    witness_density_intent, witness_density = validate_density(witness_directory, shape(witness_shape))
+    witness_density_intent, witness_density = validate_density(
+        witness_directory, shape(witness_shape), density_label)
     control_density_intent, control_density = validate_density(control_directory,
-                                                               shape(control_identity["shape"]))
+                                                               shape(control_identity["shape"]),
+                                                               density_label)
     require_equal(witness_density_intent, control_density_intent, MATCHED_DENSITY_FIELDS,
                   "density intent")
     require_equal(witness_density["data"], control_density["data"], MATCHED_DATA_FIELDS,
@@ -774,8 +785,10 @@ def compare_runs(witness_directory: Path, control_directory: Path, pricing_path:
     if witness_density["total_region_count"] != control_density["total_region_count"]:
         raise RuntimeError("total Region count differs between arms")
 
-    witness_steady_intent, witness_steady = validate_steady(witness_directory, witness_density)
-    control_steady_intent, control_steady = validate_steady(control_directory, control_density)
+    witness_steady_intent, witness_steady = validate_steady(
+        witness_directory, witness_density, steady_label)
+    control_steady_intent, control_steady = validate_steady(
+        control_directory, control_density, steady_label)
     require_equal(witness_steady_intent, control_steady_intent, MATCHED_STEADY_FIELDS,
                   "steady workload intent")
 
@@ -834,6 +847,7 @@ def compare_runs(witness_directory: Path, control_directory: Path, pricing_path:
                                     witness_identity["density_mode"])
 
     return {"schema_version": 1, "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "comparison_tool_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             "arms": {"witness": {"run_id": witness_identity["run_id"], "shape": witness_shape,
                                    "directory": str(witness_directory)},
                      "control": {"run_id": control_identity["run_id"],
@@ -842,6 +856,8 @@ def compare_runs(witness_directory: Path, control_directory: Path, pricing_path:
             "matched_evidence": {"tikv_sha": witness_identity["tikv_sha"],
                                   "pd_sha": witness_identity["pd_sha"],
                                   "runtime_tikv_image": witness_image,
+                                  "density_label": density_label,
+                                  "steady_label": steady_label,
                                   "density_intent": witness_density_intent,
                                   "density_data": witness_density["data"],
                                   "total_region_count": witness_density["total_region_count"],
@@ -905,9 +921,12 @@ def main():
     parser.add_argument("--control", required=True, type=Path)
     parser.add_argument("--pricing", type=Path,
                         help="optional provenance-stamped total-owned-testbed pricing JSON")
+    parser.add_argument("--density-label", default="default")
+    parser.add_argument("--steady-label", default="default")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
-    result = compare_runs(args.witness, args.control, args.pricing)
+    result = compare_runs(args.witness, args.control, args.pricing,
+                          density_label=args.density_label, steady_label=args.steady_label)
     save(args.output, result)
     print(json.dumps({"output": str(args.output.resolve()), "witness": result["arms"]["witness"],
                       "control": result["arms"]["control"], "cost_status": result["cost"]["status"]},
