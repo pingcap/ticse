@@ -21,7 +21,7 @@ fn pressure_full_env() -> (PeerFsm, RaftContext, TempDir) {
     (fsm, context, directory)
 }
 
-fn request_pressure(fsm: &mut PeerFsm, context: &RaftContext) -> WitnessLogPressure {
+fn request_pressure(fsm: &mut PeerFsm, context: &mut RaftContext) -> WitnessLogPressure {
     let mut message = raft::eraftpb::Message::default();
     message.set_to(2);
     message.set_from(fsm.peer.peer_id());
@@ -73,7 +73,7 @@ fn test_witness_pressure_validates_identity_and_blocks_business_but_not_control(
     let mut write = new_valid_read_request(&fsm, CmdType::Put);
     write.mut_header().set_region_id(fsm.region_id());
     assert!(!fsm.peer.witness_blocks_business(&context.cfg, &write));
-    let mut critical = request_pressure(&mut fsm, &context);
+    let mut critical = request_pressure(&mut fsm, &mut context);
     critical.set_response(true);
     critical.set_level(WitnessLogPressureLevel::PressureCritical);
     critical.set_retained_log_bytes(context.cfg.witness_log_retention_hard_limit.0);
@@ -174,7 +174,7 @@ fn test_witness_pressure_startup_requires_full_quorum_or_fresh_w_space() {
         .recent_active = false;
     assert!(!fsm.peer.full_voter_quorum_available(&context.cfg));
     assert!(fsm.peer.witness_blocks_business(&context.cfg, &write));
-    let mut normal = request_pressure(&mut fsm, &context);
+    let mut normal = request_pressure(&mut fsm, &mut context);
     normal.set_response(true);
     normal.set_level(WitnessLogPressureLevel::PressureNormal);
     normal.set_raft_disk_space_known(true);
@@ -302,7 +302,7 @@ fn test_witness_pressure_startup_checks_both_joint_voter_majorities() {
     );
     let write = new_valid_read_request(&fsm, CmdType::Put);
     assert!(fsm.peer.witness_blocks_business(&context.cfg, &write));
-    let mut normal = request_pressure(&mut fsm, &context);
+    let mut normal = request_pressure(&mut fsm, &mut context);
     normal.set_response(true);
     normal.set_level(WitnessLogPressureLevel::PressureNormal);
     normal.set_raft_disk_space_known(true);
