@@ -5,12 +5,17 @@
 //! Full witness admission must account for those separately before accepting
 //! IO.
 
+use std::collections::HashSet;
+
 use bytes::Bytes;
 use kvenginepb::Properties;
+use protobuf::Message;
 use tikv_util::box_err;
 
 use crate::{
-    Error, NUM_CFS, Result, TXN_FILE_REF, is_property_need_flush,
+    Error, NUM_CFS, Result, TXN_FILE_REF,
+    flush::{FlushTask, build_initial_flush_metadata},
+    is_property_need_flush,
     table::{SnapVersion, memtable::CfTable},
     util::TxnFileRefPropertyHelper,
 };
@@ -24,6 +29,85 @@ const L0_CREATE_WRAPPER_BYTES: u64 = 35;
 // quote. Keep one conservative envelope for that property's key/value and
 // protobuf framing rather than coupling this crate to RFStore's private key.
 const FLUSH_WRAPPER_BYTES: u64 = 256;
+// A later RFStore RegionSize::attach adds a 24-byte key and 64-byte value:
+// their protobuf fields need 26 + 66 bytes. Creating/growing Properties
+// contributes at most two more bytes, growing Snapshot's length prefix at
+// most one, and setting shard ID, shard version and sequence to u64::MAX can
+// add at most 11 bytes each. Known growth is at most 128 bytes; reserve another
+// 128 bytes for minor protocol additions. Update the boundary test in
+// test_initial_flush_debt when RFStore adds new fields. Per-memtable
+// NormalFlushDebt already reserves a full flush wrapper; this allowance also
+// covers a task with no memtable output.
+const INITIAL_FLUSH_SCALAR_ALLOWANCE_BYTES: u64 = 256;
+
+/// Conservative metadata size for one captured initial-flush task. This only
+/// quotes its own ChangeSet; it does not include worker queues or owner IO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // The worker-state snapshot will consume this in a later step.
+pub(crate) struct InitialFlushDebt {
+    pub(crate) change_set_bytes: u64,
+    pub(crate) l0_files: u64,
+}
+
+#[allow(dead_code)] // Keep initial flush Unknown until the worker-state contract exists.
+impl InitialFlushDebt {
+    /// Include every inherited file, then bound each selected immutable
+    /// memtable independently. Missing data or summary evidence is an error.
+    pub(crate) fn capture(task: &FlushTask, ignore_columnar_table_load: bool) -> Result<Self> {
+        let initial = task
+            .initial
+            .as_ref()
+            .ok_or_else(|| -> Error { box_err!("initial flush debt requires an initial task") })?;
+        if !initial.shard_data.unloaded_tbls.is_empty() {
+            return Err(box_err!("initial flush debt has unloaded tables"));
+        }
+        let metadata = build_initial_flush_metadata(
+            task,
+            initial,
+            &HashSet::new(),
+            &HashSet::new(),
+            ignore_columnar_table_load,
+        )?;
+        // Serializing the already assembled metadata gives the exact protobuf
+        // size, including every variable-length inherited descriptor. There is
+        // no DFS access. A serialization failure keeps the quote Unknown.
+        let metadata_bytes = metadata
+            .write_to_bytes()
+            .map_err(|err| -> Error { box_err!("initial flush metadata encode: {}", err) })?
+            .len() as u64;
+        let mut change_set_bytes = metadata_bytes
+            .checked_add(INITIAL_FLUSH_SCALAR_ALLOWANCE_BYTES)
+            .ok_or_else(initial_overflow)?;
+        let mut l0_files = metadata.get_initial_flush().l0_creates.len() as u64;
+        for memtable in &initial.mem_tbls {
+            let debt = NormalFlushDebt::capture_immutable(memtable)?;
+            change_set_bytes = change_set_bytes
+                .checked_add(debt.change_set_bytes)
+                .ok_or_else(initial_overflow)?;
+            if metadata.get_initial_flush().has_schema_meta()
+                && !metadata.get_initial_flush().columnar_table_ids.is_empty()
+                && !ignore_columnar_table_load
+            {
+                // Initial flush also appends one unconverted-L0 ID per new
+                // file, unlike a normal flush. Each varint field uses <= 11 B.
+                change_set_bytes = change_set_bytes
+                    .checked_add(debt.l0_files.checked_mul(11).ok_or_else(initial_overflow)?)
+                    .ok_or_else(initial_overflow)?;
+            }
+            l0_files = l0_files
+                .checked_add(debt.l0_files)
+                .ok_or_else(initial_overflow)?;
+        }
+        Ok(Self {
+            change_set_bytes,
+            l0_files,
+        })
+    }
+}
+
+fn initial_overflow() -> Error {
+    box_err!("initial flush metadata debt overflow")
+}
 
 /// An upper bound for one normal-flush metadata command. It is neither the SST
 /// data size nor an owner IO reservation; WAL copies and complete ShardMeta

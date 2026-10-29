@@ -7,6 +7,7 @@ mod test_fts;
 mod test_gc_lock_extra_cf;
 mod test_ia_auto_file;
 mod test_ia_file;
+mod test_initial_flush_debt;
 mod test_storage_class;
 mod test_tombstone_triggered_compaction;
 mod test_txn_file;

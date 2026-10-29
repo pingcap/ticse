@@ -956,6 +956,13 @@ Property handling during flush:
 - Initial flush is for split/merge.
 - Sets shard range bounds and base_version in metadata.
 - Creates L0 files representing a clean shard snapshot.
+- The actual flush performs content overlap checks before the shared, no-IO
+  metadata builder. Its conservative quote includes every inherited row file
+  and adds normal-flush debt for each selected immutable memtable, including
+  the extra unconverted-L0 IDs when columnar tracking is active. Unloaded
+  tables, missing txn-file summaries, invalid properties, and arithmetic
+  overflow leave the quote Unknown. This ChangeSet bound alone does not cover
+  worker queues or a complete owner IO reservation.
 
 ### 14.3 Apply Flush Consistency Checks
 

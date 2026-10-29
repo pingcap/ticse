@@ -175,6 +175,214 @@ impl InitialFlush {
     }
 }
 
+fn filter_initial_flush_properties(
+    properties: &kvenginepb::Properties,
+    version: SnapVersion,
+) -> Result<kvenginepb::Properties> {
+    if properties.keys.len() != properties.values.len() {
+        return Err(tikv_util::box_err!(
+            "initial flush properties have mismatched key/value counts"
+        ));
+    }
+    let mut filtered = kvenginepb::Properties::default();
+    for (key, value) in properties.keys.iter().zip(&properties.values) {
+        if !is_property_need_initial_flush(key) {
+            continue;
+        }
+        let value = if key == TXN_FILE_REF {
+            let mut refs =
+                TxnFileRefPropertyHelper::from_property(Some(Bytes::copy_from_slice(value)))?;
+            refs.clear_finished_txn_file_lock(version);
+            refs.marshall()
+        } else {
+            value.clone()
+        };
+        filtered.mut_keys().push(key.clone());
+        filtered.mut_values().push(value);
+    }
+    Ok(filtered)
+}
+
+/// Assemble the inherited initial-flush metadata without DFS or table IO.
+/// The exclusion sets contain range exclusions already proven by the caller.
+/// Empty sets conservatively include every inherited row file.
+pub(crate) fn build_initial_flush_metadata(
+    task: &FlushTask,
+    flush: &InitialFlush,
+    excluded_l0_positions: &HashSet<usize>,
+    excluded_level_positions: &HashSet<(usize, usize, usize)>,
+    ignore_columnar_table_load: bool,
+) -> Result<pb::ChangeSet> {
+    let mut cs = new_change_set(task.id_ver.id, task.id_ver.ver);
+    let initial_flush = cs.mut_initial_flush();
+    initial_flush.set_outer_start(task.range.outer_start.to_vec());
+    initial_flush.set_outer_end(task.range.outer_end.to_vec());
+    initial_flush.set_inner_key_off(flush.shard_data.inner_key_off as u32);
+    initial_flush.set_base_version(flush.base_version);
+    initial_flush.set_data_sequence(flush.data_sequence);
+    initial_flush.set_max_ts(flush.max_ts);
+    if let Some(props) = &flush.properties {
+        initial_flush.set_properties(filter_initial_flush_properties(
+            props,
+            flush.snap_version(),
+        )?);
+    }
+    let mut l0_ids = HashSet::new();
+    for (l0_position, l0) in flush.shard_data.l0_tbls.iter().enumerate() {
+        if excluded_l0_positions.contains(&l0_position) {
+            continue;
+        }
+        l0_ids.insert(l0.id());
+        initial_flush.mut_l0_creates().push(l0.to_l0_create());
+    }
+    for cf in 0..NUM_CFS {
+        let scf = flush.shard_data.get_cf(cf);
+        for (level_position, lvl) in scf.levels.iter().enumerate() {
+            for (table_position, tbl) in lvl.tables.iter().enumerate() {
+                if excluded_level_positions.contains(&(cf, level_position, table_position)) {
+                    continue;
+                }
+                initial_flush
+                    .mut_table_creates()
+                    .push(tbl.to_table_create(cf, lvl.level));
+            }
+        }
+    }
+
+    for blob in flush.shard_data.blob_tbl_map.values() {
+        initial_flush.mut_blob_creates().push(blob.to_blob_create());
+    }
+    if let Some(schema_file) = &flush.shard_data.schema_file {
+        // After split, the schema file may not overlap the schema file anymore.
+        if schema_file.overlap(
+            &task.range.outer_start,
+            &task.range.outer_end,
+            task.range.keyspace_id,
+        ) {
+            initial_flush.set_schema_meta(schema_file.to_schema_meta());
+
+            if !ignore_columnar_table_load {
+                // Filter out the unconverted_l0s not in the l0s created in this flush.
+                let unconverted_l0s = flush
+                    .shard_data
+                    .col_levels
+                    .unconverted_l0s
+                    .iter()
+                    .filter_map(|l0| {
+                        if l0_ids.contains(&l0.id()) {
+                            Some(l0.id())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                initial_flush.set_unconverted_l0s(unconverted_l0s);
+
+                flush.shard_data.for_each_columnar_level(|cl| {
+                    for col_file in cl.files.iter() {
+                        // TODO: check col_file has_overlap with task.range to avoid useless
+                        // flush.
+                        initial_flush
+                            .mut_columnar_creates()
+                            .push(col_file.to_columnar_create(cl.level));
+                    }
+                    false
+                });
+                if flush.shard_data.col_levels.l2_snap_version.is_not_zero() {
+                    initial_flush.set_columnar_l2_snap_version(
+                        flush.shard_data.col_levels.l2_snap_version.into_inner(),
+                    );
+                }
+
+                initial_flush.set_columnar_table_ids(flush.columnar_table_ids.clone());
+                for vec_idx in flush.shard_data.vector_indexes.get_all() {
+                    initial_flush
+                        .mut_vector_indexes()
+                        .push(vec_idx.to_vector_index_pb());
+                }
+
+                initial_flush.set_fts_indexes(
+                    flush
+                        .shard_data
+                        .fts_levels
+                        .iter_tracked_indexes()
+                        .flat_map(|(table_id, index_metas)| {
+                            index_metas
+                                .keys()
+                                .map(|index_id| {
+                                    let mut tbl_idx_id = kvenginepb::fts::TableIndexId::new();
+                                    tbl_idx_id.set_table_id(*table_id);
+                                    tbl_idx_id.set_index_id(*index_id);
+                                    tbl_idx_id
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .collect::<Vec<_>>()
+                        .into(),
+                );
+                initial_flush.set_fts_index_metas(
+                    flush
+                        .shard_data
+                        .fts_levels
+                        .iter_tracked_index_metas()
+                        .map(|(_, _, meta)| meta.clone())
+                        .collect::<Vec<_>>()
+                        .into(),
+                );
+                initial_flush.set_fts_pending_l0_ids(
+                    flush
+                        .shard_data
+                        .fts_levels
+                        .pending_columnar_l0_ids()
+                        .to_vec(),
+                );
+                initial_flush.set_fts_l0_snap_version(
+                    flush.shard_data.fts_levels.l0_snap_version.into_inner(),
+                );
+                initial_flush.set_fts_l0_files(
+                    flush
+                        .shard_data
+                        .fts_levels
+                        .l0()
+                        .iter()
+                        .map(|file| file.build_info())
+                        .collect::<Vec<_>>()
+                        .into(),
+                );
+                initial_flush.set_fts_l1_files(
+                    flush
+                        .shard_data
+                        .fts_levels
+                        .l1()
+                        .iter()
+                        .map(|file| file.build_info())
+                        .collect::<Vec<_>>()
+                        .into(),
+                );
+                initial_flush.set_fts_l2_files(
+                    flush
+                        .shard_data
+                        .fts_levels
+                        .l2()
+                        .values()
+                        .flat_map(|files| files.iter())
+                        .map(|file| file.build_info())
+                        .collect::<Vec<_>>()
+                        .into(),
+                );
+            }
+        }
+    }
+
+    // If the shard is restored, we need to retain the restore version.
+    if flush.shard_data.restore_version > 0 {
+        let schema_meta = initial_flush.mut_schema_meta();
+        schema_meta.set_restore_version(flush.shard_data.restore_version);
+    }
+
+    Ok(cs)
+}
+
 impl Engine {
     pub(crate) fn run_flush_worker(&self, rx: mpsc::Receiver<FlushMsg>) {
         let concurrency = (SysQuota::cpu_cores_quota() as usize / 3).max(2);
@@ -267,188 +475,36 @@ impl Engine {
             flush.data_sequence,
             flush.columnar_table_ids
         );
-        let mut cs = new_change_set(task.id_ver.id, task.id_ver.ver);
-        let initial_flush = cs.mut_initial_flush();
-        initial_flush.set_outer_start(task.range.outer_start.to_vec());
-        initial_flush.set_outer_end(task.range.outer_end.to_vec());
-        initial_flush.set_inner_key_off(flush.shard_data.inner_key_off as u32);
-        initial_flush.set_base_version(flush.base_version);
-        initial_flush.set_data_sequence(flush.data_sequence);
-        initial_flush.set_max_ts(flush.max_ts);
-        if let Some(props) = flush.properties {
-            let flush_version = SnapVersion::new(flush.base_version, flush.data_sequence);
-            let mut filtered_props = kvenginepb::Properties::default();
-            debug_assert_eq!(props.get_keys().len(), props.get_values().len());
-            for (key, mut val) in props.keys.into_iter().zip(props.values.into_iter()) {
-                if is_property_need_initial_flush(&key) {
-                    if key == TXN_FILE_REF {
-                        val = clear_finished_txn_files(&tag, val, flush_version);
-                    }
-                    filtered_props.mut_keys().push(key);
-                    filtered_props.mut_values().push(val);
-                }
-            }
-            initial_flush.set_properties(filtered_props);
-        }
-        let mut l0_ids = HashSet::new();
-        for l0 in &flush.shard_data.l0_tbls {
+        // Preserve all overlap checks before the pure metadata assembly.
+        let mut excluded_l0_positions = HashSet::new();
+        for (l0_position, l0) in flush.shard_data.l0_tbls.iter().enumerate() {
             if task.table_double_overbound(l0.smallest(), l0.biggest())
                 && !l0.has_data_in_bound(task.range.data_bound())
             {
-                // only double overbound tables may not have any data in the shard range.
-                continue;
+                // Only double-overbound tables may not have data in this range.
+                excluded_l0_positions.insert(l0_position);
             }
-            l0_ids.insert(l0.id());
-            initial_flush.mut_l0_creates().push(l0.to_l0_create());
         }
+        let mut excluded_level_positions = HashSet::new();
         for cf in 0..NUM_CFS {
-            let scf = flush.shard_data.get_cf(cf);
-            for lvl in &scf.levels {
-                for tbl in lvl.tables.iter() {
+            for (level_position, lvl) in flush.shard_data.get_cf(cf).levels.iter().enumerate() {
+                for (table_position, tbl) in lvl.tables.iter().enumerate() {
                     if task.table_double_overbound(tbl.smallest(), tbl.biggest())
                         && !tbl.has_overlap_async(task.range.data_bound()).await
                     {
-                        // only double overbound tables may not have any data in the shard range.
-                        continue;
+                        excluded_level_positions.insert((cf, level_position, table_position));
                     }
-                    initial_flush
-                        .mut_table_creates()
-                        .push(tbl.to_table_create(cf, lvl.level));
                 }
             }
         }
-
-        for blob in flush.shard_data.blob_tbl_map.values() {
-            initial_flush.mut_blob_creates().push(blob.to_blob_create());
-        }
-        if let Some(schema_file) = &flush.shard_data.schema_file {
-            // After split, the schema file may not overlap the schema file anymore.
-            if schema_file.overlap(
-                &task.range.outer_start,
-                &task.range.outer_end,
-                task.range.keyspace_id,
-            ) {
-                initial_flush.set_schema_meta(schema_file.to_schema_meta());
-
-                if !self.opts.ignore_columnar_table_load {
-                    // Filter out the unconverted_l0s not in the l0s created in this flush.
-                    let unconverted_l0s = flush
-                        .shard_data
-                        .col_levels
-                        .unconverted_l0s
-                        .iter()
-                        .filter_map(|l0| {
-                            if l0_ids.contains(&l0.id()) {
-                                Some(l0.id())
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    initial_flush.set_unconverted_l0s(unconverted_l0s);
-
-                    flush.shard_data.for_each_columnar_level(|cl| {
-                        for col_file in cl.files.iter() {
-                            // TODO: check col_file has_overlap with task.range to avoid useless
-                            // flush.
-                            initial_flush
-                                .mut_columnar_creates()
-                                .push(col_file.to_columnar_create(cl.level));
-                        }
-                        false
-                    });
-                    if flush.shard_data.col_levels.l2_snap_version.is_not_zero() {
-                        initial_flush.set_columnar_l2_snap_version(
-                            flush.shard_data.col_levels.l2_snap_version.into_inner(),
-                        );
-                    }
-
-                    initial_flush.set_columnar_table_ids(flush.columnar_table_ids.clone());
-                    for vec_idx in flush.shard_data.vector_indexes.get_all() {
-                        initial_flush
-                            .mut_vector_indexes()
-                            .push(vec_idx.to_vector_index_pb());
-                    }
-
-                    initial_flush.set_fts_indexes(
-                        flush
-                            .shard_data
-                            .fts_levels
-                            .iter_tracked_indexes()
-                            .flat_map(|(table_id, index_metas)| {
-                                index_metas
-                                    .keys()
-                                    .map(|index_id| {
-                                        let mut tbl_idx_id = kvenginepb::fts::TableIndexId::new();
-                                        tbl_idx_id.set_table_id(*table_id);
-                                        tbl_idx_id.set_index_id(*index_id);
-                                        tbl_idx_id
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                            .collect::<Vec<_>>()
-                            .into(),
-                    );
-                    initial_flush.set_fts_index_metas(
-                        flush
-                            .shard_data
-                            .fts_levels
-                            .iter_tracked_index_metas()
-                            .map(|(_, _, meta)| meta.clone())
-                            .collect::<Vec<_>>()
-                            .into(),
-                    );
-                    initial_flush.set_fts_pending_l0_ids(
-                        flush
-                            .shard_data
-                            .fts_levels
-                            .pending_columnar_l0_ids()
-                            .to_vec(),
-                    );
-                    initial_flush.set_fts_l0_snap_version(
-                        flush.shard_data.fts_levels.l0_snap_version.into_inner(),
-                    );
-                    initial_flush.set_fts_l0_files(
-                        flush
-                            .shard_data
-                            .fts_levels
-                            .l0()
-                            .iter()
-                            .map(|file| file.build_info())
-                            .collect::<Vec<_>>()
-                            .into(),
-                    );
-                    initial_flush.set_fts_l1_files(
-                        flush
-                            .shard_data
-                            .fts_levels
-                            .l1()
-                            .iter()
-                            .map(|file| file.build_info())
-                            .collect::<Vec<_>>()
-                            .into(),
-                    );
-                    initial_flush.set_fts_l2_files(
-                        flush
-                            .shard_data
-                            .fts_levels
-                            .l2()
-                            .values()
-                            .flat_map(|files| files.iter())
-                            .map(|file| file.build_info())
-                            .collect::<Vec<_>>()
-                            .into(),
-                    );
-                }
-            }
-        }
-
-        // If the shard is restored, we need to retain the restore version.
-        if flush.shard_data.restore_version > 0 {
-            let schema_meta = initial_flush.mut_schema_meta();
-            schema_meta.set_restore_version(flush.shard_data.restore_version);
-        }
-
+        let mut cs = build_initial_flush_metadata(
+            &task,
+            &flush,
+            &excluded_l0_positions,
+            &excluded_level_positions,
+            self.opts.ignore_columnar_table_load,
+        )?;
+        let initial_flush = cs.mut_initial_flush();
         let (tx, mut rx) = unbounded_channel();
         let mut send_cnt = 0;
         for m in &flush.mem_tbls {
@@ -953,17 +1009,6 @@ pub(crate) fn change_set_snap_version(cs: &kvenginepb::ChangeSet) -> SnapVersion
         return SnapVersion::new(initial_flush.base_version, initial_flush.data_sequence);
     }
     unreachable!("unexpected change set {:?}", cs);
-}
-
-pub(crate) fn clear_finished_txn_files(
-    tag: &ShardTag,
-    v: Vec<u8>,
-    version: SnapVersion,
-) -> Vec<u8> {
-    let mut prop = TxnFileRefPropertyHelper::from_property(Some(Bytes::from(v))).unwrap();
-    prop.clear_finished_txn_file_lock(version);
-    debug!("{} flush mem-table: clear finished txn files", tag; "prop" => ?prop, "version" => version);
-    prop.marshall()
 }
 
 pub(crate) struct FlushResult {
