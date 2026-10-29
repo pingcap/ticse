@@ -1059,6 +1059,12 @@ fn validate_prepaid_owner_batch(
     {
         return Err("Store drain Ready belongs to another peer");
     }
+    if wb
+        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+        .is_none_or(|marker| marker.is_empty())
+    {
+        return Err("Store drain Ready is missing its marker");
+    }
     let peers = wb.get_region_peer_map();
     if !valid_owner_store_state(wb, true)
         || peers.len() != wb.len()
