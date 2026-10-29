@@ -119,7 +119,6 @@ configuration is:
 
 ```toml
 [readpool.unified]
-use-tokio = false
 enable-yatp-keyspace-metrics = true
 
 [readpool.unified.keyspace-fairness]
