@@ -5098,21 +5098,31 @@ fn test_witness_owner_gc_funds_checkpoint_and_isolates_concurrent_peer_write() {
     assert!(io_receiver.try_recv().is_err());
     assert_eq!(owner.record().unwrap().io_used().ready_batches, 2);
 
-    // Sealing keeps current, non-advancing Full-leader heartbeats alive for
-    // quorum, but still rejects anything that could move durable state.
+    // Sealing keeps current Full-leader heartbeats alive for quorum when the
+    // advertised commit is beyond W's log and therefore cannot advance local
+    // durable state. It still rejects anything that could move durable state.
+    let committed = fsm.peer.raft_group.raft.raft_log.committed;
+    let last_index = fsm.peer.raft_group.raft.raft_log.last_index();
+    assert_eq!(committed, last_index);
     let mut heartbeat = RaftMessage::default();
     heartbeat
         .mut_message()
         .set_msg_type(MessageType::MsgHeartbeat);
     heartbeat.mut_message().set_from(2);
     heartbeat.mut_message().set_term(fsm.peer.term());
-    heartbeat
-        .mut_message()
-        .set_commit(fsm.peer.raft_group.raft.raft_log.committed);
+    heartbeat.mut_message().set_commit(committed);
     assert!(fsm.peer.bind_witness_drain_owner(&ctx, &heartbeat));
-    heartbeat
-        .mut_message()
-        .set_commit(fsm.peer.raft_group.raft.raft_log.committed + 1);
+    heartbeat.mut_message().set_commit(committed + 1);
+    assert!(fsm.peer.bind_witness_drain_owner(&ctx, &heartbeat));
+
+    let mut append = heartbeat.clone();
+    append.mut_message().set_msg_type(MessageType::MsgAppend);
+    assert!(!fsm.peer.bind_witness_drain_owner(&ctx, &append));
+
+    // An uncommitted local suffix changes the result: accepting this heartbeat
+    // would advance W's HardState while its physical owner is frozen.
+    fsm.peer.raft_group.raft.raft_log.committed = committed - 1;
+    heartbeat.mut_message().set_commit(committed);
     assert!(!fsm.peer.bind_witness_drain_owner(&ctx, &heartbeat));
     mark_shutdown();
 }

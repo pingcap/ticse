@@ -1930,13 +1930,19 @@ impl Peer {
                 let raft = message.get_message();
                 // Physical owner retirement must not make the surviving Full
                 // leader lose quorum. Only a same-term heartbeat from the
-                // known leader that cannot advance commit is side-effect-free;
-                // entries, snapshots, votes and term/commit changes wait for
-                // owner removal and then retry normally.
+                // known leader that cannot advance the local commit is
+                // side-effect-free. The leader may advertise a newer commit
+                // than W's last log; Raft caps that value at local last_index,
+                // so it is still safe when W has no uncommitted suffix.
+                // Entries, snapshots, votes and effective term/commit changes
+                // wait for owner removal and then retry normally.
                 return raft.get_msg_type() == MessageType::MsgHeartbeat
                     && raft.get_from() == self.leader_id()
                     && raft.get_term() == self.term()
-                    && raft.get_commit() <= self.raft_group.raft.raft_log.committed;
+                    && cmp::min(
+                        raft.get_commit(),
+                        self.raft_group.raft.raft_log.last_index(),
+                    ) <= self.raft_group.raft.raft_log.committed;
             }
         }
         if !message.has_witness_log_pressure()

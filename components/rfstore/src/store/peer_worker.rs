@@ -958,8 +958,10 @@ impl RaftWorker {
 
     /// Reject only retransmittable Raft network input. Local ticks, apply
     /// results and callbacks in the same already-received inbox remain queued.
-    /// Every Raft message at or after the trigger is dropped: a later Append
-    /// may extend the unfunded trigger and must pass a fresh pre-step itself.
+    /// Appends and other state-changing messages at or after the trigger are
+    /// dropped: a later Append may extend the unfunded trigger and must pass a
+    /// fresh pre-step itself. A current, non-advancing leader heartbeat is
+    /// retained because it cannot consume owner IO and preserves quorum.
     fn reject_witness_pre_step_input(&mut self, fence: WitnessPreStepFence, reason: &'static str) {
         if self.deferred_store_msg.take().is_some() {
             warn!(
@@ -988,9 +990,28 @@ impl RaftWorker {
             );
             return;
         };
+        let (term, leader_id, committed, last_index) = {
+            let peer_fsm = inbox.peer.peer_fsm.lock().unwrap();
+            (
+                peer_fsm.peer.term(),
+                peer_fsm.peer.leader_id(),
+                peer_fsm.peer.raft_group.raft.raft_log.committed,
+                peer_fsm.peer.raft_group.raft.raft_log.last_index(),
+            )
+        };
         let mut position = 0usize;
         inbox.msgs.retain(|msg| {
-            let keep = position < trigger || !matches!(msg.as_ref(), PeerMsg::RaftMessage(_));
+            let keep = position < trigger
+                || match msg.as_ref() {
+                    PeerMsg::RaftMessage(message) => {
+                        let raft = message.get_message();
+                        raft.get_msg_type() == raft::eraftpb::MessageType::MsgHeartbeat
+                            && raft.get_term() == term
+                            && raft.get_from() == leader_id
+                            && min(raft.get_commit(), last_index) <= committed
+                    }
+                    _ => true,
+                };
             position += 1;
             keep
         });
@@ -4264,6 +4285,60 @@ mod tests {
         assert!(worker.deferred_store_msg.is_none());
         worker.handle_store_msg();
         assert!(callback_called.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn test_witness_pre_step_denial_keeps_non_advancing_leader_heartbeat() {
+        let (mut worker, peer, _tmp_dir) = new_test_worker();
+        let fence = test_pre_step_fence_for_peer(&peer);
+        let (term, committed, last_index) = {
+            let mut peer_fsm = peer.peer_fsm.lock().unwrap();
+            peer_fsm.peer.raft_group.raft.leader_id = 2;
+            (
+                peer_fsm.peer.term(),
+                peer_fsm.peer.raft_group.raft.raft_log.committed,
+                peer_fsm.peer.raft_group.raft.raft_log.last_index(),
+            )
+        };
+        assert_eq!(committed, last_index);
+        let mut heartbeat = kvproto::raft_serverpb::RaftMessage::default();
+        heartbeat
+            .mut_message()
+            .set_msg_type(raft::eraftpb::MessageType::MsgHeartbeat);
+        heartbeat.mut_message().set_from(2);
+        heartbeat.mut_message().set_term(term);
+        heartbeat.mut_message().set_commit(committed + 1);
+        let inbox = PeerInbox {
+            peer,
+            msgs: vec![
+                Box::new(PeerMsg::RaftMessage(test_pre_step_append(fence))),
+                Box::new(PeerMsg::RaftMessage(heartbeat)),
+                Box::new(PeerMsg::RaftMessage(test_pre_step_append(fence))),
+                Box::new(PeerMsg::Tick),
+            ],
+        };
+        let (generation, completion_tx) = worker
+            .park_peer_inbox_for_witness_pre_step(inbox, 0, fence)
+            .unwrap_or_else(|_| panic!("failed to park peer inbox"));
+        completion_tx
+            .send(WitnessPreStepCompletion {
+                generation,
+                fence,
+                result: WitnessPreStepResult::Denied,
+            })
+            .unwrap();
+
+        worker.poll_witness_pre_step_completion();
+
+        let pending = worker.deferred_peer_inboxes.front().unwrap();
+        assert_eq!(pending.msgs.len(), 2);
+        assert!(matches!(
+            pending.msgs[0].as_ref(),
+            PeerMsg::RaftMessage(message)
+                if message.get_message().get_msg_type()
+                    == raft::eraftpb::MessageType::MsgHeartbeat
+        ));
+        assert!(matches!(pending.msgs[1].as_ref(), PeerMsg::Tick));
     }
 
     #[test]
