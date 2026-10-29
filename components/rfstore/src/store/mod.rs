@@ -35,6 +35,7 @@ pub mod transport;
 pub mod util;
 pub mod witness_admission;
 pub mod witness_drain;
+mod witness_drain_plan;
 mod witness_log_budget;
 mod witness_pressure;
 // A deliberately dark primitive for the future finite Store owner selector.

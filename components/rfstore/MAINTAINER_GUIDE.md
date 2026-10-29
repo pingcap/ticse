@@ -1658,6 +1658,14 @@ must be rechecked against term, epoch, incarnation and tip; the future owner
 selector must separately capture the complete pending Store state overlay.
 Unknown, partial or oversized reads authorize no owner. This raw log evidence
 neither proves metadata durability nor reserves IO.
+The versioned Full-to-W plan is constructed only after business admission is
+closed and Full reaches `applied == commit == last`. It binds one UUID to the
+Full flush-ledger incarnation/revision, writable generation/write sequence,
+and the aggregate future ChangeSet/L0 bounds. Retransmission preserves that
+UUID only while every identity and the sealed Raft frontier still match; any
+change requires a new plan. W rejects unknown plan fields and validates the
+identity, but never treats the aggregate as physical capacity: its exact local
+suffix/metadata projection and all-copy RFEngine quote remain mandatory.
 The Store pre-step frontier parks only a fenced, nonempty witness Append. A
 denied, timed-out or stale selection reopens the frontier only after dropping
 that retransmittable trigger and every later Raft network message already in

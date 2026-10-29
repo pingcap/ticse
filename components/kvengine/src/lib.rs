@@ -76,7 +76,7 @@ pub use dfs::Tagging;
 pub use engine::*;
 pub use error::*;
 use flush::*;
-pub use flush_debt::InitialFlushDebt;
+pub use flush_debt::{InitialFlushDebt, NormalFlushDebt};
 pub use flush_obligation::{
     CapturedFlushDebt, CapturedFlushEvidence, CapturedFlushUnknownReason, CapturedFlushView,
     CapturedNormalFlushDebt, CapturedNormalFlushPhase, CapturedWritableFlushDebt, EngineMetaChange,
