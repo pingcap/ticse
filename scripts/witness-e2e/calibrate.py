@@ -15,6 +15,7 @@ from compare import (
     load,
     require_equal,
     save as save_result,
+    stage_file,
     summarize_node_hardware,
     summarize_mount_usage,
     store_inventory,
@@ -39,7 +40,8 @@ SOURCE_IDENTITY_FIELDS = ("shape", "tikv_sha", "pd_sha", "images", "monitor_imag
                           "node_selection")
 
 
-def stage(directory: Path, policy, policy_sha):
+def stage(directory: Path, policy, policy_sha, *, density_label="default",
+          steady_label="default"):
     directory = directory.resolve()
     identity = load(directory, "identity.json")
     if (identity.get("density_mode") != "high" or identity.get("full_region_limit") is not None
@@ -52,8 +54,8 @@ def stage(directory: Path, policy, policy_sha):
     stores, runtime_image = store_inventory(identity, environment, identity.get("shape"))
     node_hardware = summarize_node_hardware(identity, environment, stores)
     profile = shape(identity["shape"])
-    density_intent, density = validate_density(directory, profile)
-    steady_intent, steady = validate_steady(directory, density)
+    density_intent, density = validate_density(directory, profile, density_label)
+    steady_intent, steady = validate_steady(directory, density, steady_label)
     mount_usage = summarize_mount_usage(steady, stores)
     runtime = summarize_runtime_usage(steady, stores)
     validate_volumes(directory, stores)
@@ -98,6 +100,8 @@ def stage(directory: Path, policy, policy_sha):
         "directory": str(directory),
         "shape": identity["shape"],
         "runtime_tikv_image": runtime_image,
+        "density_label": density_label,
+        "steady_label": steady_label,
         "identity": identity,
         "density_intent": density_intent,
         "density_data": density["data"],
@@ -119,11 +123,17 @@ def stage(directory: Path, policy, policy_sha):
     }
 
 
-def calibrate(directories, policy_path: Path):
+def calibrate(directories, policy_path: Path, *, density_label="default",
+              steady_label="default"):
     if len(directories) < 2:
         raise RuntimeError("calibration requires at least two independently frozen density runs")
     policy, policy_sha = load_policy(policy_path.resolve())
-    stages = [stage(directory, policy, policy_sha) for directory in directories]
+    # Validate labels before reading any run so malformed values cannot select
+    # paths outside the immutable evidence namespace.
+    stage_file("density", density_label)
+    stage_file("steady", steady_label)
+    stages = [stage(directory, policy, policy_sha, density_label=density_label,
+                    steady_label=steady_label) for directory in directories]
     stages.sort(key=lambda value: value["full_peer_count_max"])
     counts = [value["full_peer_count_max"] for value in stages]
     if len(set(counts)) != len(counts):
@@ -179,6 +189,7 @@ def calibrate(directories, policy_path: Path):
     for value in stages:
         compact.append({key: value[key] for key in (
             "run_id", "directory", "shape", "target_table_regions", "total_region_count",
+            "density_label", "steady_label",
             "full_peer_count_min", "full_peer_count_mean", "full_peer_count_max",
             "witness_peer_count_max", "throughput_ops_per_second", "read_p99_microseconds",
             "write_p99_microseconds", "runtime_by_role", "mounted_filesystems_by_role",
@@ -205,9 +216,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy", required=True, type=Path)
     parser.add_argument("--run", required=True, action="append", type=Path)
+    parser.add_argument("--density-label", default="default")
+    parser.add_argument("--steady-label", default="default")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
-    result = calibrate(args.run, args.policy)
+    result = calibrate(args.run, args.policy, density_label=args.density_label,
+                       steady_label=args.steady_label)
     save_result(args.output, result)
     print(json.dumps({"output": str(args.output.resolve()), "status": result["status"],
                       "calibrated_full_region_limit": result["calibrated_full_region_limit"]},

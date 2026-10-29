@@ -1469,6 +1469,30 @@ class ComparisonTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'fault evidence'):
                 calibrate.calibrate([low,middle],policy)
 
+    def test_high_density_calibration_selects_matching_named_stages(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root=Path(raw);policy=write_slo_policy(root)
+            low=self.calibration_stage(root,'density-low',4,100)
+            high=self.calibration_stage(root,'density-high',12,50)
+            for directory in (low,high):
+                for prefix,label in (('density-intent','postbalance'),
+                                     ('density','postbalance'),
+                                     ('steady-intent','paired-write50'),
+                                     ('steady','paired-write50')):
+                    (directory/(prefix+'.json')).rename(
+                        directory/(prefix+'-'+label+'.json'))
+            result=calibrate.calibrate(
+                [high,low],policy,density_label='postbalance',
+                steady_label='paired-write50')
+            self.assertEqual(result['status'],'bracketed')
+            self.assertEqual(result['calibrated_full_region_limit'],3)
+            self.assertEqual({stage['density_label'] for stage in result['stages']},
+                             {'postbalance'})
+            self.assertEqual({stage['steady_label'] for stage in result['stages']},
+                             {'paired-write50'})
+            with self.assertRaisesRegex(ValueError,'stage label'):
+                calibrate.calibrate([low,high],policy,density_label='../escape')
+
     def add_fault(self,directory,mode,region_ids,protocol_bounds,sql_bounds=None):
         density=json.loads((directory/'density.json').read_text())
         ready={str(region_id):{'store_id':2,'term':6,'observed_upper_bound_seconds':bound}

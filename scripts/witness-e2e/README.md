@@ -422,6 +422,7 @@ the operating-limit report with the same policy file:
 ```bash
 python3 scripts/witness-e2e/calibrate.py \
   --policy /private/path/policy.json \
+  --density-label postbalance --steady-label paired-write50 \
   --run "$DENSITY_1" --run "$DENSITY_2" --run "$DENSITY_3" \
   --output "$PRIVATE_REPORT/calibration.json"
 ```
@@ -429,6 +430,9 @@ python3 scripts/witness-e2e/calibrate.py \
 The analyzer requires isolated DFS/run identities, identical source/runtime
 image/data/workload/volume evidence, the same combined SHA-256 of the executable
 harness sources, and strictly increasing per-Full peer counts.
+`--density-label` and `--steady-label` select the same immutable named stage in
+every run; both default to the legacy unnamed stage. A label is evidence
+selection only and never falls back to another file.
 Every high-density stage also validates and retains the per-role mounted
 data/Raft `statfs` capacity and sampled minimum available space.
 It rejects any fault artifact and pass-after-fail sequence. It reports a
