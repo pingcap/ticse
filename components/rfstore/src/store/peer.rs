@@ -1748,6 +1748,15 @@ impl Peer {
         if frontier.applied_index != frontier.commit_index
             || frontier.commit_index != frontier.last_index
             || raft_log.persisted != frontier.last_index
+            || self
+                .raft_group
+                .raft
+                .prs()
+                .get(witness_peer_id)
+                .is_none_or(|progress| progress.matched < frontier.last_index)
+            || self.witness_pressure.as_ref().is_none_or(|pressure| {
+                !pressure.has_durable_drain_source(witness_peer_id, frontier.last_index)
+            })
         {
             return;
         }

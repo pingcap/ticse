@@ -567,6 +567,23 @@ impl WitnessPressure {
             .is_some_and(|pressure| pressure.critical)
     }
 
+    /// A Full drain plan may describe only logs already known durable on W.
+    /// Raft `matched` alone is not enough for this physical admission
+    /// boundary: require a current, known-space critical report whose durable
+    /// index covers the sealed Full source. Unknown/missing reports therefore
+    /// keep plan publication closed.
+    pub fn has_durable_drain_source(&self, peer_id: u64, source_index: u64) -> bool {
+        source_index > 0
+            && self.remote.get(&peer_id).is_some_and(|pressure| {
+                pressure.critical
+                    && pressure.request > 0
+                    && pressure.critical_report.as_ref().is_some_and(|report| {
+                        report.get_raft_disk_space_known()
+                            && report.get_persisted_index() >= source_index
+                    })
+            })
+    }
+
     /// A normal report from an older term/epoch or a stale disk observation
     /// cannot fund a new business prefix when Full voters alone lack quorum.
     pub fn has_current_normal_report(
@@ -937,6 +954,62 @@ mod tests {
         assert!(state.blocks_business());
         state.retain_peers(&[]); // Only committed removal releases this W's obligation.
         assert!(!state.blocks_business());
+    }
+
+    #[test]
+    fn test_drain_source_requires_known_critical_durable_progress() {
+        let cfg = Config::default();
+        let epoch = epoch();
+        let mut state = WitnessPressure::default();
+        let request = state.request(9, &epoch);
+        state.missing_report(4, 9, &epoch);
+        assert!(!state.has_durable_drain_source(4, 11));
+
+        let mut behind = report(
+            &request,
+            WitnessLogPressureLevel::PressureCritical,
+            cfg.witness_log_retention_hard_limit.0,
+            Some(cfg.witness_control_reserve.0 * 4),
+        );
+        behind.set_persisted_index(10);
+        assert_eq!(
+            state.receive_report(4, 9, &epoch, &behind, &cfg),
+            ReportStatus::Accepted
+        );
+        assert!(!state.has_durable_drain_source(4, 11));
+
+        let request = state.request(9, &epoch);
+        let mut durable = report(
+            &request,
+            WitnessLogPressureLevel::PressureCritical,
+            cfg.witness_log_retention_hard_limit.0,
+            Some(cfg.witness_control_reserve.0 * 4),
+        );
+        durable.set_persisted_index(11);
+        assert_eq!(
+            state.receive_report(4, 9, &epoch, &durable, &cfg),
+            ReportStatus::Accepted
+        );
+        assert!(state.has_durable_drain_source(4, 11));
+
+        let request = state.request(9, &epoch);
+        let mut unknown = report(
+            &request,
+            WitnessLogPressureLevel::PressureCritical,
+            cfg.witness_log_retention_hard_limit.0,
+            None,
+        );
+        unknown.set_persisted_index(12);
+        assert_eq!(
+            state.receive_report(4, 9, &epoch, &unknown, &cfg),
+            ReportStatus::Accepted
+        );
+        // Unknown evidence never widens the last known durable source.
+        assert!(state.has_durable_drain_source(4, 11));
+        assert!(!state.has_durable_drain_source(4, 12));
+
+        state.request(10, &epoch);
+        assert!(!state.has_durable_drain_source(4, 11));
     }
 
     #[test]
