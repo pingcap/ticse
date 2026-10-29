@@ -78,10 +78,10 @@ pub use error::*;
 use flush::*;
 pub use flush_debt::InitialFlushDebt;
 pub use flush_obligation::{
-    CapturedFlushEvidence, CapturedFlushUnknownReason, CapturedFlushView, CapturedNormalFlushDebt,
-    CapturedNormalFlushPhase, CapturedWritableFlushDebt, EngineMetaChange, FlushObligation,
-    InitialFlushKnownObligations, InitialFlushObligationEvidence, InitialFlushPhase,
-    InitialFlushTaskDebt, InitialFlushUnknownReason, NormalFlushGenerationDebt,
+    CapturedFlushDebt, CapturedFlushEvidence, CapturedFlushUnknownReason, CapturedFlushView,
+    CapturedNormalFlushDebt, CapturedNormalFlushPhase, CapturedWritableFlushDebt, EngineMetaChange,
+    FlushObligation, InitialFlushKnownObligations, InitialFlushObligationEvidence,
+    InitialFlushPhase, InitialFlushTaskDebt, InitialFlushUnknownReason, NormalFlushGenerationDebt,
     NormalFlushKnownObligations, NormalFlushObligation, NormalFlushObligationEvidence,
     NormalFlushUnknownReason,
 };

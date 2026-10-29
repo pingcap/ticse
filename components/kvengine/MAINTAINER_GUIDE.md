@@ -464,6 +464,12 @@ generation identity. This quote uses current row bounds, final shard properties,
 and already cached txn summaries, never storage IO. Accepted-but-not-applied
 input, future writes, and complete Witness owner IO remain outside the view, so
 captured evidence alone cannot authorize owner selection.
+`CapturedFlushView::aggregate_debt` sums the future ChangeSet count, encoded
+metadata bounds, and L0 descriptors without double-counting generations owned
+by initial flush. This aggregate is still only Full semantic evidence: a drain
+plan must separately seal accepted input and charge SwitchMemTable, Raft entry
+framing, full ShardMeta images, Ready batches, WAL/rlog copies, and MANIFEST
+growth before a Witness can reserve physical IO.
 
 ### 7.3 Flush Scheduling
 

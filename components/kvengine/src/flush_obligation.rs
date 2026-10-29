@@ -1813,6 +1813,68 @@ pub struct CapturedFlushView {
     pub normal: Vec<CapturedNormalFlushDebt>,
 }
 
+impl CapturedFlushView {
+    /// Aggregate every future flush ChangeSet covered by this exact ledger
+    /// revision. The writable generation is counted once because a drain must
+    /// switch and flush it after business input is sealed. Generations consumed
+    /// by the initial task were already removed from `normal` during capture,
+    /// so their debt is never counted twice.
+    ///
+    /// This is semantic Full evidence, not a Witness IO quote. A caller must
+    /// separately account for SwitchMemTable, Raft entry framing, complete
+    /// ShardMeta images, Ready batches and every physical RFEngine copy.
+    pub fn aggregate_debt(&self) -> crate::Result<CapturedFlushDebt> {
+        let mut debt = CapturedFlushDebt {
+            change_sets: 1,
+            change_set_bytes: self.writable.debt.change_set_bytes,
+            l0_files: self.writable.debt.l0_files,
+        };
+        if let Some(initial) = &self.initial {
+            debt.add(initial.debt.change_set_bytes, initial.debt.l0_files)?;
+        }
+        for generation in &self.normal {
+            debt.add(generation.debt.change_set_bytes, generation.debt.l0_files)?;
+        }
+        Ok(debt)
+    }
+}
+
+/// Aggregate metadata debt for the future flush ChangeSets in one coherent
+/// [`CapturedFlushView`]. It deliberately excludes the SwitchMemTable command
+/// and all physical persistence overhead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapturedFlushDebt {
+    /// Number of future EngineMeta ChangeSets, including the writable
+    /// generation's eventual normal flush.
+    pub change_sets: u64,
+    /// Sum of their independently proven encoded ChangeSet upper bounds.
+    pub change_set_bytes: u64,
+    /// Sum of the maximum newly described L0 files.
+    pub l0_files: u64,
+}
+
+impl CapturedFlushDebt {
+    fn add(&mut self, change_set_bytes: u64, l0_files: u64) -> crate::Result<()> {
+        self.change_sets = self
+            .change_sets
+            .checked_add(1)
+            .ok_or_else(captured_flush_debt_overflow)?;
+        self.change_set_bytes = self
+            .change_set_bytes
+            .checked_add(change_set_bytes)
+            .ok_or_else(captured_flush_debt_overflow)?;
+        self.l0_files = self
+            .l0_files
+            .checked_add(l0_files)
+            .ok_or_else(captured_flush_debt_overflow)?;
+        Ok(())
+    }
+}
+
+fn captured_flush_debt_overflow() -> crate::Error {
+    crate::Error::Other(tikv_util::box_err!("captured flush debt overflow"))
+}
+
 /// Stable current writable generation published after one complete Full
 /// apply mutation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2062,6 +2124,72 @@ mod tests {
         obligation.worker_started();
         obligation.result_ready(&change);
         obligation.routed();
+    }
+
+    #[test]
+    fn test_captured_flush_debt_aggregates_each_future_change_set_once() {
+        let view = CapturedFlushView {
+            shard_id: 7,
+            shard_ver: 3,
+            incarnation: 11,
+            revision: 13,
+            writable: CapturedWritableFlushDebt {
+                generation: 17,
+                write_sequence: 19,
+                debt: debt(10),
+            },
+            initial: Some(InitialFlushTaskDebt {
+                capture_id: 23,
+                base_version: 29,
+                data_sequence: 31,
+                memtable_versions: vec![37],
+                consumed_memtable_versions: vec![37, 41],
+                phase: InitialFlushPhase::Queued,
+                debt: InitialFlushDebt {
+                    change_set_bytes: 20,
+                    l0_files: 3,
+                },
+            }),
+            normal: vec![CapturedNormalFlushDebt {
+                snap_version: 43,
+                capture_id: None,
+                phase: CapturedNormalFlushPhase::Sealed,
+                debt: debt(30),
+            }],
+        };
+
+        assert_eq!(
+            view.aggregate_debt().unwrap(),
+            CapturedFlushDebt {
+                change_sets: 3,
+                change_set_bytes: 60,
+                l0_files: 7,
+            }
+        );
+    }
+
+    #[test]
+    fn test_captured_flush_debt_overflow_is_unknown() {
+        let view = CapturedFlushView {
+            shard_id: 7,
+            shard_ver: 3,
+            incarnation: 11,
+            revision: 13,
+            writable: CapturedWritableFlushDebt {
+                generation: 17,
+                write_sequence: 19,
+                debt: debt(u64::MAX),
+            },
+            initial: None,
+            normal: vec![CapturedNormalFlushDebt {
+                snap_version: 43,
+                capture_id: None,
+                phase: CapturedNormalFlushPhase::Sealed,
+                debt: debt(1),
+            }],
+        };
+
+        assert!(view.aggregate_debt().is_err());
     }
 
     #[test]
