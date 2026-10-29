@@ -1669,10 +1669,12 @@ fn test_witness_owner_post_apply_prepays_and_isolates_control_cursor() {
     assert_eq!(fsm.peer.pending_truncate, Some(pending_truncate));
     let ordinary = match io_receiver.try_recv().unwrap().unwrap() {
         IoWorkerTask::IoTask(task) => task,
+        IoWorkerTask::Barrier { .. } => panic!("unexpected IO barrier"),
         IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
     };
     let funded = match io_receiver.try_recv().unwrap().unwrap() {
         IoWorkerTask::IoTask(task) => task,
+        IoWorkerTask::Barrier { .. } => panic!("unexpected IO barrier"),
         IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
     };
     assert!(ordinary.drain_token.is_none());
@@ -4973,10 +4975,12 @@ fn test_witness_owner_gc_funds_checkpoint_and_isolates_concurrent_peer_write() {
     assert!(ctx.raft_wb.is_empty());
     let ordinary = match io_receiver.try_recv().unwrap().unwrap() {
         IoWorkerTask::IoTask(task) => task,
+        IoWorkerTask::Barrier { .. } => panic!("unexpected IO barrier"),
         IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
     };
     let funded = match io_receiver.try_recv().unwrap().unwrap() {
         IoWorkerTask::IoTask(task) => task,
+        IoWorkerTask::Barrier { .. } => panic!("unexpected IO barrier"),
         IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
     };
     assert!(ordinary.drain_token.is_none());
@@ -5081,6 +5085,7 @@ fn test_witness_owner_gc_budget_failure_does_not_advance_memory() {
     ctx.publish_owner_state(cursor, token);
     let prior = match io_receiver.try_recv().unwrap().unwrap() {
         IoWorkerTask::IoTask(task) => task,
+        IoWorkerTask::Barrier { .. } => panic!("unexpected IO barrier"),
         IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
     };
     raft.persist(prior.raft_wb).unwrap();
@@ -5224,6 +5229,7 @@ fn test_witness_owner_gc_crash_child() {
     run_witness_gc_tick(&mut fsm, &mut ctx);
     let funded = match io_receiver.try_recv().unwrap().unwrap() {
         IoWorkerTask::IoTask(task) => task,
+        IoWorkerTask::Barrier { .. } => panic!("unexpected IO barrier"),
         IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
     };
     assert!(funded.drain_token.is_some());

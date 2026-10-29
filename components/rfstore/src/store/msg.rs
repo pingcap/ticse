@@ -7,7 +7,7 @@ use std::{
     collections::VecDeque,
     fmt,
     fmt::Debug,
-    sync::Arc,
+    sync::{Arc, mpsc::SyncSender},
     time::{Duration, Instant as StdInstant},
 };
 
@@ -371,6 +371,12 @@ pub(crate) struct IoTask {
 
 pub(crate) enum IoWorkerTask {
     IoTask(IoTask),
+    /// An ordered persistence fence. Completion is sent only after every IO
+    /// task received before this marker has crossed the RFEngine persistence
+    /// boundary. It never waits for tasks queued after the marker.
+    Barrier {
+        completion: SyncSender<()>,
+    },
     UpdateConfig {
         max_batch_size: Option<usize>,
         min_write_duration: Option<Duration>,

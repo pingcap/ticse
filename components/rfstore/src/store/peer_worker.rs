@@ -1904,6 +1904,7 @@ impl IoWorker {
                 IoWorkerTask::IoTask(io_task) => {
                     let len = self.receiver.len();
                     let mut tasks = Vec::with_capacity(len + 1);
+                    let mut barrier = None;
 
                     let mut total_estimated_size = self.handle_io_task(io_task, &mut tasks);
                     for _ in 0..len {
@@ -1919,6 +1920,10 @@ impl IoWorker {
                             IoWorkerTask::IoTask(io_task) => {
                                 total_estimated_size += self.handle_io_task(io_task, &mut tasks);
                             }
+                            IoWorkerTask::Barrier { completion } => {
+                                barrier = Some(completion);
+                                break;
+                            }
                             IoWorkerTask::UpdateConfig {
                                 max_batch_size,
                                 min_write_duration,
@@ -1929,6 +1934,16 @@ impl IoWorker {
                     }
 
                     self.handle_tasks(tasks);
+                    if let Some(completion) = barrier {
+                        // A dropped or full one-shot receiver means its parked
+                        // admission was abandoned. Never block the IO worker.
+                        let _ = completion.try_send(());
+                    }
+                }
+                IoWorkerTask::Barrier { completion } => {
+                    // FIFO receipt proves all earlier tasks were handled by a
+                    // previous loop iteration. Do not consume later tasks.
+                    let _ = completion.try_send(());
                 }
                 IoWorkerTask::UpdateConfig {
                     max_batch_size,
@@ -2198,7 +2213,7 @@ fn rebuild_cold_deadline_heap_if_needed(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
+    use std::sync::{atomic::AtomicBool, mpsc::sync_channel};
 
     use kvproto::{metapb::Region, raft_serverpb::PeerState};
     use raft_proto::eraftpb::Entry;
@@ -2383,6 +2398,43 @@ mod tests {
                 .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
                 .is_none()
         );
+        sender.send(None).unwrap();
+        worker_thread.join().unwrap();
+        tikv_util::thread_group::mark_shutdown();
+    }
+
+    #[test]
+    fn test_io_barrier_completes_after_prior_persistence() {
+        let (_directory, engine, owner, _region) = new_test_drain_owner();
+        let (mut worker, sender) = new_test_drain_io_worker(&engine, &owner);
+        let worker_thread = std::thread::spawn(move || worker.run());
+
+        let mut batch = WriteBatch::new();
+        batch.set_state(2, 2, 0, b"before-barrier", b"persisted");
+        prepare_and_apply_raft_batch(&engine, &mut batch, None, &[], &[], &[], &[]);
+        sender
+            .send(Some(IoWorkerTask::IoTask(IoTask {
+                dfs_file_adoptions: Vec::new(),
+                readies: Vec::new(),
+                raft_wb: batch,
+                drain_token: None,
+                add_dependents: Vec::new(),
+                remove_dependents: Vec::new(),
+                raft_wb_entry_trackers: Vec::new(),
+                send_time: Instant::now(),
+            })))
+            .unwrap();
+        let (completion, completed) = sync_channel(1);
+        sender
+            .send(Some(IoWorkerTask::Barrier { completion }))
+            .unwrap();
+
+        completed.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            engine.get_state(2, b"before-barrier").as_deref(),
+            Some(&b"persisted"[..])
+        );
+
         sender.send(None).unwrap();
         worker_thread.join().unwrap();
         tikv_util::thread_group::mark_shutdown();

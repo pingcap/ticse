@@ -1073,6 +1073,7 @@ fn test_active_owner_handle_ready_publishes_projected_split_task() {
     assert!(context.remove_dependents.is_empty());
     let mut task = match io_receiver.try_recv().unwrap().unwrap() {
         IoWorkerTask::IoTask(task) => task,
+        IoWorkerTask::Barrier { .. } => panic!("unexpected IO barrier"),
         IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
     };
     assert!(io_receiver.try_recv().is_err());
