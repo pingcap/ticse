@@ -106,8 +106,9 @@ fn test_normal_flush_debt_covers_real_split_outputs_for_both_memtable_backends()
             change.set_sequence(u64::MAX);
             change.mut_flush().set_version(u64::MAX);
             change.mut_flush().set_max_ts(u64::MAX);
-            assert!(change.write_to_bytes().unwrap().len() as u64 <= debt.change_set_bytes);
-            assert!(actual_files as u64 <= debt.l0_files);
+            let result = NormalFlushResult::capture(&change).unwrap();
+            assert!(debt.covers_result(result));
+            assert_eq!(actual_files as u64, result.l0_files);
             assert!(debt.properties_bytes < 4096);
         }
     }
@@ -238,4 +239,34 @@ fn test_normal_flush_debt_checks_wrappers_large_keys_and_arithmetic_overflow() {
     NormalFlushDebt::from_row_bounds(u64::MAX, 0, 0).unwrap_err();
     NormalFlushDebt::from_row_bounds(0, u64::MAX, 0).unwrap_err();
     NormalFlushDebt::from_row_bounds(0, 0, u64::MAX).unwrap_err();
+}
+
+#[test]
+fn test_normal_flush_result_rejects_invalid_or_oversized_metadata() {
+    let debt = NormalFlushDebt::from_row_bounds(0, 0, 0).unwrap();
+    let mut no_flush = ChangeSet::new();
+    no_flush.set_shard_id(1);
+    NormalFlushResult::capture(&no_flush).unwrap_err();
+
+    let mut mismatched = ChangeSet::new();
+    mismatched
+        .mut_flush()
+        .mut_properties()
+        .mut_keys()
+        .push("k".to_owned());
+    NormalFlushResult::capture(&mismatched).unwrap_err();
+
+    let mut oversized = ChangeSet::new();
+    oversized
+        .mut_flush()
+        .mut_properties()
+        .mut_keys()
+        .push("property".to_owned());
+    oversized
+        .mut_flush()
+        .mut_properties()
+        .mut_values()
+        .push(vec![0xff; 1024]);
+    let result = NormalFlushResult::capture(&oversized).unwrap();
+    assert!(!debt.covers_result(result));
 }

@@ -56,6 +56,7 @@ fn test_initial_flush_obligation_follows_result_proposal_and_apply() {
         InitialFlushObligationEvidence::Unknown(InitialFlushUnknownReason::UnquotedTask)
     );
 
+    token.worker_started();
     token.quote(Some(debt()));
     let running = known(&ledger, 11);
     let task = running.task.unwrap();
@@ -81,13 +82,13 @@ fn test_initial_flush_obligation_follows_result_proposal_and_apply() {
     );
     let (_, token) = envelope.into_parts();
     let token = token.unwrap();
-    token.proposed(42);
-    token.committed(42);
+    token.proposed(5, 42);
+    token.committed(5, 42);
     let committed = known(&ledger, 11);
     assert!(committed.revision > running.revision);
     assert_eq!(
         committed.task.unwrap().phase,
-        InitialFlushPhase::Committed(42)
+        InitialFlushPhase::Committed { term: 5, index: 42 }
     );
 
     // Losing a committed callback cannot release debt before published apply.
@@ -103,12 +104,13 @@ fn test_initial_flush_rejection_fences_obsolete_worker_callbacks() {
     let token = claim(&ledger);
     let old_key = token.key;
     let old_claim = token.claim_id;
+    token.worker_started();
     token.quote(Some(debt()));
     token.result_ready(&change());
     let envelope = EngineMetaChange::flush(change(), FlushObligation::initial(token));
     let (_, token) = envelope.into_parts();
     let token = token.unwrap();
-    token.proposed(42);
+    token.proposed(5, 42);
     token.retry();
     assert_eq!(
         ledger.initial_evidence(7, 3, 11),
@@ -116,6 +118,7 @@ fn test_initial_flush_rejection_fences_obsolete_worker_callbacks() {
     );
 
     let replacement = claim(&ledger);
+    replacement.worker_started();
     replacement.quote(Some(debt()));
     let expected = known(&ledger, 11);
     assert_ne!(expected.task.as_ref().unwrap().capture_id, old_claim);
@@ -128,6 +131,7 @@ fn test_initial_flush_rejection_fences_obsolete_worker_callbacks() {
 fn test_initial_flush_conflicting_or_oversized_results_remain_unknown() {
     let ledger = new_ledger();
     let token = claim(&ledger);
+    token.worker_started();
     token.quote(Some(debt()));
     token.quote(Some(InitialFlushDebt {
         change_set_bytes: 512,
@@ -141,6 +145,7 @@ fn test_initial_flush_conflicting_or_oversized_results_remain_unknown() {
     token.retry();
 
     let token = claim(&ledger);
+    token.worker_started();
     token.quote(Some(debt()));
     let mut oversized = change();
     oversized
@@ -158,10 +163,11 @@ fn test_initial_flush_conflicting_or_oversized_results_remain_unknown() {
 fn test_initial_flush_claim_is_rebuilt_after_restart_and_replacement() {
     let ledger = new_ledger();
     let stale = claim(&ledger);
+    stale.worker_started();
     stale.quote(Some(debt()));
     stale.result_ready(&change());
     stale.routed();
-    stale.proposed(42);
+    stale.proposed(5, 42);
 
     // Recovery creates a new local ledger from the still-incomplete shard;
     // neither a quote nor an accepted proposal is inferred from the old task.
@@ -176,9 +182,10 @@ fn test_initial_flush_claim_is_rebuilt_after_restart_and_replacement() {
     let current = ledger
         .claim_initial(7, 3, 12, 100, 10, vec![106, 109])
         .unwrap();
+    current.worker_started();
     current.quote(Some(debt()));
     let expected = known(&ledger, 12);
-    stale.committed(42);
+    stale.committed(5, 42);
     stale.retry();
     assert_eq!(known(&ledger, 12), expected);
     assert_eq!(
@@ -191,6 +198,7 @@ fn test_initial_flush_claim_is_rebuilt_after_restart_and_replacement() {
 fn test_initial_flush_result_cannot_exceed_quoted_l0_count() {
     let ledger = new_ledger();
     let token = claim(&ledger);
+    token.worker_started();
     token.quote(Some(debt()));
     let mut result = change();
     for id in 1..=4 {

@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 
 use bytes::Bytes;
-use kvenginepb::Properties;
+use kvenginepb::{ChangeSet, Properties};
 use protobuf::Message;
 use tikv_util::box_err;
 
@@ -130,7 +130,55 @@ pub struct NormalFlushDebt {
     pub properties_bytes: u64,
 }
 
+/// Exact metadata footprint observed after one normal-flush worker finishes.
+/// This is captured before RFStore appends its bounded recovery-size property.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NormalFlushResult {
+    change_set_bytes: u64,
+    l0_files: u64,
+    properties_bytes: u64,
+}
+
+impl NormalFlushResult {
+    pub(crate) fn capture(change: &ChangeSet) -> Result<Self> {
+        if !change.has_flush() {
+            return Err(box_err!("normal flush result has no Flush command"));
+        }
+        let properties = change.get_flush().get_properties();
+        if properties.keys.len() != properties.values.len() {
+            return Err(box_err!(
+                "normal flush result has mismatched property key/value counts"
+            ));
+        }
+        let change_set_bytes = change
+            .write_to_bytes()
+            .map_err(|err| -> Error { box_err!("normal flush result encode: {}", err) })?
+            .len() as u64;
+        let l0_files = (change.get_flush().get_l0_creates().len() as u64)
+            .checked_add(if change.get_flush().has_l0_create() {
+                1
+            } else {
+                0
+            })
+            .ok_or_else(overflow)?;
+        Ok(Self {
+            change_set_bytes,
+            l0_files,
+            properties_bytes: properties_bound(properties)?,
+        })
+    }
+}
+
 impl NormalFlushDebt {
+    /// Check the worker result against the immutable generation's captured
+    /// upper bounds. The ChangeSet bound already reserves RFStore's later
+    /// fixed-size metadata expansion.
+    pub(crate) fn covers_result(&self, result: NormalFlushResult) -> bool {
+        result.change_set_bytes <= self.change_set_bytes
+            && result.l0_files <= self.l0_files
+            && result.properties_bytes <= self.properties_bytes
+    }
+
     /// Quote from independently proven upper bounds. `entries` includes every
     /// CF/version that could reach the flush iterator; `key_bytes` includes
     /// their complete inner keys. Ref-log bytes are not txn-file row bounds.

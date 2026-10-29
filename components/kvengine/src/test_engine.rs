@@ -757,11 +757,11 @@ mod tests {
         assert_ne!(second_task.capture_id, first_task.capture_id);
         let (mut change, token) = second.into_parts();
         let token = token.unwrap();
-        token.proposed(10);
-        token.committed(10);
+        token.proposed(2, 10);
+        token.committed(2, 10);
         assert_eq!(
             initial_task_evidence(&engine).phase,
-            InitialFlushPhase::Committed(10)
+            InitialFlushPhase::Committed { term: 2, index: 10 }
         );
 
         change.set_sequence(10);
@@ -789,7 +789,7 @@ mod tests {
         let old_incarnation = engine.get_shard(1).unwrap().flush_incarnation();
         let (_, old_token) = old_change.into_parts();
         let old_token = old_token.unwrap();
-        old_token.proposed(10);
+        old_token.proposed(2, 10);
         // The proposal callback is retained across this simulated process
         // boundary; the new engine must rebuild from persisted shard metadata.
         drop(engine);
@@ -806,7 +806,7 @@ mod tests {
         engine.set_shard_active(1, true);
         let current = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
         let expected = initial_task_evidence(&engine);
-        old_token.committed(10);
+        old_token.committed(2, 10);
         drop(old_token);
         assert_eq!(initial_task_evidence(&engine), expected);
 

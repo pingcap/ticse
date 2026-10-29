@@ -133,6 +133,14 @@ impl FlushTask {
         }
     }
 
+    fn mark_flush_worker_started(&self) {
+        if let Some(obligation) = self.flush_obligation.as_ref() {
+            if let Some(obligation) = obligation.lock().unwrap().as_ref() {
+                obligation.worker_started();
+            }
+        }
+    }
+
     fn record_flush_result(&self, change: &pb::ChangeSet) {
         if let Some(obligation) = self.flush_obligation.as_ref() {
             if let Some(obligation) = obligation.lock().unwrap().as_ref() {
@@ -857,6 +865,7 @@ impl FlushWorker {
             let id_ver = task.id_ver;
             let shard_incarnation = task.shard_incarnation;
             tikv_util::set_current_region(id_ver.id);
+            task.mark_flush_worker_started();
             task.quote_initial_obligation(engine.opts.ignore_columnar_table_load);
             let res = match task.resolve_encryption_key() {
                 Ok(()) if task.normal.is_some() => engine.flush_normal(task).await,
@@ -1248,6 +1257,7 @@ mod tests {
                 .unwrap()
         };
         let task = FlushTask::new_initial(&shard, initial.clone(), claim());
+        task.mark_flush_worker_started();
         task.quote_initial_obligation(false);
         let mut old_manager = ShardTaskManager::new();
         assert!(old_manager.enqueue_task(&task));
@@ -1257,6 +1267,7 @@ mod tests {
         assert!(delayed_worker.take_flush_obligation().is_none());
 
         let current = FlushTask::new_initial(&shard, initial.clone(), claim());
+        current.mark_flush_worker_started();
         current.quote_initial_obligation(false);
         let mut manager = ShardTaskManager::new();
         manager.term = old_term + 1;

@@ -18,7 +18,7 @@ use kvenginepb::ChangeSet;
 use protobuf::Message;
 
 use crate::{
-    flush_debt::{InitialFlushDebt, NormalFlushDebt},
+    flush_debt::{InitialFlushDebt, NormalFlushDebt, NormalFlushResult},
     table::SnapVersion,
 };
 
@@ -26,9 +26,18 @@ use crate::{
 enum ObligationPhase {
     Transitioning(u64),
     Sealed,
-    ChangeSetReady,
-    Proposed(u64),
-    Committed(u64),
+    Queued,
+    Running,
+    ResultReady,
+    Routed,
+    Proposed(FlushProposalId),
+    Committed(FlushProposalId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FlushProposalId {
+    term: u64,
+    index: u64,
 }
 
 #[derive(Debug)]
@@ -396,6 +405,7 @@ impl FlushObligationLedger {
         let claim_id = self.next_claim_id.fetch_add(1, Ordering::Relaxed);
         assert_ne!(claim_id, 0, "normal flush obligation claim id wrapped");
         generation.claim_id = Some(claim_id);
+        generation.phase = ObligationPhase::Queued;
         self.advance_revision();
         Some(NormalFlushObligation {
             ledger: self.clone(),
@@ -477,7 +487,8 @@ impl FlushObligationLedger {
         if shard.initial_task.as_ref().is_some_and(|task| {
             task.key == key
                 && task.claim_id == claim_id
-                && ((explicit_rejection && !matches!(task.phase, InitialFlushPhase::Committed(_)))
+                && ((explicit_rejection
+                    && !matches!(task.phase, InitialFlushPhase::Committed { .. }))
                     || matches!(
                         task.phase,
                         InitialFlushPhase::Queued
@@ -633,11 +644,43 @@ impl FlushObligationLedger {
         let Some(generation) = shard.generations.get_mut(&key.snap_version) else {
             return;
         };
-        if generation.claim_id == Some(claim_id) {
+        if generation.claim_id == Some(claim_id)
+            && !matches!(generation.phase, ObligationPhase::Committed(_))
+        {
             generation.claim_id = None;
             generation.phase = ObligationPhase::Sealed;
             self.advance_revision();
         }
+    }
+
+    fn record_result(&self, key: ObligationKey, claim_id: u64, result: Option<NormalFlushResult>) {
+        let mut shards = self.shards.lock().unwrap();
+        let Some(shard) = shards.get_mut(&key.shard_id) else {
+            return;
+        };
+        if shard.shard_ver != key.shard_ver || shard.incarnation != key.incarnation {
+            return;
+        }
+        let Some(generation) = shard.generations.get_mut(&key.snap_version) else {
+            return;
+        };
+        if generation.claim_id != Some(claim_id)
+            || !matches!(
+                generation.phase,
+                ObligationPhase::Running | ObligationPhase::ResultReady
+            )
+        {
+            return;
+        }
+        if !result
+            .zip(generation.debt)
+            .is_some_and(|(result, debt)| debt.covers_result(result))
+        {
+            generation.debt = None;
+            generation.debt_terminal_unknown = true;
+        }
+        generation.phase = ObligationPhase::ResultReady;
+        self.advance_revision();
     }
 
     fn abandon(&self, key: ObligationKey, claim_id: u64) {
@@ -654,7 +697,10 @@ impl FlushObligationLedger {
         if generation.claim_id == Some(claim_id)
             && matches!(
                 generation.phase,
-                ObligationPhase::Sealed | ObligationPhase::ChangeSetReady
+                ObligationPhase::Queued
+                    | ObligationPhase::Running
+                    | ObligationPhase::ResultReady
+                    | ObligationPhase::Routed
             )
         {
             generation.claim_id = None;
@@ -747,15 +793,18 @@ impl FlushObligationLedger {
                             NormalFlushObligationPhase::Transitioning
                         }
                         ObligationPhase::Sealed => NormalFlushObligationPhase::Sealed,
-                        ObligationPhase::ChangeSetReady => {
-                            NormalFlushObligationPhase::ChangeSetReady
-                        }
-                        ObligationPhase::Proposed(index) => {
-                            NormalFlushObligationPhase::Proposed(index)
-                        }
-                        ObligationPhase::Committed(index) => {
-                            NormalFlushObligationPhase::Committed(index)
-                        }
+                        ObligationPhase::Queued => NormalFlushObligationPhase::Queued,
+                        ObligationPhase::Running => NormalFlushObligationPhase::Running,
+                        ObligationPhase::ResultReady => NormalFlushObligationPhase::ResultReady,
+                        ObligationPhase::Routed => NormalFlushObligationPhase::Routed,
+                        ObligationPhase::Proposed(id) => NormalFlushObligationPhase::Proposed {
+                            term: id.term,
+                            index: id.index,
+                        },
+                        ObligationPhase::Committed(id) => NormalFlushObligationPhase::Committed {
+                            term: id.term,
+                            index: id.index,
+                        },
                     },
                 });
             }
@@ -840,27 +889,61 @@ impl NormalFlushObligation {
             && SnapVersion::from(change_set.get_flush().get_version()) == self.key.snap_version
     }
 
-    pub(crate) fn change_set_ready(&self) {
+    fn worker_started(&self) {
         self.ledger
             .transition(self.key, self.claim_id, |phase| match phase {
-                ObligationPhase::Sealed | ObligationPhase::ChangeSetReady => {
-                    Some(ObligationPhase::ChangeSetReady)
+                ObligationPhase::Queued | ObligationPhase::Running => {
+                    Some(ObligationPhase::Running)
                 }
                 ObligationPhase::Transitioning(_)
+                | ObligationPhase::Sealed
+                | ObligationPhase::ResultReady
+                | ObligationPhase::Routed
                 | ObligationPhase::Proposed(_)
                 | ObligationPhase::Committed(_) => None,
             });
     }
 
-    /// Records the exact locally accepted Raft index. This does not release
-    /// the obligation; apply must first remove the immutable generation.
-    pub fn proposed(&self, index: u64) {
+    fn result_ready(&self, change: &ChangeSet) {
+        // Serialize and inspect worker output outside the ledger lock. Any
+        // identity, encoding, file-count or property-bound mismatch makes the
+        // generation permanently Unknown for this process incarnation.
+        let result = self
+            .matches(change)
+            .then(|| NormalFlushResult::capture(change).ok())
+            .flatten();
+        self.ledger.record_result(self.key, self.claim_id, result);
+    }
+
+    fn routed(&self) {
         self.ledger
             .transition(self.key, self.claim_id, |phase| match phase {
-                ObligationPhase::ChangeSetReady => Some(ObligationPhase::Proposed(index)),
-                ObligationPhase::Proposed(old_index) if old_index == index => Some(phase),
+                ObligationPhase::ResultReady | ObligationPhase::Routed => {
+                    Some(ObligationPhase::Routed)
+                }
                 ObligationPhase::Transitioning(_)
                 | ObligationPhase::Sealed
+                | ObligationPhase::Queued
+                | ObligationPhase::Running
+                | ObligationPhase::Proposed(_)
+                | ObligationPhase::Committed(_) => None,
+            });
+    }
+
+    /// Records the exact locally accepted Raft proposal. This does not release
+    /// the obligation; apply must first remove the immutable generation.
+    pub fn proposed(&self, term: u64, index: u64) {
+        let proposal = FlushProposalId { term, index };
+        self.ledger
+            .transition(self.key, self.claim_id, |phase| match phase {
+                ObligationPhase::Routed => Some(ObligationPhase::Proposed(proposal)),
+                ObligationPhase::Proposed(old) if old == proposal => Some(phase),
+                ObligationPhase::Transitioning(_)
+                | ObligationPhase::Sealed
+                | ObligationPhase::Queued
+                | ObligationPhase::Running
+                | ObligationPhase::ResultReady
+                | ObligationPhase::Routed
                 | ObligationPhase::Proposed(_)
                 | ObligationPhase::Committed(_) => None,
             });
@@ -868,18 +951,20 @@ impl NormalFlushObligation {
 
     /// Records commit without treating it as physical reclamation or applied
     /// memtable removal.
-    pub fn committed(&self, index: u64) {
+    pub fn committed(&self, term: u64, index: u64) {
+        let proposal = FlushProposalId { term, index };
         self.ledger
             .transition(self.key, self.claim_id, |phase| match phase {
-                ObligationPhase::Proposed(proposed_index) if proposed_index == index => {
-                    Some(ObligationPhase::Committed(index))
+                ObligationPhase::Proposed(proposed) if proposed == proposal => {
+                    Some(ObligationPhase::Committed(proposal))
                 }
-                ObligationPhase::Committed(committed_index) if committed_index == index => {
-                    Some(phase)
-                }
+                ObligationPhase::Committed(committed) if committed == proposal => Some(phase),
                 ObligationPhase::Transitioning(_)
                 | ObligationPhase::Sealed
-                | ObligationPhase::ChangeSetReady
+                | ObligationPhase::Queued
+                | ObligationPhase::Running
+                | ObligationPhase::ResultReady
+                | ObligationPhase::Routed
                 | ObligationPhase::Proposed(_)
                 | ObligationPhase::Committed(_) => None,
             });
@@ -890,10 +975,15 @@ impl NormalFlushObligation {
     pub fn reroute(&self) {
         self.ledger
             .transition(self.key, self.claim_id, |phase| match phase {
-                ObligationPhase::Sealed
-                | ObligationPhase::ChangeSetReady
-                | ObligationPhase::Proposed(_) => Some(ObligationPhase::ChangeSetReady),
-                ObligationPhase::Transitioning(_) | ObligationPhase::Committed(_) => None,
+                ObligationPhase::Routed | ObligationPhase::Proposed(_) => {
+                    Some(ObligationPhase::Routed)
+                }
+                ObligationPhase::Transitioning(_)
+                | ObligationPhase::Sealed
+                | ObligationPhase::Queued
+                | ObligationPhase::Running
+                | ObligationPhase::ResultReady
+                | ObligationPhase::Committed(_) => None,
             });
     }
 
@@ -960,15 +1050,22 @@ impl InitialFlushObligation {
             .is_some_and(|task| task.key == self.key && task.claim_id == self.claim_id)
     }
 
-    fn quote(&self, debt: Option<InitialFlushDebt>) {
+    fn worker_started(&self) {
         self.ledger.update_initial(self.key, self.claim_id, |task| {
-            if !matches!(
+            if matches!(
                 task.phase,
                 InitialFlushPhase::Queued | InitialFlushPhase::Running
             ) {
+                task.phase = InitialFlushPhase::Running;
+            }
+        });
+    }
+
+    fn quote(&self, debt: Option<InitialFlushDebt>) {
+        self.ledger.update_initial(self.key, self.claim_id, |task| {
+            if !matches!(task.phase, InitialFlushPhase::Running) {
                 return;
             }
-            task.phase = InitialFlushPhase::Running;
             if task.terminal_unknown {
                 return;
             }
@@ -1019,18 +1116,18 @@ impl InitialFlushObligation {
         });
     }
 
-    fn proposed(&self, index: u64) {
+    fn proposed(&self, term: u64, index: u64) {
         self.ledger.update_initial(self.key, self.claim_id, |task| {
             if matches!(task.phase, InitialFlushPhase::Routed) {
-                task.phase = InitialFlushPhase::Proposed(index);
+                task.phase = InitialFlushPhase::Proposed { term, index };
             }
         });
     }
 
-    fn committed(&self, index: u64) {
+    fn committed(&self, term: u64, index: u64) {
         self.ledger.update_initial(self.key, self.claim_id, |task| {
-            if task.phase == InitialFlushPhase::Proposed(index) {
-                task.phase = InitialFlushPhase::Committed(index);
+            if task.phase == (InitialFlushPhase::Proposed { term, index }) {
+                task.phase = InitialFlushPhase::Committed { term, index };
             }
         });
     }
@@ -1039,7 +1136,7 @@ impl InitialFlushObligation {
         self.ledger.update_initial(self.key, self.claim_id, |task| {
             if matches!(
                 task.phase,
-                InitialFlushPhase::Routed | InitialFlushPhase::Proposed(_)
+                InitialFlushPhase::Routed | InitialFlushPhase::Proposed { .. }
             ) {
                 task.phase = InitialFlushPhase::Routed;
             }
@@ -1116,6 +1213,13 @@ impl FlushObligation {
         }
     }
 
+    pub(crate) fn worker_started(&self) {
+        match &self.kind {
+            FlushObligationKind::Normal(obligation) => obligation.worker_started(),
+            FlushObligationKind::Initial(obligation) => obligation.worker_started(),
+        }
+    }
+
     pub(crate) fn quote_initial(&self, debt: Option<InitialFlushDebt>) {
         if let FlushObligationKind::Initial(obligation) = &self.kind {
             obligation.quote(debt);
@@ -1123,31 +1227,32 @@ impl FlushObligation {
     }
 
     pub(crate) fn result_ready(&self, change: &ChangeSet) {
-        if let FlushObligationKind::Initial(obligation) = &self.kind {
-            obligation.result_ready(change);
+        match &self.kind {
+            FlushObligationKind::Normal(obligation) => obligation.result_ready(change),
+            FlushObligationKind::Initial(obligation) => obligation.result_ready(change),
         }
     }
 
     fn routed(&self) {
         match &self.kind {
-            FlushObligationKind::Normal(obligation) => obligation.change_set_ready(),
+            FlushObligationKind::Normal(obligation) => obligation.routed(),
             FlushObligationKind::Initial(obligation) => obligation.routed(),
         }
     }
 
-    /// Records the exact Raft proposal index without releasing the debt.
-    pub fn proposed(&self, index: u64) {
+    /// Records the exact Raft proposal identity without releasing the debt.
+    pub fn proposed(&self, term: u64, index: u64) {
         match &self.kind {
-            FlushObligationKind::Normal(obligation) => obligation.proposed(index),
-            FlushObligationKind::Initial(obligation) => obligation.proposed(index),
+            FlushObligationKind::Normal(obligation) => obligation.proposed(term, index),
+            FlushObligationKind::Initial(obligation) => obligation.proposed(term, index),
         }
     }
 
     /// Records commit; only state-machine apply retires the obligation.
-    pub fn committed(&self, index: u64) {
+    pub fn committed(&self, term: u64, index: u64) {
         match &self.kind {
-            FlushObligationKind::Normal(obligation) => obligation.committed(index),
-            FlushObligationKind::Initial(obligation) => obligation.committed(index),
+            FlushObligationKind::Normal(obligation) => obligation.committed(term, index),
+            FlushObligationKind::Initial(obligation) => obligation.committed(term, index),
         }
     }
 
@@ -1255,10 +1360,20 @@ pub enum InitialFlushPhase {
     ResultReady,
     /// The result is routed to Raft but has not been accepted there.
     Routed,
-    /// The result was accepted at this Raft index.
-    Proposed(u64),
-    /// The result committed at this index and is waiting for apply.
-    Committed(u64),
+    /// The result was accepted under this Raft proposal identity.
+    Proposed {
+        /// Raft term at local proposal acceptance.
+        term: u64,
+        /// Raft log index at local proposal acceptance.
+        index: u64,
+    },
+    /// The same proposal committed and is waiting for apply.
+    Committed {
+        /// Raft term of the committed proposal.
+        term: u64,
+        /// Raft log index of the committed proposal.
+        index: u64,
+    },
 }
 
 /// Evidence for the single captured initial-flush task. This excludes normal
@@ -1394,12 +1509,28 @@ pub enum NormalFlushObligationPhase {
     Transitioning,
     /// Registered immutable generation not yet handed to a ChangeSet.
     Sealed,
-    /// DFS output is ready and the ChangeSet is being routed.
-    ChangeSetReady,
-    /// The ChangeSet was accepted at the contained Raft index.
-    Proposed(u64),
-    /// The ChangeSet was committed at the contained Raft index.
-    Committed(u64),
+    /// The task has been claimed and published to the worker queue.
+    Queued,
+    /// A worker attempt is preparing or persisting the generation.
+    Running,
+    /// The validated DFS result is waiting behind older shard work.
+    ResultReady,
+    /// The result is routed to Raft but has not been accepted there.
+    Routed,
+    /// The ChangeSet was accepted under this Raft proposal identity.
+    Proposed {
+        /// Raft term at local proposal acceptance.
+        term: u64,
+        /// Raft log index at local proposal acceptance.
+        index: u64,
+    },
+    /// The same ChangeSet committed and is waiting for apply.
+    Committed {
+        /// Raft term of the committed proposal.
+        term: u64,
+        /// Raft log index of the committed proposal.
+        index: u64,
+    },
 }
 
 #[cfg(any(test, feature = "testexport"))]
@@ -1450,6 +1581,21 @@ mod tests {
             l0_files: 2,
             properties_bytes: 3,
         }
+    }
+
+    fn route_normal(
+        obligation: &NormalFlushObligation,
+        shard_id: u64,
+        shard_ver: u64,
+        snap_version: u64,
+    ) {
+        let mut change = ChangeSet::new();
+        change.set_shard_id(shard_id);
+        change.set_shard_ver(shard_ver);
+        change.mut_flush().set_version(snap_version);
+        obligation.worker_started();
+        obligation.result_ready(&change);
+        obligation.routed();
     }
 
     #[test]
@@ -1577,7 +1723,7 @@ mod tests {
         let ledger = FlushObligationLedger::new();
         ledger.replace_shard(7, 3, 12, false, [(SnapVersion::from(10), Some(debt(500)))]);
         let obligation = ledger.claim(7, 3, 12, SnapVersion::from(10)).unwrap();
-        obligation.change_set_ready();
+        route_normal(&obligation, 7, 3, 10);
 
         ledger.replace_shard(7, 3, 12, false, []);
 
@@ -1585,7 +1731,7 @@ mod tests {
         assert_eq!(snapshot.generations, 1);
         assert_eq!(
             snapshot.entries[0].phase,
-            NormalFlushObligationPhase::ChangeSetReady
+            NormalFlushObligationPhase::Routed
         );
         drop(obligation);
     }
@@ -1646,8 +1792,8 @@ mod tests {
         let ledger = FlushObligationLedger::new();
         ledger.replace_shard(7, 3, 12, true, [(SnapVersion::from(10), Some(debt(500)))]);
         let obligation = ledger.claim(7, 3, 12, SnapVersion::from(10)).unwrap();
-        obligation.change_set_ready();
-        obligation.proposed(42);
+        route_normal(&obligation, 7, 3, 10);
+        obligation.proposed(5, 42);
 
         ledger.replace_shard(
             7,
@@ -1669,7 +1815,10 @@ mod tests {
             .iter()
             .find(|entry| entry.snap_version == 10)
             .unwrap();
-        assert_eq!(entry.phase, NormalFlushObligationPhase::Proposed(42));
+        assert_eq!(
+            entry.phase,
+            NormalFlushObligationPhase::Proposed { term: 5, index: 42 }
+        );
         assert!(
             snapshot
                 .entries
@@ -1706,8 +1855,8 @@ mod tests {
         let ledger = FlushObligationLedger::new();
         ledger.replace_shard(7, 3, 11, false, [(SnapVersion::from(10), Some(debt(100)))]);
         let obligation = ledger.claim(7, 3, 11, SnapVersion::from(10)).unwrap();
-        obligation.change_set_ready();
-        obligation.proposed(42);
+        route_normal(&obligation, 7, 3, 10);
+        obligation.proposed(5, 42);
         drop(obligation);
         assert!(ledger.claim(7, 3, 11, SnapVersion::from(10)).is_none());
 
@@ -1716,17 +1865,89 @@ mod tests {
     }
 
     #[test]
+    fn test_normal_flush_tracks_worker_result_and_exact_proposal_identity() {
+        let ledger = FlushObligationLedger::new();
+        ledger.replace_shard(7, 3, 11, false, [(SnapVersion::from(10), Some(debt(512)))]);
+        let obligation = ledger.claim(7, 3, 11, SnapVersion::from(10)).unwrap();
+        assert_eq!(
+            ledger.snapshot().entries[0].phase,
+            NormalFlushObligationPhase::Queued
+        );
+
+        obligation.worker_started();
+        assert_eq!(
+            ledger.snapshot().entries[0].phase,
+            NormalFlushObligationPhase::Running
+        );
+        let mut change = ChangeSet::new();
+        change.set_shard_id(7);
+        change.set_shard_ver(3);
+        change.mut_flush().set_version(10);
+        obligation.result_ready(&change);
+        assert_eq!(
+            ledger.snapshot().entries[0].phase,
+            NormalFlushObligationPhase::ResultReady
+        );
+        obligation.routed();
+        obligation.proposed(5, 42);
+        obligation.committed(6, 42);
+        assert_eq!(
+            ledger.snapshot().entries[0].phase,
+            NormalFlushObligationPhase::Proposed { term: 5, index: 42 }
+        );
+        obligation.committed(5, 42);
+        assert_eq!(
+            ledger.snapshot().entries[0].phase,
+            NormalFlushObligationPhase::Committed { term: 5, index: 42 }
+        );
+
+        // A committed callback cannot rearm work that has not yet applied.
+        obligation.retry();
+        assert!(ledger.claim(7, 3, 11, SnapVersion::from(10)).is_none());
+    }
+
+    #[test]
+    fn test_normal_flush_result_exceeding_quote_stays_unknown_after_retry() {
+        let ledger = FlushObligationLedger::new();
+        ledger.replace_shard(7, 3, 11, false, [(SnapVersion::from(10), Some(debt(100)))]);
+        let obligation = ledger.claim(7, 3, 11, SnapVersion::from(10)).unwrap();
+        obligation.worker_started();
+        let mut change = ChangeSet::new();
+        change.set_shard_id(7);
+        change.set_shard_ver(3);
+        change.mut_flush().set_version(10);
+        change
+            .mut_flush()
+            .mut_properties()
+            .mut_keys()
+            .push("large-property".to_owned());
+        change
+            .mut_flush()
+            .mut_properties()
+            .mut_values()
+            .push(vec![0xff; 128]);
+        obligation.result_ready(&change);
+        obligation.routed();
+        obligation.retry();
+
+        assert_eq!(
+            ledger.evidence(7, 3, 11),
+            NormalFlushObligationEvidence::Unknown(NormalFlushUnknownReason::UnquotedGeneration)
+        );
+    }
+
+    #[test]
     fn test_rejected_proposal_reuses_the_same_generation() {
         let ledger = FlushObligationLedger::new();
         ledger.replace_shard(8, 4, 21, false, [(SnapVersion::from(40), None)]);
         let obligation = ledger.claim(8, 4, 21, SnapVersion::from(40)).unwrap();
-        obligation.change_set_ready();
-        obligation.proposed(55);
+        route_normal(&obligation, 8, 4, 40);
+        obligation.proposed(5, 55);
         obligation.retry();
         let retry = ledger.claim(8, 4, 21, SnapVersion::from(40)).unwrap();
-        retry.change_set_ready();
-        retry.proposed(55);
-        retry.committed(55);
+        route_normal(&retry, 8, 4, 40);
+        retry.proposed(6, 55);
+        retry.committed(6, 55);
         ledger.complete_applied(8, 4, 21, SnapVersion::from(40));
         retry.applied();
         assert_eq!(ledger.snapshot().generations, 0);
@@ -1737,15 +1958,15 @@ mod tests {
         let ledger = FlushObligationLedger::new();
         ledger.replace_shard(8, 4, 21, false, [(SnapVersion::from(40), None)]);
         let obligation = ledger.claim(8, 4, 21, SnapVersion::from(40)).unwrap();
-        obligation.change_set_ready();
-        obligation.proposed(55);
+        route_normal(&obligation, 8, 4, 40);
+        obligation.proposed(5, 55);
         obligation.reroute();
-        obligation.proposed(89);
+        obligation.proposed(6, 89);
 
         let snapshot = ledger.snapshot();
         assert_eq!(
             snapshot.entries[0].phase,
-            NormalFlushObligationPhase::Proposed(89)
+            NormalFlushObligationPhase::Proposed { term: 6, index: 89 }
         );
         ledger.complete_applied(8, 4, 21, SnapVersion::from(40));
         obligation.applied();

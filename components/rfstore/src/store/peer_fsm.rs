@@ -3562,41 +3562,57 @@ impl<'a> PeerMsgHandler<'a> {
         let router = self.ctx.global.router.clone();
         let obligation = Arc::new(Mutex::new(obligation));
         let callback_obligation = obligation.clone();
-        let propose_cb = Callback::write(Box::new(move |resp| {
-            if resp.response.get_header().has_error() {
-                let err_msg = resp.response.get_header().get_error().get_message();
-                warn!("{} failed to propose engine change set", tag; "err" => ?err_msg, "cs" => ?cs);
-                if err_msg.contains("raft: proposal dropped") {
-                    // Proposal may dropped due to leader transfer in progress.
-                    let obligation = callback_obligation.lock().unwrap().take();
-                    if let Some(obligation) = obligation.as_ref() {
-                        obligation.reroute();
+        let proposal_identity = Arc::new(Mutex::new(None));
+        let committed_obligation = obligation.clone();
+        let committed_identity = proposal_identity.clone();
+        let propose_cb = Callback::write_ext(
+            Box::new(move |resp| {
+                if resp.response.get_header().has_error() {
+                    let err_msg = resp.response.get_header().get_error().get_message();
+                    warn!("{} failed to propose engine change set", tag; "err" => ?err_msg, "cs" => ?cs);
+                    if err_msg.contains("raft: proposal dropped") {
+                        // Proposal may dropped due to leader transfer in progress.
+                        let obligation = callback_obligation.lock().unwrap().take();
+                        if let Some(obligation) = obligation.as_ref() {
+                            obligation.reroute();
+                        }
+                        router.send_store_engine_change_set(
+                            kvengine::EngineMetaChange::from_parts(cs, obligation),
+                            cb,
+                        );
+                    } else {
+                        // Reset the state of flush worker or compactor.
+                        if let Some(obligation) = callback_obligation.lock().unwrap().take() {
+                            obligation.retry();
+                        }
+                        kv.meta_committed(&cs, true);
+                        cb.invoke_with_response(resp.response);
                     }
-                    router.send_store_engine_change_set(
-                        kvengine::EngineMetaChange::from_parts(cs, obligation),
-                        cb,
-                    );
                 } else {
-                    // Reset the state of flush worker or compactor.
+                    info!("{} proposed meta change event", tag);
                     if let Some(obligation) = callback_obligation.lock().unwrap().take() {
-                        obligation.retry();
+                        obligation.applied();
                     }
-                    kv.meta_committed(&cs, true);
                     cb.invoke_with_response(resp.response);
                 }
-            } else {
-                info!("{} proposed meta change event", tag);
-                if let Some(obligation) = callback_obligation.lock().unwrap().take() {
-                    obligation.applied();
+            }),
+            None,
+            Some(Box::new(move || {
+                let identity = *committed_identity.lock().unwrap();
+                if let Some((term, index)) = identity {
+                    if let Some(obligation) = committed_obligation.lock().unwrap().as_ref() {
+                        obligation.committed(term, index);
+                    }
                 }
-                cb.invoke_with_response(resp.response);
-            }
-        }));
+            })),
+        );
+        let proposal_term = self.peer.term();
         if let Some(index) =
             self.propose_raft_command(req, TraceContext::default(), propose_cb, None)
         {
+            *proposal_identity.lock().unwrap() = Some((proposal_term, index));
             if let Some(obligation) = obligation.lock().unwrap().as_ref() {
-                obligation.proposed(index);
+                obligation.proposed(proposal_term, index);
             }
         }
         self.ctx.raft_metrics.propose.change_set.inc();
