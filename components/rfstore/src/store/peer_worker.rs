@@ -3441,6 +3441,14 @@ mod tests {
         ctx.cfg = cfg.clone();
         ctx.global.cfg = Arc::new(tikv_util::config::VersionTrack::new(cfg.clone()));
         ctx.global.store.set_id(1);
+        // `new_test_raft_ctx` returns only a scheduler, so its short-lived
+        // worker pool is already gone. Keep a real read worker alive for the
+        // asynchronous suffix stage exercised by this integrated test.
+        let read_worker = tikv_util::worker::Worker::new("test-witness-selector-read");
+        ctx.global.read_scheduler = read_worker.start(
+            "test-witness-selector-read",
+            crate::store::worker::ReadRunner::new(engines.raft.clone(), ctx.global.router.clone()),
+        );
         let fsm = PeerFsm::create(
             1,
             &cfg,
@@ -3551,6 +3559,7 @@ mod tests {
 
         io_sender.send(None).unwrap();
         io_thread.join().unwrap();
+        read_worker.stop();
         drop(directory);
         tikv_util::thread_group::mark_shutdown();
     }
