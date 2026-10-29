@@ -408,18 +408,34 @@ impl WalWriter {
     }
 
     pub(crate) fn flush(&mut self, request_rotate: bool) -> Result<(u32, u64, bool)> {
+        eprintln!(
+            "rfengine-test: compress WAL batch raw_len={} formatted_len={}",
+            self.batch_buf.len(),
+            self.buf.len()
+        );
         self.compress_batch();
+        eprintln!(
+            "rfengine-test: WAL batch compressed formatted_len={}",
+            self.buf.len()
+        );
         let batch = self.buf.as_mut();
         let (mut batch_header, batch_payload) = batch.split_at_mut(BATCH_HEADER_SIZE);
+        eprintln!(
+            "rfengine-test: checksum WAL payload len={}",
+            batch_payload.len()
+        );
         let checksum = crc32c::crc32c(batch_payload);
+        eprintln!("rfengine-test: WAL payload checksummed");
         batch_header.put_u32_le(self.epoch_id);
         batch_header.put_u32_le(checksum);
         batch_header.put_u32_le(batch_payload.len() as u32);
         self.buf.pad_to_align();
         let aligned_len = self.buf.len();
+        eprintln!("rfengine-test: WAL batch aligned len={}", aligned_len);
         // An empty batch header is added after each new batch to differentiate the old
         // record.
         write_eof(&mut self.buf);
+        eprintln!("rfengine-test: WAL EOF appended");
 
         let mut rotated = false;
         // Check should_rotate or should_chunk after put this write batch to buf avoid
@@ -450,7 +466,9 @@ impl WalWriter {
         }
 
         let timer = Instant::now();
+        eprintln!("rfengine-test: write WAL file at {}", self.file_off);
         self.file().write_all_at(self.buf.as_ref(), self.file_off)?;
+        eprintln!("rfengine-test: WAL file write complete");
         let write_duration = timer.saturating_elapsed();
         Self::maybe_log_slow_write(write_duration, aligned_len);
         ENGINE_WAL_WRITE_DURATION_HISTOGRAM.observe(write_duration.as_secs_f64());
