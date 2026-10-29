@@ -1852,17 +1852,35 @@ mod tests {
             .unwrap();
         engine.write(batch).unwrap();
         owner.on_persisted(ack);
-        let before = owner.record().unwrap();
-        assert_eq!(before.business_used(), 0);
-        assert_eq!(before.io_used().log_entries, 1);
-        assert_eq!(before.io_used().ready_batches, 1);
+        let triggering = owner.record().unwrap();
+        assert_eq!(triggering.business_used(), 0);
+        assert_eq!(triggering.io_used().log_entries, 1);
+        assert_eq!(triggering.io_used().ready_batches, 1);
         let mut batch = WriteBatch::new();
-        let error = owner
+        let ack = owner
             .prepare_ready(
                 id,
                 DrainReady {
                     number: 2,
                     term: 7,
+                    epoch: region.get_region_epoch(),
+                    entries: &[],
+                    recovery_control: true,
+                },
+                &mut batch,
+            )
+            .unwrap();
+        engine.write(batch).unwrap();
+        owner.on_persisted(ack);
+        let before = owner.record().unwrap();
+        assert_eq!(before.io_used().ready_batches, 2);
+        let mut batch = WriteBatch::new();
+        let error = owner
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: 3,
+                    term: 8,
                     epoch: region.get_region_epoch(),
                     entries: &[],
                     recovery_control: true,
