@@ -5097,6 +5097,23 @@ fn test_witness_owner_gc_funds_checkpoint_and_isolates_concurrent_peer_write() {
     assert_eq!(owner.phase(owner_id), Some(DrainPhase::Sealing));
     assert!(io_receiver.try_recv().is_err());
     assert_eq!(owner.record().unwrap().io_used().ready_batches, 2);
+
+    // Sealing keeps current, non-advancing Full-leader heartbeats alive for
+    // quorum, but still rejects anything that could move durable state.
+    let mut heartbeat = RaftMessage::default();
+    heartbeat
+        .mut_message()
+        .set_msg_type(MessageType::MsgHeartbeat);
+    heartbeat.mut_message().set_from(2);
+    heartbeat.mut_message().set_term(fsm.peer.term());
+    heartbeat
+        .mut_message()
+        .set_commit(fsm.peer.raft_group.raft.raft_log.committed);
+    assert!(fsm.peer.bind_witness_drain_owner(&ctx, &heartbeat));
+    heartbeat
+        .mut_message()
+        .set_commit(fsm.peer.raft_group.raft.raft_log.committed + 1);
+    assert!(!fsm.peer.bind_witness_drain_owner(&ctx, &heartbeat));
     mark_shutdown();
 }
 

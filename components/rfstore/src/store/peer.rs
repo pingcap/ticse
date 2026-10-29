@@ -1917,26 +1917,37 @@ impl Peer {
         ctx: &RaftContext,
         message: &RaftMessage,
     ) -> bool {
-        if !message.has_witness_log_pressure()
-            || message.get_witness_log_pressure().get_response()
-            || !message.get_witness_log_pressure().has_drain_plan()
-        {
-            return true;
-        }
-        let Some((owner, record)) = ctx
+        let matching_owner = ctx
             .global
             .witness_drain_owner
             .as_ref()
             .and_then(|owner| owner.record().map(|record| (owner, record)))
             .filter(|(_, record)| {
                 record.region_id() == self.region_id && record.peer_id() == self.peer_id()
-            })
-        else {
+            });
+        if let Some((owner, record)) = &matching_owner {
+            if owner.phase(record.id()) != Some(DrainPhase::Active) {
+                let raft = message.get_message();
+                // Physical owner retirement must not make the surviving Full
+                // leader lose quorum. Only a same-term heartbeat from the
+                // known leader that cannot advance commit is side-effect-free;
+                // entries, snapshots, votes and term/commit changes wait for
+                // owner removal and then retry normally.
+                return raft.get_msg_type() == MessageType::MsgHeartbeat
+                    && raft.get_from() == self.leader_id()
+                    && raft.get_term() == self.term()
+                    && raft.get_commit() <= self.raft_group.raft.raft_log.committed;
+            }
+        }
+        if !message.has_witness_log_pressure()
+            || message.get_witness_log_pressure().get_response()
+            || !message.get_witness_log_pressure().has_drain_plan()
+        {
+            return true;
+        }
+        let Some((_, record)) = matching_owner else {
             return true;
         };
-        if owner.phase(record.id()) != Some(DrainPhase::Active) {
-            return false;
-        }
         let Ok(plan) = super::witness_drain_plan::validate_witness_drain_plan(
             message.get_witness_log_pressure().get_drain_plan(),
         ) else {

@@ -1336,11 +1336,12 @@ impl RaftWorker {
             .witness_drain_owner
             .as_ref()
             .and_then(|owner| owner.record().map(|record| (owner, record)));
-        if owner.as_ref().is_some_and(|(owner, record)| {
-            record.region_id() == fence.region_id
-                && record.peer_id() == fence.peer_id
-                && owner.phase(record.id()) == Some(DrainPhase::Active)
+        if owner.as_ref().is_some_and(|(_, record)| {
+            record.region_id() == fence.region_id && record.peer_id() == fence.peer_id
         }) {
+            // Active owners use their prepaid Ready path. Retiring owners let
+            // the peer classify each packet: current, non-advancing leader
+            // heartbeats preserve quorum, while persistent work is rejected.
             return false;
         }
         let request = owner.is_none().then(|| {
