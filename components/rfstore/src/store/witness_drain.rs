@@ -1706,7 +1706,7 @@ mod tests {
         business.set_data(vec![1; 16].into());
         let mut batch = WriteBatch::new();
         batch.append_raft_log(1, 1, 0, &business);
-        owner
+        let _token = owner
             .prepare_ready(
                 id,
                 DrainReady {
