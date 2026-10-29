@@ -708,7 +708,7 @@ fn test_witness_ready_projects_snapshot_history_control_and_newer_hard_state() {
         projection
             .batch()
             .get_state(1, rfengine::WITNESS_APPLY_STATE_KEY),
-        Some(RaftApplyState::new(10, 6).marshal())
+        Some(RaftApplyState::new(10, 6).marshal().as_ref())
     );
     assert_eq!(fsm.peer.get_store().raft_state.term, 9);
     mark_shutdown();
