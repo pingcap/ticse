@@ -71,7 +71,7 @@ use tikv_util::{
 };
 use trace_event::types::TraceContext;
 
-use super::{Config, *};
+use super::{Config, witness_drain::StoreDrainOwner, *};
 use crate::{
     RaftRouter, RaftRouterReceiver, RaftStoreRouter, Result, raft_router_peer_channel,
     store::{
@@ -164,6 +164,8 @@ impl RaftBatchSystem {
         collector_reg_handle: CollectorRegHandle,
     ) -> Result<()> {
         assert!(self.workers.is_none());
+        let witness_drain_owner =
+            Self::restore_witness_drain_owner(&engines.raft, self.store_capability())?;
         self.store_capability().persist(&engines.raft)?;
         self.store_capability().advertise(&mut meta)?;
         let cfg = self.conf.clone();
@@ -291,6 +293,7 @@ impl RaftBatchSystem {
             router: self.router.clone(),
             cold_store_liveness,
             store_capabilities: Arc::default(),
+            witness_drain_owner,
             trans,
             pd_scheduler,
             gc_scheduler,
@@ -517,6 +520,32 @@ impl RaftBatchSystem {
             store: ctx.store.clone(),
         });
         Ok(())
+    }
+
+    /// Rehydrate a durable drain claim before any Store worker can accept
+    /// Raft traffic or create another local IO producer. An owner outlives its
+    /// peer and cannot be inferred from the active Region inventory.
+    fn restore_witness_drain_owner(
+        raft: &rfengine::RfEngine,
+        capability: StoreCapability,
+    ) -> Result<Option<Arc<StoreDrainOwner>>> {
+        let owner = StoreDrainOwner::load(raft)?;
+        if let Some(record) = owner.record() {
+            if capability != StoreCapability::LogOnly {
+                return Err(box_err!(
+                    "Store with capability {:?} has a durable witness drain owner",
+                    capability
+                ));
+            }
+            owner.restore_bundle(record.id(), raft)?;
+            info!(
+                "restored witness drain owner";
+                "region_id" => record.region_id(),
+                "peer_id" => record.peer_id(),
+                "owner_id" => %record.id(),
+            );
+        }
+        Ok((capability == StoreCapability::LogOnly).then(|| Arc::new(owner)))
     }
 
     pub fn get_rfstore_config_manager(
@@ -1217,6 +1246,7 @@ pub(crate) struct GlobalContext {
     pub(crate) router: RaftRouter,
     pub(crate) cold_store_liveness: Arc<ColdStoreLiveness>,
     pub(crate) store_capabilities: Arc<StoreCapabilityCache>,
+    pub(crate) witness_drain_owner: Option<Arc<StoreDrainOwner>>,
     pub(crate) trans: Box<dyn Transport>,
     pub(crate) pd_scheduler: Scheduler<PdTask>,
     pub(crate) gc_scheduler: Scheduler<GcTask>,
@@ -1664,6 +1694,10 @@ impl DerefMut for StoreContext {
 
 impl RaftContext {
     pub(crate) fn new(global: GlobalContext) -> Self {
+        debug_assert_eq!(
+            global.witness_drain_owner.is_some(),
+            global.cfg.value().store_capability == StoreCapability::LogOnly
+        );
         let cfg = global.cfg.value().clone();
         let cfg_tracker = global.cfg.clone().tracker("raft-context".to_string());
         Self {
@@ -3771,7 +3805,128 @@ impl<'a> StoreMsgHandler<'a> {
 
 #[cfg(test)]
 mod tests {
+    use rfengine::{IoAdmissionConfig, OwnerIoLimits, RfEngine, RfEngineConfig, WriteBatch};
+    use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
+
     use super::*;
+    use crate::store::witness_drain::{DrainLimits, DrainOwnerRecord, DrainReady, DrainStart};
+
+    #[test]
+    fn test_restore_witness_drain_owner_before_store_workers() {
+        set_properties(Some(GroupProperties::default()));
+        let directory = tempfile::tempdir().unwrap();
+        let engine = RfEngine::open_with_io_budget(
+            directory.path(),
+            &RfEngineConfig::default(),
+            None,
+            None,
+            IoAdmissionConfig {
+                minimum_free: 0,
+                admission_headroom: 0,
+            },
+        )
+        .unwrap();
+
+        for capability in [StoreCapability::Legacy, StoreCapability::Full] {
+            assert!(
+                RaftBatchSystem::restore_witness_drain_owner(&engine, capability)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let owner = RaftBatchSystem::restore_witness_drain_owner(&engine, StoreCapability::LogOnly)
+            .unwrap()
+            .unwrap();
+        assert!(owner.record().is_none());
+
+        let mut region = initial_region(1, 1, 1);
+        region.mut_peers()[0].set_is_witness(true);
+        let candidate = DrainOwnerRecord::candidate(
+            &region,
+            region.get_peers()[0].get_id(),
+            6,
+            DrainStart {
+                data_persisted_index: 5,
+                truncated_index: 5,
+                last_index: 5,
+            },
+            DrainLimits {
+                business_bytes: 1024,
+                io: OwnerIoLimits {
+                    uncompressed_bytes: 1 << 20,
+                    log_entries: 64,
+                    peer_images: 2,
+                    ready_batches: 16,
+                    manifest_growth_bytes: 1 << 20,
+                },
+            },
+        )
+        .unwrap();
+        let owner_id = candidate.id();
+        owner.try_select(candidate, &engine).unwrap();
+        let mut entry = raft::eraftpb::Entry::default();
+        entry.set_index(6);
+        entry.set_term(6);
+        entry.set_data(vec![1; 16].into());
+        let mut batch = WriteBatch::new();
+        batch.append_raft_log(1, 1, 0, &entry);
+        // The first callback is deliberately lost across the process restart.
+        let _lost_callback = owner
+            .prepare_ready(
+                owner_id,
+                DrainReady {
+                    number: 1,
+                    term: 6,
+                    epoch: region.get_region_epoch(),
+                    entries: &[entry],
+                },
+                &mut batch,
+            )
+            .unwrap();
+        engine.write(batch).unwrap();
+        drop(owner);
+        drop(engine);
+
+        // Reopen the physical ledger so this exercises a process restart,
+        // not just a new owner object sharing the old engine registry.
+        let engine = RfEngine::open_with_io_budget(
+            directory.path(),
+            &RfEngineConfig::default(),
+            None,
+            None,
+            IoAdmissionConfig {
+                minimum_free: 0,
+                admission_headroom: 0,
+            },
+        )
+        .unwrap();
+
+        for capability in [StoreCapability::Legacy, StoreCapability::Full] {
+            assert!(RaftBatchSystem::restore_witness_drain_owner(&engine, capability).is_err());
+        }
+        let restored =
+            RaftBatchSystem::restore_witness_drain_owner(&engine, StoreCapability::LogOnly)
+                .unwrap()
+                .unwrap();
+        assert_eq!(restored.record().unwrap().id(), owner_id);
+        let mut batch = WriteBatch::new();
+        let callback = restored
+            .prepare_ready(
+                owner_id,
+                DrainReady {
+                    number: 1,
+                    term: 6,
+                    epoch: region.get_region_epoch(),
+                    entries: &[],
+                },
+                &mut batch,
+            )
+            .unwrap();
+        engine.write(batch).unwrap();
+        restored.on_persisted(callback);
+        assert_eq!(restored.record().unwrap().io_used().ready_batches, 2);
+        mark_shutdown();
+    }
 
     fn store(id: u64, last_heartbeat: i64) -> metapb::Store {
         let mut store = metapb::Store::default();

@@ -233,6 +233,7 @@ pub(crate) fn new_test_raft_ctx(
         router,
         cold_store_liveness: Arc::default(),
         store_capabilities: Arc::default(),
+        witness_drain_owner: None,
         trans: Box::new(trans),
         pd_scheduler,
         gc_scheduler: gc_worker.scheduler(),

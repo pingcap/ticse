@@ -451,6 +451,9 @@ restart-only admission boundary; the default `legacy` preserves existing mixed
 placement. Peer-0 capability state survives peer removal and forbids changing or
 disabling an explicit mode. Validate it and all active peers before KV recovery,
 then enforce it at peer creation, member proposals and snapshot admission. The
+durable Store drain owner is loaded before Store workers start. A LogOnly Store
+re-reserves its unfinished physical IO plan on restart; failed re-reservation
+stops startup, and Full/Legacy cannot ignore a retained owner marker. The
 reserved `cse-store-capability` declaration advertises this local authority to PD;
 ordinary placement labels never authorize a different local mode. Explicit-mode
 leaders query/cache immutable destination declarations before adding/promoting a
