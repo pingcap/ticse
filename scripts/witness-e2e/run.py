@@ -302,6 +302,8 @@ DENSITY_LOAD_RETRIES = 5
 PD_INVENTORY_RETRIES = 5
 DENSITY_MAX_REGIONS = 10_000
 DENSITY_MAX_PAYLOAD_BYTES = 1024**3
+DENSITY_BALANCE_BATCH_SIZE = 32
+DENSITY_BALANCE_TIMEOUT = 600
 SQL_HOST = "tc-tidb-0.tc-tidb-peer"
 STEADY_RUNTIME_METRICS = (
     "process_start_time_seconds",
@@ -1441,7 +1443,7 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
 
         region_ids = self.wait(complete_table_layout,
                                "density table did not converge to its exact replica layout", timeout=600)
-        census = self.census(layout_timeout=600)
+        census = self.balance_full_peer_density(density_label)
         counts_by_group = {}
         for store_id, count in census["peer_counts"].items():
             group = self.state["stores"][store_id]["group"]
@@ -1472,6 +1474,111 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
                     payload_bytes=rows * value_bytes, checksum=data["checksum"],
                     witness_peer_multiplier=witness_multiplier, density_label=density_label)
         return result
+
+    def _full_peer_balance_plan(self, regions):
+        """Plan one bounded batch of Full moves within the existing replica groups."""
+        profile = shape(self.identity.get("shape", "legacy"))
+        if profile["group_size"] is None or not regions or not all(self.compatible(r) for r in regions):
+            raise RuntimeError("Full peer balancing requires complete grouped Region placement")
+        groups = {}
+        for store_id, store in self.state["stores"].items():
+            if store["capability"] == "full-v1":
+                groups.setdefault(store["group"], []).append(int(store_id))
+        expected = {"A", "B"} if profile["witness"] else {"A", "B", "C"}
+        if set(groups) != expected or any(len(stores) != profile["group_size"] for stores in groups.values()):
+            raise RuntimeError("Full peer balancing has an incomplete Store group")
+
+        counts = {store_id: 0 for stores in groups.values() for store_id in stores}
+        regions_by_store = {store_id: [] for store_id in counts}
+        for region in regions:
+            for peer in region["peers"]:
+                store_id = peer["store_id"]
+                if store_id in counts:
+                    counts[store_id] += 1
+                    regions_by_store[store_id].append(region)
+        if any(sum(counts[store_id] for store_id in stores) != len(regions)
+               for stores in groups.values()):
+            raise RuntimeError("Full peer balancing inventory omits a group peer")
+
+        moves = []
+        selected_regions = set()
+        for group, stores in sorted(groups.items()):
+            while len(moves) < DENSITY_BALANCE_BATCH_SIZE:
+                source = max(stores, key=lambda store_id: (counts[store_id], -store_id))
+                target = min(stores, key=lambda store_id: (counts[store_id], store_id))
+                if counts[source] - counts[target] <= 1:
+                    break
+                region = next((region for region in regions_by_store[source]
+                               if region["id"] not in selected_regions
+                               and not any(peer["store_id"] == target for peer in region["peers"])), None)
+                if region is None:
+                    if not moves:
+                        raise RuntimeError("Full peer balancing cannot find a safe same-group move")
+                    break
+                moves.append({"region_id": region["id"], "from_store_id": source,
+                              "to_store_id": target, "group": group})
+                selected_regions.add(region["id"])
+                counts[source] -= 1
+                counts[target] += 1
+            if len(moves) == DENSITY_BALANCE_BATCH_SIZE:
+                break
+        return moves
+
+    def balance_full_peer_density(self, density_label):
+        """Balance every Region before freezing the density stage's membership.
+
+        PD's ordinary balance scheduler skips Regions at or below 1 MiB. Such
+        Regions dominate this fixed-payload density test. Each batch is planned
+        from live membership, so an accepted operator is not repeated after a
+        process crash or an uncertain API response.
+        """
+        self.freeze_steady_scheduling("density-" + density_label)
+        try:
+            while True:
+                def complete_layout():
+                    regions = self.region_inventory()
+                    return regions if all(self.compatible(region) for region in regions) else None
+
+                regions = self.wait(complete_layout,
+                                    "all Regions must converge before Full peer balancing",
+                                    timeout=DENSITY_BALANCE_TIMEOUT)
+                moves = self._full_peer_balance_plan(regions)
+                if not moves:
+                    census = self.census(layout_timeout=DENSITY_BALANCE_TIMEOUT)
+                    if self._full_peer_balance_plan(census["regions"]):
+                        raise RuntimeError("Full peer counts changed during balanced census")
+                    return census
+                for move in moves:
+                    self.pd("/pd/api/v1/operators", "POST", {
+                        "name": "transfer-peer", "region_id": move["region_id"],
+                        "from_store_id": move["from_store_id"],
+                        "to_store_id": move["to_store_id"],
+                    })
+                self.record("density-full-peer-moves-submitted", density_label=density_label,
+                            moves=moves)
+
+                def moves_settled():
+                    operators = self.pd("/pd/api/v1/operators")
+                    if not isinstance(operators, list):
+                        raise RuntimeError("PD returned an invalid operator inventory")
+                    if operators:
+                        return None
+                    current = {region["id"]: region for region in self.region_inventory()}
+                    for move in moves:
+                        region = current.get(move["region_id"])
+                        if region is None or not self.compatible(region):
+                            return None
+                        stores = {peer["store_id"] for peer in region["peers"]}
+                        if move["from_store_id"] in stores or move["to_store_id"] not in stores:
+                            return None
+                    return True
+
+                self.wait(moves_settled, "Full peer balance operators did not settle",
+                          timeout=DENSITY_BALANCE_TIMEOUT)
+                self.record("density-full-peer-moves-settled", density_label=density_label,
+                            count=len(moves))
+        finally:
+            self.restore_steady_scheduling()
 
     def run_steady_workload(self, rows, seconds, concurrency, write_percent):
         if "WITNESS_SQL_PASSWORD" not in os.environ:

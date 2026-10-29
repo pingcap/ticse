@@ -488,14 +488,14 @@ class GroupedProfileTests(unittest.TestCase):
                     mock.patch.object(exp,'_density_table_regions',return_value=[100,101,102,103]), \
                     mock.patch.object(exp,'region_inventory',return_value=regions), \
                     mock.patch.object(exp,'compatible',return_value=True), \
-                    mock.patch.object(exp,'census',return_value=census) as census_call, \
+                    mock.patch.object(exp,'balance_full_peer_density',return_value=census) as balance, \
                     mock.patch.object(exp,'record'):
                 result=exp.prepare_density(4,16,8)
             statements=[call.args[0] for call in sql.call_args_list]
             self.assertIn('DROP TABLE IF EXISTS',statements[1])
             self.assertEqual(statements[-1].split(' BY ',1)[1],'(4), (8), (12)')
             load.assert_called_once_with(16,8)
-            census_call.assert_called_once_with(layout_timeout=600)
+            balance.assert_called_once_with('default')
             self.assertEqual(result['actual_table_regions'],4)
             self.assertEqual(result['total_region_count'],6)
             self.assertEqual(result['witness_to_mean_full_peer_multiplier'],2)
@@ -506,6 +506,105 @@ class GroupedProfileTests(unittest.TestCase):
             with mock.patch.object(exp,'sql') as no_sql,self.assertRaisesRegex(RuntimeError,'already frozen'):
                 exp.prepare_density(4,16,8)
             no_sql.assert_not_called()
+
+    def test_full_peer_balance_plans_only_same_group_moves_across_all_regions(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw),'high')
+            regions=[{'id':rid,'epoch':{'version':1,'conf_ver':3},
+                      'peers':[{'id':rid*10+1,'store_id':1},
+                               {'id':rid*10+3,'store_id':3},
+                               {'id':rid*10+5,'store_id':5,'is_witness':True}]}
+                     for rid in range(100,106)]
+            moves=exp._full_peer_balance_plan(regions)
+            self.assertEqual(len(moves),6)
+            self.assertEqual(len({move['region_id'] for move in moves}),6)
+            self.assertEqual({(move['group'],move['from_store_id'],move['to_store_id'])
+                              for move in moves},{('A',1,2),('B',3,4)})
+            self.assertFalse(any(5 in (move['from_store_id'],move['to_store_id']) for move in moves))
+            for move in moves:
+                peer=next(p for p in regions[move['region_id']-100]['peers']
+                          if p['store_id']==move['from_store_id'])
+                peer['store_id']=move['to_store_id']
+            self.assertEqual(exp._full_peer_balance_plan(regions),[])
+
+    def test_full_peer_balance_replans_all_full_control_across_batches(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_,_=self.render_profile(Path(raw),'2:2:2','high')
+            exp.state['stores']={str(i):{'capability':'full-v1',
+                'group':'A' if i<=2 else 'B' if i<=4 else 'C'} for i in range(1,7)}
+            regions=[{'id':rid,'epoch':{'version':1,'conf_ver':3},
+                      'peers':[{'id':rid*10+i,'store_id':i} for i in (1,3,5)]}
+                     for rid in range(100,106)]
+            batches=[]
+            while moves:=exp._full_peer_balance_plan(regions):
+                batches.append(moves)
+                self.assertEqual(len({move['region_id'] for move in moves}),len(moves))
+                for move in moves:
+                    region=next(r for r in regions if r['id']==move['region_id'])
+                    peer=next(p for p in region['peers']
+                              if p['store_id']==move['from_store_id'])
+                    peer['store_id']=move['to_store_id']
+            self.assertEqual(len(batches),2)
+            self.assertEqual(sum(map(len,batches)),9)
+            self.assertEqual({i:sum(any(p['store_id']==i for p in r['peers']) for r in regions)
+                              for i in range(1,7)},{i:3 for i in range(1,7)})
+
+    def test_full_peer_balance_replans_after_uncertain_accepted_operator(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw),'high')
+            regions=[{'id':rid,'epoch':{'version':1,'conf_ver':3},
+                      'peers':[{'id':rid*10+1,'store_id':1},
+                               {'id':rid*10+3,'store_id':3},
+                               {'id':rid*10+5,'store_id':5,'is_witness':True}]}
+                     for rid in range(100,106)]
+            accepted=[]
+            pending=[False]
+
+            def pd(path,method='GET',body=None):
+                self.assertEqual(path,'/pd/api/v1/operators')
+                if method=='GET':
+                    if pending[0]:
+                        pending[0]=False
+                        return [{'region_id':accepted[-1]['region_id']}]
+                    return []
+                self.assertEqual(method,'POST')
+                self.assertEqual(body['name'],'transfer-peer')
+                self.assertEqual(set(body),{'name','region_id','from_store_id','to_store_id'})
+                region=next(r for r in regions if r['id']==body['region_id'])
+                peer=next(p for p in region['peers'] if p['store_id']==body['from_store_id'])
+                peer['store_id']=body['to_store_id']
+                accepted.append(body)
+                pending[0]=True
+                if len(accepted)==1:
+                    raise RuntimeError('response lost after PD accepted operator')
+                return None
+
+            def census(*,layout_timeout):
+                self.assertEqual(layout_timeout,run.DENSITY_BALANCE_TIMEOUT)
+                counts={str(i):0 for i in range(1,6)}
+                for region in regions:
+                    for peer in region['peers']:
+                        counts[str(peer['store_id'])]+=1
+                return {'regions':copy.deepcopy(regions),'region_count':len(regions),
+                        'peer_counts':counts,'membership_sha256':'balanced'}
+
+            with mock.patch.object(exp,'freeze_steady_scheduling') as freeze, \
+                    mock.patch.object(exp,'restore_steady_scheduling') as restore, \
+                    mock.patch.object(exp,'region_inventory',side_effect=lambda:copy.deepcopy(regions)), \
+                    mock.patch.object(exp,'pd',side_effect=pd), \
+                    mock.patch.object(exp,'census',side_effect=census), \
+                    mock.patch.object(exp,'record'), mock.patch.object(run.time,'sleep'):
+                with self.assertRaisesRegex(RuntimeError,'response lost'):
+                    exp.balance_full_peer_density('balanced')
+                result=exp.balance_full_peer_density('balanced')
+            self.assertEqual(result['peer_counts'],{'1':3,'2':3,'3':3,'4':3,'5':6})
+            self.assertEqual(len(accepted),6)
+            self.assertEqual(len({(body['region_id'],body['from_store_id'])
+                                  for body in accepted}),6)
+            self.assertEqual(accepted.count(accepted[0]),1)
+            self.assertEqual(freeze.call_count,2)
+            self.assertEqual(restore.call_count,2)
+            self.assertFalse((exp.directory/'density.json').exists())
 
     def test_prepare_density_rejects_unbounded_or_changed_work_before_sql(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -570,7 +669,7 @@ class GroupedProfileTests(unittest.TestCase):
                     mock.patch.object(exp,'load_density_rows',return_value=data) as load, \
                     mock.patch.object(exp,'region_inventory',return_value=regions), \
                     mock.patch.object(exp,'compatible',return_value=True), \
-                    mock.patch.object(exp,'census',return_value=census), \
+                    mock.patch.object(exp,'balance_full_peer_density',return_value=census), \
                     mock.patch.object(exp,'sql') as sql, mock.patch.object(exp,'record'):
                 result=exp.prepare_density(4,16,8,density_label='resume')
             sql.assert_not_called()
@@ -625,7 +724,7 @@ class GroupedProfileTests(unittest.TestCase):
                     mock.patch.object(exp,'_density_table_regions',return_value=[100,101,102,103]), \
                     mock.patch.object(exp,'region_inventory',return_value=regions), \
                     mock.patch.object(exp,'compatible',return_value=True), \
-                    mock.patch.object(exp,'census',return_value=census), \
+                    mock.patch.object(exp,'balance_full_peer_density',return_value=census), \
                     mock.patch.object(exp,'record'):
                 result=exp.prepare_density(4,16,8,density_label='regions-4')
             self.assertEqual(json.loads((exp.directory/'density.json').read_text()),{'immutable':'default'})
