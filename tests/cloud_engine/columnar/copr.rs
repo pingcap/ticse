@@ -118,6 +118,85 @@ fn test_coprocessor() {
             },
         );
     }
+<<<<<<< HEAD
+=======
+
+    // Require a real columnar source before checking version projections. An
+    // empty row-store fixture below makes accidental executor fallback fail.
+    for schema in [&schema_t1, &schema_t2] {
+        let mut table_shard = None;
+        must_wait(
+            || {
+                table_shard = kvengine.get_all_shard_id_vers().iter().find_map(|id_ver| {
+                    let shard = kvengine.get_shard(id_ver.id).unwrap();
+                    shard
+                        .get_columnar_table_ids()
+                        .contains(&schema.table_id)
+                        .then_some(shard)
+                });
+                table_shard.is_some()
+            },
+            10,
+            || "failed to build columnar source for version projection".to_string(),
+        );
+        let snap = table_shard.unwrap().new_snap_access();
+        let mut key_range = KeyRange::default();
+        let prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        let (start, end) = if schema.is_common_handle() {
+            (
+                encode_common_handle_row_key(schema.table_id, &[]),
+                encode_common_handle_row_key(schema.table_id, GLOBAL_SHARD_END_KEY),
+            )
+        } else {
+            (
+                encode_row_key(schema.table_id, 0),
+                encode_row_key(schema.table_id, i64::MAX),
+            )
+        };
+        key_range.set_start([prefix.as_slice(), &start].concat());
+        key_range.set_end([prefix.as_slice(), &end].concat());
+        for ids in [vec![-1024], vec![-1024, 3], vec![4, -1024, 3]] {
+            let columns = ids
+                .iter()
+                .map(|&id| {
+                    if is_version_column(id) {
+                        let mut column = new_version_column_info();
+                        column.set_column_id(id);
+                        column
+                    } else {
+                        schema.find_column_by_id(id).unwrap().clone()
+                    }
+                })
+                .collect::<Vec<_>>();
+            let mut table_scan = tipb::TableScan::default();
+            table_scan.set_table_id(schema.table_id);
+            table_scan.set_primary_column_ids(schema.pk_col_ids.clone());
+            table_scan.set_columns(columns.clone().into());
+            let versions = &table_versions[&schema.table_id];
+            let mut executor = BatchTableScanExecutor::<_, ApiV2>::new(
+                FixtureStorage::from(Vec::<(Vec<u8>, Vec<u8>)>::new()),
+                Arc::new(EvalConfig::default()),
+                table_scan,
+                vec![key_range.clone()],
+                Some(snap.clone()),
+                true,
+                ScanRescheduleOptions::default(),
+            )
+            .unwrap();
+            let mut offset = 0;
+            loop {
+                let batch = dfs.get_runtime().block_on(executor.next_batch(32));
+                assert_version_projection(&batch.physical_columns, &columns, offset, versions);
+                offset += batch.physical_columns.rows_len();
+                if batch.is_drained.unwrap().stop() {
+                    break;
+                }
+            }
+            assert_eq!(offset, total_cnt);
+        }
+    }
+
+>>>>>>> 87b314a4c3 (*: remove legacy admission control restored for Starter (#6705))
     let statements = vec![
         (
             format!("select c1, c2, c3, c4 from t{t1}"),

@@ -134,6 +134,7 @@ impl ResourceController {
         }
     }
 }
+<<<<<<< HEAD
 
 #[cfg(test)]
 mod tests {
@@ -270,3 +271,5 @@ mod tests {
         assert!(read_limiter.get_limiter(43).is_none());
     }
 }
+=======
+>>>>>>> 87b314a4c3 (*: remove legacy admission control restored for Starter (#6705))

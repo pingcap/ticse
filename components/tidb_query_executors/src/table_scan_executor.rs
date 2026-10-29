@@ -56,7 +56,6 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         mut table_scan: TableScan,
         key_ranges: Vec<KeyRange>,
         snap: Option<SnapAccess>,
-        scan_limiter: Option<Arc<dyn ScanLimiter>>,
         allow_columnar_scanner: bool,
         reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
@@ -132,7 +131,11 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
                 is_backward,
                 is_key_only,
                 accept_prefix_next_point: no_common_handle,
+<<<<<<< HEAD
                 scan_limiter,
+=======
+                load_commit_ts,
+>>>>>>> 87b314a4c3 (*: remove legacy admission control restored for Starter (#6705))
                 reschedule,
             },
             columnar_scanner,
@@ -777,7 +780,6 @@ mod tests {
             table_scan,
             ranges,
             None,
-            None,
             true,
             ScanRescheduleOptions::default(),
         )
@@ -852,6 +854,51 @@ mod tests {
     }
 
     #[test]
+<<<<<<< HEAD
+=======
+    fn test_analyze_row_sampling() {
+        let helper = TableScanTestHelper::new();
+        for selected in [false, true] {
+            let mut executor = BatchTableScanExecutor::<_, ApiV1>::new(
+                helper.store(),
+                Arc::new(EvalConfig::default()),
+                new_table_scan(helper.columns_info.clone()),
+                helper.mixed_ranges_for_whole_table(),
+                None,
+                true,
+                ScanRescheduleOptions::default(),
+            )
+            .unwrap();
+            executor.sample_rows(u8::from(selected) as f64);
+            let mut count = 0;
+            loop {
+                let result = block_on(executor.next_batch(2));
+                let mut stats = ExecuteStats::new(0);
+                executor.collect_exec_stats(&mut stats);
+                let visible_rows: usize = stats.scanned_rows_per_range.iter().sum();
+                // Even a batch with no selected rows must make bounded progress.
+                assert!(visible_rows <= 2);
+                if selected {
+                    helper.expect_table_values(
+                        &[0, 1, 2],
+                        count,
+                        visible_rows,
+                        result.physical_columns,
+                    );
+                } else {
+                    assert!(result.logical_rows.is_empty());
+                }
+                count += visible_rows;
+                if result.is_drained.unwrap().stop() {
+                    break;
+                }
+            }
+            assert_eq!(count, helper.data.len());
+        }
+    }
+
+    #[test]
+>>>>>>> 87b314a4c3 (*: remove legacy admission control restored for Starter (#6705))
     fn test_execution_summary() {
         let helper = TableScanTestHelper::new();
         let table_scan = new_table_scan(helper.columns_info.clone());
@@ -860,7 +907,6 @@ mod tests {
             Arc::new(EvalConfig::default()),
             table_scan,
             vec![helper.whole_table_range()],
-            None,
             None,
             true,
             ScanRescheduleOptions::default(),
@@ -1005,7 +1051,6 @@ mod tests {
                     key_range_point[corrupted_row_index].clone(),
                 ],
                 None,
-                None,
                 true,
                 ScanRescheduleOptions::default(),
             )
@@ -1113,7 +1158,6 @@ mod tests {
                     key_range_point[2].clone(),
                 ],
                 None,
-                None,
                 true,
                 ScanRescheduleOptions::default(),
             )
@@ -1162,7 +1206,6 @@ mod tests {
                     key_range_point[2].clone(),
                 ],
                 None,
-                None,
                 true,
                 ScanRescheduleOptions::default(),
             )
@@ -1205,7 +1248,6 @@ mod tests {
                     key_range_point[2].clone(),
                 ],
                 None,
-                None,
                 true,
                 ScanRescheduleOptions::default(),
             )
@@ -1245,7 +1287,6 @@ mod tests {
                 table_scan,
                 vec![key_range_point[1].clone(), key_range_point[2].clone()],
                 None,
-                None,
                 true,
                 ScanRescheduleOptions::default(),
             )
@@ -1266,7 +1307,6 @@ mod tests {
                 Arc::new(EvalConfig::default()),
                 table_scan,
                 vec![key_range_point[2].clone(), key_range_point[0].clone()],
-                None,
                 None,
                 true,
                 ScanRescheduleOptions::default(),
@@ -1301,7 +1341,6 @@ mod tests {
                 Arc::new(EvalConfig::default()),
                 table_scan,
                 vec![key_range_point[1].clone()],
-                None,
                 None,
                 true,
                 ScanRescheduleOptions::default(),
@@ -1352,7 +1391,6 @@ mod tests {
             Arc::new(EvalConfig::default()),
             table_scan,
             vec![key_range],
-            None,
             None,
             true,
             ScanRescheduleOptions::default(),
@@ -1462,7 +1500,6 @@ mod tests {
             Arc::new(EvalConfig::default()),
             table_scan,
             vec![key_range],
-            None,
             None,
             true,
             ScanRescheduleOptions::default(),
@@ -1644,7 +1681,6 @@ mod tests {
             Arc::new(EvalConfig::default()),
             table_scan,
             vec![key_range],
-            None,
             None,
             true,
             ScanRescheduleOptions::default(),

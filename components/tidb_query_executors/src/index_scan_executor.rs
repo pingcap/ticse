@@ -58,7 +58,6 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
         is_backward: bool,
         unique: bool,
         is_fill_extra_common_handle_key: bool,
-        scan_limiter: Option<Arc<dyn ScanLimiter>>,
         reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
         // Note 1: `unique = true` doesn't completely mean that it is a unique index
@@ -164,7 +163,11 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
                 is_backward,
                 is_key_only: false,
                 accept_prefix_next_point: unique,
+<<<<<<< HEAD
                 scan_limiter,
+=======
+                load_commit_ts: false,
+>>>>>>> 87b314a4c3 (*: remove legacy admission control restored for Starter (#6705))
                 reschedule,
             },
             None,
@@ -1196,7 +1199,6 @@ mod tests {
                 true,
                 false,
                 false,
-                None,
                 ScanRescheduleOptions::default(),
             )
             .unwrap();
@@ -1255,7 +1257,6 @@ mod tests {
                 true,
                 false,
                 false,
-                None,
                 ScanRescheduleOptions::default(),
             )
             .unwrap();
@@ -1317,7 +1318,6 @@ mod tests {
                 true,
                 false,
                 false,
-                None,
                 ScanRescheduleOptions::default(),
             )
             .unwrap();
@@ -1364,7 +1364,6 @@ mod tests {
                 true,
                 false,
                 false,
-                None,
                 ScanRescheduleOptions::default(),
             )
             .unwrap();
@@ -1418,7 +1417,6 @@ mod tests {
                 false,
                 false,
                 false,
-                None,
                 ScanRescheduleOptions::default(),
             )
             .unwrap();
@@ -1497,7 +1495,6 @@ mod tests {
                 false,
                 false,
                 false,
-                None,
                 ScanRescheduleOptions::default(),
             )
             .unwrap();
@@ -1556,7 +1553,6 @@ mod tests {
                 false,
                 true,
                 false,
-                None,
                 ScanRescheduleOptions::default(),
             )
             .unwrap();
@@ -1668,7 +1664,6 @@ mod tests {
             false,
             true,
             true,
-            None,
             ScanRescheduleOptions::default(),
         )
         .unwrap();
@@ -1715,7 +1710,6 @@ mod tests {
             false,
             true,
             false,
-            None,
             ScanRescheduleOptions::default(),
         )
         .unwrap();
@@ -1813,7 +1807,6 @@ mod tests {
             false,
             false,
             true,
-            None,
             ScanRescheduleOptions::default(),
         )
         .unwrap();
@@ -1917,7 +1910,6 @@ mod tests {
             false,
             true,
             false,
-            None,
             ScanRescheduleOptions::default(),
         )
         .unwrap();
@@ -2013,7 +2005,6 @@ mod tests {
             false,
             true,
             false,
-            None,
             ScanRescheduleOptions::default(),
         )
         .unwrap();
@@ -2108,7 +2099,6 @@ mod tests {
             false,
             true,
             true,
-            None,
             ScanRescheduleOptions::default(),
         )
         .unwrap();
@@ -2243,7 +2233,6 @@ mod tests {
             false,
             true,
             true,
-            None,
             ScanRescheduleOptions::default(),
         )
         .unwrap();
@@ -4019,7 +4008,6 @@ mod tests {
                                     false,
                                     false,
                                     false,
-                                    None,
                                     ScanRescheduleOptions::default(),
                                 )
                                 .unwrap();
@@ -4217,7 +4205,6 @@ mod tests {
                 false,
                 false,
                 false,
-                None,
                 ScanRescheduleOptions::default(),
             )
             .unwrap();
