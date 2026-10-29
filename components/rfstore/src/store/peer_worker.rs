@@ -2429,8 +2429,6 @@ impl IoWorker {
     }
 
     fn handle_tasks(&mut self, mut tasks: Vec<IoTask>) {
-        #[cfg(test)]
-        eprintln!("io-worker-test: handle {} tasks", tasks.len());
         let now = StdInstant::now();
         let mut snapshots = Vec::new();
         for task in &mut tasks {
@@ -2444,21 +2442,8 @@ impl IoWorker {
             )
             .expect("validate Store drain IO task before merge");
             if !task.raft_wb.is_empty() {
-                #[cfg(test)]
-                eprintln!(
-                    "io-worker-test: merge batch old_peers={} task_peers={} task_bytes={}",
-                    self.wb.len(),
-                    task.raft_wb.len(),
-                    task.raft_wb.estimated_size()
-                );
                 let wb = mem::take(&mut task.raft_wb);
                 self.wb.merge_write_batch(wb);
-                #[cfg(test)]
-                eprintln!(
-                    "io-worker-test: batch merged peers={} bytes={}",
-                    self.wb.len(),
-                    self.wb.estimated_size()
-                );
             }
             snapshots.append(&mut task.dfs_file_adoptions);
             // Waterfall metrics: record the timestamp right before persisting raft entries.
@@ -2468,8 +2453,6 @@ impl IoWorker {
         let timer = StdInstant::now();
         let mut after_write = timer;
         if !self.wb.is_empty() {
-            #[cfg(test)]
-            eprintln!("io-worker-test: protect references");
             let wb = mem::take(&mut self.wb);
             self.dfs
                 .get_runtime()
@@ -2481,12 +2464,6 @@ impl IoWorker {
                 .unwrap_or_else(|err| {
                     panic!("protect DFS references before Raft persistence: {:?}", err)
                 });
-            #[cfg(test)]
-            eprintln!(
-                "io-worker-test: persist batch peers={} bytes={}",
-                wb.len(),
-                wb.estimated_size()
-            );
             fail_point!(
                 "rfstore_before_save_on_store_1",
                 self.engine.get_engine_id() == 1,
@@ -2507,8 +2484,6 @@ impl IoWorker {
                 |_| {}
             );
             let write_size = self.engine.persist(wb).unwrap();
-            #[cfg(test)]
-            eprintln!("io-worker-test: batch persisted");
             // This is the only raft-side progress signal used to veto fail-fast.
             self.last_raft_append_success_at_millis
                 .fetch_max(monotonic_raw_now_millis(), Ordering::Relaxed);
@@ -2528,12 +2503,8 @@ impl IoWorker {
         let now = StdInstant::now();
         for mut task in tasks {
             observe_write_end(&mut task.raft_wb_entry_trackers, &self.metrics, now);
-            #[cfg(test)]
-            eprintln!("io-worker-test: settle drain write");
             settle_witness_drain_write(self.witness_drain_owner.as_deref(), &mut task.drain_token)
                 .expect("witness drain persistence callback");
-            #[cfg(test)]
-            eprintln!("io-worker-test: drain write settled");
 
             for mut ready in task.readies {
                 let raft_messages = mem::take(&mut ready.raft_messages);
@@ -2550,19 +2521,13 @@ impl IoWorker {
                     }
                 }
                 let region_id = ready.region_id;
-                #[cfg(test)]
-                eprintln!("io-worker-test: send persisted ready");
                 self.router.send(region_id, PeerMsg::Persisted(ready));
-                #[cfg(test)]
-                eprintln!("io-worker-test: persisted ready sent");
             }
 
             for (parent_id, dependent_id) in task.remove_dependents {
                 remove_dependent(&self.engine, &self.router, parent_id, dependent_id);
             }
         }
-        #[cfg(test)]
-        eprintln!("io-worker-test: flush metrics");
         if self.trans.need_flush() {
             self.trans.flush();
         }
@@ -2576,8 +2541,6 @@ impl IoWorker {
         let send_time = duration_to_sec(end_time.saturating_duration_since(after_write));
         STORE_WRITE_SEND_DURATION_HISTOGRAM.observe(send_time);
         self.metrics.flush();
-        #[cfg(test)]
-        eprintln!("io-worker-test: handle tasks complete");
     }
 }
 
@@ -3580,10 +3543,32 @@ mod tests {
                 io_worker.run();
             })
             .unwrap();
+        let apply_engine = engines.kv.clone();
+        let apply_router = router.clone();
+        let apply_props = tikv_util::thread_group::current_properties();
         let apply_pool =
             tikv_util::yatp_pool::YatpPoolBuilder::new(tikv_util::yatp_pool::DefaultTicker)
                 .name_prefix("test-witness-selector")
                 .thread_count(1, 1, 1)
+                .after_start(move || {
+                    tikv_util::thread_group::set_properties(apply_props.clone());
+                    let apply_ctx = ApplyContext::new(
+                        apply_engine.clone(),
+                        Some(apply_router.clone()),
+                        None,
+                        None,
+                    );
+                    APPLY_CTX_STATE.with_borrow_mut(|state| {
+                        state.write(apply_ctx);
+                    });
+                })
+                .before_stop(|| {
+                    APPLY_CTX_STATE.with_borrow_mut(|state| {
+                        // SAFETY: `after_start` initializes this thread-local
+                        // context exactly once for every apply worker.
+                        unsafe { state.assume_init_drop() };
+                    });
+                })
                 .build_future_pool();
         let mut worker = RaftWorker::new(
             store_ctx,
@@ -3654,6 +3639,20 @@ mod tests {
         persisted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         io_sender.send(None).unwrap();
         io_thread.join().unwrap();
+
+        let deadline = StdInstant::now() + Duration::from_secs(5);
+        loop {
+            let apply_idle = {
+                let state = peer.apply_task_state.lock().unwrap();
+                !state.is_running && state.pending_msgs.is_empty()
+            };
+            if apply_idle {
+                break;
+            }
+            assert!(StdInstant::now() < deadline, "apply worker did not drain");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(worker);
         read_worker.stop();
         drop(directory);
         tikv_util::thread_group::mark_shutdown();

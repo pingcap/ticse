@@ -408,34 +408,18 @@ impl WalWriter {
     }
 
     pub(crate) fn flush(&mut self, request_rotate: bool) -> Result<(u32, u64, bool)> {
-        eprintln!(
-            "rfengine-test: compress WAL batch raw_len={} formatted_len={}",
-            self.batch_buf.len(),
-            self.buf.len()
-        );
         self.compress_batch();
-        eprintln!(
-            "rfengine-test: WAL batch compressed formatted_len={}",
-            self.buf.len()
-        );
         let batch = self.buf.as_mut();
         let (mut batch_header, batch_payload) = batch.split_at_mut(BATCH_HEADER_SIZE);
-        eprintln!(
-            "rfengine-test: checksum WAL payload len={}",
-            batch_payload.len()
-        );
         let checksum = crc32c::crc32c(batch_payload);
-        eprintln!("rfengine-test: WAL payload checksummed");
         batch_header.put_u32_le(self.epoch_id);
         batch_header.put_u32_le(checksum);
         batch_header.put_u32_le(batch_payload.len() as u32);
         self.buf.pad_to_align();
         let aligned_len = self.buf.len();
-        eprintln!("rfengine-test: WAL batch aligned len={}", aligned_len);
         // An empty batch header is added after each new batch to differentiate the old
         // record.
         write_eof(&mut self.buf);
-        eprintln!("rfengine-test: WAL EOF appended");
 
         let mut rotated = false;
         // Check should_rotate or should_chunk after put this write batch to buf avoid
@@ -466,9 +450,7 @@ impl WalWriter {
         }
 
         let timer = Instant::now();
-        eprintln!("rfengine-test: write WAL file at {}", self.file_off);
         self.file().write_all_at(self.buf.as_ref(), self.file_off)?;
-        eprintln!("rfengine-test: WAL file write complete");
         let write_duration = timer.saturating_elapsed();
         Self::maybe_log_slow_write(write_duration, aligned_len);
         ENGINE_WAL_WRITE_DURATION_HISTOGRAM.observe(write_duration.as_secs_f64());
@@ -493,16 +475,8 @@ impl WalWriter {
         request_rotate: bool,
         mut io: Option<IoStage>,
     ) -> Result<(u32, u64, bool)> {
-        eprintln!("rfengine-test: append {} peer batches", wb.len());
         for peer_batch in wb {
-            eprintln!(
-                "rfengine-test: append peer={} region={} bytes={}",
-                peer_batch.peer_id,
-                peer_batch.region_id,
-                peer_batch.encoded_len()
-            );
             self.append_region_data(peer_batch);
-            eprintln!("rfengine-test: peer batch appended");
         }
         if self.batch_buf.len() > self.max_batch_size {
             // The batch is unexpectedly too large, we reject the write, find the culprit
@@ -516,20 +490,14 @@ impl WalWriter {
             return Err(Error::MaxBatchSizeExceeded);
         }
         if let Some(stage) = &mut io {
-            eprintln!("rfengine-test: begin primary IO stage");
             stage.begin();
-            eprintln!("rfengine-test: primary IO stage begun");
         }
-        eprintln!("rfengine-test: flush WAL buffer");
         let result = self.flush(request_rotate)?;
-        eprintln!("rfengine-test: WAL buffer flushed");
         if let Some(stage) = io {
             // Direct sync writes are durable already; explicitly sync also
             // covers CLI/buffered writers and rotation metadata in this scope.
             self.file().sync_data()?;
-            eprintln!("rfengine-test: WAL file synced");
             stage.complete();
-            eprintln!("rfengine-test: primary IO stage completed");
         }
         Ok(result)
     }
