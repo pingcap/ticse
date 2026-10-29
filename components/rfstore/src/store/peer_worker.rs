@@ -371,6 +371,9 @@ impl PeerInbox {
         let handle_ready_start = tikv_util::time::Instant::now_coarse();
         let handle_msgs_duration = handle_ready_start.saturating_duration_since(start);
         peer_fsm.peer.handle_raft_ready(ctx, None);
+        if peer_fsm.peer.is_witness() {
+            PeerMsgHandler::new(&mut peer_fsm, ctx).try_advance_witness_owner();
+        }
         if peer_fsm.peer.is_cold() || was_leader != peer_fsm.peer.is_leader() {
             peer_fsm.refresh_cold_state(ctx);
         }

@@ -4894,6 +4894,7 @@ fn run_witness_gc_tick(fsm: &mut PeerFsm, ctx: &mut RaftContext) {
     fsm.ticker.update_peer_ticker(&ctx.cfg, fsm.region_id());
     fsm.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
     PeerMsgHandler::new(fsm, ctx).handle_msgs(&mut vec![Box::new(PeerMsg::Tick)]);
+    PeerMsgHandler::new(fsm, ctx).try_advance_witness_owner();
 }
 
 fn set_witness_raft_disk_usage(fsm: &mut PeerFsm, available: u64, used_percent: u64) {

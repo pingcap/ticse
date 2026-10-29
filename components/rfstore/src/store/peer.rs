@@ -3227,7 +3227,7 @@ impl Peer {
                 return;
             }
         }
-        let owner_ready = ctx
+        let matching_owner = ctx
             .global
             .witness_drain_owner
             .as_ref()
@@ -3235,9 +3235,15 @@ impl Peer {
             .filter(|(_, record)| {
                 record.region_id() == self.region_id && record.peer_id() == self.peer_id()
             });
-        if let Some((owner, record)) = &owner_ready {
+        let owner_ready = matching_owner
+            .as_ref()
+            .filter(|(owner, record)| owner.phase(record.id()) == Some(DrainPhase::Active))
+            .cloned();
+        let retiring_owner = matching_owner.is_some() && owner_ready.is_none();
+        if matching_owner.is_some() {
             assert!(self.is_witness());
-            assert_eq!(owner.phase(record.id()), Some(DrainPhase::Active));
+        }
+        if let Some((owner, record)) = &owner_ready {
             // Earlier Store tasks are applied to rfengine before capturing the
             // empty pending frontier. Keep the Store-wide admission guard
             // through projection, the online pass, and isolated publication.
@@ -3258,6 +3264,14 @@ impl Peer {
             );
         }
         let mut ready = self.raft_group.ready();
+        assert!(
+            !retiring_owner
+                || (ready.entries().is_empty()
+                    && ready.committed_entries().is_empty()
+                    && ready.snapshot().is_empty()
+                    && ready.hs().is_none()),
+            "retiring witness owner generated a persistent Ready"
+        );
         let recovery_control_ready = ready.entries().iter().any(|entry| {
             entry.get_entry_type() == raft_proto::eraftpb::EntryType::EntryNormal
                 && entry.get_data().is_empty()

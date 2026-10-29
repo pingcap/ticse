@@ -1341,9 +1341,6 @@ impl<'a> PeerMsgHandler<'a> {
         }
         peer.check_snapshot_ack_timeout();
         peer.maybe_transfer_witness_leader(&self.ctx.cfg);
-        if peer.is_witness() {
-            self.try_advance_witness_owner();
-        }
     }
 
     /// Retire the finite Store recovery window once this W has handed
@@ -1351,7 +1348,7 @@ impl<'a> PeerMsgHandler<'a> {
     /// therefore does not wait for optional disk-pressure GC. Freezing while
     /// holding Store metadata admission closes the last Ready race before the
     /// joined IO worker starts physical seal and reclamation.
-    fn try_advance_witness_owner(&mut self) -> bool {
+    pub(crate) fn try_advance_witness_owner(&mut self) -> bool {
         let Some((owner, record)) = self
             .ctx
             .global
@@ -1409,6 +1406,19 @@ impl<'a> PeerMsgHandler<'a> {
                 .expect("cannot fund required witness owner log GC");
             self.peer.mut_store().commit_witness_raft_log_gc(plan);
             self.ctx.publish_owner_state(batch, token);
+            return true;
+        }
+
+        if self.peer.witness_pressure.as_ref().is_some_and(|pressure| {
+            pressure.has_active_drain_request(
+                self.peer.term(),
+                self.peer.region().get_region_epoch(),
+                record.id(),
+            )
+        }) {
+            // The current Full leader can still publish work from this exact
+            // finite plan. GC its proven checkpoint, but do not close the
+            // owner window until the request becomes stale or is released.
             return true;
         }
 
@@ -3968,7 +3978,13 @@ impl<'a> PeerMsgHandler<'a> {
         }
 
         if self.peer.is_witness() {
-            if self.try_advance_witness_owner() {
+            if self
+                .ctx
+                .global
+                .witness_drain_owner
+                .as_ref()
+                .is_some_and(|owner| owner.record().is_some())
+            {
                 return;
             }
             // Filesystem observation stays on the async read worker. A fresh
