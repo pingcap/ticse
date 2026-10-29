@@ -1671,14 +1671,21 @@ batch per future SwitchMemTable/flush command and two final-size ShardMeta
 images per flush Ready. Recovery-root quoting reuses that final ShardMeta bound:
 for each Full target it charges all eight growing pin images and all eight
 late-ACK shrinking images (N² full ChangeSet payloads), plus their Region/Store
-state batches and a per-Ready WAL limit check. W must still append its exact
-local suffix/metadata projection, Store marker, GC and lifecycle work before
-reserving one all-copy RFEngine owner bundle.
+state batches and a per-Ready WAL limit check. The typed complete-quote builder
+combines those bounds with the exact projected triggering Ready/local suffix,
+the exact projected terminal tombstone, future flush work, and an initial GC
+round plus one checkpoint-driven GC round per future ChangeSet. Constructing
+that quote does not reserve capacity; the production selector must still build
+and revalidate both exact batches before reserving one all-copy RFEngine owner
+bundle.
 The fixed Store owner marker is an overlay on every owner-funded Region/state
 batch, not an independent Ready sequence: its exact RFEngine bytes repeat for
-each bounded batch, its Store peer image adds to the same-Ready maximum, and
-its fixed key/value shape can grow the retained MANIFEST only once. Applying
-the sequential-plan `peer_images = max` rule directly would underquote it.
+each bounded batch, its Store peer image adds to a Region-only batch, and its
+fixed key/value shape can grow the retained MANIFEST only once. Snapshot-root
+batches already contain Store0, so the marker does not add another peer image
+there. The complete builder computes this overlay per component before taking
+the sequential maximum; applying one aggregate `peer_images = max` rule would
+either underquote Region-only batches or overquote root batches.
 Pressure responses clear the request's plan payload and acknowledge admission
 only with both the matching plan UUID and the selected Store owner UUID. A
 partial, unsent, stale-session or same-ID/different-evidence acknowledgement is
@@ -1715,7 +1722,9 @@ only for an already active Store owner: it first drains the earlier Store batch,
 holds the Store-wide frontier through projection and the online pass, and then
 publishes the isolated prepaid task. Production pre-step owner selection remains
 disabled, so ordinary operation cannot create such an owner yet.
-Later apply-cursor and snapshot-root writes require separate finite charges.
+Future apply-cursor, checkpoint GC and snapshot-root writes are included in the
+typed complete quote, but remain unusable until the pre-step selector reserves
+that quote and binds its owner identity to the parked message.
 Snapshot replacement clears engine-visible and pending metadata keys; it keeps
 parent dependencies until the new checkpoint and DFS references are durable.
 Outgoing immutable-recovery roots are planned into the same Ready write set as

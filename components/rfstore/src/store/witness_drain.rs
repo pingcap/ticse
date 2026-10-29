@@ -43,9 +43,19 @@ const RECORD_BYTES: usize = 21 * 8 + 16;
 pub(crate) fn include_drain_owner_marker_io(
     raft: &RfEngine,
     plan: OwnerIoLimits,
+    maximum_peer_images_with_marker: u64,
 ) -> Result<OwnerIoLimits> {
     if plan.ready_batches == 0 || plan.peer_images == 0 {
         return Err(tikv_util::box_err!("empty witness owner IO plan"));
+    }
+    let maximum_marker_peer_images = plan
+        .peer_images
+        .checked_add(1)
+        .ok_or_else(|| Error::Other(tikv_util::box_err!("owner marker peers overflow")))?;
+    if !(plan.peer_images..=maximum_marker_peer_images).contains(&maximum_peer_images_with_marker) {
+        return Err(tikv_util::box_err!(
+            "invalid witness owner marker peer overlay"
+        ));
     }
     let mut marker = WriteBatch::new();
     marker.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, &[0; RECORD_BYTES]);
@@ -60,10 +70,7 @@ pub(crate) fn include_drain_owner_marker_io(
             .and_then(|bytes| plan.uncompressed_bytes.checked_add(bytes))
             .ok_or_else(|| Error::Other(tikv_util::box_err!("owner marker bytes overflow")))?,
         log_entries: plan.log_entries,
-        peer_images: plan
-            .peer_images
-            .checked_add(marker.peer_images)
-            .ok_or_else(|| Error::Other(tikv_util::box_err!("owner marker peers overflow")))?,
+        peer_images: maximum_peer_images_with_marker,
         ready_batches: plan.ready_batches,
         manifest_growth_bytes: plan
             .manifest_growth_bytes
@@ -1358,13 +1365,13 @@ mod tests {
         let mut marker = WriteBatch::new();
         marker.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, &[0; RECORD_BYTES]);
         let marker = engine.owner_io_footprint(&marker).unwrap();
-        let quoted = include_drain_owner_marker_io(&engine, plan).unwrap();
+        let quoted = include_drain_owner_marker_io(&engine, plan, 3).unwrap();
         assert_eq!(
             quoted.uncompressed_bytes,
             plan.uncompressed_bytes + marker.uncompressed_bytes * plan.ready_batches
         );
         assert_eq!(quoted.log_entries, plan.log_entries);
-        assert_eq!(quoted.peer_images, plan.peer_images + 1);
+        assert_eq!(quoted.peer_images, 3);
         assert_eq!(quoted.ready_batches, plan.ready_batches);
         assert_eq!(
             quoted.manifest_growth_bytes,
@@ -1377,8 +1384,10 @@ mod tests {
                 ready_batches: u64::MAX,
                 ..plan
             },
+            3,
         )
         .unwrap_err();
+        include_drain_owner_marker_io(&engine, plan, plan.peer_images - 1).unwrap_err();
         mark_shutdown();
     }
 

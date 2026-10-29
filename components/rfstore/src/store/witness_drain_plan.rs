@@ -10,9 +10,13 @@ use std::convert::TryFrom;
 use kvengine::{CapturedFlushDebt, CapturedFlushView};
 use kvproto::raft_serverpb::WitnessDrainPlan;
 use protobuf::Message;
-use rfengine::{MAX_PREPAID_WAL_BATCH_SIZE, OwnerIoLimits};
+use rfengine::{
+    DRAIN_OWNER_STATE_KEY, MAX_PREPAID_WAL_BATCH_SIZE, OwnerIoLimits, RfEngine, TRUNCATE_ALL_INDEX,
+    WriteBatch,
+};
 use uuid::Uuid;
 
+use super::witness_drain::{include_drain_owner_marker_io, valid_owner_store_state};
 use crate::{Error, Result};
 
 pub(crate) const WITNESS_DRAIN_PLAN_FORMAT_VERSION: u32 = 2;
@@ -32,6 +36,19 @@ const RECOVERY_ROOT_READY_FIXED_BYTES: u64 = 4096;
 // One ChangeSets item adds a tag and a bounded varint length around the full
 // ChangeSet image.
 const RECOVERY_ROOT_ITEM_FRAMING_BYTES: u64 = 16;
+// One LogOnly GC batch rewrites the final ShardMeta, Region/control state and
+// truncation cursor. The dynamic final ShardMeta image is charged separately.
+const WITNESS_GC_READY_FIXED_BYTES: u64 = 4096;
+
+/// Exact batches that the W selector can construct only after projecting the
+/// bounded local suffix and triggering Append. Future flush, snapshot-root and
+/// GC sequences are derived from the immutable drain plan instead.
+pub(crate) struct WitnessOwnerExactBatches<'a> {
+    pub(crate) triggering_ready: &'a WriteBatch,
+    pub(crate) terminal_ready: &'a WriteBatch,
+    pub(crate) region_id: u64,
+    pub(crate) peer_id: u64,
+}
 
 /// Full Raft frontier at the instant business input is sealed. A drain plan is
 /// valid only after every accepted entry has committed and applied.
@@ -234,6 +251,145 @@ impl ValidatedWitnessDrainPlan {
             manifest_growth_bytes,
         })
     }
+
+    /// Quote every possible checkpoint-driven LogOnly GC batch in this drain
+    /// episode. One initial round covers safe history already present when the
+    /// owner is selected; each future ChangeSet can expose one newer durable
+    /// data boundary. No other event can advance `witness_gc_limit`.
+    pub(crate) fn witness_gc_io_limits(
+        self,
+        current_shard_meta_bytes: u64,
+    ) -> Result<OwnerIoLimits> {
+        if current_shard_meta_bytes == 0 {
+            return Err(invalid_plan("empty Witness GC quote"));
+        }
+        let final_meta_bytes = self
+            .flush
+            .final_shard_meta_bytes_bound(current_shard_meta_bytes)?;
+        let ready_batches = self
+            .flush
+            .change_sets
+            .checked_add(1)
+            .ok_or_else(|| invalid_plan("Witness GC round count overflow"))?;
+        let maximum_ready = final_meta_bytes
+            .checked_add(WITNESS_GC_READY_FIXED_BYTES)
+            .ok_or_else(|| invalid_plan("Witness GC Ready overflow"))?;
+        if maximum_ready > MAX_PREPAID_WAL_BATCH_SIZE {
+            return Err(invalid_plan("Witness GC Ready exceeds RFEngine limit"));
+        }
+        let uncompressed_bytes = maximum_ready
+            .checked_mul(ready_batches)
+            .ok_or_else(|| invalid_plan("Witness GC byte bound overflow"))?;
+        let manifest_growth_bytes = final_meta_bytes
+            .checked_add(WITNESS_GC_READY_FIXED_BYTES)
+            .and_then(|bytes| {
+                ready_batches
+                    .checked_mul(96)
+                    .and_then(|rlog| bytes.checked_add(rlog))
+            })
+            .ok_or_else(|| invalid_plan("Witness GC metadata overflow"))?;
+        Ok(OwnerIoLimits {
+            uncompressed_bytes,
+            log_entries: 0,
+            peer_images: 1,
+            ready_batches,
+            manifest_growth_bytes,
+        })
+    }
+
+    /// Compose one complete finite physical owner quote without reserving it.
+    ///
+    /// The triggering Ready already contains the bounded local suffix plus the
+    /// parked Append and exact projected topology effects. The terminal batch
+    /// is the selector's projected all-log truncation and peer tombstone. This
+    /// method adds future flush, outgoing snapshot-root and GC sequences, then
+    /// overlays the durable Store owner marker on every batch exactly once.
+    /// Snapshot-root batches already contain a Store0 image, so their marker
+    /// does not increase the maximum peer count.
+    pub(crate) fn complete_owner_io_limits(
+        self,
+        raft: &RfEngine,
+        exact: WitnessOwnerExactBatches<'_>,
+        current_shard_meta_bytes: u64,
+        maximum_full_snapshot_targets: u64,
+    ) -> Result<OwnerIoLimits> {
+        let (triggering, triggering_has_store) =
+            exact_ready_io_limits(raft, exact.triggering_ready)?;
+        if triggering.log_entries == 0 {
+            return Err(invalid_plan("Witness triggering Ready has no entries"));
+        }
+        validate_terminal_ready(exact.terminal_ready, exact.region_id, exact.peer_id)?;
+        let (terminal, terminal_has_store) = exact_ready_io_limits(raft, exact.terminal_ready)?;
+        if terminal.log_entries != 0 || terminal.ready_batches != 1 {
+            return Err(invalid_plan("invalid Witness terminal Ready footprint"));
+        }
+
+        let future_flush = self.future_flush_io_limits(current_shard_meta_bytes)?;
+        let snapshots = self
+            .recovery_snapshot_io_limits(current_shard_meta_bytes, maximum_full_snapshot_targets)?;
+        let gc = self.witness_gc_io_limits(current_shard_meta_bytes)?;
+
+        let maximum_peer_images_with_marker = [
+            marker_peer_images(triggering, triggering_has_store)?,
+            marker_peer_images(future_flush, false)?,
+            marker_peer_images(snapshots, true)?,
+            marker_peer_images(gc, false)?,
+            marker_peer_images(terminal, terminal_has_store)?,
+        ]
+        .iter()
+        .copied()
+        .max()
+        .unwrap();
+        let combined = triggering
+            .checked_add(future_flush)
+            .and_then(|limits| limits.checked_add(snapshots))
+            .and_then(|limits| limits.checked_add(gc))
+            .and_then(|limits| limits.checked_add(terminal))
+            .map_err(|error| Error::Other(Box::new(error)))?;
+        include_drain_owner_marker_io(raft, combined, maximum_peer_images_with_marker)
+    }
+}
+
+fn exact_ready_io_limits(raft: &RfEngine, batch: &WriteBatch) -> Result<(OwnerIoLimits, bool)> {
+    if batch.is_empty() || batch.get_state(0, DRAIN_OWNER_STATE_KEY).is_some() {
+        return Err(invalid_plan("empty or pre-marked Witness owner Ready"));
+    }
+    let has_store_image = batch.get_region_peer_map().contains_key(&0);
+    if has_store_image && !valid_owner_store_state(batch, false) {
+        return Err(invalid_plan("invalid Store state in Witness owner Ready"));
+    }
+    Ok((raft.owner_io_footprint(batch)?, has_store_image))
+}
+
+fn marker_peer_images(limits: OwnerIoLimits, has_store_image: bool) -> Result<u64> {
+    if has_store_image {
+        Ok(limits.peer_images)
+    } else {
+        limits
+            .peer_images
+            .checked_add(1)
+            .ok_or_else(|| invalid_plan("Witness owner marker peer overflow"))
+    }
+}
+
+fn validate_terminal_ready(batch: &WriteBatch, region_id: u64, peer_id: u64) -> Result<()> {
+    let peers = batch.get_region_peer_map();
+    if region_id == 0
+        || peer_id == 0
+        || peers.get(&region_id) != Some(&peer_id)
+        || peers.iter().any(|(&batch_region_id, &batch_peer_id)| {
+            (batch_region_id, batch_peer_id) != (region_id, peer_id)
+                && (batch_region_id, batch_peer_id) != (0, 0)
+        })
+        || batch.get_truncated_idx(peer_id) != Some(TRUNCATE_ALL_INDEX)
+        || batch.get_latest_peer_state(peer_id).is_none_or(|state| {
+            state.get_state() != kvproto::raft_serverpb::PeerState::Tombstone
+                || state.get_region().get_id() != region_id
+        })
+    {
+        return Err(invalid_plan("invalid Witness terminal Ready"));
+    }
+    Ok(())
 }
 
 /// Build one immutable wire plan after Full has stopped business proposals and
@@ -341,6 +497,9 @@ mod tests {
         CapturedNormalFlushDebt, CapturedNormalFlushPhase, CapturedWritableFlushDebt,
         NormalFlushDebt,
     };
+    use raft_proto::eraftpb::Entry;
+    use rfengine::{IoAdmissionConfig, RfEngineConfig};
+    use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
 
     use super::*;
 
@@ -489,5 +648,120 @@ mod tests {
         validated
             .recovery_snapshot_io_limits(MAX_PREPAID_WAL_BATCH_SIZE, 1)
             .unwrap_err();
+    }
+
+    #[test]
+    fn test_witness_gc_quote_prices_initial_and_checkpoint_rounds() {
+        let plan = build_witness_drain_plan(Uuid::new_v4(), frontier(29), &evidence()).unwrap();
+        let validated = validate_witness_drain_plan(&plan).unwrap();
+        let limits = validated.witness_gc_io_limits(1024).unwrap();
+        let final_meta = 1024 + 300 + 5 * 11 + 2 * 64;
+        assert_eq!(limits.log_entries, 0);
+        assert_eq!(limits.peer_images, 1);
+        assert_eq!(limits.ready_batches, 3); // initial plus two ChangeSets
+        assert_eq!(
+            limits.uncompressed_bytes,
+            (final_meta + WITNESS_GC_READY_FIXED_BYTES) * 3
+        );
+        assert_eq!(
+            limits.manifest_growth_bytes,
+            final_meta + WITNESS_GC_READY_FIXED_BYTES + 3 * 96
+        );
+        validated.witness_gc_io_limits(0).unwrap_err();
+        validated
+            .witness_gc_io_limits(MAX_PREPAID_WAL_BATCH_SIZE)
+            .unwrap_err();
+    }
+
+    #[test]
+    fn test_complete_owner_quote_composes_every_finite_sequence() {
+        set_properties(Some(GroupProperties::default()));
+        let directory = tempfile::tempdir().unwrap();
+        let engine = RfEngine::open_with_io_budget(
+            directory.path(),
+            &RfEngineConfig::default(),
+            None,
+            None,
+            IoAdmissionConfig {
+                minimum_free: 0,
+                admission_headroom: 0,
+            },
+        )
+        .unwrap();
+        let mut region = crate::store::initial_region(1, 1, 1);
+        region.mut_peers()[0].set_is_witness(true);
+
+        let mut triggering = WriteBatch::new();
+        for index in 30..=31 {
+            triggering.append_raft_log(
+                1,
+                1,
+                0,
+                &Entry {
+                    index,
+                    term: 7,
+                    data: vec![42; 16].into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut root_key = vec![rfengine::RECOVERY_SNAPSHOT_ROOT_KEY_PREFIX];
+        root_key.extend_from_slice(&2u64.to_be_bytes());
+        root_key.extend_from_slice(&29u64.to_be_bytes());
+        triggering.set_state(0, 0, 0, &root_key, &[]);
+
+        let mut terminal = WriteBatch::new();
+        terminal.truncate_raft_log(1, 1, 0, TRUNCATE_ALL_INDEX);
+        crate::store::peer_storage::write_peer_state(
+            &mut terminal,
+            1,
+            &region,
+            kvproto::raft_serverpb::PeerState::Tombstone,
+            None,
+        );
+
+        let plan = build_witness_drain_plan(Uuid::new_v4(), frontier(29), &evidence()).unwrap();
+        let validated = validate_witness_drain_plan(&plan).unwrap();
+        let limits = validated
+            .complete_owner_io_limits(
+                &engine,
+                WitnessOwnerExactBatches {
+                    triggering_ready: &triggering,
+                    terminal_ready: &terminal,
+                    region_id: 1,
+                    peer_id: 1,
+                },
+                1024,
+                2,
+            )
+            .unwrap();
+        assert_eq!(limits.log_entries, 5); // two trigger entries + three future commands
+        assert_eq!(limits.peer_images, 2); // Store0 marker overlays the root image
+        assert_eq!(limits.ready_batches, 1 + 6 + 32 + 3 + 1);
+        assert!(limits.uncompressed_bytes > 1024);
+        assert!(limits.manifest_growth_bytes > 1024);
+
+        let mut invalid_terminal = WriteBatch::new();
+        crate::store::peer_storage::write_peer_state(
+            &mut invalid_terminal,
+            1,
+            &region,
+            kvproto::raft_serverpb::PeerState::Tombstone,
+            None,
+        );
+        validated
+            .complete_owner_io_limits(
+                &engine,
+                WitnessOwnerExactBatches {
+                    triggering_ready: &triggering,
+                    terminal_ready: &invalid_terminal,
+                    region_id: 1,
+                    peer_id: 1,
+                },
+                1024,
+                2,
+            )
+            .unwrap_err();
+        mark_shutdown();
     }
 }
