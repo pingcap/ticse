@@ -397,6 +397,14 @@ pub(crate) fn project_witness_ready(
     let last_applying_index = peer.last_applying_idx;
     let mut shadow = ShadowMetadata::new(&PreprocessRef::from_peer(peer))?;
     let mut batch = WriteBatch::new();
+    for message in ready.messages().iter().chain(ready.persisted_messages()) {
+        super::file_refs::plan_recovery_snapshot_message(
+            raft,
+            &mut batch,
+            shadow.region.get_id(),
+            message,
+        )?;
+    }
     let mut effects = WitnessReadyEffects::default();
     let add_dependents = RefCell::new(vec![]);
     let mut messages = ApplyMsgs::default();

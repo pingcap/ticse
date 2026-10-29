@@ -585,18 +585,10 @@ impl raft::Storage for PeerStorage {
 
         let mut snap = eraftpb::Snapshot::default();
         let change_set = self.shard_meta.as_ref().unwrap().to_change_set();
-        if self.engines.kv.get_dfs().immutable_gc_enabled() {
-            super::file_refs::pin_recovery_snapshot(
-                &self.engines.raft,
-                self.get_region_id(),
-                to,
-                snap_index,
-                &change_set,
-            )
-            .map_err(|err| {
-                raft::Error::Store(StorageError::Other(tikv_util::box_err!("{:?}", err)))
-            })?;
-        }
+        // The outgoing message path pins immutable DFS roots in the same
+        // Ready batch and delays MsgSnapshot until that batch is durable.
+        // Writing here would bypass an active Store owner and could send a
+        // snapshot whose reference root was not covered by its finite ticket.
         let snap_data = if target_is_witness {
             WITNESS_SNAPSHOT_COUNTER_VEC.generate.inc();
             encode_log_only_snap_data(self.region(), &change_set)

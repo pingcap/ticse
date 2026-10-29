@@ -1623,13 +1623,37 @@ impl Peer {
     #[inline]
     pub fn build_raft_messages(
         &mut self,
-        _ctx: &RaftContext,
+        ctx: &mut RaftContext,
         msgs: Vec<eraftpb::Message>,
     ) -> Vec<RaftMessage> {
         let mut raft_msgs = Vec::with_capacity(msgs.len());
         for msg in msgs {
+            if msg.get_msg_type() == MessageType::MsgSnapshot
+                && ctx
+                    .global
+                    .witness_drain_owner
+                    .as_ref()
+                    .and_then(|owner| owner.record())
+                    .is_some_and(|record| {
+                        (record.region_id(), record.peer_id()) != (self.region_id, self.peer_id())
+                    })
+            {
+                warn!(
+                    "delay recovery snapshot while another Region owns the Store window";
+                    "tag" => self.tag(),
+                    "to" => msg.get_to(),
+                );
+                continue;
+            }
+            super::file_refs::plan_recovery_snapshot_message(
+                &ctx.global.engines.raft,
+                &mut ctx.raft_wb,
+                self.region_id,
+                &msg,
+            )
+            .expect("cannot pin outgoing recovery snapshot");
             if let Some(mut message) = self.build_raft_message(msg) {
-                self.attach_witness_pressure(_ctx, &mut message);
+                self.attach_witness_pressure(ctx, &mut message);
                 raft_msgs.push(message);
             }
         }
@@ -2205,12 +2229,48 @@ impl Peer {
                 .get(from)
                 .is_some_and(|p| p.matched >= index)
             {
-                super::file_refs::release_recovery_snapshots(
-                    &self.get_store().engines.raft,
-                    self.region_id,
-                    from,
-                    index,
-                )?;
+                let store_owner = ctx
+                    .global
+                    .witness_drain_owner
+                    .as_ref()
+                    .and_then(|owner| owner.record().map(|record| (owner.clone(), record)));
+                if let Some((owner, record)) = store_owner.as_ref().filter(|(_, record)| {
+                    record.region_id() == self.region_id && record.peer_id() == self.peer_id()
+                }) {
+                    ctx.flush_before_owner_state(self.region_id, self.peer_id());
+                    let mut batch = rfengine::WriteBatch::new();
+                    // Owner state-only writes retain one Region image beside
+                    // Store-owned roots and the fixed owner marker.
+                    self.get_store().write_witness_apply_state(&mut batch);
+                    if super::file_refs::plan_recovery_snapshot_release(
+                        &self.get_store().engines.raft,
+                        &mut batch,
+                        self.region_id,
+                        from,
+                        index,
+                    )? {
+                        let token = owner.prepare_state_write(record.id(), &mut batch)?;
+                        ctx.publish_owner_state(batch, token);
+                    }
+                } else if store_owner.is_none() {
+                    super::file_refs::plan_recovery_snapshot_release(
+                        &self.get_store().engines.raft,
+                        &mut ctx.raft_wb,
+                        self.region_id,
+                        from,
+                        index,
+                    )?;
+                } else {
+                    // Retaining an acknowledged root is safe. Another owner
+                    // cannot spend its finite ticket on this Region; a later
+                    // retry or bounded retirement can remove the stale root.
+                    warn!(
+                        "retain recovery snapshot root while another Region owns the Store window";
+                        "tag" => self.tag(),
+                        "from" => from,
+                        "index" => index,
+                    );
+                }
             }
         }
         self.report_commit_log_duration(pre_commit_index, &ctx.raft_metrics);
@@ -3105,9 +3165,18 @@ impl Peer {
 
         // TODO(x) on leader commit index change.
 
+        let mut deferred_snapshot_messages = Vec::new();
         if ready_stats.messages > 0 {
             assert!(self.is_leader());
-            let raft_msgs = self.build_raft_messages(ctx, ready.take_messages());
+            let (snapshots, immediate): (Vec<_>, Vec<_>) = ready
+                .take_messages()
+                .into_iter()
+                .partition(|message| message.get_msg_type() == MessageType::MsgSnapshot);
+            let raft_msgs = self.build_raft_messages(ctx, immediate);
+            // A snapshot may outlive the current ShardMeta as soon as it is
+            // sent. Delay even raft-rs pre-persist messages until the Ready
+            // batch carrying its DFS root is durable.
+            deferred_snapshot_messages = self.build_raft_messages(ctx, snapshots);
 
             // Waterfall metrics: record the timestamp when raft entries are sent to other
             // peers.
@@ -3202,6 +3271,7 @@ impl Peer {
             }
         }
         let mut persist_messages = self.build_raft_messages(ctx, ready.take_persisted_messages());
+        persist_messages.extend(deferred_snapshot_messages);
         if !ready.snapshot().is_empty() {
             self.mut_store().on_apply_snapshot_msgs = std::mem::take(&mut persist_messages);
         }

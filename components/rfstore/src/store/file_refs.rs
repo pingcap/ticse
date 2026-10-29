@@ -15,6 +15,7 @@ use kvengine::{
 use kvenginepb::{ChangeSet, Properties, Snapshot};
 use kvproto::raft_serverpb::{PeerState, RegionLocalState};
 use protobuf::Message;
+use raft_proto::eraftpb::{Message as RaftMessage, MessageType};
 use rfengine::{
     IMMUTABLE_DFS_GC_REQUIRED_KEY, RECOVERY_SNAPSHOT_ROOT_KEY_PREFIX, RfEngine, WriteBatch,
 };
@@ -339,6 +340,7 @@ pub(crate) fn protect_restarted_peer(
 
 /// Persist the baseline's references before an outgoing snapshot can outlive
 /// the current ShardMeta. This also survives a crash or source peer removal.
+#[cfg(test)]
 pub(crate) fn pin_recovery_snapshot(
     raft: &RfEngine,
     region: u64,
@@ -346,21 +348,73 @@ pub(crate) fn pin_recovery_snapshot(
     index: u64,
     cs: &ChangeSet,
 ) -> Result<()> {
+    let mut wb = WriteBatch::new();
+    if plan_recovery_snapshot_pin(raft, &mut wb, region, to, index, cs)? {
+        raft.write(wb)?;
+    }
+    Ok(())
+}
+
+/// Append an outgoing snapshot root to the caller's persistence batch. The
+/// caller must delay the snapshot message until this batch is durable. Keeping
+/// the write in the Ready/owner batch makes physical admission and crash
+/// ordering share one boundary instead of bypassing the Store owner.
+pub(crate) fn plan_recovery_snapshot_pin(
+    raft: &RfEngine,
+    wb: &mut WriteBatch,
+    region: u64,
+    to: u64,
+    index: u64,
+    cs: &ChangeSet,
+) -> Result<bool> {
     if cs.get_snapshot().get_data_sequence() != index {
         return Err(box_err!(
             "snapshot reference index does not match ShardMeta"
         ));
     }
     let key = recovery_snapshot_key(region, to);
-    let mut roots = load_recovery_snapshot_roots(raft, &key)?;
+    let mut roots = load_recovery_snapshot_roots(raft, wb, &key)?;
     if roots.get_change_sets().iter().any(|old| old == cs) {
-        return Ok(());
+        return Ok(false);
     }
     roots.mut_change_sets().push(cs.clone());
-    let mut wb = WriteBatch::new();
     wb.set_state(0, 0, 0, &key, &roots.write_to_bytes()?);
-    raft.write(wb)?;
-    Ok(())
+    Ok(true)
+}
+
+/// Add the DFS roots carried by one Raft snapshot message to the same batch
+/// whose persistence will release that message. Immutable recovery mode is
+/// persisted before peers start, so this check is stable across restart.
+pub(crate) fn plan_recovery_snapshot_message(
+    raft: &RfEngine,
+    wb: &mut WriteBatch,
+    source_region: u64,
+    message: &RaftMessage,
+) -> Result<bool> {
+    if message.get_msg_type() != MessageType::MsgSnapshot
+        || raft.get_state(0, IMMUTABLE_DFS_GC_REQUIRED_KEY).is_none()
+    {
+        return Ok(false);
+    }
+    let snapshot = message.get_snapshot();
+    let index = snapshot.get_metadata().get_index();
+    let (region, change_set) = super::peer_storage::decode_snap_data(snapshot.get_data())?;
+    if source_region == 0
+        || message.get_to() == 0
+        || index == 0
+        || region.get_id() != source_region
+        || change_set.get_shard_id() != source_region
+    {
+        return Err(box_err!("invalid outgoing recovery snapshot identity"));
+    }
+    plan_recovery_snapshot_pin(
+        raft,
+        wb,
+        source_region,
+        message.get_to(),
+        index,
+        &change_set,
+    )
 }
 
 fn recovery_snapshot_key(region: u64, to: u64) -> Vec<u8> {
@@ -371,9 +425,16 @@ fn recovery_snapshot_key(region: u64, to: u64) -> Vec<u8> {
     key
 }
 
-fn load_recovery_snapshot_roots(raft: &RfEngine, key: &[u8]) -> Result<kvenginepb::ChangeSets> {
+fn load_recovery_snapshot_roots(
+    raft: &RfEngine,
+    wb: &WriteBatch,
+    key: &[u8],
+) -> Result<kvenginepb::ChangeSets> {
     let mut roots = kvenginepb::ChangeSets::default();
-    if let Some(value) = raft.get_state(0, key) {
+    if let Some(value) = wb
+        .get_state_bytes(0, key)
+        .or_else(|| raft.get_state(0, key))
+    {
         roots.merge_from_bytes(&value)?;
     }
     Ok(roots)
@@ -381,28 +442,50 @@ fn load_recovery_snapshot_roots(raft: &RfEngine, key: &[u8]) -> Result<kvenginep
 
 /// Only a durable, non-rejected AppendResponse from the target transfers
 /// ownership of the snapshot references. Timeouts alone never release roots.
+#[cfg(test)]
 pub(crate) fn release_recovery_snapshots(
     raft: &RfEngine,
     region: u64,
     to: u64,
     index: u64,
 ) -> Result<()> {
+    let mut wb = WriteBatch::new();
+    if plan_recovery_snapshot_release(raft, &mut wb, region, to, index)? {
+        raft.write(wb)?;
+    }
+    Ok(())
+}
+
+/// Append acknowledgement-driven snapshot-root retirement to the caller's
+/// batch. A crash before this batch is durable conservatively retains the old
+/// root; an active witness owner funds the batch from its original finite
+/// bundle instead of using normal IO headroom.
+pub(crate) fn plan_recovery_snapshot_release(
+    raft: &RfEngine,
+    wb: &mut WriteBatch,
+    region: u64,
+    to: u64,
+    index: u64,
+) -> Result<bool> {
     let key = recovery_snapshot_key(region, to);
     // The common append path does one lookup and no global root scan.
-    if raft.get_state(0, &key).is_none_or(|value| value.is_empty()) {
-        return Ok(());
+    if wb
+        .get_state_bytes(0, &key)
+        .or_else(|| raft.get_state(0, &key))
+        .is_none_or(|value| value.is_empty())
+    {
+        return Ok(false);
     }
-    let mut roots = load_recovery_snapshot_roots(raft, &key)?;
+    let mut roots = load_recovery_snapshot_roots(raft, wb, &key)?;
     let count = roots.get_change_sets().len();
     let mut retained = roots.take_change_sets().into_vec();
     retained.retain(|cs| cs.get_snapshot().get_data_sequence() > index);
     roots.set_change_sets(retained.into());
     if roots.get_change_sets().len() != count {
-        let mut wb = WriteBatch::new();
         wb.set_state(0, 0, 0, &key, &roots.write_to_bytes()?);
-        raft.write(wb)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 fn collect_properties(props: &Properties, ids: &mut FileReferences) -> Result<()> {
@@ -771,7 +854,11 @@ mod tests {
                 id: 101,
                 ..Default::default()
             });
-        pin_recovery_snapshot(raft, 1, 2, 10, &cs).unwrap();
+        let mut planned = WriteBatch::new();
+        assert!(plan_recovery_snapshot_pin(raft, &mut planned, 1, 2, 10, &cs).unwrap());
+        assert!(!plan_recovery_snapshot_pin(raft, &mut planned, 1, 2, 10, &cs).unwrap());
+        assert!(raft.get_state(0, &recovery_snapshot_key(1, 2)).is_none());
+        raft.write(planned).unwrap();
         cs.set_sequence(7);
         cs.mut_snapshot().mut_l0_creates()[0].set_id(102);
         pin_recovery_snapshot(raft, 1, 2, 10, &cs).unwrap();
@@ -794,7 +881,10 @@ mod tests {
         raft.write(wb).unwrap();
         release_recovery_snapshots(raft, 1, 2, 9).unwrap();
         assert!(ids().is_superset(&[101, 102, 103].iter().copied().collect()));
-        release_recovery_snapshots(raft, 1, 2, 10).unwrap();
+        let mut released = WriteBatch::new();
+        assert!(plan_recovery_snapshot_release(raft, &mut released, 1, 2, 10).unwrap());
+        assert!(ids().is_superset(&[101, 102, 103].iter().copied().collect()));
+        raft.write(released).unwrap();
         assert_eq!(ids(), [103].iter().copied().collect());
         release_recovery_snapshots(raft, 1, 3, 12).unwrap();
         assert!(ids().is_empty());

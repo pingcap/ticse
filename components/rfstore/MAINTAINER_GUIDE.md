@@ -1715,6 +1715,12 @@ disabled, so ordinary operation cannot create such an owner yet.
 Later apply-cursor and snapshot-root writes require separate finite charges.
 Snapshot replacement clears engine-visible and pending metadata keys; it keeps
 parent dependencies until the new checkpoint and DFS references are durable.
+Outgoing immutable-recovery roots are planned into the same Ready write set as
+the snapshot message. Even a raft-rs pre-persist `MsgSnapshot` is moved to the
+Ready's persisted-message callback, so the message cannot outlive an unfunded
+or non-durable root. A durable AppendResponse retires roots through an
+owner-funded Region-plus-Store state batch; if another Region owns the Store
+window, retaining the old root is the fail-safe outcome.
 W preserves opaque encryption properties through topology and restart without
 resolving their keys; Full continues to resolve them in online preprocessing.
 Admission also bounds the W-specific Append window and validates recovery

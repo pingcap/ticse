@@ -11,11 +11,12 @@ use kvproto::{
     metapb::{Region, RegionEpoch},
     raft_serverpb::PeerState,
 };
+use protobuf::Message;
 use raft_proto::eraftpb::Entry;
 use rfengine::{
     DRAIN_OWNER_STATE_KEY, LogicalWriteSet, OwnerIoBundle, OwnerIoLimits, OwnerIoSession,
-    OwnerIoUsage, PendingReclamation, RfEngine, TRUNCATE_ALL_INDEX, WITNESS_DFS_GC_FENCE_KEY,
-    WriteBatch,
+    OwnerIoUsage, PendingReclamation, RECOVERY_SNAPSHOT_ROOT_KEY_PREFIX, RfEngine,
+    TRUNCATE_ALL_INDEX, WITNESS_DFS_GC_FENCE_KEY, WriteBatch,
 };
 use uuid::Uuid;
 
@@ -81,12 +82,14 @@ pub enum DrainOwnerState {
     Tombstoned,
 }
 
-/// A funded owner task may carry the sticky DFS fence alongside its owner
-/// marker. No other Store image is part of the finite owner IO plan.
+/// A funded owner task may carry the sticky DFS fence or an identity-bound
+/// outgoing snapshot root alongside its owner marker. No other Store image is
+/// part of the finite owner IO plan.
 pub(crate) fn valid_owner_store_state(batch: &WriteBatch, expect_marker: bool) -> bool {
     let mut valid = true;
     let mut marker_seen = false;
     let mut fence_seen = false;
+    let mut root_seen = false;
     batch.iterate_peer_states_bytes(0, |key, value| {
         if key.as_ref() == DRAIN_OWNER_STATE_KEY {
             marker_seen = true;
@@ -94,12 +97,19 @@ pub(crate) fn valid_owner_store_state(batch: &WriteBatch, expect_marker: bool) -
         } else if key.as_ref() == WITNESS_DFS_GC_FENCE_KEY {
             fence_seen = true;
             valid &= value.as_ref() == [1];
+        } else if key.first() == Some(&RECOVERY_SNAPSHOT_ROOT_KEY_PREFIX) && key.len() == 17 {
+            root_seen = true;
+            if !value.is_empty() {
+                let mut roots = kvenginepb::ChangeSets::default();
+                valid &= roots.merge_from_bytes(&value).is_ok()
+                    && roots.get_unknown_fields().iter().next().is_none();
+            }
         } else {
             valid = false;
         }
     });
     batch.read_peer_logs(0, |logs| valid &= logs.is_empty());
-    let has_store_image = marker_seen || fence_seen;
+    let has_store_image = marker_seen || fence_seen || root_seen;
     valid
         && marker_seen == expect_marker
         && batch.get_truncated_idx(0) == has_store_image.then_some(0)
@@ -1658,7 +1668,17 @@ mod tests {
 
         let mut state_batch = WriteBatch::new();
         state_batch.set_state(1, 1, 0, b"control-cursor", b"6");
+        let mut root_key = vec![RECOVERY_SNAPSHOT_ROOT_KEY_PREFIX];
+        root_key.extend_from_slice(&1u64.to_be_bytes());
+        root_key.extend_from_slice(&2u64.to_be_bytes());
+        let mut roots = kvenginepb::ChangeSets::default();
+        roots.mut_change_sets().push(kvenginepb::ChangeSet {
+            shard_id: 1,
+            ..Default::default()
+        });
+        state_batch.set_state(0, 0, 0, &root_key, &roots.write_to_bytes().unwrap());
         let state_token = owner.prepare_state_write(id, &mut state_batch).unwrap();
+        assert!(valid_owner_store_state(&state_batch, true));
         assert_eq!(owner.record().unwrap().io_used().ready_batches, 2);
         assert!(!owner.logical_reclaim_ready(id, progress));
         engine.write(state_batch).unwrap();
