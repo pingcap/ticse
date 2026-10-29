@@ -4,7 +4,7 @@ mod http;
 mod metrics;
 pub use crate::http::{
     Error as HttpClientError, HttpClient, HttpClientOptions, RestfulClient, Result as HttpResult,
-    TlsAcceptor, TlsStream,
+    TlsAcceptor, TlsPeerIdentity, TlsStream,
 };
 
 #[macro_use]
