@@ -3368,6 +3368,7 @@ mod tests {
     fn test_witness_pre_step_selector_reserves_and_binds_heartbeat_owner() {
         use crate::store::tests::{new_test_engines_with_io_budget, new_test_raft_ctx};
 
+        ::test_util::init_log_for_test();
         tikv_util::thread_group::set_properties(Some(
             tikv_util::thread_group::GroupProperties::default(),
         ));
