@@ -475,8 +475,16 @@ impl WalWriter {
         request_rotate: bool,
         mut io: Option<IoStage>,
     ) -> Result<(u32, u64, bool)> {
+        eprintln!("rfengine-test: append {} peer batches", wb.len());
         for peer_batch in wb {
+            eprintln!(
+                "rfengine-test: append peer={} region={} bytes={}",
+                peer_batch.peer_id,
+                peer_batch.region_id,
+                peer_batch.encoded_len()
+            );
             self.append_region_data(peer_batch);
+            eprintln!("rfengine-test: peer batch appended");
         }
         if self.batch_buf.len() > self.max_batch_size {
             // The batch is unexpectedly too large, we reject the write, find the culprit
@@ -490,14 +498,20 @@ impl WalWriter {
             return Err(Error::MaxBatchSizeExceeded);
         }
         if let Some(stage) = &mut io {
+            eprintln!("rfengine-test: begin primary IO stage");
             stage.begin();
+            eprintln!("rfengine-test: primary IO stage begun");
         }
+        eprintln!("rfengine-test: flush WAL buffer");
         let result = self.flush(request_rotate)?;
+        eprintln!("rfengine-test: WAL buffer flushed");
         if let Some(stage) = io {
             // Direct sync writes are durable already; explicitly sync also
             // covers CLI/buffered writers and rotation metadata in this scope.
             self.file().sync_data()?;
+            eprintln!("rfengine-test: WAL file synced");
             stage.complete();
+            eprintln!("rfengine-test: primary IO stage completed");
         }
         Ok(result)
     }
