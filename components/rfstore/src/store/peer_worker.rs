@@ -3608,6 +3608,13 @@ mod tests {
         assert_eq!(response.get_drain_owner_id(), owner_record.id().as_bytes());
         drop(peer_fsm);
 
+        let (persisted_tx, persisted_rx) = sync_channel(1);
+        io_sender
+            .send(Some(IoWorkerTask::Barrier {
+                completion: persisted_tx,
+            }))
+            .unwrap();
+        persisted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         io_sender.send(None).unwrap();
         io_thread.join().unwrap();
         read_worker.stop();
