@@ -8,6 +8,7 @@
 use std::{
     cell::RefCell,
     cmp,
+    convert::TryFrom,
     sync::{Mutex, MutexGuard},
 };
 
@@ -142,6 +143,7 @@ impl WitnessMetadataProjection {
 /// side-effect-free; only `StoreDrainOwner::try_select` may reserve its IO and
 /// choose the owner. Keep this private to the future production pre-step path.
 #[allow(dead_code)]
+#[derive(Debug)]
 pub(crate) struct WitnessPreStepOwnerPlan {
     plan_id: uuid::Uuid,
     candidate: DrainOwnerRecord,
