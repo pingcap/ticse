@@ -9,12 +9,14 @@ use collections::HashMap;
 use kvproto::{
     metapb::RegionEpoch,
     raft_cmdpb::{CmdType, RaftCmdRequest},
-    raft_serverpb::{WitnessLogPressure, WitnessLogPressureLevel},
+    raft_serverpb::{WitnessDrainPlan, WitnessLogPressure, WitnessLogPressureLevel},
 };
 use raft_proto::eraftpb::{Entry, EntryType};
 use uuid::Uuid;
 
-use super::{Config, CustomRaftLog, CustomRaftLogType};
+use super::{
+    Config, CustomRaftLog, CustomRaftLogType, witness_drain_plan::validate_witness_drain_plan,
+};
 
 /// Protocol-v2 ceilings shared by every Full proposer and W physical quote.
 /// Local configuration may lower Full admission, never enlarge W's promise.
@@ -50,6 +52,7 @@ struct Session {
     epoch: RegionEpoch,
     id: Uuid,
     request: u64,
+    drain_plan: Option<WitnessDrainPlan>,
 }
 
 #[derive(Default)]
@@ -58,6 +61,7 @@ struct RemotePressure {
     critical: bool,
     critical_report: Option<WitnessLogPressure>,
     normal_observed_at: Option<Instant>,
+    accepted_drain_owner: Option<(Uuid, Uuid)>,
 }
 
 /// Region-scoped pressure admission. It reserves a bounded Raft window and
@@ -79,6 +83,7 @@ pub struct WitnessPressure {
     sampled_received_bytes: u64,
     flush_pending: bool,
     last_flush: Option<Instant>,
+    accepted_drain_owner: Option<(Uuid, Uuid)>,
 }
 
 impl WitnessPressure {
@@ -93,16 +98,42 @@ impl WitnessPressure {
                 epoch: epoch.clone(),
                 id: Uuid::new_v4(),
                 request: 0,
+                drain_plan: None,
             });
             // A new term/session invalidates replies, never an outstanding
             // critical condition. Only a trustworthy new report can release it.
             for pressure in self.remote.values_mut() {
                 pressure.request = 0;
                 pressure.normal_observed_at = None;
+                pressure.accepted_drain_owner = None;
             }
             self.full_observed_at.clear();
         }
         self.session.as_mut().unwrap()
+    }
+
+    /// Install one immutable Full plan into the current pressure session. A
+    /// retry may reuse the same UUID only with byte-identical semantics. Full
+    /// must revalidate its local ledger/frontier before every call.
+    #[allow(dead_code)] // Called when production Full drain planning is enabled.
+    pub fn install_drain_plan(
+        &mut self,
+        term: u64,
+        epoch: &RegionEpoch,
+        plan: WitnessDrainPlan,
+    ) -> crate::Result<()> {
+        let validated = validate_witness_drain_plan(&plan)?;
+        let session = self.session(term, epoch);
+        if let Some(current) = session.drain_plan.as_ref() {
+            let current = validate_witness_drain_plan(current)?;
+            if current.id == validated.id && session.drain_plan.as_ref() != Some(&plan) {
+                return Err(crate::Error::Other(tikv_util::box_err!(
+                    "Witness drain plan UUID was reused with different evidence"
+                )));
+            }
+        }
+        session.drain_plan = Some(plan);
+        Ok(())
     }
 
     /// Preserve current-term evidence from a real Full voter response across
@@ -136,6 +167,9 @@ impl WitnessPressure {
         let mut request = WitnessLogPressure::default();
         request.set_session_id(session.id.as_bytes().to_vec());
         request.set_request_id(session.request);
+        if let Some(plan) = session.drain_plan.as_ref() {
+            request.set_drain_plan(plan.clone());
+        }
         request
     }
 
@@ -145,9 +179,19 @@ impl WitnessPressure {
         epoch: &RegionEpoch,
         request: &WitnessLogPressure,
     ) {
+        let requested_plan = if request.has_drain_plan() {
+            let Ok(plan) = validate_witness_drain_plan(request.get_drain_plan()) else {
+                return;
+            };
+            Some(plan.id)
+        } else {
+            None
+        };
         if request.get_response()
             || request.get_request_id() == 0
             || Uuid::from_slice(request.get_session_id()).is_err()
+            || !request.get_accepted_drain_plan_id().is_empty()
+            || !request.get_drain_owner_id().is_empty()
         {
             return;
         }
@@ -160,7 +204,43 @@ impl WitnessPressure {
                 return;
             }
         }
+        if self
+            .accepted_drain_owner
+            .is_some_and(|(plan, _)| Some(plan) != requested_plan)
+        {
+            self.accepted_drain_owner = None;
+        }
         self.received_request = Some((term, epoch.clone(), request.clone()));
+    }
+
+    /// Bind a successfully selected Store owner to the exact currently
+    /// received plan. Merely receiving or echoing a plan never creates this
+    /// evidence.
+    #[allow(dead_code)] // Called by the production W pre-step selector.
+    pub fn record_drain_owner(
+        &mut self,
+        term: u64,
+        epoch: &RegionEpoch,
+        plan_id: Uuid,
+        owner_id: Uuid,
+    ) -> bool {
+        if plan_id.is_nil() || owner_id.is_nil() {
+            return false;
+        }
+        let Some((request_term, request_epoch, request)) = self.received_request.as_ref() else {
+            return false;
+        };
+        if *request_term != term || request_epoch != epoch || !request.has_drain_plan() {
+            return false;
+        }
+        let Ok(plan) = validate_witness_drain_plan(request.get_drain_plan()) else {
+            return false;
+        };
+        if plan.id != plan_id {
+            return false;
+        }
+        self.accepted_drain_owner = Some((plan_id, owner_id));
+        true
     }
 
     pub fn account_received_bytes(&mut self, bytes: u64) {
@@ -257,6 +337,17 @@ impl WitnessPressure {
         }
         let mut report = request.clone();
         report.set_response(true);
+        report.clear_drain_plan();
+        report.clear_accepted_drain_plan_id();
+        report.clear_drain_owner_id();
+        if let Some((plan, owner)) = self.accepted_drain_owner.filter(|(plan, _)| {
+            request.has_drain_plan()
+                && validate_witness_drain_plan(request.get_drain_plan())
+                    .is_ok_and(|requested| requested.id == *plan)
+        }) {
+            report.set_accepted_drain_plan_id(plan.as_bytes().to_vec());
+            report.set_drain_owner_id(owner.as_bytes().to_vec());
+        }
         report.set_persisted_index(persisted);
         report.set_data_persisted_index(data_persisted);
         report.set_control_applied_index(control_applied);
@@ -320,14 +411,42 @@ impl WitnessPressure {
             || report.get_session_id() != session.id.as_bytes()
             || report.get_request_id() == 0
             || report.get_request_id() > session.request
+            || report.has_drain_plan()
         {
             return ReportStatus::Invalid;
         }
+        let accepted_drain_owner = match (
+            report.get_accepted_drain_plan_id().is_empty(),
+            report.get_drain_owner_id().is_empty(),
+        ) {
+            (true, true) => None,
+            (false, false) => {
+                let (Ok(plan), Ok(owner)) = (
+                    Uuid::from_slice(report.get_accepted_drain_plan_id()),
+                    Uuid::from_slice(report.get_drain_owner_id()),
+                ) else {
+                    return ReportStatus::Invalid;
+                };
+                if plan.is_nil()
+                    || owner.is_nil()
+                    || session
+                        .drain_plan
+                        .as_ref()
+                        .and_then(|sent| validate_witness_drain_plan(sent).ok())
+                        .is_none_or(|sent| sent.id != plan)
+                {
+                    return ReportStatus::Invalid;
+                }
+                Some((plan, owner))
+            }
+            _ => return ReportStatus::Invalid,
+        };
         let pressure = self.remote.entry(peer_id).or_default();
         if report.get_request_id() <= pressure.request {
             return ReportStatus::Obsolete;
         }
         pressure.request = report.get_request_id();
+        pressure.accepted_drain_owner = accepted_drain_owner;
         let unknown = !report.get_raft_disk_space_known();
         if unknown || report.get_level() == WitnessLogPressureLevel::PressureCritical {
             pressure.critical = true;
@@ -360,6 +479,15 @@ impl WitnessPressure {
         self.flush_pending |=
             pressure.critical || report.get_level() != WitnessLogPressureLevel::PressureNormal;
         ReportStatus::Accepted
+    }
+
+    /// Owner accepted by a fresh response for this exact Full plan.
+    #[allow(dead_code)] // Consumed by production Full drain completion.
+    pub fn accepted_drain_owner(&self, peer_id: u64, plan_id: Uuid) -> Option<Uuid> {
+        self.remote
+            .get(&peer_id)
+            .and_then(|pressure| pressure.accepted_drain_owner)
+            .and_then(|(plan, owner)| (plan == plan_id).then_some(owner))
     }
 
     /// A replying W must implement the negotiated protocol. A missing payload
@@ -512,6 +640,25 @@ mod tests {
         epoch
     }
 
+    fn drain_plan(id: Uuid, index: u64) -> WitnessDrainPlan {
+        let mut plan = WitnessDrainPlan::default();
+        plan.set_format_version(
+            super::super::witness_drain_plan::WITNESS_DRAIN_PLAN_FORMAT_VERSION,
+        );
+        plan.set_plan_id(id.as_bytes().to_vec());
+        plan.set_source_applied_index(index);
+        plan.set_source_commit_index(index);
+        plan.set_source_last_index(index);
+        plan.set_flush_ledger_incarnation(3);
+        plan.set_flush_ledger_revision(5);
+        plan.set_writable_generation(7);
+        plan.set_writable_write_sequence(11);
+        plan.set_flush_change_sets(2);
+        plan.set_flush_change_set_bytes(4096);
+        plan.set_flush_l0_files(8);
+        plan
+    }
+
     fn report(
         request: &WitnessLogPressure,
         level: WitnessLogPressureLevel,
@@ -527,6 +674,76 @@ mod tests {
         report.set_persisted_index(11);
         report.set_truncated_index(5);
         report
+    }
+
+    #[test]
+    fn test_drain_plan_requires_explicit_owner_acceptance() {
+        let cfg = Config::default();
+        let epoch = epoch();
+        let plan_id = Uuid::new_v4();
+        let owner_id = Uuid::new_v4();
+        let plan = drain_plan(plan_id, 17);
+        let mut leader = WitnessPressure::default();
+        leader.install_drain_plan(9, &epoch, plan.clone()).unwrap();
+
+        let request = leader.request(9, &epoch);
+        assert_eq!(request.get_drain_plan(), &plan);
+        let mut witness = WitnessPressure::default();
+        witness.receive_request(9, &epoch, &request);
+        let first = witness.response(9, &epoch, 17, 17, 17, &cfg).unwrap();
+        assert!(!first.has_drain_plan());
+        assert!(first.get_accepted_drain_plan_id().is_empty());
+        assert!(first.get_drain_owner_id().is_empty());
+        assert_eq!(
+            leader.receive_report(4, 9, &epoch, &first, &cfg),
+            ReportStatus::Accepted
+        );
+        assert_eq!(leader.accepted_drain_owner(4, plan_id), None);
+
+        assert!(witness.record_drain_owner(9, &epoch, plan_id, owner_id));
+        let retry = leader.request(9, &epoch);
+        witness.receive_request(9, &epoch, &retry);
+        let accepted = witness.response(9, &epoch, 17, 17, 17, &cfg).unwrap();
+        assert_eq!(accepted.get_accepted_drain_plan_id(), plan_id.as_bytes());
+        assert_eq!(accepted.get_drain_owner_id(), owner_id.as_bytes());
+        assert_eq!(
+            leader.receive_report(4, 9, &epoch, &accepted, &cfg),
+            ReportStatus::Accepted
+        );
+        assert_eq!(leader.accepted_drain_owner(4, plan_id), Some(owner_id));
+
+        let mut conflicting = plan;
+        conflicting.set_flush_ledger_revision(6);
+        leader
+            .install_drain_plan(9, &epoch, conflicting)
+            .unwrap_err();
+
+        // A new term creates a new pressure session and carries no stale plan.
+        let next_term = leader.request(10, &epoch);
+        assert!(!next_term.has_drain_plan());
+        witness.receive_request(10, &epoch, &next_term);
+        let response = witness.response(10, &epoch, 17, 17, 17, &cfg).unwrap();
+        assert!(response.get_accepted_drain_plan_id().is_empty());
+        assert!(response.get_drain_owner_id().is_empty());
+    }
+
+    #[test]
+    fn test_drain_plan_response_rejects_partial_or_unsent_owner_identity() {
+        let cfg = Config::default();
+        let epoch = epoch();
+        let mut leader = WitnessPressure::default();
+        let request = leader.request(9, &epoch);
+        let mut response = report(&request, WitnessLogPressureLevel::PressureCritical, 0, None);
+        response.set_accepted_drain_plan_id(Uuid::new_v4().as_bytes().to_vec());
+        assert_eq!(
+            leader.receive_report(4, 9, &epoch, &response, &cfg),
+            ReportStatus::Invalid
+        );
+        response.set_drain_owner_id(Uuid::new_v4().as_bytes().to_vec());
+        assert_eq!(
+            leader.receive_report(4, 9, &epoch, &response, &cfg),
+            ReportStatus::Invalid
+        );
     }
 
     #[test]

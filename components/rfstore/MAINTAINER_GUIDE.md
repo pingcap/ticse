@@ -1666,6 +1666,10 @@ UUID only while every identity and the sealed Raft frontier still match; any
 change requires a new plan. W rejects unknown plan fields and validates the
 identity, but never treats the aggregate as physical capacity: its exact local
 suffix/metadata projection and all-copy RFEngine quote remain mandatory.
+Pressure responses clear the request's plan payload and acknowledge admission
+only with both the matching plan UUID and the selected Store owner UUID. A
+partial, unsent, stale-session or same-ID/different-evidence acknowledgement is
+invalid; cloning a request into a response is never owner evidence.
 The Store pre-step frontier parks only a fenced, nonempty witness Append. A
 denied, timed-out or stale selection reopens the frontier only after dropping
 that retransmittable trigger and every later Raft network message already in
