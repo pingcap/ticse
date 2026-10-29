@@ -485,11 +485,6 @@ additional-allocation-threshold = 0.5
 per-allocation-us = 4000
 ```
 
-`resource-control.max-read-cpu-ratio` can be updated online while CPU throttle
-is disabled, which updates the legacy read-limiter budget. When CPU throttle is
-enabled, the value determines the startup global token-bucket capacity and an
-online change is rejected; update the static configuration and restart instead.
-
 Global bucket capacity is derived from the CPU rate and `burst-window`, while
 each refill adds CPU rate times `refill-interval`. Per-keyspace quotas are
 configured in millicores and converted to microseconds per refill interval.
