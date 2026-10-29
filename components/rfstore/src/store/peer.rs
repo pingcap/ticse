@@ -1698,6 +1698,7 @@ impl Peer {
             && message.get_to_peer().get_is_witness()
             && matches!(kind, MessageType::MsgAppend | MessageType::MsgHeartbeat)
         {
+            self.maybe_install_witness_drain_plan(ctx, message.get_to_peer().get_id());
             let state = self.witness_pressure.get_or_insert_with(Default::default);
             message.set_witness_log_pressure(state.request(term, &epoch));
         } else if self.is_witness()
@@ -1720,6 +1721,58 @@ impl Peer {
             }) {
                 message.set_witness_log_pressure(report);
             }
+        }
+    }
+
+    /// Attach a physical drain plan only after the Full frontier is closed and
+    /// every accepted entry is durable and applied. Critical pressure already
+    /// blocks new business proposals, so a later heartbeat can retry until the
+    /// coherent flush ledger becomes available without widening the frontier.
+    fn maybe_install_witness_drain_plan(&mut self, ctx: &RaftContext, witness_peer_id: u64) {
+        if !self.is_data_leader()
+            || self
+                .witness_pressure
+                .as_ref()
+                .is_none_or(|pressure| !pressure.needs_checkpoint(witness_peer_id))
+            || !self.get_store().region_match_preprocessed()
+            || self.get_store().is_applying_snapshot()
+        {
+            return;
+        }
+        let raft_log = &self.raft_group.raft.raft_log;
+        let frontier = super::witness_drain_plan::WitnessDrainFrontier {
+            applied_index: self.get_store().applied_index(),
+            commit_index: raft_log.committed,
+            last_index: raft_log.last_index(),
+        };
+        if frontier.applied_index != frontier.commit_index
+            || frontier.commit_index != frontier.last_index
+            || raft_log.persisted != frontier.last_index
+        {
+            return;
+        }
+        let region = self.region();
+        let kvengine::CapturedFlushEvidence::Known(evidence) = ctx
+            .global
+            .engines
+            .kv
+            .captured_flush_evidence(region.get_id(), region.get_region_epoch().get_version())
+        else {
+            return;
+        };
+        let term = self.term();
+        let epoch = region.get_region_epoch().clone();
+        if let Err(error) = self
+            .witness_pressure
+            .as_mut()
+            .unwrap()
+            .ensure_drain_plan(term, &epoch, frontier, &evidence)
+        {
+            debug!(
+                "{} cannot build sealed witness drain plan: {}",
+                self.tag(),
+                error
+            );
         }
     }
 

@@ -6,6 +6,7 @@ use std::{
 };
 
 use collections::HashMap;
+use kvengine::CapturedFlushView;
 use kvproto::{
     metapb::RegionEpoch,
     raft_cmdpb::{CmdType, RaftCmdRequest},
@@ -15,7 +16,10 @@ use raft_proto::eraftpb::{Entry, EntryType};
 use uuid::Uuid;
 
 use super::{
-    Config, CustomRaftLog, CustomRaftLogType, witness_drain_plan::validate_witness_drain_plan,
+    Config, CustomRaftLog, CustomRaftLogType,
+    witness_drain_plan::{
+        WitnessDrainFrontier, build_witness_drain_plan, validate_witness_drain_plan,
+    },
 };
 
 /// Protocol-v2 ceilings shared by every Full proposer and W physical quote.
@@ -134,6 +138,34 @@ impl WitnessPressure {
         }
         session.drain_plan = Some(plan);
         Ok(())
+    }
+
+    /// Reuse one byte-identical plan while the Full frontier and coherent
+    /// flush ledger remain unchanged. Any accepted/appended entry, apply
+    /// progress, ledger phase or writable-generation mutation replaces the
+    /// plan UUID, so a W cannot acknowledge an earlier physical quote.
+    pub fn ensure_drain_plan(
+        &mut self,
+        term: u64,
+        epoch: &RegionEpoch,
+        frontier: WitnessDrainFrontier,
+        evidence: &CapturedFlushView,
+    ) -> crate::Result<Uuid> {
+        let current = self.session(term, epoch).drain_plan.clone();
+        if let Some(current) = current {
+            let validated = validate_witness_drain_plan(&current)?;
+            if validated.matches_full_evidence(frontier, evidence)? {
+                return Ok(validated.id);
+            }
+        }
+        let id = Uuid::new_v4();
+        let plan = build_witness_drain_plan(id, frontier, evidence)?;
+        let session = self.session(term, epoch);
+        session.drain_plan = Some(plan);
+        for pressure in self.remote.values_mut() {
+            pressure.accepted_drain_owner = None;
+        }
+        Ok(id)
     }
 
     /// Preserve current-term evidence from a real Full voter response across
@@ -626,6 +658,10 @@ pub fn is_business_entry(entry: &Entry) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use kvengine::{
+        CapturedFlushView, CapturedNormalFlushDebt, CapturedNormalFlushPhase,
+        CapturedWritableFlushDebt, NormalFlushDebt,
+    };
     use kvproto::{metapb::Peer, raft_cmdpb::AdminCmdType};
     use protobuf::Message;
     use tikv_util::config::ReadableSize;
@@ -658,6 +694,35 @@ mod tests {
         plan.set_flush_l0_files(8);
         plan.set_max_flush_change_set_bytes(2048);
         plan
+    }
+
+    fn drain_evidence(revision: u64) -> CapturedFlushView {
+        CapturedFlushView {
+            shard_id: 7,
+            shard_ver: 3,
+            incarnation: 3,
+            revision,
+            writable: CapturedWritableFlushDebt {
+                generation: 7,
+                write_sequence: 11,
+                debt: NormalFlushDebt {
+                    change_set_bytes: 2048,
+                    l0_files: 4,
+                    properties_bytes: 1,
+                },
+            },
+            initial: None,
+            normal: vec![CapturedNormalFlushDebt {
+                snap_version: 13,
+                capture_id: None,
+                phase: CapturedNormalFlushPhase::Sealed,
+                debt: NormalFlushDebt {
+                    change_set_bytes: 2048,
+                    l0_files: 4,
+                    properties_bytes: 1,
+                },
+            }],
+        }
     }
 
     fn report(
@@ -726,6 +791,53 @@ mod tests {
         let response = witness.response(10, &epoch, 17, 17, 17, &cfg).unwrap();
         assert!(response.get_accepted_drain_plan_id().is_empty());
         assert!(response.get_drain_owner_id().is_empty());
+    }
+
+    #[test]
+    fn test_full_drain_plan_reuses_only_identical_sealed_evidence() {
+        let epoch = epoch();
+        let frontier = WitnessDrainFrontier {
+            applied_index: 17,
+            commit_index: 17,
+            last_index: 17,
+        };
+        let mut pressure = WitnessPressure::default();
+        let first = pressure
+            .ensure_drain_plan(9, &epoch, frontier, &drain_evidence(5))
+            .unwrap();
+        assert_eq!(
+            pressure
+                .ensure_drain_plan(9, &epoch, frontier, &drain_evidence(5))
+                .unwrap(),
+            first
+        );
+        assert_eq!(
+            validate_witness_drain_plan(pressure.request(9, &epoch).get_drain_plan())
+                .unwrap()
+                .id,
+            first
+        );
+
+        let changed = pressure
+            .ensure_drain_plan(9, &epoch, frontier, &drain_evidence(6))
+            .unwrap();
+        assert_ne!(changed, first);
+        let mut unsealed = frontier;
+        unsealed.applied_index -= 1;
+        pressure
+            .ensure_drain_plan(9, &epoch, unsealed, &drain_evidence(6))
+            .unwrap_err();
+        assert_eq!(
+            validate_witness_drain_plan(pressure.request(9, &epoch).get_drain_plan())
+                .unwrap()
+                .id,
+            changed
+        );
+
+        let next_term = pressure
+            .ensure_drain_plan(10, &epoch, frontier, &drain_evidence(6))
+            .unwrap();
+        assert_ne!(next_term, changed);
     }
 
     #[test]

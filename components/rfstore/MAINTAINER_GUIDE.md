@@ -1664,7 +1664,12 @@ Full flush-ledger incarnation/revision, writable generation/write sequence,
 and the aggregate future ChangeSet/L0 bounds plus the largest single ChangeSet
 bound. The maximum is required independently to prove RFEngine's per-Ready
 encoding limit. Retransmission preserves that UUID only while every identity
-and the sealed Raft frontier still match; any change requires a new plan. W
+and the sealed Raft frontier still match; any change requires a new plan. A
+Full leader installs the plan only after a target W has reported critical
+pressure, new business is blocked, Region/preprocessed metadata agree, and
+`applied == commit == persisted == last`. A later heartbeat retries coherent
+flush-ledger capture without widening that frontier; an unknown ledger sends no
+plan. W
 rejects unknown plan fields and validates the identity, but never treats the
 aggregate as physical capacity. It separately prices one Ready and apply-cursor
 batch per future SwitchMemTable/flush command and two final-size ShardMeta
