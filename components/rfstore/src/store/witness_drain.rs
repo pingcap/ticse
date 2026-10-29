@@ -1100,21 +1100,46 @@ impl StoreDrainOwner {
             .map(|current| current.phase)
     }
 
-    /// Freeze owner Ready IO and start finite backend seal rotations. Call on
-    /// the IO worker; dispatch the completion asynchronously so a slow copy
-    /// does not block unrelated Region IO. Logical progress alone cannot clear.
+    /// Freeze owner Ready IO after the caller has closed the Store metadata
+    /// admission frontier. This is the handoff from the Raft worker to the IO
+    /// worker: once it succeeds, no later Ready can enter the retired window.
+    pub fn freeze_for_seal(&self, id: Uuid, progress: DrainReclaimProgress) -> Result<bool> {
+        let mut guard = self.owner.lock().unwrap();
+        let current = matching_owner(&mut guard, id)?;
+        if current.phase != DrainPhase::Active || !logical_reclaim_ready(current, progress) {
+            return Ok(false);
+        }
+        assert!(current.operation.is_none());
+        current.phase = DrainPhase::Sealing;
+        Ok(true)
+    }
+
+    /// Start finite backend seal rotations for an owner whose Raft worker has
+    /// already frozen Store admission. Call only on the joined IO worker and
+    /// poll the returned completion asynchronously. Logical progress alone
+    /// cannot clear the owner.
+    pub fn begin_frozen_seal(&self, id: Uuid, raft: &RfEngine) -> Result<Option<DrainSeal>> {
+        let mut guard = self.owner.lock().unwrap();
+        let current = matching_owner(&mut guard, id)?;
+        if current.phase != DrainPhase::Sealing || current.operation.is_some() {
+            return Ok(None);
+        }
+        self.seal_owner(guard, id, raft).map(Some)
+    }
+
+    /// Freeze owner Ready IO and start finite backend seal rotations. This
+    /// combined helper is retained for callers that already serialize their
+    /// complete admission frontier in the current thread.
     pub fn begin_seal(
         &self,
         id: Uuid,
         progress: DrainReclaimProgress,
         raft: &RfEngine,
     ) -> Result<Option<DrainSeal>> {
-        let mut guard = self.owner.lock().unwrap();
-        let current = matching_owner(&mut guard, id)?;
-        if current.phase != DrainPhase::Active || !logical_reclaim_ready(current, progress) {
+        if !self.freeze_for_seal(id, progress)? {
             return Ok(None);
         }
-        self.seal_owner(guard, id, raft).map(Some)
+        self.begin_frozen_seal(id, raft)
     }
 
     /// Seal a durably removed peer without requiring its former peer FSM.

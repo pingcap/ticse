@@ -1679,12 +1679,14 @@ fn test_witness_owner_post_apply_prepays_and_isolates_control_cursor() {
         IoWorkerTask::IoTask(task) => task,
         IoWorkerTask::Barrier { .. } => panic!("unexpected IO barrier"),
         IoWorkerTask::SelectWitnessOwner { .. } => panic!("unexpected owner selection"),
+        IoWorkerTask::SealWitnessOwner { .. } => panic!("unexpected owner seal"),
         IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
     };
     let funded = match io_receiver.try_recv().unwrap().unwrap() {
         IoWorkerTask::IoTask(task) => task,
         IoWorkerTask::Barrier { .. } => panic!("unexpected IO barrier"),
         IoWorkerTask::SelectWitnessOwner { .. } => panic!("unexpected owner selection"),
+        IoWorkerTask::SealWitnessOwner { .. } => panic!("unexpected owner seal"),
         IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
     };
     assert!(ordinary.drain_token.is_none());
@@ -4995,12 +4997,14 @@ fn test_witness_owner_gc_funds_checkpoint_and_isolates_concurrent_peer_write() {
         IoWorkerTask::IoTask(task) => task,
         IoWorkerTask::Barrier { .. } => panic!("unexpected IO barrier"),
         IoWorkerTask::SelectWitnessOwner { .. } => panic!("unexpected owner selection"),
+        IoWorkerTask::SealWitnessOwner { .. } => panic!("unexpected owner seal"),
         IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
     };
     let funded = match io_receiver.try_recv().unwrap().unwrap() {
         IoWorkerTask::IoTask(task) => task,
         IoWorkerTask::Barrier { .. } => panic!("unexpected IO barrier"),
         IoWorkerTask::SelectWitnessOwner { .. } => panic!("unexpected owner selection"),
+        IoWorkerTask::SealWitnessOwner { .. } => panic!("unexpected owner seal"),
         IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
     };
     assert!(ordinary.drain_token.is_none());
@@ -5055,8 +5059,14 @@ fn test_witness_owner_gc_funds_checkpoint_and_isolates_concurrent_peer_write() {
     assert_eq!(load_raft_truncated_state(&raft, 1).unwrap().get_index(), 15);
     assert_eq!(owner.record().unwrap().io_used().ready_batches, 1);
 
-    // A repeated pressure tick cannot charge or publish a second GC.
+    // A repeated tick closes Store admission and hands the fully durable owner
+    // to the joined IO worker. It cannot charge or publish a second GC.
     run_witness_gc_tick(&mut fsm, &mut ctx);
+    match io_receiver.try_recv().unwrap().unwrap() {
+        IoWorkerTask::SealWitnessOwner { owner_id: sealed } => assert_eq!(sealed, owner_id),
+        _ => panic!("expected active owner seal"),
+    }
+    assert_eq!(owner.phase(owner_id), Some(DrainPhase::Sealing));
     assert!(io_receiver.try_recv().is_err());
     assert_eq!(owner.record().unwrap().io_used().ready_batches, 1);
     mark_shutdown();
@@ -5115,6 +5125,7 @@ fn test_witness_owner_gc_budget_failure_does_not_advance_memory() {
         IoWorkerTask::IoTask(task) => task,
         IoWorkerTask::Barrier { .. } => panic!("unexpected IO barrier"),
         IoWorkerTask::SelectWitnessOwner { .. } => panic!("unexpected owner selection"),
+        IoWorkerTask::SealWitnessOwner { .. } => panic!("unexpected owner seal"),
         IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
     };
     raft.persist(prior.raft_wb).unwrap();
@@ -5268,6 +5279,7 @@ fn test_witness_owner_gc_crash_child() {
         IoWorkerTask::IoTask(task) => task,
         IoWorkerTask::Barrier { .. } => panic!("unexpected IO barrier"),
         IoWorkerTask::SelectWitnessOwner { .. } => panic!("unexpected owner selection"),
+        IoWorkerTask::SealWitnessOwner { .. } => panic!("unexpected owner seal"),
         IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
     };
     assert!(funded.drain_token.is_some());

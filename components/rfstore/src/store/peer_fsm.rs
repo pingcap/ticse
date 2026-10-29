@@ -88,7 +88,7 @@ use crate::{
             INGEST_TRIGGER_COMPACTION_COUNTER, STORE_INGEST_CONVERT_TASK_STATUS,
             TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL, record_txn_file_split_denied,
         },
-        msg::Callback,
+        msg::{Callback, IoWorkerTask},
         notify_req_region_removed,
         peer::{
             ColdPeerState, Peer, RECOVERY_TRANSFER_LEADER_REPLY_CTX,
@@ -97,6 +97,7 @@ use crate::{
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util::{self as _util, KeysInfoFormatter},
+        witness_drain::{DrainPhase, DrainReclaimProgress},
         write_engine_meta, write_engine_meta_diff,
     },
 };
@@ -1340,6 +1341,119 @@ impl<'a> PeerMsgHandler<'a> {
         }
         peer.check_snapshot_ack_timeout();
         peer.maybe_transfer_witness_leader(&self.ctx.cfg);
+        if peer.is_witness() {
+            self.try_advance_witness_owner();
+        }
+    }
+
+    /// Retire the finite Store recovery window once this W has handed
+    /// leadership back to a Full peer. The owner checkpoint is mandatory and
+    /// therefore does not wait for optional disk-pressure GC. Freezing while
+    /// holding Store metadata admission closes the last Ready race before the
+    /// joined IO worker starts physical seal and reclamation.
+    fn try_advance_witness_owner(&mut self) -> bool {
+        let Some((owner, record)) = self
+            .ctx
+            .global
+            .witness_drain_owner
+            .as_ref()
+            .and_then(|owner| owner.record().map(|record| (owner.clone(), record)))
+        else {
+            return false;
+        };
+        let region_id = self.region_id();
+        let peer_id = self.peer_id();
+        if (record.region_id(), record.peer_id()) != (region_id, peer_id) {
+            return true;
+        }
+        if owner.phase(record.id()) != Some(DrainPhase::Active)
+            || !self.peer.is_witness()
+            || !self.peer.is_initialized()
+            || self.peer.is_applying_snapshot()
+            || self.peer.has_pending_snapshot()
+            || self.peer.is_leader()
+            || self.peer.pending_merge_state.is_some()
+            || self.peer.get_store().parent_id().is_some()
+            || self.ctx.global.engines.raft.has_dependents(region_id)
+        {
+            return true;
+        }
+
+        let required = record.required_data_index();
+        if self.peer.get_store().truncated_index() < required {
+            if self.peer.get_store().witness_gc_limit().unwrap_or_default() < required {
+                return true;
+            }
+            self.ctx.flush_before_owner_state(region_id, peer_id);
+            if owner.phase(record.id()) != Some(DrainPhase::Active)
+                || self.peer.is_leader()
+                || self.peer.is_applying_snapshot()
+                || self.peer.has_pending_snapshot()
+                || self.peer.pending_merge_state.is_some()
+                || self.peer.get_store().parent_id().is_some()
+                || self.ctx.global.engines.raft.has_dependents(region_id)
+                || self.peer.get_store().witness_gc_limit().unwrap_or_default() < required
+            {
+                return true;
+            }
+            let mut batch = rfengine::WriteBatch::new();
+            let Some(plan) = self
+                .peer
+                .get_store()
+                .plan_witness_raft_log_gc(&mut batch, required)
+            else {
+                return true;
+            };
+            let token = owner
+                .prepare_state_write(record.id(), &mut batch)
+                .expect("cannot fund required witness owner log GC");
+            self.peer.mut_store().commit_witness_raft_log_gc(plan);
+            self.ctx.publish_owner_state(batch, token);
+            return true;
+        }
+
+        self.ctx.flush_before_owner_state(region_id, peer_id);
+        let admission = self.ctx.global.witness_metadata_admission.clone();
+        let _frontier = admission.capture(|_| {});
+        let progress = DrainReclaimProgress {
+            data_persisted_index: self
+                .peer
+                .get_store()
+                .recovery_checkpoint_index()
+                .unwrap_or_default(),
+            control_applied_index: self.peer.get_store().applied_index(),
+            truncated_index: self.peer.get_store().truncated_index(),
+            has_parent: self.peer.get_store().parent_id().is_some(),
+            has_dependents: self.ctx.global.engines.raft.has_dependents(region_id),
+        };
+        if self.peer.is_leader()
+            || self.peer.is_applying_snapshot()
+            || self.peer.has_pending_snapshot()
+            || self.peer.pending_merge_state.is_some()
+            || !owner
+                .freeze_for_seal(record.id(), progress)
+                .expect("freeze active witness owner")
+        {
+            return true;
+        }
+        self.ctx
+            .owner_io_sender
+            .as_ref()
+            .expect("LogOnly owner has no Raft IO sender")
+            .send(Some(IoWorkerTask::SealWitnessOwner {
+                owner_id: record.id(),
+            }))
+            .expect("schedule active witness owner seal");
+        info!(
+            "freeze active witness owner for physical reclamation";
+            "region_id" => region_id,
+            "peer_id" => peer_id,
+            "owner_id" => %record.id(),
+            "required_data_index" => required,
+            "control_applied_index" => progress.control_applied_index,
+            "truncated_index" => progress.truncated_index,
+        );
+        true
     }
 
     fn on_apply_result(&mut self, res: MsgApplyResult) {
@@ -3854,6 +3968,9 @@ impl<'a> PeerMsgHandler<'a> {
         }
 
         if self.peer.is_witness() {
+            if self.try_advance_witness_owner() {
+                return;
+            }
             // Filesystem observation stays on the async read worker. A fresh
             // sample from this or an earlier tick may authorize reclaiming the
             // optional checkpointed prefix; it never defines the SafeMax.
@@ -3873,44 +3990,6 @@ impl<'a> PeerMsgHandler<'a> {
                 return;
             }
             let requested = self.peer.get_store().last_index();
-            if let Some((owner, record)) = self
-                .ctx
-                .global
-                .witness_drain_owner
-                .as_ref()
-                .and_then(|owner| owner.record().map(|record| (owner.clone(), record)))
-            {
-                if (record.region_id(), record.peer_id()) != (region_id, self.peer_id()) {
-                    // Another peer owns the Store's finite recovery window.
-                    return;
-                }
-                self.ctx.flush_before_owner_state(region_id, self.peer_id());
-                // Flushing prior work applies its dependency changes before
-                // this plan. Recheck the gates against that updated view.
-                if !self.peer.is_initialized()
-                    || self.peer.is_applying_snapshot()
-                    || self.ctx.global.engines.raft.has_dependents(region_id)
-                    || self.peer.pending_merge_state.is_some()
-                    || self.peer.is_leader()
-                    || self.peer.get_store().parent_id().is_some()
-                {
-                    return;
-                }
-                let mut batch = rfengine::WriteBatch::new();
-                let Some(plan) = self
-                    .peer
-                    .get_store()
-                    .plan_witness_raft_log_gc(&mut batch, requested)
-                else {
-                    return;
-                };
-                let token = owner
-                    .prepare_state_write(record.id(), &mut batch)
-                    .expect("cannot fund witness owner log GC");
-                self.peer.mut_store().commit_witness_raft_log_gc(plan);
-                self.ctx.publish_owner_state(batch, token);
-                return;
-            }
             let mut raft_wb = std::mem::take(&mut self.ctx.raft_wb);
             self.peer
                 .mut_store()

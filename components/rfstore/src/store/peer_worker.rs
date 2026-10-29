@@ -2233,17 +2233,33 @@ impl WitnessReclaimer {
 
     fn has_work(&self, owner: &StoreDrainOwner) -> bool {
         owner.record().is_some_and(|record| {
-            record.state() == DrainOwnerState::Tombstoned
-                && matches!(
-                    owner.phase(record.id()),
-                    Some(
-                        DrainPhase::Tombstoned
-                            | DrainPhase::Sealing
-                            | DrainPhase::Sealed
-                            | DrainPhase::Clearing
-                    )
-                )
+            matches!(
+                owner.phase(record.id()),
+                Some(DrainPhase::Sealing | DrainPhase::Sealed | DrainPhase::Clearing)
+            ) || (record.state() == DrainOwnerState::Tombstoned
+                && owner.phase(record.id()) == Some(DrainPhase::Tombstoned))
         })
+    }
+
+    fn start_active_seal(
+        &mut self,
+        owner_id: Uuid,
+        owner: &StoreDrainOwner,
+        engine: &rfengine::RfEngine,
+    ) -> crate::Result<()> {
+        if self.seal.is_some() {
+            return Err(tikv_util::box_err!(
+                "witness owner already has an in-flight seal"
+            ));
+        }
+        self.seal = owner.begin_frozen_seal(owner_id, engine)?;
+        if self.seal.is_none() {
+            return Err(tikv_util::box_err!(
+                "witness owner was not frozen before IO seal"
+            ));
+        }
+        self.next_poll = StdInstant::now();
+        Ok(())
     }
 
     fn poll(&mut self, owner: &StoreDrainOwner, engine: &rfengine::RfEngine) -> crate::Result<()> {
@@ -2474,6 +2490,7 @@ impl IoWorker {
                     let mut tasks = Vec::with_capacity(len + 1);
                     let mut barrier = None;
                     let mut owner_selection = None;
+                    let mut owner_seal = None;
                     let mut stop_after_batch = false;
 
                     let mut total_estimated_size = self.handle_io_task(io_task, &mut tasks);
@@ -2507,6 +2524,10 @@ impl IoWorker {
                                 owner_selection = Some((candidate, generation, fence, completion));
                                 break;
                             }
+                            IoWorkerTask::SealWitnessOwner { owner_id } => {
+                                owner_seal = Some(owner_id);
+                                break;
+                            }
                             IoWorkerTask::UpdateConfig {
                                 max_batch_size,
                                 min_write_duration,
@@ -2525,6 +2546,17 @@ impl IoWorker {
                     if let Some((candidate, generation, fence, completion)) = owner_selection {
                         self.select_witness_owner(candidate, generation, fence, completion);
                     }
+                    if let Some(owner_id) = owner_seal {
+                        self.witness_reclaimer
+                            .start_active_seal(
+                                owner_id,
+                                self.witness_drain_owner.as_deref().expect(
+                                    "active witness owner seal requires a Store controller",
+                                ),
+                                &self.engine,
+                            )
+                            .expect("start active witness owner seal");
+                    }
                     if stop_after_batch {
                         return;
                     }
@@ -2540,6 +2572,16 @@ impl IoWorker {
                     fence,
                     completion,
                 } => self.select_witness_owner(candidate, generation, fence, completion),
+                IoWorkerTask::SealWitnessOwner { owner_id } => self
+                    .witness_reclaimer
+                    .start_active_seal(
+                        owner_id,
+                        self.witness_drain_owner
+                            .as_deref()
+                            .expect("active witness owner seal requires a Store controller"),
+                        &self.engine,
+                    )
+                    .expect("start active witness owner seal"),
                 IoWorkerTask::UpdateConfig {
                     max_batch_size,
                     min_write_duration,
@@ -2978,6 +3020,64 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    fn persist_test_active_owner(owner: &StoreDrainOwner, engine: &RfEngine, region: &Region) {
+        let (batch, _ready, token) = prepare_test_drain_ready(owner, region, 1, 6, &[]);
+        engine.write(batch).unwrap();
+        owner.on_persisted(token);
+        assert!(owner.logical_reclaim_ready(owner.record().unwrap().id(), test_drain_progress()));
+    }
+
+    #[test]
+    fn test_active_drain_reclaims_after_frozen_io_handoff() {
+        let (_directory, engine, owner, region) = new_test_drain_owner();
+        persist_test_active_owner(&owner, &engine, &region);
+        let id = owner.record().unwrap().id();
+        assert!(owner.freeze_for_seal(id, test_drain_progress()).unwrap());
+
+        let (mut worker, sender) = new_test_drain_io_worker(&engine, &owner);
+        let worker_thread = std::thread::spawn(move || worker.run());
+        sender
+            .send(Some(IoWorkerTask::SealWitnessOwner { owner_id: id }))
+            .unwrap();
+        wait_for_drain(|| owner.record().is_none());
+        assert!(
+            engine
+                .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+                .is_none()
+        );
+        sender.send(None).unwrap();
+        worker_thread.join().unwrap();
+        tikv_util::thread_group::mark_shutdown();
+    }
+
+    #[test]
+    fn test_active_drain_restart_retries_lost_frozen_handoff() {
+        let (directory, engine, owner, region) = new_test_drain_owner();
+        persist_test_active_owner(&owner, &engine, &region);
+        let id = owner.record().unwrap().id();
+        assert!(owner.freeze_for_seal(id, test_drain_progress()).unwrap());
+        drop(owner);
+        drop(engine);
+
+        // The in-memory freeze may be lost before its FIFO IO task starts.
+        // The durable Active record must restore the full claim and permit the
+        // same bounded retirement episode to retry from the beginning.
+        let engine = open_test_drain_engine(directory.path());
+        let owner = Arc::new(StoreDrainOwner::load(&engine).unwrap());
+        owner.restore_bundle(id, &engine).unwrap();
+        assert_eq!(owner.phase(id), Some(DrainPhase::Active));
+        assert!(owner.freeze_for_seal(id, test_drain_progress()).unwrap());
+        let (mut worker, sender) = new_test_drain_io_worker(&engine, &owner);
+        let worker_thread = std::thread::spawn(move || worker.run());
+        sender
+            .send(Some(IoWorkerTask::SealWitnessOwner { owner_id: id }))
+            .unwrap();
+        wait_for_drain(|| owner.record().is_none());
+        sender.send(None).unwrap();
+        worker_thread.join().unwrap();
+        tikv_util::thread_group::mark_shutdown();
     }
 
     #[test]

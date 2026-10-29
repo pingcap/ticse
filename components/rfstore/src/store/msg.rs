@@ -412,6 +412,11 @@ pub(crate) enum IoWorkerTask {
         fence: WitnessPreStepFence,
         completion: Sender<WitnessPreStepCompletion>,
     },
+    /// Start physical retirement after the Raft worker has atomically frozen
+    /// the active owner's Store-wide metadata admission frontier.
+    SealWitnessOwner {
+        owner_id: Uuid,
+    },
     UpdateConfig {
         max_batch_size: Option<usize>,
         min_write_duration: Option<Duration>,
