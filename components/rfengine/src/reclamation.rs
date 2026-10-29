@@ -12,6 +12,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use tikv_util::debug;
 use uuid::Uuid;
 
 use crate::{Error, Result, WriteBatch, budgeted_io::ClearCompletion, io_budget::OwnerIoBundle};
@@ -303,6 +304,11 @@ impl OwnerIoRegistry {
         prepare: impl FnOnce() -> Result<T>,
     ) -> Result<Option<T>> {
         if barrier.session.engine_generation != self.generation {
+            debug!(
+                "witness owner retirement waits for current engine generation";
+                "owner_id" => %barrier.session.owner,
+                "peer_id" => barrier.session.peer_id,
+            );
             return Ok(None);
         }
         let mut state = barrier.session.state.lock().unwrap();
@@ -311,9 +317,24 @@ impl OwnerIoRegistry {
             || state.sealed
             || state.unobserved_io
         {
+            debug!(
+                "witness owner retirement waits for a quiescent session";
+                "owner_id" => %barrier.session.owner,
+                "peer_id" => barrier.session.peer_id,
+                "barrier_revision" => barrier.revision,
+                "session_revision" => state.revision,
+                "pending" => state.pending,
+                "sealed" => state.sealed,
+                "unobserved_io" => state.unobserved_io,
+            );
             return Ok(None);
         }
         let Some(epoch) = state.maximum_epoch else {
+            debug!(
+                "witness owner retirement waits for an observed WAL epoch";
+                "owner_id" => %barrier.session.owner,
+                "peer_id" => barrier.session.peer_id,
+            );
             return Ok(None);
         };
         let retirement = self.retirement.lock().unwrap();
@@ -321,12 +342,29 @@ impl OwnerIoRegistry {
             || retirement.durable_epoch < epoch
             || !state.affected_peers.is_disjoint(&retirement.pending_peers)
         {
+            debug!(
+                "witness owner retirement waits for physical backing";
+                "owner_id" => %barrier.session.owner,
+                "peer_id" => barrier.session.peer_id,
+                "maximum_epoch" => epoch,
+                "durable_epoch" => retirement.durable_epoch,
+                "scan_complete" => retirement.scan_complete,
+                "affected_peers" => ?state.affected_peers,
+                "pending_peers" => ?retirement.pending_peers,
+            );
             return Ok(None);
         }
         // In-memory apply can run ahead of WAL persistence. The complete
         // expected marker image must exist in the durable MANIFEST, not merely
         // in RfEngine::get_state, before this transition can seal ownership.
         if state.expected_marker.is_none() || state.expected_marker != retirement.marker {
+            debug!(
+                "witness owner retirement waits for its durable marker image";
+                "owner_id" => %barrier.session.owner,
+                "peer_id" => barrier.session.peer_id,
+                "expected_marker_bytes" => state.expected_marker.as_ref().map_or(0, Bytes::len),
+                "durable_marker_bytes" => retirement.marker.as_ref().map_or(0, Bytes::len),
+            );
             return Ok(None);
         }
         let result = prepare()?;

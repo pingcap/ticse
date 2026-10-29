@@ -2265,6 +2265,7 @@ struct WitnessReclaimer {
     seal: Option<DrainSeal>,
     refresh: Option<tokio::sync::oneshot::Receiver<()>>,
     next_poll: StdInstant,
+    observed_phase: Option<(uuid::Uuid, DrainPhase)>,
 }
 
 impl WitnessReclaimer {
@@ -2273,6 +2274,7 @@ impl WitnessReclaimer {
             seal: None,
             refresh: None,
             next_poll: StdInstant::now(),
+            observed_phase: None,
         }
     }
 
@@ -2339,10 +2341,22 @@ impl WitnessReclaimer {
             }
         }
         let Some(record) = owner.record() else {
+            self.observed_phase = None;
             return Ok(());
         };
         let id = record.id();
-        match owner.phase(id) {
+        let phase = owner.phase(id);
+        if phase.is_some_and(|phase| self.observed_phase != Some((id, phase))) {
+            info!(
+                "witness owner reclamation phase changed";
+                "owner_id" => %id,
+                "peer_id" => record.peer_id(),
+                "region_id" => record.region_id(),
+                "phase" => ?phase.unwrap(),
+            );
+            self.observed_phase = phase.map(|phase| (id, phase));
+        }
+        match phase {
             Some(DrainPhase::Tombstoned) => {
                 self.seal = owner.begin_tombstone_seal(id, engine)?;
             }
