@@ -4444,7 +4444,6 @@ mod tests {
         ));
         let mut resource_config = resource_control::Config {
             enabled: true,
-            read_enabled: true,
             ..Default::default()
         };
         let mut subscriber =
