@@ -93,6 +93,10 @@ pub struct WitnessPressure {
     flush_pending: bool,
     last_flush: Option<Instant>,
     accepted_drain_owner: Option<(Uuid, Uuid)>,
+    // The durable Store owner outlives Raft terms and pressure sessions. Even
+    // when a new Full leader cannot name the old plan, W must not advertise a
+    // writable Normal quorum until physical reclamation removes that owner.
+    store_owner_active: bool,
 }
 
 impl WitnessPressure {
@@ -287,10 +291,14 @@ impl WitnessPressure {
     }
 
     /// Retain owner acceptance only while that exact Store owner still
-    /// exists. Store owner removal follows physical seal/reclamation, so its
-    /// disappearance is the durable boundary at which a later normal report
-    /// may again participate in a writable quorum.
+    /// exists, and independently fence Normal reports for any live Store
+    /// owner. The latter survives term/session replacement where the new Full
+    /// leader cannot validate the old plan UUID. Store owner removal follows
+    /// physical seal/reclamation, so its disappearance is the durable boundary
+    /// at which a later normal report may again participate in a writable
+    /// quorum.
     pub fn retain_drain_owner(&mut self, owner_id: Option<Uuid>) {
+        self.store_owner_active = owner_id.is_some();
         self.accepted_drain_owner = self
             .accepted_drain_owner
             .filter(|(_, accepted)| Some(*accepted) == owner_id);
@@ -423,23 +431,33 @@ impl WitnessPressure {
             retained.is_some() && available.is_some() && used_percent.is_some(),
         );
         report.set_raft_disk_available_bytes(available.unwrap_or_default());
+        let level = if !report.get_raft_disk_space_known()
+            || retained.is_some_and(|bytes| bytes >= cfg.witness_log_retention_hard_limit.0)
+            || available.is_some_and(|bytes| bytes <= cfg.witness_control_reserve.0)
+            || used_percent.is_some_and(|used| used >= cfg.witness_raft_disk_gc_high_watermark)
+        {
+            WitnessLogPressureLevel::PressureCritical
+        } else if retained.is_some_and(|bytes| bytes >= cfg.witness_log_retention_soft_limit.0)
+            || available
+                .is_some_and(|bytes| bytes <= cfg.witness_control_reserve.0.saturating_mul(2))
+            || used_percent.is_some_and(|used| {
+                used >= cfg.witness_raft_disk_gc_high_watermark.saturating_sub(5)
+            })
+        {
+            WitnessLogPressureLevel::PressureFlush
+        } else {
+            WitnessLogPressureLevel::PressureNormal
+        };
+        // A Store owner is a durable physical reservation, not merely one
+        // Full leader's plan acknowledgement. PressureFlush keeps this W out
+        // of a writable quorum without overwriting the real disk evidence;
+        // once reclamation removes the owner, the same healthy sample can
+        // immediately publish a fresh Normal report.
         report.set_level(
-            if !report.get_raft_disk_space_known()
-                || retained.is_some_and(|bytes| bytes >= cfg.witness_log_retention_hard_limit.0)
-                || available.is_some_and(|bytes| bytes <= cfg.witness_control_reserve.0)
-                || used_percent.is_some_and(|used| used >= cfg.witness_raft_disk_gc_high_watermark)
-            {
-                WitnessLogPressureLevel::PressureCritical
-            } else if retained.is_some_and(|bytes| bytes >= cfg.witness_log_retention_soft_limit.0)
-                || available
-                    .is_some_and(|bytes| bytes <= cfg.witness_control_reserve.0.saturating_mul(2))
-                || used_percent.is_some_and(|used| {
-                    used >= cfg.witness_raft_disk_gc_high_watermark.saturating_sub(5)
-                })
-            {
+            if self.store_owner_active && level == WitnessLogPressureLevel::PressureNormal {
                 WitnessLogPressureLevel::PressureFlush
             } else {
-                WitnessLogPressureLevel::PressureNormal
+                level
             },
         );
         Some(report)
@@ -898,13 +916,37 @@ mod tests {
             .install_drain_plan(9, &epoch, conflicting)
             .unwrap_err();
 
-        // A new term creates a new pressure session and carries no stale plan.
-        let next_term = leader.request(10, &epoch);
+        // A new Full term carries no stale plan UUID, but the durable Store
+        // owner is still an independent fence. This models election/restart
+        // after the old plan acknowledgement has disappeared from memory.
+        witness.retain_drain_owner(Some(owner_id));
+        let mut replacement = WitnessPressure::default();
+        let next_term = replacement.request(10, &epoch);
         assert!(!next_term.has_drain_plan());
         witness.receive_request(10, &epoch, &next_term);
         let response = witness.response(10, &epoch, 17, 17, 17, &cfg).unwrap();
         assert!(response.get_accepted_drain_plan_id().is_empty());
         assert!(response.get_drain_owner_id().is_empty());
+        assert_eq!(response.get_level(), WitnessLogPressureLevel::PressureFlush);
+        assert_eq!(
+            replacement.receive_report(4, 10, &epoch, &response, &cfg),
+            ReportStatus::Accepted
+        );
+        assert!(!replacement.has_current_normal_report(4, 10, &epoch, &cfg));
+
+        witness.retain_drain_owner(None);
+        let owner_free = replacement.request(10, &epoch);
+        witness.receive_request(10, &epoch, &owner_free);
+        let response = witness.response(10, &epoch, 17, 17, 17, &cfg).unwrap();
+        assert_eq!(
+            response.get_level(),
+            WitnessLogPressureLevel::PressureNormal
+        );
+        assert_eq!(
+            replacement.receive_report(4, 10, &epoch, &response, &cfg),
+            ReportStatus::Accepted
+        );
+        assert!(replacement.has_current_normal_report(4, 10, &epoch, &cfg));
     }
 
     #[test]
