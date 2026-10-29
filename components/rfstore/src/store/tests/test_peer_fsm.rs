@@ -52,8 +52,8 @@ use crate::{
             RecoveryTransfer,
         },
         witness_drain::{
-            DrainLimits, DrainOwnerRecord, DrainPhase, DrainReclaimProgress, DrainSelection,
-            DrainStart, StoreDrainOwner,
+            DrainLimits, DrainOwnerRecord, DrainPhase, DrainReady, DrainReclaimProgress,
+            DrainSelection, DrainStart, StoreDrainOwner,
         },
         witness_suffix::{WitnessSuffixFetch, WitnessSuffixRequest},
         *,
@@ -5060,18 +5060,35 @@ fn test_witness_owner_gc_funds_checkpoint_and_isolates_concurrent_peer_write() {
     assert_eq!(load_raft_truncated_state(&raft, 1).unwrap().get_index(), 15);
     assert_eq!(owner.record().unwrap().io_used().ready_batches, 1);
 
-    // Being a follower in the selecting term is not proof that W completed a
-    // recovery handoff. The owner must remain available for a later election.
-    fsm.peer.raft_group.raft.r.state = raft::StateRole::Follower;
-    fsm.peer.raft_group.raft.leader_id = 2;
+    // Fund and persist the protected control Ready that proves W entered a
+    // recovery election. A candidate still cannot retire its owner.
+    let mut recovery = rfengine::WriteBatch::new();
+    let recovery_token = owner
+        .prepare_ready(
+            owner_id,
+            DrainReady {
+                number: 1,
+                term: fsm.peer.term() + 1,
+                epoch: fsm.peer.region().get_region_epoch(),
+                entries: &[],
+                recovery_control: true,
+            },
+            &mut recovery,
+        )
+        .unwrap();
+    raft.persist(recovery).unwrap();
+    owner.on_persisted(recovery_token);
+    assert!(owner.record().unwrap().recovery_started());
+    fsm.peer.raft_group.raft.r.state = raft::StateRole::Candidate;
+    fsm.peer.raft_group.raft.leader_id = raft::INVALID_ID;
     run_witness_gc_tick(&mut fsm, &mut ctx);
     assert_eq!(owner.phase(owner_id), Some(DrainPhase::Active));
     assert!(io_receiver.try_recv().is_err());
 
-    // After a higher-term election has installed a Full leader, close Store
-    // admission and hand the fully durable owner to the joined IO worker. It
-    // cannot charge or publish a second GC.
-    fsm.peer.raft_group.raft.term += 1;
+    // Once W follows a Full voter, close Store admission and hand the fully
+    // durable owner to the joined IO worker. It cannot publish a second GC.
+    fsm.peer.raft_group.raft.r.state = raft::StateRole::Follower;
+    fsm.peer.raft_group.raft.leader_id = 2;
     run_witness_gc_tick(&mut fsm, &mut ctx);
     match io_receiver.try_recv().unwrap().unwrap() {
         IoWorkerTask::SealWitnessOwner { owner_id: sealed } => assert_eq!(sealed, owner_id),

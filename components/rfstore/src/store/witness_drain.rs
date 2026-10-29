@@ -264,10 +264,6 @@ impl DrainOwnerRecord {
     pub fn peer_id(&self) -> u64 {
         self.peer_id
     }
-    /// Raft term in which the Full leader selected this recovery window.
-    pub(crate) fn term(&self) -> u64 {
-        self.term
-    }
     /// Latest Region epoch covered by a funded Ready.
     pub fn epoch(&self) -> &RegionEpoch {
         &self.epoch
@@ -305,6 +301,12 @@ impl DrainOwnerRecord {
             .log_entries
             .checked_sub(self.recovery_io_used.log_entries)
             .expect("validated witness recovery usage")
+    }
+
+    /// Whether this owner has durably funded election or recovery control
+    /// after its triggering Ready. Ordinary Full-leader work cannot set this.
+    pub(crate) fn recovery_started(&self) -> bool {
+        self.recovery_io_used.ready_batches != 0
     }
 
     /// Remaining all-copy work after a restart. Completed and uncertain IO is

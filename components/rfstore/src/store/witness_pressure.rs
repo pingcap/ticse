@@ -290,27 +290,6 @@ impl WitnessPressure {
             .filter(|(_, accepted)| Some(*accepted) == owner_id);
     }
 
-    /// Return whether the current leader session can still publish work for
-    /// this exact Store owner. A request from an older term/epoch cannot keep
-    /// a completed recovery window alive after W has taken leadership.
-    pub fn has_active_drain_request(&self, term: u64, epoch: &RegionEpoch, owner_id: Uuid) -> bool {
-        let Some((plan_id, accepted_owner_id)) = self.accepted_drain_owner else {
-            return false;
-        };
-        if accepted_owner_id != owner_id {
-            return false;
-        }
-        self.received_request
-            .as_ref()
-            .is_some_and(|(request_term, request_epoch, request)| {
-                *request_term == term
-                    && request_epoch == epoch
-                    && request.has_drain_plan()
-                    && validate_witness_drain_plan(request.get_drain_plan())
-                        .is_ok_and(|plan| plan.id == plan_id)
-            })
-    }
-
     pub fn account_received_bytes(&mut self, bytes: u64) {
         // Duplicated Append payloads may temporarily overestimate pressure.
         // Only a fresh filesystem observation discards that conservative charge.
@@ -872,9 +851,6 @@ mod tests {
 
         assert!(witness.record_drain_owner(9, &epoch, plan_id, owner_id));
         assert!(!witness.record_drain_owner(9, &epoch, plan_id, Uuid::new_v4()));
-        assert!(witness.has_active_drain_request(9, &epoch, owner_id));
-        assert!(!witness.has_active_drain_request(10, &epoch, owner_id));
-        assert!(!witness.has_active_drain_request(9, &epoch, Uuid::new_v4()));
         let retry = leader.request(9, &epoch);
         witness.receive_request(9, &epoch, &retry);
         let accepted = witness.response(9, &epoch, 17, 17, 17, &cfg).unwrap();
@@ -890,7 +866,6 @@ mod tests {
         // The owner ID disappears only after Store-level physical reclaim.
         // A fresh owner-free normal report can then fund the writable quorum.
         witness.retain_drain_owner(None);
-        assert!(!witness.has_active_drain_request(9, &epoch, owner_id));
         let released_request = leader.request(9, &epoch);
         witness.receive_request(9, &epoch, &released_request);
         let released = witness.response(9, &epoch, 17, 17, 17, &cfg).unwrap();

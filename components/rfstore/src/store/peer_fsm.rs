@@ -1364,7 +1364,7 @@ impl<'a> PeerMsgHandler<'a> {
             return true;
         }
         let leader_id = self.peer.leader_id();
-        let handed_to_full = self.peer.term() > record.term()
+        let handed_to_full = record.recovery_started()
             && self.peer.get_role() == raft::StateRole::Follower
             && self.peer.region().get_peers().iter().any(|peer| {
                 peer.get_id() == leader_id
@@ -1421,19 +1421,6 @@ impl<'a> PeerMsgHandler<'a> {
             return true;
         }
 
-        if self.peer.witness_pressure.as_ref().is_some_and(|pressure| {
-            pressure.has_active_drain_request(
-                self.peer.term(),
-                self.peer.region().get_region_epoch(),
-                record.id(),
-            )
-        }) {
-            // The current Full leader can still publish work from this exact
-            // finite plan. GC its proven checkpoint, but do not close the
-            // owner window until the request becomes stale or is released.
-            return true;
-        }
-
         self.ctx.flush_before_owner_state(region_id, peer_id);
         let admission = self.ctx.global.witness_metadata_admission.clone();
         let _frontier = admission.capture(|_| {});
@@ -1448,7 +1435,7 @@ impl<'a> PeerMsgHandler<'a> {
             has_parent: self.peer.get_store().parent_id().is_some(),
             has_dependents: self.ctx.global.engines.raft.has_dependents(region_id),
         };
-        if self.peer.term() <= record.term()
+        if !record.recovery_started()
             || self.peer.get_role() != raft::StateRole::Follower
             || self.peer.leader_id() != leader_id
             || self.peer.is_applying_snapshot()
