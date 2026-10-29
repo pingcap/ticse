@@ -52,8 +52,8 @@ use crate::{
             RecoveryTransfer,
         },
         witness_drain::{
-            DrainLimits, DrainOwnerRecord, DrainReclaimProgress, DrainSelection, DrainStart,
-            StoreDrainOwner,
+            DrainLimits, DrainOwnerRecord, DrainPhase, DrainReclaimProgress, DrainSelection,
+            DrainStart, StoreDrainOwner,
         },
         witness_suffix::{WitnessSuffixFetch, WitnessSuffixRequest},
         *,

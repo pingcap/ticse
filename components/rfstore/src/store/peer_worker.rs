@@ -2243,7 +2243,7 @@ impl WitnessReclaimer {
 
     fn start_active_seal(
         &mut self,
-        owner_id: Uuid,
+        owner_id: uuid::Uuid,
         owner: &StoreDrainOwner,
         engine: &rfengine::RfEngine,
     ) -> crate::Result<()> {
