@@ -2429,6 +2429,8 @@ impl IoWorker {
     }
 
     fn handle_tasks(&mut self, mut tasks: Vec<IoTask>) {
+        #[cfg(test)]
+        eprintln!("io-worker-test: handle {} tasks", tasks.len());
         let now = StdInstant::now();
         let mut snapshots = Vec::new();
         for task in &mut tasks {
@@ -2453,6 +2455,8 @@ impl IoWorker {
         let timer = StdInstant::now();
         let mut after_write = timer;
         if !self.wb.is_empty() {
+            #[cfg(test)]
+            eprintln!("io-worker-test: protect references");
             let wb = mem::take(&mut self.wb);
             self.dfs
                 .get_runtime()
@@ -2464,6 +2468,8 @@ impl IoWorker {
                 .unwrap_or_else(|err| {
                     panic!("protect DFS references before Raft persistence: {:?}", err)
                 });
+            #[cfg(test)]
+            eprintln!("io-worker-test: persist batch");
             fail_point!(
                 "rfstore_before_save_on_store_1",
                 self.engine.get_engine_id() == 1,
@@ -2484,6 +2490,8 @@ impl IoWorker {
                 |_| {}
             );
             let write_size = self.engine.persist(wb).unwrap();
+            #[cfg(test)]
+            eprintln!("io-worker-test: batch persisted");
             // This is the only raft-side progress signal used to veto fail-fast.
             self.last_raft_append_success_at_millis
                 .fetch_max(monotonic_raw_now_millis(), Ordering::Relaxed);
@@ -2503,8 +2511,12 @@ impl IoWorker {
         let now = StdInstant::now();
         for mut task in tasks {
             observe_write_end(&mut task.raft_wb_entry_trackers, &self.metrics, now);
+            #[cfg(test)]
+            eprintln!("io-worker-test: settle drain write");
             settle_witness_drain_write(self.witness_drain_owner.as_deref(), &mut task.drain_token)
                 .expect("witness drain persistence callback");
+            #[cfg(test)]
+            eprintln!("io-worker-test: drain write settled");
 
             for mut ready in task.readies {
                 let raft_messages = mem::take(&mut ready.raft_messages);
@@ -2521,13 +2533,19 @@ impl IoWorker {
                     }
                 }
                 let region_id = ready.region_id;
+                #[cfg(test)]
+                eprintln!("io-worker-test: send persisted ready");
                 self.router.send(region_id, PeerMsg::Persisted(ready));
+                #[cfg(test)]
+                eprintln!("io-worker-test: persisted ready sent");
             }
 
             for (parent_id, dependent_id) in task.remove_dependents {
                 remove_dependent(&self.engine, &self.router, parent_id, dependent_id);
             }
         }
+        #[cfg(test)]
+        eprintln!("io-worker-test: flush metrics");
         if self.trans.need_flush() {
             self.trans.flush();
         }
@@ -2541,6 +2559,8 @@ impl IoWorker {
         let send_time = duration_to_sec(end_time.saturating_duration_since(after_write));
         STORE_WRITE_SEND_DURATION_HISTOGRAM.observe(send_time);
         self.metrics.flush();
+        #[cfg(test)]
+        eprintln!("io-worker-test: handle tasks complete");
     }
 }
 
