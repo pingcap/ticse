@@ -344,9 +344,12 @@ def render(args) -> tuple[dict, dict]:
             value["replicas"] = value["maxReplicas"] = 1 if witness else group_size
             value["config"]["server"]["labels"]["witness-e2e-group"] = group
             value["config"]["log"]["file"].update({"max-size": 100, "max-backups": 3})
-            value["podLabels"] = {"witness-e2e-run": args.run_id}
+            # The deployed operator does not propagate TiKV podLabels to Pods.
+            # Match the labels it actually sets across all clusters in this
+            # isolated namespace, so every Store occupies a different host.
             value["affinity"] = {"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
-                "labelSelector": {"matchLabels": {"witness-e2e-run": args.run_id}},
+                "labelSelector": {"matchLabels": {"app.kubernetes.io/name": "tidb-cluster",
+                                                   "app.kubernetes.io/component": "tikv"}},
                 "topologyKey": "kubernetes.io/hostname"}]}}
             selector = witness_node_selector if witness else full_node_selector
             if selector:

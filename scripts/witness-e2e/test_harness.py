@@ -343,7 +343,10 @@ class GroupedProfileTests(unittest.TestCase):
                     self.assertEqual(value['storageVolumes'][0]['mountPath'],'/var/lib/raft')
                     self.assertEqual(config['log']['file'],{'filename':'/var/lib/tikv/log/tikv.log','max-size':100,'max-backups':3})
                     anti=value['affinity']['podAntiAffinity']['requiredDuringSchedulingIgnoredDuringExecution'][0]
-                    self.assertEqual(anti['labelSelector']['matchLabels'],value['podLabels'])
+                    self.assertEqual(anti['labelSelector']['matchLabels'],
+                                     {'app.kubernetes.io/name':'tidb-cluster',
+                                      'app.kubernetes.io/component':'tikv'})
+                    self.assertNotIn('podLabels',value)
                 self.assertEqual((full_count,log_count),(full,witness))
 
     def test_high_density_render_requires_and_freezes_exact_slo_policy(self):

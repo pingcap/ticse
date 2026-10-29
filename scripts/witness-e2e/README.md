@@ -233,9 +233,15 @@ into an unstructured TiDBCluster and the pinned Operator CRD supports
 `--witness-node-selector KEY=VALUE` arguments. These exact selectors are frozen
 into high-density calibration and low-density execution identities. Discovery
 then verifies the scheduled node labels, actual host separation,
-PVC/PV/StorageClass and distinct data/Raft devices. The live pool API does not
-advertise which instance-size labels are available, so do not invent selector
-values: obtain the pool's authoritative label/SKU mapping before allocation.
+PVC/PV/StorageClass and distinct data/Raft devices. Grouped anti-affinity
+matches the TiKV Pod labels actually emitted by the deployed operator
+(`app.kubernetes.io/name=tidb-cluster` and
+`app.kubernetes.io/component=tikv`) across all replica groups in this isolated
+namespace. The operator does not propagate the component's custom `podLabels`,
+so selecting a custom run label silently allows Store co-location. The live
+pool API does not advertise which instance-size labels are available, so do not
+invent selector values: obtain the pool's authoritative label/SKU mapping
+before allocation.
 The test-infra repository's 2026-10-16 node-cost baseline lists all eleven
 `ksyun-benchbot` nodes as the same KSYun model (72 logical / 60 allocatable CPU,
 CNY 3366 per month). With that pool configuration, run without selectors only
