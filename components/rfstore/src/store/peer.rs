@@ -3243,7 +3243,7 @@ impl Peer {
         if matching_owner.is_some() {
             assert!(self.is_witness());
         }
-        if let Some((owner, record)) = &owner_ready {
+        if owner_ready.is_some() {
             // Earlier Store tasks are applied to rfengine before capturing the
             // empty pending frontier. Keep the Store-wide admission guard
             // through projection, the online pass, and isolated publication.
