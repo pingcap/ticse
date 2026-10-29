@@ -13,6 +13,7 @@ use tidb_query_datatype::{
     expr::{EvalConfig, EvalContext},
 };
 use tidb_query_expr::{RpnExpression, RpnExpressionBuilder, RpnExpressionNode};
+use tikv_alloc::CopRequestMemoryTracker;
 use tipb::{Expr, FieldType, Projection};
 
 use crate::interface::*;
@@ -30,6 +31,7 @@ pub struct BatchProjectionExecutor<Src: BatchExecutor> {
     // column_offsets is used to store the column offsets of the no-duplicate column references
     // Note: the column_offsets is only valid when no_dup_column_ref_only is true
     column_offsets: Vec<usize>,
+    cop_request_memory_tracker: Option<Arc<CopRequestMemoryTracker>>,
 }
 
 // We assign a dummy type `Box<dyn BatchExecutor<StorageStats = ()>>` so that we
@@ -86,12 +88,14 @@ impl<Src: BatchExecutor> BatchProjectionExecutor<Src> {
             exprs,
             no_dup_column_ref_only,
             column_offsets: column_offset_vec,
+            cop_request_memory_tracker: None,
         }
     }
 
     pub fn new(config: Arc<EvalConfig>, src: Src, exprs_def: Vec<Expr>) -> Result<Self> {
         let exprs_len = exprs_def.len();
         let mut exprs = Vec::with_capacity(exprs_len);
+        let cop_request_memory_tracker = config.cop_request_memory_tracker.clone();
         let mut ctx = EvalContext::new(config);
         let mut no_dup_column_ref_only = true;
         let mut column_offset_set = HashSet::with_capacity(exprs_len);
@@ -120,6 +124,7 @@ impl<Src: BatchExecutor> BatchProjectionExecutor<Src> {
             exprs,
             no_dup_column_ref_only,
             column_offsets: column_offset_vec,
+            cop_request_memory_tracker,
         })
     }
 }
@@ -239,9 +244,15 @@ impl<Src: BatchExecutor> BatchExecutor for BatchProjectionExecutor<Src> {
         }
 
         warnings.merge(&mut self.context.warnings);
-        let physical_columns = LazyBatchColumnVec::with_columns_and_extra_common_handle_keys(
+        let mut physical_columns = LazyBatchColumnVec::with_columns_and_extra_common_handle_keys(
             eval_result,
             new_extra_common_keys,
+        );
+        src_result.physical_columns.transfer_memory_tracking_to(
+            &mut physical_columns,
+            tidb_query_datatype::codec::batch::COPR_SCAN_BATCH_MEMORY.clone(),
+            self.cop_request_memory_tracker.clone(),
+            logical_rows.capacity(),
         );
         BatchExecuteResult {
             physical_columns,
@@ -279,9 +290,12 @@ impl<Src: BatchExecutor> BatchExecutor for BatchProjectionExecutor<Src> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use futures::executor::block_on;
     use tidb_query_codegen::rpn_fn;
     use tidb_query_datatype::{FieldTypeTp, codec::batch::LazyBatchColumnVec, expr::EvalWarnings};
+    use tikv_alloc::CopRequestMemoryTracker;
 
     use super::*;
     use crate::util::mock_executor::MockExecutor;
@@ -429,6 +443,25 @@ mod tests {
         assert_eq!(r.physical_columns.columns_len(), 1);
         assert_eq!(r.physical_columns[0].decoded().to_int_vec(), vec![Some(1)]);
         assert!(r.is_drained.unwrap().stop());
+    }
+
+    #[test]
+    fn test_projection_tracks_projected_batch_for_request() {
+        let source = make_src_executor_using_fixture_1();
+        let exprs = vec![
+            RpnExpressionBuilder::new_for_test()
+                .push_column_ref_for_test(0)
+                .build_for_test(),
+        ];
+        let mut exec = BatchProjectionExecutor::new_for_test(source, exprs);
+        assert!(exec.no_dup_column_ref_only);
+        let request_tracker = Arc::new(CopRequestMemoryTracker::default());
+        exec.cop_request_memory_tracker = Some(request_tracker.clone());
+
+        let result = block_on(exec.next_batch(1));
+        assert!(request_tracker.current_bytes() > 0);
+        drop(result);
+        assert_eq!(request_tracker.current_bytes(), 0);
     }
 
     #[test]

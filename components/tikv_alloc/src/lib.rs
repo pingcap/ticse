@@ -92,6 +92,7 @@
 extern crate lazy_static;
 
 pub mod error;
+pub mod memory_tracker;
 pub mod trace;
 
 #[cfg(not(all(unix, not(fuzzing), feature = "jemalloc")))]
@@ -125,7 +126,11 @@ mod imp;
 #[path = "system.rs"]
 mod imp;
 
-pub use crate::{imp::*, trace::*};
+pub use crate::{
+    imp::*,
+    memory_tracker::{CopRequestMemoryTracker, MemoryCharge, MemoryTracker},
+    trace::*,
+};
 
 #[global_allocator]
 static ALLOC: imp::Allocator = imp::allocator();

@@ -420,3 +420,78 @@ pub fn register_coprocessor_memory_quota_metrics(source: Arc<MemoryQuota>) {
         warn!("register memory quota metrics failed"; "error" => ?e);
     }
 }
+
+pub fn register_coprocessor_tracked_memory_metrics() {
+    struct TrackedMemoryCollector {
+        gauges: IntGaugeVec,
+        unsupported: IntGauge,
+    }
+    impl prometheus::core::Collector for TrackedMemoryCollector {
+        fn desc(&self) -> Vec<&prometheus::core::Desc> {
+            self.gauges
+                .desc()
+                .into_iter()
+                .chain(self.unsupported.desc())
+                .collect()
+        }
+
+        fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+            use tidb_query_datatype::codec::batch::{
+                COPR_OUTPUT_MEMORY, COPR_SCAN_BATCH_MEMORY, COPR_SIMPLE_AGGR_STATE_MEMORY,
+            };
+            for (category, tracker) in [
+                ("scan_batch", &*COPR_SCAN_BATCH_MEMORY),
+                ("simple_aggr_state", &*COPR_SIMPLE_AGGR_STATE_MEMORY),
+                ("output", &*COPR_OUTPUT_MEMORY),
+            ] {
+                let current_bytes = tracker.current_bytes();
+                self.gauges
+                    .with_label_values(&[category])
+                    .set(current_bytes as i64);
+            }
+            self.gauges
+                .with_label_values(&["total"])
+                .set(coprocessor_tracked_memory_bytes() as i64);
+            self.unsupported.set(
+                tidb_query_datatype::codec::batch::COPR_MEMORY_UNSUPPORTED_COLUMNS
+                    .load(std::sync::atomic::Ordering::Relaxed) as i64,
+            );
+            let mut families = self.gauges.collect();
+            families.extend(self.unsupported.collect());
+            families
+        }
+    }
+
+    let gauges = IntGaugeVec::new(
+        Opts::new(
+            "tikv_coprocessor_tracked_memory_bytes",
+            "Estimated heap capacity currently held by covered coprocessor objects; category=total sums all tracked categories",
+        ),
+        &["category"],
+    )
+    .unwrap();
+    let unsupported = IntGauge::new(
+        "tikv_coprocessor_memory_unsupported_events",
+        "Number of capacity-estimation refreshes that encountered unsupported column or aggregation state types",
+    )
+    .unwrap();
+    if let Err(e) = prometheus::default_registry().register(Box::new(TrackedMemoryCollector {
+        gauges,
+        unsupported,
+    })) {
+        warn!("register coprocessor tracked memory metrics failed"; "error" => ?e);
+    }
+}
+
+/// Returns the current bytes held by all coprocessor memory trackers exposed
+/// by `tikv_coprocessor_tracked_memory_bytes`.
+pub fn coprocessor_tracked_memory_bytes() -> u64 {
+    use tidb_query_datatype::codec::batch::{
+        COPR_OUTPUT_MEMORY, COPR_SCAN_BATCH_MEMORY, COPR_SIMPLE_AGGR_STATE_MEMORY,
+    };
+
+    COPR_SCAN_BATCH_MEMORY
+        .current_bytes()
+        .saturating_add(COPR_SIMPLE_AGGR_STATE_MEMORY.current_bytes())
+        .saturating_add(COPR_OUTPUT_MEMORY.current_bytes())
+}

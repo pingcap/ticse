@@ -305,6 +305,11 @@
 ## Max time to handle Coprocessor requests before timeout.
 # end-point-request-max-handle-duration = "60s"
 
+## Reject new coprocessor requests when tracked coprocessor memory exceeds 95% of
+## end-point-memory-quota. Requires coprocessor-memory-tracking-enabled.
+## Disabled by default.
+# coprocessor-memory-reject-enabled = false
+
 ## Max bytes that snapshot can be written to disk in one second.
 ## It should be set based on your disk performance.
 # snap-max-write-bytes-per-sec = "100MB"

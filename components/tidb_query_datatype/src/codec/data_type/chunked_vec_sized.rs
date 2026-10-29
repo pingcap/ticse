@@ -23,6 +23,13 @@ pub struct ChunkedVecSized<T: Sized> {
 }
 
 impl<T: Sized + Clone> ChunkedVecSized<T> {
+    pub fn estimated_heap_size(&self) -> usize {
+        self.data
+            .capacity()
+            .saturating_mul(std::mem::size_of::<T>())
+            .saturating_add(self.bitmap.allocated_bytes())
+    }
+
     #[inline]
     fn get(&self, idx: usize) -> Option<&T> {
         assert!(idx < self.data.len());

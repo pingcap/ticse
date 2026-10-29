@@ -67,6 +67,10 @@ impl BitVec {
         self.data.len() << 6
     }
 
+    pub fn allocated_bytes(&self) -> usize {
+        self.data.capacity() * std::mem::size_of::<u64>()
+    }
+
     pub fn append(&mut self, other: &mut Self) {
         for i in 0..other.len() {
             self.push(other.get(i));

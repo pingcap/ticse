@@ -80,6 +80,12 @@ pub trait AggrFunctionState:
     + AggrFunctionStateUpdatePartial<SetRef<'static>>
     + AggrFunctionStateUpdatePartial<VectorFloat32Ref<'static>>
 {
+    /// Returns the directly owned heap object size when the state has no
+    /// additional dynamic backing that needs a custom estimate.
+    fn estimated_heap_size(&self) -> Option<usize> {
+        None
+    }
+
     // TODO: A better implementation is to specialize different push result targets.
     // However current aggregation executor cannot utilize it.
     fn push_result(&self, ctx: &mut EvalContext, target: &mut [VectorValue]) -> Result<()>;
@@ -96,6 +102,12 @@ pub trait AggrFunctionState:
 /// implementations over this trait.
 pub trait ConcreteAggrFunctionState: std::fmt::Debug + Send + 'static {
     type ParameterType: EvaluableRef<'static>;
+
+    /// Returns the directly owned heap object size for states whose dynamic
+    /// backing is fully represented by the concrete object.
+    fn estimated_heap_size(&self) -> Option<usize> {
+        None
+    }
 
     /// # Safety
     ///
@@ -376,6 +388,10 @@ impl<F> AggrFunctionState for F
 where
     F: ConcreteAggrFunctionState,
 {
+    fn estimated_heap_size(&self) -> Option<usize> {
+        <Self as ConcreteAggrFunctionState>::estimated_heap_size(self)
+    }
+
     fn push_result(&self, ctx: &mut EvalContext, target: &mut [VectorValue]) -> Result<()> {
         <Self as ConcreteAggrFunctionState>::push_result(self, ctx, target)
     }

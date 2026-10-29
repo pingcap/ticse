@@ -794,6 +794,7 @@ where
                     LogicalRows::from_slice(&result.logical_rows),
                 )?
             }
+            result.physical_columns.refresh_memory_charge();
 
             let result_handles = Handle::from_lazy_batch_column_vec(
                 &mut result.physical_columns,

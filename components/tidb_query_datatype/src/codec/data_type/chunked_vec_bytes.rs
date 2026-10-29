@@ -20,6 +20,17 @@ pub struct ChunkedVecBytes {
 /// in `data`. Otherwise, contents of the `Bytes` are stored, and `var_offset`
 /// indicates the starting position of each element.
 impl ChunkedVecBytes {
+    pub fn estimated_heap_size(&self) -> usize {
+        self.data
+            .capacity()
+            .saturating_add(
+                self.var_offset
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
+            .saturating_add(self.bitmap.allocated_bytes())
+    }
+
     #[inline]
     pub fn push_data_ref(&mut self, value: BytesRef<'_>) {
         self.bitmap.push(true);
