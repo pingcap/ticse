@@ -273,6 +273,7 @@ STEADY_WORKLOAD_SEED = "witness-steady-v1"
 DENSITY_SPLIT_BATCH = 256
 DENSITY_SPLIT_RETRIES = 5
 DENSITY_LAYOUT_RETRIES = 5
+DENSITY_LOAD_RETRIES = 5
 PD_INVENTORY_RETRIES = 5
 DENSITY_MAX_REGIONS = 10_000
 DENSITY_MAX_PAYLOAD_BYTES = 1024**3
@@ -1304,11 +1305,18 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
     def load_density_rows(self, rows, value_bytes):
         if "WITNESS_SQL_PASSWORD" not in os.environ:
             raise RuntimeError("set WITNESS_SQL_PASSWORD explicitly; an empty password is allowed for this isolated test")
-        result = json.loads(self.remote(DENSITY_LOAD_SCRIPT, {
-            "host": SQL_HOST, "user": os.environ.get("WITNESS_SQL_USER", "root"),
-            "password": os.environ["WITNESS_SQL_PASSWORD"], "database": self.database,
-            "rows": rows, "value_bytes": value_bytes,
-        }))
+        request = {"host": SQL_HOST, "user": os.environ.get("WITNESS_SQL_USER", "root"),
+                   "password": os.environ["WITNESS_SQL_PASSWORD"], "database": self.database,
+                   "rows": rows, "value_bytes": value_bytes}
+        for attempt in range(1, DENSITY_LOAD_RETRIES + 1):
+            try:
+                result = json.loads(self.remote(DENSITY_LOAD_SCRIPT, request))
+                break
+            except (json.JSONDecodeError, RuntimeError) as error:
+                if attempt == DENSITY_LOAD_RETRIES:
+                    raise RuntimeError("density loader transport failed after retries") from error
+                self.record("density-load-retry", attempt=attempt, reason=str(error)[:500])
+                time.sleep(min(2**(attempt - 1), 5))
         if not isinstance(result, list) or len(result) != 1 or not isinstance(result[0], dict):
             raise RuntimeError("density loader returned an invalid summary")
         summary = {key.lower(): value for key, value in result[0].items()}

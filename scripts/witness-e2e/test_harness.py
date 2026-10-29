@@ -596,6 +596,13 @@ class GroupedProfileTests(unittest.TestCase):
             self.assertIs(remote.call_args.args[0],run.DENSITY_LOAD_SCRIPT)
             self.assertEqual(remote.call_args.args[1]['host'],run.SQL_HOST)
             self.assertEqual(remote.call_args.args[1]['password'],'private-password')
+            with mock.patch.dict(os.environ,{'WITNESS_SQL_PASSWORD':''}), \
+                    mock.patch.object(exp,'remote',side_effect=['',summary]), \
+                    mock.patch.object(exp,'record') as record, \
+                    mock.patch.object(run.time,'sleep') as sleep:
+                self.assertEqual(exp.load_density_rows(4,8)['checksum'],99)
+            record.assert_called_once()
+            sleep.assert_called_once_with(1)
             for bad in ('[]','[{"n":4}]','[{"n":3,"payload_bytes":24,"checksum":1,"versions":0,"min_id":0,"max_id":2}]',
                         '[{"n":4,"payload_bytes":32,"checksum":1,"versions":1,"min_id":0,"max_id":3}]'):
                 with self.subTest(bad=bad),mock.patch.dict(os.environ,{'WITNESS_SQL_PASSWORD':''}), \
