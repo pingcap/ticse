@@ -103,6 +103,10 @@ pub struct Options {
     /// Start try to get gc safe point from gc v2 cache.
     pub enable_safe_point_v2: bool,
 
+    /// Selects the Watch GC cache at startup instead of complete polling
+    /// snapshots.
+    pub enable_watch_gc_states: bool,
+
     /// Block keyspace gc safe point back to gc v1.
     pub disable_safe_point_fallback_v1: bool,
 
@@ -189,6 +193,7 @@ impl Default for Options {
             max_del_range_delay: Duration::from_secs(3600),
             for_restore: false,
             enable_safe_point_v2: false,
+            enable_watch_gc_states: false,
             disable_safe_point_fallback_v1: false,
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,

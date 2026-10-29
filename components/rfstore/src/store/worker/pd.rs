@@ -325,7 +325,7 @@ fn reportable_gc_safe_point_keyspaces(
 // pass the storage-size threshold, and remove labels that were reported in the
 // previous successful update but are no longer desired.
 fn update_keyspace_gc_safe_point_metrics(
-    cluster_gc_states: &txn_types::ClusterGcStates,
+    gc_safe_points: impl IntoIterator<Item = (u32, u64)>,
     reportable_keyspaces: &HashSet<u32>,
     last_reported_gc_safe_point_keyspace_labels: &Mutex<HashSet<String>>,
 ) {
@@ -333,21 +333,20 @@ fn update_keyspace_gc_safe_point_metrics(
     let keyspace_gc_safe_points_metric =
         &raftstore::store::metrics::KEYSPACE_GC_SAFE_POINTS_GAUGE_VEC;
 
-    for (&keyspace_id, gc_state) in &cluster_gc_states.keyspace_gc_states {
+    for (keyspace_id, gc_safe_point) in gc_safe_points {
         if keyspace_id == NULL_KEYSPACE_ID {
-            raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE
-                .set(gc_state.gc_safe_point.into_inner() as i64);
+            raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE.set(gc_safe_point as i64);
             continue;
         }
 
-        if gc_state.gc_safe_point.is_zero() || !reportable_keyspaces.contains(&keyspace_id) {
+        if gc_safe_point == 0 || !reportable_keyspaces.contains(&keyspace_id) {
             continue;
         }
 
         let keyspace_label = gc_safe_point_metric_label(keyspace_id);
         keyspace_gc_safe_points_metric
             .with_label_values(&[keyspace_label.as_str()])
-            .set(gc_state.gc_safe_point.into_inner() as i64);
+            .set(gc_safe_point as i64);
         desired_keyspace_labels.insert(keyspace_label);
     }
 
@@ -358,6 +357,19 @@ fn update_keyspace_gc_safe_point_metrics(
         let _ = keyspace_gc_safe_points_metric.remove_label_values(&[stale_label.as_str()]);
     }
     *last_reported_keyspace_labels = desired_keyspace_labels;
+}
+
+// Metrics run on the store tick and visit only locally reportable keyspaces.
+// Stream reception never scans all PD states or performs label lookups.
+fn update_watched_gc_safe_point_metrics(
+    engine: &kvengine::Engine,
+    reportable_keyspaces: &HashSet<u32>,
+    last_reported_labels: &Mutex<HashSet<String>>,
+) {
+    let safe_points = engine.gc_safe_points_for_keyspaces(
+        std::iter::once(NULL_KEYSPACE_ID).chain(reportable_keyspaces.iter().copied()),
+    );
+    update_keyspace_gc_safe_point_metrics(safe_points, reportable_keyspaces, last_reported_labels);
 }
 
 fn clear_keyspace_gc_safe_point_metrics(
@@ -1227,6 +1239,7 @@ pub struct PdRunner {
     fallback_to_legacy_gc_api_start_time: Arc<std::sync::atomic::AtomicU64>,
     legacy_gc_api_watch_started: Arc<AtomicBool>,
     update_gc_safe_point_in_progress: Arc<AtomicBool>,
+    gc_states_sync: Option<super::gc_states::GcStatesSync>,
     // Metric label values currently present in KEYSPACE_GC_SAFE_POINTS_GAUGE_VEC.
     // Store label strings instead of keyspace IDs so stale series can be removed
     // with the exact label value that was used when the series was created.
@@ -1530,6 +1543,13 @@ impl PdRunner {
                 owner_store_id: store_id,
             },
         );
+        let gc_states_sync = kv.opts.enable_watch_gc_states.then(|| {
+            super::gc_states::GcStatesSync::start(
+                pd_client.clone(),
+                kv.clone(),
+                &background_worker_remote,
+            )
+        });
         PdRunner {
             store_id,
             pd_client,
@@ -1568,6 +1588,7 @@ impl PdRunner {
             fallback_to_legacy_gc_api_start_time: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             legacy_gc_api_watch_started: Arc::new(AtomicBool::new(false)),
             update_gc_safe_point_in_progress: Arc::new(AtomicBool::new(false)),
+            gc_states_sync,
             last_reported_gc_safe_point_keyspace_labels: Arc::new(Mutex::new(HashSet::default())),
 
             stats_monitor,
@@ -2898,7 +2919,10 @@ impl PdRunner {
             match pd_client.get_all_keyspaces_gc_states().await {
                 Ok(cluster_gc_states) => {
                     update_keyspace_gc_safe_point_metrics(
-                        &cluster_gc_states,
+                        cluster_gc_states
+                            .keyspace_gc_states
+                            .iter()
+                            .map(|(&id, state)| (id, state.gc_safe_point.into_inner())),
                         &reportable_gc_safe_point_keyspaces,
                         &last_reported_gc_safe_point_keyspace_labels,
                     );
@@ -2956,6 +2980,18 @@ impl PdRunner {
     }
 
     fn handle_update_gc_safe_point(&mut self) {
+        if self.gc_states_sync.is_some() {
+            let reportable = reportable_gc_safe_point_keyspaces(
+                &self.keyspace_storage_size_metrics,
+                self.skip_storage_size_metrics_threshold,
+            );
+            update_watched_gc_safe_point_metrics(
+                &self.kv,
+                &reportable,
+                &self.last_reported_gc_safe_point_keyspace_labels,
+            );
+            return;
+        }
         if self.fallback_to_legacy_gc_api.load(Ordering::Acquire) {
             let fallback_start_time = self
                 .fallback_to_legacy_gc_api_start_time
@@ -3659,6 +3695,7 @@ impl Runnable for PdRunner {
     }
 
     fn shutdown(&mut self) {
+        self.gc_states_sync.take();
         self.stats_monitor.stop();
     }
 }
@@ -4817,23 +4854,6 @@ mod tests {
         assert!(reportable.contains(&4));
     }
 
-    fn gc_state(keyspace_id: u32, gc_safe_point: u64) -> txn_types::GcState {
-        txn_types::GcState::new(
-            keyspace_id,
-            keyspace_id != NULL_KEYSPACE_ID,
-            gc_safe_point.into(),
-            gc_safe_point.into(),
-            vec![],
-            TiInstant::now(),
-        )
-    }
-
-    fn cluster_gc_states(
-        states: impl IntoIterator<Item = (u32, txn_types::GcState)>,
-    ) -> txn_types::ClusterGcStates {
-        txn_types::ClusterGcStates::new(HashMap::from_iter(states), TiInstant::now())
-    }
-
     fn init_keyspace_manager_for_gc_safe_point_tests() {
         let pd_client: Arc<dyn PdClient> = PdWrapper::new_test(1, &SecurityConfig::default(), None)
             .test_client()
@@ -4857,32 +4877,16 @@ mod tests {
         let label = gc_safe_point_metric_label(keyspace_id);
         let label_value = label.as_str();
 
-        update_keyspace_gc_safe_point_metrics(
-            &cluster_gc_states([(keyspace_id, gc_state(keyspace_id, 42))]),
-            &reportable,
-            &reported_labels,
-        );
+        update_keyspace_gc_safe_point_metrics([(keyspace_id, 42)], &reportable, &reported_labels);
         assert_eq!(metric.with_label_values(&[label_value]).get(), 42);
 
-        update_keyspace_gc_safe_point_metrics(
-            &cluster_gc_states([]),
-            &reportable,
-            &reported_labels,
-        );
+        update_keyspace_gc_safe_point_metrics([], &reportable, &reported_labels);
         assert!(metric.remove_label_values(&[label_value]).is_err());
 
-        update_keyspace_gc_safe_point_metrics(
-            &cluster_gc_states([(keyspace_id, gc_state(keyspace_id, 43))]),
-            &reportable,
-            &reported_labels,
-        );
+        update_keyspace_gc_safe_point_metrics([(keyspace_id, 43)], &reportable, &reported_labels);
         assert_eq!(metric.with_label_values(&[label_value]).get(), 43);
 
-        update_keyspace_gc_safe_point_metrics(
-            &cluster_gc_states([(keyspace_id, gc_state(keyspace_id, 0))]),
-            &reportable,
-            &reported_labels,
-        );
+        update_keyspace_gc_safe_point_metrics([(keyspace_id, 0)], &reportable, &reported_labels);
         assert!(metric.remove_label_values(&[label_value]).is_err());
     }
 
@@ -4896,11 +4900,7 @@ mod tests {
         let label = gc_safe_point_metric_label(keyspace_id);
         let label_value = label.as_str();
 
-        update_keyspace_gc_safe_point_metrics(
-            &cluster_gc_states([(keyspace_id, gc_state(keyspace_id, 42))]),
-            &reportable,
-            &reported_labels,
-        );
+        update_keyspace_gc_safe_point_metrics([(keyspace_id, 42)], &reportable, &reported_labels);
         assert_eq!(metric.with_label_values(&[label_value]).get(), 42);
 
         clear_keyspace_gc_safe_point_metrics(&reported_labels);
@@ -4915,7 +4915,7 @@ mod tests {
         let reported_labels = Mutex::new(HashSet::default());
 
         update_keyspace_gc_safe_point_metrics(
-            &cluster_gc_states([(NULL_KEYSPACE_ID, gc_state(NULL_KEYSPACE_ID, 99))]),
+            [(NULL_KEYSPACE_ID, 99)],
             &collections::HashSet::default(),
             &reported_labels,
         );
@@ -4926,7 +4926,17 @@ mod tests {
         );
 
         update_keyspace_gc_safe_point_metrics(
-            &cluster_gc_states([(NULL_KEYSPACE_ID, gc_state(NULL_KEYSPACE_ID, 0))]),
+            [],
+            &collections::HashSet::default(),
+            &reported_labels,
+        );
+        assert_eq!(
+            raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE.get(),
+            99
+        );
+
+        update_keyspace_gc_safe_point_metrics(
+            [(NULL_KEYSPACE_ID, 0)],
             &collections::HashSet::default(),
             &reported_labels,
         );
