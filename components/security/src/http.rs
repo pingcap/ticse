@@ -167,7 +167,9 @@ impl SecurityManager {
 
         let mut tls_config = tls_config;
         tls_config.alpn_protocols = vec![b"http/1.1".to_vec(), b"h2".to_vec()];
-        let acceptor = TlsAcceptor::new(incoming, tls_config);
+        // Only per-request authorization needs to retain the peer identity.
+        let capture_peer_identity = !check_cn && !self.cfg.cert_allowed_cn.is_empty();
+        let acceptor = TlsAcceptor::new(incoming, tls_config, capture_peer_identity);
 
         Ok(acceptor)
     }
@@ -264,13 +266,19 @@ impl ClientCertVerifier for AllowedCnClientVerifier {
 pub struct TlsAcceptor {
     incoming: AddrIncoming,
     config: Arc<rustls::ServerConfig>,
+    capture_peer_identity: bool,
 }
 
 impl TlsAcceptor {
-    fn new(incoming: AddrIncoming, config: rustls::ServerConfig) -> Self {
+    fn new(
+        incoming: AddrIncoming,
+        config: rustls::ServerConfig,
+        capture_peer_identity: bool,
+    ) -> Self {
         Self {
             incoming,
             config: Arc::new(config),
+            capture_peer_identity,
         }
     }
 }
@@ -284,9 +292,11 @@ impl hyper::server::accept::Accept for TlsAcceptor {
         cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<Self::Conn, Self::Error>>> {
         match Pin::new(&mut self.incoming).poll_accept(cx) {
-            Poll::Ready(Some(Ok(stream))) => {
-                Poll::Ready(Some(Ok(TlsStream::new(stream, self.config.clone()))))
-            }
+            Poll::Ready(Some(Ok(stream))) => Poll::Ready(Some(Ok(TlsStream::new(
+                stream,
+                self.config.clone(),
+                self.capture_peer_identity,
+            )))),
             Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
@@ -330,7 +340,7 @@ fn certificate_common_name<'a>(cert: &'a X509Certificate<'_>) -> Option<&'a str>
 
 pub struct TlsStream<S> {
     state: TlsStreamState<S>,
-    peer_identity: OnceLock<TlsPeerIdentity>,
+    peer_identity: Option<TlsPeerIdentity>,
 }
 
 enum TlsStreamState<S> {
@@ -342,23 +352,19 @@ impl<S> TlsStream<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    fn new(stream: S, config: Arc<rustls::ServerConfig>) -> Self {
+    fn new(stream: S, config: Arc<rustls::ServerConfig>, capture_peer_identity: bool) -> Self {
         let accept = tokio_rustls::TlsAcceptor::from(config).accept(stream);
         Self {
             state: TlsStreamState::Handshaking(accept),
-            peer_identity: OnceLock::new(),
+            peer_identity: capture_peer_identity.then(TlsPeerIdentity::default),
         }
     }
 
-    /// Returns a shared identity populated when the lazy handshake completes.
-    /// It may be captured before the first read or write, then checked per
-    /// request.
-    pub fn peer_identity(&self) -> TlsPeerIdentity {
-        let identity = self.peer_identity.get_or_init(TlsPeerIdentity::default);
-        if let TlsStreamState::Streaming(stream) = &self.state {
-            identity.set_from_connection(stream.get_ref().1);
-        }
-        identity.clone()
+    /// Returns a shared identity when the listener needs per-request CN checks.
+    /// The handle is available before the first read or write and is populated
+    /// only after the lazy handshake completes.
+    pub fn peer_identity(&self) -> Option<TlsPeerIdentity> {
+        self.peer_identity.clone()
     }
 
     /// Returns the underlying TCP stream when it is still available.
@@ -394,7 +400,7 @@ where
         };
 
         let mut stream = ready!(Pin::new(accept).poll(cx))?;
-        if let Some(identity) = this.peer_identity.get() {
+        if let Some(identity) = &this.peer_identity {
             identity.set_from_connection(stream.get_ref().1);
         }
         let result = Pin::new(&mut stream).poll_read(cx, buf);
@@ -419,7 +425,7 @@ where
         };
 
         let mut stream = ready!(Pin::new(accept).poll(cx))?;
-        if let Some(identity) = this.peer_identity.get() {
+        if let Some(identity) = &this.peer_identity {
             identity.set_from_connection(stream.get_ref().1);
         }
         let result = Pin::new(&mut stream).poll_write(cx, buf);
@@ -1227,6 +1233,7 @@ mod tests {
             ca_path: ca_path.to_str().unwrap().to_owned(),
             cert_path: cert_path.to_str().unwrap().to_owned(),
             key_path: key_path.to_str().unwrap().to_owned(),
+            cert_allowed_cn: ["allowed"].iter().map(|cn| (*cn).to_owned()).collect(),
             ..Default::default()
         };
         let mgr = SecurityManager::new(&cfg).unwrap();
@@ -1249,8 +1256,9 @@ mod tests {
                     )
                     .unwrap();
                 let (server_io, client_io) = tokio::io::duplex(4096);
-                let mut server = TlsStream::new(server_io, acceptor.config);
-                let identity = capture_before.then(|| server.peer_identity());
+                let mut server =
+                    TlsStream::new(server_io, acceptor.config, acceptor.capture_peer_identity);
+                let identity = capture_before.then(|| server.peer_identity().unwrap());
                 if let Some(identity) = &identity {
                     assert!(identity.common_name().is_none());
                 }
@@ -1265,7 +1273,8 @@ mod tests {
                             } else {
                                 server.read_exact(&mut [0]).await.unwrap();
                             }
-                            let identity = identity.unwrap_or_else(|| server.peer_identity());
+                            let identity =
+                                identity.unwrap_or_else(|| server.peer_identity().unwrap());
                             assert_eq!(identity.common_name(), Some("allowed"));
                         },
                         async {

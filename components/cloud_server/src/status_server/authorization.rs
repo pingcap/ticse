@@ -5,13 +5,13 @@ use security::{SecurityConfig, TlsPeerIdentity, TlsStream, match_peer_names};
 
 /// Captures peer identity before Hyper drives the lazy TLS handshake.
 pub trait ServerConnection {
-    /// Returns a shared TLS identity, or `None` for plaintext connections.
+    /// Returns a shared TLS identity when per-request CN checks are enabled.
     fn peer_identity(&self) -> Option<TlsPeerIdentity>;
 }
 
 impl ServerConnection for TlsStream<AddrStream> {
     fn peer_identity(&self) -> Option<TlsPeerIdentity> {
-        Some(TlsStream::peer_identity(self))
+        TlsStream::peer_identity(self)
     }
 }
 
