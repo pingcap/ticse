@@ -671,6 +671,7 @@ raft-proto = { version = "0.7.0", default-features = false }
 rand = { version = "0.8", default-features = true }
 rand_isaac = { version = "0.3", default-features = true }
 rand_xorshift = { version = "0.3", default-features = true }
+rcgen = { version = "0.13", features = ["crypto", "pem", "ring"], default-features = false }
 regex = { version = "1.9.5", default-features = true }
 reqwest = { version = "0.11", features = [
     "blocking",
@@ -788,6 +789,7 @@ uuid = { version = "0.8.1", features = [
 ], default-features = true }
 vlog = { version = "0.1.4", default-features = true }
 walkdir = { version = "2", default-features = true }
+x509-parser = { version = "0.18", default-features = false }
 xorf = { git = "https://github.com/youjiali1995/xorf", branch = "0.8.0-custom-serde", features = [
     "serde",
 ], default-features = true }
