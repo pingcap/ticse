@@ -5,6 +5,8 @@
 //! the Witness must still project its exact suffix and reserve every physical
 //! RFEngine copy before accepting the triggering Append.
 
+use std::convert::TryFrom;
+
 use kvengine::{CapturedFlushDebt, CapturedFlushView};
 use kvproto::raft_serverpb::WitnessDrainPlan;
 use protobuf::Message;
