@@ -564,10 +564,28 @@ impl RfEngineCore {
         let round = runtime.prepare_seal_round(owner, session)?;
         let mut writer = self.writer.lock().unwrap();
         let target_epoch = writer.get_epoch_id();
-        for mut seal in round {
+        let seal_rounds = round.len();
+        info!(
+            "begin witness owner IO seal";
+            "owner_id" => %session.owner_id(),
+            "peer_id" => session.peer_id(),
+            "target_epoch" => target_epoch,
+            "seal_rounds" => seal_rounds,
+            "compacted_epoch" => self.compacted_epoch.load(Ordering::SeqCst),
+        );
+        for (round_index, mut seal) in round.into_iter().enumerate() {
             let (epoch_id, _, rotated) =
                 writer.seal_epoch(seal.copies.primary.take(), seal.copies.secondary.take())?;
             assert!(rotated);
+            info!(
+                "rotate witness owner IO seal epoch";
+                "owner_id" => %session.owner_id(),
+                "peer_id" => session.peer_id(),
+                "round" => round_index + 1,
+                "seal_rounds" => seal_rounds,
+                "epoch_id" => epoch_id,
+                "compacted_epoch" => self.compacted_epoch.load(Ordering::SeqCst),
+            );
             self.current_epoch_id.store(epoch_id, Ordering::SeqCst);
             self.last_rotate_time
                 .store(now_unix_millis(), Ordering::SeqCst);
@@ -592,6 +610,13 @@ impl RfEngineCore {
             target_epoch,
             callback,
         });
+        info!(
+            "queued witness owner IO seal barrier";
+            "owner_id" => %session.owner_id(),
+            "peer_id" => session.peer_id(),
+            "target_epoch" => target_epoch,
+            "compacted_epoch" => self.compacted_epoch.load(Ordering::SeqCst),
+        );
         Ok(result)
     }
 
