@@ -55,6 +55,7 @@ use crate::{
             DrainLimits, DrainOwnerRecord, DrainReclaimProgress, DrainSelection, DrainStart,
             StoreDrainOwner,
         },
+        witness_suffix::{WitnessSuffixFetch, WitnessSuffixRequest},
         *,
     },
 };
@@ -1505,6 +1506,80 @@ fn test_witness_rejects_data_request() {
         handler.pre_propose_raft_command(&req).unwrap_err(),
         Error::NotLeader(_, None)
     ));
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_suffix_capture_fences_stale_peer_image() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, _raft_ctx, _tmp_dir) = build_witness_test_env(TestConfig::default());
+    let request = WitnessSuffixRequest::capture(&fsm.peer, 1024, 1024)
+        .expect("an initialized follower W has a stable empty suffix");
+    let engine = fsm.peer.get_store().engines.raft.clone();
+    let result = request.clone().fetch(&engine);
+    assert!(matches!(result, WitnessSuffixFetch::Complete { .. }));
+    assert!(
+        request
+            .clone()
+            .fetch(&engine)
+            .into_entries_if_identity_current(&request, &fsm.peer)
+            .is_some()
+    );
+
+    // The retained result is invalid after a peer incarnation change.
+    let stale = request.clone().fetch(&engine);
+    fsm.peer.mut_store().fetch_generation = Uuid::new_v4();
+    assert!(
+        stale
+            .into_entries_if_identity_current(&request, &fsm.peer)
+            .is_none()
+    );
+
+    let request = WitnessSuffixRequest::capture(&fsm.peer, 1024, 1024).unwrap();
+    let stale = request.clone().fetch(&engine);
+    let version = fsm.peer.region().get_region_epoch().get_version();
+    fsm.peer
+        .mut_store()
+        .region
+        .mut_region_epoch()
+        .set_version(version + 1);
+    assert!(
+        stale
+            .into_entries_if_identity_current(&request, &fsm.peer)
+            .is_none()
+    );
+    fsm.peer
+        .mut_store()
+        .region
+        .mut_region_epoch()
+        .set_version(version);
+
+    let request = WitnessSuffixRequest::capture(&fsm.peer, 1024, 1024).unwrap();
+    let stale = request.clone().fetch(&engine);
+    fsm.peer.mut_store().raft_state.last_index += 1;
+    assert!(
+        stale
+            .into_entries_if_identity_current(&request, &fsm.peer)
+            .is_none()
+    );
+    fsm.peer.mut_store().raft_state.last_index -= 1;
+
+    let request = WitnessSuffixRequest::capture(&fsm.peer, 1024, 1024).unwrap();
+    let stale = request.clone().fetch(&engine);
+    fsm.peer.raft_group.raft.term += 1;
+    assert!(
+        stale
+            .into_entries_if_identity_current(&request, &fsm.peer)
+            .is_none()
+    );
+    fsm.peer.raft_group.raft.term -= 1;
+
+    // A runtime cursor that leads the storage cursor cannot define a safe
+    // suffix start, even when the storage tip has not changed.
+    fsm.peer.preprocessed_index = fsm.peer.get_store().raft_state.last_preprocessed_index + 1;
+    assert!(WitnessSuffixRequest::capture(&fsm.peer, 1024, 1024).is_none());
 
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();

@@ -1633,6 +1633,14 @@ also validate this envelope. Complete Ready/metadata projection must still fit
 the backend WAL bound; the payload ceiling alone is not that proof.
 `witness_admission` projects a finite complete suffix against owned metadata,
 with a private batch and a captured Store-serialized pending-state overlay.
+`witness_suffix` obtains the complete follower-W suffix on the async read worker
+through a separate caller-owned reply channel; the leader-only Raft log fetch
+callback cannot be reused. Its storage preprocessing cursor is authoritative
+only when peer cursor <= storage cursor <= commit <= tip. The returned result
+must be rechecked against term, epoch, incarnation and tip; the future owner
+selector must separately capture the complete pending Store state overlay.
+Unknown, partial or oversized reads authorize no owner. This raw log evidence
+neither proves metadata durability nor reserves IO.
 Its Admission scene never publishes dependency edges, resolves encryption keys,
 or dispatches data/apply work. Snapshot projection includes queued and retained
 historical state keys as tombstones. These metadata plans are not IO tickets or

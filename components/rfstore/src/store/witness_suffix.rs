@@ -1,0 +1,383 @@
+// Copyright 2026 PingCAP, Inc.
+
+//! Bounded, read-only Raft suffix evidence for a follower witness. The async
+//! read worker returns the entire captured range or Unknown. A Store owner
+//! selector must also capture every pending metadata WriteBatch, project the
+//! suffix, and fund the complete IO plan before Raft can step.
+
+use std::fmt;
+
+use kvproto::metapb::RegionEpoch;
+use protobuf::Message;
+use raft::{StateRole, eraftpb::Entry};
+use rfengine::{MAX_PREPAID_WAL_BATCH_SIZE, RfEngine};
+use uuid::Uuid;
+
+use super::Peer;
+
+/// A finite scan cannot turn an unbounded retained history into an IO quote.
+/// A larger or incomplete suffix remains Unknown until ordinary progress or
+/// snapshot recovery shortens it.
+pub(crate) const MAX_WITNESS_SUFFIX_ENTRIES: u64 = 1024;
+pub(crate) const MAX_WITNESS_SUFFIX_ENCODED_BYTES: u64 = MAX_PREPAID_WAL_BATCH_SIZE;
+
+/// The exact local image against which an async suffix result is valid.
+/// `fetch_generation` changes on storage replacement, including snapshots.
+#[derive(Clone, Debug, PartialEq)]
+struct WitnessSuffixIdentity {
+    region_id: u64,
+    peer_id: u64,
+    fetch_generation: Uuid,
+    term: u64,
+    epoch: RegionEpoch,
+    preprocessed_index: u64,
+    truncated_index: u64,
+    committed_index: u64,
+    last_index: u64,
+    last_term: u64,
+}
+
+impl WitnessSuffixIdentity {
+    /// Capture only a stable follower W whose storage has consumed every
+    /// committed entry through its recorded preprocessing cursor. The peer's
+    /// runtime cursor can trail that durable/queued Store cursor after restart
+    /// or ordinary non-metadata entries; it must never be ahead of it.
+    fn capture(peer: &Peer) -> Option<Self> {
+        if !peer.is_witness()
+            || peer.get_role() != StateRole::Follower
+            || peer.pending_remove
+            || !peer.is_initialized()
+            || peer.is_applying_snapshot()
+        {
+            return None;
+        }
+        let storage = peer.get_store();
+        let preprocessed_index = storage.raft_state.last_preprocessed_index;
+        let committed_index = storage.commit_index();
+        let last_index = storage.last_index();
+        if peer.preprocessed_index > preprocessed_index
+            || preprocessed_index > committed_index
+            || committed_index > last_index
+            || storage.truncated_index() > preprocessed_index
+            || peer.term() != storage.raft_state.term
+            || peer.raft_group.raft.raft_log.committed != committed_index
+            || peer.raft_group.raft.raft_log.last_index() != last_index
+            || peer.raft_group.raft.raft_log.last_term() != storage.last_term()
+        {
+            return None;
+        }
+        Some(Self {
+            region_id: peer.region_id,
+            peer_id: peer.peer.get_id(),
+            fetch_generation: storage.fetch_generation,
+            term: peer.term(),
+            epoch: peer.get_preprocessed_region().get_region_epoch().clone(),
+            preprocessed_index,
+            truncated_index: storage.truncated_index(),
+            committed_index,
+            last_index,
+            last_term: storage.last_term(),
+        })
+    }
+
+    fn matches_current(&self, peer: &Peer) -> bool {
+        Self::capture(peer).as_ref() == Some(self)
+    }
+}
+
+/// One bounded read request. It reads the entire unprocessed suffix after
+/// `preprocessed_index`; no caller can request an arbitrary shorter slice and
+/// mistake it for complete owner evidence.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WitnessSuffixRequest {
+    identity: WitnessSuffixIdentity,
+    max_entries: u64,
+    max_encoded_bytes: u64,
+}
+
+impl WitnessSuffixRequest {
+    /// Capture a complete bounded suffix from a stable follower W. The
+    /// storage preprocessing cursor is authoritative; the runtime cursor may
+    /// trail after restart but must not lead it.
+    pub(crate) fn capture(peer: &Peer, max_entries: u64, max_encoded_bytes: u64) -> Option<Self> {
+        if !(1..=MAX_WITNESS_SUFFIX_ENTRIES).contains(&max_entries)
+            || !(1..=MAX_WITNESS_SUFFIX_ENCODED_BYTES).contains(&max_encoded_bytes)
+        {
+            return None;
+        }
+        let identity = WitnessSuffixIdentity::capture(peer)?;
+        let count = identity
+            .last_index
+            .checked_sub(identity.preprocessed_index)?;
+        if count > max_entries || identity.last_index.checked_add(1).is_none() {
+            return None;
+        }
+        Some(Self {
+            identity,
+            max_entries,
+            max_encoded_bytes,
+        })
+    }
+
+    /// Sync IO is allowed here because the caller is the async read worker.
+    /// Raft-rs's `FetchLogs` callback is deliberately not used: it is
+    /// leader-only and may change Raft progress.
+    pub(crate) fn fetch(self, raft: &RfEngine) -> WitnessSuffixFetch {
+        let Some(low) = self.identity.preprocessed_index.checked_add(1) else {
+            return WitnessSuffixFetch::Unknown(self);
+        };
+        let Some(high) = self.identity.last_index.checked_add(1) else {
+            return WitnessSuffixFetch::Unknown(self);
+        };
+        let Some(count) = self
+            .identity
+            .last_index
+            .checked_sub(self.identity.preprocessed_index)
+        else {
+            return WitnessSuffixFetch::Unknown(self);
+        };
+        if count == 0 {
+            return WitnessSuffixFetch::Complete {
+                request: self,
+                evidence: WitnessSuffixEntries {
+                    entries: Vec::new(),
+                    encoded_bytes: 0,
+                },
+            };
+        }
+        if low <= self.identity.truncated_index || count > self.max_entries {
+            return WitnessSuffixFetch::Unknown(self);
+        }
+        let mut entries = Vec::with_capacity(count as usize);
+        let read = raft.fetch_raft_entries_to(
+            self.identity.peer_id,
+            low,
+            high,
+            Some(self.max_encoded_bytes as usize),
+            &mut entries,
+            None,
+        );
+        if read.ok() != Some(count as usize) || entries.len() != count as usize {
+            return WitnessSuffixFetch::Unknown(self);
+        }
+        let mut encoded_bytes = 0u64;
+        for (offset, entry) in entries.iter().enumerate() {
+            if entry.index != low + offset as u64 || entry.term == 0 {
+                return WitnessSuffixFetch::Unknown(self);
+            }
+            let Some(total) = encoded_bytes.checked_add(entry.compute_size() as u64) else {
+                return WitnessSuffixFetch::Unknown(self);
+            };
+            if total > self.max_encoded_bytes {
+                return WitnessSuffixFetch::Unknown(self);
+            }
+            encoded_bytes = total;
+        }
+        if entries
+            .last()
+            .is_none_or(|entry| entry.term != self.identity.last_term)
+        {
+            return WitnessSuffixFetch::Unknown(self);
+        }
+        WitnessSuffixFetch::Complete {
+            request: self,
+            evidence: WitnessSuffixEntries {
+                entries,
+                encoded_bytes,
+            },
+        }
+    }
+}
+
+impl fmt::Display for WitnessSuffixRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "region_id={}, peer_id={}, term={}, suffix=[{}, {}]",
+            self.identity.region_id,
+            self.identity.peer_id,
+            self.identity.term,
+            self.identity.preprocessed_index.saturating_add(1),
+            self.identity.last_index,
+        )
+    }
+}
+
+/// Complete raw entries and their protobuf size. This is not a complete Ready
+/// or physical IO quote and does not certify ShardMeta durability.
+pub struct WitnessSuffixEntries {
+    pub(crate) entries: Vec<Entry>,
+    pub(crate) encoded_bytes: u64,
+}
+
+/// Read-worker result. It is delivered on a caller-owned channel that is
+/// independent of the Store and Peer message receivers paused by pre-step.
+pub enum WitnessSuffixFetch {
+    Complete {
+        request: WitnessSuffixRequest,
+        evidence: WitnessSuffixEntries,
+    },
+    Unknown(WitnessSuffixRequest),
+}
+
+impl WitnessSuffixFetch {
+    /// Revalidate only the raw log identity. A future owner selector must
+    /// separately capture the complete pending Store metadata overlay under
+    /// `WitnessMetadataAdmission`, project the suffix, and reserve all IO.
+    /// This method alone never authorizes stepping an arriving message.
+    pub(crate) fn into_entries_if_identity_current(
+        self,
+        expected: &WitnessSuffixRequest,
+        peer: &Peer,
+    ) -> Option<WitnessSuffixEntries> {
+        match self {
+            Self::Complete { request, evidence }
+                if &request == expected && request.identity.matches_current(peer) =>
+            {
+                Some(evidence)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::sync_channel;
+
+    use kvproto::metapb::RegionEpoch;
+    use raft_proto::eraftpb::Entry;
+    use rfengine::{RfEngineConfig, WriteBatch};
+    use tikv_util::worker::Runnable;
+
+    use super::*;
+    use crate::store::{AsyncReadNotifier, FetchedLogs, ReadRunner, ReadTask};
+
+    struct PanicNotifier;
+
+    impl AsyncReadNotifier for PanicNotifier {
+        fn notify_logs_fetched(&self, _region_id: u64, _fetched: FetchedLogs) {
+            panic!("follower-W evidence must not enter the Raft callback");
+        }
+    }
+
+    fn request(last_index: u64, last_term: u64, max_encoded_bytes: u64) -> WitnessSuffixRequest {
+        WitnessSuffixRequest {
+            identity: WitnessSuffixIdentity {
+                region_id: 1,
+                peer_id: 1,
+                fetch_generation: Uuid::new_v4(),
+                term: 7,
+                epoch: RegionEpoch::default(),
+                preprocessed_index: 5,
+                truncated_index: 5,
+                committed_index: 5,
+                last_index,
+                last_term,
+            },
+            max_entries: MAX_WITNESS_SUFFIX_ENTRIES,
+            max_encoded_bytes,
+        }
+    }
+
+    fn entry(index: u64, term: u64, data_len: usize) -> Entry {
+        let mut entry = Entry::default();
+        entry.index = index;
+        entry.term = term;
+        entry.data = vec![42; data_len].into();
+        entry
+    }
+
+    #[test]
+    fn test_async_suffix_requires_contiguous_complete_bounded_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = RfEngine::open(dir.path(), &RfEngineConfig::default(), None, None).unwrap();
+        let mut batch = WriteBatch::new();
+        for index in 6..=8 {
+            batch.append_raft_log(1, 1, 0, &entry(index, 7, 16));
+        }
+        engine.write(batch).unwrap();
+
+        let WitnessSuffixFetch::Complete { evidence, .. } = request(8, 7, 1024).fetch(&engine)
+        else {
+            panic!("the complete suffix should fit");
+        };
+        assert_eq!(
+            evidence
+                .entries
+                .iter()
+                .map(|entry| entry.index)
+                .collect::<Vec<_>>(),
+            vec![6, 7, 8]
+        );
+        assert_eq!(
+            evidence.encoded_bytes,
+            evidence
+                .entries
+                .iter()
+                .map(|entry| entry.compute_size() as u64)
+                .sum::<u64>()
+        );
+        assert!(matches!(
+            request(8, 7, 20).fetch(&engine),
+            WitnessSuffixFetch::Unknown(_)
+        ));
+        // RFEngine intentionally returns a first entry even above max_size;
+        // the evidence layer must reject that single oversized entry too.
+        assert!(matches!(
+            request(6, 7, 1).fetch(&engine),
+            WitnessSuffixFetch::Unknown(_)
+        ));
+        let mut count_limited = request(8, 7, 1024);
+        count_limited.max_entries = 2;
+        assert!(matches!(
+            count_limited.fetch(&engine),
+            WitnessSuffixFetch::Unknown(_)
+        ));
+        assert!(matches!(
+            request(8, 8, 1024).fetch(&engine),
+            WitnessSuffixFetch::Unknown(_)
+        ));
+        assert!(matches!(
+            request(9, 7, 1024).fetch(&engine),
+            WitnessSuffixFetch::Unknown(_)
+        ));
+        assert_eq!(engine.get_last_index(1), Some(8));
+    }
+
+    #[test]
+    fn test_async_suffix_rejects_gap_and_compacted_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = RfEngine::open(dir.path(), &RfEngineConfig::default(), None, None).unwrap();
+        let mut batch = WriteBatch::new();
+        batch.append_raft_log(1, 1, 0, &entry(6, 7, 16));
+        batch.append_raft_log(1, 1, 0, &entry(8, 7, 16));
+        engine.write(batch).unwrap();
+        assert!(matches!(
+            request(8, 7, 1024).fetch(&engine),
+            WitnessSuffixFetch::Unknown(_)
+        ));
+        let mut compacted = request(8, 7, 1024);
+        compacted.identity.truncated_index = 6;
+        assert!(matches!(
+            compacted.fetch(&engine),
+            WitnessSuffixFetch::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn test_async_suffix_reply_bypasses_raft_callback() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = RfEngine::open(dir.path(), &RfEngineConfig::default(), None, None).unwrap();
+        let (sender, receiver) = sync_channel(1);
+        let mut runner = ReadRunner::new(engine, PanicNotifier);
+        runner.run(ReadTask::WitnessSuffixEvidence {
+            request: request(5, 7, 1024),
+            completion: sender,
+        });
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WitnessSuffixFetch::Complete { .. })
+        ));
+    }
+}

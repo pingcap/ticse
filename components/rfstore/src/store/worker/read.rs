@@ -1,14 +1,17 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-use std::fmt;
+use std::{fmt, sync::mpsc::SyncSender};
 
 use fail::fail_point;
 use raft::GetEntriesContext;
 use rfengine::RfEngine;
 use tikv_util::worker::Runnable;
 
-use crate::store::peer_storage::RaftlogFetchResult;
+use crate::store::{
+    peer_storage::RaftlogFetchResult,
+    witness_suffix::{WitnessSuffixFetch, WitnessSuffixRequest},
+};
 
 /// Task for async raft log reading.
 pub enum ReadTask {
@@ -20,6 +23,12 @@ pub enum ReadTask {
         disk_stats_for_test: Option<(u64, u64)>,
         callback:
             Box<dyn FnOnce(Option<rfengine::RetainedLogUsage>, Option<u64>, Option<u64>) + Send>,
+    },
+    /// Read-only follower-W evidence. Its caller-owned reply channel is
+    /// independent of the Store and Peer receivers paused by pre-step.
+    WitnessSuffixEvidence {
+        request: WitnessSuffixRequest,
+        completion: SyncSender<WitnessSuffixFetch>,
     },
     FetchLogs {
         region_id: u64,
@@ -47,6 +56,9 @@ impl fmt::Display for ReadTask {
                     "WitnessResources(peer_id={}, checkpoint_index={})",
                     peer_id, checkpoint_index
                 )
+            }
+            ReadTask::WitnessSuffixEvidence { request, .. } => {
+                write!(f, "WitnessSuffixEvidence({request})")
             }
             ReadTask::FetchLogs {
                 region_id,
@@ -165,6 +177,14 @@ where
                     disk_stats_for_test,
                 );
                 callback(usage, available, used_percent);
+            }
+            ReadTask::WitnessSuffixEvidence {
+                request,
+                completion,
+            } => {
+                // A full or dropped one-shot receiver is Unknown to its caller.
+                // Never block this worker on a paused Store or Peer receiver.
+                let _ = completion.try_send(request.fetch(&self.raft_engine));
             }
             ReadTask::FetchLogs {
                 region_id,
