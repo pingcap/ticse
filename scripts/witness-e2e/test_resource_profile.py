@@ -12,6 +12,7 @@ from unittest import mock
 from test_harness import config, render, write_calibration, write_slo_policy
 from slo_policy import load_calibration
 from compare import compare_runs
+from witness_profile import validate_store_pod_resources
 
 
 SECRETS = {"WITNESS_S3_KEY_ID": "fixture-key-id",
@@ -19,6 +20,15 @@ SECRETS = {"WITNESS_S3_KEY_ID": "fixture-key-id",
 
 
 class StoreResourceProfileTests(unittest.TestCase):
+    def test_runtime_pod_request_and_limit_match_frozen_role(self):
+        expected = {"cpu": "4", "memory": "16Gi"}
+        actual = {"requests": {"cpu": "4000m", "memory": "16384Mi"},
+                  "limits": {"cpu": "4", "memory": "17179869184"}}
+        self.assertEqual(validate_store_pod_resources(actual, expected), actual)
+        actual["limits"]["memory"] = "8Gi"
+        with self.assertRaisesRegex(ValueError, "limits differ"):
+            validate_store_pod_resources(actual, expected)
+
     def test_heterogeneous_profile_is_rendered_and_frozen(self):
         with tempfile.TemporaryDirectory() as raw:
             directory = Path(raw)

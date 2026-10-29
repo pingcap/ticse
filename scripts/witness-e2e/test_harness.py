@@ -1405,10 +1405,12 @@ class ComparisonTests(unittest.TestCase):
                        'scope':'Kubernetes node labels/capacity and provider identity; not a price or tenancy guarantee'}
         for index,(group,capability) in enumerate(groups,1):
             store_id=str(index);pod='tikv-'+store_id;node_name='node-'+store_id
-            stores[store_id]={'pod':pod,'capability':capability,'group':group}
+            role='witness' if capability=='log-only-v1' else 'full'
+            request=identity['store_resources'][role]
+            stores[store_id]={'pod':pod,'capability':capability,'group':group,
+                              'resources':{'requests':dict(request),'limits':dict(request)}}
             pods[pod]={'node':node_name,
                        'images':{'tikv':'docker-pullable://tikv@sha256:'+'e'*64}}
-            role='witness' if capability=='log-only-v1' else 'full'
             instance_type='log.small' if role=='witness' else 'full.large'
             cpu='4' if role=='witness' else '8'
             memory='8Gi' if role=='witness' else '16Gi'
@@ -1743,6 +1745,8 @@ class ComparisonTests(unittest.TestCase):
             ('steady-intent.json',lambda value:value.update(concurrency=8),'steady workload'),
             ('steady.json',lambda value:value.pop('sampled_mounts'),'mounted-filesystem'),
             ('environment.json',lambda value:value.pop('node_hardware'),'node hardware'),
+            ('environment.json',lambda value:value['stores']['1']['resources']['requests'].update(cpu='8'),
+             'runtime Store Pod resources'),
             ('environment.json',lambda value:value['node_hardware']['nodes']['node-1'][
                 'selected_labels'].update({'node.kubernetes.io/instance-type':'wrong'}),
              'does not prove'),

@@ -13,7 +13,9 @@ import os
 from pathlib import Path
 import re
 
-from witness_profile import quantity, shape, validate_store_resources
+from witness_profile import (
+    quantity, shape, validate_store_pod_resources, validate_store_resources,
+)
 
 
 PAIRS = {"2:2:1": "2:2:2", "3:3:1": "3:3:3"}
@@ -280,6 +282,12 @@ def store_inventory(identity, environment, expected_shape):
         if not isinstance(image, str) or "sha256:" not in image:
             raise RuntimeError("runtime TiKV digest is missing from discovery evidence")
         image_ids.add(image)
+        role = "witness" if store["capability"] == "log-only-v1" else "full"
+        try:
+            validate_store_pod_resources(store.get("resources"),
+                                         identity["store_resources"][role])
+        except (KeyError, ValueError) as error:
+            raise RuntimeError("runtime Store Pod resources differ from frozen role") from error
     if len(image_ids) != 1:
         raise RuntimeError("one comparison arm used multiple runtime TiKV images")
     actual_cpu = finite_number(environment.get("actual_requested_cpu"),

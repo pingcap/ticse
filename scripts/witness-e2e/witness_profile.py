@@ -51,6 +51,24 @@ def validate_store_resources(profile):
     return profile
 
 
+def validate_store_pod_resources(actual, expected):
+    """Verify a Store container's CPU/memory requests and limits against its frozen role."""
+    if not isinstance(actual, dict) or not isinstance(expected, dict):
+        raise ValueError("Store Pod resources are missing")
+    observed = {}
+    for scope in ("requests", "limits"):
+        values = actual.get(scope)
+        if not isinstance(values, dict):
+            raise ValueError("Store Pod resources omit " + scope)
+        observed[scope] = {}
+        for resource in ("cpu", "memory"):
+            value = values.get(resource)
+            if not isinstance(value, str) or quantity(value, resource) != quantity(expected[resource], resource):
+                raise ValueError("Store Pod " + scope + " differ from the frozen " + resource + " profile")
+            observed[scope][resource] = value
+    return observed
+
+
 def resources(manifest):
     """Estimate this profile with TPS per-container CPU rounding and overhead.
 

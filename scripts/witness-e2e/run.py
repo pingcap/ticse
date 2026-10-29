@@ -23,7 +23,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from witness_profile import fault_mode, resources, shape
+from witness_profile import (
+    fault_mode, resources, shape, validate_store_pod_resources, validate_store_resources,
+)
 
 
 ROOT = Path(__file__).resolve().parent
@@ -861,6 +863,10 @@ class Experiment:
     def discover(self):
         self.verify_owner()
         pods = json.loads(self.kubectl(["get", "pods", "-o", "json"]))["items"]
+        pods_by_name = {pod["metadata"]["name"]: pod for pod in pods}
+        if len(pods_by_name) != len(pods):
+            raise RuntimeError("Pod inventory contains duplicate names")
+        store_resources = validate_store_resources(self.identity.get("store_resources"))
         clients = [p for p in pods if p["metadata"]["name"].startswith("benchtoolset-") and self.ready(p)]
         if len(clients) != 1:
             raise RuntimeError("require exactly one ready, run-owned benchtoolset")
@@ -906,13 +912,25 @@ class Experiment:
                     and runtime_config.get("server", {}).get("labels", {}).get("witness-e2e-group") != labels.get("witness-e2e-group")):
                 raise RuntimeError("PD replica-group label differs from the frozen local configuration")
             reader_dfs_config(runtime_config.get("dfs"), self.identity)
-            if not self.ready(next(p for p in pods if p["metadata"]["name"] == host)):
+            pod = pods_by_name[host]
+            if not self.ready(pod):
                 raise RuntimeError("Store pod is not ready")
+            containers = [container for container in pod["spec"].get("containers", [])
+                          if container.get("name") == "tikv"]
+            if len(containers) != 1:
+                raise RuntimeError("Store pod must contain exactly one TiKV container")
+            role = "full" if capability == "full-v1" else "witness"
+            try:
+                observed_resources = validate_store_pod_resources(
+                    containers[0].get("resources"), store_resources[role])
+            except ValueError as error:
+                raise RuntimeError("Store Pod request/limit differs from its frozen role") from error
             if not any("sha256:" in str(value) for value in self.state["pods"][host]["images"].values()):
                 raise RuntimeError("Store runtime image digest is unavailable")
             self.state["stores"][str(store["id"])] = {"pod": host, "capability": capability,
                                                         "status_address": store["status_address"], "address": store["address"],
-                                                        "group": labels.get("witness-e2e-group")}
+                                                        "group": labels.get("witness-e2e-group"),
+                                                        "resources": observed_resources}
             version = self.kubectl(["exec", host, "-c", "tikv", "--", "/tikv-server", "--version"])
             if self.identity["tikv_sha"] not in version:
                 raise RuntimeError("TiKV binary does not match the frozen source SHA")
