@@ -656,6 +656,7 @@ mod tests {
         plan.set_flush_change_sets(2);
         plan.set_flush_change_set_bytes(4096);
         plan.set_flush_l0_files(8);
+        plan.set_max_flush_change_set_bytes(2048);
         plan
     }
 
