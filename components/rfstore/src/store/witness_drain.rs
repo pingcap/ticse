@@ -7,21 +7,35 @@
 use std::sync::Mutex;
 
 use bytes::{Buf, BufMut};
-use kvproto::metapb::{Region, RegionEpoch};
+use kvproto::{
+    metapb::{Region, RegionEpoch},
+    raft_serverpb::PeerState,
+};
 use raft_proto::eraftpb::Entry;
 use rfengine::{
     DRAIN_OWNER_STATE_KEY, OwnerIoBundle, OwnerIoLimits, OwnerIoSession, OwnerIoUsage,
-    PendingReclamation, RfEngine, WITNESS_DFS_GC_FENCE_KEY, WriteBatch,
+    PendingReclamation, RfEngine, TRUNCATE_ALL_INDEX, WITNESS_DFS_GC_FENCE_KEY, WriteBatch,
 };
 use uuid::Uuid;
 
-use super::witness_pressure::is_business_entry;
+use super::{peer_storage::load_last_peer_state, witness_pressure::is_business_entry};
 use crate::{Error, Result};
 
 // Store-owned metadata deliberately survives peer removal, like namespace
 // capability fences. Its lifecycle is separate from region tombstone cleanup.
-const RECORD_VERSION: u64 = 2;
+const ACTIVE_RECORD_VERSION: u64 = 2;
+const TOMBSTONED_RECORD_VERSION: u64 = 3;
 const RECORD_BYTES: usize = 21 * 8 + 16;
+
+/// Durable owner lifecycle. The version word carries this state without
+/// changing the funded marker's fixed on-disk size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrainOwnerState {
+    /// The owner still has a live witness peer and may publish funded IO.
+    Active,
+    /// The peer was removed, but its Store-wide physical claim remains held.
+    Tombstoned,
+}
 
 /// A funded owner task may carry the sticky DFS fence alongside its owner
 /// marker. No other Store image is part of the finite owner IO plan.
@@ -71,6 +85,7 @@ pub struct DrainStart {
 #[derive(Clone, Debug)]
 pub struct DrainOwnerRecord {
     id: Uuid,
+    state: DrainOwnerState,
     region_id: u64,
     peer_id: u64,
     term: u64,
@@ -114,6 +129,7 @@ impl DrainOwnerRecord {
         }
         Ok(Self {
             id: Uuid::new_v4(),
+            state: DrainOwnerState::Active,
             region_id: region.get_id(),
             peer_id,
             term,
@@ -131,6 +147,10 @@ impl DrainOwnerRecord {
     /// Identity of this one drain episode, stable across restart.
     pub fn id(&self) -> Uuid {
         self.id
+    }
+    /// Durable terminal state, independent of the existence of a live peer.
+    pub fn state(&self) -> DrainOwnerState {
+        self.state
     }
     /// Region that exclusively owns the Store recovery window.
     pub fn region_id(&self) -> u64 {
@@ -169,7 +189,10 @@ impl DrainOwnerRecord {
 
     fn encode(&self) -> Vec<u8> {
         let mut value = Vec::with_capacity(RECORD_BYTES);
-        value.put_u64_le(RECORD_VERSION);
+        value.put_u64_le(match self.state {
+            DrainOwnerState::Active => ACTIVE_RECORD_VERSION,
+            DrainOwnerState::Tombstoned => TOMBSTONED_RECORD_VERSION,
+        });
         value.extend_from_slice(self.id.as_bytes());
         for word in [
             self.region_id,
@@ -200,9 +223,14 @@ impl DrainOwnerRecord {
     }
 
     fn decode(mut value: &[u8]) -> Result<Self> {
-        if value.len() != RECORD_BYTES || value.get_u64_le() != RECORD_VERSION {
+        if value.len() != RECORD_BYTES {
             return Err(tikv_util::box_err!("invalid witness drain record format"));
         }
+        let state = match value.get_u64_le() {
+            ACTIVE_RECORD_VERSION => DrainOwnerState::Active,
+            TOMBSTONED_RECORD_VERSION => DrainOwnerState::Tombstoned,
+            _ => return Err(tikv_util::box_err!("invalid witness drain record format")),
+        };
         let id = Uuid::from_slice(&value[..16])
             .map_err(|_| Error::Other(tikv_util::box_err!("invalid witness drain identity")))?;
         value.advance(16);
@@ -253,6 +281,7 @@ impl DrainOwnerRecord {
         }
         Ok(Self {
             id,
+            state,
             region_id,
             peer_id,
             term,
@@ -302,6 +331,7 @@ pub enum DrainPhase {
     Selecting,
     Restoring,
     Active,
+    Tombstoned,
     Sealing,
     Sealed,
     Clearing,
@@ -328,18 +358,32 @@ impl StoreDrainOwner {
     /// reliable samples and `restore_bundle` succeeds.
     pub fn load(raft: &RfEngine) -> Result<Self> {
         let owner = match raft.get_state(0, DRAIN_OWNER_STATE_KEY) {
-            Some(value) => Some(CurrentOwner {
-                record: DrainOwnerRecord::decode(&value)?,
-                bundle: None,
-                durable: true,
-                publishing: true,
-                last_ready: 0,
-                last_write: 0,
-                session: None,
-                phase: DrainPhase::Active,
-                clearing: None,
-                operation: None,
-            }),
+            Some(value) => {
+                let record = DrainOwnerRecord::decode(&value)?;
+                if record.state == DrainOwnerState::Tombstoned
+                    && !durable_owner_tombstone(raft, &record)
+                {
+                    return Err(tikv_util::box_err!(
+                        "terminal witness owner is missing its durable peer tombstone"
+                    ));
+                }
+                Some(CurrentOwner {
+                    phase: if record.state == DrainOwnerState::Tombstoned {
+                        DrainPhase::Tombstoned
+                    } else {
+                        DrainPhase::Active
+                    },
+                    record,
+                    bundle: None,
+                    durable: true,
+                    publishing: true,
+                    last_ready: 0,
+                    last_write: 0,
+                    session: None,
+                    clearing: None,
+                    operation: None,
+                })
+            }
             None => None,
         };
         Ok(Self {
@@ -361,7 +405,8 @@ impl StoreDrainOwner {
         let mut owner = self.owner.lock().unwrap();
         if let Some(current) = owner.as_ref() {
             return Ok(
-                if current.record.region_id == candidate.region_id
+                if current.phase == DrainPhase::Active
+                    && current.record.region_id == candidate.region_id
                     && current.record.peer_id == candidate.peer_id
                 {
                     DrainSelection::Existing(current.record.id)
@@ -442,9 +487,10 @@ impl StoreDrainOwner {
     pub fn restore_bundle(&self, id: Uuid, raft: &RfEngine) -> Result<()> {
         let mut guard = self.owner.lock().unwrap();
         let current = matching_owner(&mut guard, id)?;
-        if current.phase != DrainPhase::Active {
+        if !matches!(current.phase, DrainPhase::Active | DrainPhase::Tombstoned) {
             return Err(tikv_util::box_err!("witness owner is retiring"));
         }
+        let phase = current.phase;
         if current.bundle.is_some() {
             return Ok(());
         }
@@ -462,7 +508,7 @@ impl StoreDrainOwner {
         let mut guard = self.owner.lock().unwrap();
         let current = self.matching_operation(&mut guard, operation);
         current.operation = None;
-        current.phase = DrainPhase::Active;
+        current.phase = phase;
         let (bundle, session) = restored?;
         current.bundle = Some(bundle);
         current.session = Some(session);
@@ -543,6 +589,26 @@ impl StoreDrainOwner {
     /// publishing it to the IO worker. This covers control cursor and GC
     /// writes that have no Raft Ready number.
     pub fn prepare_state_write(&self, id: Uuid, batch: &mut WriteBatch) -> Result<DrainWriteToken> {
+        self.prepare_state_write_for(id, batch, false)
+    }
+
+    /// Persist the terminal owner state atomically with the peer tombstone and
+    /// all-log truncation. The fixed-size Store marker retains the entire
+    /// physical claim across peer removal and restart; it never releases IO.
+    pub fn prepare_tombstone_write(
+        &self,
+        id: Uuid,
+        batch: &mut WriteBatch,
+    ) -> Result<DrainWriteToken> {
+        self.prepare_state_write_for(id, batch, true)
+    }
+
+    fn prepare_state_write_for(
+        &self,
+        id: Uuid,
+        batch: &mut WriteBatch,
+        tombstone: bool,
+    ) -> Result<DrainWriteToken> {
         let mut guard = self.owner.lock().unwrap();
         let current = matching_owner(&mut guard, id)?;
         if current.phase != DrainPhase::Active || current.bundle.is_none() {
@@ -569,8 +635,38 @@ impl StoreDrainOwner {
                 "witness owner state write cannot append Raft logs"
             ));
         }
-        let record = current.record.clone();
-        self.fund_write(current, record, batch)
+        if !tombstone
+            && (batch.get_truncated_idx(current.record.peer_id) == Some(TRUNCATE_ALL_INDEX)
+                || batch
+                    .get_latest_peer_state(current.record.peer_id)
+                    .is_some_and(|state| state.get_state() == PeerState::Tombstone))
+        {
+            return Err(tikv_util::box_err!(
+                "witness owner peer tombstone requires terminal owner state"
+            ));
+        }
+        if tombstone
+            && (batch.get_truncated_idx(current.record.peer_id) != Some(TRUNCATE_ALL_INDEX)
+                || batch
+                    .get_latest_peer_state(current.record.peer_id)
+                    .is_none_or(|state| {
+                        state.get_state() != PeerState::Tombstone
+                            || state.get_region().get_id() != current.record.region_id
+                    }))
+        {
+            return Err(tikv_util::box_err!(
+                "witness owner terminal write requires peer tombstone and all-log truncation"
+            ));
+        }
+        let mut record = current.record.clone();
+        if tombstone {
+            record.state = DrainOwnerState::Tombstoned;
+        }
+        let token = self.fund_write(current, record, batch)?;
+        if tombstone {
+            current.phase = DrainPhase::Tombstoned;
+        }
+        Ok(token)
     }
 
     fn fund_write(
@@ -915,6 +1011,16 @@ fn logical_reclaim_ready(current: &CurrentOwner, progress: DrainReclaimProgress)
         && progress.truncated_index >= current.record.required_data_index
         && !progress.has_parent
         && !progress.has_dependents
+}
+
+fn durable_owner_tombstone(raft: &RfEngine, record: &DrainOwnerRecord) -> bool {
+    let stats = raft.get_peer_stats(record.peer_id);
+    stats.region_id == record.region_id
+        && stats.truncated_idx == TRUNCATE_ALL_INDEX
+        && load_last_peer_state(raft, record.peer_id).is_some_and(|state| {
+            state.get_state() == PeerState::Tombstone
+                && state.get_region().get_id() == record.region_id
+        })
 }
 
 fn plan_covers(held: OwnerIoLimits, required: OwnerIoLimits) -> bool {
@@ -1456,12 +1562,160 @@ mod tests {
         assert_eq!(decoded.encode(), record.encode());
         assert_eq!(decoded.io_used(), record.io_used());
         assert_eq!(decoded.remaining_io().unwrap().ready_batches, 14);
+        assert_eq!(decoded.state(), DrainOwnerState::Active);
+        record.state = DrainOwnerState::Tombstoned;
+        let terminal = DrainOwnerRecord::decode(&record.encode()).unwrap();
+        assert_eq!(terminal.state(), DrainOwnerState::Tombstoned);
+        assert_eq!(terminal.encode().len(), RECORD_BYTES);
         let mut encoded = record.encode();
         encoded[0] = 99;
         DrainOwnerRecord::decode(&encoded).unwrap_err();
         DrainOwnerRecord::decode(&record.encode()[..RECORD_BYTES - 1]).unwrap_err();
         record.io_used.ready_batches = 17;
         DrainOwnerRecord::decode(&record.encode()).unwrap_err();
+    }
+
+    #[test]
+    fn test_terminal_owner_requires_peer_tombstone_and_all_log_truncation() {
+        use crate::store::peer_storage::write_peer_state;
+
+        let (_directory, engine) = engine();
+        let owner = StoreDrainOwner::load(&engine).unwrap();
+        let record = candidate(1, 6);
+        let id = record.id();
+        owner.try_select(record, &engine).unwrap();
+        let mut region = crate::store::initial_region(1, 1, 1);
+        region.mut_peers()[0].set_is_witness(true);
+
+        let mut batch = WriteBatch::new();
+        batch.truncate_raft_log(1, 1, 0, TRUNCATE_ALL_INDEX);
+        owner.prepare_state_write(id, &mut batch).unwrap_err();
+        owner.prepare_tombstone_write(id, &mut batch).unwrap_err();
+        assert_eq!(owner.phase(id), Some(DrainPhase::Active));
+
+        let mut batch = WriteBatch::new();
+        write_peer_state(&mut batch, 1, &region, PeerState::Tombstone, None);
+        owner.prepare_state_write(id, &mut batch).unwrap_err();
+        owner.prepare_tombstone_write(id, &mut batch).unwrap_err();
+        assert_eq!(owner.phase(id), Some(DrainPhase::Active));
+
+        let mut batch = WriteBatch::new();
+        batch.truncate_raft_log(1, 1, 0, TRUNCATE_ALL_INDEX);
+        write_peer_state(&mut batch, 1, &region, PeerState::Normal, None);
+        owner.prepare_tombstone_write(id, &mut batch).unwrap_err();
+        assert_eq!(owner.phase(id), Some(DrainPhase::Active));
+        mark_shutdown();
+    }
+
+    #[test]
+    fn test_terminal_owner_survives_crash_before_and_after_tombstone_persistence() {
+        use crate::store::peer_storage::write_peer_state;
+
+        let (directory, engine) = engine();
+        let owner = StoreDrainOwner::load(&engine).unwrap();
+        let record = candidate(1, 6);
+        let id = record.id();
+        owner.try_select(record, &engine).unwrap();
+        let mut region = crate::store::initial_region(1, 1, 1);
+        region.mut_peers()[0].set_is_witness(true);
+        let mut first = WriteBatch::new();
+        write_peer_state(&mut first, 1, &region, PeerState::Normal, None);
+        let token = owner
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: 1,
+                    term: 6,
+                    epoch: region.get_region_epoch(),
+                    entries: &[],
+                },
+                &mut first,
+            )
+            .unwrap();
+        engine.write(first).unwrap();
+        owner.on_persisted(token);
+
+        // A crash before the atomic terminal batch persists leaves the v2
+        // active marker and the original peer state unchanged.
+        let mut terminal = WriteBatch::new();
+        terminal.truncate_raft_log(1, 1, 0, TRUNCATE_ALL_INDEX);
+        write_peer_state(&mut terminal, 1, &region, PeerState::Tombstone, None);
+        let _lost_callback = owner.prepare_tombstone_write(id, &mut terminal).unwrap();
+        assert_eq!(owner.phase(id), Some(DrainPhase::Tombstoned));
+        drop(terminal);
+        drop(owner);
+        drop(engine);
+        let engine = RfEngine::open_with_io_budget(
+            directory.path(),
+            &RfEngineConfig::default(),
+            None,
+            None,
+            IoAdmissionConfig {
+                minimum_free: 0,
+                admission_headroom: 0,
+            },
+        )
+        .unwrap();
+        let owner = StoreDrainOwner::load(&engine).unwrap();
+        assert_eq!(owner.record().unwrap().state(), DrainOwnerState::Active);
+        assert_eq!(
+            load_last_peer_state(&engine, 1).unwrap().get_state(),
+            PeerState::Normal
+        );
+        owner.restore_bundle(id, &engine).unwrap();
+
+        // A crash after the terminal batch persists loses its callback, but
+        // restart still observes the paired tombstone and retains the claim.
+        let mut terminal = WriteBatch::new();
+        terminal.truncate_raft_log(1, 1, 0, TRUNCATE_ALL_INDEX);
+        write_peer_state(&mut terminal, 1, &region, PeerState::Tombstone, None);
+        let _lost_callback = owner.prepare_tombstone_write(id, &mut terminal).unwrap();
+        engine.write(terminal).unwrap();
+        drop(owner);
+        drop(engine);
+        let engine = RfEngine::open_with_io_budget(
+            directory.path(),
+            &RfEngineConfig::default(),
+            None,
+            None,
+            IoAdmissionConfig {
+                minimum_free: 0,
+                admission_headroom: 0,
+            },
+        )
+        .unwrap();
+        let owner = StoreDrainOwner::load(&engine).unwrap();
+        assert_eq!(owner.record().unwrap().state(), DrainOwnerState::Tombstoned);
+        assert_eq!(
+            load_last_peer_state(&engine, 1).unwrap().get_state(),
+            PeerState::Tombstone
+        );
+        assert_eq!(owner.phase(id), Some(DrainPhase::Tombstoned));
+        assert_eq!(
+            owner.try_select(candidate(2, 7), &engine).unwrap(),
+            DrainSelection::Busy
+        );
+        owner.restore_bundle(id, &engine).unwrap();
+        assert_eq!(owner.phase(id), Some(DrainPhase::Tombstoned));
+        owner
+            .prepare_state_write(id, &mut WriteBatch::new())
+            .unwrap_err();
+        mark_shutdown();
+    }
+
+    #[test]
+    fn test_terminal_owner_recovery_rejects_unpaired_marker() {
+        set_properties(Some(GroupProperties::default()));
+        let directory = tempfile::tempdir().unwrap();
+        let engine =
+            RfEngine::open(directory.path(), &RfEngineConfig::default(), None, None).unwrap();
+        let mut record = candidate(1, 6);
+        record.state = DrainOwnerState::Tombstoned;
+        let mut batch = WriteBatch::new();
+        batch.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, &record.encode());
+        engine.write(batch).unwrap();
+        assert!(StoreDrainOwner::load(&engine).is_err());
+        mark_shutdown();
     }
 
     #[test]

@@ -458,7 +458,13 @@ then enforce it at peer creation, member proposals and snapshot admission. The
 durable Store drain owner is loaded before Store workers start. A LogOnly Store
 re-reserves its unfinished physical IO plan on restart; failed re-reservation
 stops startup, and Full/Legacy cannot ignore a retained owner marker. The
-reserved `cse-store-capability` declaration advertises this local authority to PD;
+fixed-size owner record reads legacy v2 active state and encodes a v3 terminal
+state when an owned witness peer is destroyed. Peer tombstone, all-log truncation,
+and the terminal Store marker share one isolated prepaid batch. On restart the
+terminal marker requires the matching durable peer tombstone and truncation; it
+keeps the owner claim even though no live peer is loaded. Terminal state alone
+does not authorize physical reclamation or another owner. The reserved
+`cse-store-capability` declaration advertises this local authority to PD;
 ordinary placement labels never authorize a different local mode. Explicit-mode
 leaders query/cache immutable destination declarations before adding/promoting a
 remote peer; unknown targets fail closed without blocking the Raft thread.

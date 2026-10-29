@@ -3129,9 +3129,23 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn clear_stale_peer(&mut self, peer_id: u64, region: &metapb::Region) {
+        let drain_owner = self
+            .ctx
+            .global
+            .witness_drain_owner
+            .as_ref()
+            .and_then(|owner| {
+                let record = owner.record()?;
+                (record.region_id() == region.id && record.peer_id() == peer_id)
+                    .then(|| (owner.clone(), record.id()))
+            });
+        if drain_owner.is_some() {
+            self.ctx.flush_before_owner_state(region.id, peer_id);
+        }
         // Clone to pass borrow check.
         let raft = self.ctx.global.engines.raft.clone();
-        let raft_wb = &mut self.ctx.raft_wb;
+        let mut terminal_batch = drain_owner.as_ref().map(|_| rfengine::WriteBatch::new());
+        let raft_wb = terminal_batch.as_mut().unwrap_or(&mut self.ctx.raft_wb);
 
         raft_wb.clear_peer(peer_id);
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&region.start_key).unwrap_or_default();
@@ -3147,6 +3161,13 @@ impl<'a> StoreMsgHandler<'a> {
         });
         write_peer_state(raft_wb, peer_id, region, PeerState::Tombstone, None);
         raft_wb.truncate_raft_log(peer_id, region.id, keyspace_id, TRUNCATE_ALL_INDEX);
+        if let Some((owner, owner_id)) = drain_owner {
+            let mut terminal_batch = terminal_batch.unwrap();
+            let token = owner
+                .prepare_tombstone_write(owner_id, &mut terminal_batch)
+                .expect("cannot fund stale witness owner peer tombstone");
+            self.ctx.publish_owner_state(terminal_batch, token);
+        }
     }
 
     fn on_change_peer(&mut self, cp: ChangePeer) -> bool {
@@ -3332,6 +3353,26 @@ impl<'a> StoreMsgHandler<'a> {
             return;
         }
 
+        // A funded W owner must carry its terminal Store marker in the same
+        // isolated, prepaid batch as the peer tombstone. The peer can be
+        // removed from the Store map before IO completion, so no peer callback
+        // may be required to preserve this owner across a crash.
+        let drain_owner = self
+            .ctx
+            .global
+            .witness_drain_owner
+            .as_ref()
+            .and_then(|owner| {
+                let record = owner.record()?;
+                (record.region_id() == region_id && record.peer_id() == peer_fsm.peer_id())
+                    .then(|| (owner.clone(), record.id()))
+            });
+        if drain_owner.is_some() {
+            assert!(peer_fsm.peer.is_witness());
+            self.ctx
+                .flush_before_owner_state(region_id, peer_fsm.peer_id());
+        }
+
         // Destroy read delegates.
         self.ctx
             .store_meta
@@ -3364,12 +3405,21 @@ impl<'a> StoreMsgHandler<'a> {
                 e
             );
         }
-        if let Err(e) = peer_fsm.peer.destroy(&mut self.ctx.raft_wb, merged_target) {
+        let mut terminal_batch = drain_owner.as_ref().map(|_| rfengine::WriteBatch::new());
+        let destroy_batch = terminal_batch.as_mut().unwrap_or(&mut self.ctx.raft_wb);
+        if let Err(e) = peer_fsm.peer.destroy(destroy_batch, merged_target) {
             // If not panic here, the peer will be recreated in the next restart,
             // then it will be gc again. But if some overlap region is created
             // before restarting, the gc action will delete the overlap region's
             // data too.
             panic!("{} destroy err {:?}", peer_fsm.peer.tag(), e);
+        }
+        if let Some((owner, owner_id)) = drain_owner {
+            let mut terminal_batch = terminal_batch.unwrap();
+            let token = owner
+                .prepare_tombstone_write(owner_id, &mut terminal_batch)
+                .expect("cannot fund witness owner peer tombstone");
+            self.ctx.publish_owner_state(terminal_batch, token);
         }
         // Some places use `force_send().unwrap()` if the StoreMeta lock is held.
         // So in here, it's necessary to held the StoreMeta lock when closing the
