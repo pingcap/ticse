@@ -391,7 +391,7 @@ def render(args) -> tuple[dict, dict]:
             if component_spec and isinstance(component_spec.get("config"), dict):
                 component_spec["config"] = toml_config(component_spec["config"])
     manifest = {"generateName": "witness-e2e-" + args.run_id + "-", "resourcePool": POOL,
-                "creationWaitTimeout": "30m", "creationRetryCnt": 0, "teardownWaitTimeout": "30m",
+                "creationWaitTimeout": "60m", "creationRetryCnt": 0, "teardownWaitTimeout": "30m",
                 "reclaimPolicy": {"lease": "4h", "locked": False}, "items": items}
     reservation = resources(manifest)
     identity = {"schema_version": 1, "shape": profile["name"], "density_mode": density_mode,
@@ -400,6 +400,7 @@ def render(args) -> tuple[dict, dict]:
                 "full_region_calibration_policy_sha256": calibration_policy_sha256,
                 "full_region_calibration_runtime_tikv_image": calibration_runtime_tikv_image,
                 "resource_envelope": reservation, "cluster_names": reservation["clusters"], "run_id": args.run_id, "pool": POOL, "pool_id": POOL_ID,
+                "allocation_wait_seconds": 3600,
                 "harness_sha256": harness_source_sha256,
                 "node_selection": {"full": full_node_selector,
                                    "witness": witness_node_selector},

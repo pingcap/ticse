@@ -137,6 +137,8 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(manifest['resourcePool'], 'ksyun-benchbot')
             self.assertEqual(identity['pool_id'], 240005)
             self.assertEqual(manifest['reclaimPolicy']['lease'], '4h')
+            self.assertEqual(manifest['creationWaitTimeout'], '60m')
+            self.assertEqual(identity['allocation_wait_seconds'], 3600)
             self.assertEqual(manifest['creationRetryCnt'], 0)
             full = items['tc']['spec']; logs = items['logs']['spec']
             system = items['system']['spec']

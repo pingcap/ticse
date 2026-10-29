@@ -776,7 +776,11 @@ class Experiment:
             execution_id = int(ids.pop())
             journal.update(phase="submitted", execution_id=execution_id)
             self.save("allocation.json", journal)
-        deadline = time.monotonic() + 1800
+        wait_seconds = self.identity.get("allocation_wait_seconds", 1800)
+        if (isinstance(wait_seconds, bool) or not isinstance(wait_seconds, int)
+                or not 1800 <= wait_seconds <= 7200):
+            raise RuntimeError("invalid allocation wait bound in frozen identity")
+        deadline = time.monotonic() + wait_seconds
         while True:
             response = self.tcms(f"/api/v1/testbeds/info?plan_exec_id={execution_id}&count=100")
             items = self.active_assignments(response)
