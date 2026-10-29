@@ -600,11 +600,15 @@ In raft thread persistence.
 - `persist_states` applies the write batch to rfengine and sends an `IoTask`.
 - `IoTask` contains persisted readies and merged write batches.
 - An owner-funded batch bypasses generic `prepare_io` only when its IO task
-  contains at most its witness peer and the Store owner marker. Its task token
-  can also cover state-only control/GC writes with no Raft Ready number, after
-  the producer constructs the prospective batch before changing live state.
+  contains its witness peer and Store owner marker; checkpoint GC may also
+  rewrite the fixed sticky DFS fence in that Store image. Its task token can
+  cover state-only control/GC writes with no Raft Ready number, after the
+  producer constructs the prospective batch before changing live state.
   `post_apply` flushes earlier Store writes, funds a private prospective control
   cursor batch, then advances the live cursor and immediately publishes that task.
+  Witness GC likewise flushes earlier writes, plans ShardMeta, Region state,
+  control cursor, and truncation atomically, funds the exact image, then advances
+  the in-memory truncated cursor and publishes the isolated task.
   RFEngine validates original funding at apply and persist; mixed peer state
   fails before apply.
 

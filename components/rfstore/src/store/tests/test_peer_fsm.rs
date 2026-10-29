@@ -4731,7 +4731,25 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
 // Build a recoverable file boundary at 10 and a retained suffix through 15.
 // The metadata entry itself is newer than the data it makes recoverable.
 fn build_witness_gc_env() -> (PeerFsm, RaftContext, TempDir) {
-    let (mut fsm, ctx, dir) = build_witness_test_env(TestConfig::default());
+    build_witness_gc_env_with_options(false, 10)
+}
+
+fn build_witness_gc_env_with_options(
+    budgeted_io: bool,
+    data_sequence: u64,
+) -> (PeerFsm, RaftContext, TempDir) {
+    let (mut fsm, ctx, dir) = if budgeted_io {
+        let mut region = initial_region(1, 1, 1);
+        region.mut_peers()[0].set_is_witness(true);
+        append_peer(&mut region, 2, 2);
+        append_peer(&mut region, 3, 3);
+        let (engines, dir) = new_test_engines_with_io_budget(&region);
+        let fsm = new_test_peer_fsm(engines.clone(), &region).unwrap();
+        let ctx = new_test_raft_ctx(engines, None);
+        (fsm, ctx, dir)
+    } else {
+        build_witness_test_env(TestConfig::default())
+    };
     let store = fsm.peer.mut_store();
     let mut wb = rfengine::WriteBatch::new();
     let initial = RaftTruncatedState {
@@ -4771,7 +4789,7 @@ fn build_witness_gc_env() -> (PeerFsm, RaftContext, TempDir) {
     );
     store.set_applied_state(RaftApplyState::new(15, 6));
     let meta = store.shard_meta.as_mut().unwrap();
-    meta.data_sequence = 10;
+    meta.data_sequence = data_sequence;
     meta.seq = 14;
     meta.set_property(TERM_KEY, &6u64.to_le_bytes());
     write_engine_meta(&mut wb, 1, meta);
@@ -4828,6 +4846,183 @@ fn test_witness_gc_small_disk_uses_absolute_reserve_trigger() {
     run_witness_gc_tick(&mut fsm, &mut ctx);
     assert_eq!(fsm.peer.get_store().truncated_index(), 10);
     set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_owner_gc_funds_checkpoint_and_isolates_concurrent_peer_write() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _dir) = build_witness_gc_env_with_options(true, 15);
+    let raft = ctx.global.engines.raft.clone();
+    let region = fsm.peer.region().clone();
+    let owner = Arc::new(StoreDrainOwner::load(&raft).unwrap());
+    let candidate = DrainOwnerRecord::candidate(
+        &region,
+        fsm.peer.peer_id(),
+        fsm.peer.term(),
+        DrainStart {
+            data_persisted_index: 15,
+            truncated_index: RAFT_INIT_LOG_INDEX,
+            last_index: 15,
+        },
+        DrainLimits {
+            business_bytes: 1024,
+            io: OwnerIoLimits {
+                uncompressed_bytes: 1 << 20,
+                log_entries: 64,
+                peer_images: 2,
+                ready_batches: 2,
+                manifest_growth_bytes: 1 << 20,
+            },
+        },
+    )
+    .unwrap();
+    let owner_id = candidate.id();
+    assert_eq!(
+        owner.try_select(candidate, &raft).unwrap(),
+        DrainSelection::Selected(owner_id)
+    );
+    ctx.global.witness_drain_owner = Some(owner.clone());
+    let (io_sender, io_receiver) = tikv_util::mpsc::unbounded();
+    ctx.owner_io_sender = Some(io_sender);
+
+    // Flush an unrelated peer first; the GC metadata and owner marker must
+    // travel together in a separate, fully funded IO task.
+    ctx.raft_wb.set_state(2, 2, 0, b"other-peer", b"value");
+    set_witness_raft_disk_used_percent(&mut fsm, ctx.cfg.witness_raft_disk_gc_high_watermark);
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    assert_eq!(fsm.peer.get_store().truncated_index(), 15);
+    assert!(ctx.raft_wb.is_empty());
+    let ordinary = match io_receiver.try_recv().unwrap().unwrap() {
+        IoWorkerTask::IoTask(task) => task,
+        IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
+    };
+    let funded = match io_receiver.try_recv().unwrap().unwrap() {
+        IoWorkerTask::IoTask(task) => task,
+        IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
+    };
+    assert!(ordinary.drain_token.is_none());
+    assert_eq!(
+        ordinary.raft_wb.get_state(2, b"other-peer"),
+        Some(&b"value"[..])
+    );
+    assert_eq!(ordinary.raft_wb.get_truncated_idx(1), None);
+    assert!(funded.drain_token.is_some());
+    assert_eq!(funded.raft_wb.get_truncated_idx(1), Some(15));
+    assert_eq!(funded.raft_wb.get_truncated_idx(2), None);
+    assert_eq!(
+        funded
+            .raft_wb
+            .get_state(0, rfengine::WITNESS_DFS_GC_FENCE_KEY),
+        Some(&[1][..])
+    );
+    assert!(
+        funded
+            .raft_wb
+            .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+            .is_some()
+    );
+    assert!(
+        funded
+            .raft_wb
+            .get_state(1, WITNESS_APPLY_STATE_KEY)
+            .is_some()
+    );
+    assert!(
+        funded
+            .raft_wb
+            .get_state(1, rfengine::KV_ENGINE_META_KEY)
+            .is_some()
+    );
+    assert!(funded.raft_wb.get_latest_peer_state(1).is_some());
+    assert!(io_receiver.try_recv().is_err());
+
+    let progress = DrainReclaimProgress {
+        data_persisted_index: 15,
+        control_applied_index: 15,
+        truncated_index: fsm.peer.get_store().truncated_index(),
+        has_parent: false,
+        has_dependents: false,
+    };
+    assert!(!owner.logical_reclaim_ready(owner_id, progress));
+    raft.persist(ordinary.raft_wb).unwrap();
+    assert!(!owner.logical_reclaim_ready(owner_id, progress));
+    raft.persist(funded.raft_wb).unwrap();
+    owner.on_persisted(funded.drain_token.unwrap());
+    assert!(owner.logical_reclaim_ready(owner_id, progress));
+    assert_eq!(load_raft_truncated_state(&raft, 1).unwrap().get_index(), 15);
+    assert_eq!(owner.record().unwrap().io_used().ready_batches, 1);
+
+    // A repeated pressure tick cannot charge or publish a second GC.
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    assert!(io_receiver.try_recv().is_err());
+    assert_eq!(owner.record().unwrap().io_used().ready_batches, 1);
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_owner_gc_budget_failure_does_not_advance_memory() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _dir) = build_witness_gc_env_with_options(true, 10);
+    let raft = ctx.global.engines.raft.clone();
+    let region = fsm.peer.region().clone();
+    let owner = Arc::new(StoreDrainOwner::load(&raft).unwrap());
+    let candidate = DrainOwnerRecord::candidate(
+        &region,
+        fsm.peer.peer_id(),
+        fsm.peer.term(),
+        DrainStart {
+            data_persisted_index: 10,
+            truncated_index: RAFT_INIT_LOG_INDEX,
+            last_index: 15,
+        },
+        DrainLimits {
+            business_bytes: 1024,
+            io: OwnerIoLimits {
+                uncompressed_bytes: 1 << 20,
+                log_entries: 64,
+                peer_images: 2,
+                ready_batches: 1,
+                manifest_growth_bytes: 1 << 20,
+            },
+        },
+    )
+    .unwrap();
+    let owner_id = candidate.id();
+    owner.try_select(candidate, &raft).unwrap();
+    ctx.global.witness_drain_owner = Some(owner.clone());
+    let (io_sender, io_receiver) = tikv_util::mpsc::unbounded();
+    ctx.owner_io_sender = Some(io_sender);
+
+    // Consume the one planned IO task with a durable control cursor. The GC
+    // must fail before touching PeerStorage when its own task cannot be paid.
+    let mut cursor = rfengine::WriteBatch::new();
+    fsm.peer.get_store().write_witness_apply_state(&mut cursor);
+    let token = owner.prepare_state_write(owner_id, &mut cursor).unwrap();
+    ctx.publish_owner_state(cursor, token);
+    let prior = match io_receiver.try_recv().unwrap().unwrap() {
+        IoWorkerTask::IoTask(task) => task,
+        IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
+    };
+    raft.persist(prior.raft_wb).unwrap();
+    owner.on_persisted(prior.drain_token.unwrap());
+
+    set_witness_raft_disk_used_percent(&mut fsm, ctx.cfg.witness_raft_disk_gc_high_watermark);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_witness_gc_tick(&mut fsm, &mut ctx)
+        }))
+        .is_err()
+    );
+    assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
+    assert_eq!(
+        load_raft_truncated_state(&raft, 1).unwrap().get_index(),
+        RAFT_INIT_LOG_INDEX
+    );
+    assert!(ctx.raft_wb.is_empty());
+    assert!(io_receiver.try_recv().is_err());
     mark_shutdown();
 }
 
@@ -4897,6 +5092,127 @@ fn test_witness_gc_caps_data_and_control_and_pins_recovery() {
     assert_eq!(raft.get_term(1, 11), Some(6));
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
+}
+
+#[test]
+fn test_witness_owner_gc_crash_child() {
+    let Ok(marker) = std::env::var("CSE_WITNESS_OWNER_GC_CRASH_MARKER") else {
+        return;
+    };
+    let (mut fsm, mut ctx, dir) = build_witness_gc_env_with_options(true, 10);
+    std::fs::write(marker, dir.path().to_str().unwrap()).unwrap();
+    let raft = ctx.global.engines.raft.clone();
+    let owner = Arc::new(StoreDrainOwner::load(&raft).unwrap());
+    let candidate = DrainOwnerRecord::candidate(
+        fsm.peer.region(),
+        fsm.peer.peer_id(),
+        fsm.peer.term(),
+        DrainStart {
+            data_persisted_index: 10,
+            truncated_index: RAFT_INIT_LOG_INDEX,
+            last_index: 15,
+        },
+        DrainLimits {
+            business_bytes: 1024,
+            io: OwnerIoLimits {
+                uncompressed_bytes: 1 << 20,
+                log_entries: 64,
+                peer_images: 2,
+                ready_batches: 1,
+                manifest_growth_bytes: 1 << 20,
+            },
+        },
+    )
+    .unwrap();
+    let owner_id = candidate.id();
+    owner.try_select(candidate, &raft).unwrap();
+    ctx.global.witness_drain_owner = Some(owner.clone());
+    let phase = std::env::var("CSE_WITNESS_OWNER_GC_CRASH_PHASE").unwrap();
+    if phase == "before-publish" {
+        let mut batch = rfengine::WriteBatch::new();
+        let plan = fsm
+            .peer
+            .get_store()
+            .plan_witness_raft_log_gc(&mut batch, 15)
+            .unwrap();
+        let _token = owner.prepare_state_write(owner_id, &mut batch).unwrap();
+        assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
+        assert_eq!(plan.get_index(), 10);
+        // Crash with a paid prospective batch that has not entered rfengine.
+        std::process::exit(86);
+    }
+    let (io_sender, io_receiver) = tikv_util::mpsc::unbounded();
+    ctx.owner_io_sender = Some(io_sender);
+    set_witness_raft_disk_used_percent(&mut fsm, ctx.cfg.witness_raft_disk_gc_high_watermark);
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    let funded = match io_receiver.try_recv().unwrap().unwrap() {
+        IoWorkerTask::IoTask(task) => task,
+        IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
+    };
+    assert!(funded.drain_token.is_some());
+    if phase == "after-persist" {
+        raft.persist(funded.raft_wb).unwrap();
+    }
+    // Stop without the persistence callback, engine close, or destructor.
+    std::process::exit(86);
+}
+
+#[test]
+fn test_witness_owner_gc_restores_atomic_batch_after_crash() {
+    let parent = ::test_util::temp_dir("witness_owner_gc_crash", true);
+    for phase in ["before-publish", "before-persist", "after-persist"] {
+        let marker = parent.path().join(phase);
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store::tests::test_peer_fsm::test_witness_owner_gc_crash_child",
+                "--nocapture",
+            ])
+            .env("CSE_WITNESS_OWNER_GC_CRASH_MARKER", &marker)
+            .env("CSE_WITNESS_OWNER_GC_CRASH_PHASE", phase)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(86),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let dir = std::path::PathBuf::from(std::fs::read_to_string(&marker).unwrap());
+        let mut cfg = rfengine::RfEngineConfig::default();
+        cfg.wal_sync_dir = dir.join("wal").to_str().unwrap().to_owned();
+        let raft = rfengine::RfEngine::open_with_io_budget(
+            &dir.join("rfengine"),
+            &cfg,
+            Some(&dir),
+            None,
+            rfengine::IoAdmissionConfig {
+                minimum_free: 0,
+                admission_headroom: 0,
+            },
+        )
+        .unwrap();
+        let persisted = phase == "after-persist";
+        assert_eq!(
+            load_raft_truncated_state(&raft, 1).unwrap().get_index(),
+            if persisted { 10 } else { RAFT_INIT_LOG_INDEX }
+        );
+        assert_eq!(
+            StoreDrainOwner::load(&raft).unwrap().record().is_some(),
+            persisted
+        );
+        assert_eq!(load_engine_meta(&raft, 1, 1).unwrap().data_sequence, 10);
+        assert_eq!(
+            load_witness_apply_state(&raft, 1)
+                .unwrap()
+                .unwrap()
+                .applied_index,
+            15
+        );
+        raft.close_writer();
+        drop(raft);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[test]

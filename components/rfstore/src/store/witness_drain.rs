@@ -11,7 +11,7 @@ use kvproto::metapb::{Region, RegionEpoch};
 use raft_proto::eraftpb::Entry;
 use rfengine::{
     DRAIN_OWNER_STATE_KEY, OwnerIoBundle, OwnerIoLimits, OwnerIoSession, OwnerIoUsage,
-    PendingReclamation, RfEngine, WriteBatch,
+    PendingReclamation, RfEngine, WITNESS_DFS_GC_FENCE_KEY, WriteBatch,
 };
 use uuid::Uuid;
 
@@ -22,6 +22,31 @@ use crate::{Error, Result};
 // capability fences. Its lifecycle is separate from region tombstone cleanup.
 const RECORD_VERSION: u64 = 2;
 const RECORD_BYTES: usize = 21 * 8 + 16;
+
+/// A funded owner task may carry the sticky DFS fence alongside its owner
+/// marker. No other Store image is part of the finite owner IO plan.
+pub(crate) fn valid_owner_store_state(batch: &WriteBatch, expect_marker: bool) -> bool {
+    let mut valid = true;
+    let mut marker_seen = false;
+    let mut fence_seen = false;
+    batch.iterate_peer_states_bytes(0, |key, value| {
+        if key.as_ref() == DRAIN_OWNER_STATE_KEY {
+            marker_seen = true;
+            valid &= expect_marker && !value.is_empty();
+        } else if key.as_ref() == WITNESS_DFS_GC_FENCE_KEY {
+            fence_seen = true;
+            valid &= value.as_ref() == [1];
+        } else {
+            valid = false;
+        }
+    });
+    batch.read_peer_logs(0, |logs| valid &= logs.is_empty());
+    let has_store_image = marker_seen || fence_seen;
+    valid
+        && marker_seen == expect_marker
+        && batch.get_truncated_idx(0) == has_store_image.then_some(0)
+        && batch.get_region_peer_map().get(&0).copied() == has_store_image.then_some(0)
+}
 
 /// Fixed limits of one drain episode. A term change cannot renew either limit.
 #[derive(Clone, Copy, Debug)]
@@ -523,14 +548,18 @@ impl StoreDrainOwner {
         if current.phase != DrainPhase::Active || current.bundle.is_none() {
             return Err(tikv_util::box_err!("witness owner is not funded or active"));
         }
+        let peers = batch.get_region_peer_map();
         if batch.is_empty()
-            || batch.len() != 1
-            || batch.get_state(0, DRAIN_OWNER_STATE_KEY).is_some()
-            || batch.get_region_peer_map().get(&current.record.region_id)
-                != Some(&current.record.peer_id)
+            || !valid_owner_store_state(batch, false)
+            || peers.len() != batch.len()
+            || peers.get(&current.record.region_id) != Some(&current.record.peer_id)
+            || peers.into_iter().any(|(region_id, peer_id)| {
+                (region_id, peer_id) != (0, 0)
+                    && (region_id, peer_id) != (current.record.region_id, current.record.peer_id)
+            })
         {
             return Err(tikv_util::box_err!(
-                "witness owner state write must contain only its peer"
+                "witness owner state write contains unrelated peer or Store state"
             ));
         }
         let mut has_logs = false;
@@ -1433,5 +1462,25 @@ mod tests {
         DrainOwnerRecord::decode(&record.encode()[..RECORD_BYTES - 1]).unwrap_err();
         record.io_used.ready_batches = 17;
         DrainOwnerRecord::decode(&record.encode()).unwrap_err();
+    }
+
+    #[test]
+    fn test_owner_store_state_accepts_only_exact_dfs_fence_and_marker() {
+        let mut batch = WriteBatch::new();
+        batch.set_state(1, 1, 0, b"owner-cursor", b"cursor");
+        assert!(valid_owner_store_state(&batch, false));
+        assert!(!valid_owner_store_state(&batch, true));
+
+        batch.set_state(0, 0, 0, WITNESS_DFS_GC_FENCE_KEY, &[1]);
+        assert!(valid_owner_store_state(&batch, false));
+        batch.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, b"owner");
+        assert!(valid_owner_store_state(&batch, true));
+        assert!(!valid_owner_store_state(&batch, false));
+
+        batch.set_state(0, 0, 0, WITNESS_DFS_GC_FENCE_KEY, &[2]);
+        assert!(!valid_owner_store_state(&batch, true));
+        batch.set_state(0, 0, 0, WITNESS_DFS_GC_FENCE_KEY, &[1]);
+        batch.set_state(0, 0, 0, b"unplanned-root-state", b"value");
+        assert!(!valid_owner_store_state(&batch, true));
     }
 }

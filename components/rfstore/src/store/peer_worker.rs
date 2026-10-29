@@ -40,7 +40,7 @@ use tikv_util::{
 };
 
 use super::{
-    witness_drain::{DrainWriteToken, StoreDrainOwner},
+    witness_drain::{DrainWriteToken, StoreDrainOwner, valid_owner_store_state},
     *,
 };
 use crate::{
@@ -1059,20 +1059,8 @@ fn validate_prepaid_owner_batch(
     {
         return Err("Store drain Ready belongs to another peer");
     }
-    if wb
-        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
-        .is_none_or(|marker| marker.is_empty())
-    {
-        return Err("Store drain Ready is missing its marker");
-    }
-    let mut store_marker_only = true;
-    wb.iterate_peer_states_bytes(0, |key, _| {
-        store_marker_only &= key.as_ref() == rfengine::DRAIN_OWNER_STATE_KEY;
-    });
-    wb.read_peer_logs(0, |logs| store_marker_only &= logs.is_empty());
     let peers = wb.get_region_peer_map();
-    if !store_marker_only
-        || wb.get_truncated_idx(0) != Some(0)
+    if !valid_owner_store_state(wb, true)
         || peers.len() != wb.len()
         || peers.into_iter().any(|(region_id, peer_id)| {
             (region_id, peer_id) != (0, 0) && (region_id, peer_id) != token.peer()

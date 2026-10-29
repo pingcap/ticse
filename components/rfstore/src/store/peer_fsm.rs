@@ -3820,10 +3820,9 @@ impl<'a> PeerMsgHandler<'a> {
         fail_point!("on_raft_log_gc_tick", |_| ());
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
         let region_id = self.region_id();
-        let engines = &self.ctx.global.engines;
         if !self.peer.is_initialized()
             || self.peer.is_applying_snapshot()
-            || engines.raft.has_dependents(region_id)
+            || self.ctx.global.engines.raft.has_dependents(region_id)
             || self.peer.pending_merge_state.is_some()
         {
             return;
@@ -3849,6 +3848,44 @@ impl<'a> PeerMsgHandler<'a> {
                 return;
             }
             let requested = self.peer.get_store().last_index();
+            if let Some((owner, record)) = self
+                .ctx
+                .global
+                .witness_drain_owner
+                .as_ref()
+                .and_then(|owner| owner.record().map(|record| (owner.clone(), record)))
+            {
+                if (record.region_id(), record.peer_id()) != (region_id, self.peer_id()) {
+                    // Another peer owns the Store's finite recovery window.
+                    return;
+                }
+                self.ctx.flush_before_owner_state(region_id, self.peer_id());
+                // Flushing prior work applies its dependency changes before
+                // this plan. Recheck the gates against that updated view.
+                if !self.peer.is_initialized()
+                    || self.peer.is_applying_snapshot()
+                    || self.ctx.global.engines.raft.has_dependents(region_id)
+                    || self.peer.pending_merge_state.is_some()
+                    || self.peer.is_leader()
+                    || self.peer.get_store().parent_id().is_some()
+                {
+                    return;
+                }
+                let mut batch = rfengine::WriteBatch::new();
+                let Some(plan) = self
+                    .peer
+                    .get_store()
+                    .plan_witness_raft_log_gc(&mut batch, requested)
+                else {
+                    return;
+                };
+                let token = owner
+                    .prepare_state_write(record.id(), &mut batch)
+                    .expect("cannot fund witness owner log GC");
+                self.peer.mut_store().commit_witness_raft_log_gc(plan);
+                self.ctx.publish_owner_state(batch, token);
+                return;
+            }
             let mut raft_wb = std::mem::take(&mut self.ctx.raft_wb);
             self.peer
                 .mut_store()
@@ -3857,6 +3894,7 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
 
+        let engines = &self.ctx.global.engines;
         let last_idx = self.peer.get_store().last_index();
         let replicated_idx = if self.peer.is_leader() {
             self.peer
