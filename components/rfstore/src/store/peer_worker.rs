@@ -791,6 +791,11 @@ impl RaftWorker {
             let mut peer_fsm = peer.peer_fsm.lock().unwrap();
             let Some(suffix) = fetch.into_entries_if_identity_current(&request, &peer_fsm.peer)
             else {
+                warn!(
+                    "deny witness owner because bounded suffix identity changed";
+                    "region_id" => fence.region_id,
+                    "peer_id" => fence.peer_id,
+                );
                 Self::complete_witness_pre_step(
                     generation,
                     fence,
@@ -810,14 +815,23 @@ impl RaftWorker {
                 &message,
             )
         };
-        let Ok(plan) = plan else {
-            Self::complete_witness_pre_step(
-                generation,
-                fence,
-                &completion_tx,
-                WitnessPreStepResult::Denied,
-            );
-            return;
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(error) => {
+                warn!(
+                    "deny witness owner because metadata projection failed";
+                    "region_id" => fence.region_id,
+                    "peer_id" => fence.peer_id,
+                    "error" => %error,
+                );
+                Self::complete_witness_pre_step(
+                    generation,
+                    fence,
+                    &completion_tx,
+                    WitnessPreStepResult::Denied,
+                );
+                return;
+            }
         };
         let task = IoWorkerTask::SelectWitnessOwner {
             candidate: plan.into_candidate(),
@@ -1303,6 +1317,12 @@ impl RaftWorker {
         };
         assert!(self.deferred_peer_trigger.replace(0).is_none());
         let Some(request) = request.flatten() else {
+            warn!(
+                "deny witness owner because Store is busy or suffix cannot be captured";
+                "region_id" => fence.region_id,
+                "peer_id" => fence.peer_id,
+                "store_owner_busy" => owner.is_some(),
+            );
             Self::complete_witness_pre_step(
                 generation,
                 fence,
@@ -3384,6 +3404,15 @@ mod tests {
             ctx.global.read_scheduler.clone(),
         )
         .unwrap();
+        assert!(
+            witness_suffix::WitnessSuffixRequest::capture(
+                &fsm.peer,
+                witness_suffix::MAX_WITNESS_SUFFIX_ENTRIES,
+                witness_suffix::MAX_WITNESS_SUFFIX_ENCODED_BYTES,
+            )
+            .is_some(),
+            "selector fixture must expose a stable follower-W suffix"
+        );
         let peer = PeerStates::new(Applier::new_from_peer(&fsm), fsm);
         let owner = Arc::new(StoreDrainOwner::load(&engines.raft).unwrap());
         ctx.global.witness_drain_owner = Some(owner.clone());
