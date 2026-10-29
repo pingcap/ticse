@@ -688,14 +688,12 @@ impl RfEngineCore {
     /// accurate but ok to be used as metrics.
     pub fn persist(&self, wb: WriteBatch) -> Result<usize> {
         let timer = Instant::now();
-        #[cfg(test)]
         eprintln!("rfengine-test: validate persist batch");
         if let Some(runtime) = &self.io_runtime {
             runtime.validate(&wb)?;
         }
         let force_async_sync = wb.io_funding.iter().any(|funding| funding.clear.is_some());
         let (peers, owners, funding) = wb.into_io_parts();
-        #[cfg(test)]
         eprintln!(
             "rfengine-test: build IO stages peers={} owners={} funding={}",
             peers.len(),
@@ -709,7 +707,6 @@ impl RfEngineCore {
             self.is_async_wal_enabled(),
         );
         let wb = Arc::new(peers);
-        #[cfg(test)]
         eprintln!("rfengine-test: lock WAL writer");
         let mut writer = self.writer.lock().unwrap();
         let old_file_off = writer.get_file_off();
@@ -719,7 +716,6 @@ impl RfEngineCore {
         let need_rotate = self.force_rotation_interval.is_some_and(|interval| {
             self.lightweight.load(Ordering::SeqCst) && last_rotation_gap > interval
         });
-        #[cfg(test)]
         eprintln!("rfengine-test: write WAL batch");
         let (epoch_id, file_off, rotated) = writer.write_batch(
             wb.clone(),
@@ -727,7 +723,6 @@ impl RfEngineCore {
             io.primary.take(),
             io.secondary.take(),
         )?;
-        #[cfg(test)]
         eprintln!("rfengine-test: WAL batch written");
         io.observe_epoch(epoch_id, &wb);
         if rotated {
