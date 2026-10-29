@@ -31,6 +31,12 @@ use crate::{
 /// because they omit peers that have no user Shard.
 pub const GC_FILE_REFERENCES_VERSION: u32 = 2;
 
+/// A transport failure does not prove that an older snapshot can no longer
+/// arrive, so its root cannot be retired by timeout. Bound the number of
+/// simultaneously retained generations per target; snapshot generation waits
+/// once this limit is reached instead of creating unquotable Store state.
+pub(crate) const MAX_RECOVERY_SNAPSHOT_ROOTS_PER_TARGET: usize = 8;
+
 /// Store identity and file references for diagnostics and DFS GC admission.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GcFileReferences {
@@ -376,6 +382,11 @@ pub(crate) fn plan_recovery_snapshot_pin(
     let mut roots = load_recovery_snapshot_roots(raft, wb, &key)?;
     if roots.get_change_sets().iter().any(|old| old == cs) {
         return Ok(false);
+    }
+    if roots.get_change_sets().len() >= MAX_RECOVERY_SNAPSHOT_ROOTS_PER_TARGET {
+        return Err(box_err!(
+            "outgoing recovery snapshot root generation limit reached"
+        ));
     }
     roots.mut_change_sets().push(cs.clone());
     wb.set_state(0, 0, 0, &key, &roots.write_to_bytes()?);
@@ -888,6 +899,38 @@ mod tests {
         assert_eq!(ids(), [103].iter().copied().collect());
         release_recovery_snapshots(raft, 1, 3, 12).unwrap();
         assert!(ids().is_empty());
+    }
+
+    #[test]
+    fn test_recovery_snapshot_root_generations_are_finitely_bounded() {
+        let (engines, _dir) = new_test_engines();
+        let raft = &engines.raft;
+        let mut planned = WriteBatch::new();
+        for generation in 0..MAX_RECOVERY_SNAPSHOT_ROOTS_PER_TARGET {
+            let mut cs = ChangeSet::default();
+            cs.set_shard_id(1);
+            cs.set_sequence(generation as u64 + 1);
+            cs.mut_snapshot().set_data_sequence(10);
+            cs.mut_snapshot()
+                .mut_l0_creates()
+                .push(kvenginepb::L0Create {
+                    id: generation as u64 + 100,
+                    ..Default::default()
+                });
+            assert!(plan_recovery_snapshot_pin(raft, &mut planned, 1, 2, 10, &cs).unwrap());
+        }
+        let mut overflow = ChangeSet::default();
+        overflow.set_shard_id(1);
+        overflow.set_sequence(MAX_RECOVERY_SNAPSHOT_ROOTS_PER_TARGET as u64 + 1);
+        overflow.mut_snapshot().set_data_sequence(10);
+        plan_recovery_snapshot_pin(raft, &mut planned, 1, 2, 10, &overflow).unwrap_err();
+
+        let key = recovery_snapshot_key(1, 2);
+        let roots = load_recovery_snapshot_roots(raft, &planned, &key).unwrap();
+        assert_eq!(
+            roots.get_change_sets().len(),
+            MAX_RECOVERY_SNAPSHOT_ROOTS_PER_TARGET
+        );
     }
 
     #[test]

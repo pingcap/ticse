@@ -1720,7 +1720,10 @@ the snapshot message. Even a raft-rs pre-persist `MsgSnapshot` is moved to the
 Ready's persisted-message callback, so the message cannot outlive an unfunded
 or non-durable root. A durable AppendResponse retires roots through an
 owner-funded Region-plus-Store state batch; if another Region owns the Store
-window, retaining the old root is the fail-safe outcome.
+window, retaining the old root is the fail-safe outcome. Timeouts do not prove
+non-delivery, so each `(Region,target)` retains at most eight unacknowledged
+generations; snapshot generation waits at that boundary instead of creating
+unquotable Store state.
 W preserves opaque encryption properties through topology and restart without
 resolving their keys; Full continues to resolve them in online preprocessing.
 Admission also bounds the W-specific Append window and validates recovery

@@ -585,6 +585,28 @@ impl raft::Storage for PeerStorage {
 
         let mut snap = eraftpb::Snapshot::default();
         let change_set = self.shard_meta.as_ref().unwrap().to_change_set();
+        if self.engines.kv.get_dfs().immutable_gc_enabled() {
+            let mut planned_root = rfengine::WriteBatch::new();
+            if let Err(error) = super::file_refs::plan_recovery_snapshot_pin(
+                &self.engines.raft,
+                &mut planned_root,
+                self.get_region_id(),
+                to,
+                snap_index,
+                &change_set,
+            ) {
+                warn!(
+                    "recovery snapshot root is not admissible";
+                    "region" => self.tag(),
+                    "to" => to,
+                    "error" => ?error,
+                );
+                self.snapshot_not_ready_peers.borrow_mut().insert(to);
+                return Err(raft::Error::Store(
+                    StorageError::SnapshotTemporarilyUnavailable,
+                ));
+            }
+        }
         // The outgoing message path pins immutable DFS roots in the same
         // Ready batch and delays MsgSnapshot until that batch is durable.
         // Writing here would bypass an active Store owner and could send a
