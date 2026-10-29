@@ -27,7 +27,7 @@ use prometheus::{IntCounter, IntGauge};
 use resource_control::{CpuThrottleManager, ReadLimiter};
 use thiserror::Error;
 use tikv_util::{
-    sys::{SysQuota, cpu_time::ProcessStat, thread::ThreadBuildWrapper},
+    sys::{SysQuota, cpu_time::ProcessStat},
     task_reschedule::PollRescheduleContextGuard,
     time::Instant,
     worker::{Runnable, RunnableWithTimer, Scheduler, Worker},
@@ -35,8 +35,8 @@ use tikv_util::{
         self, FairAdmitOutcome, FairCpuBudgetAction, FairCpuPermit, FairQueueAdmissionController,
         FairQueueAdmissionResult, FuturePool, KeyspaceFairnessLedger, KeyspaceFairnessRecorder,
         KeyspaceInnerMetricsHandle, KeyspaceMetrics, KeyspaceMetricsKey, KeyspaceQueuePolicy,
-        KeyspaceTaskObserver, PoolTicker, ScalableTokioHandle, ScalableTokioRuntime,
-        YatpDispatchContext, YatpKeyspaceFairQueue, YatpPoolBuilder,
+        KeyspaceTaskObserver, PoolTicker, YatpDispatchContext, YatpKeyspaceFairQueue,
+        YatpPoolBuilder,
     },
 };
 use tracker::{PoolTaskMetrics, TrackedFuture, with_tls_tracker};
@@ -60,7 +60,6 @@ const READ_POOL_THREAD_HIGH_THRESHOLD: f64 = 0.8;
 const READ_POOL_THREAD_LOW_THRESHOLD: f64 = 0.7;
 // avg running tasks per-thread that indicates read-pool is busy
 const RUNNING_TASKS_PER_THREAD_THRESHOLD: i64 = 3;
-const TOKIO_REPORTER_TICK_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const READ_POOL_REJECT_REASON_GLOBAL_FULL: &str = "global_full";
 const READ_POOL_REJECT_REASON_KEYSPACE_FULL: &str = "keyspace_full";
 const KEYSPACE_TASK_COUNTER_CLEANUP_THRESHOLD: usize = 8192;
@@ -272,14 +271,6 @@ pub enum ReadPool {
         max_tasks: Arc<AtomicUsize>,
         keyspace_task_limiter: Option<KeyspaceTaskLimiter>,
         pool_size: Arc<AtomicUsize>,
-    },
-    Tokio {
-        runtime: ScalableTokioRuntime,
-        running_tasks: IntGauge,
-        max_tasks: Arc<AtomicUsize>,
-        pool_size: Arc<AtomicUsize>,
-        task_monitor: tokio_metrics::TaskMonitor,
-        pool_name: String,
     },
 }
 
@@ -1103,29 +1094,6 @@ impl ReadPool {
                 keyspace_task_limiter: keyspace_task_limiter.clone(),
                 pool_size: pool_size.clone(),
             },
-            ReadPool::Tokio {
-                runtime,
-                running_tasks,
-                max_tasks,
-                pool_size,
-                task_monitor,
-                pool_name,
-            } => ReadPoolHandle::Tokio {
-                // here, the runtime must not be stop or dropped, so it safe
-                // to unwrap.
-                handle: runtime.handle().unwrap(),
-                running_tasks: running_tasks.clone(),
-                max_tasks: max_tasks.clone(),
-                pool_size: pool_size.clone(),
-                task_monitor: task_monitor.clone(),
-                pool_name: pool_name.clone(),
-            },
-        }
-    }
-
-    pub fn shutdown(self) {
-        if let ReadPool::Tokio { mut runtime, .. } = self {
-            runtime.shutdown();
         }
     }
 }
@@ -1152,14 +1120,6 @@ pub enum ReadPoolHandle {
         max_tasks: Arc<AtomicUsize>,
         keyspace_task_limiter: Option<KeyspaceTaskLimiter>,
         pool_size: Arc<AtomicUsize>,
-    },
-    Tokio {
-        handle: ScalableTokioHandle,
-        running_tasks: IntGauge,
-        max_tasks: Arc<AtomicUsize>,
-        pool_size: Arc<AtomicUsize>,
-        task_monitor: tokio_metrics::TaskMonitor,
-        pool_name: String,
     },
 }
 
@@ -1334,35 +1294,6 @@ impl ReadPoolHandle {
                 );
                 remote.spawn(task_cell);
             }
-            ReadPoolHandle::Tokio {
-                handle,
-                running_tasks,
-                max_tasks,
-                task_monitor,
-                pool_name,
-                ..
-            } => {
-                let running_tasks = running_tasks.clone();
-                // Note that the running task number limit is not strict.
-                // If several tasks are spawned at the same time while the running task number
-                // is close to the limit, they may all pass this check and the number of running
-                // tasks may exceed the limit.
-                if priority != CommandPri::High
-                    && running_tasks.get() as usize >= max_tasks.load(Ordering::Relaxed)
-                {
-                    record_read_pool_reject(pool_name, None, READ_POOL_REJECT_REASON_GLOBAL_FULL);
-                    return Err(ReadPoolError::UnifiedReadPoolFull);
-                }
-                running_tasks.inc();
-                let tracked = TrackedFuture::new(async move {
-                    tikv_util::init_task_local(f).await;
-                    try_tick_reporter_ticker_if_due();
-                    running_tasks.dec();
-                });
-                // Instrument with tokio-metrics to track schedule wait time
-                let instrumented = task_monitor.instrument(tracked);
-                handle.spawn(instrumented);
-            }
         }
         Ok(())
     }
@@ -1425,7 +1356,6 @@ impl ReadPoolHandle {
                 read_pool_normal, ..
             } => read_pool_normal.get_pool_size(),
             ReadPoolHandle::Yatp { pool_size, .. } => pool_size.load(Ordering::Relaxed),
-            ReadPoolHandle::Tokio { pool_size, .. } => pool_size.load(Ordering::Relaxed),
         }
     }
 
@@ -1435,11 +1365,6 @@ impl ReadPoolHandle {
                 read_pool_normal, ..
             } => read_pool_normal.get_running_task_count() / read_pool_normal.get_pool_size(),
             ReadPoolHandle::Yatp {
-                running_tasks,
-                pool_size,
-                ..
-            } => running_tasks.get() as usize / pool_size.load(Ordering::Relaxed),
-            ReadPoolHandle::Tokio {
                 running_tasks,
                 pool_size,
                 ..
@@ -1504,20 +1429,6 @@ impl ReadPoolHandle {
                     .saturating_mul(max_thread_count);
                 max_tasks.store(max_task_count, Ordering::Relaxed);
                 running_threads.set(max_thread_count as i64);
-                pool_size.store(max_thread_count, Ordering::Relaxed);
-            }
-            ReadPoolHandle::Tokio {
-                handle,
-                max_tasks,
-                pool_size,
-                ..
-            } => {
-                handle.scale_pool_size(max_thread_count);
-                let max_task_count = max_tasks
-                    .load(Ordering::Relaxed)
-                    .saturating_div(pool_size.load(Ordering::Relaxed))
-                    .saturating_mul(max_thread_count);
-                max_tasks.store(max_task_count, Ordering::Relaxed);
                 pool_size.store(max_thread_count, Ordering::Relaxed);
             }
         }
@@ -1654,8 +1565,7 @@ fn get_unified_read_pool_name() -> String {
 /// # Panics
 ///
 /// Panics for an empty name, invalid thread bounds, disabled fairness, zero
-/// task/time-slice limits, a nonzero CPU ratio, or Tokio/automatic sizing
-/// flags.
+/// task/time-slice limits, a nonzero CPU ratio, or automatic sizing.
 pub fn build_keyspace_fair_read_pool(
     pool_name: &str,
     config: &UnifiedReadPoolConfig,
@@ -1664,7 +1574,7 @@ pub fn build_keyspace_fair_read_pool(
     assert!(!pool_name.is_empty(), "read pool name must not be empty");
     assert!(config.min_thread_count > 0);
     assert!(config.max_thread_count >= config.min_thread_count);
-    assert!(!config.use_tokio && !config.auto_adjust_pool_size);
+    assert!(!config.auto_adjust_pool_size);
     assert!(config.keyspace_fairness.enabled);
     assert_eq!(config.keyspace_fairness.max_read_cpu_ratio, 0.0);
     assert!(config.keyspace_fairness.max_tasks_per_keyspace > 0);
@@ -1781,95 +1691,6 @@ fn finish_yatp_read_pool<T: PoolTicker>(
             None
         },
         pool_size: Arc::new(AtomicUsize::new(config.max_thread_count)),
-    }
-}
-
-pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
-    config: &UnifiedReadPoolConfig,
-    reporter: R,
-    engine: E,
-) -> ReadPool {
-    let unified_read_pool_name = get_unified_read_pool_name();
-    let thread_name_prefix = unified_read_pool_name.clone();
-    let ticker = yatp_pool::TickerWrapper::new(ReporterTicker { reporter });
-    let raftkv = Arc::new(Mutex::new(engine));
-    let props = tikv_util::thread_group::current_properties();
-    // The config thread count can exceed cpu quota when the cpu quota is low.
-    let total_thread_count = std::cmp::max(
-        SysQuota::cpu_cores_quota().ceil() as usize,
-        UNIFIED_READPOOL_MIN_CONCURRENCY,
-    );
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .thread_name_fn(move || {
-            static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);
-            let id = ATOMIC_ID.fetch_add(1, Ordering::SeqCst);
-            format!("{}-{}", thread_name_prefix, id)
-        })
-        .worker_threads(total_thread_count)
-        .after_start_wrapper(move || {
-            let engine = raftkv.lock().unwrap().clone();
-            set_tls_engine(engine);
-            set_reporter_ticker(ticker.clone());
-            tikv_util::thread_group::set_properties(props.clone());
-            tikv_util::sys::thread::add_thread_name_to_map();
-        })
-        .before_stop_wrapper(|| unsafe {
-            destroy_tls_engine::<E>();
-            destroy_reporter_ticker();
-        })
-        .on_thread_park(move || {
-            try_tick_reporter_ticker();
-        })
-        .enable_all()
-        .build()
-        .unwrap();
-
-    // Create TaskMonitor for schedule wait time metrics
-    // TODO: Consider using separate TaskMonitors for different task types
-    // (e.g., storage read, coprocessor, write cmds) for finer-grained debugging.
-    // See tokio-metrics best practices: distinct monitors per task kind.
-    let task_monitor = tokio_metrics::TaskMonitor::new();
-
-    // Spawn background task to collect and export metrics
-    let metrics_task_monitor = task_monitor.clone();
-    let metrics_pool_name = unified_read_pool_name.clone();
-    runtime.spawn(async move {
-        let mut intervals = metrics_task_monitor.intervals();
-        loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            if let Some(metrics) = intervals.next() {
-                TOKIO_POOL_MEAN_FIRST_POLL_DELAY
-                    .with_label_values(&[&metrics_pool_name])
-                    .set(metrics.mean_first_poll_delay().as_secs_f64());
-                TOKIO_POOL_FIRST_POLL_COUNT
-                    .with_label_values(&[&metrics_pool_name])
-                    .inc_by(metrics.first_poll_count);
-                TOKIO_POOL_MEAN_IDLE_DURATION
-                    .with_label_values(&[&metrics_pool_name])
-                    .set(metrics.mean_idle_duration().as_secs_f64());
-                TOKIO_POOL_MEAN_SCHEDULED_DURATION
-                    .with_label_values(&[&metrics_pool_name])
-                    .set(metrics.mean_scheduled_duration().as_secs_f64());
-                TOKIO_POOL_MEAN_POLL_DURATION
-                    .with_label_values(&[&metrics_pool_name])
-                    .set(metrics.mean_poll_duration().as_secs_f64());
-            }
-        }
-    });
-
-    let scalable_runtime =
-        ScalableTokioRuntime::new(runtime, total_thread_count, config.max_thread_count);
-    let max_tasks = config
-        .max_tasks_per_worker
-        .saturating_mul(config.max_thread_count);
-    ReadPool::Tokio {
-        runtime: scalable_runtime,
-        running_tasks: UNIFIED_READ_POOL_RUNNING_TASKS
-            .with_label_values(&[&unified_read_pool_name]),
-        max_tasks: Arc::new(AtomicUsize::new(max_tasks)),
-        pool_size: Arc::new(AtomicUsize::new(config.max_thread_count)),
-        task_monitor,
-        pool_name: unified_read_pool_name,
     }
 }
 
@@ -2227,107 +2048,7 @@ mod metrics {
             &["name", "reason", "keyspace"]
         )
         .unwrap();
-        pub static ref TOKIO_POOL_MEAN_FIRST_POLL_DELAY: GaugeVec = register_gauge_vec!(
-            "tikv_tokio_pool_mean_first_poll_delay_seconds",
-            "Mean time from task spawn to first poll (schedule wait time) for tokio pools",
-            &["name"]
-        )
-        .unwrap();
-        pub static ref TOKIO_POOL_FIRST_POLL_COUNT: IntCounterVec = register_int_counter_vec!(
-            "tikv_tokio_pool_first_poll_total",
-            "Total number of tasks polled for first time in tokio pools",
-            &["name"]
-        )
-        .unwrap();
-        pub static ref TOKIO_POOL_MEAN_IDLE_DURATION: GaugeVec = register_gauge_vec!(
-            "tikv_tokio_pool_mean_idle_duration_seconds",
-            "Mean time tasks spent idle waiting on external events (I/O) for tokio pools",
-            &["name"]
-        )
-        .unwrap();
-        pub static ref TOKIO_POOL_MEAN_SCHEDULED_DURATION: GaugeVec = register_gauge_vec!(
-            "tikv_tokio_pool_mean_scheduled_duration_seconds",
-            "Mean time tasks spent waiting to be polled after being woken for tokio pools",
-            &["name"]
-        )
-        .unwrap();
-        pub static ref TOKIO_POOL_MEAN_POLL_DURATION: GaugeVec = register_gauge_vec!(
-            "tikv_tokio_pool_mean_poll_duration_seconds",
-            "Mean time tasks spent executing (being polled) for tokio pools",
-            &["name"]
-        )
-        .unwrap();
     }
-}
-
-trait ReporterTickerHandle {
-    fn try_tick(&mut self);
-    fn try_tick_if_due(&mut self);
-}
-
-struct TokioReporterTicker<R: FlowStatsReporter> {
-    ticker: yatp_pool::TickerWrapper<ReporterTicker<R>>,
-    next_check_time: Instant,
-}
-
-impl<R: FlowStatsReporter> TokioReporterTicker<R> {
-    fn new(ticker: yatp_pool::TickerWrapper<ReporterTicker<R>>) -> Self {
-        Self {
-            ticker,
-            next_check_time: Instant::now_coarse() + TOKIO_REPORTER_TICK_CHECK_INTERVAL,
-        }
-    }
-}
-
-impl<R: FlowStatsReporter> ReporterTickerHandle for TokioReporterTicker<R> {
-    fn try_tick(&mut self) {
-        self.next_check_time = Instant::now_coarse() + TOKIO_REPORTER_TICK_CHECK_INTERVAL;
-        let _ = self.ticker.try_tick();
-    }
-
-    fn try_tick_if_due(&mut self) {
-        let now = Instant::now_coarse();
-        if now < self.next_check_time {
-            return;
-        }
-        self.next_check_time = now + TOKIO_REPORTER_TICK_CHECK_INTERVAL;
-        let _ = self.ticker.try_tick();
-    }
-}
-
-thread_local! {
-    static REPORTER_TICKER: RefCell<Option<Box<dyn ReporterTickerHandle>>> = RefCell::new(None);
-}
-
-fn set_reporter_ticker<R: FlowStatsReporter>(ticker: yatp_pool::TickerWrapper<ReporterTicker<R>>) {
-    REPORTER_TICKER.with(move |t| {
-        let mut t = t.borrow_mut();
-        if t.is_none() {
-            *t = Some(Box::new(TokioReporterTicker::new(ticker)));
-        }
-    });
-}
-
-fn destroy_reporter_ticker() {
-    REPORTER_TICKER.with(|t| {
-        t.borrow_mut().take();
-    });
-}
-
-fn try_tick_reporter_ticker() {
-    REPORTER_TICKER.with(|t| {
-        if let Some(ticker) = t.borrow_mut().as_mut() {
-            ticker.try_tick();
-        }
-    });
-}
-
-fn try_tick_reporter_ticker_if_due() {
-    REPORTER_TICKER.with(|t| {
-        if let Some(ticker) = t.borrow_mut().as_mut() {
-            ticker.try_tick_if_due();
-        }
-    });
 }
 
 #[cfg(test)]
@@ -2350,7 +2071,6 @@ mod tests {
 
     use api_version::api_v2::DEFAULT_KEYSPACE_ID;
     use futures::{channel::oneshot, executor::block_on};
-    use kvproto::pdpb::QueryKind;
     use raftstore::store::{ReadStats, WriteStats};
     use tikv_util::{
         fairness::FairnessRecorder, task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
@@ -2370,22 +2090,6 @@ mod tests {
     impl FlowStatsReporter for DummyReporter {
         fn report_read_stats(&self, _read_stats: ReadStats) {}
         fn report_write_stats(&self, _write_stats: WriteStats) {}
-    }
-
-    #[derive(Clone)]
-    struct CountingReporter {
-        read_reports: Arc<AtomicUsize>,
-        write_reports: Arc<AtomicUsize>,
-    }
-
-    impl FlowStatsReporter for CountingReporter {
-        fn report_read_stats(&self, _read_stats: ReadStats) {
-            self.read_reports.fetch_add(1, Ordering::SeqCst);
-        }
-
-        fn report_write_stats(&self, _write_stats: WriteStats) {
-            self.write_reports.fetch_add(1, Ordering::SeqCst);
-        }
     }
 
     #[derive(Debug)]
@@ -2460,7 +2164,6 @@ mod tests {
             min_thread_count: 1,
             max_thread_count: 1,
             max_tasks_per_worker: 10,
-            use_tokio: false,
             enable_yatp_keyspace_metrics: false,
             keyspace_fairness: crate::config::FairnessConfig {
                 enabled: true,
@@ -2531,7 +2234,6 @@ mod tests {
             min_thread_count: 1,
             max_thread_count: 1,
             max_tasks_per_worker: 10,
-            use_tokio: false,
             ..Default::default()
         };
         let engine = TestEngineBuilder::new().build().unwrap();
@@ -4033,10 +3735,6 @@ mod tests {
                 ..valid
             },
             UnifiedReadPoolConfig {
-                use_tokio: true,
-                ..valid
-            },
-            UnifiedReadPoolConfig {
                 auto_adjust_pool_size: true,
                 ..valid
             },
@@ -4095,7 +3793,6 @@ mod tests {
             min_thread_count: 1,
             max_thread_count: 1,
             max_tasks_per_worker: 10,
-            use_tokio: false,
             enable_yatp_keyspace_metrics: false,
             keyspace_fairness: crate::config::FairnessConfig {
                 enabled: false,
@@ -4608,7 +4305,6 @@ mod tests {
         let engine = TestEngineBuilder::new().build().unwrap();
         let (read_limiter, manager) = fair_global_cpu_read_limiter(1_000);
         let config = UnifiedReadPoolConfig {
-            use_tokio: false,
             keyspace_fairness: crate::config::FairnessConfig {
                 enabled: false,
                 ..Default::default()
@@ -5034,135 +4730,6 @@ mod tests {
         // verifies that spawn propagated each keyspace ID into task metadata.
         assert_eq!(order_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
         assert_eq!(order_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
-    }
-
-    #[test]
-    fn test_tokio_ticker_ticks_under_load() {
-        const TASK_COUNT: usize = 2000;
-        const WORK_MS: u64 = 1;
-        const TICK_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
-        const COMPLETE_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
-
-        let config = UnifiedReadPoolConfig {
-            min_thread_count: 1,
-            max_thread_count: 1,
-            max_tasks_per_worker: TASK_COUNT + 100,
-            ..Default::default()
-        };
-
-        let read_reports = Arc::new(AtomicUsize::new(0));
-        let reporter = CountingReporter {
-            read_reports: read_reports.clone(),
-            write_reports: Arc::new(AtomicUsize::new(0)),
-        };
-        let completed = Arc::new(AtomicUsize::new(0));
-
-        let engine = TestEngineBuilder::new().build().unwrap();
-        let pool = build_tokio_pool(&config, reporter, engine);
-        let handle = pool.handle();
-
-        for task_id in 0..TASK_COUNT {
-            let completed = completed.clone();
-            let res = handle.spawn(
-                async move {
-                    crate::storage::metrics::tls_collect_query_count(1, QueryKind::Get, 1);
-                    let start = Instant::now();
-                    while start.elapsed() < Duration::from_millis(WORK_MS) {
-                        std::hint::spin_loop();
-                    }
-                    completed.fetch_add(1, Ordering::SeqCst);
-                },
-                CommandPri::Normal,
-                DEFAULT_KEYSPACE_ID,
-                task_id as u64,
-            );
-            res.unwrap();
-        }
-
-        let wait_start = Instant::now();
-        while read_reports.load(Ordering::SeqCst) == 0 && wait_start.elapsed() < TICK_WAIT_TIMEOUT {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(read_reports.load(Ordering::SeqCst) > 0);
-        assert!(completed.load(Ordering::SeqCst) <= TASK_COUNT);
-
-        let complete_start = Instant::now();
-        while completed.load(Ordering::SeqCst) < TASK_COUNT
-            && complete_start.elapsed() < COMPLETE_WAIT_TIMEOUT
-        {
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(completed.load(Ordering::SeqCst), TASK_COUNT);
-    }
-
-    #[test]
-    fn test_tokio_ticker_ticks_by_elapsed_time_under_long_tasks() {
-        const TASK_COUNT: usize = 2;
-        const BASE_WORK_MS: u64 = 1_250;
-        const TICK_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
-        const COMPLETE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
-
-        let config = UnifiedReadPoolConfig {
-            min_thread_count: 1,
-            max_thread_count: 1,
-            max_tasks_per_worker: TASK_COUNT + 100,
-            ..Default::default()
-        };
-
-        let read_reports = Arc::new(AtomicUsize::new(0));
-        let reporter = CountingReporter {
-            read_reports: read_reports.clone(),
-            write_reports: Arc::new(AtomicUsize::new(0)),
-        };
-        let completed = Arc::new(AtomicUsize::new(0));
-
-        let engine = TestEngineBuilder::new().build().unwrap();
-        let pool = build_tokio_pool(&config, reporter, engine);
-        let handle = pool.handle();
-
-        for task_id in 0..TASK_COUNT {
-            let completed = completed.clone();
-            let res = handle.spawn(
-                async move {
-                    crate::storage::metrics::tls_collect_query_count(1, QueryKind::Get, 1);
-                    let start = Instant::now();
-                    let work_duration =
-                        Duration::from_millis(BASE_WORK_MS.saturating_mul(task_id as u64 + 1));
-                    while start.elapsed() < work_duration {
-                        std::hint::spin_loop();
-                    }
-                    completed.fetch_add(1, Ordering::SeqCst);
-                },
-                CommandPri::Normal,
-                DEFAULT_KEYSPACE_ID,
-                task_id as u64,
-            );
-            res.unwrap();
-        }
-
-        let wait_start = Instant::now();
-        loop {
-            let reports = read_reports.load(Ordering::SeqCst);
-            let completed_tasks = completed.load(Ordering::SeqCst);
-            if reports > 0 && completed_tasks < TASK_COUNT {
-                break;
-            }
-            assert!(
-                wait_start.elapsed() < TICK_WAIT_TIMEOUT,
-                "report count: {}, completed tasks: {}",
-                reports,
-                completed_tasks
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-
-        let complete_start = Instant::now();
-        while completed.load(Ordering::SeqCst) < TASK_COUNT
-            && complete_start.elapsed() < COMPLETE_WAIT_TIMEOUT
-        {
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(completed.load(Ordering::SeqCst), TASK_COUNT);
     }
 
     #[test]

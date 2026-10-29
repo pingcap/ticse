@@ -1275,8 +1275,6 @@ pub struct UnifiedReadPoolConfig {
     #[online_config(skip)]
     pub max_tasks_per_worker: usize,
     pub auto_adjust_pool_size: bool,
-    // FIXME: Add more configs when they are effective in yatp
-    pub use_tokio: bool,
     /// Enables per-keyspace YATP metrics independently of keyspace fairness.
     /// Disabled by default to avoid unbounded metric cardinality.
     #[online_config(skip)]
@@ -1326,13 +1324,6 @@ impl UnifiedReadPoolConfig {
         if self.max_tasks_per_worker <= 1 {
             return Err("readpool.unified.max-tasks-per-worker should be > 1".into());
         }
-        // disable auto_adjust_pool_size when tokio is used.
-        if self.use_tokio && self.auto_adjust_pool_size {
-            return Err("auto_adjust_pool_size is not supported when tokio is used".into());
-        }
-        if self.use_tokio && self.keyspace_fairness.enabled {
-            return Err("enable_keyspace_fairness is not supported when tokio is used".into());
-        }
         let fairness_max_read_cpu_ratio = self.keyspace_fairness.max_read_cpu_ratio;
         if fairness_max_read_cpu_ratio != 0.0
             && !(MIN_KEYSPACE_FAIRNESS_MAX_READ_CPU_RATIO..1.0)
@@ -1364,7 +1355,6 @@ impl Default for UnifiedReadPoolConfig {
             stack_size: ReadableSize::mb(DEFAULT_READPOOL_STACK_SIZE_MB),
             max_tasks_per_worker: DEFAULT_READPOOL_MAX_TASKS_PER_WORKER,
             auto_adjust_pool_size: false,
-            use_tokio: false,
             enable_yatp_keyspace_metrics: false,
             keyspace_fairness: FairnessConfig::default(),
         }
@@ -1374,11 +1364,6 @@ impl Default for UnifiedReadPoolConfig {
 #[cfg(test)]
 mod unified_read_pool_tests {
     use super::*;
-
-    #[test]
-    fn test_default_uses_yatp() {
-        assert!(!UnifiedReadPoolConfig::default().use_tokio);
-    }
 
     #[test]
     fn test_fairness_max_read_cpu_ratio_is_online_config() {
@@ -1406,7 +1391,6 @@ mod unified_read_pool_tests {
             stack_size: ReadableSize::mb(2),
             max_tasks_per_worker: 2000,
             auto_adjust_pool_size: false,
-            use_tokio: true,
             enable_yatp_keyspace_metrics: false,
             keyspace_fairness: FairnessConfig::default(),
         };
@@ -1460,18 +1444,7 @@ mod unified_read_pool_tests {
         };
         invalid_cfg.validate().unwrap_err();
 
-        let invalid_cfg = UnifiedReadPoolConfig {
-            use_tokio: true,
-            keyspace_fairness: FairnessConfig {
-                enabled: true,
-                ..Default::default()
-            },
-            ..cfg
-        };
-        invalid_cfg.validate().unwrap_err();
-
         let cfg = UnifiedReadPoolConfig {
-            use_tokio: false,
             keyspace_fairness: FairnessConfig {
                 enabled: true,
                 ..Default::default()
@@ -1882,7 +1855,6 @@ mod readpool_tests {
             stack_size: ReadableSize::mb(0),
             max_tasks_per_worker: 0,
             auto_adjust_pool_size: false,
-            use_tokio: true,
             enable_yatp_keyspace_metrics: false,
             keyspace_fairness: FairnessConfig::default(),
         };
@@ -1931,7 +1903,6 @@ mod readpool_tests {
     fn test_keyspace_fairness_validated_when_unified_gate_is_disabled() {
         let cfg = ReadPoolConfig {
             unified: UnifiedReadPoolConfig {
-                use_tokio: false,
                 keyspace_fairness: FairnessConfig {
                     enabled: true,
                     slice_precharge_us: MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US + 1,
@@ -5288,7 +5259,6 @@ mod tests {
         let mut cfg = TikvConfig::default();
         cfg.readpool.storage.use_unified_pool = Some(true);
         cfg.readpool.coprocessor.use_unified_pool = Some(true);
-        cfg.readpool.unified.use_tokio = false;
         cfg.readpool.unified.keyspace_fairness.enabled = true;
         cfg.resource_control.enabled = false;
 
@@ -5302,7 +5272,6 @@ mod tests {
         let mut legacy_gate_cfg = TikvConfig::default();
         legacy_gate_cfg.readpool.storage.use_unified_pool = Some(false);
         legacy_gate_cfg.readpool.coprocessor.use_unified_pool = Some(false);
-        legacy_gate_cfg.readpool.unified.use_tokio = false;
         legacy_gate_cfg.readpool.unified.keyspace_fairness.enabled = true;
         legacy_gate_cfg.resource_control.enabled = false;
         legacy_gate_cfg.storage.use_separated_scheduler_pool = false;
