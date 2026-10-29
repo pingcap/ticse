@@ -23,6 +23,13 @@ const FUTURE_READY_FIXED_BYTES: u64 = 4096;
 // Diff mode may retain a snapshot diff and an accumulated ChangeSets value;
 // rewrite mode retains one full ShardMeta. Two final-size images cover either.
 const METADATA_IMAGES_PER_FLUSH_READY: u64 = 2;
+// Snapshot-root state batches also carry a Region control-state anchor. This
+// covers fixed key/framing/protobuf and RFEngine state overhead; the dynamic
+// ChangeSet list is charged separately.
+const RECOVERY_ROOT_READY_FIXED_BYTES: u64 = 4096;
+// One ChangeSets item adds a tag and a bounded varint length around the full
+// ChangeSet image.
+const RECOVERY_ROOT_ITEM_FRAMING_BYTES: u64 = 16;
 
 /// Full Raft frontier at the instant business input is sealed. A drain plan is
 /// valid only after every accepted entry has committed and applied.
@@ -148,6 +155,79 @@ impl ValidatedWitnessDrainPlan {
             uncompressed_bytes,
             log_entries: command_entries,
             peer_images: 1,
+            ready_batches,
+            manifest_growth_bytes,
+        })
+    }
+
+    /// Quote the finite outgoing snapshot-root lifecycle for the Full targets
+    /// that W may repair during this drain episode.
+    ///
+    /// A timeout cannot retire an older root. For each target the runtime
+    /// admits at most `MAX_RECOVERY_SNAPSHOT_ROOTS_PER_TARGET` generations.
+    /// Pin writes grow from one through N items; late acknowledgements can
+    /// conservatively rewrite N-1 through zero items. Their combined dynamic
+    /// payload is therefore bounded by N² full ChangeSet images. Pin batches
+    /// may share a Raft Ready in practice, but charging them independently is
+    /// safe and keeps the Store-root lifecycle explicit in the owner plan.
+    pub(crate) fn recovery_snapshot_io_limits(
+        self,
+        current_shard_meta_bytes: u64,
+        maximum_full_snapshot_targets: u64,
+    ) -> Result<OwnerIoLimits> {
+        if current_shard_meta_bytes == 0 || maximum_full_snapshot_targets == 0 {
+            return Err(invalid_plan("empty Witness recovery snapshot quote"));
+        }
+        let generations = u64::try_from(super::file_refs::MAX_RECOVERY_SNAPSHOT_ROOTS_PER_TARGET)
+            .map_err(|_| invalid_plan("Witness recovery root count overflow"))?;
+        let final_meta_bytes = self
+            .flush
+            .final_shard_meta_bytes_bound(current_shard_meta_bytes)?;
+        let root_item_bytes = final_meta_bytes
+            .checked_add(RECOVERY_ROOT_ITEM_FRAMING_BYTES)
+            .ok_or_else(|| invalid_plan("Witness recovery root image overflow"))?;
+        let maximum_root_value = root_item_bytes
+            .checked_mul(generations)
+            .ok_or_else(|| invalid_plan("Witness recovery root value overflow"))?;
+        let maximum_ready = maximum_root_value
+            .checked_add(RECOVERY_ROOT_READY_FIXED_BYTES)
+            .ok_or_else(|| invalid_plan("Witness recovery root Ready overflow"))?;
+        if maximum_ready > MAX_PREPAID_WAL_BATCH_SIZE {
+            return Err(invalid_plan(
+                "Witness recovery root Ready exceeds RFEngine limit",
+            ));
+        }
+
+        let ready_batches = generations
+            .checked_mul(2)
+            .and_then(|batches| batches.checked_mul(maximum_full_snapshot_targets))
+            .ok_or_else(|| invalid_plan("Witness recovery root Ready count overflow"))?;
+        let dynamic_images = generations
+            .checked_mul(generations)
+            .and_then(|images| images.checked_mul(maximum_full_snapshot_targets))
+            .ok_or_else(|| invalid_plan("Witness recovery root payload count overflow"))?;
+        let uncompressed_bytes = root_item_bytes
+            .checked_mul(dynamic_images)
+            .and_then(|bytes| {
+                ready_batches
+                    .checked_mul(RECOVERY_ROOT_READY_FIXED_BYTES)
+                    .and_then(|fixed| bytes.checked_add(fixed))
+            })
+            .ok_or_else(|| invalid_plan("Witness recovery root byte bound overflow"))?;
+        let manifest_growth_bytes = maximum_root_value
+            .checked_mul(maximum_full_snapshot_targets)
+            .and_then(|bytes| bytes.checked_add(RECOVERY_ROOT_READY_FIXED_BYTES))
+            .and_then(|bytes| {
+                ready_batches
+                    .checked_mul(96)
+                    .and_then(|rlog| bytes.checked_add(rlog))
+            })
+            .ok_or_else(|| invalid_plan("Witness recovery root metadata overflow"))?;
+        Ok(OwnerIoLimits {
+            uncompressed_bytes,
+            log_entries: 0,
+            // Each state batch contains the Region anchor and Store root.
+            peer_images: 2,
             ready_batches,
             manifest_growth_bytes,
         })
@@ -379,5 +459,33 @@ mod tests {
         oversized.set_max_flush_change_set_bytes(MAX_PREPAID_WAL_BATCH_SIZE);
         let oversized = validate_witness_drain_plan(&oversized).unwrap();
         oversized.future_flush_io_limits(1024).unwrap_err();
+    }
+
+    #[test]
+    fn test_recovery_snapshot_quote_prices_every_bounded_root_rewrite() {
+        let plan = build_witness_drain_plan(Uuid::new_v4(), frontier(29), &evidence()).unwrap();
+        let validated = validate_witness_drain_plan(&plan).unwrap();
+        let limits = validated.recovery_snapshot_io_limits(1024, 2).unwrap();
+        let final_meta = 1024 + 300 + 5 * 11 + 2 * 64;
+        let root_item = final_meta + RECOVERY_ROOT_ITEM_FRAMING_BYTES;
+        let generations = super::super::file_refs::MAX_RECOVERY_SNAPSHOT_ROOTS_PER_TARGET as u64;
+        let ready_batches = generations * 2 * 2;
+        assert_eq!(limits.log_entries, 0);
+        assert_eq!(limits.peer_images, 2);
+        assert_eq!(limits.ready_batches, ready_batches);
+        assert_eq!(
+            limits.uncompressed_bytes,
+            root_item * generations * generations * 2
+                + ready_batches * RECOVERY_ROOT_READY_FIXED_BYTES
+        );
+        assert_eq!(
+            limits.manifest_growth_bytes,
+            root_item * generations * 2 + RECOVERY_ROOT_READY_FIXED_BYTES + ready_batches * 96
+        );
+        validated.recovery_snapshot_io_limits(0, 1).unwrap_err();
+        validated.recovery_snapshot_io_limits(1024, 0).unwrap_err();
+        validated
+            .recovery_snapshot_io_limits(MAX_PREPAID_WAL_BATCH_SIZE, 1)
+            .unwrap_err();
     }
 }

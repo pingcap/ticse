@@ -1668,9 +1668,12 @@ and the sealed Raft frontier still match; any change requires a new plan. W
 rejects unknown plan fields and validates the identity, but never treats the
 aggregate as physical capacity. It separately prices one Ready and apply-cursor
 batch per future SwitchMemTable/flush command and two final-size ShardMeta
-images per flush Ready, then must append its exact local suffix/metadata
-projection, Store marker, GC/snapshot-root and lifecycle work before reserving
-one all-copy RFEngine owner bundle.
+images per flush Ready. Recovery-root quoting reuses that final ShardMeta bound:
+for each Full target it charges all eight growing pin images and all eight
+late-ACK shrinking images (N² full ChangeSet payloads), plus their Region/Store
+state batches and a per-Ready WAL limit check. W must still append its exact
+local suffix/metadata projection, Store marker, GC and lifecycle work before
+reserving one all-copy RFEngine owner bundle.
 The fixed Store owner marker is an overlay on every owner-funded Region/state
 batch, not an independent Ready sequence: its exact RFEngine bytes repeat for
 each bounded batch, its Store peer image adds to the same-Ready maximum, and
