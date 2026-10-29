@@ -410,8 +410,21 @@ fn recover_lagging_full_voter_without_pd(fixed_stores: bool) {
     // sample after the protected recovery has handed leadership to F. PD is
     // still unavailable, so the restored owner must finish locally and the
     // fresh normal report must reopen business admission without PD help.
+    drop(local_leader);
     cluster.cfg.raft_store.witness_disk_stats_for_test = healthy_disk_stats;
     restart_recovery_witness(&mut cluster, fixed_stores);
+    let local_leader = |store_id| {
+        let req = new_status_request(region_id, new_peer(store_id, 0), new_region_leader_cmd());
+        cluster
+            .call_command(req, Duration::from_secs(1))
+            .ok()
+            .map(|resp| {
+                resp.get_status_response()
+                    .get_region_leader()
+                    .get_leader()
+                    .get_id()
+            })
+    };
     let started = std::time::Instant::now();
     while local_leader(2) != Some(3) {
         assert!(
