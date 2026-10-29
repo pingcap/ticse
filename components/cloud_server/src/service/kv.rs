@@ -2,7 +2,6 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
-    str,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -76,8 +75,8 @@ use crate::server::{Error, Result as ServerResult};
 
 const GRPC_MSG_MAX_BATCH_SIZE: usize = 128;
 const GRPC_MSG_NOTIFY_SIZE: usize = 8;
-const BATCH_CONN_IDX_METADATA_KEY: &str = "tikv-batch-conn-index";
 const UNIMPLEMENTED_MSG: &str = "not implemented";
+
 const TXN_PROTOCOL_WARNING_INTERVAL_SECS: u64 = 60;
 const TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS: u64 = u64::MAX;
 static LAST_UNKNOWN_TXN_PROTOCOL_ORIGIN_WARNING_SECS: AtomicU64 =
@@ -88,20 +87,6 @@ static LAST_TXN_PROTOCOL_ADMISSION_BYPASS_WARNING_SECS: AtomicU64 =
     AtomicU64::new(TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS);
 static LAST_INVALID_TXN_REQUEST_WARNING_SECS: AtomicU64 =
     AtomicU64::new(TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS);
-
-fn unix_timestamp_nanos(now: SystemTime) -> u64 {
-    now.duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64
-}
-
-fn batch_commands_receive_delay_secs(client_send_time_ns: u64, now: SystemTime) -> Option<f64> {
-    if client_send_time_ns == 0 {
-        return None;
-    }
-
-    Some(nanos_to_secs(
-        unix_timestamp_nanos(now).saturating_sub(client_send_time_ns),
-    ))
-}
 
 /// Identifies the caller of a transaction RPC for rate-limited diagnostics.
 ///
@@ -1141,23 +1126,11 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         mut sink: DuplexSink<BatchCommandsResponse>,
     ) {
         forward_duplex!(self.proxy, batch_commands, ctx, stream, sink);
-        let peer = ctx.peer();
-        let conn = ctx.request_headers().iter().find_map(|(key, value)| {
-            (key == BATCH_CONN_IDX_METADATA_KEY)
-                .then(|| str::from_utf8(value).unwrap_or_default())
-                .filter(|conn| !conn.is_empty())
-        });
-        let counter_labels = conn.map(|conn| (peer.clone(), conn.to_owned()));
-        let incoming_req_counter = counter_labels.as_ref().map(|(peer, conn)| {
-            GRPC_BATCH_COMMANDS_INCOMING_REQUEST_COUNTER_VEC.with_label_values(&[peer, conn])
-        });
-        let outgoing_req_counter = counter_labels.as_ref().map(|(peer, conn)| {
-            GRPC_BATCH_COMMANDS_OUTGOING_REQUEST_COUNTER_VEC.with_label_values(&[peer, conn])
-        });
         let (tx, rx) = unbounded(WakePolicy::TillReach(GRPC_MSG_NOTIFY_SIZE));
 
         let ctx = Arc::new(ctx);
         let peer = ctx.peer();
+        let txn_protocol_admission = self.txn_protocol_admission.clone();
         let storage = self.storage.clone();
         let copr = self.copr.clone();
         let pool_size = storage.get_normal_pool_size();
@@ -1169,18 +1142,8 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             self.health_feedback_interval,
         );
         let request_handler = stream.try_for_each(move |mut req| {
-            if let Some(elapsed) =
-                batch_commands_receive_delay_secs(req.get_client_send_time_ns(), SystemTime::now())
-            {
-                GRPC_BATCH_COMMANDS_DURATION_HISTOGRAM_STATIC
-                    .receive_delay
-                    .observe(elapsed);
-            }
             let request_ids = req.take_request_ids();
             let requests: Vec<_> = req.take_requests().into();
-            if let Some(counter) = incoming_req_counter.as_ref() {
-                counter.inc_by(requests.len() as u64);
-            }
             let queue = storage.get_readpool_queue_per_worker();
             let mut batcher = batch_builder.build(queue, request_ids.len());
             GRPC_REQ_BATCH_COMMANDS_SIZE.observe(requests.len() as f64);
@@ -1207,45 +1170,29 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         ctx.spawn(request_handler.unwrap_or_else(|e| error!("batch_commands error"; "err" => %e)));
 
         let grpc_thread_load = Arc::clone(&self.grpc_thread_load);
-        let mut response_retriever = BatchReceiver::new(
+        let response_retriever = BatchReceiver::new(
             rx,
             GRPC_MSG_MAX_BATCH_SIZE,
             MeasuredBatchResponse::default,
             collect_batch_resp,
         );
 
-        let cleanup_counter_labels = counter_labels;
-        let send_task = async move {
-            let result = async {
-                while let Some(mut item) = response_retriever.next().await {
-                    handle_measures_for_batch_commands(&mut item);
-                    let mut response = item.batch_resp;
-                    let response_count = response.request_ids.len() as u64;
-                    GRPC_RESP_BATCH_COMMANDS_SIZE.observe(response_count as f64);
-                    response.set_transport_layer_load(grpc_thread_load.total_load() as u64);
-                    health_feedback_attacher.attach_if_needed(&mut response);
-                    let post_send_begin = Instant::now_coarse();
-                    sink.send((response, WriteFlags::default().buffer_hint(false)))
-                        .await?;
-                    GRPC_BATCH_COMMANDS_DURATION_HISTOGRAM_STATIC
-                        .post_send
-                        .observe(post_send_begin.saturating_elapsed_secs());
-                    if let Some(counter) = outgoing_req_counter.as_ref() {
-                        counter.inc_by(response_count);
-                    }
-                }
-                sink.close().await?;
-                GrpcResult::Ok(())
-            }
-            .await;
+        let mut response_retriever = response_retriever.map(move |mut item| {
+            handle_measures_for_batch_commands(&mut item);
+            let mut r = item.batch_resp;
+            GRPC_RESP_BATCH_COMMANDS_SIZE.observe(r.request_ids.len() as f64);
+            r.set_transport_layer_load(grpc_thread_load.total_load() as u64);
+            health_feedback_attacher.attach_if_needed(&mut r);
+            GrpcResult::<(BatchCommandsResponse, WriteFlags)>::Ok((
+                r,
+                WriteFlags::default().buffer_hint(false),
+            ))
+        });
 
-            if let Some((peer, conn)) = cleanup_counter_labels.as_ref() {
-                let _ = GRPC_BATCH_COMMANDS_INCOMING_REQUEST_COUNTER_VEC
-                    .remove_label_values(&[peer, conn]);
-                let _ = GRPC_BATCH_COMMANDS_OUTGOING_REQUEST_COUNTER_VEC
-                    .remove_label_values(&[peer, conn]);
-            }
-            result
+        let send_task = async move {
+            sink.send_all(&mut response_retriever).await?;
+            sink.close().await?;
+            Ok(())
         }
         .map_err(|e: grpcio::Error| {
             debug!("kv rpc failed";
@@ -3034,21 +2981,6 @@ mod tests {
     use tikv_util::sys::thread::StdThreadBuildWrapper;
 
     use super::*;
-
-    #[test]
-    fn test_batch_commands_receive_delay_skips_missing_send_time() {
-        let now = UNIX_EPOCH + Duration::from_secs(42);
-        assert_eq!(batch_commands_receive_delay_secs(0, now), None);
-    }
-
-    #[test]
-    fn test_batch_commands_receive_delay_uses_send_time() {
-        let send_time = Duration::from_secs(7).as_nanos() as u64;
-        let now = UNIX_EPOCH + Duration::from_secs(12);
-        let elapsed = batch_commands_receive_delay_secs(send_time, now).unwrap();
-
-        assert!((elapsed - 5.0).abs() < f64::EPSILON);
-    }
 
     #[test]
     fn test_poll_future_notify_with_slow_source() {

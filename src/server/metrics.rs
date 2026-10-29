@@ -300,25 +300,6 @@ lazy_static! {
         exponential_buckets(5e-5, 2.0, 22).unwrap() // 50us ~ 104s
     )
     .unwrap();
-    pub static ref GRPC_BATCH_COMMANDS_INCOMING_REQUEST_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "tikv_grpc_batch_commands_incoming_request_total",
-        "Total number of incoming inner requests in batch commands.",
-        &["source", "conn"]
-    )
-    .unwrap();
-    pub static ref GRPC_BATCH_COMMANDS_OUTGOING_REQUEST_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "tikv_grpc_batch_commands_outgoing_request_total",
-        "Total number of outgoing inner requests in batch commands.",
-        &["source", "conn"]
-    )
-    .unwrap();
-    pub static ref GRPC_BATCH_COMMANDS_DURATION_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
-        "tikv_grpc_batch_commands_duration_seconds",
-        "Bucketed histogram of grpc server batch commands durations, partitioned by timing type",
-        &["type"],
-        exponential_buckets(5e-5, 2.0, 22).unwrap() // 50us ~ 104s
-    )
-    .unwrap();
     pub static ref GRPC_BATCH_COMMANDS_WAIT_HISTOGRAM: Histogram = register_histogram!(
         "tikv_grpc_batch_commands_wait_duration_seconds",
         "Bucketed histogram of grpc server batch commands waiting duration",
@@ -416,10 +397,6 @@ lazy_static! {
     pub static ref REPLICA_READ_LOCK_CHECK_HISTOGRAM_VEC_STATIC: ReplicaReadLockCheckHistogramVec = auto_flush_from!(
         REPLICA_READ_LOCK_CHECK_HISTOGRAM_VEC,
         ReplicaReadLockCheckHistogramVec
-    );
-    pub static ref GRPC_BATCH_COMMANDS_DURATION_HISTOGRAM_STATIC: BatchCommandsDurationVec = auto_flush_from!(
-        GRPC_BATCH_COMMANDS_DURATION_HISTOGRAM_VEC,
-        BatchCommandsDurationVec
     );
     pub static ref TXN_PROTOCOL_CALLER_AUDIT_COUNTER: TxnRpcCallerAuditCounterVec = auto_flush_from!(
         TXN_PROTOCOL_CALLER_AUDIT_COUNTER_VEC,

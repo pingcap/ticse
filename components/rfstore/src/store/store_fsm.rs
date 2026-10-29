@@ -1782,23 +1782,6 @@ impl<'a> StoreMsgHandler<'a> {
 
     pub(crate) fn handle_msg(&mut self, msg: StoreMsg) -> Option<u64> {
         let event_started_at = Instant::now_coarse();
-        if let Some(region_id) = self.need_wake_up_idle(&msg) {
-            // For idle regions, we can not handle the message directly.
-            // By sending PeerMsg::StoreMsgForWakeup to the idle worker, the region
-            // will be woke up. Then in the main worker the store message will be sent
-            // again.
-            let wake_up_msg = PeerMsg::StoreMsgForWakeUp(msg);
-            let idle_sender = self.ctx.idle_sender.as_ref().unwrap();
-            idle_sender
-                .send((region_id, Box::new(wake_up_msg)))
-                .unwrap();
-            self.ctx
-                .raft_metrics
-                .event_time
-                .store_msg
-                .observe(duration_to_sec(event_started_at.saturating_elapsed()));
-            return None;
-        }
         let mut apply_region = None;
         match msg {
             StoreMsg::Tick => self.on_tick(),
