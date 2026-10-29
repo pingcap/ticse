@@ -3564,7 +3564,9 @@ mod tests {
 
         eprintln!("selector-test: stop IO worker");
         io_sender.send(None).unwrap();
+        eprintln!("selector-test: IO stop sent");
         io_thread.join().unwrap();
+        eprintln!("selector-test: IO worker joined");
         eprintln!("selector-test: stop read worker");
         read_worker.stop();
         eprintln!("selector-test: drop directory");
