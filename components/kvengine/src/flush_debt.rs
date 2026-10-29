@@ -210,6 +210,28 @@ impl NormalFlushDebt {
                 "normal flush debt requires an immutable generation"
             ));
         }
+        let properties = memtable.get_properties().unwrap_or_default();
+        Self::capture_memtable(memtable, properties, memtable.get_snap_version())
+    }
+
+    /// Capture the current writable generation after one complete serialized
+    /// Full apply mutation. Using version zero for property normalization keeps
+    /// every txn-file reference that a later switch could still need, so the
+    /// eventual immutable quote can only stay equal or shrink.
+    pub(crate) fn capture_writable(memtable: &CfTable, properties: Properties) -> Result<Self> {
+        if !memtable.get_snap_version().is_zero() {
+            return Err(box_err!(
+                "writable flush debt requires the current zero-version generation"
+            ));
+        }
+        Self::capture_memtable(memtable, properties, SnapVersion::zero())
+    }
+
+    fn capture_memtable(
+        memtable: &CfTable,
+        properties: Properties,
+        property_version: SnapVersion,
+    ) -> Result<Self> {
         let mut entries = memtable.skip_list_entries() as u64;
         let mut key_bytes = memtable.skip_list_size() as u64;
         for cf in 0..NUM_CFS {
@@ -223,12 +245,7 @@ impl NormalFlushDebt {
                     .ok_or_else(overflow)?;
             }
         }
-        let properties = match memtable.get_properties() {
-            Some(properties) => {
-                filter_normal_flush_properties(properties, memtable.get_snap_version())?
-            }
-            None => Properties::default(),
-        };
+        let properties = filter_normal_flush_properties(properties, property_version)?;
         Self::from_row_bounds(entries, key_bytes, properties_bound(&properties)?)
     }
 }

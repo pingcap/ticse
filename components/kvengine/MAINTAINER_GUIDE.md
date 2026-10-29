@@ -456,8 +456,14 @@ Normal-flush evidence covers only registered immutable generations. Initial
 flush, unfinished seal transitions, unquoted generations, and claimed normal
 flushes with pending results report Unknown. Initial-flush evidence separately
 identifies one captured task, its worker/proposal phase, and its ChangeSet bound.
-Both share a revision; neither bounds writable generations, future switches,
-or complete Witness owner IO.
+The coherent `CapturedFlushEvidence` view additionally includes the current
+writable generation under the same ledger lock: serialized Full apply marks it
+Unknown before mutating any CF, property, or txn-file membership and publishes
+one cache-only quote afterwards; a memtable switch rotates its process-local
+generation identity. This quote uses current row bounds, final shard properties,
+and already cached txn summaries, never storage IO. Accepted-but-not-applied
+input, future writes, and complete Witness owner IO remain outside the view, so
+captured evidence alone cannot authorize owner selection.
 
 ### 7.3 Flush Scheduling
 

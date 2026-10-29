@@ -79,10 +79,11 @@ use flush::*;
 pub use flush_debt::InitialFlushDebt;
 pub use flush_obligation::{
     CapturedFlushEvidence, CapturedFlushUnknownReason, CapturedFlushView, CapturedNormalFlushDebt,
-    CapturedNormalFlushPhase, EngineMetaChange, FlushObligation, InitialFlushKnownObligations,
-    InitialFlushObligationEvidence, InitialFlushPhase, InitialFlushTaskDebt,
-    InitialFlushUnknownReason, NormalFlushGenerationDebt, NormalFlushKnownObligations,
-    NormalFlushObligation, NormalFlushObligationEvidence, NormalFlushUnknownReason,
+    CapturedNormalFlushPhase, CapturedWritableFlushDebt, EngineMetaChange, FlushObligation,
+    InitialFlushKnownObligations, InitialFlushObligationEvidence, InitialFlushPhase,
+    InitialFlushTaskDebt, InitialFlushUnknownReason, NormalFlushGenerationDebt,
+    NormalFlushKnownObligations, NormalFlushObligation, NormalFlushObligationEvidence,
+    NormalFlushUnknownReason,
 };
 #[cfg(any(test, feature = "testexport"))]
 pub use flush_obligation::{

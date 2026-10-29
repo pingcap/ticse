@@ -864,6 +864,7 @@ mod tests {
         for memtable in &shard.get_data().mem_tbls[1..] {
             engine.register_normal_flush_obligation(&shard, memtable);
         }
+        engine.refresh_writable_flush_obligation(&shard);
 
         engine.set_shard_active(1, true);
         let envelope = receiver.recv_timeout(Duration::from_secs(10)).unwrap();

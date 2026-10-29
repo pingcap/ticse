@@ -519,6 +519,7 @@ impl EngineCore {
             );
             return Ok(());
         }
+        let writable_update = self.begin_writable_flush_update(&shard);
         defer! {
             // Untrack pending files after change set applied.
             self.cleanup_unapplied_pending_files(&shard, cs.sequence, PendingFileType::ChangeSet)
@@ -590,6 +591,14 @@ impl EngineCore {
             // Since shard maybe replaced, we update the meta_seq here to avoid the
             // the case that the old shard's meta_sequence mismatch the old shard data.
             store_u64(&shard.meta_seq, cs.sequence);
+        }
+
+        if let Some(update) = writable_update {
+            update.finish(
+                shard.get_write_sequence(),
+                self.writable_flush_debt(&shard),
+                false,
+            );
         }
 
         Ok(())

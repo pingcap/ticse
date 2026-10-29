@@ -52,9 +52,24 @@ struct GenerationObligation {
 struct ShardObligations {
     shard_ver: u64,
     incarnation: u64,
+    writable: WritableObligation,
     initial_flush_incomplete: bool,
     initial_task: Option<InitialTaskObligation>,
     generations: HashMap<SnapVersion, GenerationObligation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WritablePhase {
+    Stable,
+    Updating(u64),
+}
+
+#[derive(Debug)]
+struct WritableObligation {
+    generation: u64,
+    write_sequence: u64,
+    debt: Option<NormalFlushDebt>,
+    phase: WritablePhase,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +100,13 @@ struct ObligationKey {
     snap_version: SnapVersion,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WritableKey {
+    shard_id: u64,
+    shard_ver: u64,
+    incarnation: u64,
+}
+
 /// Store-wide flush obligations owned by one KVEngine instance.
 ///
 /// The ledger itself is intentionally memory-only. Startup reconstructs it
@@ -95,6 +117,8 @@ pub(crate) struct FlushObligationLedger {
     revision: AtomicU64,
     next_transition_id: AtomicU64,
     next_claim_id: AtomicU64,
+    next_writable_generation: AtomicU64,
+    next_writable_update: AtomicU64,
 }
 
 impl FlushObligationLedger {
@@ -104,7 +128,22 @@ impl FlushObligationLedger {
             revision: AtomicU64::new(1),
             next_transition_id: AtomicU64::new(1),
             next_claim_id: AtomicU64::new(1),
+            next_writable_generation: AtomicU64::new(1),
+            next_writable_update: AtomicU64::new(1),
         })
+    }
+
+    fn new_writable(&self) -> WritableObligation {
+        let generation = self
+            .next_writable_generation
+            .fetch_add(1, Ordering::Relaxed);
+        assert_ne!(generation, 0, "writable flush generation id wrapped");
+        WritableObligation {
+            generation,
+            write_sequence: 0,
+            debt: None,
+            phase: WritablePhase::Stable,
+        }
     }
 
     // Call only while holding `shards`. Every ledger mutation must invalidate
@@ -120,6 +159,98 @@ impl FlushObligationLedger {
 
     pub(crate) fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
+    }
+
+    /// Publish a cache-only quote for the current writable generation. This
+    /// never scans txn-file content and cannot overwrite an in-progress apply.
+    pub(crate) fn publish_writable(
+        &self,
+        shard_id: u64,
+        shard_ver: u64,
+        incarnation: u64,
+        write_sequence: u64,
+        debt: Option<NormalFlushDebt>,
+    ) -> bool {
+        let mut shards = self.shards.lock().unwrap();
+        let Some(shard) = shards.get_mut(&shard_id) else {
+            return false;
+        };
+        if (shard.shard_ver, shard.incarnation) != (shard_ver, incarnation)
+            || !matches!(shard.writable.phase, WritablePhase::Stable)
+        {
+            return false;
+        }
+        shard.writable.write_sequence = write_sequence;
+        shard.writable.debt = debt;
+        self.advance_revision();
+        true
+    }
+
+    /// Mark the writable generation Unknown before any CF, property or
+    /// txn-file membership mutation becomes visible.
+    pub(crate) fn begin_writable_update(
+        self: &Arc<Self>,
+        shard_id: u64,
+        shard_ver: u64,
+        incarnation: u64,
+    ) -> Option<WritableFlushUpdate> {
+        let update_id = self.next_writable_update.fetch_add(1, Ordering::Relaxed);
+        assert_ne!(update_id, 0, "writable flush update id wrapped");
+        let key = WritableKey {
+            shard_id,
+            shard_ver,
+            incarnation,
+        };
+        let mut shards = self.shards.lock().unwrap();
+        let shard = shards.get_mut(&shard_id)?;
+        if (shard.shard_ver, shard.incarnation) != (shard_ver, incarnation)
+            || !matches!(shard.writable.phase, WritablePhase::Stable)
+        {
+            return None;
+        }
+        let previous_write_sequence = shard.writable.write_sequence;
+        shard.writable.phase = WritablePhase::Updating(update_id);
+        self.advance_revision();
+        Some(WritableFlushUpdate {
+            ledger: self.clone(),
+            key,
+            update_id,
+            previous_write_sequence,
+            finished: false,
+        })
+    }
+
+    fn finish_writable_update(
+        &self,
+        key: WritableKey,
+        update_id: u64,
+        write_sequence: u64,
+        debt: Option<NormalFlushDebt>,
+        rotated: bool,
+    ) {
+        let replacement_generation = rotated.then(|| {
+            let generation = self
+                .next_writable_generation
+                .fetch_add(1, Ordering::Relaxed);
+            assert_ne!(generation, 0, "writable flush generation id wrapped");
+            generation
+        });
+        let mut shards = self.shards.lock().unwrap();
+        let Some(shard) = shards.get_mut(&key.shard_id) else {
+            return;
+        };
+        if (shard.shard_ver, shard.incarnation) != (key.shard_ver, key.incarnation)
+            || shard.writable.phase != WritablePhase::Updating(update_id)
+        {
+            return;
+        }
+        if let Some(generation) = replacement_generation {
+            shard.writable.generation = generation;
+        }
+        shard.writable.write_sequence = write_sequence;
+        shard.writable.debt = debt;
+        shard.writable.phase = WritablePhase::Stable;
+        self.advance_revision();
     }
 
     /// Reconciles one installed shard in a single ledger critical section.
@@ -233,6 +364,7 @@ impl FlushObligationLedger {
             ShardObligations {
                 shard_ver,
                 incarnation,
+                writable: self.new_writable(),
                 initial_flush_incomplete,
                 initial_task: None,
                 generations,
@@ -267,6 +399,7 @@ impl FlushObligationLedger {
         let shard = shards.entry(shard_id).or_insert_with(|| ShardObligations {
             shard_ver,
             incarnation,
+            writable: self.new_writable(),
             initial_flush_incomplete,
             initial_task: None,
             generations: HashMap::new(),
@@ -343,6 +476,7 @@ impl FlushObligationLedger {
         let shard = shards.entry(shard_id).or_insert_with(|| ShardObligations {
             shard_ver,
             incarnation,
+            writable: self.new_writable(),
             initial_flush_incomplete,
             initial_task: None,
             generations: HashMap::new(),
@@ -558,10 +692,10 @@ impl FlushObligationLedger {
         })
     }
 
-    /// Capture one coherent view of the already-owned initial and normal
-    /// immutable flush work. Covered initial-flush generations are excluded
-    /// from the normal list only after their exact consumed identities have
-    /// been checked under this same ledger lock.
+    /// Capture one coherent view of the writable generation and already-owned
+    /// initial/normal immutable work. Covered initial-flush generations are
+    /// excluded from the normal list only after their exact consumed
+    /// identities have been checked under this same ledger lock.
     pub(crate) fn captured_evidence(
         &self,
         shard_id: u64,
@@ -577,6 +711,22 @@ impl FlushObligationLedger {
                 CapturedFlushUnknownReason::LedgerIdentityChanged,
             );
         }
+
+        if matches!(shard.writable.phase, WritablePhase::Updating(_)) {
+            return CapturedFlushEvidence::Unknown(
+                CapturedFlushUnknownReason::WritableGenerationUpdating,
+            );
+        }
+        let Some(writable_debt) = shard.writable.debt else {
+            return CapturedFlushEvidence::Unknown(
+                CapturedFlushUnknownReason::WritableGenerationUnquoted,
+            );
+        };
+        let writable = CapturedWritableFlushDebt {
+            generation: shard.writable.generation,
+            write_sequence: shard.writable.write_sequence,
+            debt: writable_debt,
+        };
 
         let (initial, consumed) = if shard.initial_flush_incomplete {
             let Some(task) = shard.initial_task.as_ref() else {
@@ -660,6 +810,7 @@ impl FlushObligationLedger {
             shard_ver,
             incarnation,
             revision: self.revision.load(Ordering::Relaxed),
+            writable,
             initial,
             normal,
         })
@@ -940,6 +1091,44 @@ fn merge_observed_debt(
         (Some(current), Some(observed)) if current != observed => (None, true),
         (Some(current), _) => (Some(current), false),
         (None, observed) => (observed, false),
+    }
+}
+
+/// Move-only publication guard for one serialized Full writable mutation.
+/// Dropping it after an early return leaves the generation explicitly Unknown
+/// until a later successful apply republishes a complete quote.
+pub(crate) struct WritableFlushUpdate {
+    ledger: Arc<FlushObligationLedger>,
+    key: WritableKey,
+    update_id: u64,
+    previous_write_sequence: u64,
+    finished: bool,
+}
+
+impl WritableFlushUpdate {
+    pub(crate) fn finish(
+        mut self,
+        write_sequence: u64,
+        debt: Option<NormalFlushDebt>,
+        rotated: bool,
+    ) {
+        self.ledger
+            .finish_writable_update(self.key, self.update_id, write_sequence, debt, rotated);
+        self.finished = true;
+    }
+}
+
+impl Drop for WritableFlushUpdate {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.ledger.finish_writable_update(
+                self.key,
+                self.update_id,
+                self.previous_write_sequence,
+                None,
+                false,
+            );
+        }
     }
 }
 
@@ -1556,14 +1745,14 @@ pub struct InitialFlushTaskDebt {
     pub debt: InitialFlushDebt,
 }
 
-/// One coherent, revisioned view of flush work whose immutable inputs have
-/// already been captured by this process. It deliberately excludes the
-/// writable memtable, accepted-but-not-applied input, future switches and all
-/// physical owner IO; consequently it cannot by itself authorize Witness
-/// owner selection.
+/// One coherent, revisioned view of the current writable generation and flush
+/// work whose immutable inputs have already been captured by this process. It
+/// deliberately excludes accepted-but-not-applied input, future writes after
+/// this revision and all physical owner IO; consequently it cannot by itself
+/// authorize Witness owner selection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CapturedFlushEvidence {
-    /// Initial coverage and every remaining immutable generation are proven
+    /// Writable, initial and every remaining immutable generation are proven
     /// under one ledger lock.
     Known(CapturedFlushView),
     /// The captured immutable/task scope cannot be proven coherently.
@@ -1585,6 +1774,10 @@ pub enum CapturedFlushUnknownReason {
     LedgerIdentityChanged,
     /// The ledger changed after the coherent view was released.
     LedgerChanged,
+    /// Full apply is mutating one or more writable CF/property components.
+    WritableGenerationUpdating,
+    /// Current writable rows/properties/txn summaries have no valid quote.
+    WritableGenerationUnquoted,
     /// Initial flush is required but no task owns its captured snapshot.
     InitialTaskNotCaptured,
     /// The captured initial task has no valid result upper bound.
@@ -1601,7 +1794,7 @@ pub enum CapturedFlushUnknownReason {
     LifecycleInconsistent,
 }
 
-/// Captured initial task plus normal generations not consumed by it.
+/// Captured writable, initial task and normal generations not consumed by it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CapturedFlushView {
     /// Installed shard identifier.
@@ -1610,12 +1803,27 @@ pub struct CapturedFlushView {
     pub shard_ver: u64,
     /// Process-local shard identity.
     pub incarnation: u64,
-    /// Revision shared by the initial and normal portions of this view.
+    /// Revision shared by writable, initial and normal portions of this view.
     pub revision: u64,
+    /// Current stable writable generation and its eventual flush bound.
+    pub writable: CapturedWritableFlushDebt,
     /// Captured initial task, absent only after initial flush has applied.
     pub initial: Option<InitialFlushTaskDebt>,
     /// Remaining normal generations, including claimed in-flight tasks.
     pub normal: Vec<CapturedNormalFlushDebt>,
+}
+
+/// Stable current writable generation published after one complete Full
+/// apply mutation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapturedWritableFlushDebt {
+    /// Process-local writable identity; changes exactly when switch publishes
+    /// a new writable memtable.
+    pub generation: u64,
+    /// Highest Full write sequence represented by this quote.
+    pub write_sequence: u64,
+    /// Conservative bound if this writable memtable is switched immediately.
+    pub debt: NormalFlushDebt,
 }
 
 /// One remaining immutable generation and its current captured-task state.
@@ -1825,6 +2033,22 @@ mod tests {
         }
     }
 
+    fn publish_writable(
+        ledger: &FlushObligationLedger,
+        shard_id: u64,
+        shard_ver: u64,
+        incarnation: u64,
+        write_sequence: u64,
+    ) {
+        assert!(ledger.publish_writable(
+            shard_id,
+            shard_ver,
+            incarnation,
+            write_sequence,
+            Some(debt(64)),
+        ));
+    }
+
     fn route_normal(
         obligation: &NormalFlushObligation,
         shard_id: u64,
@@ -1838,6 +2062,62 @@ mod tests {
         obligation.worker_started();
         obligation.result_ready(&change);
         obligation.routed();
+    }
+
+    #[test]
+    fn test_writable_capture_is_atomic_and_rotates_generation() {
+        let ledger = FlushObligationLedger::new();
+        ledger.replace_shard(7, 3, 11, false, []);
+        assert_eq!(
+            ledger.captured_evidence(7, 3, 11),
+            CapturedFlushEvidence::Unknown(CapturedFlushUnknownReason::WritableGenerationUnquoted)
+        );
+
+        publish_writable(&ledger, 7, 3, 11, 100);
+        let CapturedFlushEvidence::Known(initial) = ledger.captured_evidence(7, 3, 11) else {
+            panic!("published writable quote must be captured");
+        };
+        let initial_generation = initial.writable.generation;
+        assert_eq!(initial.writable.write_sequence, 100);
+        assert_eq!(initial.writable.debt, debt(64));
+
+        let update = ledger.begin_writable_update(7, 3, 11).unwrap();
+        assert_eq!(
+            ledger.captured_evidence(7, 3, 11),
+            CapturedFlushEvidence::Unknown(CapturedFlushUnknownReason::WritableGenerationUpdating)
+        );
+        update.finish(101, Some(debt(80)), false);
+        let CapturedFlushEvidence::Known(updated) = ledger.captured_evidence(7, 3, 11) else {
+            panic!("completed writable mutation must republish one quote");
+        };
+        assert_eq!(updated.writable.generation, initial_generation);
+        assert_eq!(updated.writable.write_sequence, 101);
+        assert_eq!(updated.writable.debt, debt(80));
+
+        let abandoned = ledger.begin_writable_update(7, 3, 11).unwrap();
+        drop(abandoned);
+        assert_eq!(
+            ledger.captured_evidence(7, 3, 11),
+            CapturedFlushEvidence::Unknown(CapturedFlushUnknownReason::WritableGenerationUnquoted)
+        );
+        publish_writable(&ledger, 7, 3, 11, 101);
+
+        let switch = ledger.begin_writable_update(7, 3, 11).unwrap();
+        switch.finish(102, Some(debt(40)), true);
+        let CapturedFlushEvidence::Known(rotated) = ledger.captured_evidence(7, 3, 11) else {
+            panic!("writable switch must publish the replacement generation");
+        };
+        assert_ne!(rotated.writable.generation, initial_generation);
+        assert_eq!(rotated.writable.write_sequence, 102);
+        assert_eq!(rotated.writable.debt, debt(40));
+
+        let stale = ledger.begin_writable_update(7, 3, 11).unwrap();
+        ledger.replace_shard(7, 4, 12, false, []);
+        stale.finish(999, Some(debt(999)), true);
+        assert_eq!(
+            ledger.captured_evidence(7, 4, 12),
+            CapturedFlushEvidence::Unknown(CapturedFlushUnknownReason::WritableGenerationUnquoted)
+        );
     }
 
     #[test]
@@ -1880,6 +2160,7 @@ mod tests {
                 (SnapVersion::from(120), Some(debt(120))),
             ],
         );
+        publish_writable(&ledger, 7, 3, 11, 100);
         let initial = ledger
             .claim_initial(7, 3, 11, 100, 10, vec![106, 109], vec![103, 106, 109])
             .unwrap();
@@ -1923,6 +2204,7 @@ mod tests {
     fn test_captured_view_rejects_incomplete_initial_coverage() {
         let ledger = FlushObligationLedger::new();
         ledger.replace_shard(7, 3, 11, true, [(SnapVersion::from(106), Some(debt(106)))]);
+        publish_writable(&ledger, 7, 3, 11, 100);
         let initial = ledger
             .claim_initial(7, 3, 11, 100, 10, vec![106], vec![106, 109])
             .unwrap();
@@ -2183,6 +2465,7 @@ mod tests {
     fn test_normal_flush_tracks_worker_result_and_exact_proposal_identity() {
         let ledger = FlushObligationLedger::new();
         ledger.replace_shard(7, 3, 11, false, [(SnapVersion::from(10), Some(debt(512)))]);
+        publish_writable(&ledger, 7, 3, 11, 9);
         let obligation = ledger.claim(7, 3, 11, SnapVersion::from(10)).unwrap();
         assert_eq!(
             ledger.snapshot().entries[0].phase,

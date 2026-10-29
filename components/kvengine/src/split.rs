@@ -296,11 +296,15 @@ impl Engine {
         sequence: u64,
         force_switch_mem_table: bool,
     ) {
+        let writable_update = self.begin_writable_flush_update(shard);
         shard.write_sequence.store(sequence, Release);
         let version = shard.load_mem_table_snap_version();
         // Switch the old shard mem-table, so the first mem-table is always empty.
         // ignore the read-only mem-table to be flushed. let the new shard handle it.
-        self.switch_mem_table(shard, version, force_switch_mem_table, sequence);
+        let rotated = self.switch_mem_table(shard, version, force_switch_mem_table, sequence);
+        if let Some(update) = writable_update {
+            update.finish(sequence, self.writable_flush_debt(shard), rotated);
+        }
         self.send_flush_msg(FlushMsg::Clear(shard.id));
         self.send_compact_msg(CompactMsg::Clear(IdVer::new(shard.id, shard.ver)));
     }

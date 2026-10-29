@@ -46,7 +46,7 @@ use crate::{
     context::{IaCtx, PrepareType},
     disk_sync_progress::LocalDiskSyncProgressRegistration,
     flush_debt::NormalFlushDebt,
-    flush_obligation::{FlushObligationLedger, NormalFlushTransition},
+    flush_obligation::{FlushObligationLedger, NormalFlushTransition, WritableFlushUpdate},
     ia::manager::IaManager,
     limiter::{DfsCacheMemoryRejection, DfsLoadLimiter, StoreLimiter},
     meta::{LegacyIngestLevelSnapshot, ShardMeta},
@@ -607,6 +607,43 @@ impl EngineCore {
         }
     }
 
+    pub(crate) fn writable_flush_debt(&self, shard: &Shard) -> Option<NormalFlushDebt> {
+        let memtable = shard.get_data().get_writable_mem_table();
+        let properties = shard.properties.to_pb(shard.id);
+        match NormalFlushDebt::capture_writable(&memtable, properties) {
+            Ok(debt) => Some(debt),
+            Err(err) => {
+                warn!(
+                    "{} writable flush debt is unknown",
+                    shard.tag();
+                    "err" => ?err,
+                );
+                None
+            }
+        }
+    }
+
+    pub(crate) fn begin_writable_flush_update(&self, shard: &Shard) -> Option<WritableFlushUpdate> {
+        self.flush_obligations
+            .begin_writable_update(shard.id, shard.ver, shard.flush_incarnation())
+    }
+
+    pub(crate) fn refresh_writable_flush_obligation(&self, shard: &Shard) {
+        let debt = self.writable_flush_debt(shard);
+        if !self.flush_obligations.publish_writable(
+            shard.id,
+            shard.ver,
+            shard.flush_incarnation(),
+            shard.get_write_sequence(),
+            debt,
+        ) {
+            debug!(
+                "{} skipped writable flush quote during concurrent update",
+                shard.tag()
+            );
+        }
+    }
+
     pub(crate) fn reconcile_normal_flush_obligations(
         &self,
         shard: &Shard,
@@ -642,6 +679,7 @@ impl EngineCore {
                 generations,
             );
         }
+        self.refresh_writable_flush_obligation(shard);
     }
 
     fn rebuild_normal_flush_obligations(&self) {
@@ -772,10 +810,10 @@ impl EngineCore {
         evidence
     }
 
-    /// Capture initial and normal immutable flush work under one ledger
-    /// revision. This intentionally does not cover the writable generation,
-    /// future/accepted input or physical owner IO and cannot directly mint an
-    /// owner permit.
+    /// Capture the current writable generation plus initial and normal
+    /// immutable flush work under one ledger revision. This intentionally does
+    /// not cover future/accepted input or physical owner IO and cannot directly
+    /// mint an owner permit.
     pub fn captured_flush_evidence(&self, shard_id: u64, shard_ver: u64) -> CapturedFlushEvidence {
         let Some(shard) = self.get_shard(shard_id) else {
             return CapturedFlushEvidence::Unknown(CapturedFlushUnknownReason::ShardMissing);
@@ -2400,6 +2438,54 @@ mod tests {
             engine.captured_flush_evidence(shard.id, shard.ver),
             CapturedFlushEvidence::Unknown(CapturedFlushUnknownReason::LedgerIdentityChanged)
         );
+    }
+
+    #[test]
+    fn test_captured_writable_quote_follows_write_and_switch() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        let shard = engine.get_shard(1).unwrap();
+        let CapturedFlushEvidence::Known(before) =
+            engine.captured_flush_evidence(shard.id, shard.ver)
+        else {
+            panic!("the initial writable generation must have a quote");
+        };
+
+        let write_sequence = shard.get_write_sequence() + 1;
+        let mut write = WriteBatch::new(shard.id);
+        write.set_sequence(write_sequence);
+        write.put(
+            WRITE_CF,
+            b"writable-evidence",
+            b"value",
+            0,
+            &[],
+            write_sequence,
+        );
+        assert!(engine.write(&mut write, &[]).is_some());
+        let CapturedFlushEvidence::Known(after_write) =
+            engine.captured_flush_evidence(shard.id, shard.ver)
+        else {
+            panic!("a completed write must republish the writable quote");
+        };
+        assert_eq!(after_write.writable.generation, before.writable.generation);
+        assert_eq!(after_write.writable.write_sequence, write_sequence);
+        assert!(after_write.writable.debt.change_set_bytes > before.writable.debt.change_set_bytes);
+
+        let switch_sequence = write_sequence + 1;
+        let mut switch = WriteBatch::new(shard.id);
+        switch.set_sequence(switch_sequence);
+        switch.set_switch_mem_table();
+        assert!(engine.write(&mut switch, &[]).is_none());
+        let CapturedFlushEvidence::Known(after_switch) =
+            engine.captured_flush_evidence(shard.id, shard.ver)
+        else {
+            panic!("a completed switch must quote its replacement writable generation");
+        };
+        assert_ne!(
+            after_switch.writable.generation,
+            after_write.writable.generation
+        );
+        assert_eq!(after_switch.writable.write_sequence, switch_sequence);
     }
 
     #[test]
