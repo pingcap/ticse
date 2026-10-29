@@ -611,7 +611,7 @@ impl EngineCore {
         let data = shard.get_data();
         let memtable = data.get_writable_mem_table();
         let properties = shard.properties.to_pb(shard.id);
-        match NormalFlushDebt::capture_writable(&memtable, properties) {
+        match NormalFlushDebt::capture_writable(memtable, properties) {
             Ok(debt) => Some(debt),
             Err(err) => {
                 warn!(
