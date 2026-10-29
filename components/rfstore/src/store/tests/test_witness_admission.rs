@@ -1130,6 +1130,13 @@ fn unordered_metadata(reverse: bool) -> kvenginepb::ChangeSet {
 fn test_witness_ready_canonical_metadata_preserves_identity_and_log_bytes() {
     let first = unordered_metadata(false);
     let second = unordered_metadata(true);
+    let mut diffs = kvenginepb::ChangeSets::default();
+    for sequence in [2, 1] {
+        let mut change = kvengine::new_change_set(1, 1);
+        change.set_sequence(sequence);
+        diffs.mut_change_sets().push(change);
+    }
+    let diff_bytes = diffs.write_to_bytes().unwrap();
     let make_batch = |metadata: &kvenginepb::ChangeSet| {
         let mut batch = WriteBatch::new();
         // Distinct peers sharing a Region must not collapse during iteration.
@@ -1141,13 +1148,7 @@ fn test_witness_ready_canonical_metadata_preserves_identity_and_log_bytes() {
                 rfengine::KV_ENGINE_META_KEY,
                 &metadata.write_to_bytes().unwrap(),
             );
-            batch.set_state(
-                peer,
-                10,
-                30,
-                rfengine::KV_ENGINE_META_DIFF_KEY,
-                b"keep diff order",
-            );
+            batch.set_state(peer, 10, 30, rfengine::KV_ENGINE_META_DIFF_KEY, &diff_bytes);
         }
         let mut entry = Entry::default();
         entry.set_index(7);
@@ -1177,7 +1178,7 @@ fn test_witness_ready_canonical_metadata_preserves_identity_and_log_bytes() {
     );
     assert_eq!(
         expected.get_state(1, rfengine::KV_ENGINE_META_DIFF_KEY),
-        Some(b"keep diff order".as_slice())
+        Some(diff_bytes.as_slice())
     );
     expected.read_peer_logs(1, |logs| {
         assert_eq!(logs[0].data.as_ref(), b"keep Raft payload")
@@ -1355,5 +1356,78 @@ fn test_witness_ready_canonicalizes_trim_over_bound_full_metadata_rewrite() {
             .get_state(1, rfengine::KV_ENGINE_META_DIFF_KEY),
         Some(&[][..])
     );
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_projection_checks_stored_metadata_and_overlay_tombstones() {
+    for key in [
+        rfengine::KV_ENGINE_META_KEY,
+        rfengine::KV_ENGINE_META_DIFF_KEY,
+        rfengine::KV_ENGINE_META_SNAP_DIFF_KEY,
+    ] {
+        let (engines, mut fsm, _directory) = fixture();
+        let mut change = kvengine::new_change_set(1, 1);
+        change.mut_unknown_fields().add_varint(1000, 7);
+        change.mut_unknown_fields().add_varint(1001, 9);
+        let value = if key == rfengine::KV_ENGINE_META_DIFF_KEY {
+            let mut changes = kvenginepb::ChangeSets::default();
+            changes.mut_change_sets().push(change);
+            changes.write_to_bytes().unwrap()
+        } else {
+            change.write_to_bytes().unwrap()
+        };
+        let mut batch = WriteBatch::new();
+        batch.set_state(1, 1, 0, key, &value);
+        engines.raft.write(batch).unwrap();
+        assert!(project(&mut fsm, &engines, &[]).is_err());
+        let admission = WitnessMetadataAdmission::default();
+        let frontier = admission.capture(|batch| batch.set_state(1, 1, 0, key, &[]));
+        validate_stored_metadata(&engines.raft, &frontier, 1).unwrap();
+        // Output diffs are checked without sorting or erasing unknown data.
+        let mut output = WriteBatch::new();
+        output.set_state(1, 1, 0, key, &value);
+        assert!(canonicalize_witness_ready_metadata(&mut output, &mut []).is_err());
+        assert_eq!(output.get_state(1, key), Some(value.as_slice()));
+        mark_shutdown();
+    }
+}
+
+#[test]
+fn test_witness_projection_checks_lite_region_and_opaque_merge_source() {
+    let (engines, mut fsm, _directory) = fixture();
+    let mut region = fsm.peer.region().clone();
+    region.mut_peers()[0]
+        .mut_unknown_fields()
+        .add_varint(1000, 1);
+    assert!(require_known_region(&region).is_err());
+    let mut request = RaftCmdRequest::default();
+    request.mut_header().set_region_id(1);
+    request
+        .mut_header()
+        .set_region_epoch(fsm.peer.region().get_region_epoch().clone());
+    request
+        .mut_admin_request()
+        .set_cmd_type(AdminCmdType::CommitMerge);
+    request
+        .mut_admin_request()
+        .mut_commit_merge()
+        .set_source(super::super::initial_region(1, 10, 10));
+    let mut source = super::super::initial_change_set(10, 1).change_set;
+    source
+        .mut_snapshot()
+        .mut_unknown_fields()
+        .add_varint(1000, 1);
+    request
+        .mut_admin_request()
+        .mut_commit_merge()
+        .set_source_meta(source.write_to_bytes().unwrap());
+    let mut entry = Entry::default();
+    entry.set_index(6);
+    entry.set_term(6);
+    entry.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
+    entry.set_data(request.write_to_bytes().unwrap().into());
+    assert!(project(&mut fsm, &engines, &[entry]).is_err());
+    assert_eq!(fsm.peer.preprocessed_index, 0);
     mark_shutdown();
 }

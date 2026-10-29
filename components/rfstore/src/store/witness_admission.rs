@@ -140,6 +140,7 @@ pub fn project_witness_metadata(
     frontier: &WitnessMetadataFrontier<'_>,
     entries: &[Entry],
 ) -> Result<WitnessMetadataProjection> {
+    validate_stored_metadata(raft, frontier, view.peer.get_id())?;
     let mut shadow = ShadowMetadata::new(view)?;
     let mut expected = shadow
         .preprocessed_index
@@ -221,10 +222,13 @@ pub fn project_witness_snapshot(
     frontier: &WitnessMetadataFrontier<'_>,
     snapshot: &eraftpb::Snapshot,
 ) -> Result<WitnessMetadataProjection> {
+    validate_stored_metadata(raft, frontier, view.peer.get_id())?;
     let shadow = ShadowMetadata::new(view)?;
-    require_known_metadata(snapshot)?;
+    require_known_fields(snapshot)?;
+    require_known_fields(snapshot.get_metadata())?;
+    require_known_fields(snapshot.get_metadata().get_conf_state())?;
     let (region, change_set) = decode_snap_data(snapshot.get_data())?;
-    require_known_metadata(&region)?;
+    require_known_region(&region)?;
     require_known_metadata(&change_set)?;
     let peer_id = shadow.peer.get_id();
     let target = region
@@ -377,6 +381,10 @@ pub(crate) fn project_witness_ready(
     if !frontier.pending.is_empty() {
         return Err(box_err!("witness Ready requires an isolated pending batch"));
     }
+    validate_stored_metadata(raft, frontier, peer.peer_id())?;
+    if let Some(state) = ready.hs() {
+        require_known_fields(state)?;
+    }
     let storage = peer.get_store();
     let keyspace_id = storage.keyspace_id;
     let mut budget_index = storage.witness_budget_index();
@@ -513,6 +521,14 @@ pub fn canonicalize_witness_ready_metadata(
     batch.iterate_peers(|peer, region, keyspace| identities.push((peer, region, keyspace)));
     let mut decoded = Vec::new();
     for (peer, region, keyspace) in identities {
+        for key in [
+            rfengine::KV_ENGINE_META_DIFF_KEY,
+            rfengine::KV_ENGINE_META_SNAP_DIFF_KEY,
+        ] {
+            if let Some(value) = batch.get_state(peer, key) {
+                validate_metadata_bytes(key, value)?;
+            }
+        }
         let Some(value) = batch.get_state(peer, rfengine::KV_ENGINE_META_KEY) else {
             continue;
         };
@@ -545,6 +561,122 @@ pub fn canonicalize_witness_ready_metadata(
     Ok(())
 }
 
+fn validate_metadata_bytes(key: &[u8], value: &[u8]) -> Result<()> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    if key == rfengine::KV_ENGINE_META_DIFF_KEY {
+        require_known_metadata(&protobuf::parse_from_bytes::<kvenginepb::ChangeSets>(
+            value,
+        )?)
+    } else {
+        require_known_metadata(&protobuf::parse_from_bytes::<kvenginepb::ChangeSet>(value)?)
+    }
+}
+
+fn validate_stored_metadata(
+    raft: &RfEngine,
+    frontier: &WitnessMetadataFrontier<'_>,
+    peer_id: u64,
+) -> Result<()> {
+    for key in [
+        rfengine::KV_ENGINE_META_KEY,
+        rfengine::KV_ENGINE_META_DIFF_KEY,
+        rfengine::KV_ENGINE_META_SNAP_DIFF_KEY,
+    ] {
+        // A pending tombstone supersedes the engine value; never fall back to
+        // an older unknown schema after observing an explicit deletion.
+        if let Some(value) = frontier
+            .pending
+            .get_state_bytes(peer_id, key)
+            .or_else(|| raft.get_state(peer_id, key))
+        {
+            validate_metadata_bytes(key, &value)?;
+        }
+    }
+    Ok(())
+}
+
+// kvproto uses LITE_RUNTIME and has no descriptor. Check its supported typed
+// metadata tree explicitly; never call reflection or catch a descriptor panic.
+fn require_known_fields(message: &dyn Message) -> Result<()> {
+    if message.get_unknown_fields().iter().next().is_some() {
+        return Err(box_err!(
+            "unsupported witness metadata schema: unknown fields"
+        ));
+    }
+    Ok(())
+}
+
+fn require_known_region(region: &metapb::Region) -> Result<()> {
+    require_known_fields(region)?;
+    require_known_fields(region.get_region_epoch())?;
+    require_known_fields(region.get_encryption_meta())?;
+    for peer in region.get_peers() {
+        require_known_fields(peer)?;
+    }
+    Ok(())
+}
+
+fn require_known_request(request: &RaftCmdRequest) -> Result<()> {
+    require_known_fields(request)?;
+    require_known_fields(request.get_header())?;
+    require_known_fields(request.get_header().get_peer())?;
+    require_known_fields(request.get_header().get_region_epoch())?;
+    require_known_fields(request.get_custom_request())?;
+    if !request.get_requests().is_empty() || request.has_status_request() {
+        return Err(box_err!("unsupported witness metadata request body"));
+    }
+    let admin = request.get_admin_request();
+    require_known_fields(admin)?;
+    require_known_fields(admin.get_change_peer())?;
+    require_known_fields(admin.get_change_peer().get_peer())?;
+    require_known_fields(admin.get_change_peer_v2())?;
+    for change in admin.get_change_peer_v2().get_changes() {
+        require_known_fields(change)?;
+        require_known_fields(change.get_peer())?;
+    }
+    require_known_fields(admin.get_split())?;
+    require_known_fields(admin.get_splits())?;
+    for split in admin.get_splits().get_requests() {
+        require_known_fields(split)?;
+    }
+    require_known_fields(admin.get_prepare_merge())?;
+    require_known_region(admin.get_prepare_merge().get_target())?;
+    let merge = admin.get_commit_merge();
+    require_known_fields(merge)?;
+    require_known_region(merge.get_source())?;
+    // This preprocessing implementation consumes source + source_meta, not
+    // the alternate v2 source_state representation.
+    if merge.has_source_state() {
+        return Err(box_err!("unsupported witness merge source_state"));
+    }
+    for entry in merge.get_entries() {
+        require_known_fields(entry)?;
+    }
+    require_known_fields(admin.get_rollback_merge())?;
+    require_known_fields(admin.get_compact_log())?;
+    require_known_fields(admin.get_compute_hash())?;
+    require_known_fields(admin.get_verify_hash())?;
+    require_known_fields(admin.get_prepare_flashback())?;
+    require_known_fields(admin.get_finish_flashback())?;
+    require_known_fields(admin.get_update_gc_peers())?;
+    require_known_fields(admin.get_switch_witnesses())?;
+    for switch in admin.get_switch_witnesses().get_switch_witnesses() {
+        require_known_fields(switch)?;
+    }
+    let transfer = admin.get_transfer_leader();
+    require_known_fields(transfer)?;
+    require_known_fields(transfer.get_peer())?;
+    for peer in transfer.get_peers() {
+        require_known_fields(peer)?;
+    }
+    Ok(())
+}
+
+// Engine metadata has full generated descriptors. Reflection walks nested
+// messages (including future known fields) without enumerating the entire
+// ChangeSet/FTS schema; opaque byte properties are deliberately not decoded.
 fn require_known_metadata(message: &dyn Message) -> Result<()> {
     use protobuf::reflect::{ProtobufValueRef, ReflectFieldRef};
 
@@ -669,10 +801,14 @@ impl ShadowMetadata {
         if !view.peer.get_is_witness() {
             return Err(box_err!("metadata projection requires a LogOnly peer"));
         }
-        require_known_metadata(view.region)?;
-        require_known_metadata(view.peer)?;
+        require_known_region(view.region)?;
+        require_known_fields(view.peer)?;
         if let Some(region) = view.preprocessed_region.as_ref() {
-            require_known_metadata(region)?;
+            require_known_region(region)?;
+        }
+        if let Some(merge) = view.pending_merge_state.as_ref() {
+            require_known_fields(merge)?;
+            require_known_region(merge.get_target())?;
         }
         Ok(Self {
             region: view.region.clone(),
@@ -712,6 +848,7 @@ impl ShadowMetadata {
     }
 
     fn validate_entry(&self, entry: &Entry) -> Result<()> {
+        require_known_fields(entry)?;
         let request = match entry.get_entry_type() {
             EntryType::EntryNormal => {
                 let context = ProposalContext::from_bytes(entry.get_context());
@@ -726,16 +863,19 @@ impl ShadowMetadata {
             }
             EntryType::EntryConfChange => {
                 let change = protobuf::parse_from_bytes::<eraftpb::ConfChange>(entry.get_data())?;
-                require_known_metadata(&change)?;
+                require_known_fields(&change)?;
                 protobuf::parse_from_bytes::<RaftCmdRequest>(change.get_context())?
             }
             EntryType::EntryConfChangeV2 => {
                 let change = protobuf::parse_from_bytes::<eraftpb::ConfChangeV2>(entry.get_data())?;
-                require_known_metadata(&change)?;
+                require_known_fields(&change)?;
+                for single in change.get_changes() {
+                    require_known_fields(single)?;
+                }
                 protobuf::parse_from_bytes::<RaftCmdRequest>(change.get_context())?
             }
         };
-        require_known_metadata(&request)?;
+        require_known_request(&request)?;
         if request.has_custom_request() {
             let data = request.get_custom_request().get_data();
             if data.len() < 2 {
