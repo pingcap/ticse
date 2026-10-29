@@ -4308,8 +4308,16 @@ mod tests {
             peer_fsm.peer.raft_group.raft.raft_log.committed = last_index;
             last_index
         };
-        let (mut heartbeat, _) = test_pre_step_heartbeat_with_plan(&peer);
+        let mut heartbeat = test_pre_step_append(fence);
+        heartbeat
+            .mut_message()
+            .set_msg_type(raft::eraftpb::MessageType::MsgHeartbeat);
+        heartbeat.mut_message().clear_entries();
+        heartbeat.mut_message().set_from(2);
         heartbeat.mut_message().set_commit(committed + 1);
+        let mut pressure = kvproto::raft_serverpb::WitnessLogPressure::default();
+        pressure.set_drain_plan(kvproto::raft_serverpb::WitnessDrainPlan::default());
+        heartbeat.set_witness_log_pressure(pressure);
         assert!(raft_message_requests_witness_owner(&heartbeat));
         let inbox = PeerInbox {
             peer,
