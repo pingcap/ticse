@@ -1894,6 +1894,50 @@ impl Peer {
         }
     }
 
+    /// Bind the exact parked drain plan to the Store owner before Raft sees the
+    /// leader packet. Messages without a plan remain ordinary heartbeats. Once
+    /// bound, a retry cannot replace the plan or owner identity for this drain
+    /// episode.
+    pub(crate) fn bind_witness_drain_owner(
+        &mut self,
+        ctx: &RaftContext,
+        message: &RaftMessage,
+    ) -> bool {
+        if !message.has_witness_log_pressure()
+            || message.get_witness_log_pressure().get_response()
+            || !message.get_witness_log_pressure().has_drain_plan()
+        {
+            return true;
+        }
+        let Some((owner, record)) = ctx
+            .global
+            .witness_drain_owner
+            .as_ref()
+            .and_then(|owner| owner.record().map(|record| (owner, record)))
+            .filter(|(_, record)| {
+                record.region_id() == self.region_id && record.peer_id() == self.peer_id()
+            })
+        else {
+            return true;
+        };
+        if owner.phase(record.id()) != Some(DrainPhase::Active) {
+            return false;
+        }
+        let Ok(plan) = super::witness_drain_plan::validate_witness_drain_plan(
+            message.get_witness_log_pressure().get_drain_plan(),
+        ) else {
+            return false;
+        };
+        self.witness_pressure.as_mut().is_some_and(|pressure| {
+            pressure.record_drain_owner(
+                message.get_message().get_term(),
+                message.get_region_epoch(),
+                plan.id,
+                record.id(),
+            )
+        })
+    }
+
     /// Recover a W's old committed backlog from an existing DFS checkpoint.
     /// This is leader-initiated: W need not already hold a current-term entry.
     /// The snapshot never advances beyond Full's durable, applied/committed C.

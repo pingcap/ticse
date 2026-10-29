@@ -248,7 +248,6 @@ impl WitnessPressure {
     /// Bind a successfully selected Store owner to the exact currently
     /// received plan. Merely receiving or echoing a plan never creates this
     /// evidence.
-    #[allow(dead_code)] // Called by the production W pre-step selector.
     pub fn record_drain_owner(
         &mut self,
         term: u64,
@@ -269,6 +268,12 @@ impl WitnessPressure {
             return false;
         };
         if plan.id != plan_id {
+            return false;
+        }
+        if self
+            .accepted_drain_owner
+            .is_some_and(|accepted| accepted != (plan_id, owner_id))
+        {
             return false;
         }
         self.accepted_drain_owner = Some((plan_id, owner_id));
@@ -784,6 +789,7 @@ mod tests {
         assert_eq!(leader.accepted_drain_owner(4, plan_id), None);
 
         assert!(witness.record_drain_owner(9, &epoch, plan_id, owner_id));
+        assert!(!witness.record_drain_owner(9, &epoch, plan_id, Uuid::new_v4()));
         let retry = leader.request(9, &epoch);
         witness.receive_request(9, &epoch, &retry);
         let accepted = witness.response(9, &epoch, 17, 17, 17, &cfg).unwrap();

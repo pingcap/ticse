@@ -238,8 +238,8 @@ pub enum WitnessSuffixFetch {
 }
 
 impl WitnessSuffixFetch {
-    /// Revalidate only the raw log identity. A future owner selector must
-    /// separately capture the complete pending Store metadata overlay under
+    /// Revalidate only the raw log identity. The owner selector separately
+    /// captures the complete pending Store metadata overlay under
     /// `WitnessMetadataAdmission`, project the suffix, and reserve all IO.
     /// This method alone never authorizes stepping an arriving message.
     pub(crate) fn into_entries_if_identity_current(

@@ -141,15 +141,13 @@ impl WitnessMetadataProjection {
 
 /// One fully priced, still-unselected Store owner candidate. Construction is
 /// side-effect-free; only `StoreDrainOwner::try_select` may reserve its IO and
-/// choose the owner. Keep this private to the future production pre-step path.
-#[allow(dead_code)]
+/// choose the owner. Keep this private to the production pre-step path.
 #[derive(Debug)]
 pub(crate) struct WitnessPreStepOwnerPlan {
     plan_id: uuid::Uuid,
     candidate: DrainOwnerRecord,
 }
 
-#[allow(dead_code)]
 impl WitnessPreStepOwnerPlan {
     pub(crate) fn plan_id(&self) -> uuid::Uuid {
         self.plan_id
@@ -171,7 +169,6 @@ impl WitnessPreStepOwnerPlan {
 /// accepted only when its sealed source is already present locally, and entries
 /// after that source must be control. This keeps unknown future catch-up and
 /// business logs outside owner admission.
-#[allow(dead_code)]
 pub(crate) fn project_witness_pre_step_message(
     peer: &mut super::Peer,
     raft: &RfEngine,

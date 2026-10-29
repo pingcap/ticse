@@ -32,7 +32,7 @@ use raftstore::store::{
     local_metrics::{RaftMetrics, TimeTracker},
 };
 use smallvec::{SmallVec, smallvec};
-use tikv_util::time::Instant;
+use tikv_util::{mpsc::Sender, time::Instant};
 use trace_event::types::TraceContext;
 use tracker::{TrackerToken, get_tls_tracker_token};
 use uuid::Uuid;
@@ -40,7 +40,8 @@ use uuid::Uuid;
 use super::{Peer, RaftApplyState};
 use crate::store::{
     ApplyMetrics, ExecResult, Proposal, RegionIdVer, RegionSnapshot, TrimOverBoundParameter,
-    util::KeysInfoFormatter, witness_drain::DrainWriteToken,
+    util::KeysInfoFormatter,
+    witness_drain::{DrainOwnerRecord, DrainWriteToken},
 };
 
 #[derive(Debug)]
@@ -352,6 +353,31 @@ pub struct PersistReady {
     pub(crate) raft_messages: Vec<RaftMessage>,
 }
 
+/// The peer image used to reject an async witness admission result from an
+/// older incarnation. A Region ID alone can be reused after split, merge, or
+/// peer replacement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct WitnessPreStepFence {
+    pub(crate) region_id: u64,
+    pub(crate) peer_id: u64,
+    pub(crate) term: u64,
+    pub(crate) version: u64,
+    pub(crate) conf_ver: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WitnessPreStepResult {
+    Admitted(Uuid),
+    Denied,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WitnessPreStepCompletion {
+    pub(crate) generation: u64,
+    pub(crate) fence: WitnessPreStepFence,
+    pub(crate) result: WitnessPreStepResult,
+}
+
 /// IOTask contains I/O tasks which need to be persisted to raft db.
 pub(crate) struct IoTask {
     pub(crate) dfs_file_adoptions: Vec<kvenginepb::ChangeSet>,
@@ -374,9 +400,17 @@ pub(crate) enum IoWorkerTask {
     /// An ordered persistence fence. Completion is sent only after every IO
     /// task received before this marker has crossed the RFEngine persistence
     /// boundary. It never waits for tasks queued after the marker.
-    #[allow(dead_code)] // Constructed by the production W pre-step selector.
     Barrier {
         completion: SyncSender<()>,
+    },
+    /// Reserve one complete finite W owner plan off the Raft worker. This task
+    /// is ordered after the admission barrier and before the parked leader
+    /// message is released.
+    SelectWitnessOwner {
+        candidate: DrainOwnerRecord,
+        generation: u64,
+        fence: WitnessPreStepFence,
+        completion: Sender<WitnessPreStepCompletion>,
     },
     UpdateConfig {
         max_batch_size: Option<usize>,

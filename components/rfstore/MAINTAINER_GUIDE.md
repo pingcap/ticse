@@ -1657,8 +1657,9 @@ frontier's index/term, so an empty or nonempty suffix can validate an arriving
 Append's `prev_log_term` without synchronous IO on the Raft worker. Its storage
 preprocessing cursor is authoritative only when peer cursor <= storage cursor
 <= commit <= tip. The returned result
-must be rechecked against term, epoch, incarnation and tip; the future owner
-selector must separately capture the complete pending Store state overlay.
+must be rechecked against term, epoch, incarnation and tip. The owner selector
+first waits for an ordered IO barrier, then captures the Store metadata frontier
+while peer/Store dispatch remains parked.
 Unknown, partial or oversized reads authorize no owner. This raw log evidence
 neither proves metadata durability nor reserves IO.
 The versioned Full-to-W plan is constructed only after business admission is
@@ -1685,15 +1686,20 @@ state batches and a per-Ready WAL limit check. The typed complete-quote builder
 combines those bounds with the exact projected triggering Ready/local suffix,
 a conservative key-complete terminal tombstone bound, future flush work, and an
 initial GC round plus one checkpoint-driven GC round per future ChangeSet.
-Constructing that quote does not reserve capacity; the production selector must
-still build and revalidate both exact batches before reserving one all-copy
-RFEngine owner bundle. The pre-step projector reconciles a parked Append
+Constructing that quote does not reserve capacity. The production selector
+builds and revalidates both exact batches before reserving one all-copy RFEngine
+owner bundle. The pre-step projector reconciles a parked Append or Heartbeat
 against the bounded local suffix and its frontier term, requires the sealed
 Full source to be locally committed, rejects business entries after that
 source, projects committed metadata and returns a fully priced but unselected
-owner candidate. It neither steps Raft nor reserves IO; worker integration must
-still revalidate the suffix identity and atomically select the candidate before
-dispatch.
+owner candidate. It neither steps Raft nor reserves IO. The main worker parks
+the leader packet, publishes all earlier Store batches, and waits for an IO
+barrier before scheduling the suffix read. It revalidates the suffix and peer
+identity under the Store metadata frontier, then the IO worker atomically
+selects the candidate. Only a matching successful completion releases the
+packet; `on_raft_message` binds that exact plan UUID and owner UUID before Raft
+step. New peers cannot enter this path because a valid plan requires the W to
+have already persisted and acknowledged the sealed source.
 The fixed Store owner marker is an overlay on every owner-funded Region/state
 batch, not an independent Ready sequence: its exact RFEngine bytes repeat for
 each bounded batch, its Store peer image adds to a Region-only batch, and its
@@ -1706,7 +1712,10 @@ Pressure responses clear the request's plan payload and acknowledge admission
 only with both the matching plan UUID and the selected Store owner UUID. A
 partial, unsent, stale-session or same-ID/different-evidence acknowledgement is
 invalid; cloning a request into a response is never owner evidence.
-The Store pre-step frontier parks only a fenced, nonempty witness Append. A
+The Store pre-step frontier parks a fenced witness Append or Heartbeat carrying
+a drain plan. Heartbeat admission is required because Full publishes the plan
+only after W has acknowledged the sealed source, when normal Raft replication
+has no new entry to send. A
 denied, timed-out or stale selection reopens the frontier only after dropping
 that retransmittable trigger and every later Raft network message already in
 the same peer inbox; local ticks, apply results and callbacks remain queued.
@@ -1741,8 +1750,8 @@ terminal write to publish early.
 An unfunded projection is not an IO ticket. `handle_raft_ready` uses this path
 only for an already active Store owner: it first drains the earlier Store batch,
 holds the Store-wide frontier through projection and the online pass, and then
-publishes the isolated prepaid task. Production pre-step owner selection remains
-disabled, so ordinary operation cannot create such an owner yet.
+publishes the isolated prepaid task. Ordinary LogOnly operation can create an
+owner only through the parked pre-step selector above.
 Future apply-cursor, checkpoint GC and snapshot-root writes are included in the
 typed complete quote, but remain unusable until the pre-step selector reserves
 that quote and binds its owner identity to the parked message.

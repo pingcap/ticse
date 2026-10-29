@@ -9,6 +9,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicU8, AtomicU64, Ordering},
+        mpsc::{Receiver as StdReceiver, TryRecvError as StdTryRecvError, sync_channel},
     },
     task::Poll,
     time::{Duration, Instant as StdInstant},
@@ -41,7 +42,7 @@ use tikv_util::{
 
 use super::{
     witness_drain::{
-        DrainOwnerState, DrainPhase, DrainSeal, DrainWriteToken, StoreDrainOwner,
+        DrainOwnerState, DrainPhase, DrainSeal, DrainSelection, DrainWriteToken, StoreDrainOwner,
         valid_owner_store_state,
     },
     *,
@@ -70,25 +71,6 @@ const STARTUP_PEER_STATE_INACTIVE: u8 = 1;
 const STARTUP_PEER_STATE_ACTIVE: u8 = 2;
 const STARTUP_PEER_STATE_CONNECTED: u8 = 3;
 
-/// The peer image used to reject an async admission result from an older
-/// incarnation. A Region ID alone can be reused after split, merge, or peer
-/// replacement.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct WitnessPreStepFence {
-    pub(crate) region_id: u64,
-    pub(crate) peer_id: u64,
-    pub(crate) term: u64,
-    pub(crate) version: u64,
-    pub(crate) conf_ver: u64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code)] // Constructed by the finite-plan selector when it is enabled.
-pub(crate) enum WitnessPreStepResult {
-    Admitted(uuid::Uuid),
-    Denied,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WitnessPreStepOutcome {
     Admitted {
@@ -105,13 +87,6 @@ enum WitnessPreStepOutcome {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct WitnessPreStepCompletion {
-    pub(crate) generation: u64,
-    pub(crate) fence: WitnessPreStepFence,
-    pub(crate) result: WitnessPreStepResult,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WitnessPreStepState {
     Open,
@@ -122,12 +97,28 @@ enum WitnessPreStepState {
     },
 }
 
+enum WitnessPreStepWork {
+    AwaitingIoBarrier {
+        generation: u64,
+        fence: WitnessPreStepFence,
+        request: witness_suffix::WitnessSuffixRequest,
+        completion_tx: Sender<WitnessPreStepCompletion>,
+        barrier_rx: StdReceiver<()>,
+    },
+    AwaitingSuffix {
+        generation: u64,
+        fence: WitnessPreStepFence,
+        request: witness_suffix::WitnessSuffixRequest,
+        completion_tx: Sender<WitnessPreStepCompletion>,
+        suffix_rx: StdReceiver<witness_suffix::WitnessSuffixFetch>,
+    },
+}
+
 /// A single Store main-worker frontier. Selection completion uses its own
 /// channel so parked Store and peer messages cannot block the completion that
-/// releases them. There is deliberately no production selection caller yet:
-/// the full finite IO plan and all mutating paths must be covered first. The
-/// selector must drain or quote the pending Store Raft write batch before
-/// `begin`; the worker continues publishing earlier writes while paused.
+/// releases them. The production LogOnly selector drains the pending Store
+/// Raft write batch, waits for an ordered IO barrier, reads the bounded suffix
+/// asynchronously, and reserves the complete finite owner before dispatch.
 /// Denial, timeout, and a stale peer discard the triggering Raft input and
 /// reopen the frontier. The leader will retransmit it; admitting the parked
 /// input without a complete IO ticket would be unsafe.
@@ -248,11 +239,33 @@ fn raft_message_matches_witness_pre_step(
     message.get_region_id() == fence.region_id
         && message.get_to_peer().get_id() == fence.peer_id
         && message.get_to_peer().get_is_witness()
-        && message.get_message().get_term() == fence.term
-        && message.get_message().get_msg_type() == raft::eraftpb::MessageType::MsgAppend
-        && !message.get_message().get_entries().is_empty()
+        && message.get_message().get_term() >= fence.term
+        && match message.get_message().get_msg_type() {
+            raft::eraftpb::MessageType::MsgAppend => {
+                !message.get_message().get_entries().is_empty()
+            }
+            raft::eraftpb::MessageType::MsgHeartbeat => {
+                message.get_message().get_entries().is_empty()
+            }
+            _ => false,
+        }
         && message.get_region_epoch().get_version() == fence.version
         && message.get_region_epoch().get_conf_ver() == fence.conf_ver
+}
+
+fn raft_message_requests_witness_owner(message: &kvproto::raft_serverpb::RaftMessage) -> bool {
+    if !message.get_to_peer().get_is_witness()
+        || !message.has_witness_log_pressure()
+        || message.get_witness_log_pressure().get_response()
+        || !message.get_witness_log_pressure().has_drain_plan()
+    {
+        return false;
+    }
+    match message.get_message().get_msg_type() {
+        raft::eraftpb::MessageType::MsgAppend => !message.get_message().get_entries().is_empty(),
+        raft::eraftpb::MessageType::MsgHeartbeat => message.get_message().get_entries().is_empty(),
+        _ => false,
+    }
 }
 
 #[derive(Debug)]
@@ -448,6 +461,7 @@ pub(crate) struct RaftWorker {
     tick_millis: u64,
     store_fsm: StoreFsm,
     witness_pre_step: WitnessPreStepFrontier,
+    witness_pre_step_work: Option<WitnessPreStepWork>,
     deferred_store_msg: Option<StoreMsg>,
     deferred_peer_inboxes: VecDeque<PeerInbox>,
     deferred_peer_trigger: Option<usize>,
@@ -507,6 +521,7 @@ impl RaftWorker {
             tick_millis,
             store_fsm,
             witness_pre_step: WitnessPreStepFrontier::new(),
+            witness_pre_step_work: None,
             deferred_store_msg: None,
             deferred_peer_inboxes: VecDeque::new(),
             deferred_peer_trigger: None,
@@ -563,6 +578,7 @@ impl RaftWorker {
             let loop_start = Instant::now_coarse();
 
             self.maybe_update_cfg();
+            self.drive_witness_pre_step();
             // Open frontiers still drain late completions so a selection that
             // finished after timeout cannot strand an unpublished owner.
             self.poll_witness_pre_step_completion();
@@ -630,6 +646,195 @@ impl RaftWorker {
         self.ctx.cfg = new_cfg;
     }
 
+    fn complete_witness_pre_step(
+        generation: u64,
+        fence: WitnessPreStepFence,
+        completion: &Sender<WitnessPreStepCompletion>,
+        result: WitnessPreStepResult,
+    ) {
+        let _ = completion.try_send(WitnessPreStepCompletion {
+            generation,
+            fence,
+            result,
+        });
+    }
+
+    /// Advance the slow admission stages without draining Store or peer input.
+    /// The IO barrier makes every older Store batch visible in RFEngine; the
+    /// suffix worker then performs bounded reads; only the short projection
+    /// stage runs on the Raft worker under the Store metadata frontier.
+    fn drive_witness_pre_step(&mut self) {
+        let Some(work) = self.witness_pre_step_work.take() else {
+            return;
+        };
+        match work {
+            WitnessPreStepWork::AwaitingIoBarrier {
+                generation,
+                fence,
+                request,
+                completion_tx,
+                barrier_rx,
+            } => match barrier_rx.try_recv() {
+                Ok(()) => {
+                    let (suffix_tx, suffix_rx) = sync_channel(1);
+                    let task = ReadTask::WitnessSuffixEvidence {
+                        request: request.clone(),
+                        completion: suffix_tx,
+                    };
+                    if self.ctx.global.read_scheduler.schedule(task).is_err() {
+                        Self::complete_witness_pre_step(
+                            generation,
+                            fence,
+                            &completion_tx,
+                            WitnessPreStepResult::Denied,
+                        );
+                    } else {
+                        self.witness_pre_step_work = Some(WitnessPreStepWork::AwaitingSuffix {
+                            generation,
+                            fence,
+                            request,
+                            completion_tx,
+                            suffix_rx,
+                        });
+                    }
+                }
+                Err(StdTryRecvError::Empty) => {
+                    self.witness_pre_step_work = Some(WitnessPreStepWork::AwaitingIoBarrier {
+                        generation,
+                        fence,
+                        request,
+                        completion_tx,
+                        barrier_rx,
+                    });
+                }
+                Err(StdTryRecvError::Disconnected) => Self::complete_witness_pre_step(
+                    generation,
+                    fence,
+                    &completion_tx,
+                    WitnessPreStepResult::Denied,
+                ),
+            },
+            WitnessPreStepWork::AwaitingSuffix {
+                generation,
+                fence,
+                request,
+                completion_tx,
+                suffix_rx,
+            } => match suffix_rx.try_recv() {
+                Ok(fetch) => self.finish_witness_pre_step_projection(
+                    generation,
+                    fence,
+                    request,
+                    completion_tx,
+                    fetch,
+                ),
+                Err(StdTryRecvError::Empty) => {
+                    self.witness_pre_step_work = Some(WitnessPreStepWork::AwaitingSuffix {
+                        generation,
+                        fence,
+                        request,
+                        completion_tx,
+                        suffix_rx,
+                    });
+                }
+                Err(StdTryRecvError::Disconnected) => Self::complete_witness_pre_step(
+                    generation,
+                    fence,
+                    &completion_tx,
+                    WitnessPreStepResult::Denied,
+                ),
+            },
+        }
+    }
+
+    fn finish_witness_pre_step_projection(
+        &mut self,
+        generation: u64,
+        fence: WitnessPreStepFence,
+        request: witness_suffix::WitnessSuffixRequest,
+        completion_tx: Sender<WitnessPreStepCompletion>,
+        fetch: witness_suffix::WitnessSuffixFetch,
+    ) {
+        let message = self
+            .deferred_peer_trigger
+            .and_then(|trigger| self.deferred_peer_inboxes.front()?.msgs.get(trigger))
+            .and_then(|message| match message.as_ref() {
+                PeerMsg::RaftMessage(message) => Some(message.clone()),
+                _ => None,
+            });
+        let Some(message) = message.filter(|message| {
+            raft_message_matches_witness_pre_step(message, fence)
+                && raft_message_requests_witness_owner(message)
+        }) else {
+            Self::complete_witness_pre_step(
+                generation,
+                fence,
+                &completion_tx,
+                WitnessPreStepResult::Denied,
+            );
+            return;
+        };
+        let Some(peer) = self.ctx.try_get_peer(fence.region_id).cloned() else {
+            Self::complete_witness_pre_step(
+                generation,
+                fence,
+                &completion_tx,
+                WitnessPreStepResult::Denied,
+            );
+            return;
+        };
+        let raft = self.ctx.global.engines.raft.clone();
+        let cfg = self.ctx.cfg.clone();
+        let destroying = self.ctx.global.destroying.clone();
+        let admission = self.ctx.global.witness_metadata_admission.clone();
+        let plan = {
+            let mut peer_fsm = peer.peer_fsm.lock().unwrap();
+            let Some(suffix) = fetch.into_entries_if_identity_current(&request, &peer_fsm.peer)
+            else {
+                Self::complete_witness_pre_step(
+                    generation,
+                    fence,
+                    &completion_tx,
+                    WitnessPreStepResult::Denied,
+                );
+                return;
+            };
+            let frontier = admission.capture(|_| {});
+            witness_admission::project_witness_pre_step_message(
+                &mut peer_fsm.peer,
+                &raft,
+                &cfg,
+                &destroying,
+                &frontier,
+                suffix,
+                &message,
+            )
+        };
+        let Ok(plan) = plan else {
+            Self::complete_witness_pre_step(
+                generation,
+                fence,
+                &completion_tx,
+                WitnessPreStepResult::Denied,
+            );
+            return;
+        };
+        let task = IoWorkerTask::SelectWitnessOwner {
+            candidate: plan.into_candidate(),
+            generation,
+            fence,
+            completion: completion_tx.clone(),
+        };
+        if self.io_sender.send(Some(task)).is_err() {
+            Self::complete_witness_pre_step(
+                generation,
+                fence,
+                &completion_tx,
+                WitnessPreStepResult::Denied,
+            );
+        }
+    }
+
     fn poll_witness_pre_step_completion(&mut self) {
         for outcome in self.witness_pre_step.poll_completion() {
             match outcome {
@@ -670,11 +875,12 @@ impl RaftWorker {
             .global
             .witness_drain_owner
             .as_ref()
-            .and_then(|owner| owner.record())
-            .is_some_and(|record| {
+            .and_then(|owner| owner.record().map(|record| (owner, record)))
+            .is_some_and(|(owner, record)| {
                 record.id() == owner_id
                     && record.region_id() == fence.region_id
                     && record.peer_id() == fence.peer_id
+                    && owner.phase(owner_id) == Some(DrainPhase::Active)
             })
     }
 
@@ -767,7 +973,7 @@ impl RaftWorker {
     /// Keep the triggering Store message on this worker before starting an
     /// async selection. In particular, new-peer creation has not yet reached
     /// `check_msg` or `maybe_create_peer`.
-    #[allow(dead_code)] // The finite-plan selector is not enabled yet.
+    #[allow(dead_code)] // Reserved for a future valid first-message plan path.
     fn park_store_msg_for_witness_pre_step(
         &mut self,
         message: StoreMsg,
@@ -792,7 +998,7 @@ impl RaftWorker {
     /// Keep one already received peer batch before `handle_msgs` or Ready.
     /// `receive_msgs` stops draining the peer channel until the independent
     /// selection completion releases this bounded batch.
-    #[allow(dead_code)] // The finite-plan selector is not enabled yet.
+    #[allow(dead_code)] // Tests the generic parking primitive directly.
     fn park_peer_inbox_for_witness_pre_step(
         &mut self,
         inbox: PeerInbox,
@@ -1046,6 +1252,96 @@ impl RaftWorker {
         Ok(())
     }
 
+    /// Begin admission for the first message in an existing peer inbox. The
+    /// inbox itself remains in the caller's deferred queue. Returning false
+    /// means an already-active owner for this same peer can process it through
+    /// the normal funded Ready path.
+    fn try_begin_witness_pre_step(&mut self, inbox: &PeerInbox) -> bool {
+        let Some(PeerMsg::RaftMessage(message)) =
+            inbox.msgs.first().map(|message| message.as_ref())
+        else {
+            return false;
+        };
+        let mut peer_fsm = inbox.peer.peer_fsm.lock().unwrap();
+        let epoch = peer_fsm.peer.region().get_region_epoch();
+        let fence = WitnessPreStepFence {
+            region_id: peer_fsm.peer.region_id,
+            peer_id: peer_fsm.peer.peer_id(),
+            term: peer_fsm.peer.term(),
+            version: epoch.get_version(),
+            conf_ver: epoch.get_conf_ver(),
+        };
+        if !raft_message_matches_witness_pre_step(message, fence)
+            || !raft_message_requests_witness_owner(message)
+        {
+            return false;
+        }
+        let owner = self
+            .ctx
+            .global
+            .witness_drain_owner
+            .as_ref()
+            .and_then(|owner| owner.record().map(|record| (owner, record)));
+        if owner.as_ref().is_some_and(|(owner, record)| {
+            record.region_id() == fence.region_id
+                && record.peer_id() == fence.peer_id
+                && owner.phase(record.id()) == Some(DrainPhase::Active)
+        }) {
+            return false;
+        }
+        let request = owner.is_none().then(|| {
+            witness_suffix::WitnessSuffixRequest::capture(
+                &peer_fsm.peer,
+                witness_suffix::MAX_WITNESS_SUFFIX_ENTRIES,
+                witness_suffix::MAX_WITNESS_SUFFIX_ENCODED_BYTES,
+            )
+        });
+        drop(peer_fsm);
+
+        let Some((generation, completion_tx)) = self.witness_pre_step.begin(fence) else {
+            return false;
+        };
+        assert!(self.deferred_peer_trigger.replace(0).is_none());
+        let Some(request) = request.flatten() else {
+            Self::complete_witness_pre_step(
+                generation,
+                fence,
+                &completion_tx,
+                WitnessPreStepResult::Denied,
+            );
+            return true;
+        };
+
+        // Publish every earlier Store batch before the barrier. LogOnly Stores
+        // have no auxiliary Raft workers, so its completion is the complete
+        // durable metadata frontier for this selector.
+        persist_states(&mut self.ctx, &self.io_sender);
+        let (barrier_tx, barrier_rx) = sync_channel(1);
+        if self
+            .io_sender
+            .send(Some(IoWorkerTask::Barrier {
+                completion: barrier_tx,
+            }))
+            .is_err()
+        {
+            Self::complete_witness_pre_step(
+                generation,
+                fence,
+                &completion_tx,
+                WitnessPreStepResult::Denied,
+            );
+        } else {
+            self.witness_pre_step_work = Some(WitnessPreStepWork::AwaitingIoBarrier {
+                generation,
+                fence,
+                request,
+                completion_tx,
+                barrier_rx,
+            });
+        }
+        true
+    }
+
     fn process_inboxes(
         &mut self,
         inboxes: &mut VecDeque<PeerInbox>,
@@ -1056,6 +1352,28 @@ impl RaftWorker {
                 inboxes.push_front(inbox);
                 break;
             }
+            if self.ctx.cfg.store_capability == StoreCapability::LogOnly {
+                let trigger = inbox.msgs.iter().position(|message| {
+                    matches!(
+                        message.as_ref(),
+                        PeerMsg::RaftMessage(message)
+                            if raft_message_requests_witness_owner(message)
+                    )
+                });
+                if let Some(trigger) = trigger {
+                    if trigger > 0 {
+                        let tail = inbox.msgs.split_off(trigger);
+                        let peer = inbox.peer.clone();
+                        inbox.process(&mut self.ctx, &self.apply_pool, statistics);
+                        inboxes.push_front(PeerInbox { peer, msgs: tail });
+                        continue;
+                    }
+                    if self.try_begin_witness_pre_step(&inbox) {
+                        inboxes.push_front(inbox);
+                        break;
+                    }
+                }
+            }
             inbox.process(&mut self.ctx, &self.apply_pool, statistics);
         }
     }
@@ -1065,7 +1383,10 @@ impl RaftWorker {
         inboxes: Vec<PeerInbox>,
         statistics: &mut [InboxPeerStat],
     ) {
-        if self.witness_pre_step.is_blocked() || !self.deferred_peer_inboxes.is_empty() {
+        if self.ctx.cfg.store_capability == StoreCapability::LogOnly
+            || self.witness_pre_step.is_blocked()
+            || !self.deferred_peer_inboxes.is_empty()
+        {
             let mut pending = mem::take(&mut self.deferred_peer_inboxes);
             pending.extend(inboxes);
             self.process_inboxes(&mut pending, statistics);
@@ -1869,6 +2190,53 @@ impl IoWorker {
         size
     }
 
+    fn select_witness_owner(
+        &self,
+        candidate: witness_drain::DrainOwnerRecord,
+        generation: u64,
+        fence: WitnessPreStepFence,
+        completion: Sender<WitnessPreStepCompletion>,
+    ) {
+        let Some(owner) = self.witness_drain_owner.as_deref() else {
+            let _ = completion.try_send(WitnessPreStepCompletion {
+                generation,
+                fence,
+                result: WitnessPreStepResult::Denied,
+            });
+            return;
+        };
+        let selection = owner.try_select(candidate, &self.engine);
+        let (result, selected) = match selection {
+            Ok(DrainSelection::Selected(owner_id)) => {
+                (WitnessPreStepResult::Admitted(owner_id), Some(owner_id))
+            }
+            Ok(DrainSelection::Existing(_) | DrainSelection::Busy) => {
+                (WitnessPreStepResult::Denied, None)
+            }
+            Err(error) => {
+                warn!("cannot reserve witness drain owner: {}", error);
+                (WitnessPreStepResult::Denied, None)
+            }
+        };
+        if completion
+            .try_send(WitnessPreStepCompletion {
+                generation,
+                fence,
+                result,
+            })
+            .is_err()
+        {
+            if let Some(owner_id) = selected {
+                assert!(
+                    owner
+                        .cancel_unpublished(owner_id)
+                        .expect("cancel undeliverable witness owner"),
+                    "undeliverable witness owner identity changed"
+                );
+            }
+        }
+    }
+
     pub(crate) fn run(&mut self) {
         super::file_refs::ensure_immutable_gc_mode(&self.engine, self.dfs.as_ref()).unwrap();
         loop {
@@ -1905,6 +2273,7 @@ impl IoWorker {
                     let len = self.receiver.len();
                     let mut tasks = Vec::with_capacity(len + 1);
                     let mut barrier = None;
+                    let mut owner_selection = None;
 
                     let mut total_estimated_size = self.handle_io_task(io_task, &mut tasks);
                     for _ in 0..len {
@@ -1924,6 +2293,15 @@ impl IoWorker {
                                 barrier = Some(completion);
                                 break;
                             }
+                            IoWorkerTask::SelectWitnessOwner {
+                                candidate,
+                                generation,
+                                fence,
+                                completion,
+                            } => {
+                                owner_selection = Some((candidate, generation, fence, completion));
+                                break;
+                            }
                             IoWorkerTask::UpdateConfig {
                                 max_batch_size,
                                 min_write_duration,
@@ -1939,12 +2317,21 @@ impl IoWorker {
                         // admission was abandoned. Never block the IO worker.
                         let _ = completion.try_send(());
                     }
+                    if let Some((candidate, generation, fence, completion)) = owner_selection {
+                        self.select_witness_owner(candidate, generation, fence, completion);
+                    }
                 }
                 IoWorkerTask::Barrier { completion } => {
                     // FIFO receipt proves all earlier tasks were handled by a
                     // previous loop iteration. Do not consume later tasks.
                     let _ = completion.try_send(());
                 }
+                IoWorkerTask::SelectWitnessOwner {
+                    candidate,
+                    generation,
+                    fence,
+                    completion,
+                } => self.select_witness_owner(candidate, generation, fence, completion),
                 IoWorkerTask::UpdateConfig {
                     max_batch_size,
                     min_write_duration,
@@ -2914,6 +3301,184 @@ mod tests {
         entry.set_term(fence.term);
         message.mut_message().mut_entries().push(entry);
         message
+    }
+
+    fn test_pre_step_heartbeat_with_plan(
+        peer: &PeerStates,
+    ) -> (kvproto::raft_serverpb::RaftMessage, uuid::Uuid) {
+        let peer_fsm = peer.peer_fsm.lock().unwrap();
+        let source = peer_fsm.peer.get_store().last_index();
+        let plan_id = uuid::Uuid::new_v4();
+        let mut plan = kvproto::raft_serverpb::WitnessDrainPlan::default();
+        plan.set_format_version(witness_drain_plan::WITNESS_DRAIN_PLAN_FORMAT_VERSION);
+        plan.set_plan_id(plan_id.as_bytes().to_vec());
+        plan.set_source_applied_index(source);
+        plan.set_source_commit_index(source);
+        plan.set_source_last_index(source);
+        plan.set_flush_ledger_incarnation(1);
+        plan.set_flush_ledger_revision(1);
+        plan.set_writable_generation(1);
+        plan.set_writable_write_sequence(1);
+        plan.set_flush_change_sets(1);
+        plan.set_flush_change_set_bytes(1024);
+        plan.set_flush_l0_files(1);
+        plan.set_max_flush_change_set_bytes(1024);
+        let mut pressure = kvproto::raft_serverpb::WitnessLogPressure::default();
+        pressure.set_session_id(uuid::Uuid::new_v4().as_bytes().to_vec());
+        pressure.set_request_id(1);
+        pressure.set_drain_plan(plan);
+
+        let mut raft = raft::eraftpb::Message::default();
+        raft.set_msg_type(raft::eraftpb::MessageType::MsgHeartbeat);
+        raft.set_from(2);
+        raft.set_to(peer_fsm.peer.peer_id());
+        raft.set_term(peer_fsm.peer.term());
+        raft.set_commit(source);
+        let mut message = kvproto::raft_serverpb::RaftMessage::default();
+        message.set_region_id(peer_fsm.peer.region_id);
+        message.set_region_epoch(peer_fsm.peer.region().get_region_epoch().clone());
+        message.set_from_peer(peer_fsm.peer.region().get_peers()[1].clone());
+        message.set_to_peer(peer_fsm.peer.peer.clone());
+        message.set_message(raft);
+        message.set_witness_log_pressure(pressure);
+        (message, plan_id)
+    }
+
+    #[test]
+    fn test_witness_pre_step_selector_reserves_and_binds_heartbeat_owner() {
+        use crate::store::tests::{new_test_engines_with_io_budget, new_test_raft_ctx};
+
+        tikv_util::thread_group::set_properties(Some(
+            tikv_util::thread_group::GroupProperties::default(),
+        ));
+        let mut region = initial_region(1, 1, 1);
+        region.mut_peers()[0].set_is_witness(true);
+        region.mut_peers().push(tikv_util::store::new_peer(2, 2));
+        region.mut_peers().push(tikv_util::store::new_peer(3, 3));
+        let (engines, directory) = new_test_engines_with_io_budget(&region);
+        engines.kv.remove_shard(1);
+        let mut batch = WriteBatch::new();
+        write_peer_state(&mut batch, 1, &region, PeerState::Normal, None);
+        batch.set_state(
+            1,
+            1,
+            0,
+            rfengine::WITNESS_APPLY_STATE_KEY,
+            &RaftApplyState::new(RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM).marshal(),
+        );
+        let metadata = load_engine_meta(&engines.raft, 1, 1).unwrap();
+        write_engine_meta(&mut batch, 1, &metadata);
+        engines.raft.write(batch).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.store_capability = StoreCapability::LogOnly;
+        let mut ctx = new_test_raft_ctx(engines.clone(), None);
+        ctx.cfg = cfg.clone();
+        ctx.global.cfg = Arc::new(online_config::VersionTrack::new(cfg.clone()));
+        ctx.global.store.set_id(1);
+        let fsm = PeerFsm::create(
+            1,
+            &cfg,
+            engines.clone(),
+            &region,
+            ctx.global.read_scheduler.clone(),
+        )
+        .unwrap();
+        let peer = PeerStates::new(Applier::new_from_peer(&fsm), fsm);
+        let owner = Arc::new(StoreDrainOwner::load(&engines.raft).unwrap());
+        ctx.global.witness_drain_owner = Some(owner.clone());
+
+        let (peer_sender, peer_receiver) = crate::raft_router_peer_channel(0);
+        let (store_sender, store_receiver) = tikv_util::mpsc::unbounded();
+        let router = RaftRouter::new(peer_sender, store_sender);
+        ctx.global.router = router.clone();
+        let store_fsm = StoreFsm::new(store_receiver, &cfg);
+        let startup = StartupBatchState::new(&cfg, []);
+        let mut store_ctx =
+            StoreContext::new(ctx, Arc::new(Mutex::new(StoreMeta::new(0))), startup);
+        store_ctx.insert_peer(1, peer.clone());
+        let (mut io_worker, io_sender) = IoWorker::new(
+            engines.raft.clone(),
+            Some(owner.clone()),
+            Arc::new(kvengine::dfs::InMemFs::new()),
+            router.clone(),
+            Box::new(crate::store::tests::MockTransport::new()),
+            1 << 20,
+            Duration::ZERO,
+            0,
+            false,
+            Arc::new(AtomicU64::new(0)),
+        );
+        let io_thread = std::thread::spawn(move || io_worker.run());
+        let apply_pool =
+            tikv_util::yatp_pool::YatpPoolBuilder::new(tikv_util::yatp_pool::DefaultTicker)
+                .name_prefix("test-witness-selector")
+                .thread_count(1, 1, 1)
+                .build_future_pool();
+        let mut worker = RaftWorker::new(
+            store_ctx,
+            peer_receiver,
+            router,
+            io_sender.clone(),
+            store_fsm,
+            CpuUtilCollector::new("test-witness-selector".to_owned()).get_cpu_util_ref(),
+            apply_pool,
+        );
+        let (heartbeat, plan_id) = test_pre_step_heartbeat_with_plan(&peer);
+        worker.process_received_inboxes(
+            vec![PeerInbox {
+                peer: peer.clone(),
+                msgs: vec![Box::new(PeerMsg::RaftMessage(heartbeat))],
+            }],
+            &mut [],
+        );
+        assert!(worker.witness_pre_step.is_blocked());
+        assert_eq!(worker.deferred_peer_inboxes.len(), 1);
+
+        let deadline = StdInstant::now() + Duration::from_secs(5);
+        while worker.witness_pre_step.is_blocked() {
+            assert!(StdInstant::now() < deadline, "selector did not complete");
+            worker.drive_witness_pre_step();
+            worker.poll_witness_pre_step_completion();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let owner_record = owner.record().unwrap();
+        assert_eq!(owner_record.region_id(), 1);
+        assert_eq!(owner_record.peer_id(), 1);
+        assert_eq!(owner.phase(owner_record.id()), Some(DrainPhase::Active));
+        assert!(worker.deferred_peer_trigger.is_none());
+
+        // Dispatching the exact parked Heartbeat records the plan/owner pair
+        // before Raft step, so the next pressure response can acknowledge it.
+        worker.process_received_inboxes(vec![], &mut []);
+        assert!(worker.deferred_peer_inboxes.is_empty());
+        let peer_fsm = peer.peer_fsm.lock().unwrap();
+        let response = peer_fsm
+            .peer
+            .witness_pressure
+            .as_ref()
+            .unwrap()
+            .response(
+                peer_fsm.peer.term(),
+                peer_fsm.peer.region().get_region_epoch(),
+                peer_fsm.peer.raft_group.raft.raft_log.persisted,
+                peer_fsm
+                    .peer
+                    .get_store()
+                    .data_persisted_log_index()
+                    .unwrap_or_default(),
+                peer_fsm.peer.get_store().applied_index(),
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(response.get_accepted_drain_plan_id(), plan_id.as_bytes());
+        assert_eq!(response.get_drain_owner_id(), owner_record.id().as_bytes());
+        drop(peer_fsm);
+
+        io_sender.send(None).unwrap();
+        io_thread.join().unwrap();
+        drop(directory);
+        tikv_util::thread_group::mark_shutdown();
     }
 
     #[test]

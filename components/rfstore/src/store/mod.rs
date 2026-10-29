@@ -41,10 +41,6 @@ pub mod witness_drain;
 mod witness_drain_plan;
 mod witness_log_budget;
 mod witness_pressure;
-// A deliberately dark primitive for the future finite Store owner selector.
-// Its capture/consume methods have no production caller until that selector
-// can also prove the complete pending state overlay and reserve physical IO.
-#[allow(dead_code)]
 pub(crate) mod witness_suffix;
 pub mod worker;
 
