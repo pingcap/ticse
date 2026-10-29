@@ -1711,6 +1711,20 @@ impl Peer {
         let kind = message.get_message().get_msg_type();
         let report = message.get_witness_log_pressure();
         let epoch = self.region().get_region_epoch().clone();
+        if self.is_data_leader()
+            && !message.get_from_peer().get_is_witness()
+            && message.get_from_peer().get_role() != PeerRole::Learner
+            && term == self.term()
+            && matches!(
+                kind,
+                MessageType::MsgAppendResponse | MessageType::MsgHeartbeatResponse
+            )
+            && self.witness_budget_required()
+        {
+            self.witness_pressure
+                .get_or_insert_with(Default::default)
+                .observe_full_response(message.get_from_peer().get_id(), term, &epoch);
+        }
         if !message.has_witness_log_pressure() {
             if self.is_data_leader()
                 && message.get_from_peer().get_is_witness()
@@ -1903,18 +1917,18 @@ impl Peer {
 
     /// Full availability must satisfy both voter sets of a joint configuration.
     /// A metadata role alone is not evidence that this replica can form quorum.
-    pub fn full_voter_quorum_available(&self) -> bool {
+    pub fn full_voter_quorum_available(&self, cfg: &Config) -> bool {
         let full_voters = self
             .region()
             .get_peers()
             .iter()
-            .filter(|peer| self.full_voter_available(peer.get_id()))
+            .filter(|peer| self.full_voter_available(peer.get_id(), cfg))
             .map(|peer| peer.get_id())
             .collect();
         self.raft_group.raft.prs().has_quorum(&full_voters)
     }
 
-    fn full_voter_available(&self, peer_id: u64) -> bool {
+    fn full_voter_available(&self, peer_id: u64, cfg: &Config) -> bool {
         if !self.region().get_peers().iter().any(|peer| {
             peer.get_id() == peer_id
                 && !peer.get_is_witness()
@@ -1931,9 +1945,17 @@ impl Peer {
             .prs()
             .get(peer_id)
             .is_some_and(|progress| {
-                progress.recent_active
-                    && progress.state != ProgressState::Snapshot
+                progress.state != ProgressState::Snapshot
                     && progress.matched >= committed
+                    && (progress.recent_active
+                        || self.witness_pressure.as_ref().is_some_and(|pressure| {
+                            pressure.has_recent_full_response(
+                                peer_id,
+                                self.term(),
+                                self.region().get_region_epoch(),
+                                cfg.raft_election_timeout(),
+                            )
+                        }))
             })
     }
 
@@ -1959,14 +1981,13 @@ impl Peer {
                         .prs()
                         .get(peer_id)
                         .is_some_and(|progress| {
-                            progress.recent_active
-                                && progress.state != ProgressState::Snapshot
+                            progress.state != ProgressState::Snapshot
                                 && progress.matched >= committed
                         })
                     && self.witness_pressure.as_ref().is_some_and(|pressure| {
                         pressure.has_current_normal_report(peer_id, self.term(), epoch, cfg)
                     });
-                (self.full_voter_available(peer_id) || witness_ready).then_some(peer_id)
+                (self.full_voter_available(peer_id, cfg) || witness_ready).then_some(peer_id)
             })
             .collect();
         self.raft_group.raft.prs().has_quorum(&available)
@@ -2048,7 +2069,7 @@ impl Peer {
         if self.get_store().applied_index_term() != self.term() {
             return true;
         }
-        if !self.full_voter_quorum_available() && !self.pressure_quorum_available(cfg) {
+        if !self.full_voter_quorum_available(cfg) && !self.pressure_quorum_available(cfg) {
             return true;
         }
         // Tiny entries can each require an aligned Ready/WAL frame. Keep a

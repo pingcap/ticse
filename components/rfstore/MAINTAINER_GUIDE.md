@@ -1570,6 +1570,12 @@ removal of that exact W does. An unreachable W does not stop two healthy Fulls.
 Duplicate ACK nonces are obsolete evidence: they neither refresh normal-report
 TTL nor create missing-report pressure. Valid leader probes drive rate-limited
 sampling even when an idle W produces no new persistent Ready.
+Raft periodically clears `Progress::recent_active` while checking quorum, so
+that bit alone is not a stable admission lease. A real current-term Full voter
+Append/Heartbeat response is retained for at most one election timeout; assumed
+startup heartbeat timestamps never fund this lease. A fresh fenced W pressure
+response already proves W activity and must not be rejected solely because the
+independent Raft activity bit was reset.
 
 Only Full marks semantically validated maintenance with `ProposalContext::CONTROL`
 before encryption. User KV, transaction-file references, ingest and restore

@@ -50,6 +50,21 @@ fn pressure_response(fsm: &PeerFsm, pressure: WitnessLogPressure) -> RaftMessage
     response
 }
 
+fn full_heartbeat_response(fsm: &PeerFsm) -> RaftMessage {
+    let mut response = RaftMessage::default();
+    response.set_region_id(fsm.region_id());
+    response.set_region_epoch(fsm.peer.region().get_region_epoch().clone());
+    response.set_from_peer(fsm.peer.region().get_peers()[2].clone());
+    response.set_to_peer(fsm.peer.peer.clone());
+    response
+        .mut_message()
+        .set_msg_type(MessageType::MsgHeartbeatResponse);
+    response.mut_message().set_term(fsm.peer.term());
+    response.mut_message().set_from(3);
+    response.mut_message().set_to(fsm.peer.peer_id());
+    response
+}
+
 #[test]
 fn test_witness_pressure_validates_identity_and_blocks_business_but_not_control() {
     ::test_util::init_log_for_test();
@@ -148,7 +163,7 @@ fn test_witness_pressure_startup_requires_full_quorum_or_fresh_w_space() {
     set_properties(Some(GroupProperties::default()));
     let (mut fsm, context, _directory) = pressure_full_env();
     let write = new_valid_read_request(&fsm, CmdType::Put);
-    assert!(fsm.peer.full_voter_quorum_available());
+    assert!(fsm.peer.full_voter_quorum_available(&context.cfg));
     assert!(!fsm.peer.witness_blocks_business(&context.cfg, &write));
     fsm.peer
         .raft_group
@@ -157,7 +172,7 @@ fn test_witness_pressure_startup_requires_full_quorum_or_fresh_w_space() {
         .get_mut(3)
         .unwrap()
         .recent_active = false;
-    assert!(!fsm.peer.full_voter_quorum_available());
+    assert!(!fsm.peer.full_voter_quorum_available(&context.cfg));
     assert!(fsm.peer.witness_blocks_business(&context.cfg, &write));
     let mut normal = request_pressure(&mut fsm, &context);
     normal.set_response(true);
@@ -181,7 +196,9 @@ fn test_witness_pressure_startup_requires_full_quorum_or_fresh_w_space() {
     let committed = fsm.peer.raft_group.raft.raft_log.committed;
     let witness = fsm.peer.raft_group.raft.mut_prs().get_mut(2).unwrap();
     witness.matched = committed;
-    witness.recent_active = true;
+    // The accepted current-session pressure response itself proves W activity;
+    // raft-rs may have just reset its independent recent_active bit.
+    witness.recent_active = false;
     assert!(!fsm.peer.witness_blocks_business(&context.cfg, &write));
     fsm.peer.raft_group.raft.term += 1;
     assert!(fsm.peer.witness_blocks_business(&context.cfg, &write));
@@ -231,7 +248,32 @@ fn test_witness_pressure_startup_requires_full_quorum_or_fresh_w_space() {
         .get_mut(3)
         .unwrap()
         .become_snapshot(committed);
-    assert!(!fsm.peer.full_voter_quorum_available());
+    assert!(!fsm.peer.full_voter_quorum_available(&context.cfg));
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_pressure_keeps_real_full_response_across_raft_activity_reset() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, context, _directory) = pressure_full_env();
+    let write = new_valid_read_request(&fsm, CmdType::Put);
+    let response = full_heartbeat_response(&fsm);
+    assert!(!fsm.peer.on_witness_pressure(&context, &response));
+    fsm.peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(3)
+        .unwrap()
+        .recent_active = false;
+    assert!(fsm.peer.full_voter_quorum_available(&context.cfg));
+    assert!(!fsm.peer.witness_blocks_business(&context.cfg, &write));
+
+    // A new term invalidates the independent response lease just like it
+    // invalidates pressure-session evidence.
+    fsm.peer.raft_group.raft.term += 1;
+    assert!(!fsm.peer.full_voter_quorum_available(&context.cfg));
     mark_shutdown();
 }
 
@@ -255,7 +297,7 @@ fn test_witness_pressure_startup_checks_both_joint_voter_majorities() {
     full.recent_active = true;
     assert!(fsm.peer.in_joint_state());
     assert!(
-        !fsm.peer.full_voter_quorum_available(),
+        !fsm.peer.full_voter_quorum_available(&context.cfg),
         "outgoing majority still needs W"
     );
     let write = new_valid_read_request(&fsm, CmdType::Put);

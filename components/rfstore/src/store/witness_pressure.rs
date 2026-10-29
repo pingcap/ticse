@@ -67,6 +67,7 @@ struct RemotePressure {
 pub struct WitnessPressure {
     session: Option<Session>,
     remote: HashMap<u64, RemotePressure>,
+    full_observed_at: HashMap<u64, Instant>,
     received_request: Option<(u64, RegionEpoch, WitnessLogPressure)>,
     sample: Option<WitnessResourceSample>,
     sample_id: u64,
@@ -99,8 +100,34 @@ impl WitnessPressure {
                 pressure.request = 0;
                 pressure.normal_observed_at = None;
             }
+            self.full_observed_at.clear();
         }
         self.session.as_mut().unwrap()
+    }
+
+    /// Preserve current-term evidence from a real Full voter response across
+    /// raft-rs's periodic `recent_active` reset. This uses the same bounded
+    /// liveness window as Raft and never treats an assumed startup heartbeat
+    /// as response evidence.
+    pub fn observe_full_response(&mut self, peer_id: u64, term: u64, epoch: &RegionEpoch) {
+        self.session(term, epoch);
+        self.full_observed_at.insert(peer_id, Instant::now());
+    }
+
+    pub fn has_recent_full_response(
+        &self,
+        peer_id: u64,
+        term: u64,
+        epoch: &RegionEpoch,
+        timeout: Duration,
+    ) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.term == term && &session.epoch == epoch)
+            && self
+                .full_observed_at
+                .get(&peer_id)
+                .is_some_and(|observed| observed.elapsed() <= timeout)
     }
 
     pub fn request(&mut self, term: u64, epoch: &RegionEpoch) -> WitnessLogPressure {
@@ -360,6 +387,13 @@ impl WitnessPressure {
             peers
                 .iter()
                 .any(|peer| peer.get_is_witness() && peer.get_id() == *id)
+        });
+        self.full_observed_at.retain(|id, _| {
+            peers.iter().any(|peer| {
+                !peer.get_is_witness()
+                    && peer.get_role() != kvproto::metapb::PeerRole::Learner
+                    && peer.get_id() == *id
+            })
         });
     }
 
