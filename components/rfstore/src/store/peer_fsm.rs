@@ -1363,12 +1363,20 @@ impl<'a> PeerMsgHandler<'a> {
         if (record.region_id(), record.peer_id()) != (region_id, peer_id) {
             return true;
         }
+        let leader_id = self.peer.leader_id();
+        let handed_to_full = self.peer.term() > record.term()
+            && self.peer.get_role() == raft::StateRole::Follower
+            && self.peer.region().get_peers().iter().any(|peer| {
+                peer.get_id() == leader_id
+                    && !peer.get_is_witness()
+                    && peer.get_role() == metapb::PeerRole::Voter
+            });
         if owner.phase(record.id()) != Some(DrainPhase::Active)
             || !self.peer.is_witness()
             || !self.peer.is_initialized()
             || self.peer.is_applying_snapshot()
             || self.peer.has_pending_snapshot()
-            || self.peer.is_leader()
+            || self.peer.get_role() != raft::StateRole::Follower
             || self.peer.pending_merge_state.is_some()
             || self.peer.get_store().parent_id().is_some()
             || self.ctx.global.engines.raft.has_dependents(region_id)
@@ -1383,7 +1391,7 @@ impl<'a> PeerMsgHandler<'a> {
             }
             self.ctx.flush_before_owner_state(region_id, peer_id);
             if owner.phase(record.id()) != Some(DrainPhase::Active)
-                || self.peer.is_leader()
+                || self.peer.get_role() != raft::StateRole::Follower
                 || self.peer.is_applying_snapshot()
                 || self.peer.has_pending_snapshot()
                 || self.peer.pending_merge_state.is_some()
@@ -1406,6 +1414,10 @@ impl<'a> PeerMsgHandler<'a> {
                 .expect("cannot fund required witness owner log GC");
             self.peer.mut_store().commit_witness_raft_log_gc(plan);
             self.ctx.publish_owner_state(batch, token);
+            return true;
+        }
+
+        if !handed_to_full {
             return true;
         }
 
@@ -1436,7 +1448,9 @@ impl<'a> PeerMsgHandler<'a> {
             has_parent: self.peer.get_store().parent_id().is_some(),
             has_dependents: self.ctx.global.engines.raft.has_dependents(region_id),
         };
-        if self.peer.is_leader()
+        if self.peer.term() <= record.term()
+            || self.peer.get_role() != raft::StateRole::Follower
+            || self.peer.leader_id() != leader_id
             || self.peer.is_applying_snapshot()
             || self.peer.has_pending_snapshot()
             || self.peer.pending_merge_state.is_some()

@@ -264,6 +264,10 @@ impl DrainOwnerRecord {
     pub fn peer_id(&self) -> u64 {
         self.peer_id
     }
+    /// Raft term in which the Full leader selected this recovery window.
+    pub(crate) fn term(&self) -> u64 {
+        self.term
+    }
     /// Latest Region epoch covered by a funded Ready.
     pub fn epoch(&self) -> &RegionEpoch {
         &self.epoch
