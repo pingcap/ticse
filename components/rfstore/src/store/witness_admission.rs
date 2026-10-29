@@ -315,7 +315,7 @@ pub(crate) fn project_witness_pre_step_append(
         &projection.metadata,
         &raft_state,
     );
-    canonicalize_witness_ready_metadata(&mut triggering_bound, &mut vec![])?;
+    canonicalize_witness_ready_metadata(&mut triggering_bound, &mut [])?;
     let io = plan.complete_owner_io_limits(
         raft,
         WitnessOwnerFiniteBatches {
