@@ -3543,8 +3543,21 @@ mod tests {
                 io_worker.run();
             })
             .unwrap();
-        let apply_engine = engines.kv.clone();
-        let apply_router = router.clone();
+        #[derive(Clone)]
+        struct TestApplyPoolContext {
+            engine: kvengine::Engine,
+            router: RaftRouter,
+        }
+
+        // SAFETY: `RaftRouter::clone` creates the per-thread sender state used
+        // by the new apply worker. The shared closure only clones this context,
+        // matching the production apply-pool initialization contract.
+        unsafe impl Sync for TestApplyPoolContext {}
+
+        let apply_context = TestApplyPoolContext {
+            engine: engines.kv.clone(),
+            router: router.clone(),
+        };
         let apply_props = tikv_util::thread_group::current_properties();
         let apply_pool =
             tikv_util::yatp_pool::YatpPoolBuilder::new(tikv_util::yatp_pool::DefaultTicker)
@@ -3553,8 +3566,8 @@ mod tests {
                 .after_start(move || {
                     tikv_util::thread_group::set_properties(apply_props.clone());
                     let apply_ctx = ApplyContext::new(
-                        apply_engine.clone(),
-                        Some(apply_router.clone()),
+                        apply_context.engine.clone(),
+                        Some(apply_context.router.clone()),
                         None,
                         None,
                     );
