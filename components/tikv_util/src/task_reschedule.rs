@@ -1,7 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-//! Cooperative rescheduling for fairness-enabled read paths.
+//! Cooperative rescheduling for fairness-enabled storage tasks.
 
 use std::{
     cell::RefCell,
@@ -38,7 +38,7 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-/// Installs cooperative-rescheduling state for one read-pool future poll.
+/// Installs cooperative-rescheduling state for one future poll.
 ///
 /// The guard must cover only the synchronous invocation of [`Future::poll`].
 /// Dropping it restores an outer context, if any, so the state cannot follow a
@@ -83,14 +83,14 @@ impl Drop for PollRescheduleContextGuard {
     }
 }
 
-/// Returns whether the current read-pool poll supports cooperative
+/// Returns whether the current poll supports cooperative
 /// rescheduling.
 #[inline]
 pub fn is_reschedule_context_active() -> bool {
     RESCHEDULE_CONTEXT.with(|slot| slot.borrow().is_some())
 }
 
-/// Reschedules the current read-pool future when its poll exceeds the wall-time
+/// Reschedules the current future when its poll exceeds the wall-time
 /// slice.
 ///
 /// This function is a no-op outside a poll with an active reschedule context.

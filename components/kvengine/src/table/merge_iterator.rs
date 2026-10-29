@@ -125,6 +125,12 @@ impl Iterator for MergeIterator<'_> {
         self.smaller.valid
     }
 
+    #[cfg(any(test, feature = "testexport"))]
+    fn collect_source_cursors(&self, cursors: &mut Vec<Option<SourceCursor>>) {
+        self.smaller.iter.collect_source_cursors(cursors);
+        self.bigger.iter.collect_source_cursors(cursors);
+    }
+
     #[cfg(debug_assertions)]
     fn rewind_and_dump(&mut self) -> Vec<(String, Vec<crate::table::DumpKv>)> {
         let mut kvs = vec![];
@@ -448,6 +454,13 @@ impl Iterator for AsyncMergeIterator<'_> {
 
     fn valid(&self) -> bool {
         self.len > 0
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
+    fn collect_source_cursors(&self, cursors: &mut Vec<Option<SourceCursor>>) {
+        for node in &self.heap {
+            node.iter.collect_source_cursors(cursors);
+        }
     }
 
     #[cfg(debug_assertions)]

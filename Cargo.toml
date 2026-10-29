@@ -50,6 +50,7 @@ name = "tikv"
 [dependencies]
 anyhow = { workspace = true }
 api_version = { workspace = true }
+arc-swap = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 backtrace = { workspace = true }
@@ -58,7 +59,6 @@ bincode = { workspace = true }
 byteorder = { workspace = true }
 bytes = { workspace = true }
 case_macros = { workspace = true }
-causal_ts = { workspace = true }
 chrono = { workspace = true }
 codec = { workspace = true }
 collections = { workspace = true }
@@ -344,7 +344,6 @@ backup = { path = "components/backup", default-features = false }
 batch-system = { path = "components/batch-system" }
 builtin_dfs = { path = "components/builtin_dfs" }
 case_macros = { path = "components/case_macros" }
-causal_ts = { path = "components/causal_ts" }
 check_table = { path = "components/check_table" }
 cdc = { path = "components/cdc", default-features = false }
 cloud = { path = "components/cloud" }
@@ -445,8 +444,8 @@ slog = { version = "2.3", features = [
 ], default-features = true }
 slog-global = { git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9", default-features = true }
 tipb = { git = "https://github.com/pingcap/tipb.git" }
-tikv-client = { git = "https://github.com/tikv/client-rust.git", rev = "dda06dbf58f34e9c7633b8a55dc7a1141683cafe", default-features = false }
-kvproto = { git = "https://github.com/pingcap/kvproto.git", rev = "059694ae4472276644613acccefa24cbc89d959f" }
+tikv-client = { git = "https://github.com/tikv/client-rust.git", rev = "ab4be1c2cdd58d4e593202991fb520221c83bdfd", default-features = false }
+kvproto = { git = "https://github.com/pingcap/kvproto.git", rev = "d80b6c5e7821b55f78092caead501ab0f00102da" }
 yatp = { git = "https://github.com/tikv/yatp.git", branch = "master", default-features = true }
 tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix", default-features = true }
 aligned-vec = { version = "0.6.1", default-features = true }
@@ -470,6 +469,9 @@ aws-credential-types = { version = "1", features = [
     "hardcoded-credentials",
 ], default-features = true }
 aws-sdk-kms = { version = "=1.40.0", default-features = false }
+aws-sdk-ec2 = { version = "=1.96.0", default-features = false, features = [
+    "rt-tokio",
+] }
 aws-sdk-s3 = { version = "=1.40.0", features = [
     "rt-tokio",
 ], default-features = false }
@@ -505,7 +507,7 @@ boolinator = { version = "2.4.0", default-features = true }
 bstr = { version = "0.2.17", default-features = true }
 bytemuck = { version = "1.14.3", default-features = true }
 byteorder = { version = "1.5.0", default-features = true }
-bytes = { version = "1.11.1", default-features = true }
+bytes = { version = "1.11.1", default-features = true, features = ["serde"] }
 cargo_metadata = { version = "0.9", default-features = true }
 cc = { version = "1.0", default-features = true }
 charabia = { version = "0.9.6", features = [
@@ -538,7 +540,6 @@ derivative = { version = "2", default-features = true }
 derive_more = { version = "0.99.3", default-features = true }
 dyn-clone = { version = "1.0", default-features = true }
 encoding_rs = { git = "https://github.com/xiongjiwei/encoding_rs.git", rev = "68e0bc5a72a37a78228d80cd98047326559cf43c", default-features = true }
-enum_dispatch = { version = "0.3.8", default-features = true }
 etcd-client = { git = "https://github.com/pingcap/etcd-client", rev = "14a6f8731f1890d5fd2f6e16a9f0d0a306b0599e", features = [
     "pub-response-field",
     "tls-openssl-vendored",

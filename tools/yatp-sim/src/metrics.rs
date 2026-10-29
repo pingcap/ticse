@@ -75,10 +75,10 @@ impl KeyspaceMetricStore {
             )?),
             &["keyspace_id"],
         )?;
-        let queue_task_slice_wait_duration = HistogramVec::new(
+        let task_dispatch_wait_duration = HistogramVec::new(
             HistogramOpts::new(
-                "yatp_sim_keyspace_task_slice_wait_duration_seconds",
-                "Task-slice wait duration in the keyspace fair queue",
+                "yatp_sim_keyspace_task_dispatch_wait_duration_seconds",
+                "Queue enqueue to worker dispatch, including the first dispatch",
             )
             .buckets(YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()),
             &["keyspace_id"],
@@ -99,6 +99,14 @@ impl KeyspaceMetricStore {
             .buckets(YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()),
             &["keyspace_id"],
         )?;
+        let task_active_wall_duration = HistogramVec::new(
+            HistogramOpts::new(
+                "yatp_sim_keyspace_task_active_wall_duration_seconds",
+                "Active wall time inside all polls of a completed task",
+            )
+            .buckets(YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()),
+            &["keyspace_id"],
+        )?;
         let task_wall_time = CounterVec::new(
             prometheus::Opts::new(
                 "yatp_sim_keyspace_task_wall_seconds_total",
@@ -114,16 +122,16 @@ impl KeyspaceMetricStore {
         let create_queue_length = queue_length.clone();
         let keyspace_metrics = KeyspaceMetrics::new(
             fair_queue_keyspace_count,
-            move |keyspace_id| {
-                let keyspace_id = keyspace_id.to_string();
-                let labels = [keyspace_id.as_str()];
+            move |keyspace_id: &str| {
+                let labels = [keyspace_id];
                 KeyspaceInnerMetrics::new(
                     create_queue_length.with_label_values(&labels),
                     queue_task_slice_waits.with_label_values(&labels),
-                    queue_task_slice_wait_duration.with_label_values(&labels),
+                    task_dispatch_wait_duration.with_label_values(&labels),
                     task_slice_schedule_interval.with_label_values(&labels),
                     task_slice_cpu_duration.with_label_values(&labels),
                     task_wall_time.with_label_values(&labels),
+                    task_active_wall_duration.with_label_values(&labels),
                 )
             },
             |_| {},
@@ -1389,7 +1397,7 @@ fn task_runtime_label(task: &TaskMetricsReport) -> String {
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use tikv_util::config::ReadableDuration;
+    use tikv_util::{config::ReadableDuration, yatp_pool::KeyspaceMetricsKey};
 
     use super::*;
 
@@ -1464,7 +1472,9 @@ slice-cpu-us = 5
         config.read_pool.keyspace_fairness.enabled = true;
         let (keyspaces, tasks) = descriptors();
         let metric_store = KeyspaceMetricStore::new().unwrap();
-        let keyspace_metrics = metric_store.keyspace_metrics().get_keyspace_metrics(1);
+        let keyspace_metrics = metric_store
+            .keyspace_metrics()
+            .get_keyspace_metrics(KeyspaceMetricsKey::Keyspace(1));
         let mut recorder = MetricsRecorder::new(
             &config,
             keyspaces,

@@ -139,11 +139,82 @@ This is the only "map" section; details are elsewhere.
   Lock resolution and transaction status reconstruction for correctness.
 - `limiter.rs` and `tikv.rs`:
   Throughput limiter and store file existence cache.
-- `rfengine_cache.rs`:
-  Cache of pre-built raft engines for fast keyspace restore.
+- `packed_reader/` (`mod.rs`, `http.rs`, `observability.rs`):
+  Read-only raw KV range access to one packed backup through kvengine
+  snapshots and its HTTP Unix-socket transport.
 
 Simple or mechanical modules (`metrics.rs`, `error.rs`) are not expanded
 beyond their interactions with complex flows.
+
+## Packed backup range reader
+
+`PackedBackupReader` is the narrow storage boundary used by offline tools.
+It accepts one half-open TiDB inner-key range, adds the API V2 keyspace prefix
+recorded in the packed manifest, and streams visible raw key-value pairs at
+`backup_ts` by default. Callers may select a timestamp in the inclusive
+`[safe_ts, backup_ts]` range. Emitted keys have the prefix removed again. The
+reader does not parse TiDB schema, table IDs, or row values.
+
+The caller supplies the process-wide legacy master key when constructing the
+reader. Shards carrying the legacy exported-key property use that key, while
+CMEK shards continue to resolve their KMS and data-key metadata through
+`EncryptionKeyManager`. The reader owns the shared snapshot resources, including
+the transaction chunk manager required by `SnapCtx`. `PackedContentDfs` only
+maps and reads content objects; it must not own the manager, which holds a DFS
+reference and would create a strong reference cycle.
+
+The scan must preserve three invariants. Packed shards must cover the entire
+requested range without a gap. Reads use `WRITE_CF` and the manifest timestamp
+through `SnapAccess`, so file lookup, decompression, checksums, and MVCC
+visibility stay in kvengine. Snapshot construction receives the current
+shard-local scan range as a hint and prepares only overlapping SSTs; SSTs with
+missing bounds are retained conservatively. Finally, each shard snapshot stays
+inside one lazy shard stream. Polling creates the current snapshot and yields
+batches on demand; the next shard starts only after the current stream finishes.
+Dropping the stream releases its snapshot directly, with no coordinator or
+background shard task. HTTP scan consumers run on a dedicated Tokio runtime.
+Its worker-thread count limits parallel execution across requests, not the
+number of snapshots retained by tasks waiting on I/O or HTTP backpressure.
+
+`cse-ctl packed-backup-dumper` loads one fixed metadata path, manifest, legacy master key, and
+reader before starting native_br's `PackedReaderHttpServer`. Its optional
+`--snapshot` argument selects a timestamp in the manifest's inclusive
+`[safe_ts, backup_ts]` range. `--strict-file-memory-quota` and
+`--strict-file-memory-quota-wait-timeout` set the reader's shared snapshot
+memory bound, defaulting to 80% of total memory and 2 s. The metadata path
+uses the same `<bucket-or-container>/<meta-object-key>` format as cloud_worker's
+copy-packed and restore-packed APIs. Its storage name must match the DFS
+environment configuration; the object key includes any DFS prefix. The DFS
+backend, bucket or container, endpoint, credentials, region, and prefix come
+from `DFS_*` environment variables. The same read-only DFS instance loads the
+manifest and its content objects. This keeps the reader's
+`EncryptionKeyManager` and its CMEK data-key cache alive across range requests.
+
+`PackedReaderHttpServer` owns the Unix-socket and HTTP protocol so non-CLI
+callers and integration tests do not depend on cse-ctl. An existing socket path
+is a bind error, regardless of whether its listener is live. An inode-checked
+guard makes a best-effort attempt to remove the socket created by this process
+when serving stops, including graceful SIGINT and SIGTERM shutdown. The server
+accepts HTTP/2 connections only: scan completion and failures travel in
+HTTP/2 trailing HEADERS frames, and hyper 0.14 emits response trailers only on
+HTTP/2. Its HTTP/1.1
+codec drops trailers silently, which would let a client treat a truncated scan
+as complete.
+`GET /shards?start_key_hex=<hex>&end_key_hex=<hex>` returns the ordered
+intersections of the requested inner range with packed shard ranges without
+loading snapshots or content objects. `GET /data?start_key_hex=<hex>&end_key_hex=<hex>`
+returns the repeated `(u32_le key_len, u32_le value_len, key, value)` frames as
+the former stdout interface. A response is complete only when its HTTP/2
+trailing HEADERS frame contains `x-dumper-scan-status: complete`. Known scan failures use `failed` plus
+a percent-encoded UTF-8 message in `x-dumper-scan-error`; a missing trailer is
+also incomplete. `GET /metrics` exposes the process-wide Prometheus registry on
+the same HTTP connection.
+
+Packed-reader Prometheus counters report scanned shards, emitted KV, SST
+selection and object reads. Histograms report snapshot, object-read and
+iteration latency per operation. These observations stay inside the packed
+reader and dumper command; generic kvengine metadata and writer paths have no
+packed-export hooks.
 
 ### Backup request ownership invariant
 
@@ -375,19 +446,24 @@ and shard metadata.
 It is intentionally blocked for the default keyspace to avoid
 catastrophic misrouting of data.
 
-Source and target names are resolved with `PdClient::load_keyspace`, which
-rejects returned metadata with a different name before its ID is exposed. This
-keeps restore independent of the PD HTTP control endpoint; `PdControl` remains
-responsible for operations that only have a REST control-plane API, such as
-region and placement changes.
+Source and target names are resolved through the PD HTTP control endpoint
+(`PdControl::get_keyspace_by_name`), like the other restore control-plane
+operations.
 
 For metadata-based CMEK, restore outside the same-cluster in-place path
 republishes the source encryption meta under a new file ID allocated by the
 target PD before sending snapshots.
-The keyspace lineage and key material are unchanged; only the current meta file
-ID advances. This keeps the restored file ID newer than metadata previously
-allocated by the target PD, which preserves TiFlash's monotonic file-ID
-expectation when an empty target was initialized with CMEK before restore.
+The key material is unchanged; restore appends the previous current epoch to
+history and advances the current meta file ID. The restored file ID is newer
+than metadata previously allocated by the target PD,
+which preserves TiFlash's monotonic file-ID expectation when an empty target
+was initialized with CMEK before restore.
+Restore selects the compatible maximum from every reconstructed source shard
+before target mutation. Compatibility requires ciphertext-identical coverage
+of every older data key. The master-key wrapper may differ after a CMEK switch;
+restore does not require access to an obsolete CMEK to compare source metadata.
+History is retained as metadata but is not used to validate ancestry.
+Shard sort order is never an encryption authority.
 Target lifecycle and encryption-mode compatibility remain control-plane
 responsibilities. After snapshots are retained, the existing restore flow
 synchronizes the target CMEK config from the republished metadata.
@@ -544,10 +620,11 @@ that are needed to resolve committed transactions.
 ### Online snapshot source
 
 `online_snapshot.rs` supplies a live-source adapter for near-current branches.
-It installs a source-keyspace `RestoreShard` fence, registers a GC safe point at
-the selected `branch_ts`, and holds a source-keyspace `schedule=deny` lease
-while it discovers the source topology, prepares the empty target, and captures
-every source Region from its leader. Installing the rule does not
+It records every source Region's identity, range, and version before selecting
+`branch_ts`, registers a GC safe point at that timestamp, and holds a
+source-keyspace `schedule=deny` lease while it discovers the source topology,
+prepares the empty target, and captures every source Region from its leader.
+Installing the rule does not
 cancel operators that PD already accepted: the adapter snapshots active
 operators before its first Region scan, waits only for merge or peer-movement
 operators whose Region IDs occur in that scan, and then rescans the source
@@ -556,16 +633,18 @@ capture. After that stable scan, the target's `schedule=deny` lease is installed
 before a lightweight plan splits and places the empty target once under both
 scheduling guards. Only then does the adapter prepare current leader Stores
 with the existing backup-ts barrier and begin capture. A leader transfer lazily prepares
-another initially fenced Store before retrying capture. A Region split discards
+the new leader Store before retrying capture. A Region split discards
 the partial capture and re-captures the refined Region set at the same
-`branch_ts`; a disappeared old boundary, range-crossing merge, or other
-non-split epoch change fails the attempt.
-Fence acquisition records all TiKV Store IDs known to PD, including tombstones.
-If a new Store ID appears before capture completes or before final retention
-completes, the attempt fails and retries from scratch. The fenced Store set is
-immutable for the attempt; a leader outside it has no local fence, so the
-Store-side capture or file-reference endpoint rejects it.
-Prepare and fence success is determined only by the HTTP status. Capture
+`branch_ts`; a same-layout Region version change is also re-captured so the
+attempt can finish its cleanup and report the conflict during the final
+`file_refs` validation. Every capture-time split transition must follow
+RFStore's batch-split invariant:
+splitting one Region into N Regions increments every child version by N-1 and
+keeps the parent ID on the rightmost child. The final `file_refs` validation
+compares its observation with the pre-branch topology, so it accepts at most
+one split generation for an initial Region; a child splitting again retries the
+attempt.
+Prepare success is determined only by the HTTP status. Capture
 validation uses the Region/version/range, paired data sequence, and V3
 memtable format carried by the payload rather than echoed response headers.
 `online-snapshot-capture-concurrency` limits only concurrent Region payload
@@ -585,7 +664,8 @@ normal flush, truncation, final target reconciliation, `RestoreShard`, and
 retain pipeline is reused. The final reconciliation is normally a no-op, but it
 splits and replaces descendants if the source topology refined during capture.
 One in-memory hard deadline covers pre-capture target preparation through final
-retention; it is never persisted.
+retention; it is never persisted. The final source `file_refs` phase uses a
+five-minute cooperative deadline and a thirty-second timeout per Store request.
 The online adapter does not clear or rebuild schema, vector, or FTS metadata;
 timestamp correctness for those structures remains in the restore path shared
 with PITR.
@@ -615,14 +695,26 @@ split-only refinement of the failed request range; merges and configuration
 changes fail the attempt. Disk-full retries keep placement unchanged instead of
 scattering Regions under this fence.
 
-After target restore, a second metadata-only source dump enumerates current
-typed file references, including txn chunks from `TXN_FILE_REF`. The retain
-filter processes only `R_target - S_source`; any dump or coverage validation
-error safely falls back to all of `R_target`. Final retain also skips files
-whose TSO-based file IDs are less than fifteen minutes old. Production DFS GC
-enforces a thirty-minute minimum start-time safety interval, leaving another
-fifteen minutes for clock drift and operational delay. Test-only DFS GC profiles
-may use a shorter interval.
+After target RestoreShard, a metadata-only source dump enumerates current typed
+file references, including txn chunks from `TXN_FILE_REF`. The retain filter
+processes only `R_target - S_source`; any dump or coverage-validation error
+aborts the attempt before file retention because a complete leader-local
+file-reference observation is required. After validating every response against
+its scanned `(range, id, version)` tuple, the filter compares that topology with
+the pre-`branch_ts` baseline before retaining files. Each Region's successful
+stable `file_refs` access is
+its own final observation boundary; a later change to that Region is outside
+the check. One transition that exactly follows the batch-split invariant is
+accepted; continuous splits are outside the supported model and are not
+guaranteed to be detected.
+RestoreShard atomically adds an extra increment to the affected Region version;
+leader transfers do not, so rolling TiKV restarts and valid splits are ignored
+while a RestoreShard or merge observed by the affected Region check makes the
+attempt return an error.
+Final retain skips files whose TSO-based file IDs are less than fifteen minutes
+old. Production DFS GC enforces a thirty-minute minimum start-time safety
+interval, leaving another fifteen minutes for clock drift and operational
+delay. Test-only DFS GC profiles may use a shorter interval.
 
 ### Region pre-splitting and scatter
 
@@ -721,7 +813,8 @@ Calibration is designed to be conservative:
 
 After a successful ordinary restore, all referenced SST/metadata files are
 explicitly "retained" in object storage. Online snapshot restore may first
-subtract files still referenced by the fenced source keyspace.
+validate source Region versions and subtract files that are already referenced
+by the source keyspace.
 This is a guard against external cleanup policies that might
 otherwise delete files still needed by CSE nodes.
 The newly written schema-at-T file is retained explicitly because it is not
@@ -884,23 +977,6 @@ Columnar files are special:
 - If columnar or vector index files are missing, restore resets
   columnar metadata to avoid inconsistent state.
 
-## rfengine cache for repeated restores
-
-`RfEngineCache` accelerates repeated keyspace restores.
-It caches per-store rfengine instances preloaded with backup data.
-
-Key behaviors:
-- Cache is only used when `truncate_ts` is within a conservative
-  range `[max(backup_ts - 8min, safe_ts), backup_ts]`.
-- Keyspaces must be registered before cache fill.
-- Cache is rebuilt on newer backups; incremental updates are not
-  supported yet.
-
-Why use a conservative safe_ts?
-- The safe_ts in backup meta may not reflect keyspace-level GC rules.
-- Using `backup_ts - 8min` (and the recorded safe_ts if larger)
-  reduces the risk of replaying data that has been GC'ed.
-
 ## Throughput limiter and store file cache
 
 Throttling is optional but useful for large restores.
@@ -948,14 +1024,19 @@ Restore:
 - `native_br_restore_pending_data_size`: throttler queue size.
 - `native_br_restored_data_size`, `native_br_restored_kv_size`.
 
-WAL and caching:
+WAL:
 - `native_br_restore_rfengine_wal_epoch_overwritten_error`.
-- `native_br_rfengine_cache_hit`, `native_br_rfengine_cache_miss`.
+
+Packed reader:
+- `native_br_packed_reader_scanned_shards_total` and
+  `native_br_packed_reader_emitted_kv_total` report completed scan work.
+- `native_br_packed_reader_ssts_total{state=...}` reports candidate, retained,
+  and missing-bound SST observations.
+- `native_br_packed_reader_phase_duration_seconds{phase=...}` reports
+  per-operation snapshot, object-read, and iteration latency.
 
 Interpretation hints:
 - A rising WAL epoch overwritten count usually means DFS is lagging.
-- A high cache miss rate suggests keyspace IDs are not registered
-  before cache fill, or truncate_ts is out of range.
 
 ## Operational guidance and failure modes
 

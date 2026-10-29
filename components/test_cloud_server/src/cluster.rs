@@ -13,7 +13,6 @@ use std::{
 use anyhow::bail;
 use bstr::ByteSlice;
 use bytes::Bytes;
-use causal_ts::CausalTsProviderImpl;
 use cloud_server::{RaftKv, TikvServer};
 use cloud_worker::{CloudWorker, local_gc::LocalGcConfig, native_br::NativeBrConfig};
 use dashmap::DashMap;
@@ -874,8 +873,38 @@ impl ServerCluster {
     pub async fn update_gc_states_immediately(&self) -> std::result::Result<(), Error> {
         let cluster_gc_states = self.get_pd_client().get_all_keyspaces_gc_states().await?;
         for node_id in self.get_nodes() {
-            self.get_kvengine(node_id)
-                .update_cluster_gc_states_cache(cluster_gc_states.clone());
+            let engine = self.get_kvengine(node_id);
+            if self
+                .get_node_config(node_id)
+                .raft_store
+                .enable_watch_gc_states
+            {
+                // A Watch owner must stay the only writer. Await its progress
+                // instead of injecting a snapshot that races later stream batches.
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                for (&id, state) in &cluster_gc_states.keyspace_gc_states {
+                    let expected = if !state.is_keyspace_level_gc {
+                        cluster_gc_states
+                            .keyspace_gc_states
+                            .get(&txn_types::NULL_KEYSPACE_ID)
+                            .unwrap_or(state)
+                            .gc_safe_point
+                    } else {
+                        state.gc_safe_point
+                    };
+                    while engine.get_gc_safe_point(id) < expected {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(box_err!(
+                                "timed out waiting for GC Watch for keyspace {}",
+                                id
+                            ));
+                        }
+                        tikv_util::retry::sleep_async(Duration::from_millis(10)).await;
+                    }
+                }
+            } else {
+                engine.update_cluster_gc_states_cache(cluster_gc_states.clone());
+            }
         }
         Ok(())
     }
@@ -1027,6 +1056,7 @@ impl ServerCluster {
             };
 
             let mut tikv_worker_conf = cloud_worker::Config {
+                io_capacity: tikv::storage::config::IoCapacityConfig { enabled: false },
                 addr: tikv_worker_addr(idx),
                 cop_addr: "".to_string(),
                 pd: pd_client::Config::new(pd_endpoints.clone()),
@@ -1040,6 +1070,8 @@ impl ServerCluster {
                 },
                 txn_chunk_target_block_size: TXN_CHUNK_TARGET_BLOCK_SIZE,
                 cop_block_cache_size: opts.cop_block_cache_size,
+                coprocessor_fairness: opts.coprocessor_fairness,
+                coprocessor_keyspace_metrics: opts.coprocessor_keyspace_metrics,
                 cop_block_size: tikv_config.rocksdb.writecf.block_size,
                 cop_max_resp_size: tikv_config.server.cop_max_resp_size,
                 data_dir: data_dir.to_string_lossy().into_owned(),
@@ -1054,11 +1086,15 @@ impl ServerCluster {
                     restore_timeout_pd_control: ReadableDuration(opts.restore_timeout_pd_control),
                     ..Default::default()
                 },
+                ia_segment_store: opts.ia_segment_store,
                 ia: IaConfig {
                     segment_size: opts.ia_segment_size,
                     freq_update_interval: ReadableDuration(opts.ia_freq_update_interval),
                     mem_cap: opts.ia_mem_cap.into(),
                     disk_cap: opts.ia_disk_cap.into(),
+                    // Test options predate the separate memory-mode cap; use
+                    // the legacy value for the selected backend.
+                    memory_main_queue_cap: opts.ia_disk_cap.into(),
                     table_meta_mtime_interval: ReadableDuration::secs(10),
                     ..Default::default()
                 },
@@ -1069,6 +1105,19 @@ impl ServerCluster {
                 memory_upper_threshold,
                 ..Default::default()
             };
+            if let Some((global, keyspace)) = opts.coprocessor_concurrency_factors {
+                tikv_worker_conf
+                    .coprocessor_limiter
+                    .global_concurrency_factor = global;
+                tikv_worker_conf
+                    .coprocessor_limiter
+                    .keyspace_concurrency_factor = keyspace;
+            }
+
+            tikv_worker_conf
+                .compaction_streaming
+                .min_streamed_input_size = opts.streaming_min_streamed_input_size;
+            tikv_worker_conf.compaction_streaming.enabled = opts.streaming_enabled;
 
             // Temporary config to fix https://github.com/tidbcloud/cloud-storage-engine/issues/3525.
             // The value is not used as replication worker is disabled.
@@ -1123,6 +1172,7 @@ impl ServerCluster {
         let mut dfs = tikv_config.dfs.clone();
         dfs.conn_options = DFSConnOptions::default();
         let config = cloud_worker::Config {
+            io_capacity: tikv::storage::config::IoCapacityConfig { enabled: false },
             addr: tikv_worker_addr(worker_id),
             cop_addr: String::new(),
             pd: pd_client::Config::new(self.pd_endpoints().to_vec()),
@@ -1460,13 +1510,6 @@ impl ServerCluster {
             warn!("remove panic region mark failed: {:?}", e; "path" => ?path);
         }
     }
-
-    pub fn get_causal_ts_provider(&self, store_id: u64) -> Option<&Arc<CausalTsProviderImpl>> {
-        self.servers
-            .values()
-            .find(|s| s.get_store_id() == store_id)
-            .and_then(|s| s.get_causal_ts_provider())
-    }
 }
 
 #[cfg(feature = "testexport")]
@@ -1642,6 +1685,7 @@ pub fn new_test_config(
     config.security.master_key.vendor = "test".to_string();
     config.storage.data_dir = format!("{}/{}", base_dir.to_str().unwrap(), node_id);
     config.storage.api_version = 2;
+    config.storage.io_capacity.enabled = false;
     config.storage.enable_ttl = true;
     config.storage.scheduler_concurrency = 4096;
     config.storage.low_space_threshold = AbsoluteOrPercentSize::Abs(ReadableSize::mb(1));
@@ -1722,9 +1766,8 @@ fn update_config_by_total_mem(
     let total_mem =
         (SysQuota::memory_limit_in_bytes() / nodes_count as u64) as f64 * memory_capacity_ratio;
 
-    config.storage.block_cache.capacity = Some(ReadableSize(
-        (total_mem * tikv::config::BLOCK_CACHE_RATE) as u64,
-    ));
+    config.storage.block_cache.capacity =
+        Some(ReadableSize((total_mem * tikv::config::BLOCK_CACHE_RATE) as u64).into());
 
     let soft_store_mem_limit = total_mem * tikv::storage::config::SOFT_STORE_MEM_LIMIT_RATE;
     let hard_store_mem_limit = total_mem * tikv::storage::config::HARD_STORE_MEM_LIMIT_RATE;
@@ -1777,15 +1820,26 @@ pub fn tikv_worker_cop_url(idx: u16) -> String {
 
 #[derive(Clone)]
 pub struct TikvWorkerOptions {
+    pub coprocessor_fairness: tikv::config::FairnessConfig,
+    pub coprocessor_keyspace_metrics: bool,
+    /// Override request limits for admission and resource-lifetime tests.
+    pub coprocessor_concurrency_factors: Option<(f64, f64)>,
     pub threads_cnt: usize,
     pub kv_target_file_size: ReadableSize,
     pub cop_block_cache_size: ReadableSize,
     pub register: bool,
 
+    pub ia_segment_store: cloud_worker::IaSegmentStore,
     pub ia_segment_size: i64,
     pub ia_freq_update_interval: Duration,
     pub ia_mem_cap: u64,
     pub ia_disk_cap: u64,
+    /// Turns on compaction input streaming, as `[compaction-streaming]
+    /// enabled` does in production. Off by default in tests.
+    pub streaming_enabled: bool,
+    /// Streamable inputs below this are never streamed; lower it so tiny test
+    /// inputs are.
+    pub streaming_min_streamed_input_size: ReadableSize,
 
     pub backup_interval: Duration,
     pub backup_delay: Duration,
@@ -1802,14 +1856,20 @@ pub struct TikvWorkerOptions {
 impl Default for TikvWorkerOptions {
     fn default() -> Self {
         Self {
+            coprocessor_fairness: Default::default(),
+            coprocessor_keyspace_metrics: false,
+            coprocessor_concurrency_factors: None,
             threads_cnt: 2,
             kv_target_file_size: ReadableSize::kb(16),
             cop_block_cache_size: ReadableSize::mb(8),
             register: true,
+            ia_segment_store: cloud_worker::IaSegmentStore::Disk,
             ia_segment_size: IA_SEGMENT_SIZE_DEF,
             ia_freq_update_interval: IA_FREQ_UPDATE_INTERVAL_DEF,
             ia_mem_cap: IA_MEM_CAP_DEF,
             ia_disk_cap: IA_DISK_CAP_DEF,
+            streaming_enabled: false,
+            streaming_min_streamed_input_size: ReadableSize::mb(128),
             backup_interval: Duration::ZERO,
             backup_delay: Duration::ZERO,
             backup_skip_keyspace_meta: true,

@@ -26,6 +26,7 @@ define_error_codes!(
     API_VERSION_NOT_MATCHED => ("ApiVersionNotMatched", "", ""),
     INVALID_KEY_MODE => ("InvalidKeyMode", "", ""),
     INVALID_MAX_TS_UPDATE => ("InvalidMaxTsUpdate", "", ""),
+    TXN_PROTOCOL_INCOMPATIBLE => ("TxnProtocolIncompatible", "", ""),
 
     COMMITTED => ("Committed", "", ""),
     PESSIMISTIC_LOCK_ROLLED_BACK => ("PessimisticLockRolledBack", "", ""),
@@ -34,6 +35,8 @@ define_error_codes!(
     LOCK_TYPE_NOT_MATCH => ("LockTypeNotMatch", "", ""),
     WRITE_CONFLICT => ("WriteConflict", "", ""),
     DEADLOCK => ("Deadlock", "", ""),
+    LOCK_UPGRADE_CONFLICT => ("LockUpgradeConflict", "", ""),
+    SHARED_LOCK_LOST => ("SharedLockLost", "", ""),
     ALREADY_EXIST => ("AlreadyExist", "",""),
     DEFAULT_NOT_FOUND => ("DefaultNotFound", "", ""),
     COMMIT_TS_EXPIRED => ("CommitTsExpired", "", ""),

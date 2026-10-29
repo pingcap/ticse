@@ -7,7 +7,7 @@ use collections::HashMap;
 use tikv_util::sys::thread::Pid;
 
 use crate::{
-    ENABLE_NETWORK_IO_COLLECTION, RawRecords,
+    RawRecords, io_collection_config,
     recorder::{
         SubRecorder,
         localstorage::{LocalStorage, STORAGE},
@@ -36,7 +36,8 @@ pub fn record_write_keys(count: u32) {
 
 /// Records how many bytes have been received in the current context.
 pub fn record_network_in_bytes(bytes: u64) {
-    if !ENABLE_NETWORK_IO_COLLECTION.load(Relaxed) {
+    let config = io_collection_config();
+    if !config.network_io_collection_enabled() {
         return;
     }
     STORAGE.with(|s| {
@@ -49,7 +50,8 @@ pub fn record_network_in_bytes(bytes: u64) {
 
 /// Records how many bytes have been sent in the current context.
 pub fn record_network_out_bytes(bytes: u64) {
-    if !ENABLE_NETWORK_IO_COLLECTION.load(Relaxed) {
+    let config = io_collection_config();
+    if !config.network_io_collection_enabled() {
         return;
     }
     STORAGE.with(|s| {
@@ -62,7 +64,8 @@ pub fn record_network_out_bytes(bytes: u64) {
 
 /// Records how many bytes have been read in the current context.
 pub fn record_logical_read_bytes(bytes: u64) {
-    if !ENABLE_NETWORK_IO_COLLECTION.load(Relaxed) {
+    let config = io_collection_config();
+    if !config.network_io_collection_enabled() {
         return;
     }
     STORAGE.with(|s| {
@@ -75,7 +78,8 @@ pub fn record_logical_read_bytes(bytes: u64) {
 
 /// Records how many bytes have been written in the current context.
 pub fn record_logical_write_bytes(bytes: u64) {
-    if !ENABLE_NETWORK_IO_COLLECTION.load(Relaxed) {
+    let config = io_collection_config();
+    if !config.network_io_collection_enabled() {
         return;
     }
     STORAGE.with(|s| {
@@ -116,7 +120,7 @@ impl SubRecorder for SummaryRecorder {
             // blocking needs to reflect in real time how many keys have been read
             // currently)
             if let Some(t) = ls.attached_tag.load_full() {
-                if t.extra_attachment.is_empty() {
+                if t.extra_attachment().is_empty() {
                     return;
                 }
                 let s = ls.summary_cur_record.take_and_reset();

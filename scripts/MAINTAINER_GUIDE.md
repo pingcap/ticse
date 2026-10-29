@@ -174,7 +174,6 @@ scripts/
 │   ├── run-random.sh          # In-container random test worker loop
 │   ├── Dockerfile.tidb        # TiDB/PD/TiFlash/TiCDC test image
 │   ├── Dockerfile.upgrade     # Upgrade test image
-│   ├── Dockerfile.profile     # Heap profile analysis image
 │   └── README.md              # Docker random test operator docs
 ├── env                        # Tiny `make run` wrapper
 ├── gen-tikv-details-dashboard # Regenerates Grafana dashboard JSON + SHA256
@@ -244,8 +243,12 @@ cd scripts/docker-random
 When changing `metrics/grafana/*.dashboard.py`:
 ```bash
 ./scripts/gen-tikv-details-dashboard
-# Commit the resulting .json and .json.sha256 files
+# Commit the resulting tracked .json and .json.sha256 files only
 ```
+
+The command also generates serverless JSON and checksum files as ignored local
+artifacts. Their checksums are validated by `scripts/check-dashboards` when the
+files are present locally.
 
 ## 6. Change management guidance
 

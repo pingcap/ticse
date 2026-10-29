@@ -19,6 +19,7 @@ crc32c = { workspace = true }
 crc32fast = { workspace = true }
 dashmap = { workspace = true }
 encryption_conf_change = { workspace = true }
+fail = { workspace = true }
 file_system = { workspace = true }
 flate2 = { workspace = true }
 fs2 = { workspace = true }
@@ -46,7 +47,6 @@ quick_cache = { workspace = true }
 rand = { workspace = true }
 replication_worker = { workspace = true }
 resource_metering = { workspace = true }
-rfengine = { workspace = true }
 rfenginepb = { workspace = true }
 rfstore = { workspace = true }
 schema = { workspace = true }
@@ -78,3 +78,4 @@ kvengine = { workspace = true, features = ["testexport"] }
 rand = "0.8.3"
 tempfile = { workspace = true }
 test_util = { workspace = true }
+yatp = { workspace = true }

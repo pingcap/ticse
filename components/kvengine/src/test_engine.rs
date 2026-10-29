@@ -78,6 +78,29 @@ impl Drop for TestEngine {
 }
 
 impl TestEngine {
+    /// Clears a memtable-only fixture between cases without starting new
+    /// workers. The shard must be inactive, with no persisted tables or
+    /// live test readers.
+    pub fn reset_memtables(&self, shard_id: u64) {
+        let shard = self.get_shard(shard_id).unwrap();
+        assert!(
+            !shard.is_active(),
+            "disable background flush before resetting a fixture"
+        );
+        let data = shard.get_data();
+        assert!(data.l0_tbls.is_empty());
+        assert!(
+            data.cfs
+                .iter()
+                .all(|cf| cf.levels.iter().all(|level| level.tables.is_empty()))
+        );
+        let empty = data.get_writable_mem_table().new_empty_like();
+        let mut builder = ShardDataBuilder::new(data);
+        builder.set_mem_tbls(vec![empty]);
+        shard.set_data(builder.build());
+        self.refresh_shard_states(&shard);
+    }
+
     pub fn key_builder(&self) -> &KeyBuilder {
         &self.key_builder
     }
@@ -137,8 +160,8 @@ pub fn new_test_engine_opt(
     )
 }
 
-#[cfg(test)]
-pub(crate) fn new_test_engine_opt_with_custom_options(
+/// Builds a test engine with options fixed before construction.
+pub fn new_test_engine_opt_with_custom_options(
     enable_inner_key_off: bool,
     block_size: usize,
     key_prefix: &str,
@@ -152,6 +175,23 @@ pub(crate) fn new_test_engine_opt_with_custom_options(
         None,
         MasterKey::new(&[1u8; 32]),
     )
+}
+
+/// Builds an API V2 test engine whose shard 1 covers `KEYSPACE_ID` with blob
+/// storage enabled for that keyspace.
+#[cfg(test)]
+pub(crate) fn new_test_engine_with_blob(
+    customize: impl FnOnce(&mut Options),
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    let mut tester = EngineTester::new_with_custom_options(true, DEF_BLOCK_SIZE, customize);
+    let mut config = KvEngineConfig::default();
+    config.per_keyspace_configs.push(KvEnginePerKeyspaceConfig {
+        keyspace: KEYSPACE_ID,
+        enable_blob: true,
+        ..Default::default()
+    });
+    Arc::get_mut(&mut tester.core).unwrap().config = config;
+    build_test_engine_from_tester(tester, true, "", None, MasterKey::new(&[1u8; 32]))
 }
 
 #[cfg(test)]

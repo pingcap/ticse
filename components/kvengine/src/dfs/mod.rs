@@ -3,6 +3,7 @@
 
 mod azure;
 mod config;
+mod gcs_oauth;
 mod metrics;
 mod multipart_upload;
 mod remote_cached;
@@ -31,6 +32,7 @@ pub use config::{
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage};
 use farmhash::fingerprint64;
 use file_system;
+pub use gcs_oauth::GcsOAuthDispatcher;
 pub use metrics::*;
 pub use multipart_upload::*;
 use rand::Rng;
@@ -48,6 +50,7 @@ use tokio::runtime::Runtime;
 
 use crate::{
     IoContext,
+    disk_sync_progress::record_local_dir_sync_success,
     table::{
         TxnChunk,
         blobtable::blobtable::BlobTable,
@@ -502,7 +505,7 @@ impl Dfs for InMemFs {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum FileType {
     Sst = 0,
@@ -772,6 +775,7 @@ impl Dfs for LocalFs {
         }
         std::fs::rename(&tmp_file_name, local_file_name)?;
         file_system::sync_dir(&self.dir)?;
+        record_local_dir_sync_success(&self.dir);
         KVENGINE_DFS_THROUGHPUT
             .local
             .put

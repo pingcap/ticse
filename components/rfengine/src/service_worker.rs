@@ -22,14 +22,17 @@ use tikv_util::{
     DFS_WORKER_THREAD_NAME,
     mpsc::{Receiver, SendError, Sender},
     sys::thread::StdThreadBuildWrapper,
-    time::Instant,
+    time::{Instant, monotonic_raw_now_millis},
 };
 
 use crate::{
     BackupTask, CompressionType, DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE, DfsMeter, Error,
     MAX_SNAPSHOT_RLOG_OBJECT_SIZE, NotifyOnDrop, Result, RfEngineConfig, RlogCache,
     bg_service_worker::{CompactTask, CompactWorker, WorkerHandle, backup_callback, wal_file_name},
-    dfs_worker::{Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageWorker},
+    dfs_worker::{
+        Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageTransition,
+        ObjectStorageWorker,
+    },
     log_batch::RaftLogBlock,
     manifest::{Manifest, PeerFile},
     write_batch::PeerBatch,
@@ -138,6 +141,7 @@ pub(crate) struct ServiceWorker {
     lightweight: Arc<AtomicBool>,
     // DFS upload statistics collected by the DFS worker.
     statistics: Arc<DfsMeter>,
+    async_wal_sync_success_at_millis: Arc<AtomicU64>,
 }
 
 impl ServiceWorker {
@@ -152,6 +156,7 @@ impl ServiceWorker {
         lightweight: Arc<AtomicBool>,
         healthy: Healthy,
         compact_rate_limiter: Option<Arc<IoRateLimiter>>,
+        async_wal_sync_success_at_millis: Arc<AtomicU64>,
         #[cfg(any(test, feature = "testexport"))] compact_force_stop: Arc<AtomicBool>,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
     ) -> Self {
@@ -257,6 +262,7 @@ impl ServiceWorker {
             dfs_worker_healthy: healthy,
             lightweight,
             statistics: statistic,
+            async_wal_sync_success_at_millis,
         }
     }
 
@@ -335,18 +341,23 @@ impl ServiceWorker {
     }
 
     fn handle_write(&mut self, wb: Arc<Vec<PeerBatch>>) {
+        let async_wal_sync_success_at_millis = self.async_wal_sync_success_at_millis.clone();
         if let Some(wal_writer) = &mut self.async_wal_writer {
             let old_file_off = wal_writer.file_off;
             let (epoch_id, file_off, rotated) = wal_writer.write_batch(&wb, false).unwrap();
             if rotated {
                 // When rotated, the old file is already synced.
                 self.bytes_since_last_sync = 0;
+                async_wal_sync_success_at_millis
+                    .fetch_max(monotonic_raw_now_millis(), Ordering::Relaxed);
             } else {
                 self.bytes_since_last_sync += file_off - old_file_off;
             }
             if self.bytes_since_last_sync > ASYNC_WRITER_SYNC_SIZE {
                 wal_writer.file().sync_data().unwrap();
                 self.bytes_since_last_sync = 0;
+                async_wal_sync_success_at_millis
+                    .fetch_max(monotonic_raw_now_millis(), Ordering::Relaxed);
             }
             if self.is_lightweight_enabled() {
                 // Send write task to object storage worker.
@@ -488,15 +499,29 @@ impl ServiceWorker {
             let _ = callback.send(Err(Error::Backup("dfs worker is not set".to_string())));
             return;
         };
-        if enabled && self.async_wal_writer.is_none() {
-            let _ = callback.send(Err(Error::Backup(
-                "async wal writer is not set".to_string(),
-            )));
-            return;
-        }
+        let (transition, writer_position) = if enabled {
+            let Some(writer) = self.async_wal_writer.as_ref() else {
+                let _ = callback.send(Err(Error::Backup(
+                    "async wal writer is not set".to_string(),
+                )));
+                return;
+            };
+            let writer_position = (writer.epoch_id, writer.file_off);
+            (
+                ObjectStorageTransition::Enable {
+                    epoch_id: writer_position.0,
+                },
+                Some(writer_position),
+            )
+        } else {
+            (ObjectStorageTransition::Disable, None)
+        };
 
         self.lightweight.store(enabled, Ordering::SeqCst);
-        let task = ObjectStorageTask::SetEnabled { enabled, callback };
+        let task = ObjectStorageTask::SetEnabled {
+            transition,
+            callback,
+        };
         if let Err(SendError(ObjectStorageTask::SetEnabled { callback, .. })) =
             dfs_worker_handle.task_sender.send(task)
         {
@@ -507,12 +532,8 @@ impl ServiceWorker {
 
         // Enable is only a state transition. Reuse the normal Sync message to
         // catch the worker up even when no new write arrives afterwards.
-        if enabled {
-            let writer = self.async_wal_writer.as_ref().unwrap();
-            dfs_worker_handle.try_send(ObjectStorageTask::Sync {
-                epoch_id: writer.epoch_id,
-                file_off: writer.file_off,
-            });
+        if let Some((epoch_id, file_off)) = writer_position {
+            dfs_worker_handle.try_send(ObjectStorageTask::Sync { epoch_id, file_off });
         }
     }
 

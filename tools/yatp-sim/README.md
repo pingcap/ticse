@@ -293,6 +293,10 @@ The simulator creates unregistered Prometheus collectors for both production
 installed on the pool by default to retain the production observation cost,
 and the report reads its fair-queue length histogram at keyspace scope. All
 other report measurements use the simulator-owned task-runtime collectors.
+The production collectors include enqueue-to-dispatch wait for every dispatch
+and active wall time summed across all polls of a completed task. Poll wall-time
+usage is still counted after each poll. These collectors do not change the
+simulator-owned report measurements described below.
 Nothing is registered in the process-global Prometheus registry.
 
 ### Keyspace groups

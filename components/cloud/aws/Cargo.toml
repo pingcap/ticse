@@ -6,11 +6,13 @@ publish = false
 
 [features]
 failpoints = ["fail/failpoints"]
+io-capacity = ["dep:aws-sdk-ec2", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 async-trait = { workspace = true }
 aws-config = { workspace = true }
 aws-credential-types = { workspace = true }
+aws-sdk-ec2 = { workspace = true, optional = true }
 # Note: sts@1.40.0, s3@1.47.0 and kms@1.41.0 is the latest version that supports rustc 1.77...
 # We may update this after we update our rustc.
 aws-sdk-kms = { workspace = true }
@@ -39,6 +41,8 @@ md5 = { workspace = true }
 prometheus = { workspace = true }
 # keep rusoto for aliyun usage
 rusoto_credential = { workspace = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 slog = { workspace = true }
 slog-global = { workspace = true }
 thiserror = { workspace = true }

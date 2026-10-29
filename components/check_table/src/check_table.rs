@@ -145,7 +145,6 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
         None,
         true,
         None,
-        None,
     )
     .unwrap();
     let master_key = cluster.get_master_key();
@@ -539,6 +538,7 @@ impl BackupReader {
             txn_chunk_manager,
             ia_ctx: IaCtx::Disabled(kv.transition_limiter()),
             prepare_type: PrepareType::All,
+            prepare_on_caller: false,
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024),
             columnar_meta_cache: ColumnarMetaCache::default(),

@@ -1,30 +1,14 @@
-# EXTRA_CF Encoding Upgrade (Two-Phase Rollout)
+# EXTRA_CF Transaction-Status Key Encoding
 
-This repository supports **two EXTRA_CF key encodings** for transaction status records:
+Transaction-status reads and writes use one encoding:
+`raw_key + BigEndian(!start_ts)` (TiKV-style `encode_u64_desc`).
+For a given raw key, records sort by descending start timestamp.
 
-- **Legacy**: `raw_key + BigEndian(start_ts.reverse_bits())`
-- **New**: `raw_key + BigEndian(!start_ts)` (TiKV-style `encode_u64_desc`)
+`kvengine::encode_extra_txn_status_key` is the shared encoder. Point lookups
+perform one lookup with this encoding and return no record on a miss.
+There is no fallback to the historical reverse-bits encoding.
 
-Reads are **backward-compatible** (they try both encodings).
-
-Current write behavior:
-- `encode_extra_txn_status_key` uses the **new** TiKV-style descending encoding.
-- Read path remains backward-compatible with both legacy and new encodings.
-
-## Upgrade History
-
-1. **Phase 1 (PR #4464)**: Deployed read-both + write-legacy across all clusters.
-2. **Phase 2 (current)**: Write default switched to `encode_extra_txn_status_key_desc`.
-   Dual-format read logic preserved for historical data compatibility.
-
-## Build
-
-- `cargo build -p tikv-server`
-
-## Notes
-
-- Switching write default to the new format changes **on-disk key encoding** for
-  future `EXTRA_CF` writes.
-- Keep the write switch guarded by a cluster-wide rollout check: only switch
-  after all TiKV servers run a version that can decode both encodings.
-- A later cleanup release can optionally add a migration job to rewrite legacy keys.
+This requires transaction-status records needed by active transactions to use
+the descending encoding. Historical reverse-bits records are not migrated by
+this code, and backups containing such records do not regain point-read
+compatibility when restored.

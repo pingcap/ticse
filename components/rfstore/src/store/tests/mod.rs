@@ -49,6 +49,13 @@ fn cold_test_region() -> metapb::Region {
 }
 
 fn new_test_engines_with_region(region: &metapb::Region) -> (Engines, TempDir) {
+    new_test_engines_with_options(region, |_| {})
+}
+
+pub(crate) fn new_test_engines_with_options(
+    region: &metapb::Region,
+    customize: impl FnOnce(&mut kvengine::Options),
+) -> (Engines, TempDir) {
     let tmp_dir = ::test_util::temp_dir("test_node_", true);
     let data_dir = tmp_dir.path();
 
@@ -80,6 +87,7 @@ fn new_test_engines_with_region(region: &metapb::Region) -> (Engines, TempDir) {
     let kv_cfg = kvengine::config::Config::default();
     let mut kv_opts = kvengine::Options::default();
     kv_opts.local_dirs = vec![data_dir.to_path_buf()];
+    customize(&mut kv_opts);
 
     let kvengine = kvengine::Engine::open(
         dfs,
@@ -139,7 +147,10 @@ impl Transport for MockTransport {
 }
 
 // Initializes a `PeerFsm` instance for testing purposes.
-fn new_test_peer_fsm(engines: Engines, region: &metapb::Region) -> Result<PeerFsm, crate::Error> {
+pub(crate) fn new_test_peer_fsm(
+    engines: Engines,
+    region: &metapb::Region,
+) -> Result<PeerFsm, crate::Error> {
     let read_worker = tikv_util::worker::Worker::new("test-read-worker");
     let read_scheduler = read_worker.start(
         "test-read-worker",
@@ -155,7 +166,7 @@ fn new_test_peer_fsm(engines: Engines, region: &metapb::Region) -> Result<PeerFs
 }
 
 // Builds a `RaftContext` for testing.
-fn new_test_raft_ctx(
+pub(crate) fn new_test_raft_ctx(
     engines: Engines,
     pd_scheduler: Option<tikv_util::worker::Scheduler<PdTask>>,
 ) -> RaftContext {
@@ -189,6 +200,12 @@ fn new_test_raft_ctx(
     );
 
     let background_worker = tikv_util::worker::Worker::new("test-background-worker");
+    let split_check_scheduler = SplitCheckScheduler::start(
+        &background_worker,
+        "test-split-check",
+        engines.kv.clone(),
+        router.clone(),
+    );
 
     // Create schedulers for inspecting latency jitters of disk I/O operations.
     // Since under testing env, the mount path for kvengine and rfengine should
@@ -206,7 +223,6 @@ fn new_test_raft_ctx(
     }
 
     let trans = MockTransport::new();
-    let trans_idle = MockTransport::new();
     let schema_worker = LazyWorker::new("test-schema-worker");
 
     let global_ctx: GlobalContext = GlobalContext {
@@ -217,10 +233,10 @@ fn new_test_raft_ctx(
         router,
         cold_store_liveness: Arc::default(),
         trans: Box::new(trans),
-        trans_idle: Box::new(trans_idle),
         pd_scheduler,
         gc_scheduler: gc_worker.scheduler(),
         schema_scheduler: schema_worker.scheduler(),
+        split_check_scheduler,
         read_scheduler,
         txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler::dummy(),
         coprocessor_host: CoprocessorHost::default(),
@@ -229,10 +245,11 @@ fn new_test_raft_ctx(
         destroying: HashSet::default(),
         engine_total_bytes_written: Arc::new(AtomicU64::new(0)),
         engine_total_keys_written: Arc::new(AtomicU64::new(0)),
+        last_raft_append_success_at_millis: Arc::new(AtomicU64::new(0)),
         busy_apply_status: Arc::new(Mutex::new(BusyApplyStatus {
             busy_apply_peers: HashSet::default(),
             completed_apply_peers_count: Some(0),
         })),
     };
-    RaftContext::new(global_ctx, WorkerType::Main)
+    RaftContext::new(global_ctx)
 }

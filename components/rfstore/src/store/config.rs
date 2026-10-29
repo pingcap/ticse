@@ -15,7 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_with::with_prefix;
 use tikv_util::{
     box_err,
-    config::{ReadableDuration, ReadableSize},
+    config::{ReadableDuration, ReadableSize, cpu_tier_for_default_config},
     sys::{SysQuota, path_in_diff_mount_point},
     warn,
 };
@@ -31,12 +31,14 @@ use time::Duration as TimeDuration;
 /// - Example (OSS defaults): `256 × 4096`.
 const MAX_BATCH_SIZE_PER_TICK: usize = 256 * 4096;
 const RFENGINE_WAL_BATCH_FRAMING_HEADROOM: ReadableSize = ReadableSize::mb(16);
-// An idle worker can overshoot its target by one entry or append message. The
-// main Raft worker and IO worker can each combine it with almost one more
-// target-sized batch.
 const MAX_RFENGINE_WAL_BATCH_DATA_SIZE: ReadableSize =
     ReadableSize(rfengine::WAL_BATCH_SIZE_LIMIT.0 - RFENGINE_WAL_BATCH_FRAMING_HEADROOM.0);
 
+/// Bounds WAL data after Raft-worker and IO-worker aggregation.
+///
+/// The third batch-sized allowance formerly covered idle-worker aggregation.
+/// Keep it as extra headroom so the accepted configuration range stays
+/// unchanged.
 fn max_raft_wal_batch_data_size(
     raft_entry_max_size: ReadableSize,
     raft_max_size_per_msg: ReadableSize,
@@ -78,26 +80,24 @@ pub(crate) fn validate_raft_batch_sizes(
     }
     Ok(())
 }
+const DISK_HANG_TIMEOUT_MIN: ReadableDuration = ReadableDuration::secs(30);
 
 /// For an average Raft message size of 1KB, 262,144 messages will use 256MB of
 /// memory.
 const NOTIFY_CAPACITY_DEF: usize = 262144;
 const RAFT_ENTRY_MAX_SIZE_DEFAULT: ReadableSize = ReadableSize::mb(16);
-// For example, a 16-core TiDB X machine reserves one core for sidecars,
-// leaving a 15-core quota for TiKV.
-const RESERVED_CPU_CORES: f64 = 1.0;
 
 fn default_aux_worker_count(cpu_quota: f64) -> usize {
-    ((cpu_quota + RESERVED_CPU_CORES) / 8.0).floor() as usize
+    cpu_tier_for_default_config(cpu_quota, 8)
 }
 
 fn default_schema_worker_count(cpu_quota: f64) -> usize {
-    (((cpu_quota + RESERVED_CPU_CORES) / 16.0).floor() as usize).max(1)
+    cpu_tier_for_default_config(cpu_quota, 16).max(1)
 }
 
 fn default_apply_batch_system(cpu_quota: f64) -> BatchSystemConfig {
     BatchSystemConfig {
-        pool_size: (((cpu_quota + RESERVED_CPU_CORES) / 2.0).floor() as usize).max(2),
+        pool_size: cpu_tier_for_default_config(cpu_quota, 2).max(2),
         ..Default::default()
     }
 }
@@ -302,6 +302,17 @@ pub struct Config {
     // Old logs in Raft engine needs to be purged periodically.
     #[online_config(skip)]
     pub raft_engine_purge_interval: ReadableDuration,
+    /// If set, rfstore exits when a raft-disk probe cannot complete for this
+    /// long.
+    ///
+    /// The fail-fast monitor always probes the sync WAL directory and also
+    /// probes the rfengine data directory when it is on a different mount
+    /// point. Set this to `0s` to disable disk hang fail-fast explicitly.
+    /// Any non-zero value must be at least 30 seconds.
+    ///
+    /// This config is online-configurable. The monitor reads the latest value
+    /// on each check/probe loop, so updates take effect without restart.
+    pub disk_hang_timeout: Option<ReadableDuration>,
     // When a peer is not responding for this time, leader will not keep entry cache for it.
     #[online_config(skip)]
     pub raft_entry_cache_life_time: ReadableDuration,
@@ -557,6 +568,13 @@ pub struct Config {
     pub pd_heartbeat_tick_interval: ReadableDuration,
     pub pd_store_heartbeat_tick_interval: ReadableDuration,
 
+    /// Enables CMEK data-key auto-rotation tasks on this store. Defaults to
+    /// false. Keyspaces must also opt in through their PD rotation-period
+    /// config. Requires restart; configure consistently on all stores in
+    /// the cluster.
+    #[online_config(skip)]
+    pub enable_cmek_auto_rotation: bool,
+
     /// When a peer is not active for max_peer_down_duration,
     /// the peer is considered to be down and is reported to PD.
     pub max_peer_down_duration: ReadableDuration,
@@ -742,11 +760,14 @@ pub struct Config {
     #[serde(alias = "update_safe_ts_interval")]
     pub update_gc_safe_point_interval: ReadableDuration,
 
+    /// Subscribe to incremental PD GC states. Disabled by default; Starter opts
+    /// in explicitly. Changing the synchronization source requires a restart.
+    #[online_config(skip)]
+    pub enable_watch_gc_states: bool,
+
     /// When mem-table is empty and applied to last index,
     /// if no kv raft log entries exceeds this value, gc will be triggered.
     pub raft_log_gc_no_kv_count: u64,
-
-    pub peer_idle_duration: ReadableDuration,
 
     // Deprecated! This configuration no longer has any effect.
     // It is retained so old configuration files continue to be accepted.
@@ -754,8 +775,6 @@ pub struct Config {
     #[serde(skip_serializing)]
     #[online_config(skip)]
     pub ia_kv_size_discount: f64,
-
-    pub idle_worker_tick_slow: bool,
 
     // Enable kv engine meta persist by diff. Default is false.
     // NOTE: Not support change to disable once enabled.
@@ -785,6 +804,7 @@ impl Default for Config {
             raft_log_gc_count_limit: None,
             raft_log_reserve_max_ticks: 6,
             raft_engine_purge_interval: ReadableDuration::secs(10),
+            disk_hang_timeout: Some(ReadableDuration::minutes(1)),
             raft_entry_cache_life_time: ReadableDuration::secs(30),
             raft_reject_transfer_leader_duration: ReadableDuration::secs(3),
             region_split_check_diff: None,
@@ -872,6 +892,7 @@ impl Default for Config {
             txn_file_lock_active_resolve: TxnFileLockActiveResolveConfig::default(),
             pd_heartbeat_tick_interval: ReadableDuration::minutes(1),
             pd_store_heartbeat_tick_interval: ReadableDuration::secs(10),
+            enable_cmek_auto_rotation: false,
             max_peer_down_duration: ReadableDuration::minutes(10),
             max_leader_missing_duration: ReadableDuration::hours(2),
             abnormal_leader_missing_duration: ReadableDuration::minutes(10),
@@ -917,6 +938,7 @@ impl Default for Config {
             maintenance_tick_interval: ReadableDuration::minutes(1),
             file_gc_compaction_check_tick_interval: ReadableDuration::secs(10),
             update_gc_safe_point_interval: ReadableDuration::secs(60),
+            enable_watch_gc_states: false,
             raft_log_gc_no_kv_count: 4,
             cold_region: ColdRegionConfig::default(),
             min_pending_apply_region_count: 10,
@@ -924,9 +946,7 @@ impl Default for Config {
             startup_peer_per_batch: 10_000,
             startup_batch_region_threshold: 30_000,
             startup_batch_connected_threshold_percent: 90,
-            peer_idle_duration: ReadableDuration::secs(180),
             ia_kv_size_discount: 0.0,
-            idle_worker_tick_slow: true,
             enable_kv_engine_meta_diff: true,
             kv_engine_meta_diff_rewrite_percent: 20,
             skip_storage_size_metrics_threshold: ReadableSize::mb(50),
@@ -935,6 +955,18 @@ impl Default for Config {
 }
 
 impl Config {
+    pub(crate) fn validate_disk_hang_timeout(timeout: Option<ReadableDuration>) -> Result<()> {
+        if let Some(timeout) = timeout {
+            if !timeout.is_zero() && timeout < DISK_HANG_TIMEOUT_MIN {
+                return Err(box_err!(
+                    "raftstore.disk-hang-timeout must be at least {} ms",
+                    DISK_HANG_TIMEOUT_MIN.as_millis()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn new() -> Config {
         Config::default()
     }
@@ -1134,6 +1166,8 @@ impl Config {
             ));
         }
         self.validate_cold_region()?;
+
+        Self::validate_disk_hang_timeout(self.disk_hang_timeout)?;
 
         let election_timeout =
             self.raft_base_tick_interval.as_millis() * self.raft_election_timeout_ticks as u64;
@@ -1373,7 +1407,6 @@ impl Config {
             self.aux_worker_max_util = 12;
 
             self.schema_worker_count = self.schema_worker_count.max(2);
-            self.peer_idle_duration = ReadableDuration::secs(5);
         }
 
         let cpu_cores_quota = SysQuota::cpu_cores_quota().ceil() as usize;
@@ -1440,6 +1473,31 @@ pub(crate) fn get_max_apply_pool_size() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_removed_idle_worker_config_keys_are_ignored() {
+        let cfg: Config =
+            toml::from_str("peer-idle-duration = '1s'\nidle-worker-tick-slow = false").unwrap();
+        assert_eq!(cfg, Config::default());
+        let typed = cfg.typed();
+        assert!(!typed.contains_key("peer_idle_duration"));
+        assert!(!typed.contains_key("idle_worker_tick_slow"));
+        let serialized = toml::to_string(&cfg).unwrap();
+        assert!(!serialized.contains("peer-idle-duration"));
+        assert!(!serialized.contains("idle-worker-tick-slow"));
+    }
+
+    #[test]
+    fn test_watch_gc_states_is_disabled_by_default_and_accepts_startup_config() {
+        assert!(!Config::default().enable_watch_gc_states);
+        let configured: Config = toml::from_str("enable-watch-gc-states = true").unwrap();
+        assert!(configured.enable_watch_gc_states);
+        assert!(
+            !Config::default()
+                .diff(&configured)
+                .contains_key("enable_watch_gc_states")
+        );
+    }
 
     #[test]
     fn test_cold_region_policy_semantics() {
@@ -1574,6 +1632,7 @@ mod tests {
         startup-peer-per-batch = 16
         startup-batch-region-threshold = 20480
         startup-batch-connected-threshold-percent = 95
+        enable-cmek-auto-rotation = true
 
         [txn-file-lock-active-resolve]
         threshold = "45s"
@@ -1607,6 +1666,7 @@ mod tests {
         assert_eq!(cfg.startup_peer_per_batch, 16);
         assert_eq!(cfg.startup_batch_region_threshold, 20_480);
         assert_eq!(cfg.startup_batch_connected_threshold_percent, 95);
+        assert!(cfg.enable_cmek_auto_rotation);
         assert_eq!(
             cfg.txn_file_lock_active_resolve.threshold,
             ReadableDuration::secs(45)
@@ -1811,6 +1871,56 @@ mod tests {
             err.to_string()
                 .contains("startup_batch_connected_threshold_percent must be between 1 and 100")
         );
+    }
+
+    #[test]
+    fn test_validate_disk_hang_timeout() {
+        let mut cfg = Config::new();
+        cfg.disk_hang_timeout = Some(ReadableDuration::millis(999));
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("raftstore.disk-hang-timeout must be at least")
+        );
+
+        let mut cfg = Config::new();
+        cfg.disk_hang_timeout = Some(ReadableDuration::secs(0));
+        cfg.validate(
+            ReadableSize::mb(96),
+            Some(960_000),
+            false,
+            ReadableSize::mb(96),
+        )
+        .unwrap();
+
+        let mut cfg = Config::new();
+        cfg.disk_hang_timeout = Some(ReadableDuration::secs(29));
+        assert!(
+            cfg.validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .is_err()
+        );
+
+        let mut cfg = Config::new();
+        cfg.disk_hang_timeout = Some(ReadableDuration::secs(30));
+        cfg.validate(
+            ReadableSize::mb(96),
+            Some(960_000),
+            false,
+            ReadableSize::mb(96),
+        )
+        .unwrap();
     }
 
     #[test]

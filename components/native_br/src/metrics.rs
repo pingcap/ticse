@@ -47,16 +47,6 @@ lazy_static! {
         register_int_counter!("native_br_restored_data_size", "Restored data size",).unwrap();
     pub static ref NATIVE_BR_RESTORED_KV_SIZE: IntCounter =
         register_int_counter!("native_br_restored_kv_size", "Restored kv size",).unwrap();
-    pub static ref NATIVE_BR_RFENGINE_CACHE_HIT: IntCounter = register_int_counter!(
-        "native_br_rfengine_cache_hit",
-        "Number of rfengine cache hits during restore"
-    )
-    .unwrap();
-    pub static ref NATIVE_BR_RFENGINE_CACHE_MISS: IntCounter = register_int_counter!(
-        "native_br_rfengine_cache_miss",
-        "Number of rfengine cache misses during restore"
-    )
-    .unwrap();
     pub static ref NATIVE_BR_RESTORED_SNAPSHOT_KV_BYTES: IntCounter = register_int_counter!(
         "native_br_restored_snapshot_bytes",
         "Total bytes of restored snapshot"
@@ -129,4 +119,53 @@ lazy_static! {
         &["reason"],
     )
     .unwrap();
+    pub static ref NATIVE_BR_PACKED_READER_SCANNED_SHARDS_TOTAL: IntCounter =
+        register_int_counter!(
+            "native_br_packed_reader_scanned_shards_total",
+            "Total number of shards scanned by packed backup readers"
+        )
+        .unwrap();
+    pub static ref NATIVE_BR_PACKED_READER_EMITTED_KV_TOTAL: IntCounter = register_int_counter!(
+        "native_br_packed_reader_emitted_kv_total",
+        "Total number of key-value pairs emitted by packed backup readers"
+    )
+    .unwrap();
+    pub static ref NATIVE_BR_PACKED_READER_EMITTED_KV_BYTES_TOTAL: IntCounter =
+        register_int_counter!(
+            "native_br_packed_reader_emitted_kv_bytes_total",
+            "Total key and value bytes emitted by packed backup readers"
+        )
+        .unwrap();
+    pub static ref NATIVE_BR_PACKED_READER_SSTS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "native_br_packed_reader_ssts_total",
+        "Total SST observations made by packed backup readers",
+        &["state"],
+    )
+    .unwrap();
+    pub static ref NATIVE_BR_PACKED_READER_SST_BYTES_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "native_br_packed_reader_sst_bytes_total",
+            "Total SST byte hints observed by packed backup readers",
+            &["state"],
+        )
+        .unwrap();
+    pub static ref NATIVE_BR_PACKED_READER_OBJECT_READS_TOTAL: IntCounter = register_int_counter!(
+        "native_br_packed_reader_object_reads_total",
+        "Total number of object reads attempted by packed backup readers"
+    )
+    .unwrap();
+    pub static ref NATIVE_BR_PACKED_READER_OBJECT_READ_BYTES_TOTAL: IntCounter =
+        register_int_counter!(
+            "native_br_packed_reader_object_read_bytes_total",
+            "Total bytes returned by successful packed backup reader object reads"
+        )
+        .unwrap();
+    pub static ref NATIVE_BR_PACKED_READER_PHASE_DURATION_SECONDS: HistogramVec =
+        register_histogram_vec!(
+            "native_br_packed_reader_phase_duration_seconds",
+            "Duration of packed backup reader operations in seconds",
+            &["phase"],
+            exponential_buckets(0.001, 2.0, 20).unwrap()
+        )
+        .unwrap();
 }

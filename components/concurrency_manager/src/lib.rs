@@ -22,7 +22,6 @@ use std::{
     fmt::Display,
     future::Future,
     mem::MaybeUninit,
-    ops::DerefMut,
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -517,14 +516,13 @@ impl ConcurrencyManager {
     }
 
     pub fn replace_backup_ts(&self, backup_ts: TimeStamp) -> bool /* replaced */ {
-        // Hold the write lock when insert into `backup_ts_set`.
-        // Otherwise, a concurrent request will miss to wait for the old backup_ts.
-        // Be cautious for deadlock. There is another lock in
-        // `TrackedBackupTsSet::insert()`.
-        let mut curr = self.latest_backup_ts.write();
-        if curr.get() < backup_ts {
-            let old = std::mem::replace(curr.deref_mut(), TrackedBackupTs::new(backup_ts));
-            self.old_backup_ts_set.insert(old);
+        // Hold the write lock when inserting into `old_backup_ts_set`.
+        // Otherwise, a concurrent request can miss waiting for the old backup_ts.
+        let mut current_backup_ts = self.latest_backup_ts.write();
+        if current_backup_ts.get() < backup_ts {
+            let old_backup_ts =
+                std::mem::replace(&mut *current_backup_ts, TrackedBackupTs::new(backup_ts));
+            self.old_backup_ts_set.insert(old_backup_ts);
             true
         } else {
             false
@@ -570,18 +568,18 @@ impl ConcurrencyManager {
     }
 }
 
-/// The backup timestamp using reference counting to track the transactions
-/// which has checked `commit_ts` with it but not applied yet.
+/// The backup timestamp using reference counting to track transactions that
+/// have checked `commit_ts` against it but have not applied yet.
 #[derive(Clone)]
-pub struct TrackedBackupTs(Arc<AtomicU64>);
+pub struct TrackedBackupTs(Arc<TimeStamp>);
 
 impl TrackedBackupTs {
     pub fn new(ts: TimeStamp) -> Self {
-        TrackedBackupTs(Arc::new(AtomicU64::new(ts.into_inner())))
+        TrackedBackupTs(Arc::new(ts))
     }
 
     pub fn get(&self) -> TimeStamp {
-        TimeStamp::new(self.0.load(Ordering::SeqCst))
+        *self.0
     }
 
     pub fn external_ref_count(&self) -> usize {
@@ -803,7 +801,11 @@ impl TimeProvider for CoarseInstantTimeProvider {
 
 #[cfg(test)]
 mod tests {
-    use std::{future::ready, sync::Mutex};
+    use std::{
+        future::ready,
+        sync::{Barrier, Mutex},
+        thread,
+    };
 
     use futures::FutureExt;
     use txn_types::LockType;
@@ -917,6 +919,54 @@ mod tests {
         );
         assert!(!cm.replace_backup_ts(1.into()));
         assert!(cm.replace_backup_ts(20.into()));
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_backup_ts_replacements_track_old_readers() {
+        let cm = ConcurrencyManager::new_with_config(
+            10.into(),
+            DEFAULT_LIMIT_VALID_DURATION,
+            ActionOnInvalidMaxTs::Panic,
+            None,
+            DEFAULT_LIMIT_VALID_DURATION + Duration::from_secs(1),
+            true,
+        );
+        let initial_backup_ts = cm.get_latest_backup_ts().unwrap();
+        let barrier = Arc::new(Barrier::new(3));
+
+        thread::scope(|scope| {
+            for backup_ts in [20, 30] {
+                let cm = cm.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    cm.replace_backup_ts(backup_ts.into());
+                });
+            }
+            barrier.wait();
+        });
+
+        assert_eq!(cm.get_latest_backup_ts().unwrap().get(), 30.into());
+        assert!(
+            !cm.wait_old_backup_ts_released(
+                30.into(),
+                Duration::from_millis(10),
+                Duration::MAX,
+                Duration::from_millis(1),
+            )
+            .await
+        );
+
+        drop(initial_backup_ts);
+        assert!(
+            cm.wait_old_backup_ts_released(
+                30.into(),
+                Duration::from_millis(10),
+                Duration::MAX,
+                Duration::from_millis(1),
+            )
+            .await
+        );
     }
 
     #[tokio::test]

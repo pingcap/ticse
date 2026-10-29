@@ -87,13 +87,17 @@ const UNREACHABLE_BACKOFF: Duration = Duration::from_secs(10);
 // Only when the count of regions which finish applying logs exceed
 // the threshold, can the raftstore supply service.
 const STORE_CHECK_COMPLETE_APPLY_REGIONS_PERCENT: u64 = 99;
+const SPLIT_CHECK_PENDING_CAPACITY: usize = 1;
 
 struct Workers {
     pd_worker: LazyWorker<PdTask>,
     gc_worker: LazyWorker<GcTask>,
     schema_worker: LazyWorker<SchemaTask>,
     read_worker: tikv_util::worker::Worker,
+    split_check_worker: tikv_util::worker::Worker,
     disk_check_dispatch_worker: tikv_util::worker::Worker,
+    fail_fast_check_worker: tikv_util::worker::Worker,
+    fail_fast_monitor: Option<FailFastMonitor>,
     coprocessor_host: CoprocessorHost,
 }
 
@@ -141,7 +145,6 @@ impl RaftBatchSystem {
         meta: metapb::Store,
         engines: Engines,
         trans: Box<dyn Transport>,
-        trans_idle: Box<dyn Transport>,
         pd_client: Arc<dyn PdClient>,
         pd_worker: LazyWorker<PdTask>,
         txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
@@ -248,12 +251,27 @@ impl RaftBatchSystem {
         let read_runner = ReadRunner::new(engines.raft.clone(), self.router.clone());
         let read_scheduler = read_worker.start("async-read-worker", read_runner);
 
+        let split_check_worker = Builder::new("split-check")
+            .thread_count(1)
+            .pending_capacity(SPLIT_CHECK_PENDING_CAPACITY)
+            .create();
+        let split_check_scheduler = SplitCheckScheduler::start(
+            &split_check_worker,
+            "split-check",
+            engines.kv.clone(),
+            self.router.clone(),
+        );
+
+        let last_raft_append_success_at_millis = Arc::new(AtomicU64::new(0));
         let mut workers = Workers {
             pd_worker,
             gc_worker,
             schema_worker,
             read_worker,
+            split_check_worker,
             disk_check_dispatch_worker,
+            fail_fast_check_worker: Builder::new("fail_fast_check").thread_count(1).create(),
+            fail_fast_monitor: None,
             coprocessor_host: coprocessor_host.clone(),
         };
         let pd_scheduler = workers.pd_worker.scheduler();
@@ -266,10 +284,10 @@ impl RaftBatchSystem {
             router: self.router.clone(),
             cold_store_liveness,
             trans,
-            trans_idle,
             pd_scheduler,
             gc_scheduler,
             schema_scheduler,
+            split_check_scheduler,
             read_scheduler,
             txn_file_lock_resolve_scheduler,
             coprocessor_host,
@@ -278,6 +296,7 @@ impl RaftBatchSystem {
             destroying: HashSet::default(),
             engine_total_bytes_written: Arc::new(AtomicU64::new(0)),
             engine_total_keys_written: Arc::new(AtomicU64::new(0)),
+            last_raft_append_success_at_millis,
             busy_apply_status: Arc::new(Mutex::new(BusyApplyStatus {
                 busy_apply_peers: HashSet::default(),
                 completed_apply_peers_count: Some(0),
@@ -307,7 +326,7 @@ impl RaftBatchSystem {
         }
         drop(readers);
         let mut store_ctx = StoreContext::new(
-            RaftContext::new(ctx.clone(), WorkerType::Main),
+            RaftContext::new(ctx.clone()),
             store_meta,
             startup_batch_state,
         );
@@ -340,7 +359,6 @@ impl RaftBatchSystem {
             health_controller,
         );
         assert!(workers.pd_worker.start(pd_runner));
-        self.workers = Some(workers);
 
         #[derive(Clone)]
         struct ApplyPoolCtx {
@@ -396,6 +414,50 @@ impl RaftBatchSystem {
             .build_future_pool();
         self.apply_pool = Some(apply_pool);
 
+        // Build one symmetric target list for the fail-fast monitor while
+        // keeping the producer-side differences explicit:
+        // - all sync WAL dirs share the aggregate `rfengine.persist` progress veto
+        // - raft data is probed only when it lives on a different mount
+        // - kv contributes one target per independent local dir
+        let mut fail_fast_targets = ctx
+            .engines
+            .raft
+            .sync_wal_dirs()
+            .into_iter()
+            .map(|dir| {
+                FailFastTarget::raft_wal(
+                    dir.to_path_buf(),
+                    ctx.last_raft_append_success_at_millis.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        if path_in_diff_mount_point(rfdb_dir_str, rf_wal_dir_str) {
+            fail_fast_targets.push(FailFastTarget::raft_data(
+                rfdb_dir.unwrap().to_path_buf(),
+                ctx.engines.raft.async_wal_sync_success_at_millis(),
+            ));
+        }
+        fail_fast_targets.extend(
+            engines
+                .kv
+                .local_disk_sync_progress_targets()
+                .into_iter()
+                .filter(|(dir, _)| {
+                    path_in_diff_mount_point(rfdb_dir.unwrap(), dir)
+                        && path_in_diff_mount_point(rf_wal_dir.unwrap(), dir)
+                })
+                .map(|(dir, last_sync_success_at_millis)| {
+                    FailFastTarget::kv(dir, last_sync_success_at_millis)
+                }),
+        );
+        let fail_fast_monitor = FailFastMonitor::new(
+            cfg.clone(),
+            fail_fast_targets,
+            workers.fail_fast_check_worker.clone(),
+        )?;
+        workers.fail_fast_monitor = Some(fail_fast_monitor);
+        self.workers = Some(workers);
+
         let (mut io_worker, io_sender) = IoWorker::new(
             ctx.engines.raft.clone(),
             self.router.clone(),
@@ -404,6 +466,7 @@ impl RaftBatchSystem {
             ctx.cfg.value().io_worker_min_write_duration.0,
             ctx.cfg.value().store_io_notify_capacity,
             ctx.cfg.value().waterfall_metrics,
+            ctx.last_raft_append_success_at_millis.clone(),
         );
         self.io_sender = Some(io_sender.clone());
         let props = tikv_util::thread_group::current_properties();
@@ -470,12 +533,17 @@ impl RaftBatchSystem {
         }
         self.apply_pool.as_ref().unwrap().shutdown();
         let mut workers = self.workers.take().unwrap();
+        workers.split_check_worker.stop();
         // Wait all workers finish.
         workers.gc_worker.stop();
         workers.pd_worker.stop();
         workers.schema_worker.stop();
         workers.read_worker.stop();
         workers.disk_check_dispatch_worker.stop();
+        if let Some(monitor) = workers.fail_fast_monitor.as_ref() {
+            monitor.stop();
+        }
+        workers.fail_fast_check_worker.stop();
         fail_point!("after_shutdown_apply");
         workers.coprocessor_host.shutdown();
     }
@@ -673,7 +741,22 @@ impl RaftBatchSystem {
             .kv
             .update_memtables_usage(kv_store_usage_stats.mem_tables_memory_usage);
         if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
-            mgr.notify_total_data_size(kv_store_usage_stats.ia.data_size);
+            // Online config only publishes desired IA cache settings. This
+            // periodic stats task is the sole runtime reconciler of live caps.
+            // IA subdirectories can be mounted separately from KV data paths.
+            // Sample their physical total, without the store capacity limit.
+            match disk::get_disks_stats(mgr.main_store_paths()) {
+                Ok((total, available)) => {
+                    if let Err(err) = mgr.notify_total_data_size(
+                        kv_store_usage_stats.ia.data_size,
+                        total,
+                        available,
+                    ) {
+                        warn!("refresh IA disk cache capacity failed"; "err" => ?err);
+                    }
+                }
+                Err(err) => warn!("sample IA disk capacity failed"; "err" => ?err),
+            }
         }
         for &id_ver in &kv_store_usage_stats.ready_destroy_range_shards {
             if let Ok(shard) = engines.kv.get_shard_with_ver(id_ver.id, id_ver.ver) {
@@ -1125,10 +1208,10 @@ pub(crate) struct GlobalContext {
     pub(crate) router: RaftRouter,
     pub(crate) cold_store_liveness: Arc<ColdStoreLiveness>,
     pub(crate) trans: Box<dyn Transport>,
-    pub(crate) trans_idle: Box<dyn Transport>,
     pub(crate) pd_scheduler: Scheduler<PdTask>,
     pub(crate) gc_scheduler: Scheduler<GcTask>,
     pub(crate) schema_scheduler: Scheduler<SchemaTask>,
+    pub(crate) split_check_scheduler: SplitCheckScheduler,
     pub(crate) read_scheduler: Scheduler<crate::store::worker::ReadTask>,
     pub(crate) txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
     pub(crate) coprocessor_host: CoprocessorHost,
@@ -1140,6 +1223,7 @@ pub(crate) struct GlobalContext {
     pub(crate) destroying: HashSet<u64>,
     pub(crate) engine_total_bytes_written: Arc<AtomicU64>,
     pub(crate) engine_total_keys_written: Arc<AtomicU64>,
+    pub(crate) last_raft_append_success_at_millis: Arc<AtomicU64>,
     pub(crate) busy_apply_status: Arc<Mutex<BusyApplyStatus>>,
 }
 
@@ -1466,8 +1550,6 @@ pub(crate) struct RaftContext {
     pub(crate) current_time: Option<Timespec>,
     pub(crate) raft_metrics: RaftMetrics,
     pub(crate) cfg: Config,
-    pub(crate) worker_type: WorkerType,
-    pub(crate) pending_idles: Vec<u64>,
     pub(crate) peer_tick_schedule_updates: Vec<PeerTickScheduleUpdate>,
     pub(crate) cfg_tracker: Tracker<Config>,
 }
@@ -1479,13 +1561,6 @@ pub(crate) struct PeerTickScheduleUpdate {
     pub(crate) cold_leader_probe_task: Option<ColdLeaderProbeTask>,
 }
 
-#[derive(PartialEq)]
-pub(crate) enum WorkerType {
-    Main,
-    Idle,
-    Aux,
-}
-
 // There is only one StoreContext owned by the main raft worker.
 pub(crate) struct StoreContext {
     pub(crate) raft_ctx: RaftContext,
@@ -1493,8 +1568,6 @@ pub(crate) struct StoreContext {
     active_tick_regions: Vec<HashSet<u64>>,
     pub(crate) store_meta: Arc<Mutex<StoreMeta>>,
     pub(crate) startup_batch_state: StartupBatchState,
-    pub(crate) idle_regions: HashSet<u64>,
-    pub(crate) idle_sender: Option<Sender<(u64, Box<PeerMsg>)>>,
 }
 
 pub(crate) const PEER_SEGMENTS: usize = 128;
@@ -1511,8 +1584,6 @@ impl StoreContext {
             peers: vec![HashMap::new(); PEER_SEGMENTS],
             store_meta,
             startup_batch_state,
-            idle_regions: HashSet::new(),
-            idle_sender: None,
         }
     }
 
@@ -1539,7 +1610,6 @@ impl StoreContext {
         let idx = Self::region_idx(region_id);
         self.peers[idx].remove(&region_id);
         self.active_tick_regions[idx].remove(&region_id);
-        self.idle_regions.remove(&region_id);
     }
 
     pub(crate) fn active_tick_regions(&self, segment: usize) -> &HashSet<u64> {
@@ -1582,7 +1652,7 @@ impl DerefMut for StoreContext {
 }
 
 impl RaftContext {
-    pub(crate) fn new(global: GlobalContext, worker_type: WorkerType) -> Self {
+    pub(crate) fn new(global: GlobalContext) -> Self {
         let cfg = global.cfg.value().clone();
         let cfg_tracker = global.cfg.clone().tracker("raft-context".to_string());
         Self {
@@ -1595,9 +1665,7 @@ impl RaftContext {
             current_time: None,
             raft_metrics: RaftMetrics::new(cfg.waterfall_metrics),
             cfg,
-            pending_idles: vec![],
             peer_tick_schedule_updates: vec![],
-            worker_type,
             cfg_tracker,
         }
     }
@@ -1875,18 +1943,6 @@ impl<'a> StoreMsgHandler<'a> {
             .store_msg
             .observe(duration_to_sec(event_started_at.saturating_elapsed()));
         apply_region
-    }
-
-    fn need_wake_up_idle(&mut self, msg: &StoreMsg) -> Option<u64> {
-        match msg {
-            StoreMsg::SnapshotReady(region_id) => Some(*region_id),
-            StoreMsg::ApplyResult { region_id, .. } => Some(*region_id),
-            StoreMsg::DependentsEmpty(region_id) => Some(*region_id),
-            StoreMsg::PrepareMerge { region_id, .. } => Some(*region_id),
-            StoreMsg::CheckMerge(region_id) => Some(*region_id),
-            _ => None,
-        }
-        .filter(|id| self.ctx.idle_regions.contains(id))
     }
 
     fn on_tick(&mut self) {
@@ -2427,11 +2483,7 @@ impl<'a> StoreMsgHandler<'a> {
                 .collect::<Vec<_>>();
         drop(store_meta);
         for id in affected_regions {
-            // Idle and cold peers are removed from the active tick set. Keep the
-            // idle check as a defensive guard for transitions in progress.
-            if self.ctx.idle_regions.contains(&id) {
-                continue;
-            }
+            // Cold peers are already excluded by the active tick set.
             self.ctx.global.router.report_unreachable(id, store_id);
         }
     }
@@ -3537,6 +3589,13 @@ impl<'a> StoreMsgHandler<'a> {
             &mut peer_fsm.peer,
             RegionChangeReason::CommitMerge,
         );
+        // The source leader on another store may have served reads at a ts newer than
+        // this store's max ts, so re-sync max ts before async-commit or 1PC on the
+        // merged range. Do it after `set_region` so the sync status carries the
+        // merged epoch version.
+        peer_fsm
+            .peer
+            .require_updating_max_ts(&self.ctx.global.pd_scheduler);
 
         // After the region commit merged, the region's key range is extended and the
         // region's `safe_ts` should reset to `min(source_safe_ts, target_safe_ts)`

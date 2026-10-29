@@ -107,7 +107,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
         let rows = key_locks.len();
         let mut released_locks = ReleasedLocks::new();
         let mut known_txn_status = vec![];
-        for (current_key, current_lock) in key_locks {
+        for (index, (current_key, current_lock)) in key_locks.into_iter().enumerate() {
             txn.start_ts = current_lock.ts;
             reader.start_ts = current_lock.ts;
             let commit_ts = *txn_status
@@ -174,6 +174,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
                 scan_key = Some(current_key);
                 break;
             }
+            super::check_command_batch_reschedule(index + 1).await;
         }
 
         known_txn_status.sort();
@@ -193,6 +194,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
                 cmd: Command::ResolveLockReadPhase(next_cmd),
             }
         };
+        let shared_lock_upgrade_hints = txn.take_shared_lock_upgrade_hints();
         let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::ResolveLock);
@@ -206,6 +208,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
             lock_info: vec![],
             released_locks,
             new_acquired_locks: vec![],
+            shared_lock_upgrade_hints,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             known_txn_status,

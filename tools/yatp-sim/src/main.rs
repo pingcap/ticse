@@ -105,7 +105,7 @@ fn main() -> Result<()> {
         thread::sleep(config.cooldown_duration.0);
     }
     drop(handle);
-    read_pool.shutdown();
+    drop(read_pool);
     let report_data = result?;
     report::write_reports(&report_data)?;
     metrics::print_run_summary(&report_data);

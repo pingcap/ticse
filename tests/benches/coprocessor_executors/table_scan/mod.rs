@@ -21,6 +21,7 @@ use tikv::{
     coprocessor::dag::TikvStorage,
     storage::{
         PrewriteResult, Statistics, Storage, TestStorageBuilder, TxnStatus,
+        config::StorageRuntimeConfig,
         lock_manager::MockLockManager,
         txn::{CloudStore, commands},
     },
@@ -238,7 +239,15 @@ fn build_kvengine_executor(
         .get_snap_access(1)
         .unwrap();
     let region_snapshot = RegionSnapshot::from_snapshot(kvengine_snap.clone(), None, None);
-    let store = KvengineBenchStore::new(region_snapshot, u64::MAX, TsSet::default(), false, false);
+    let store = KvengineBenchStore::new(
+        region_snapshot,
+        u64::MAX,
+        TsSet::default(),
+        TsSet::default(),
+        false,
+        false,
+        StorageRuntimeConfig::default(),
+    );
     let mut executor = BatchTableScanExecutor::<_, ApiV2>::new(
         black_box(TikvStorage::new(store, false)),
         black_box(Arc::new(EvalConfig::default())),

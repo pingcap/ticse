@@ -104,6 +104,7 @@ fn test_replication_worker_ensure_pinned_shards_event_driven() {
         .unwrap();
 
     let mut worker_conf = cloud_worker::Config::default();
+    worker_conf.io_capacity.enabled = false;
     worker_conf.addr = format!("127.0.0.1:{worker_port}");
     worker_conf.pd = PdConfig::new(cluster.pd_endpoints().to_vec());
     worker_conf.dfs = dfs_config.clone();
