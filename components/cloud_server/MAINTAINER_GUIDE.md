@@ -166,7 +166,7 @@ These are configured to isolate workloads and avoid starvation.
 
 Thread pools used by cloud_server.
 - gRPC worker threads (grpcio env, sized by cpu_cores quota and grpc_concurrency_factor).
-- Read pools (unified read pool, tokio or yatp based).
+- Read pools (unified yatp read pool).
 - Scheduler worker pool, which defaults to a dedicated pool and only reuses
   the unified read pool when `storage.use-separated-scheduler-pool` is false.
 - Debug thread pool (used by diagnostics).
@@ -188,8 +188,6 @@ Worker loops and schedulers.
 - Resource metering workers (recorder, reporter, single target).
 
 Read pool selection.
-- Unified read pool can run on tokio or yatp based on config.
-- The choice is made during init_servers and affects storage reads.
 - `storage.enable-get-in-read-pool` controls whether transactional point-get
   storage work executes as one task in the unified read pool. It can be changed
   online. Keyspace fairness takes precedence and always sends that task through
@@ -375,7 +373,7 @@ It builds storage, coprocessor, lock manager, and the gRPC server.
 
 Key wiring steps.
 - Create LockManager and register deadlock observer hooks.
-- Build unified read pool (tokio or yatp).
+- Build the unified yatp read pool.
 - Create debug thread pool shared by diagnostics service.
 - Initialize resource metering recorder, reporter, and sink workers.
 - Register ConfigController modules for resource metering and the
@@ -584,8 +582,7 @@ default permit count is the larger of the available CPU count and four.
 When keyspace fairness is enabled, the endpoint does not install this
 process-global semaphore. The fair YATP path instead uses
 `readpool.unified.keyspace-fairness.max-tasks-per-keyspace`, so a global waiter
-cannot sit in front of keyspace selection. Tokio read pools keep their existing
-behavior and do not install the semaphore.
+cannot sit in front of keyspace selection.
 
 ### Concurrency manager and lock tracking
 ConcurrencyManager is initialized using PD TSO.
@@ -1086,12 +1083,18 @@ The status server accepts either plain or TLS connections.
 It uses the PD security manager to build the acceptor.
 
 Certificate gating.
-- Most endpoints require a valid peer cert by CN allowlist.
-- Some GET endpoints are allowed without cert.
+- With TLS and a nonempty CN allowlist, protected endpoints require a trusted
+  client certificate with an exactly matching subject CN. Missing or unsupported
+  CNs return HTTP 403. Without TLS or with an empty allowlist, this gate is skipped.
+- TLS handshakes stay optional for client certificates so public GET endpoints
+  remain accessible. Hyper captures a shared peer identity before the lazy
+  handshake; the TLS stream fills it before processing the first HTTP request.
+- Authorization runs per request, including on reused connections and before
+  failpoint dispatch. See [authorization.rs](src/status_server/authorization.rs).
 
 Allowlist behavior.
-- If cert_allowed_cn is empty, the check is skipped.
-- If present, common name must match allowed patterns.
+- Supported certificates and renewal templates use UTF8String or PrintableString
+  CNs; legacy DirectoryString encodings are rejected on protected endpoints.
 
 Endpoints allowed without cert.
 - /metrics
@@ -1340,7 +1343,8 @@ Understanding them is key to safe changes.
 - Paused stores return DiscardReason::Paused and do not reconnect.
 
 ### Status server failure modes
-- Missing TLS or invalid cert returns 403 for sensitive endpoints.
+- With TLS and a nonempty CN allowlist, absent or disallowed client identities
+  return 403 for protected endpoints; untrusted certificates fail the handshake.
 - DFS file reads can fail with too many concurrent requests.
 - PD stats failures return stale data until max TTL expires.
 

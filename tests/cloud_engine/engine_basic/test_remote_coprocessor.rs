@@ -289,12 +289,91 @@ fn test_analyze(#[case] enable_ia: bool) {
     req.set_tp(REQ_TYPE_ANALYZE);
     req.set_data(analyze_req.write_to_bytes().unwrap());
 
-    let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
+    let snapshot =
+        dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges.clone());
 
-    match dag_test.execute(snapshot, req) {
+    match dag_test.execute(snapshot, req.clone()) {
         Ok(_) => info!("Analyze Ok."),
         Err(e) => panic!("Analyze failed: {:?}!", e),
     }
+
+    // A tiny rate keeps a row with probability 2^-52, so it exercises empty
+    // samples without a random assertion. Histogram rows come only from the
+    // rows selected for NDV: Bernoulli sampling keeps each at
+    // sample_rate / ndv_rate, and the reservoir sees only those rows.
+    analyze_req.set_tp(tipb::AnalyzeType::TypeFullSampling);
+    // One step below 1 still uses the sampled path, but it skips a row only
+    // with probability 2^-52. Thus all rows are selected.
+    let all_rows_rate = 1.0 - f64::EPSILON;
+    for (ndv_rate, sample_rate, sample_size) in [
+        (all_rows_rate, all_rows_rate, 0),
+        (f64::MIN_POSITIVE, f64::MIN_POSITIVE, 0),
+        (0.5, f64::MIN_POSITIVE, 0),
+        (0.5, 0.5, 0),
+        (0.5, 0.0, 5),
+    ] {
+        let col_req = analyze_req.mut_col_req();
+        col_req.set_ndv_rate(ndv_rate);
+        col_req.set_sample_rate(sample_rate);
+        col_req.set_sample_size(sample_size);
+        col_req.set_sketch_size(1000);
+        req.set_data(analyze_req.write_to_bytes().unwrap());
+        let snapshot =
+            dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges.clone());
+        let resp = dag_test.execute(snapshot, req.clone()).unwrap();
+        let mut analyze_resp = tipb::AnalyzeColumnsResp::default();
+        analyze_resp.merge_from_bytes(resp.get_data()).unwrap();
+        let collector = analyze_resp.get_row_collector();
+        assert_eq!(collector.get_count(), 11);
+        assert!(collector.has_ndv_sample_count());
+        let selected = collector.get_ndv_sample_count();
+        if ndv_rate == f64::MIN_POSITIVE {
+            assert_eq!(selected, 0);
+        }
+        if ndv_rate == all_rows_rate {
+            assert_eq!(selected, 11);
+        }
+        // A ratio of 1 keeps every selected row, and a tiny one keeps none.
+        let histogram_rows = if sample_size > 0 {
+            selected.min(sample_size)
+        } else if sample_rate >= ndv_rate {
+            selected
+        } else {
+            0
+        };
+        assert_eq!(collector.get_samples().len(), histogram_rows as usize);
+        assert_eq!(
+            collector.get_fm_sketch()[0].get_hashset().len(),
+            selected as usize
+        );
+        assert!(collector.get_fm_sketch()[0].get_multi_hashset().is_empty());
+        // Every row has count 0, so a second selected row makes its hash repeated.
+        let counts = &collector.get_fm_sketch()[2];
+        assert_eq!(counts.get_hashset().len(), usize::from(selected == 1));
+        assert_eq!(counts.get_multi_hashset().len(), usize::from(selected > 1));
+        // Sizes describe all visible rows.
+        assert_eq!(
+            collector.get_total_size()[0],
+            if selected == 0 { 0 } else { 88 }
+        );
+    }
+
+    // A rate of 1 selects every row, so it is the same as no rate.
+    let col_req = analyze_req.mut_col_req();
+    col_req.set_ndv_rate(1.0);
+    col_req.set_sample_rate(1.0);
+    col_req.set_sample_size(0);
+    req.set_data(analyze_req.write_to_bytes().unwrap());
+    let snapshot =
+        dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges.clone());
+    let resp = dag_test.execute(snapshot, req.clone()).unwrap();
+    let mut analyze_resp = tipb::AnalyzeColumnsResp::default();
+    analyze_resp.merge_from_bytes(resp.get_data()).unwrap();
+    let collector = analyze_resp.get_row_collector();
+    assert!(!collector.has_ndv_sample_count());
+    assert_eq!(collector.get_count(), 11);
+    assert_eq!(collector.get_samples().len(), 11);
+    assert_eq!(collector.get_total_size()[0], 88);
     dag_test.check_ia();
 }
 
@@ -370,6 +449,7 @@ fn test_ia_prefetch_on_yatp(#[case] prepare_on_caller: bool) {
         .expect("first IA prefetch on Yatp timed out")
         .unwrap()
         .unwrap()
+        .0
         .unwrap();
     assert!(first_cache_hit < 1.0);
 
@@ -391,6 +471,7 @@ fn test_ia_prefetch_on_yatp(#[case] prepare_on_caller: bool) {
         .expect("second IA prefetch on Yatp timed out")
         .unwrap()
         .unwrap()
+        .0
         .unwrap();
     assert_eq!(second_cache_hit, 1.0);
 
@@ -550,7 +631,7 @@ fn test_non_ia_region_prefetch_skips_ia_remote_read_charge_when_worker_ia_enable
     );
 
     let charged_bytes_before = dag_test.ia_remote_read_total_bytes_consumed();
-    let cache_hit = dag_test
+    let (cache_hit, _prefetched) = dag_test
         .ctx
         .rt
         .block_on(tikv::coprocessor::prefetch_ia_remote_segments(
@@ -602,7 +683,7 @@ fn test_ia_region_prefetch_charges_ia_remote_read_after_snapshot_round_trip() {
     let snap_access = dag_test.get_snap_access(start_ts, vec![key_range.clone()]);
     assert!(snap_access.from_ia_region());
     let charged_bytes_before = dag_test.ia_remote_read_total_bytes_consumed();
-    let cache_hit = dag_test
+    let (cache_hit, _prefetched) = dag_test
         .ctx
         .rt
         .block_on(tikv::coprocessor::prefetch_ia_remote_segments(
@@ -3025,8 +3106,9 @@ impl<'a> DagTest<'a> {
                     .await
                     .map_err(|e| CopError::Other(format!("Failed to construct snapshot: {}", e)))?;
 
+                    let mut prefetched_segments = Vec::new();
                     if self.snap_ctx.ia_ctx.is_enabled() {
-                        tikv::coprocessor::prefetch_ia_remote_segments(
+                        prefetched_segments = tikv::coprocessor::prefetch_ia_remote_segments(
                             &tag,
                             &self.snap_ctx,
                             &snap_access,
@@ -3034,7 +3116,8 @@ impl<'a> DagTest<'a> {
                             Deadline::from_now(Duration::from_secs(60)),
                         )
                         .await
-                        .unwrap();
+                        .unwrap()
+                        .1;
                     }
 
                     let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
@@ -3045,6 +3128,7 @@ impl<'a> DagTest<'a> {
                         req, None, self.max_handle_duration, u64::MAX, snap
                     )
                     .await;
+                    drop(prefetched_segments);
                     drop(mem_limiter_guard);
                     res.map(|mut result| result.response.consume())
                 })

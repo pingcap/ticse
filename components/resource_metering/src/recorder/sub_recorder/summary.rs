@@ -120,7 +120,7 @@ impl SubRecorder for SummaryRecorder {
             // blocking needs to reflect in real time how many keys have been read
             // currently)
             if let Some(t) = ls.attached_tag.load_full() {
-                if t.extra_attachment.is_empty() {
+                if t.extra_attachment().is_empty() {
                     return;
                 }
                 let s = ls.summary_cur_record.take_and_reset();

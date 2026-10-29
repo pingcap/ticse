@@ -147,10 +147,6 @@
 ## Ignored when `readpool.unified.keyspace-fairness.enabled` is true.
 # max-tasks-per-worker = 2000
 
-## Whether to use Tokio instead of YATP for the unified read pool.
-## YATP is the default; set this to true to switch back to Tokio.
-# use-tokio = false
-
 ## Whether to enable keyspace-level metrics for the YATP read pool.
 ## This is independent of keyspace fairness and disabled by default to avoid
 ## creating one persistent metric series per keyspace.
@@ -187,6 +183,13 @@
 ## A shorter slice lets a keyspace that is behind on virtual time reach the
 ## worker sooner, at the cost of rescheduling long tasks more often.
 # max-time-slice-us = 1000
+
+## Maximum number of keyspaces that get their own fair-queue group. 0 gives every
+## keyspace its own group. A nonzero value K (2 to 32) bounds the groups to K
+## heavy keyspaces plus K / 2 lanes shared by all other keyspaces, so scheduling
+## cost does not grow with the number of keyspaces. Startup only. 16 is
+## recommended for nodes that serve many keyspaces.
+# max-active-keyspaces = 0
 
 [readpool.storage]
 ## Whether to use the unified read pool to handle storage requests.
@@ -474,6 +477,9 @@
 # slice-precharge-us = 100
 ## Cooperative poll slice: 100..100000 us; 0 selects queue-only fairness.
 # max-time-slice-us = 1000
+## Keyspaces with their own fair-queue group: 0 for every keyspace, or 2..32
+## with all other keyspaces sharing K / 2 lanes.
+# max-active-keyspaces = 0
 
 [storage.flow-control]
 ## Flow controller is used to throttle the write rate at scheduler level, aiming
@@ -548,6 +554,12 @@
 # enable-crossbeam-memtable = true
 
 [raftstore]
+## Use incremental PD GC state subscriptions. Starter deployments explicitly enable this.
+## Requires restart and a PD version supporting WatchGCStates. When enabled,
+## failures retry Watch without falling back to full polling or legacy GC.
+## Disable this option and restart CSE before downgrading PD to a version without Watch support.
+# enable-watch-gc-states = false
+
 ## Whether to enable Raft prevote.
 ## Prevote minimizes disruption when a partitioned node rejoins the cluster by using a two phase
 ## election.

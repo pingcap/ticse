@@ -184,9 +184,16 @@ Dynamic reloading:
 
 IA enablement (conceptual):
 - IA is enabled only when remote cop is enabled,
-  `data_dir` is set, and the IA disk cap is non-zero. A zero memory cap
-  bypasses the small queue while retaining the disk cache.
+  `data_dir` is set, and the active main-queue cap is non-zero. Disk mode uses
+  `disk-cap`; memory mode uses `memory-main-queue-cap`, whose percentage is
+  based on the process/container memory limit and whose effective capacity is
+  clamped by the shared memory budget.
+  In disk mode, a zero memory cap bypasses the small queue while retaining the
+  disk cache.
 - This avoids IA overhead when the worker is not serving cop requests.
+- In memory mode, RSS pressure is worker-local so embedded workers do not alter
+  TiKV's global high-water state. Pressure sampling runs independently of heap
+  dumping.
 
 --------------------------------------------------------------------------
 ## Server Surface and Request Dispatch
@@ -425,15 +432,16 @@ Behavior:
 
 ### IA prefetch (when enabled)
 
-If IA is enabled and the request is DAG:
-- The worker prefetches IA segments for the requested key ranges.
-- Cache hit ratios are tracked for observability.
-- If prefetch exceeds the request deadline,
-  the handler returns `503 Service Unavailable`.
+DAG requests discover missing SST/blob segments before execution. Memory stores
+reserve the entire batch before IO, skip it if admission fails, and retain its
+backing through request completion. Protection is capped at half the shared
+budget; it does not reserve that half while idle. RSS pressure skips new prefetch.
+Columnar background prefetch remains opportunistic and does not retain a request
+batch. Dropping either execution mode cancels its outstanding SST prefetch tasks.
 
-Rationale:
-- IA prefetch is helpful when the DFS cache misses.
-- It avoids partially executing large DAG requests.
+Cache-hit ratios are recorded. Prefetch deadline failures follow the error mapping
+below; successful prefetch reduces remote reads during execution but does not
+reserve space for additional cold segments.
 
 ### Error handling
 
@@ -1269,7 +1277,8 @@ Why these are local:
 ## Security and Networking
 
 The worker relies on `SecurityManager` for:
-- TLS settings.
+- TLS settings; the HTTP acceptor requires a trusted client certificate whose
+  subject CN matches `cert_allowed_cn` when the allowlist is nonempty.
 - Building HTTPS URIs for store status endpoints.
 - Creating HTTP clients for internal calls.
 - Binding gRPC servers with TLS settings.

@@ -21,8 +21,6 @@ jobs:
     steps:
       - name: Check out Code
         uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.GIT_ACTION_BOT }}
       - name: Install AWS CLI
         run: |
           set -euo pipefail
@@ -109,3 +107,5 @@ jobs:
             printf 'Coverage collection failed in: %s\n' "${failed_steps[*]}" >&2
             exit 1
           fi
+    permissions:
+      contents: read

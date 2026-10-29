@@ -48,7 +48,10 @@ use super::filter::{FilterOpResult, FilterOpResults, FilterOperator};
 use crate::{
     WRITE_CF,
     dfs::FileType,
-    ia::{manager::IaManager, types::FileSegmentIdent},
+    ia::{
+        manager::{IaManager, PrefetchedSegment},
+        types::FileSegmentIdent,
+    },
     next_async, next_version_async,
     table::{
         self, InnerKey,
@@ -68,6 +71,8 @@ use crate::{
 
 pub const GLOBAL_COMMON_HANDLE_END: &[u8] = &[255];
 const PACK_CACHE_THRESHOLD: usize = 256 * 1024; // 256KB
+
+pub type ColumnarPrefetchResult = crate::table::Result<(Option<f64>, Vec<PrefetchedSegment>)>;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColumnarRuntimeStats {
@@ -1304,8 +1309,8 @@ pub trait ColumnarFilterReader: Send {
         _ia_mgr: &IaManager,
         _keyspace_id: u32,
         _timeout: Duration,
-    ) -> crate::table::Result<Option<f64>> {
-        Ok(None)
+    ) -> ColumnarPrefetchResult {
+        Ok((None, Vec::new()))
     }
 
     // Try read block, return the number of rows read and whether the reader is
@@ -1455,20 +1460,37 @@ async fn prefetch_ia_remote_segments_by_idents(
     timeout: Duration,
     idents: Vec<FileSegmentIdent>,
     total_segments: usize,
-) -> crate::table::Result<Option<f64>> {
+) -> ColumnarPrefetchResult {
     if idents.is_empty() || total_segments == 0 {
         // No need to prefetch, return 1.0 cache hit.
-        return Ok(Some(1.0));
+        return Ok((Some(1.0), Vec::new()));
     }
 
+    let deadline = Deadline::from_now(timeout);
+    let mut segments = idents
+        .into_iter()
+        .map(|ident| (ident, FileType::Columnar))
+        .collect::<Vec<_>>();
+    segments.sort_unstable();
+    segments.dedup();
+    let Some(reservations) = timeout_at(deadline, ia_mgr.reserve_prefetch(&segments))
+        .await
+        .map_err(|_| {
+            crate::table::Error::DeadlineExceeded(format!("{} reserve prefetch timeout", tag))
+        })?
+        .map_err(|err| crate::table::Error::Other(format!("reserve prefetch failed: {err:?}")))?
+    else {
+        return Ok((None, Vec::new()));
+    };
+    let mut reservations = reservations.into_iter();
     let _enter = ia_mgr.enter_runtime();
     let mut tasks = vec![];
-    let deadline = Deadline::from_now(timeout);
-    let prefetch_segments = idents.len();
-    for ident in idents {
+    let prefetch_segments = segments.len();
+    for (ident, ftype) in segments {
         let mgr = ia_mgr.clone();
+        let reservation = reservations.next();
         let task = async move {
-            mgr.prefetch_segment(ident, FileType::Columnar, keyspace_id, deadline, None, true)
+            mgr.prefetch_segment(ident, ftype, keyspace_id, deadline, None, true, reservation)
                 .await
         };
         tasks.push(tokio::spawn(task));
@@ -1480,12 +1502,17 @@ async fn prefetch_ia_remote_segments_by_idents(
             let res = res.map_err(|err| -> crate::table::Error {
                 crate::table::Error::Other(format!("{} prefetch segment failed: {:?}", tag, err))
             })?;
-            res.into_iter().collect::<crate::table::Result<()>>()?;
+            let retained = res
+                .into_iter()
+                .collect::<crate::table::Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect();
             let cache_hit =
                 total_segments.saturating_sub(prefetch_segments) as f64 / total_segments as f64;
             info!("{} prefetch ia remote segments", tag;
                 "prefetch_segments" => prefetch_segments, "cache_hit" => cache_hit);
-            Ok(Some(cache_hit))
+            Ok((Some(cache_hit), retained))
         }
         Err(_) => Err(crate::table::Error::DeadlineExceeded(format!(
             "{} prefetch ia remote segments timeout",
@@ -1643,7 +1670,7 @@ impl ColumnarFilterReader for ColumnarMvccReader {
         ia_mgr: &IaManager,
         keyspace_id: u32,
         timeout: Duration,
-    ) -> crate::table::Result<Option<f64>> {
+    ) -> ColumnarPrefetchResult {
         let (idents, total_segments) = self.src.get_remote_segments()?;
         prefetch_ia_remote_segments_by_idents(
             tag,
@@ -4294,7 +4321,7 @@ impl ColumnarFilterReader for ColumnarPackCleanReader {
         ia_mgr: &IaManager,
         keyspace_id: u32,
         timeout: Duration,
-    ) -> crate::table::Result<Option<f64>> {
+    ) -> ColumnarPrefetchResult {
         let (idents, total_segments) = self.get_remote_segments()?;
         prefetch_ia_remote_segments_by_idents(
             tag,
@@ -5499,6 +5526,197 @@ pub mod tests {
             .mut_tbl_scan()
             .set_columns(schema.columns.clone().into());
         TableScanCtx::new(table_scan, vec![cond]).to_filter_operator()
+    }
+
+    fn build_commit_ts_filter(
+        schema: &Schema,
+        sig: tipb::ScalarFuncSig,
+        value: u64,
+        version_col_id: i64,
+    ) -> FilterOperator {
+        let mut col = tipb::Expr::default();
+        col.set_tp(tipb::ExprType::ColumnRef);
+        col.mut_val().write_i64(0).unwrap();
+        col.mut_field_type()
+            .as_mut_accessor()
+            .set_tp(FieldTypeTp::LongLong)
+            .set_flag(FieldTypeFlag::UNSIGNED);
+
+        let mut literal = tipb::Expr::default();
+        literal.set_tp(tipb::ExprType::Uint64);
+        literal.mut_val().write_u64(value).unwrap();
+        literal
+            .mut_field_type()
+            .as_mut_accessor()
+            .set_tp(FieldTypeTp::LongLong)
+            .set_flag(FieldTypeFlag::UNSIGNED);
+
+        let mut cond = tipb::Expr::default();
+        cond.set_tp(tipb::ExprType::ScalarFunc);
+        cond.set_sig(sig);
+        cond.mut_children().push(col);
+        cond.mut_children().push(literal);
+
+        let mut table_scan = tipb::Executor::default();
+        let mut version_column = schema.version_column.clone();
+        version_column.set_column_id(version_col_id);
+        table_scan.mut_tbl_scan().mut_columns().push(version_column);
+        TableScanCtx::new(table_scan, vec![cond]).to_filter_operator()
+    }
+
+    #[rstest]
+    #[case(crate::table::columnar::VERSION_COL_ID as i64)]
+    #[case(tidb_query_datatype::codec::table::EXTRA_COMMIT_TS_COL_ID)]
+    fn test_commit_ts_min_max_prunes_packs(#[case] version_col_id: i64) {
+        init_log_for_test();
+        for common_handle in [false, true] {
+            let schema = new_schema(1, common_handle);
+            let mut block = Block::new(&schema);
+            // Keep multiple versions of a handle together, and include mixed,
+            // all-deleted and partial final packs.
+            for (handle, version, deleted) in [
+                (0, 10, false),
+                (0, 5, false),
+                (1, 100, true),
+                (2, 20, false),
+                (3, 200, true),
+                (4, u64::MAX, false),
+                (5, 300, true),
+                (6, 400, true),
+                (7, i64::MAX as u64 + 1, false),
+            ] {
+                if common_handle {
+                    block.handles.push_value(&i_to_common_handle(handle));
+                } else {
+                    block.handles.push_value(&(handle as i64).to_le_bytes());
+                }
+                block.versions.push_version(version, deleted);
+                block.columns[0].push_value(&(handle as i64).to_le_bytes());
+                block.columns[1].push_value(b"value");
+            }
+            let file = build_columnar_file_from_block(45, &schema, &block, 2, 2);
+            let counting_file = CountingFile::new(file);
+            let columnar_file = ColumnarFile::open(
+                Arc::new(counting_file.clone()),
+                None,
+                ColumnarMetaCache::default(),
+            )
+            .unwrap();
+            let table_meta = columnar_file.get_table(schema.table_id);
+            let min_max = table_meta.version_column.min_max.as_ref().unwrap();
+            assert_eq!(min_max.min_max.length(), 10);
+            for (pack, min, max) in [(0, 5, 10), (1, 20, 20), (2, u64::MAX, u64::MAX)] {
+                assert_eq!(
+                    min_max.min_max.get_not_null_value(pack * 2).get_u64_le(),
+                    min
+                );
+                assert_eq!(
+                    min_max
+                        .min_max
+                        .get_not_null_value(pack * 2 + 1)
+                        .get_u64_le(),
+                    max
+                );
+            }
+
+            for (sig, value, selected) in [
+                (
+                    tipb::ScalarFuncSig::LeInt,
+                    10,
+                    vec![true, false, false, false, false],
+                ),
+                (
+                    tipb::ScalarFuncSig::EqInt,
+                    20,
+                    vec![false, true, false, false, false],
+                ),
+                (
+                    tipb::ScalarFuncSig::GtInt,
+                    20,
+                    vec![false, false, true, false, true],
+                ),
+                (
+                    tipb::ScalarFuncSig::GeInt,
+                    u64::MAX,
+                    vec![false, false, true, false, false],
+                ),
+                (tipb::ScalarFuncSig::LtInt, 1, vec![false; 5]),
+            ] {
+                let filter = build_commit_ts_filter(&schema, sig, value, version_col_id);
+                let expected = selected
+                    .iter()
+                    .map(|&keep| {
+                        if keep {
+                            FilterOpResult::Some
+                        } else {
+                            FilterOpResult::None
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(filter.rough_check(&table_meta), expected);
+
+                let reader =
+                    ColumnarTableReader::new(&columnar_file, schema.clone(), Some(filter), None)
+                        .unwrap();
+                let mut reader = ColumnarMvccReader::new(Box::new(reader), &schema, u64::MAX);
+                counting_file.clear_reads();
+                block_on(reader.set_unbounded_handle_range()).unwrap();
+                let out = block_on(reader.read_all());
+                let expected_versions = [10, 20, u64::MAX, 0, i64::MAX as u64 + 1]
+                    .iter()
+                    .copied()
+                    .zip(&selected)
+                    .filter_map(|(version, &keep)| keep.then_some(version))
+                    .collect::<Vec<_>>();
+                assert_eq!(out.length(), expected_versions.len());
+                for (row, version) in expected_versions.into_iter().enumerate() {
+                    assert_eq!(out.versions.get_version(row), version);
+                }
+                for (pack, &keep) in selected.iter().enumerate() {
+                    let version_range = column_pack_ranges(&table_meta.version_column)[pack];
+                    assert_eq!(
+                        counting_file
+                            .reads()
+                            .iter()
+                            .any(|&read| read_overlaps(read, &[version_range])),
+                        keep
+                    );
+                }
+            }
+        }
+    }
+
+    #[rstest]
+    #[case(crate::table::columnar::VERSION_COL_ID as i64)]
+    #[case(tidb_query_datatype::codec::table::EXTRA_COMMIT_TS_COL_ID)]
+    fn test_commit_ts_filter_without_min_max_keeps_packs(#[case] version_col_id: i64) {
+        init_log_for_test();
+        let schema = new_schema(1, false);
+        let block = build_clean_block(&schema, 0, 6, 100);
+        // Missing version indexes use the same fallback for L0/L1 and legacy L2 files.
+        for level in [0, 1] {
+            let file = build_columnar_file_from_block(46, &schema, &block, 2, level);
+            let columnar_file =
+                ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
+            let table_meta = columnar_file.get_table(schema.table_id);
+            assert!(table_meta.version_column.min_max.is_none());
+            let filter =
+                build_commit_ts_filter(&schema, tipb::ScalarFuncSig::LtInt, 1, version_col_id);
+            assert_eq!(
+                filter.rough_check(&table_meta),
+                vec![
+                    FilterOpResult::Some,
+                    FilterOpResult::Some,
+                    FilterOpResult::Some,
+                ]
+            );
+            let reader =
+                ColumnarTableReader::new(&columnar_file, schema.clone(), Some(filter), None)
+                    .unwrap();
+            let mut reader = ColumnarMvccReader::new(Box::new(reader), &schema, 100);
+            block_on(reader.set_unbounded_handle_range()).unwrap();
+            assert_eq!(block_on(reader.read_all()).length(), 6);
+        }
     }
 
     #[test]
