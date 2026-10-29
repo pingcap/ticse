@@ -1652,8 +1652,11 @@ Ordinary `ShardMeta::clone` shares mutable properties and cannot isolate a
 projection; detached capture preserves parent aliases only within its copy.
 `witness_suffix` obtains the complete follower-W suffix on the async read worker
 through a separate caller-owned reply channel; the leader-only Raft log fetch
-callback cannot be reused. Its storage preprocessing cursor is authoritative
-only when peer cursor <= storage cursor <= commit <= tip. The returned result
+callback cannot be reused. The same bounded result includes the preprocessing
+frontier's index/term, so an empty or nonempty suffix can validate an arriving
+Append's `prev_log_term` without synchronous IO on the Raft worker. Its storage
+preprocessing cursor is authoritative only when peer cursor <= storage cursor
+<= commit <= tip. The returned result
 must be rechecked against term, epoch, incarnation and tip; the future owner
 selector must separately capture the complete pending Store state overlay.
 Unknown, partial or oversized reads authorize no owner. This raw log evidence

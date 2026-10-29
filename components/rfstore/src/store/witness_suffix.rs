@@ -32,6 +32,7 @@ struct WitnessSuffixIdentity {
     epoch: RegionEpoch,
     preprocessed_index: u64,
     truncated_index: u64,
+    truncated_term: u64,
     committed_index: u64,
     last_index: u64,
     last_term: u64,
@@ -74,6 +75,7 @@ impl WitnessSuffixIdentity {
             epoch: peer.get_preprocessed_region().get_region_epoch().clone(),
             preprocessed_index,
             truncated_index: storage.truncated_index(),
+            truncated_term: storage.truncated_term(),
             committed_index,
             last_index,
             last_term: storage.last_term(),
@@ -123,6 +125,16 @@ impl WitnessSuffixRequest {
     /// Raft-rs's `FetchLogs` callback is deliberately not used: it is
     /// leader-only and may change Raft progress.
     pub(crate) fn fetch(self, raft: &RfEngine) -> WitnessSuffixFetch {
+        let base_term = if self.identity.preprocessed_index == self.identity.truncated_index {
+            Some(self.identity.truncated_term)
+        } else if self.identity.preprocessed_index == self.identity.last_index {
+            Some(self.identity.last_term)
+        } else {
+            raft.get_term(self.identity.peer_id, self.identity.preprocessed_index)
+        };
+        let Some(base_term) = base_term.filter(|term| *term > 0) else {
+            return WitnessSuffixFetch::Unknown(self);
+        };
         let Some(low) = self.identity.preprocessed_index.checked_add(1) else {
             return WitnessSuffixFetch::Unknown(self);
         };
@@ -140,6 +152,8 @@ impl WitnessSuffixRequest {
             return WitnessSuffixFetch::Complete {
                 request: self,
                 evidence: WitnessSuffixEntries {
+                    base_index: low - 1,
+                    base_term,
                     entries: Vec::new(),
                     encoded_bytes: 0,
                 },
@@ -181,6 +195,8 @@ impl WitnessSuffixRequest {
         WitnessSuffixFetch::Complete {
             request: self,
             evidence: WitnessSuffixEntries {
+                base_index: low - 1,
+                base_term,
                 entries,
                 encoded_bytes,
             },
@@ -205,6 +221,8 @@ impl fmt::Display for WitnessSuffixRequest {
 /// Complete raw entries and their protobuf size. This is not a complete Ready
 /// or physical IO quote and does not certify ShardMeta durability.
 pub struct WitnessSuffixEntries {
+    pub(crate) base_index: u64,
+    pub(crate) base_term: u64,
     pub(crate) entries: Vec<Entry>,
     pub(crate) encoded_bytes: u64,
 }
@@ -271,6 +289,7 @@ mod tests {
                 epoch: RegionEpoch::default(),
                 preprocessed_index: 5,
                 truncated_index: 5,
+                truncated_term: if last_index == 5 { last_term } else { 6 },
                 committed_index: 5,
                 last_index,
                 last_term,
@@ -310,6 +329,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![6, 7, 8]
         );
+        assert_eq!((evidence.base_index, evidence.base_term), (5, 6));
         assert_eq!(
             evidence.encoded_bytes,
             evidence
