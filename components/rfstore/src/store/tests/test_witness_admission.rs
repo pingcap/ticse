@@ -1064,7 +1064,7 @@ fn test_rejected_witness_projection_preserves_live_merge_properties_and_parent()
     malformed.set_term(6);
     malformed.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
     malformed.set_data(vec![0xff].into());
-    assert!(project(&mut fsm, &engines, &[prepare, malformed]).is_err());
+    project(&mut fsm, &engines, &[prepare, malformed]).unwrap_err();
     assert!(
         fsm.peer.get_store().shard_meta.as_ref().unwrap().marshal() == before,
         "failed projection changed live root or recursive parent properties"
@@ -1229,7 +1229,7 @@ fn test_witness_ready_canonical_metadata_preserves_duplicates_and_rejects_mismat
         rfengine::KV_ENGINE_META_KEY,
         &metadata.write_to_bytes().unwrap(),
     );
-    assert!(canonicalize_witness_ready_metadata(&mut batch, &mut []).is_err());
+    canonicalize_witness_ready_metadata(&mut batch, &mut []).unwrap_err();
 }
 
 #[test]
@@ -1253,10 +1253,7 @@ fn test_witness_ready_rejects_unknown_metadata_recursively_without_modifying_inp
         let original = unsupported.write_to_bytes().unwrap();
         let mut batch = WriteBatch::new();
         batch.set_state(1, 1, 0, rfengine::KV_ENGINE_META_KEY, &original);
-        assert!(
-            canonicalize_witness_ready_metadata(&mut batch, &mut []).is_err(),
-            "{location}"
-        );
+        canonicalize_witness_ready_metadata(&mut batch, &mut []).expect_err(location);
         assert_eq!(
             batch.get_state(1, rfengine::KV_ENGINE_META_KEY),
             Some(original.as_slice())
@@ -1266,7 +1263,7 @@ fn test_witness_ready_rejects_unknown_metadata_recursively_without_modifying_inp
         batch.set_state(1, 1, 0, rfengine::KV_ENGINE_META_KEY, &known);
         let before = unsupported.clone();
         let mut adoptions = vec![unsupported];
-        assert!(canonicalize_witness_ready_metadata(&mut batch, &mut adoptions).is_err());
+        canonicalize_witness_ready_metadata(&mut batch, &mut adoptions).unwrap_err();
         assert_eq!(
             batch.get_state(1, rfengine::KV_ENGINE_META_KEY),
             Some(known.as_slice())
@@ -1277,7 +1274,7 @@ fn test_witness_ready_rejects_unknown_metadata_recursively_without_modifying_inp
     future_map
         .mut_data_keys()
         .insert(1, kvenginepb::DataKey::default());
-    assert!(require_known_metadata(&future_map).is_err());
+    require_known_metadata(&future_map).unwrap_err();
 }
 
 #[test]
@@ -1305,18 +1302,16 @@ fn test_witness_projection_rejects_unknown_inputs_before_shard_meta_decoding() {
     snapshot.mut_metadata().set_term(6);
     let admission = WitnessMetadataAdmission::default();
     let frontier = admission.capture(|_| {});
-    assert!(
-        project_witness_snapshot(
-            &PreprocessRef::from_peer(&mut fsm.peer),
-            &engines.raft,
-            &Config::default(),
-            &frontier,
-            &snapshot
-        )
-        .is_err()
-    );
+    project_witness_snapshot(
+        &PreprocessRef::from_peer(&mut fsm.peer),
+        &engines.raft,
+        &Config::default(),
+        &frontier,
+        &snapshot,
+    )
+    .unwrap_err();
     drop(frontier);
-    assert!(project(&mut fsm, &engines, &[metadata_entry(&checkpoint, 6)]).is_err());
+    project(&mut fsm, &engines, &[metadata_entry(&checkpoint, 6)]).unwrap_err();
     assert!(fsm.peer.get_store().shard_meta.as_ref().unwrap().marshal() == before);
     assert_eq!(fsm.peer.preprocessed_index, 0);
     mark_shutdown();
@@ -1380,14 +1375,14 @@ fn test_witness_projection_checks_stored_metadata_and_overlay_tombstones() {
         let mut batch = WriteBatch::new();
         batch.set_state(1, 1, 0, key, &value);
         engines.raft.write(batch).unwrap();
-        assert!(project(&mut fsm, &engines, &[]).is_err());
+        project(&mut fsm, &engines, &[]).unwrap_err();
         let admission = WitnessMetadataAdmission::default();
         let frontier = admission.capture(|batch| batch.set_state(1, 1, 0, key, &[]));
         validate_stored_metadata(&engines.raft, &frontier, 1).unwrap();
         // Output diffs are checked without sorting or erasing unknown data.
         let mut output = WriteBatch::new();
         output.set_state(1, 1, 0, key, &value);
-        assert!(canonicalize_witness_ready_metadata(&mut output, &mut []).is_err());
+        canonicalize_witness_ready_metadata(&mut output, &mut []).unwrap_err();
         assert_eq!(output.get_state(1, key), Some(value.as_slice()));
         mark_shutdown();
     }
@@ -1400,7 +1395,7 @@ fn test_witness_projection_checks_lite_region_and_opaque_merge_source() {
     region.mut_peers()[0]
         .mut_unknown_fields()
         .add_varint(1000, 1);
-    assert!(require_known_region(&region).is_err());
+    require_known_region(&region).unwrap_err();
     let mut request = RaftCmdRequest::default();
     request.mut_header().set_region_id(1);
     request
@@ -1427,7 +1422,7 @@ fn test_witness_projection_checks_lite_region_and_opaque_merge_source() {
     entry.set_term(6);
     entry.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
     entry.set_data(request.write_to_bytes().unwrap().into());
-    assert!(project(&mut fsm, &engines, &[entry]).is_err());
+    project(&mut fsm, &engines, &[entry]).unwrap_err();
     assert_eq!(fsm.peer.preprocessed_index, 0);
     mark_shutdown();
 }

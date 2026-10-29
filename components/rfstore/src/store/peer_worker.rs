@@ -2167,7 +2167,7 @@ mod tests {
         // Persist the terminal batch but lose its IO callback, as at a crash.
         let task = prepare_test_terminal_task(&owner, &region);
         engine.write(task.raft_wb).unwrap();
-        drop(task.drain_token);
+        let _ = task.drain_token;
         drop(owner);
         drop(engine);
 
