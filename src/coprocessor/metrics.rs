@@ -439,15 +439,21 @@ pub fn register_coprocessor_tracked_memory_metrics() {
             use tidb_query_datatype::codec::batch::{
                 COPR_OUTPUT_MEMORY, COPR_SCAN_BATCH_MEMORY, COPR_SIMPLE_AGGR_STATE_MEMORY,
             };
+            let mut total_bytes = 0u64;
             for (category, tracker) in [
                 ("scan_batch", &*COPR_SCAN_BATCH_MEMORY),
                 ("simple_aggr_state", &*COPR_SIMPLE_AGGR_STATE_MEMORY),
                 ("output", &*COPR_OUTPUT_MEMORY),
             ] {
+                let current_bytes = tracker.current_bytes();
+                total_bytes = total_bytes.saturating_add(current_bytes);
                 self.gauges
                     .with_label_values(&[category])
-                    .set(tracker.current_bytes() as i64);
+                    .set(current_bytes as i64);
             }
+            self.gauges
+                .with_label_values(&["total"])
+                .set(total_bytes as i64);
             self.unsupported.set(
                 tidb_query_datatype::codec::batch::COPR_MEMORY_UNSUPPORTED_COLUMNS
                     .load(std::sync::atomic::Ordering::Relaxed) as i64,
@@ -461,7 +467,7 @@ pub fn register_coprocessor_tracked_memory_metrics() {
     let gauges = IntGaugeVec::new(
         Opts::new(
             "tikv_coprocessor_tracked_memory_bytes",
-            "Estimated heap capacity currently held by covered coprocessor objects",
+            "Estimated heap capacity currently held by covered coprocessor objects; category=total sums all tracked categories",
         ),
         &["category"],
     )

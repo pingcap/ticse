@@ -172,6 +172,31 @@ impl LazyBatchColumnVec {
         self.refresh_memory_charge();
     }
 
+    /// Transfers this vector's memory charge to a projected vector and
+    /// refreshes the estimate for the target's columns and logical rows.
+    pub fn transfer_memory_tracking_to(
+        &mut self,
+        target: &mut Self,
+        fallback_tracker: Arc<MemoryTracker>,
+        fallback_request_tracker: Option<Arc<CopRequestMemoryTracker>>,
+        logical_rows_capacity: usize,
+    ) {
+        if self.memory_charge.is_some() {
+            target.memory_tracker = self.memory_tracker.take();
+            target.cop_request_memory_tracker = self.cop_request_memory_tracker.take();
+            target.memory_charge = self.memory_charge.take();
+            target.logical_rows_bytes =
+                logical_rows_capacity.saturating_mul(std::mem::size_of::<usize>());
+            target.refresh_memory_charge();
+        } else {
+            target.track_memory(
+                fallback_tracker,
+                fallback_request_tracker,
+                logical_rows_capacity,
+            );
+        }
+    }
+
     /// Refreshes the tracked estimate after decoded columns or other backing
     /// buffers have changed capacity.
     pub fn refresh_memory_charge(&mut self) {
@@ -418,5 +443,42 @@ impl Index<RangeFrom<usize>> for LazyBatchColumnVec {
 impl IndexMut<RangeFrom<usize>> for LazyBatchColumnVec {
     fn index_mut(&mut self, index: RangeFrom<usize>) -> &mut Self::Output {
         &mut self.columns[index.start..]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tikv_alloc::{CopRequestMemoryTracker, MemoryTracker};
+
+    use super::LazyBatchColumnVec;
+    use crate::codec::data_type::VectorValue;
+
+    #[test]
+    fn test_transfer_memory_tracking_to_projected_columns() {
+        let tracker = Arc::new(MemoryTracker::default());
+        let request_tracker = Arc::new(CopRequestMemoryTracker::default());
+        let mut source = LazyBatchColumnVec::from(vec![
+            VectorValue::Int(vec![Some(1), Some(2), Some(3)].into()),
+            VectorValue::Int(vec![Some(4), Some(5), Some(6)].into()),
+        ]);
+        source.track_memory(tracker.clone(), Some(request_tracker.clone()), 3);
+        assert!(request_tracker.current_bytes() > 0);
+
+        let projected_column = source.swap_remove(0);
+        let mut projected = LazyBatchColumnVec::from(vec![projected_column]);
+        source.transfer_memory_tracking_to(
+            &mut projected,
+            tracker.clone(),
+            Some(request_tracker.clone()),
+            3,
+        );
+
+        assert!(request_tracker.current_bytes() > 0);
+        assert_eq!(tracker.current_bytes(), request_tracker.current_bytes());
+        drop(projected);
+        assert_eq!(tracker.current_bytes(), 0);
+        assert_eq!(request_tracker.current_bytes(), 0);
     }
 }
