@@ -2189,7 +2189,7 @@ mod tests {
             }],
         };
 
-        assert!(view.aggregate_debt().is_err());
+        view.aggregate_debt().unwrap_err();
     }
 
     #[test]

@@ -241,17 +241,17 @@ mod tests {
         let evidence = evidence();
         let mut unsealed = frontier(29);
         unsealed.applied_index -= 1;
-        assert!(build_witness_drain_plan(Uuid::new_v4(), unsealed, &evidence).is_err());
-        assert!(build_witness_drain_plan(Uuid::nil(), frontier(29), &evidence).is_err());
+        build_witness_drain_plan(Uuid::new_v4(), unsealed, &evidence).unwrap_err();
+        build_witness_drain_plan(Uuid::nil(), frontier(29), &evidence).unwrap_err();
 
         let mut plan = build_witness_drain_plan(Uuid::new_v4(), frontier(29), &evidence).unwrap();
         plan.set_source_commit_index(28);
-        assert!(validate_witness_drain_plan(&plan).is_err());
+        validate_witness_drain_plan(&plan).unwrap_err();
         plan.set_source_commit_index(29);
         plan.set_flush_change_sets(0);
-        assert!(validate_witness_drain_plan(&plan).is_err());
+        validate_witness_drain_plan(&plan).unwrap_err();
         plan.set_flush_change_sets(2);
         plan.set_plan_id(Vec::new());
-        assert!(validate_witness_drain_plan(&plan).is_err());
+        validate_witness_drain_plan(&plan).unwrap_err();
     }
 }

@@ -35,6 +35,9 @@ pub mod transport;
 pub mod util;
 pub mod witness_admission;
 pub mod witness_drain;
+// The wire identity is deliberately dark until the W selector also derives
+// and reserves its complete physical IO quote from the plan.
+#[allow(dead_code)]
 mod witness_drain_plan;
 mod witness_log_budget;
 mod witness_pressure;
