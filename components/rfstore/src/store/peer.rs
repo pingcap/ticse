@@ -1707,15 +1707,29 @@ impl Peer {
                 MessageType::MsgAppendResponse | MessageType::MsgHeartbeatResponse
             )
         {
-            if let Some(report) = self.witness_pressure.as_ref().and_then(|state| {
+            let active_owner = ctx
+                .global
+                .witness_drain_owner
+                .as_ref()
+                .and_then(|owner| owner.record())
+                .filter(|record| {
+                    record.region_id() == self.region_id && record.peer_id() == self.peer_id()
+                })
+                .map(|record| record.id());
+            let persisted = self.raft_group.raft.raft_log.persisted;
+            let data_persisted = self
+                .get_store()
+                .data_persisted_log_index()
+                .unwrap_or_default();
+            let control_applied = self.get_store().applied_index();
+            if let Some(report) = self.witness_pressure.as_mut().and_then(|state| {
+                state.retain_drain_owner(active_owner);
                 state.response(
                     term,
                     &epoch,
-                    self.raft_group.raft.raft_log.persisted,
-                    self.get_store()
-                        .data_persisted_log_index()
-                        .unwrap_or_default(),
-                    self.get_store().applied_index(),
+                    persisted,
+                    data_persisted,
+                    control_applied,
                     &ctx.cfg,
                 )
             }) {
@@ -2082,15 +2096,17 @@ impl Peer {
             .is_some_and(|progress| {
                 progress.state != ProgressState::Snapshot
                     && progress.matched >= committed
-                    && (progress.recent_active
-                        || self.witness_pressure.as_ref().is_some_and(|pressure| {
-                            pressure.has_recent_full_response(
-                                peer_id,
-                                self.term(),
-                                self.region().get_region_epoch(),
-                                cfg.raft_election_timeout(),
-                            )
-                        }))
+                    // raft-rs initializes progress as recently active when a
+                    // leader is elected. Only a real current-term Full reply
+                    // proves that a data-bearing voter is actually available.
+                    && self.witness_pressure.as_ref().is_some_and(|pressure| {
+                        pressure.has_recent_full_response(
+                            peer_id,
+                            self.term(),
+                            self.region().get_region_epoch(),
+                            cfg.raft_election_timeout(),
+                        )
+                    })
             })
     }
 
@@ -3253,30 +3269,47 @@ impl Peer {
                 entry.get_entry_type() == raft_proto::eraftpb::EntryType::EntryNormal
                     && entry.get_data().is_empty()
             });
-        let funded_ready = owner_ready.as_ref().map(|(owner, record)| {
-            let projection = witness_admission::project_witness_ready(
-                self,
-                &ctx.global.engines.raft,
-                &ctx.cfg,
-                &ctx.global.destroying,
-                owner_frontier.as_ref().unwrap(),
-                &ready,
-            )
-            .expect("cannot project active witness owner Ready");
-            owner
-                .prepare_projected_ready(
-                    record.id(),
-                    DrainReady {
-                        number: ready.number(),
-                        term: self.term(),
-                        epoch: self.region().get_region_epoch(),
-                        entries: ready.entries(),
-                        recovery_control: recovery_control_ready,
-                    },
-                    projection,
-                )
-                .expect("cannot fund active witness owner Ready")
-        });
+        enum OwnerReadyAdmission {
+            None,
+            Empty(witness_admission::WitnessReadyProjection),
+            Funded(witness_drain::FundedWitnessReady),
+        }
+        let owner_ready_admission =
+            owner_ready
+                .as_ref()
+                .map_or(OwnerReadyAdmission::None, |(owner, record)| {
+                    let projection = witness_admission::project_witness_ready(
+                        self,
+                        &ctx.global.engines.raft,
+                        &ctx.cfg,
+                        &ctx.global.destroying,
+                        owner_frontier.as_ref().unwrap(),
+                        &ready,
+                    )
+                    .expect("cannot project active witness owner Ready");
+                    // The first Ready must publish the selected owner marker even
+                    // if it is state/message-only. Later no-write Readies retain
+                    // their ordinary persistence callback without spending IO.
+                    if record.io_used().ready_batches != 0 && !projection.has_persistent_work() {
+                        OwnerReadyAdmission::Empty(projection)
+                    } else {
+                        OwnerReadyAdmission::Funded(
+                            owner
+                                .prepare_projected_ready(
+                                    record.id(),
+                                    DrainReady {
+                                        number: ready.number(),
+                                        term: self.term(),
+                                        epoch: self.region().get_region_epoch(),
+                                        entries: ready.entries(),
+                                        recovery_control: recovery_control_ready,
+                                    },
+                                    projection,
+                                )
+                                .expect("cannot fund active witness owner Ready"),
+                        )
+                    }
+                });
         let ready_stats = ReadyStats::new(&ready);
         self.on_role_changed(ctx, &ready);
         self.add_ready_metric(&ready, &mut ctx.raft_metrics);
@@ -3370,8 +3403,8 @@ impl Peer {
             };
             if !self.update_store_meta_for_snap(snap_res, store_meta.unwrap()) {
                 assert!(
-                    funded_ready.is_none(),
-                    "active witness owner snapshot cannot abandon a funded Ready"
+                    matches!(owner_ready_admission, OwnerReadyAdmission::None),
+                    "active witness owner snapshot cannot abandon an admitted Ready"
                 );
                 return;
             }
@@ -3393,25 +3426,50 @@ impl Peer {
         if !ready.snapshot().is_empty() {
             self.mut_store().on_apply_snapshot_msgs = std::mem::take(&mut persist_messages);
         }
-        let funded_parts = funded_ready.map(|funded| {
-            witness_admission::canonicalize_witness_ready_metadata(
-                &mut ctx.raft_wb,
-                &mut ctx.dfs_file_adoptions,
-            )
-            .expect("cannot canonicalize active witness owner Ready");
-            let actual_effects = witness_admission::WitnessReadyEffects {
-                dfs_file_adoptions: ctx.dfs_file_adoptions.clone(),
-                add_dependents: ctx.add_dependents.borrow().clone(),
-                remove_dependents: ctx.remove_dependents.clone(),
-            };
-            owner_ready
-                .as_ref()
-                .unwrap()
-                .0
-                .validate_projected_ready(&funded, &mut ctx.raft_wb, &actual_effects)
-                .expect("active witness owner Ready differs from its projection");
-            funded.into_parts()
-        });
+        let funded_parts = match owner_ready_admission {
+            OwnerReadyAdmission::None => None,
+            OwnerReadyAdmission::Empty(projection) => {
+                witness_admission::canonicalize_witness_ready_metadata(
+                    &mut ctx.raft_wb,
+                    &mut ctx.dfs_file_adoptions,
+                )
+                .expect("cannot canonicalize active witness owner Ready");
+                let actual_effects = witness_admission::WitnessReadyEffects {
+                    dfs_file_adoptions: ctx.dfs_file_adoptions.clone(),
+                    add_dependents: ctx.add_dependents.borrow().clone(),
+                    remove_dependents: ctx.remove_dependents.clone(),
+                };
+                let (owner, record) = owner_ready.as_ref().unwrap();
+                owner
+                    .validate_empty_projected_ready(
+                        record.id(),
+                        &projection,
+                        &ctx.raft_wb,
+                        &actual_effects,
+                    )
+                    .expect("active witness owner empty Ready differs from its projection");
+                None
+            }
+            OwnerReadyAdmission::Funded(funded) => {
+                witness_admission::canonicalize_witness_ready_metadata(
+                    &mut ctx.raft_wb,
+                    &mut ctx.dfs_file_adoptions,
+                )
+                .expect("cannot canonicalize active witness owner Ready");
+                let actual_effects = witness_admission::WitnessReadyEffects {
+                    dfs_file_adoptions: ctx.dfs_file_adoptions.clone(),
+                    add_dependents: ctx.add_dependents.borrow().clone(),
+                    remove_dependents: ctx.remove_dependents.clone(),
+                };
+                owner_ready
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .validate_projected_ready(&funded, &mut ctx.raft_wb, &actual_effects)
+                    .expect("active witness owner Ready differs from its projection");
+                Some(funded.into_parts())
+            }
+        };
         ctx.persist_readies.push(PersistReady {
             region_id: self.region_id,
             ready_number: ready.number(),

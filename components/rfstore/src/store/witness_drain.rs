@@ -875,6 +875,32 @@ impl StoreDrainOwner {
         result
     }
 
+    /// Validate a post-trigger Ready whose projection contains no physical
+    /// work. It stays outside the finite owner IO counters, while a projection
+    /// mismatch still poisons the owner exactly like a funded Ready mismatch.
+    pub(crate) fn validate_empty_projected_ready(
+        &self,
+        id: Uuid,
+        projection: &WitnessReadyProjection,
+        actual_batch: &WriteBatch,
+        actual_effects: &WitnessReadyEffects,
+    ) -> Result<()> {
+        let result = if projection.has_persistent_work() {
+            Err(Error::Other(tikv_util::box_err!(
+                "witness empty Ready projection contains persistent work"
+            )))
+        } else {
+            projection.validate_actual(actual_batch, actual_effects)
+        };
+        if result.is_err() {
+            let mut guard = self.owner.lock().unwrap();
+            if let Some(current) = guard.as_mut().filter(|current| current.record.id == id) {
+                current.phase = DrainPhase::Failed;
+            }
+        }
+        result
+    }
+
     /// Fund an isolated state-only write for the current owner. The caller
     /// must construct the prospective batch before changing PeerStorage or
     /// publishing it to the IO worker. This covers control cursor and GC

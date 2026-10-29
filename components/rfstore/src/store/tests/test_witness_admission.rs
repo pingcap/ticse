@@ -1159,7 +1159,35 @@ fn test_active_owner_handle_ready_publishes_projected_split_task() {
         fsm.peer.get_preprocessed_region().get_region_epoch()
     );
     engines.raft.persist(task.raft_wb).unwrap();
+    let ready_number = task.readies[0].ready_number;
     owner.on_persisted(task.drain_token.take().unwrap());
+    fsm.peer.on_persist_ready(&mut context, ready_number);
+
+    // Heartbeat responses have a PersistReady callback but no RFEngine or
+    // topology writes. Repeated message-only Readies must not consume the
+    // finite owner Ready allowance or enqueue owner IO tasks.
+    let owner_usage = owner.record().unwrap().io_used();
+    for _ in 0..8 {
+        let mut heartbeat = eraftpb::Message::default();
+        heartbeat.set_msg_type(eraftpb::MessageType::MsgHeartbeat);
+        heartbeat.set_from(2);
+        heartbeat.set_to(1);
+        heartbeat.set_term(fsm.peer.term());
+        heartbeat.set_commit(fsm.peer.raft_group.raft.raft_log.committed);
+        fsm.peer.raft_group.step(heartbeat).unwrap();
+        assert!(fsm.peer.raft_group.has_ready());
+        fsm.peer.handle_raft_ready(&mut context, None);
+        assert!(context.raft_wb.is_empty());
+        assert!(context.dfs_file_adoptions.is_empty());
+        assert!(context.add_dependents.borrow().is_empty());
+        assert!(context.remove_dependents.is_empty());
+        assert_eq!(context.persist_readies.len(), 1);
+        assert!(io_receiver.try_recv().is_err());
+        assert_eq!(owner.record().unwrap().io_used(), owner_usage);
+        let persisted = context.persist_readies.pop().unwrap();
+        fsm.peer
+            .on_persist_ready(&mut context, persisted.ready_number);
+    }
     mark_shutdown();
 }
 

@@ -72,6 +72,8 @@ fn test_witness_pressure_validates_identity_and_blocks_business_but_not_control(
     let (mut fsm, mut context, _directory) = pressure_full_env();
     let mut write = new_valid_read_request(&fsm, CmdType::Put);
     write.mut_header().set_region_id(fsm.region_id());
+    let full_response = full_heartbeat_response(&fsm);
+    assert!(!fsm.peer.on_witness_pressure(&context, &full_response));
     assert!(!fsm.peer.witness_blocks_business(&context.cfg, &write));
     let mut critical = request_pressure(&mut fsm, &mut context);
     critical.set_response(true);
@@ -163,17 +165,22 @@ fn test_witness_pressure_startup_requires_full_quorum_or_fresh_w_space() {
     set_properties(Some(GroupProperties::default()));
     let (mut fsm, mut context, _directory) = pressure_full_env();
     let write = new_valid_read_request(&fsm, CmdType::Put);
-    assert!(fsm.peer.full_voter_quorum_available(&context.cfg));
-    assert!(!fsm.peer.witness_blocks_business(&context.cfg, &write));
-    fsm.peer
-        .raft_group
-        .raft
-        .mut_prs()
-        .get_mut(3)
-        .unwrap()
-        .recent_active = false;
+    // raft-rs starts a leader's Progress as recently active. That assumption
+    // must not authorize business before a real current-term Full response.
     assert!(!fsm.peer.full_voter_quorum_available(&context.cfg));
     assert!(fsm.peer.witness_blocks_business(&context.cfg, &write));
+    let full_response = full_heartbeat_response(&fsm);
+    assert!(!fsm.peer.on_witness_pressure(&context, &full_response));
+    assert!(fsm.peer.full_voter_quorum_available(&context.cfg));
+    assert!(!fsm.peer.witness_blocks_business(&context.cfg, &write));
+    // Lose the Full-response lease by moving to a new term; W evidence below
+    // must independently establish the only remaining writable quorum.
+    fsm.peer.raft_group.raft.term += 1;
+    let term = fsm.peer.term();
+    let committed = fsm.peer.raft_group.raft.raft_log.committed;
+    fsm.peer
+        .mut_store()
+        .set_applied_state(RaftApplyState::new(committed, term));
     let mut normal = request_pressure(&mut fsm, &mut context);
     normal.set_response(true);
     normal.set_level(WitnessLogPressureLevel::PressureNormal);
@@ -232,6 +239,8 @@ fn test_witness_pressure_startup_requires_full_quorum_or_fresh_w_space() {
         .get_mut(3)
         .unwrap()
         .matched = committed + 1;
+    let full_response = full_heartbeat_response(&fsm);
+    assert!(!fsm.peer.on_witness_pressure(&context, &full_response));
     assert!(!fsm.peer.witness_blocks_business(&context.cfg, &write));
     fsm.peer
         .raft_group

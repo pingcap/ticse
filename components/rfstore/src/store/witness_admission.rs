@@ -666,6 +666,14 @@ pub struct WitnessReadyEffects {
     pub remove_dependents: Vec<(u64, u64)>,
 }
 
+impl WitnessReadyEffects {
+    fn is_empty(&self) -> bool {
+        self.dfs_file_adoptions.is_empty()
+            && self.add_dependents.is_empty()
+            && self.remove_dependents.is_empty()
+    }
+}
+
 impl WitnessReadyProjection {
     /// Exact Ready writes, excluding the owner marker added by owner funding.
     pub fn batch(&self) -> &WriteBatch {
@@ -692,6 +700,30 @@ impl WitnessReadyProjection {
     /// Ordered topology operations to bind to the same owner write token.
     pub fn effects(&self) -> &WitnessReadyEffects {
         &self.effects
+    }
+
+    /// Whether this Ready has any physical RFEngine or ordered topology work.
+    /// A post-trigger heartbeat response still needs its ordinary PersistReady
+    /// callback, but must not manufacture an owner-marker write merely to
+    /// consume one finite Ready allowance.
+    pub(crate) fn has_persistent_work(&self) -> bool {
+        !self.batch.is_empty() || !self.effects.is_empty()
+    }
+
+    /// Bind a no-write projection to the independent online pass. This keeps
+    /// the same exact-projection invariant as funded Readies without adding a
+    /// synthetic owner-marker write to an otherwise message-only Ready.
+    pub(crate) fn validate_actual(
+        &self,
+        actual_batch: &WriteBatch,
+        actual_effects: &WitnessReadyEffects,
+    ) -> Result<()> {
+        if !self.batch.same_writes(actual_batch) || self.effects != *actual_effects {
+            return Err(box_err!(
+                "actual witness Ready differs from empty projection"
+            ));
+        }
+        Ok(())
     }
 
     /// Move the plan into owner funding. An IO worker must compare the actual

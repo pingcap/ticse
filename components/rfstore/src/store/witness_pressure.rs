@@ -280,6 +280,16 @@ impl WitnessPressure {
         true
     }
 
+    /// Retain owner acceptance only while that exact Store owner still
+    /// exists. Store owner removal follows physical seal/reclamation, so its
+    /// disappearance is the durable boundary at which a later normal report
+    /// may again participate in a writable quorum.
+    pub fn retain_drain_owner(&mut self, owner_id: Option<Uuid>) {
+        self.accepted_drain_owner = self
+            .accepted_drain_owner
+            .filter(|(_, accepted)| Some(*accepted) == owner_id);
+    }
+
     pub fn account_received_bytes(&mut self, bytes: u64) {
         // Duplicated Append payloads may temporarily overestimate pressure.
         // Only a fresh filesystem observation discards that conservative charge.
@@ -604,6 +614,7 @@ impl WitnessPressure {
             && self.remote.get(&peer_id).is_some_and(|pressure| {
                 pressure.request > 0
                     && !pressure.critical
+                    && pressure.accepted_drain_owner.is_none()
                     && pressure.normal_observed_at.is_some_and(|observed| {
                         observed.elapsed()
                             <= cfg.witness_pressure_sample_interval.0.saturating_mul(3)
@@ -835,6 +846,21 @@ mod tests {
             ReportStatus::Accepted
         );
         assert_eq!(leader.accepted_drain_owner(4, plan_id), Some(owner_id));
+        assert!(!leader.has_current_normal_report(4, 9, &epoch, &cfg));
+
+        // The owner ID disappears only after Store-level physical reclaim.
+        // A fresh owner-free normal report can then fund the writable quorum.
+        witness.retain_drain_owner(None);
+        let released_request = leader.request(9, &epoch);
+        witness.receive_request(9, &epoch, &released_request);
+        let released = witness.response(9, &epoch, 17, 17, 17, &cfg).unwrap();
+        assert!(released.get_accepted_drain_plan_id().is_empty());
+        assert!(released.get_drain_owner_id().is_empty());
+        assert_eq!(
+            leader.receive_report(4, 9, &epoch, &released, &cfg),
+            ReportStatus::Accepted
+        );
+        assert!(leader.has_current_normal_report(4, 9, &epoch, &cfg));
 
         let mut conflicting = plan;
         conflicting.set_flush_ledger_revision(6);
