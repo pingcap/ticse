@@ -556,7 +556,7 @@ fn canonicalize_snapshot(snapshot: &mut kvenginepb::Snapshot) -> Result<()> {
         let mut pairs: Vec<_> = properties
             .take_keys()
             .into_iter()
-            .zip(properties.take_values())
+            .zip(properties.take_values().into_iter())
             .collect();
         pairs.sort_by(|left, right| left.0.cmp(&right.0));
         let (keys, values): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
