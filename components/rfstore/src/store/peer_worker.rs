@@ -2338,6 +2338,7 @@ impl IoWorker {
                     let mut tasks = Vec::with_capacity(len + 1);
                     let mut barrier = None;
                     let mut owner_selection = None;
+                    let mut stop_after_batch = false;
 
                     let mut total_estimated_size = self.handle_io_task(io_task, &mut tasks);
                     for _ in 0..len {
@@ -2346,10 +2347,14 @@ impl IoWorker {
                         }
 
                         let task = self.receiver.recv().unwrap();
-                        if task.is_none() {
-                            return;
-                        }
-                        match task.unwrap() {
+                        let Some(task) = task else {
+                            // Shutdown is FIFO. Every task received before the
+                            // sentinel must reach stable storage before this
+                            // worker exits.
+                            stop_after_batch = true;
+                            break;
+                        };
+                        match task {
                             IoWorkerTask::IoTask(io_task) => {
                                 total_estimated_size += self.handle_io_task(io_task, &mut tasks);
                             }
@@ -2383,6 +2388,9 @@ impl IoWorker {
                     }
                     if let Some((candidate, generation, fence, completion)) = owner_selection {
                         self.select_witness_owner(candidate, generation, fence, completion);
+                    }
+                    if stop_after_batch {
+                        return;
                     }
                 }
                 IoWorkerTask::Barrier { completion } => {
@@ -2888,6 +2896,42 @@ mod tests {
 
         sender.send(None).unwrap();
         worker_thread.join().unwrap();
+        tikv_util::thread_group::mark_shutdown();
+    }
+
+    #[test]
+    fn test_io_shutdown_persists_prior_batch() {
+        let (directory, engine, owner, _region) = new_test_drain_owner();
+        let (mut worker, sender) = new_test_drain_io_worker(&engine, &owner);
+
+        let mut batch = WriteBatch::new();
+        batch.set_state(2, 2, 0, b"before-shutdown", b"persisted");
+        prepare_and_apply_raft_batch(&engine, &mut batch, None, &[], &[], &[], &[]);
+        sender
+            .send(Some(IoWorkerTask::IoTask(IoTask {
+                dfs_file_adoptions: Vec::new(),
+                readies: Vec::new(),
+                raft_wb: batch,
+                drain_token: None,
+                add_dependents: Vec::new(),
+                remove_dependents: Vec::new(),
+                raft_wb_entry_trackers: Vec::new(),
+                send_time: Instant::now(),
+            })))
+            .unwrap();
+        // Queue shutdown before the worker starts so it deterministically
+        // observes both messages in the same receive batch.
+        sender.send(None).unwrap();
+        let worker_thread = std::thread::spawn(move || worker.run());
+        worker_thread.join().unwrap();
+        drop(owner);
+        drop(engine);
+
+        let engine = open_test_drain_engine(directory.path());
+        assert_eq!(
+            engine.get_state(2, b"before-shutdown").as_deref(),
+            Some(&b"persisted"[..])
+        );
         tikv_util::thread_group::mark_shutdown();
     }
 
