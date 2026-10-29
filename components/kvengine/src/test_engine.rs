@@ -861,7 +861,9 @@ mod tests {
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_mem_tbls(vec![CfTable::new(), empty, properties_only, materialized]);
         shard.set_data(builder.build());
-        engine.reconcile_normal_flush_obligations(&shard, false, false);
+        for memtable in &shard.get_data().mem_tbls[1..] {
+            engine.register_normal_flush_obligation(&shard, memtable);
+        }
 
         engine.set_shard_active(1, true);
         let envelope = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
