@@ -6,7 +6,8 @@ use kvproto::raft_cmdpb::RaftCmdRequest;
 use pd_client::PdClient;
 use test_pd_client::PdClientExt;
 use test_raftstore::{
-    new_admin_request, new_get_cmd, new_peer, new_request, new_transfer_leader_cmd, sleep_ms,
+    new_admin_request, new_get_cmd, new_peer, new_region_leader_cmd, new_request,
+    new_status_request, new_transfer_leader_cmd, sleep_ms,
 };
 use test_rfstore::*;
 use tikv_util::debug;
@@ -247,13 +248,29 @@ fn must_call_after_witness_pressure_ready<T: Simulator>(
     }
 }
 
+fn local_region_leader<T: Simulator>(
+    cluster: &Cluster<T>,
+    region_id: u64,
+    store_id: u64,
+) -> Option<u64> {
+    let req = new_status_request(region_id, new_peer(store_id, 0), new_region_leader_cmd());
+    cluster
+        .call_command(req, Duration::from_secs(1))
+        .ok()
+        .map(|resp| {
+            resp.get_status_response()
+                .get_region_leader()
+                .get_leader()
+                .get_id()
+        })
+}
+
 fn recover_lagging_full_voter_without_pd(fixed_stores: bool) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use futures::executor::block_on;
     use raft::eraftpb::MessageType;
     use rfstore::store::{ColdRegionPolicy, load_witness_apply_state};
-    use test_raftstore::{new_region_leader_cmd, new_status_request};
     use tikv_util::{HandyRwLock, config::ReadableDuration, store::new_witness_peer};
 
     let mut cluster = new_node_cluster(0, 3);
@@ -351,20 +368,8 @@ fn recover_lagging_full_voter_without_pd(fixed_stores: bool) {
     block_on(pd.get_store_async(2)).unwrap_err();
     cluster.stop_node(1);
 
-    let local_leader = |store_id| {
-        let req = new_status_request(region_id, new_peer(store_id, 0), new_region_leader_cmd());
-        cluster
-            .call_command(req, Duration::from_secs(1))
-            .ok()
-            .map(|resp| {
-                resp.get_status_response()
-                    .get_region_leader()
-                    .get_leader()
-                    .get_id()
-            })
-    };
     let started = std::time::Instant::now();
-    while local_leader(2) != Some(2) {
+    while local_region_leader(&cluster, region_id, 2) != Some(2) {
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "W did not win the election"
@@ -388,7 +393,9 @@ fn recover_lagging_full_voter_without_pd(fixed_stores: bool) {
     // PD or an external TransferLeader request. PD remains unavailable throughout.
     block_logs.store(false, Ordering::SeqCst);
     let started = std::time::Instant::now();
-    while local_leader(3) != Some(3) || local_leader(2) != Some(3) {
+    while local_region_leader(&cluster, region_id, 3) != Some(3)
+        || local_region_leader(&cluster, region_id, 2) != Some(3)
+    {
         assert!(
             started.elapsed() < Duration::from_secs(15),
             "automatic recovery did not finish"
@@ -406,33 +413,15 @@ fn recover_lagging_full_voter_without_pd(fixed_stores: bool) {
     }
 
     // The fixed 90%-used sample above drives owner selection but cannot
-    // observe space reclaimed by the test RFEngine. Reopen W with the healthy
+    // observe space reclaimed by the test RFEngine. Switch W to the healthy
     // sample after the protected recovery has handed leadership to F. PD is
-    // still unavailable, so the restored owner must finish locally and the
-    // fresh normal report must reopen business admission without PD help.
-    drop(local_leader);
-    cluster.cfg.raft_store.witness_disk_stats_for_test = healthy_disk_stats;
-    restart_recovery_witness(&mut cluster, fixed_stores);
-    let local_leader = |store_id| {
-        let req = new_status_request(region_id, new_peer(store_id, 0), new_region_leader_cmd());
-        cluster
-            .call_command(req, Duration::from_secs(1))
-            .ok()
-            .map(|resp| {
-                resp.get_status_response()
-                    .get_region_leader()
-                    .get_leader()
-                    .get_id()
-            })
-    };
-    let started = std::time::Instant::now();
-    while local_leader(2) != Some(3) {
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "restarted W did not rejoin the recovered Full leader"
-        );
-        sleep_ms(10);
-    }
+    // still unavailable, and neither node restarts nor PD assistance may be
+    // used to publish the fresh normal report that reopens business admission.
+    cluster
+        .mut_rfstore_config_manager(2)
+        .unwrap()
+        .set_witness_disk_stats_for_test(healthy_disk_stats)
+        .unwrap();
     let mut write = new_write_request(
         region_id,
         region.get_region_epoch().clone(),
@@ -477,7 +466,6 @@ fn recover_full_voter_from_snapshot_without_pd(fixed_stores: bool) {
         ColdRegionPolicy, decode_snap_data, load_engine_meta, load_witness_apply_state,
         rlog::CustomBuilder,
     };
-    use test_raftstore::{new_region_leader_cmd, new_status_request};
     use tikv_util::{HandyRwLock, config::ReadableDuration, store::new_witness_peer};
 
     let (_dfs_dir, _oss, mut dfs_config) =

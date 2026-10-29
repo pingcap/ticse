@@ -44,6 +44,21 @@ impl RfstoreConfigManager {
         self.config.value().clone()
     }
 
+    /// Replace the deterministic witness disk sample used by integration
+    /// tests without restarting a Store. This bypasses online-config parsing
+    /// only for the hidden test hook and still publishes through VersionTrack
+    /// so every live Raft worker observes one ordered configuration revision.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn set_witness_disk_stats_for_test(
+        &mut self,
+        stats: Option<(u64, u64)>,
+    ) -> online_config::Result<()> {
+        self.config.update(|config| {
+            config.witness_disk_stats_for_test = stats;
+            Ok(())
+        })
+    }
+
     #[cfg(any(test, feature = "testexport"))]
     pub fn apply_pool(&self) -> FuturePool {
         self.apply_pool.clone()
