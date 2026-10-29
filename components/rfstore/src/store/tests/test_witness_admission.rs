@@ -1104,6 +1104,7 @@ fn unordered_metadata(reverse: bool) -> kvenginepb::ChangeSet {
             tracked.mut_index_fields().push(field);
         }
         snapshot.mut_fts_index_metas().push(tracked);
+        snapshot.mut_unconverted_l0s().push(id);
         snapshot.mut_fts_pending_l0_ids().push(id);
         let mut packed = kvenginepb::FtsPackedFileInfo::default();
         packed.set_id(id);

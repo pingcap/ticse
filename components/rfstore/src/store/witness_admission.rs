@@ -579,6 +579,9 @@ fn canonicalize_snapshot(snapshot: &mut kvenginepb::Snapshot) -> Result<()> {
     snapshot
         .mut_fts_index_metas()
         .sort_by_key(|index| (index.get_table_id(), index.get_index_id()));
+    // Range changes rebuild this list from a HashSet. Preserve duplicate
+    // values while making independently generated metadata byte-identical.
+    snapshot.mut_unconverted_l0s().sort();
     snapshot.mut_fts_pending_l0_ids().sort();
     snapshot
         .mut_fts_l0_files()
