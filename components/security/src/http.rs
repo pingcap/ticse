@@ -228,6 +228,10 @@ impl ClientCertVerifier for AllowedCnClientVerifier {
             .verify_client_cert(end_entity, intermediates, now)?;
         let (_, cert) = parse_x509_certificate(end_entity.as_ref())
             .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
+        // Supported client certificates, including renewals, must encode CNs as
+        // UTF8String or PrintableString. `as_str()` does not decode legacy
+        // DirectoryString encodings (BMPString, TeletexString, UniversalString),
+        // so they are rejected even when the CN text would match the allowlist.
         let allowed = cert
             .subject()
             .iter_common_name()
