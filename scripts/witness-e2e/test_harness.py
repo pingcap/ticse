@@ -290,6 +290,23 @@ class GroupedProfileTests(unittest.TestCase):
             store_id=q['store_id'],peer_id=q['peer_id'],raft_role='Leader' if q['store_id']==3 else 'Follower')}
             for q in payload['requests']])
 
+    def inventory(self, regions, count=None):
+        raw=json.dumps({'count':len(regions) if count is None else count,'regions':regions},
+                       separators=(',',':')).encode()
+        return run.gzip.compress(raw).hex()
+
+    def census_remote(self, regions, script, payload, **_):
+        if script is run.REGION_INVENTORY_SCRIPT:
+            return self.inventory(regions)
+        return self.batch(payload)
+
+    def census_sequence(self, inventories):
+        values=iter(inventories)
+        def remote(script,payload,**kwargs):
+            return self.census_remote(next(values),script,payload,**kwargs) \
+                if script is run.REGION_INVENTORY_SCRIPT else self.batch(payload)
+        return remote
+
     def test_four_shapes_preserve_group_density_and_distinct_data_raft_volumes(self):
         matrix={'2:2:1':(4,1,25,29.5,95732,5),'2:2:2':(6,0,29,33.5,112116,6),
                 '3:3:1':(6,1,33,37.5,128500,7),'3:3:3':(9,0,41,45.5,161268,9)}
@@ -421,7 +438,8 @@ class GroupedProfileTests(unittest.TestCase):
     def test_all_region_census_includes_zero_peer_stores_and_rejects_missing_or_mixed_evidence(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,regions=self.grouped(Path(raw))
-            with mock.patch.object(exp,'pd',return_value={'count':2,'regions':regions}),mock.patch.object(exp,'remote',side_effect=lambda script,value:self.batch(value)),mock.patch.object(exp,'record'):
+            with mock.patch.object(exp,'remote',side_effect=self.census_sequence([regions,regions])), \
+                    mock.patch.object(exp,'record'):
                 result=exp.census()
             self.assertEqual(result['region_count'],2)
             self.assertEqual(result['peer_counts'],{'1':2,'2':0,'3':2,'4':0,'5':2})
@@ -429,17 +447,17 @@ class GroupedProfileTests(unittest.TestCase):
             self.assertEqual(len(lines),6)
             flapping=copy.deepcopy(regions)
             flapping[0]['down_peers']=[{'peer':flapping[0]['peers'][0],'down_seconds':1}]
-            with mock.patch.object(exp,'pd',side_effect=[{'count':2,'regions':flapping},
-                                                        {'count':2,'regions':regions},
-                                                        {'count':2,'regions':regions}]), \
-                    mock.patch.object(exp,'remote',side_effect=lambda script,value:self.batch(value)), \
+            with mock.patch.object(exp,'remote',side_effect=self.census_sequence(
+                    [flapping,regions,regions])), \
                     mock.patch.object(exp,'record'):
                 recovered=exp.census()
             self.assertEqual(recovered['membership_sha256'],result['membership_sha256'])
-            with mock.patch.object(exp,'pd',return_value={'count':3,'regions':regions}),self.assertRaisesRegex(RuntimeError,'complete'):
+            with mock.patch.object(exp,'remote',return_value=self.inventory(regions,count=3)), \
+                    self.assertRaisesRegex(RuntimeError,'complete'):
                 exp.census()
             changed=copy.deepcopy(regions);changed[0]['epoch']['version']=2
-            with mock.patch.object(exp,'pd',side_effect=[{'count':2,'regions':regions},{'count':2,'regions':changed}]),mock.patch.object(exp,'remote',side_effect=lambda script,value:self.batch(value)),self.assertRaisesRegex(RuntimeError,'membership changed'):
+            with mock.patch.object(exp,'remote',side_effect=self.census_sequence([regions,changed])), \
+                    self.assertRaisesRegex(RuntimeError,'membership changed'):
                 exp.census()
             with mock.patch.object(exp,'remote',return_value='[]'),self.assertRaisesRegex(RuntimeError,'omitted'):
                 exp.peer_batch([(100,regions[0]['peers'][0])])
@@ -540,16 +558,32 @@ class GroupedProfileTests(unittest.TestCase):
     def test_region_inventory_retries_a_truncated_transport_response(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,regions=self.grouped(Path(raw),'high')
-            truncated=json.JSONDecodeError('truncated','{',1)
-            with mock.patch.object(exp,'pd',side_effect=[truncated,
-                                                        {'count':len(regions),'regions':regions}]), \
+            with mock.patch.object(exp,'remote',side_effect=['truncated',self.inventory(regions)]), \
                     mock.patch.object(exp,'record') as record, \
                     mock.patch.object(run.time,'sleep') as sleep:
                 self.assertEqual([region['id'] for region in exp.region_inventory()],
                                  sorted(region['id'] for region in regions))
-            record.assert_called_once_with('pd-region-inventory-retry',attempt=1,
-                                           reason=str(truncated))
+            record.assert_called_once()
             sleep.assert_called_once_with(1)
+
+    def test_region_inventory_script_compacts_and_compresses_pd_output(self):
+        payload={'count':1,'regions':[{'id':100,'epoch':{'version':1,'conf_ver':3},
+                 'leader':{'id':1001,'store_id':1},'approximate_size':999,
+                 'peers':[{'id':1001,'store_id':1,'role_name':'Voter','extra':'drop'}],
+                 'pending_peers':[],'down_peers':[]}]}
+        request={'url':'http://tc-pd:2379/pd/api/v1/regions'}
+        output=io.StringIO()
+        response=io.BytesIO(json.dumps(payload).encode())
+        with mock.patch('urllib.request.urlopen',return_value=response), \
+                mock.patch('sys.stdin',io.StringIO(json.dumps(request))), \
+                contextlib.redirect_stdout(output):
+            exec(compile(run.REGION_INVENTORY_SCRIPT,'region-inventory.py','exec'),{})
+        compact=json.loads(run.gzip.decompress(bytes.fromhex(output.getvalue().strip())))
+        self.assertEqual(compact['count'],1)
+        self.assertNotIn('leader',compact['regions'][0])
+        self.assertNotIn('approximate_size',compact['regions'][0])
+        self.assertEqual(compact['regions'][0]['peers'],
+                         [{'id':1001,'role_name':'Voter','store_id':1}])
 
     def test_named_density_stage_preserves_default_evidence(self):
         with tempfile.TemporaryDirectory() as raw:

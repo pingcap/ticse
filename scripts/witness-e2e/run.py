@@ -9,6 +9,7 @@ import concurrent.futures
 import csv
 import hashlib
 import datetime as dt
+import gzip
 import json
 import math
 import os
@@ -44,6 +45,30 @@ body=p.get('body')
 q=urllib.request.Request(p['url'],data=None if body is None else json.dumps(body).encode(),method=p['method'],headers={'Content-Type':'application/json'})
 with urllib.request.urlopen(q,timeout=p['timeout']) as r:
  print(r.read().decode() or 'null')
+'''
+REGION_INVENTORY_SCRIPT = r'''
+import gzip,json,sys,urllib.request
+p=json.load(sys.stdin)
+if p!={'url':'http://tc-pd:2379/pd/api/v1/regions'}:raise ValueError('invalid PD inventory request')
+with urllib.request.urlopen(p['url'],timeout=30) as response:payload=json.load(response)
+regions=payload.get('regions')
+if not isinstance(regions,list) or not regions or payload.get('count')!=len(regions):raise RuntimeError('PD returned an incomplete Region inventory')
+def peer(value):
+ if not isinstance(value,dict):raise RuntimeError('PD returned an invalid peer')
+ return {key:value[key] for key in ('id','store_id','role','role_name','is_witness') if key in value}
+compact=[]
+for region in regions:
+ if not isinstance(region,dict):raise RuntimeError('PD returned an invalid Region')
+ item={'id':region.get('id'),'epoch':region.get('epoch'),
+       'peers':[peer(value) for value in region.get('peers',[])],
+       'pending_peers':[peer(value) for value in region.get('pending_peers',[])]}
+ down=[]
+ for value in region.get('down_peers',[]):
+  if not isinstance(value,dict):raise RuntimeError('PD returned an invalid down peer')
+  down.append({'peer':peer(value.get('peer')),'down_seconds':value.get('down_seconds')})
+ item['down_peers']=down;compact.append(item)
+raw=json.dumps({'count':len(compact),'regions':compact},separators=(',',':'),sort_keys=True).encode()
+print(gzip.compress(raw,compresslevel=6).hex())
 '''
 STATE_BATCH_SCRIPT = r'''
 import concurrent.futures,json,sys,time,urllib.request
@@ -1752,9 +1777,12 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
         """Read every Region from this isolated PD, rejecting partial/duplicate lists."""
         for attempt in range(1, PD_INVENTORY_RETRIES + 1):
             try:
-                payload = self.pd("/pd/api/v1/regions")
+                encoded = self.remote(
+                    REGION_INVENTORY_SCRIPT,
+                    {"url": "http://tc-pd:2379/pd/api/v1/regions"}, timeout=60)
+                payload = json.loads(gzip.decompress(bytes.fromhex(encoded.strip())))
                 break
-            except (json.JSONDecodeError, RuntimeError, urllib.error.URLError) as error:
+            except (ValueError, OSError, RuntimeError) as error:
                 if attempt == PD_INVENTORY_RETRIES:
                     raise RuntimeError("PD Region inventory transport failed after retries") from error
                 self.record("pd-region-inventory-retry", attempt=attempt, reason=str(error)[:500])
