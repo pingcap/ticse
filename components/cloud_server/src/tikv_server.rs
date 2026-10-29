@@ -64,7 +64,7 @@ use resource_control::{
     CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
     TotalCpuSubscriber, TransferLeaderLimiter, TransferLeaderSubscriber,
 };
-use rfengine::{RfEngine, STORE_IDENT_KEY};
+use rfengine::{IoAdmissionConfig, RfEngine, STORE_IDENT_KEY};
 #[cfg(feature = "testexport")]
 use rfstore::store::Transport;
 use rfstore::{
@@ -1477,7 +1477,20 @@ impl TikvServer {
     ) -> rfengine::Result<RfEngine> {
         let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
         let data_dir = Path::new(&conf.storage.data_dir);
-        RfEngine::open(raft_db_path, &conf.rfengine, Some(data_dir), dfs)
+        if conf.raft_store.store_capability == StoreCapability::LogOnly {
+            RfEngine::open_with_io_budget(
+                raft_db_path,
+                &conf.rfengine,
+                Some(data_dir),
+                dfs,
+                IoAdmissionConfig {
+                    minimum_free: conf.storage.reserve_raft_space.0,
+                    admission_headroom: conf.raft_store.witness_control_reserve.0,
+                },
+            )
+        } else {
+            RfEngine::open(raft_db_path, &conf.rfengine, Some(data_dir), dfs)
+        }
     }
 
     pub fn kv_engine_path(conf: &TikvConfig) -> PathBuf {
@@ -2230,6 +2243,26 @@ mod tests {
         assert!(volume < minimum_k8s_data_disk_capacity(StoreCapability::Full));
         assert!(volume < minimum_k8s_data_disk_capacity(StoreCapability::Legacy));
         assert!(ReadableSize::gb(3).0 < minimum_k8s_data_disk_capacity(StoreCapability::LogOnly));
+    }
+
+    #[test]
+    fn test_log_only_initializes_physical_io_admission() {
+        let (mut config, _directory) = TikvConfig::with_tmp().unwrap();
+        config.raft_store.store_capability = StoreCapability::LogOnly;
+        config.storage.reserve_raft_space = ReadableSize::mb(1);
+        config.validate().unwrap();
+
+        let engine = TikvServer::init_raft_engine(&config, None).unwrap();
+        let limits = rfengine::OwnerIoLimits {
+            uncompressed_bytes: ReadableSize::mb(1).0,
+            log_entries: 1,
+            peer_images: 2,
+            ready_batches: 1,
+            manifest_growth_bytes: ReadableSize::mb(1).0,
+        };
+        engine
+            .reserve_owner_io(limits, rfengine::OwnerIoUsage::default())
+            .unwrap();
     }
 
     #[test]

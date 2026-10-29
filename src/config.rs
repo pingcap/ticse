@@ -2867,6 +2867,11 @@ impl TikvConfig {
             self.coprocessor.enable_region_bucket,
             self.coprocessor.region_bucket_size,
         )?;
+        if self.raft_store.store_capability == rfstore::store::StoreCapability::LogOnly
+            && self.storage.reserve_raft_space.0 == 0
+        {
+            return Err("LogOnly Store requires non-zero storage.reserve-raft-space for physical IO admission".into());
+        }
         // Keep disabled load-split settings upgrade-compatible. Cross-field
         // constraints are validated when the feature is enabled, including
         // through online config.
@@ -5929,5 +5934,22 @@ mod tests {
             controller.get_current().raft_store.raft_entry_max_size,
             ReadableSize::mb(128)
         );
+    }
+
+    #[test]
+    fn test_log_only_requires_raft_disk_reserve() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.raft_store.store_capability = rfstore::store::StoreCapability::LogOnly;
+        cfg.storage.reserve_raft_space = ReadableSize::kb(0);
+        let error = cfg.validate().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("LogOnly Store requires non-zero storage.reserve-raft-space")
+        );
+
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.raft_store.store_capability = rfstore::store::StoreCapability::LogOnly;
+        cfg.validate().unwrap();
     }
 }

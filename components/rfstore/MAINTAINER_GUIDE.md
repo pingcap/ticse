@@ -1624,8 +1624,12 @@ incremental pressure after their Ready persistence boundary. A sample taken at
 a newer boundary than current durable data/control progress is unknown rather
 than permission to undercharge. These Region budgets do not constitute
 a Store-wide physical disk reservation; concurrent Region IO requires separate
-Store pending-byte credits. Pressure never overrides W SafeMax/dependency GC
-fences, including the RecoveringLeader suffix pin. Common `propose_normal`
+Store pending-byte credits. Explicit LogOnly servers therefore open RFEngine's
+shared physical-IO ledger: the configured Raft reserve is the mandatory device
+floor, the witness control reserve is protected from normal Ready IO, and the
+complete Store batch obtains its ticket before in-memory apply and IO-queue
+publication. Pressure never overrides W SafeMax/dependency GC fences, including
+the RecoveringLeader suffix pin. Common `propose_normal`
 admission also covers internal memory-lock proposals and observer rewrites.
 
 ## Metrics and slow log signals

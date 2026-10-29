@@ -932,9 +932,16 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
     if ctx.persist_readies.is_empty() && ctx.raft_wb.is_empty() {
         return;
     }
-    let raft_wb = mem::take(&mut ctx.raft_wb);
+    let mut raft_wb = mem::take(&mut ctx.raft_wb);
     let remove_dependents = mem::take(&mut ctx.remove_dependents);
-    ctx.global.engines.raft.apply(&raft_wb);
+    if !raft_wb.is_empty() {
+        ctx.global
+            .engines
+            .raft
+            .prepare_io(&mut raft_wb)
+            .unwrap_or_else(|error| panic!("reserve Raft Ready IO before apply: {}", error));
+        ctx.global.engines.raft.apply(&raft_wb);
+    }
     let raft_wb_entry_trackers = mem::take(&mut ctx.raft_wb_entry_trackers);
     let readies = mem::take(&mut ctx.persist_readies);
     let io_task = IoTask {
