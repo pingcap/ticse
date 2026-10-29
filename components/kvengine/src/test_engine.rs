@@ -829,6 +829,52 @@ mod tests {
     }
 
     #[test]
+    fn test_initial_flush_capture_distinguishes_materialized_and_consumed_generations() {
+        let tester = incomplete_initial_fixture();
+        let (engine, receiver) = open_captured_flush_engine(&tester);
+        let shard = engine.get_shard(1).unwrap();
+        shard.set_base_version(1000);
+
+        let empty = CfTable::new();
+        empty.set_snap_version(SnapVersion::from(10));
+        empty.seal();
+
+        let properties_only = CfTable::new();
+        properties_only.set_snap_version(SnapVersion::from(20));
+        let mut properties = pb::Properties::new();
+        properties.mut_keys().push(TERM_KEY.to_owned());
+        properties.mut_values().push(7u64.to_le_bytes().to_vec());
+        properties_only.set_properties(properties);
+        properties_only.seal();
+
+        let materialized = CfTable::new();
+        materialized.set_snap_version(SnapVersion::from(30));
+        let mut batch = table::memtable::WriteBatch::new();
+        let key = engine.key_builder.i_to_inner_key(1);
+        batch.put(InnerKey::from_inner_buf(key.as_ref()), 0, &[], 1, b"value");
+        materialized
+            .get_cf(WRITE_CF)
+            .put_batch(&mut batch, None, WRITE_CF);
+        materialized.seal();
+
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_mem_tbls(vec![CfTable::new(), empty, properties_only, materialized]);
+        shard.set_data(builder.build());
+        engine.reconcile_normal_flush_obligations(&shard, false, false);
+
+        engine.set_shard_active(1, true);
+        let envelope = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        let CapturedFlushEvidence::Known(view) = engine.captured_flush_evidence(1, 1) else {
+            panic!("worker result must retain coherent initial coverage");
+        };
+        let initial = view.initial.unwrap();
+        assert_eq!(initial.memtable_versions, vec![30]);
+        assert_eq!(initial.consumed_memtable_versions, vec![10, 20, 30]);
+        assert!(view.normal.is_empty());
+        drop(envelope);
+    }
+
+    #[test]
     fn test_engine_bootstraps_legacy_mode_from_global_master_key_vendor() {
         let master_key = MasterKey::new_with_kms_vendor(&[9u8; 32], KmsVendor::Aws);
         let (engine, _) = new_test_engine_with_master_key(master_key);
