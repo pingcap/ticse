@@ -144,15 +144,18 @@ impl WitnessMetadataProjection {
 /// choose the owner. Keep this private to the production pre-step path.
 #[derive(Debug)]
 pub(crate) struct WitnessPreStepOwnerPlan {
+    #[cfg(test)]
     plan_id: uuid::Uuid,
     candidate: DrainOwnerRecord,
 }
 
 impl WitnessPreStepOwnerPlan {
+    #[cfg(test)]
     pub(crate) fn plan_id(&self) -> uuid::Uuid {
         self.plan_id
     }
 
+    #[cfg(test)]
     pub(crate) fn owner_id(&self) -> uuid::Uuid {
         self.candidate.id()
     }
@@ -356,6 +359,7 @@ pub(crate) fn project_witness_pre_step_message(
         DrainLimits { business_bytes, io },
     )?;
     Ok(WitnessPreStepOwnerPlan {
+        #[cfg(test)]
         plan_id: plan.id,
         candidate,
     })

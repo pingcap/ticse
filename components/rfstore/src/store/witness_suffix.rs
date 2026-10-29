@@ -155,6 +155,7 @@ impl WitnessSuffixRequest {
                     base_index: low - 1,
                     base_term,
                     entries: Vec::new(),
+                    #[cfg(test)]
                     encoded_bytes: 0,
                 },
             };
@@ -198,6 +199,7 @@ impl WitnessSuffixRequest {
                 base_index: low - 1,
                 base_term,
                 entries,
+                #[cfg(test)]
                 encoded_bytes,
             },
         }
@@ -224,6 +226,10 @@ pub struct WitnessSuffixEntries {
     pub(crate) base_index: u64,
     pub(crate) base_term: u64,
     pub(crate) entries: Vec<Entry>,
+    /// Test-only visibility into the bounded fetch accounting. Production
+    /// admission prices the resulting WriteBatch rather than trusting this
+    /// intermediate byte count.
+    #[cfg(test)]
     pub(crate) encoded_bytes: u64,
 }
 
