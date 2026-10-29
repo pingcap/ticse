@@ -329,7 +329,14 @@ impl RaftWorker {
         let mut inboxes: Inboxes = Inboxes::new();
         let mut inbox_peer_stats = vec![InboxPeerStat::default(); PEER_INBOX_STATISTIC_COUNT];
         let store_id = self.ctx.store_id();
-        let max_aux_worker_count = SysQuota::cpu_cores_quota().ceil() as usize;
+        // LogOnly's Store-wide admission must see one ordered pending state
+        // frontier. Until auxiliary workers share that frontier, keep all of
+        // its Raft state transitions and IO publication on the main worker.
+        let max_aux_worker_count = if self.ctx.cfg.store_capability == StoreCapability::LogOnly {
+            0
+        } else {
+            SysQuota::cpu_cores_quota().ceil() as usize
+        };
         for i in 0..max_aux_worker_count {
             let (mut aux_worker, aux_result_rx) = RaftAuxWorker::new(
                 self.ctx.global.clone(),
@@ -412,7 +419,11 @@ impl RaftWorker {
         self.sync_aux_worker();
         let max_batch_msg_limit = new_cfg.store_batch_system.max_batch_size();
         self.max_batch_msg_limit = max_batch_msg_limit;
-        self.active_aux_count = self.active_aux_count.min(new_cfg.aux_worker_count);
+        self.active_aux_count = if new_cfg.store_capability == StoreCapability::LogOnly {
+            0
+        } else {
+            self.active_aux_count.min(new_cfg.aux_worker_count)
+        };
         self.ctx.cfg = new_cfg;
     }
 
@@ -790,7 +801,8 @@ impl RaftWorker {
 
     fn update_active_aux_count(&mut self) {
         let cfg = &self.ctx.cfg;
-        if cfg.aux_worker_count == 0 {
+        if cfg.store_capability == StoreCapability::LogOnly || cfg.aux_worker_count == 0 {
+            self.active_aux_count = 0;
             return;
         }
         let cpu_usage = self.cpu_util.get_cpu_util();
@@ -1730,6 +1742,31 @@ mod tests {
             apply_pool,
         );
         (worker, peer, tmp_dir)
+    }
+
+    #[test]
+    fn test_log_only_store_clears_aux_workers_after_config_update() {
+        let (mut worker, peer, _tmp_dir) = new_test_worker();
+        worker.ctx.cfg.store_capability = StoreCapability::LogOnly;
+        worker.ctx.cfg.aux_worker_count = 4;
+        worker.active_aux_count = 2;
+
+        worker.update_active_aux_count();
+        assert_eq!(worker.active_aux_count, 0);
+
+        let mut inboxes = vec![
+            PeerInbox {
+                peer: peer.clone(),
+                msgs: vec![Box::new(PeerMsg::Tick)],
+            },
+            PeerInbox {
+                peer,
+                msgs: vec![Box::new(PeerMsg::Tick)],
+            },
+        ];
+        worker.batch_msg_count = 2;
+        worker.try_send_aux_task(&mut inboxes);
+        assert_eq!(inboxes.len(), 2);
     }
 
     #[test]

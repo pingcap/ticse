@@ -178,6 +178,10 @@ Raft worker threads.
 - One main Raft worker (`RaftWorker`) runs the main loop.
 - Optional auxiliary Raft workers (`RaftAuxWorker`) offload inbox processing.
 - Aux workers are enabled dynamically based on `main_worker_max_util` and `aux_worker_max_util`.
+- Explicit LogOnly Stores keep peer and Store messages on the main Raft worker.
+  Its Store-wide witness admission needs one ordered pending-state frontier;
+  auxiliary workers cannot publish independent Raft batches until they share
+  that frontier. Other Store modes retain normal auxiliary-worker scheduling.
 - Aux workers only take work when the main worker is saturated and `raft_wb` is empty.
 - The main worker syncs with aux workers each loop to avoid races.
 - Raft workers handle `PeerMsg` and `StoreMsg`, then call `Peer::handle_raft_ready`.
