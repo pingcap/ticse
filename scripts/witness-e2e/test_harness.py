@@ -1493,6 +1493,20 @@ class ComparisonTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'stage label'):
                 calibrate.calibrate([low,high],policy,density_label='../escape')
 
+    def test_high_density_calibration_checks_pressure_on_full_leaders(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root=Path(raw);policy=write_slo_policy(root)
+            low=self.calibration_stage(root,'density-low',4,100)
+            high=self.calibration_stage(root,'density-high',12,100)
+            steady=json.loads((high/'steady.json').read_text())
+            counter='rfstore_witness_pressure_write_rejections_total'
+            steady['runtime_metrics']['stores']['1']['counter_deltas'][counter]=1
+            steady['runtime_metrics']['by_role']['full']['counter_deltas'][counter]=1
+            (high/'steady.json').write_text(json.dumps(steady))
+            result=calibrate.calibrate([low,high],policy)
+            self.assertEqual(result['status'],'bracketed')
+            self.assertIn(counter+' above policy',result['stages'][-1]['violations'])
+
     def add_fault(self,directory,mode,region_ids,protocol_bounds,sql_bounds=None):
         density=json.loads((directory/'density.json').read_text())
         ready={str(region_id):{'store_id':2,'term':6,'observed_upper_bound_seconds':bound}

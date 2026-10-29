@@ -85,7 +85,10 @@ def stage(directory: Path, policy, policy_sha, *, density_label="default",
             violations.append("Full Store sampled RSS above policy: " + store_id)
     if not full_counts:
         raise RuntimeError("calibration run has no Full Stores")
-    witness = runtime["witness"]["counter_deltas"]
+    # These counters describe pressure caused by W, but they increment on the
+    # Full data leader that rejects a proposal or requests a checkpoint flush.
+    # Reading the LogOnly process would silently accept an overloaded group.
+    full_leaders = runtime["full"]["counter_deltas"]
     limits = {
         "rfstore_witness_pressure_write_rejections_total":
             policy["max_witness_pressure_write_rejections_delta"],
@@ -93,7 +96,7 @@ def stage(directory: Path, policy, policy_sha, *, density_label="default",
             policy["max_witness_pressure_flush_requests_delta"],
     }
     for name, limit in limits.items():
-        if witness[name] > limit:
+        if full_leaders[name] > limit:
             violations.append(name + " above policy")
     return {
         "run_id": identity["run_id"],

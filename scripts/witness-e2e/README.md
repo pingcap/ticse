@@ -404,6 +404,8 @@ concurrency and write percentage. This is client-observed closed-loop latency,
 not an open-loop saturation SLO or a continuous resource-peak guarantee.
 Every metrics snapshot must cover all discovered Stores with the exact
 unlabelled process start/CPU/RSS and witness peer/applied/pressure counters.
+Pressure rejection and flush-request counters are evaluated on Full leaders;
+their names describe W-induced pressure, not the process that increments them.
 The steady result rejects a TiKV restart, counter rollback or missing sample;
 it derives per-Store average CPU over the uninterrupted window, sampled peak
 RSS and counter deltas, then aggregates them by Full/W role.
