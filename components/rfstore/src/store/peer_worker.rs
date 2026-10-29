@@ -4291,16 +4291,13 @@ mod tests {
     fn test_witness_pre_step_denial_keeps_non_advancing_leader_heartbeat() {
         let (mut worker, peer, _tmp_dir) = new_test_worker();
         let fence = test_pre_step_fence_for_peer(&peer);
-        let (term, committed, last_index) = {
+        let (term, committed) = {
             let mut peer_fsm = peer.peer_fsm.lock().unwrap();
             peer_fsm.peer.raft_group.raft.leader_id = 2;
-            (
-                peer_fsm.peer.term(),
-                peer_fsm.peer.raft_group.raft.raft_log.committed,
-                peer_fsm.peer.raft_group.raft.raft_log.last_index(),
-            )
+            let last_index = peer_fsm.peer.raft_group.raft.raft_log.last_index();
+            peer_fsm.peer.raft_group.raft.raft_log.committed = last_index;
+            (peer_fsm.peer.term(), last_index)
         };
-        assert_eq!(committed, last_index);
         let mut heartbeat = kvproto::raft_serverpb::RaftMessage::default();
         heartbeat
             .mut_message()
