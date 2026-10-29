@@ -58,6 +58,7 @@ struct ObligationKey {
 /// published. Runtime incarnation IDs fence callbacks from replaced shards.
 pub(crate) struct NormalFlushObligationLedger {
     shards: Mutex<HashMap<u64, ShardObligations>>,
+    revision: AtomicU64,
     next_transition_id: AtomicU64,
     next_claim_id: AtomicU64,
 }
@@ -66,9 +67,25 @@ impl NormalFlushObligationLedger {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             shards: Mutex::new(HashMap::new()),
+            revision: AtomicU64::new(1),
             next_transition_id: AtomicU64::new(1),
             next_claim_id: AtomicU64::new(1),
         })
+    }
+
+    // Call only while holding `shards`. Every ledger mutation must invalidate
+    // admission evidence captured before it.
+    fn advance_revision(&self) {
+        let next = self
+            .revision
+            .load(Ordering::Relaxed)
+            .checked_add(1)
+            .expect("normal flush obligation revision wrapped");
+        self.revision.store(next, Ordering::Release);
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
 
     /// Reconciles one installed shard in a single ledger critical section.
@@ -170,6 +187,7 @@ impl NormalFlushObligationLedger {
                     }
                 }
                 shard.initial_flush_incomplete = initial_flush_incomplete;
+                self.advance_revision();
                 return;
             }
         }
@@ -182,6 +200,7 @@ impl NormalFlushObligationLedger {
                 generations,
             },
         );
+        self.advance_revision();
     }
 
     /// Installs an Unknown generation before its still-published writable
@@ -231,6 +250,7 @@ impl NormalFlushObligationLedger {
                 phase: ObligationPhase::Transitioning(transition_id),
             },
         );
+        self.advance_revision();
         Some(NormalFlushTransition {
             ledger: self.clone(),
             key,
@@ -260,6 +280,7 @@ impl NormalFlushObligationLedger {
             generation.debt = debt;
             generation.debt_terminal_unknown = terminal_unknown;
             generation.phase = ObligationPhase::Sealed;
+            self.advance_revision();
         }
     }
 
@@ -308,6 +329,7 @@ impl NormalFlushObligationLedger {
                 }
             }
         }
+        self.advance_revision();
         true
     }
 
@@ -340,6 +362,7 @@ impl NormalFlushObligationLedger {
         let claim_id = self.next_claim_id.fetch_add(1, Ordering::Relaxed);
         assert_ne!(claim_id, 0, "normal flush obligation claim id wrapped");
         generation.claim_id = Some(claim_id);
+        self.advance_revision();
         Some(NormalFlushObligation {
             ledger: self.clone(),
             key,
@@ -355,6 +378,7 @@ impl NormalFlushObligationLedger {
             .is_some_and(|shard| shard.incarnation == incarnation)
         {
             shards.remove(&shard_id);
+            self.advance_revision();
         }
     }
 
@@ -371,8 +395,11 @@ impl NormalFlushObligationLedger {
         let Some(shard) = shards.get_mut(&shard_id) else {
             return;
         };
-        if shard.shard_ver == shard_ver && shard.incarnation == incarnation {
-            shard.generations.remove(&snap_version);
+        if shard.shard_ver == shard_ver
+            && shard.incarnation == incarnation
+            && shard.generations.remove(&snap_version).is_some()
+        {
+            self.advance_revision();
         }
     }
 
@@ -394,8 +421,12 @@ impl NormalFlushObligationLedger {
         if shard.shard_ver != shard_ver || shard.incarnation != incarnation {
             return;
         }
+        let mut changed = false;
         for snap_version in snap_versions {
-            shard.generations.remove(&snap_version);
+            changed |= shard.generations.remove(&snap_version).is_some();
+        }
+        if changed {
+            self.advance_revision();
         }
     }
 
@@ -418,6 +449,7 @@ impl NormalFlushObligationLedger {
         if generation.claim_id == Some(claim_id) {
             if let Some(phase) = next(generation.phase) {
                 generation.phase = phase;
+                self.advance_revision();
             }
         }
     }
@@ -436,6 +468,7 @@ impl NormalFlushObligationLedger {
         if generation.claim_id == Some(claim_id) {
             generation.claim_id = None;
             generation.phase = ObligationPhase::Sealed;
+            self.advance_revision();
         }
     }
 
@@ -458,7 +491,66 @@ impl NormalFlushObligationLedger {
         {
             generation.claim_id = None;
             generation.phase = ObligationPhase::Sealed;
+            self.advance_revision();
         }
+    }
+
+    /// Capture only the already registered immutable generations. This never
+    /// quotes a future switch of the current writable memtable.
+    pub(crate) fn evidence(
+        &self,
+        shard_id: u64,
+        shard_ver: u64,
+        incarnation: u64,
+    ) -> NormalFlushObligationEvidence {
+        let shards = self.shards.lock().unwrap();
+        let Some(shard) = shards.get(&shard_id) else {
+            return NormalFlushObligationEvidence::Unknown(NormalFlushUnknownReason::LedgerMissing);
+        };
+        if (shard.shard_ver, shard.incarnation) != (shard_ver, incarnation) {
+            return NormalFlushObligationEvidence::Unknown(
+                NormalFlushUnknownReason::LedgerIdentityChanged,
+            );
+        }
+        if shard.initial_flush_incomplete {
+            return NormalFlushObligationEvidence::Unknown(
+                NormalFlushUnknownReason::InitialFlushIncomplete,
+            );
+        }
+        let mut generations = shard.generations.iter().collect::<Vec<_>>();
+        generations.sort_unstable_by_key(|(snap_version, _)| **snap_version);
+        let mut debts = Vec::with_capacity(generations.len());
+        for (snap_version, generation) in generations {
+            if matches!(generation.phase, ObligationPhase::Transitioning(_)) {
+                return NormalFlushObligationEvidence::Unknown(
+                    NormalFlushUnknownReason::Transitioning,
+                );
+            }
+            if generation.claim_id.is_some() {
+                // This includes queued, running, routed, proposed and committed
+                // work until apply retires the generation. A later owner plan
+                // must account for the actual pending result separately.
+                return NormalFlushObligationEvidence::Unknown(
+                    NormalFlushUnknownReason::PendingFlushResult,
+                );
+            }
+            let Some(debt) = generation.debt else {
+                return NormalFlushObligationEvidence::Unknown(
+                    NormalFlushUnknownReason::UnquotedGeneration,
+                );
+            };
+            debts.push(NormalFlushGenerationDebt {
+                snap_version: snap_version.into_inner(),
+                debt,
+            });
+        }
+        NormalFlushObligationEvidence::Known(NormalFlushKnownObligations {
+            shard_id,
+            shard_ver,
+            incarnation,
+            revision: self.revision.load(Ordering::Relaxed),
+            generations: debts,
+        })
     }
 
     #[cfg(any(test, feature = "testexport"))]
@@ -725,6 +817,68 @@ impl Deref for EngineMetaChange {
     fn deref(&self) -> &Self::Target {
         &self.change_set
     }
+}
+
+/// A read-only view of normal-flush metadata debt for one installed shard.
+/// `Known` covers only immutable generations already registered in the local
+/// ledger. It never bounds the current writable generation, future switches,
+/// initial-flush file inventory, or a complete Witness owner IO episode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NormalFlushObligationEvidence {
+    /// Every currently registered immutable generation has an unclaimed quote.
+    Known(NormalFlushKnownObligations),
+    /// The ledger cannot prove even the current immutable-generation view.
+    Unknown(NormalFlushUnknownReason),
+}
+
+/// Reason an immutable-generation quote must not be used for admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NormalFlushUnknownReason {
+    /// The requested shard is absent from the installed engine.
+    ShardMissing,
+    /// Its installed shard version differs from the requested version.
+    ShardVersionChanged,
+    /// A shard replacement raced the evidence read.
+    ShardReplaced,
+    /// No ledger record exists for the installed shard.
+    LedgerMissing,
+    /// The ledger belongs to another version or process-local incarnation.
+    LedgerIdentityChanged,
+    /// The ledger changed while the engine checked the installed shard.
+    LedgerChanged,
+    /// Initial flush can include files beyond normal memtable debt.
+    InitialFlushIncomplete,
+    /// A writable-to-immutable transition has not published its final quote.
+    Transitioning,
+    /// A claimed flush may have a queued or in-flight result outside this view.
+    PendingFlushResult,
+    /// A registered immutable generation has no proven quote.
+    UnquotedGeneration,
+}
+
+/// Versioned debt for already registered immutable memtables only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormalFlushKnownObligations {
+    /// Shard and process-local identity that the caller must revalidate.
+    pub shard_id: u64,
+    /// Shard epoch version.
+    pub shard_ver: u64,
+    /// Process-local identity, changed on split, merge, restore and
+    /// replacement.
+    pub incarnation: u64,
+    /// Ledger revision, changed by any Store normal-flush obligation mutation.
+    pub revision: u64,
+    /// All immutable generations that remain unclaimed in this ledger view.
+    pub generations: Vec<NormalFlushGenerationDebt>,
+}
+
+/// One existing immutable generation and its normal-flush metadata bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NormalFlushGenerationDebt {
+    /// Memtable snapshot version.
+    pub snap_version: u64,
+    /// ChangeSet and L0 metadata upper bounds, excluding SST payload bytes.
+    pub debt: NormalFlushDebt,
 }
 
 #[cfg(any(test, feature = "testexport"))]
@@ -1090,5 +1244,85 @@ mod tests {
         );
         ledger.complete_applied(8, 4, 21, SnapVersion::from(40));
         obligation.applied();
+    }
+
+    #[test]
+    fn test_production_evidence_quotes_only_unclaimed_immutable_generations() {
+        let ledger = NormalFlushObligationLedger::new();
+        ledger.replace_shard(
+            7,
+            3,
+            11,
+            false,
+            [
+                (SnapVersion::from(20), Some(debt(200))),
+                (SnapVersion::from(10), Some(debt(100))),
+            ],
+        );
+        let NormalFlushObligationEvidence::Known(first) = ledger.evidence(7, 3, 11) else {
+            panic!("registered immutable generations should be quoted");
+        };
+        assert_eq!(
+            (first.shard_id, first.shard_ver, first.incarnation),
+            (7, 3, 11)
+        );
+        assert_eq!(first.generations[0].snap_version, 10);
+        assert_eq!(first.generations[0].debt.change_set_bytes, 100);
+        assert_eq!(first.generations[1].snap_version, 20);
+
+        let claim = ledger.claim(7, 3, 11, SnapVersion::from(10)).unwrap();
+        assert_eq!(
+            ledger.evidence(7, 3, 11),
+            NormalFlushObligationEvidence::Unknown(NormalFlushUnknownReason::PendingFlushResult)
+        );
+        drop(claim);
+        let NormalFlushObligationEvidence::Known(rearmed) = ledger.evidence(7, 3, 11) else {
+            panic!("a rearmed generation should be quoted again");
+        };
+        assert!(rearmed.revision > first.revision);
+        assert_eq!(rearmed.generations, first.generations);
+    }
+
+    #[test]
+    fn test_production_evidence_fails_closed_for_incomplete_or_replaced_shard() {
+        let ledger = NormalFlushObligationLedger::new();
+        assert_eq!(
+            ledger.evidence(7, 3, 11),
+            NormalFlushObligationEvidence::Unknown(NormalFlushUnknownReason::LedgerMissing)
+        );
+        ledger.replace_shard(7, 3, 11, true, [(SnapVersion::from(10), Some(debt(100)))]);
+        assert_eq!(
+            ledger.evidence(7, 3, 11),
+            NormalFlushObligationEvidence::Unknown(
+                NormalFlushUnknownReason::InitialFlushIncomplete
+            )
+        );
+        ledger.replace_shard(7, 3, 11, false, []);
+        let transition = ledger
+            .begin_transition(7, 3, 11, SnapVersion::from(20), false)
+            .unwrap();
+        assert_eq!(
+            ledger.evidence(7, 3, 11),
+            NormalFlushObligationEvidence::Unknown(NormalFlushUnknownReason::Transitioning)
+        );
+        transition.finish(None);
+        assert_eq!(
+            ledger.evidence(7, 3, 11),
+            NormalFlushObligationEvidence::Unknown(NormalFlushUnknownReason::UnquotedGeneration)
+        );
+        ledger.replace_shard(7, 3, 12, false, []);
+        assert_eq!(
+            ledger.evidence(7, 3, 11),
+            NormalFlushObligationEvidence::Unknown(NormalFlushUnknownReason::LedgerIdentityChanged)
+        );
+        assert!(matches!(
+            ledger.evidence(7, 3, 12),
+            NormalFlushObligationEvidence::Known(_)
+        ));
+        ledger.invalidate_shard(7, 12);
+        assert_eq!(
+            ledger.evidence(7, 3, 12),
+            NormalFlushObligationEvidence::Unknown(NormalFlushUnknownReason::LedgerMissing)
+        );
     }
 }

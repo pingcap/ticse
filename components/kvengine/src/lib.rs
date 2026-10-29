@@ -76,7 +76,10 @@ pub use dfs::Tagging;
 pub use engine::*;
 pub use error::*;
 use flush::*;
-pub use flush_obligation::{EngineMetaChange, NormalFlushObligation};
+pub use flush_obligation::{
+    EngineMetaChange, NormalFlushGenerationDebt, NormalFlushKnownObligations,
+    NormalFlushObligation, NormalFlushObligationEvidence, NormalFlushUnknownReason,
+};
 #[cfg(any(test, feature = "testexport"))]
 pub use flush_obligation::{
     NormalFlushObligationEntry, NormalFlushObligationPhase, NormalFlushObligationSnapshot,

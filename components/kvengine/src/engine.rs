@@ -700,6 +700,45 @@ impl EngineCore {
         )
     }
 
+    /// Read the registered immutable normal-flush debt for one installed shard.
+    /// A `Known` result is versioned evidence for this ledger slice only. A
+    /// future owner plan must also bound writable/future flushes, initial
+    /// flush, complete Raft/metadata IO and revalidate this revision before
+    /// selecting an owner.
+    pub fn normal_flush_obligation_evidence(
+        &self,
+        shard_id: u64,
+        shard_ver: u64,
+    ) -> NormalFlushObligationEvidence {
+        let Some(shard) = self.get_shard(shard_id) else {
+            return NormalFlushObligationEvidence::Unknown(NormalFlushUnknownReason::ShardMissing);
+        };
+        if shard.ver != shard_ver {
+            return NormalFlushObligationEvidence::Unknown(
+                NormalFlushUnknownReason::ShardVersionChanged,
+            );
+        }
+        let evidence = self.normal_flush_obligations.evidence(
+            shard_id,
+            shard_ver,
+            shard.normal_flush_incarnation(),
+        );
+        if self
+            .get_shard(shard_id)
+            .is_none_or(|current| !Arc::ptr_eq(&current, &shard))
+        {
+            return NormalFlushObligationEvidence::Unknown(NormalFlushUnknownReason::ShardReplaced);
+        }
+        if let NormalFlushObligationEvidence::Known(known) = &evidence {
+            if self.normal_flush_obligations.revision() != known.revision {
+                return NormalFlushObligationEvidence::Unknown(
+                    NormalFlushUnknownReason::LedgerChanged,
+                );
+            }
+        }
+        evidence
+    }
+
     #[cfg(any(test, feature = "testexport"))]
     pub fn normal_flush_obligation_snapshot(&self) -> NormalFlushObligationSnapshot {
         self.normal_flush_obligations.snapshot()
@@ -2224,6 +2263,39 @@ mod tests {
         assert_eq!(removed, vec![100, 101, 102]);
         assert!(engine.get_keyspace_shards(7).is_none());
         assert_eq!(engine.get_keyspace_shards(8).unwrap(), vec![200]);
+    }
+
+    #[test]
+    fn test_normal_flush_obligation_evidence_checks_installed_shard_identity() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        assert_eq!(
+            engine.normal_flush_obligation_evidence(999, 1),
+            NormalFlushObligationEvidence::Unknown(NormalFlushUnknownReason::ShardMissing)
+        );
+        let shard = engine.get_shard(1).unwrap();
+        assert_eq!(
+            engine.normal_flush_obligation_evidence(shard.id, shard.ver + 1),
+            NormalFlushObligationEvidence::Unknown(NormalFlushUnknownReason::ShardVersionChanged)
+        );
+        let NormalFlushObligationEvidence::Known(known) =
+            engine.normal_flush_obligation_evidence(shard.id, shard.ver)
+        else {
+            panic!("the installed test shard has a complete empty ledger");
+        };
+        assert_eq!(known.incarnation, shard.normal_flush_incarnation());
+        assert!(known.generations.is_empty());
+
+        engine.normal_flush_obligations.replace_shard(
+            shard.id,
+            shard.ver,
+            shard.normal_flush_incarnation() + 1,
+            false,
+            [],
+        );
+        assert_eq!(
+            engine.normal_flush_obligation_evidence(shard.id, shard.ver),
+            NormalFlushObligationEvidence::Unknown(NormalFlushUnknownReason::LedgerIdentityChanged)
+        );
     }
 
     #[test]

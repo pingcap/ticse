@@ -448,6 +448,11 @@ Legacy encryption mode is established before any such preparation. Quote or
 rebuild failure is represented as Unknown and never fails ordinary KV apply.
 Triggering a flush only claims an existing sealed/recovered generation; it must
 not recreate ledger state from a potentially stale `ShardData` snapshot.
+The production per-shard ledger evidence is revisioned and covers only
+registered immutable generations. Initial flush, an unfinished seal transition,
+unquoted generations, and claimed flushes with pending results report Unknown.
+The writable generation and future switches still need separate bounds before
+this evidence can participate in a Witness owner IO plan.
 
 ### 7.3 Flush Scheduling
 
