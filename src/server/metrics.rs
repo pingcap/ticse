@@ -113,11 +113,6 @@ make_auto_flush_static_metric! {
         receive_delay,
     }
 
-    pub label_enum BatchCommandsDurationKind {
-        post_send,
-        receive_delay,
-    }
-
     pub label_enum TxnRpcCommand {
         get,
         scan,
@@ -196,10 +191,6 @@ make_auto_flush_static_metric! {
 
     pub struct RaftMessageDurationVec: LocalHistogram {
         "type" => RaftMessageDurationKind,
-    }
-
-    pub struct BatchCommandsDurationVec: LocalHistogram {
-        "type" => BatchCommandsDurationKind,
     }
 
     pub struct TxnRpcCallerAuditCounterVec: LocalIntCounter {
