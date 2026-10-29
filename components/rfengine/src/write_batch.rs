@@ -126,6 +126,23 @@ impl WriteBatch {
         Some(peer_batch.truncated_idx)
     }
 
+    /// Compare the complete logical writes, independent of map ordering and IO
+    /// tickets. This binds a prepaid prospective batch to the actual Ready:
+    /// equal footprints alone must not authorize different values or peers.
+    pub fn same_writes(&self, other: &Self) -> bool {
+        self.peers.len() == other.peers.len()
+            && self.peers.iter().all(|(id, peer)| {
+                other.peers.get(id).is_some_and(|other| {
+                    peer.peer_id == other.peer_id
+                        && peer.region_id == other.region_id
+                        && peer.keyspace_id == other.keyspace_id
+                        && peer.truncated_idx == other.truncated_idx
+                        && peer.states == other.states
+                        && peer.raft_logs == other.raft_logs
+                })
+            })
+    }
+
     pub fn clear_peer(&mut self, peer_id: u64) {
         self.peers.remove(&peer_id);
     }
@@ -386,6 +403,50 @@ mod tests {
     use eraftpb::{Entry, EntryType};
 
     use super::*;
+
+    #[test]
+    fn test_same_writes_binds_identity_contents_and_truncation() {
+        fn batch() -> WriteBatch {
+            let mut batch = WriteBatch::new();
+            batch.set_state(7, 17, 27, b"key", b"value");
+            batch.set_state(8, 18, 28, b"other", b"state");
+            batch.append_raft_log(
+                7,
+                17,
+                27,
+                &new_raft_entry(EntryType::EntryNormal, 5, 9, b"log", 0),
+            );
+            batch.truncate_raft_log(7, 17, 27, 8);
+            batch
+        }
+        let expected = batch();
+        assert!(expected.same_writes(&batch()));
+        let mut changed = batch();
+        changed.set_state(7, 17, 27, b"key", b"VALUE");
+        assert!(!expected.same_writes(&changed));
+        let mut changed = batch();
+        changed.get_peer_mut(7, 17, 27).region_id = 19;
+        assert!(!expected.same_writes(&changed));
+        let mut changed = batch();
+        changed.get_peer_mut(7, 17, 27).keyspace_id = 29;
+        assert!(!expected.same_writes(&changed));
+        let mut changed = batch();
+        changed.get_peer_mut(7, 17, 27).truncated_idx = 7;
+        assert!(!expected.same_writes(&changed));
+        let mut changed = batch();
+        changed.get_peer_mut(7, 17, 27).raft_logs[0].data = Bytes::from_static(b"LOG");
+        assert!(!expected.same_writes(&changed));
+        let mut changed = batch();
+        let mut peer = changed.peers.remove(&7).unwrap();
+        peer.peer_id = 9;
+        changed.peers.insert(9, peer);
+        assert!(!expected.same_writes(&changed));
+        let registry = crate::reclamation::OwnerIoRegistry::new();
+        let owner = registry.register(uuid::Uuid::new_v4(), 7).unwrap();
+        let mut actual = batch();
+        actual.attach_owner_io(owner.begin_write().unwrap());
+        assert!(expected.same_writes(&actual));
+    }
 
     #[test]
     fn test_copy_states_to_preserves_identity_without_copying_io_or_logs() {

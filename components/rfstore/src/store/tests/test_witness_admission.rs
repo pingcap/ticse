@@ -521,3 +521,416 @@ fn test_witness_admission_skips_old_epoch_metadata_and_never_decrypts_business()
     assert_eq!(fsm.peer.preprocessed_index, 0);
     mark_shutdown();
 }
+
+fn append_ready(fsm: &mut PeerFsm, entries: Vec<Entry>, commit: u64) -> raft::Ready {
+    let mut message = eraftpb::Message::default();
+    message.set_msg_type(eraftpb::MessageType::MsgAppend);
+    message.set_from(2);
+    message.set_to(1);
+    message.set_term(6);
+    message.set_index(RAFT_INIT_LOG_INDEX);
+    message.set_log_term(RAFT_INIT_LOG_TERM);
+    message.set_commit(commit);
+    message.set_entries(entries.into());
+    fsm.peer.raft_group.step(message).unwrap();
+    fsm.peer.raft_group.ready()
+}
+
+fn compare_ready_with_online(
+    engines: &Engines,
+    fsm: &mut PeerFsm,
+    mut ready: raft::Ready,
+) -> WitnessReadyProjection {
+    let admission = WitnessMetadataAdmission::default();
+    let frontier = admission.capture(|_| {});
+    let before = durable_states(&engines.raft);
+    let region = fsm.peer.region().clone();
+    let cursor = fsm.peer.preprocessed_index;
+    let metadata = fsm
+        .peer
+        .get_store()
+        .shard_meta
+        .as_ref()
+        .map(ShardMeta::marshal);
+    let projection = project_witness_ready(
+        &mut fsm.peer,
+        &engines.raft,
+        &Config::default(),
+        &Default::default(),
+        &frontier,
+        &ready,
+    )
+    .unwrap();
+    assert_eq!(projection.number(), ready.number());
+    assert_eq!(durable_states(&engines.raft), before);
+    assert_eq!(fsm.peer.region(), &region);
+    assert_eq!(fsm.peer.preprocessed_index, cursor);
+    assert_eq!(
+        fsm.peer
+            .get_store()
+            .shard_meta
+            .as_ref()
+            .map(ShardMeta::marshal),
+        metadata
+    );
+    let mut context = crate::store::tests::new_test_raft_ctx(engines.clone(), None);
+    context.global.store.set_id(1);
+    let role = ready.ss().map(|state| state.raft_state);
+    fsm.peer
+        .handle_raft_committed_entries(&mut context, ready.take_committed_entries(), role);
+    let last_applying = fsm.peer.last_applying_idx;
+    fsm.peer
+        .mut_store()
+        .handle_raft_ready(&mut context, &mut ready, last_applying);
+    assert!(
+        projection.batch().same_writes(&context.raft_wb),
+        "prospective and actual Ready differ: projected {:?}, actual {:?}",
+        states(projection.batch()),
+        states(&context.raft_wb)
+    );
+    assert_eq!(
+        projection.effects().dfs_file_adoptions,
+        context.dfs_file_adoptions
+    );
+    assert_eq!(
+        projection.effects().remove_dependents,
+        context.remove_dependents
+    );
+    projection
+}
+
+#[test]
+fn test_witness_ready_projects_split_children_logs_and_final_hard_state() {
+    let (engines, mut fsm, _directory) = fixture();
+    let split = split_entry(fsm.peer.region());
+    let ready = append_ready(&mut fsm, vec![split], 6);
+    assert_eq!(ready.committed_entries().len(), 1);
+    let projection = compare_ready_with_online(&engines, &mut fsm, ready);
+    assert_eq!(projection.effects().add_dependents.len(), 4);
+    assert_eq!(projection.effects().dfs_file_adoptions.len(), 4);
+    assert!(engines.raft.has_dependents(1));
+    for child in [10, 11, 12] {
+        assert!(
+            projection
+                .batch()
+                .get_state(child, rfengine::WITNESS_APPLY_STATE_KEY)
+                .is_some()
+        );
+    }
+    projection.batch().read_peer_logs(1, |logs| {
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].index, 6);
+    });
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_ready_projects_uncommitted_logs_and_witness_budget_marker() {
+    let (engines, mut fsm, _directory) = fixture();
+    fsm.peer.mut_store().note_witness_budget(6);
+    let mut entry = Entry::default();
+    entry.set_index(6);
+    entry.set_term(6);
+    entry.set_data(b"opaque uncommitted write".to_vec().into());
+    let ready = append_ready(&mut fsm, vec![entry], RAFT_INIT_LOG_INDEX);
+    assert!(ready.committed_entries().is_empty());
+    let projection = compare_ready_with_online(&engines, &mut fsm, ready);
+    assert_eq!(
+        projection
+            .batch()
+            .get_state(1, super::super::witness_log_budget::REQUIRED_KEY),
+        Some(6_u64.to_le_bytes().as_slice())
+    );
+    mark_shutdown();
+}
+
+fn snapshot_ready(fsm: &mut PeerFsm) -> raft::Ready {
+    snapshot_ready_with_tail(fsm, false)
+}
+
+fn snapshot_ready_with_tail(fsm: &mut PeerFsm, append_tail: bool) -> raft::Ready {
+    let metadata = fsm.peer.get_store().shard_meta.as_ref().unwrap();
+    let mut snapshot = eraftpb::Snapshot::default();
+    snapshot.set_data(encode_log_only_snap_data(
+        fsm.peer.region(),
+        &metadata.to_change_set(),
+    ));
+    snapshot.mut_metadata().set_index(10);
+    snapshot.mut_metadata().set_term(6);
+    snapshot
+        .mut_metadata()
+        .mut_conf_state()
+        .set_voters(vec![1, 2, 3]);
+    let mut message = eraftpb::Message::default();
+    message.set_msg_type(eraftpb::MessageType::MsgSnapshot);
+    message.set_from(2);
+    message.set_to(1);
+    message.set_term(9);
+    message.set_snapshot(snapshot);
+    fsm.peer.raft_group.step(message).unwrap();
+    if append_tail {
+        let mut entry = Entry::default();
+        entry.set_index(11);
+        entry.set_term(9);
+        entry.set_data(b"post-snapshot tail".to_vec().into());
+        let mut message = eraftpb::Message::default();
+        message.set_msg_type(eraftpb::MessageType::MsgAppend);
+        message.set_from(2);
+        message.set_to(1);
+        message.set_term(9);
+        message.set_index(10);
+        message.set_log_term(6);
+        message.set_commit(10);
+        message.set_entries(vec![entry].into());
+        fsm.peer.raft_group.step(message).unwrap();
+    }
+    fsm.peer.raft_group.ready()
+}
+
+#[test]
+fn test_witness_ready_projects_snapshot_history_control_and_newer_hard_state() {
+    let (engines, mut fsm, _directory) = fixture();
+    let mut history = WriteBatch::new();
+    history.set_state(1, 1, 0, &rfengine::raft_state_key(1000), &[0; 40]);
+    engines.raft.write(history).unwrap();
+    let ready = snapshot_ready(&mut fsm);
+    assert_eq!(ready.snapshot().get_metadata().get_term(), 6);
+    assert_eq!(ready.hs().unwrap().get_term(), 9);
+    let projection = compare_ready_with_online(&engines, &mut fsm, ready);
+    assert_eq!(projection.batch().get_truncated_idx(1), Some(10));
+    assert_eq!(
+        projection
+            .batch()
+            .get_state(1, &rfengine::raft_state_key(1000)),
+        Some(&[][..])
+    );
+    assert_eq!(
+        projection
+            .batch()
+            .get_state(1, rfengine::WITNESS_APPLY_STATE_KEY),
+        Some(RaftApplyState::new(10, 6).marshal().as_slice())
+    );
+    assert_eq!(fsm.peer.get_store().raft_state.term, 9);
+    mark_shutdown();
+}
+
+#[test]
+fn test_snapshot_restore_clears_metadata_present_only_in_pending_batch() {
+    let (engines, mut fsm, _directory) = fixture();
+    let mut ready = snapshot_ready(&mut fsm);
+    let mut context = crate::store::tests::new_test_raft_ctx(engines.clone(), None);
+    let key = rfengine::raft_state_key(1000);
+    assert!(engines.raft.get_state(1, &key).is_none());
+    context.raft_wb.set_state(1, 1, 0, &key, &[7; 40]);
+    fsm.peer
+        .mut_store()
+        .handle_raft_ready(&mut context, &mut ready, 5);
+    assert_eq!(context.raft_wb.get_state(1, &key), Some(&[][..]));
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_ready_rejects_unisolated_pending_writes() {
+    let (engines, mut fsm, _directory) = fixture();
+    let ready = append_ready(&mut fsm, vec![], RAFT_INIT_LOG_INDEX);
+    let admission = WitnessMetadataAdmission::default();
+    let frontier = admission.capture(|batch| batch.set_state(99, 99, 0, b"foreign", b"value"));
+    assert!(
+        project_witness_ready(
+            &mut fsm.peer,
+            &engines.raft,
+            &Config::default(),
+            &Default::default(),
+            &frontier,
+            &ready
+        )
+        .is_err()
+    );
+    mark_shutdown();
+}
+
+#[test]
+fn test_snapshot_restore_releases_parent_only_after_io_persists_checkpoint() {
+    use std::{
+        sync::{Arc, atomic::AtomicU64},
+        time::Duration,
+    };
+
+    use crate::store::{IoTask, IoWorkerTask, StoreMsg, peer_worker::IoWorker};
+
+    let (engines, mut fsm, _directory) = fixture();
+    let mut ready = snapshot_ready(&mut fsm);
+    // The incoming standalone checkpoint replaces a child that still depends
+    // on its parent's durable metadata and logs.
+    let mut parent = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
+    parent.id = 99;
+    fsm.peer.mut_store().shard_meta.as_mut().unwrap().parent = Some(Box::new(parent));
+    engines.raft.add_dependent(99, 1);
+    let mut context = crate::store::tests::new_test_raft_ctx(engines.clone(), None);
+    fsm.peer
+        .mut_store()
+        .handle_raft_ready(&mut context, &mut ready, 5);
+    assert!(engines.raft.has_dependents(99));
+    assert_eq!(context.remove_dependents, vec![(99, 1)]);
+    engines.raft.apply(&context.raft_wb);
+    assert!(engines.raft.has_dependents(99));
+
+    let (peer_sender, _peer_receiver) = crate::raft_router_peer_channel(0);
+    let (store_sender, store_receiver) = tikv_util::mpsc::unbounded();
+    let router = crate::RaftRouter::new(peer_sender, store_sender);
+    let (mut worker, sender) = IoWorker::new(
+        engines.raft.clone(),
+        None,
+        Arc::new(kvengine::dfs::InMemFs::new()),
+        router,
+        Box::new(crate::store::tests::MockTransport::new()),
+        1 << 20,
+        Duration::ZERO,
+        0,
+        false,
+        Arc::new(AtomicU64::new(0)),
+    );
+    let worker = std::thread::spawn(move || worker.run());
+    sender
+        .send(Some(IoWorkerTask::IoTask(IoTask {
+            dfs_file_adoptions: std::mem::take(&mut context.dfs_file_adoptions),
+            readies: vec![],
+            raft_wb: std::mem::take(&mut context.raft_wb),
+            drain_token: None,
+            remove_dependents: std::mem::take(&mut context.remove_dependents),
+            raft_wb_entry_trackers: vec![],
+            send_time: tikv_util::time::Instant::now(),
+        })))
+        .unwrap();
+    assert!(matches!(
+        store_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap(),
+        StoreMsg::DependentsEmpty(99)
+    ));
+    assert!(!engines.raft.has_dependents(99));
+    assert_eq!(
+        load_last_raft_state(&engines.raft, 1).unwrap().last_index,
+        10
+    );
+    sender.send(None).unwrap();
+    worker.join().unwrap();
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_ready_projects_merge_source_tombstone_and_membership() {
+    let (engines, mut fsm, _directory) = fixture();
+    let mut target_change = fsm
+        .peer
+        .get_store()
+        .shard_meta
+        .as_ref()
+        .unwrap()
+        .to_change_set();
+    target_change.mut_snapshot().set_outer_start(b"m".to_vec());
+    fsm.peer.mut_store().shard_meta = Some(ShardMeta::new(1, &target_change));
+    fsm.peer
+        .mut_store()
+        .region
+        .set_start_key(Key::from_raw(b"m").into_encoded());
+    let mut source_region = super::super::initial_region(1, 10, 10);
+    source_region.mut_peers()[0].set_is_witness(true);
+    source_region.set_end_key(Key::from_raw(b"m").into_encoded());
+    let mut source = super::super::initial_change_set(10, 1).change_set;
+    source.mut_snapshot().set_outer_end(b"m".to_vec());
+    let mut request = RaftCmdRequest::default();
+    request.mut_header().set_region_id(1);
+    request
+        .mut_header()
+        .set_region_epoch(fsm.peer.region().get_region_epoch().clone());
+    request
+        .mut_admin_request()
+        .set_cmd_type(AdminCmdType::CommitMerge);
+    request
+        .mut_admin_request()
+        .mut_commit_merge()
+        .set_source(source_region);
+    request.mut_admin_request().mut_commit_merge().set_commit(6);
+    request
+        .mut_admin_request()
+        .mut_commit_merge()
+        .set_source_meta(source.write_to_bytes().unwrap());
+    let mut merge = Entry::default();
+    merge.set_index(6);
+    merge.set_term(6);
+    merge.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
+    merge.set_data(request.write_to_bytes().unwrap().into());
+
+    // The membership command follows the version change in the SAME Ready.
+    let mut membership = RaftCmdRequest::default();
+    membership.mut_header().set_region_id(1);
+    let mut epoch = fsm.peer.region().get_region_epoch().clone();
+    epoch.set_version(2);
+    membership.mut_header().set_region_epoch(epoch);
+    membership
+        .mut_admin_request()
+        .set_cmd_type(AdminCmdType::ChangePeer);
+    let change = membership.mut_admin_request().mut_change_peer();
+    change.set_change_type(eraftpb::ConfChangeType::AddLearnerNode);
+    change.set_peer(tikv_util::store::new_learner_peer(4, 4));
+    let mut conf_change = eraftpb::ConfChange::default();
+    conf_change.set_change_type(eraftpb::ConfChangeType::AddLearnerNode);
+    conf_change.set_node_id(4);
+    conf_change.set_context(membership.write_to_bytes().unwrap().into());
+    let mut entry = Entry::default();
+    entry.set_entry_type(EntryType::EntryConfChange);
+    entry.set_index(7);
+    entry.set_term(6);
+    entry.set_data(conf_change.write_to_bytes().unwrap().into());
+    let ready = append_ready(&mut fsm, vec![merge, entry], 7);
+    let projection = compare_ready_with_online(&engines, &mut fsm, ready);
+    assert_eq!(
+        projection
+            .batch()
+            .get_latest_peer_state(10)
+            .unwrap()
+            .get_state(),
+        PeerState::Tombstone
+    );
+    let state = projection.batch().get_latest_peer_state(1).unwrap();
+    assert!(
+        state
+            .get_region()
+            .get_peers()
+            .iter()
+            .any(|peer| peer.get_id() == 4)
+    );
+    assert_eq!(projection.effects().dfs_file_adoptions.len(), 1);
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_ready_projects_hard_state_without_log_writes() {
+    let (engines, mut fsm, _directory) = fixture();
+    let ready = append_ready(&mut fsm, vec![], RAFT_INIT_LOG_INDEX);
+    assert!(ready.entries().is_empty());
+    assert!(ready.hs().is_some());
+    compare_ready_with_online(&engines, &mut fsm, ready);
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_ready_projects_snapshot_and_unstable_tail_in_one_batch() {
+    let (engines, mut fsm, _directory) = fixture();
+    fsm.peer.mut_store().note_witness_budget(6);
+    let ready = snapshot_ready_with_tail(&mut fsm, true);
+    assert!(!ready.snapshot().is_empty());
+    assert_eq!(ready.entries().len(), 1);
+    let projection = compare_ready_with_online(&engines, &mut fsm, ready);
+    assert_eq!(projection.batch().get_truncated_idx(1), Some(10));
+    assert_eq!(fsm.peer.get_store().raft_state.last_index, 11);
+    assert_eq!(fsm.peer.get_store().raft_state.commit, 10);
+    assert_eq!(
+        projection
+            .batch()
+            .get_state(1, super::super::witness_log_budget::REQUIRED_KEY),
+        Some(6_u64.to_le_bytes().as_slice())
+    );
+    mark_shutdown();
+}

@@ -3401,7 +3401,9 @@ pub enum PreprocessScene<'a> {
     /// Pure metadata projection before accepting witness IO. Its output must
     /// remain in a private WriteBatch; it cannot resolve keys, prepare files,
     /// publish dependencies, or dispatch apply messages.
-    Admission,
+    Admission {
+        add_dependents: &'a std::cell::RefCell<Vec<(u64, u64)>>,
+    },
     /// Offline preprocessing for native BR keyspace restore.
     ///
     /// This scene replays committed raft logs only to rebuild metadata for the
@@ -3520,7 +3522,7 @@ impl PreprocessRef<'_> {
                 "version" => cs.get_shard_ver(),
             );
         } else if shard_meta.is_duplicated_change_set(&mut cs) {
-            if self.is_leader && !matches!(ctx.scene, PreprocessScene::Admission) {
+            if self.is_leader && !matches!(ctx.scene, PreprocessScene::Admission { .. }) {
                 ENGINE_DUPLICATED_CHANGE_SET_COUNTER.inc();
             }
             rejected = Some(PreprocessResult::Rejected {
@@ -3647,7 +3649,7 @@ impl PreprocessRef<'_> {
                         "log_term" => entry.term,
                     );
                 }
-                PreprocessScene::Online { .. } | PreprocessScene::Admission => {}
+                PreprocessScene::Online { .. } | PreprocessScene::Admission { .. } => {}
             }
             self.preprocess_restore_shard(ctx, entry, &mut cs);
         }
@@ -3840,7 +3842,7 @@ impl PreprocessRef<'_> {
             // Keep this path side-effect free. Periodic split-check ticks may
             // schedule background active resolve, but preprocess is
             // replay-sensitive and remains the final safety gate.
-            if !matches!(ctx.scene, PreprocessScene::Admission) {
+            if !matches!(ctx.scene, PreprocessScene::Admission { .. }) {
                 record_txn_file_split_denied(
                     "preprocess_pending_splits",
                     shard_meta.txn_file_locks().len(),
@@ -4240,7 +4242,7 @@ impl PreprocessRef<'_> {
             &changes,
             self.peer_id(),
             self.tag(),
-            !matches!(ctx.scene, PreprocessScene::Admission),
+            !matches!(ctx.scene, PreprocessScene::Admission { .. }),
         ) {
             if region_has_peer(&region, self.peer_id()) {
                 write_peer_state(
@@ -6996,7 +6998,7 @@ impl<'a> PreprocessContext<'a> {
             PreprocessScene::Online { kv, .. } => Some(*kv),
             PreprocessScene::Restore
             | PreprocessScene::MergedEngine { .. }
-            | PreprocessScene::Admission => None,
+            | PreprocessScene::Admission { .. } => None,
         }
     }
 
@@ -7004,7 +7006,7 @@ impl<'a> PreprocessContext<'a> {
     pub fn router(&self) -> Option<&'a RaftRouter> {
         match &self.scene {
             PreprocessScene::Online { router, .. } => Some(*router),
-            PreprocessScene::Restore | PreprocessScene::Admission => None,
+            PreprocessScene::Restore | PreprocessScene::Admission { .. } => None,
             PreprocessScene::MergedEngine { router } => *router,
         }
     }
@@ -7012,7 +7014,9 @@ impl<'a> PreprocessContext<'a> {
     /// Publish split dependencies only for a real preprocessing pass. An
     /// admission projection owns neither the engine graph nor its GC pins.
     pub fn add_dependent(&mut self, parent_id: u64, dependent_id: u64) {
-        if !matches!(self.scene, PreprocessScene::Admission) {
+        if let PreprocessScene::Admission { add_dependents } = self.scene {
+            add_dependents.borrow_mut().push((parent_id, dependent_id));
+        } else {
             self.raft.add_dependent(parent_id, dependent_id);
         }
     }

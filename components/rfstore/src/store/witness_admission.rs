@@ -5,7 +5,10 @@
 //! keys, or a restored checkpoint. This module reuses preprocessing on owned
 //! metadata and writes only to a private batch.
 
-use std::sync::{Mutex, MutexGuard};
+use std::{
+    cell::RefCell,
+    sync::{Mutex, MutexGuard},
+};
 
 use cloud_encryption::EncryptionState;
 use collections::HashSet;
@@ -150,6 +153,7 @@ pub fn project_witness_metadata(
     shadow.preprocessed_index = expected - 1;
     let mut batch = WriteBatch::new();
     frontier.pending.copy_states_to(&mut batch);
+    let add_dependents = RefCell::new(vec![]);
     let mut remove_dependents = vec![];
     let mut messages = ApplyMsgs::default();
     let mut destroying = destroying.clone();
@@ -162,7 +166,9 @@ pub fn project_witness_metadata(
         apply_msgs: &mut messages,
         cfg,
         destroying: &mut destroying,
-        scene: PreprocessScene::Admission,
+        scene: PreprocessScene::Admission {
+            add_dependents: &add_dependents,
+        },
     };
     for entry in entries {
         if entry.index != expected || entry.term == 0 {
@@ -288,6 +294,196 @@ pub fn project_witness_snapshot(
         region,
         metadata,
         preprocessed_index: index,
+    })
+}
+
+/// Complete writes and deferred topology effects of one Raft Ready, before any
+/// live metadata is changed. This is a plan, not permission to persist: the
+/// existing owner must fund it, and the actual Ready must produce identical
+/// writes and effects before the funded batch is published.
+///
+/// The private constructor prevents a caller from authorizing arbitrary peer
+/// IDs. Split children, merge sources and Store-zero keys are authorized only
+/// by their exact writes in this projection, never by a wildcard peer scope.
+pub struct WitnessReadyProjection {
+    batch: WriteBatch,
+    number: u64,
+    effects: WitnessReadyEffects,
+}
+
+/// Side effects accompanying the exact Ready write set. Adoption runs before
+/// persistence; dependency retirement runs after persistence. Additions are
+/// installed when the admitted live preprocessing pass executes. None of these
+/// effects are executed by projection.
+#[derive(Default, Debug, PartialEq)]
+pub struct WitnessReadyEffects {
+    pub dfs_file_adoptions: Vec<kvenginepb::ChangeSet>,
+    pub add_dependents: Vec<(u64, u64)>,
+    pub remove_dependents: Vec<(u64, u64)>,
+}
+
+impl WitnessReadyProjection {
+    /// Exact Ready writes, excluding the owner marker added by owner funding.
+    pub fn batch(&self) -> &WriteBatch {
+        &self.batch
+    }
+
+    /// Raft Ready identity to bind to the owner's write token.
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
+    /// Ordered topology operations to bind to the same owner write token.
+    pub fn effects(&self) -> &WitnessReadyEffects {
+        &self.effects
+    }
+
+    /// Move the plan into owner funding. An IO worker must compare the actual
+    /// Ready with this plan (including effects), rather than accept any batch
+    /// whose encoded size fits its ticket.
+    pub fn into_parts(self) -> (WriteBatch, WitnessReadyEffects) {
+        (self.batch, self.effects)
+    }
+}
+
+/// Project the complete persistence path, in the same order as
+/// `Peer::handle_raft_ready`: committed preprocessing, snapshot installation,
+/// unstable log appends, then the final HardState and preprocessing cursor.
+///
+/// Call after obtaining the Ready but before processing it. The Store must
+/// first publish earlier pending batches and capture an empty frontier under
+/// its admission serialization. Including unrelated pending writes in an
+/// owner's finite bundle is not permitted. The guard must remain held through
+/// funding, the real pass, exact comparison and publication. Taking `&mut Peer`
+/// only constructs the existing preprocessing view; projection never mutates
+/// any of its fields.
+// Production activation also requires the typed owner/IO contract described
+// above; do not call this only for ordinary appends and bypass topology.
+#[allow(dead_code)]
+pub(crate) fn project_witness_ready(
+    peer: &mut super::Peer,
+    raft: &RfEngine,
+    cfg: &Config,
+    destroying: &std::collections::HashSet<u64>,
+    frontier: &WitnessMetadataFrontier<'_>,
+    ready: &raft::Ready,
+) -> Result<WitnessReadyProjection> {
+    if !frontier.pending.is_empty() {
+        return Err(box_err!("witness Ready requires an isolated pending batch"));
+    }
+    let storage = peer.get_store();
+    let keyspace_id = storage.keyspace_id;
+    let mut budget_index = storage.witness_budget_index();
+    let mut applied_index = storage.applied_index();
+    let last_applying_index = peer.last_applying_idx;
+    let mut shadow = ShadowMetadata::new(&PreprocessRef::from_peer(peer))?;
+    let mut batch = WriteBatch::new();
+    let mut effects = WitnessReadyEffects::default();
+    let add_dependents = RefCell::new(vec![]);
+    let mut messages = ApplyMsgs::default();
+    let mut destroying = destroying.clone();
+    {
+        let mut context = PreprocessContext {
+            store_id: shadow.peer.get_store_id(),
+            raft,
+            raft_wb: &mut batch,
+            dfs_file_adoptions: Some(&mut effects.dfs_file_adoptions),
+            remove_dependents: &mut effects.remove_dependents,
+            apply_msgs: &mut messages,
+            cfg,
+            destroying: &mut destroying,
+            scene: PreprocessScene::Admission {
+                add_dependents: &add_dependents,
+            },
+        };
+        for entry in ready.committed_entries() {
+            if shadow.preprocessed_index == 0 || entry.index > shadow.preprocessed_index {
+                shadow.validate_entry(entry)?;
+            }
+            // A rejected committed command still advances the real control
+            // cursor. Reuse the actual rejection path and retain its writes.
+            shadow
+                .as_ref()
+                .preprocess_committed_entry(&mut context, entry);
+        }
+    }
+    effects.add_dependents = add_dependents.into_inner();
+    // PeerStorage captures this AFTER committed-entry preprocessing, because
+    // version changes may already have written a new RaftState image.
+    let previous_raft_state = shadow.raft_state;
+    let peer_id = shadow.peer.get_id();
+    if !ready.snapshot().is_empty() {
+        if let Some(parent) = shadow
+            .shard_meta
+            .as_ref()
+            .and_then(|meta| meta.parent.as_ref())
+        {
+            effects
+                .remove_dependents
+                .push((parent.id, shadow.region.get_id()));
+        }
+        let snapshot =
+            project_witness_snapshot(&shadow.as_ref(), raft, cfg, frontier, ready.snapshot())?;
+        // Snapshot replacement also clears keys introduced by preprocessing in
+        // this Ready, even if they are not visible in the engine yet.
+        let mut pending_keys = vec![];
+        batch.iterate_peer_states_bytes(peer_id, |key, _| pending_keys.push(key.clone()));
+        for key in pending_keys {
+            batch.set_state(peer_id, shadow.region.get_id(), keyspace_id, &key, &[]);
+        }
+        let (_, change_set) = decode_snap_data(ready.snapshot().get_data())?;
+        effects.dfs_file_adoptions.push(change_set);
+        shadow.region = snapshot.region;
+        shadow.shard_meta = Some(snapshot.metadata);
+        batch.merge_write_batch(snapshot.batch);
+        let metadata = ready.snapshot().get_metadata();
+        shadow.raft_state.last_index = metadata.get_index();
+        shadow.raft_state.commit = metadata.get_index();
+        shadow.raft_state.term = metadata.get_term();
+        shadow.raft_state.last_preprocessed_index = metadata.get_index();
+        applied_index = metadata.get_index();
+    }
+    for entry in ready.entries() {
+        if super::witness_log_budget::entry_adds_witness(entry) && entry.index > applied_index {
+            budget_index = Some(budget_index.map_or(entry.index, |old| old.min(entry.index)));
+        }
+        batch.append_raft_log(peer_id, shadow.region.get_id(), keyspace_id, entry);
+    }
+    if let Some(last) = ready.entries().last() {
+        if let Some(index) = budget_index {
+            batch.set_state(
+                peer_id,
+                shadow.region.get_id(),
+                keyspace_id,
+                super::witness_log_budget::REQUIRED_KEY,
+                &index.to_le_bytes(),
+            );
+        }
+        shadow.raft_state.last_index = last.index;
+    }
+    if shadow.shard_meta.is_some() {
+        if let Some(hard_state) = ready.hs() {
+            // A snapshot's last log term need not equal the current Raft term;
+            // the Ready's final term and vote must win, just as in storage.
+            shadow.raft_state.set_hard_state(hard_state);
+        }
+        if ready.snapshot().is_empty() {
+            shadow.raft_state.last_preprocessed_index = ready
+                .committed_entries()
+                .last()
+                .map_or(last_applying_index, |entry| entry.index);
+        }
+    }
+    if previous_raft_state != shadow.raft_state || !ready.snapshot().is_empty() {
+        let metadata = shadow.shard_meta.as_ref().ok_or_else(|| {
+            crate::Error::Other(box_err!("witness Ready changed state without metadata"))
+        })?;
+        write_raft_state(&mut batch, peer_id, metadata, &shadow.raft_state);
+    }
+    Ok(WitnessReadyProjection {
+        batch,
+        number: ready.number(),
+        effects,
     })
 }
 

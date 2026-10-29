@@ -796,6 +796,14 @@ impl PeerStorage {
                 rwb.set_state(peer_id, region_id, self.keyspace_id, k, &[]);
                 true
             });
+        // A previous preprocessing pass in this batch may have introduced a
+        // version key that is not visible in rfengine yet. Clear that pending
+        // image too, otherwise installing a snapshot can resurrect stale meta.
+        let mut pending_keys = Vec::new();
+        rwb.iterate_peer_states_bytes(peer_id, |key, _| pending_keys.push(key.clone()));
+        for key in pending_keys {
+            rwb.set_state(peer_id, region_id, self.keyspace_id, &key, &[]);
+        }
         if truncate_logs {
             self.truncate_raft_log(rwb, rfengine::TRUNCATE_ALL_INDEX, self.raft_state.term);
         }
@@ -1039,7 +1047,10 @@ impl PeerStorage {
         // dependent, so we avoid adding dependent when splitting regions by
         // checking peer existence to handle such a case.
         if let Some(parent_id) = self.parent_id() {
-            ctx.remove_dependent(parent_id, self.get_region_id());
+            // Keep the parent pinned until the replacement checkpoint and its
+            // DFS references are durable, just like an initial-flush ChangeSet.
+            ctx.remove_dependents
+                .push((parent_id, self.get_region_id()));
         }
         if self.is_initialized() {
             // we can only delete the old data when the peer is initialized.
@@ -1103,6 +1114,11 @@ impl PeerStorage {
             WITNESS_APPLY_STATE_KEY,
             &apply_state.marshal(),
         );
+    }
+
+    /// Earliest unapplied entry requiring the witness log budget marker.
+    pub fn witness_budget_index(&self) -> Option<u64> {
+        self.witness_budget_index
     }
 
     pub(crate) fn witness_budget_required(&self) -> bool {
