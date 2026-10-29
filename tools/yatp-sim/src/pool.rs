@@ -265,7 +265,6 @@ fn build_fair_global_cpu_admission_controller(
 
     let mut resource_config = resource_control::Config::default();
     resource_config.enabled = true;
-    resource_config.read_enabled = true;
     resource_config.cpu_throttle.enabled = true;
     resource_config.cpu_throttle.refill_interval = config.refill_interval;
     let read_limiter = ReadLimiter::new(resource_config);

@@ -1396,20 +1396,6 @@ impl ReadPoolHandle {
         )
     }
 
-    /// Whether coprocessor requests should retain the pre-fairness global
-    /// concurrency limit. The keyspace fair queue uses its keyspace-aware task
-    /// limiter instead, so the process-global semaphore must not sit in front
-    /// of fair scheduling.
-    pub(crate) fn uses_coprocessor_concurrency_limiter(&self) -> bool {
-        matches!(
-            self,
-            ReadPoolHandle::Yatp {
-                keyspace_fair_queue: None,
-                ..
-            }
-        )
-    }
-
     pub fn scale_pool_size(&mut self, max_thread_count: usize) {
         match self {
             ReadPoolHandle::FuturePools { .. } => {
@@ -4155,7 +4141,6 @@ mod tests {
         ));
         let mut resource_config = resource_control::Config {
             enabled: true,
-            read_enabled: true,
             ..Default::default()
         };
         let mut subscriber =
@@ -4460,14 +4445,12 @@ mod tests {
         };
         let handle = build_yatp_read_pool(&config, DummyReporter, engine, None).handle();
         assert!(!handle.uses_keyspace_fair_queue());
-        assert!(handle.uses_coprocessor_concurrency_limiter());
 
         let engine = TestEngineBuilder::new().build().unwrap();
         let fair_config = keyspace_fairness_yatp_config();
         let fair_handle = build_yatp_read_pool(&fair_config, DummyReporter, engine, None).handle();
         assert!(fair_handle.uses_keyspace_fair_queue());
         assert!(!fair_handle.uses_fair_global_cpu_gate());
-        assert!(!fair_handle.uses_coprocessor_concurrency_limiter());
     }
 
     #[test]
