@@ -1641,8 +1641,10 @@ change cannot be stranded by an incompatible online size. Legacy no-W 3F keeps
 its generic sizes. Peer creation/restart, new W membership and snapshot targets
 also validate this envelope. Complete Ready/metadata projection must still fit
 the backend WAL bound; the payload ceiling alone is not that proof.
-`witness_admission` projects a finite complete suffix against owned metadata,
+`witness_admission` projects a finite complete suffix against detached metadata,
 with a private batch and a captured Store-serialized pending-state overlay.
+Ordinary `ShardMeta::clone` shares mutable properties and cannot isolate a
+projection; detached capture preserves parent aliases only within its copy.
 `witness_suffix` obtains the complete follower-W suffix on the async read worker
 through a separate caller-owned reply channel; the leader-only Raft log fetch
 callback cannot be reused. Its storage preprocessing cursor is authoritative
@@ -1655,8 +1657,10 @@ Its Admission scene records dependency effects without publishing them,
 resolving encryption keys, or dispatching data/apply work. The separate complete
 Ready projection requires an empty pending Store batch and follows committed
 preprocessing, snapshot, append and final HardState order. Future owner funding
-must bind its exact write set and ordered effects to the actual Ready, then
-publish the prepaid batch; matching byte counts or a peer-ID wildcard is unsafe.
+must normalize unordered metadata fields on both sides, bind the exact write
+set and ordered effects to the actual Ready, then publish the prepaid batch.
+Normalization is owner-only and preserves log payloads and diff/field order;
+matching byte counts or a peer-ID wildcard is unsafe.
 These plans are not IO tickets and production owner admission remains disabled.
 Later apply-cursor and snapshot-root writes require separate finite charges.
 Snapshot replacement clears engine-visible and pending metadata keys; it keeps
