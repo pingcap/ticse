@@ -2638,6 +2638,13 @@ echo resumed'''
                 collection_error = str(error)
         elif self.suspended or self.policies:
             raise RuntimeError("unowned assignment unexpectedly has a fault journal")
+        allocation_path = self.directory / "allocation.json"
+        allocation = json.loads(allocation_path.read_text()) if allocation_path.exists() else {}
+        expected = {"run_id": self.identity["run_id"],
+                    "execution_id": self.state["execution_id"],
+                    "namespace": self.state["namespace"]}
+        if any(allocation.get(key, value) != value for key, value in expected.items()):
+            raise RuntimeError("cleanup allocation journal identity mismatch")
         # Same exact-name DELETE as tcctl after stronger assignment checks.
         # Its old owner-filtered list may return false success without DELETE.
         self.rms("DELETE", "/api/v1/testbeds/" + self.state["namespace"] + "?onError=false")
@@ -2652,6 +2659,8 @@ echo resumed'''
             if time.monotonic() > deadline:
                 raise RuntimeError("RMS deletion is still pending; journal retained, do not claim cleanup complete")
             time.sleep(5)
+        allocation.update(expected, phase="released", released_at=utc())
+        self.save("allocation.json", allocation)
         self.record("testbed-deleted")
         if collection_error:
             raise RuntimeError("owned testbed deleted; artifact collection failed: " + collection_error)

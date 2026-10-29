@@ -1834,6 +1834,11 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(api.call_args_list[0].args[0], 'DELETE')
             self.assertIn(exp.state['namespace'],api.call_args_list[0].args[1])
             record.assert_called_once_with('testbed-deleted')
+            allocation=json.loads((exp.directory/'allocation.json').read_text())
+            self.assertEqual(allocation['phase'],'released')
+            self.assertEqual(allocation['execution_id'],exp.state['execution_id'])
+            self.assertEqual(allocation['namespace'],exp.state['namespace'])
+            self.assertIn('released_at',allocation)
 
     def test_cleanup_deletes_owned_testbed_even_when_disk_evidence_fails(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -1846,6 +1851,7 @@ class RuntimeTests(unittest.TestCase):
                 exp.cleanup()
             restore.assert_called_once()
             self.assertEqual(api.call_args_list[0].args[0],'DELETE')
+            self.assertEqual(json.loads((exp.directory/'allocation.json').read_text())['phase'],'released')
 
     def test_cleanup_refuses_foreign_pool_and_http_errors(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -1858,6 +1864,19 @@ class RuntimeTests(unittest.TestCase):
             with mock.patch.object(exp,'tcms',return_value={'data':[good]}),mock.patch.object(exp,'rms',side_effect=HTTPError('rms',401,'Unauthorized',None,None)),mock.patch.object(exp,'record') as record,self.assertRaises(HTTPError):
                 exp.cleanup()
             record.assert_not_called()
+
+    def test_cleanup_rejects_mismatched_allocation_journal_before_delete(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp=self.setup_exp(Path(raw))
+            exp.save('allocation.json',{'run_id':exp.identity['run_id'],
+                'execution_id':exp.state['execution_id'],'namespace':'foreign-testbed'})
+            assigned={'name':exp.state['namespace'],
+                      'resourcePool':{'id':240005,'name':'ksyun-benchbot'}}
+            with mock.patch.object(exp,'tcms',return_value={'data':[assigned]}), \
+                    mock.patch.object(exp,'rms') as api, \
+                    self.assertRaisesRegex(RuntimeError,'journal identity'):
+                exp.cleanup()
+            api.assert_not_called()
 
     def test_cleanup_rejects_replaced_owner_uid_before_delete(self):
         with tempfile.TemporaryDirectory() as raw:
