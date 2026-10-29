@@ -1593,6 +1593,9 @@ pub(crate) struct RaftContext {
     pub(crate) raft_wb: rfengine::WriteBatch,
     /// Prepaid Store owner publication for this exact Raft write batch.
     pub(crate) drain_token: Option<DrainWriteToken>,
+    /// Set by the Raft worker before it processes peer messages. An active
+    /// owner must publish its isolated state-only batch before the next peer.
+    pub(crate) owner_io_sender: Option<Sender<Option<IoWorkerTask>>>,
     pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
     pub(crate) current_time: Option<Timespec>,
@@ -1714,6 +1717,7 @@ impl RaftContext {
             dfs_file_adoptions: vec![],
             raft_wb: rfengine::WriteBatch::new(),
             drain_token: None,
+            owner_io_sender: None,
             raft_wb_entry_trackers: vec![],
             remove_dependents: vec![],
             current_time: None,

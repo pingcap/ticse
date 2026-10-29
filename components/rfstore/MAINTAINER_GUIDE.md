@@ -603,6 +603,8 @@ In raft thread persistence.
   contains at most its witness peer and the Store owner marker. Its task token
   can also cover state-only control/GC writes with no Raft Ready number, after
   the producer constructs the prospective batch before changing live state.
+  `post_apply` flushes earlier Store writes, funds a private prospective control
+  cursor batch, then advances the live cursor and immediately publishes that task.
   RFEngine validates original funding at apply and persist; mixed peer state
   fails before apply.
 

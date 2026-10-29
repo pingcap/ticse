@@ -20,7 +20,7 @@ use kvproto::{
     raft_serverpb::RaftMessage,
 };
 use raftstore::coprocessor::CoprocessorHost;
-use rfengine::{RfEngine, RfEngineConfig};
+use rfengine::{IoAdmissionConfig, RfEngine, RfEngineConfig};
 use security::SecurityManager;
 use sst_importer::SstImporter;
 use tempfile::TempDir;
@@ -52,9 +52,21 @@ fn new_test_engines_with_region(region: &metapb::Region) -> (Engines, TempDir) {
     new_test_engines_with_options(region, |_| {})
 }
 
+fn new_test_engines_with_io_budget(region: &metapb::Region) -> (Engines, TempDir) {
+    new_test_engines_with_options_and_budget(region, |_| {}, true)
+}
+
 pub(crate) fn new_test_engines_with_options(
     region: &metapb::Region,
     customize: impl FnOnce(&mut kvengine::Options),
+) -> (Engines, TempDir) {
+    new_test_engines_with_options_and_budget(region, customize, false)
+}
+
+fn new_test_engines_with_options_and_budget(
+    region: &metapb::Region,
+    customize: impl FnOnce(&mut kvengine::Options),
+    budgeted_raft_io: bool,
 ) -> (Engines, TempDir) {
     let tmp_dir = ::test_util::temp_dir("test_node_", true);
     let data_dir = tmp_dir.path();
@@ -62,12 +74,25 @@ pub(crate) fn new_test_engines_with_options(
     let mut rfengine_cfg = RfEngineConfig::default();
     rfengine_cfg.wal_sync_dir = format!("{}/wal", data_dir.display());
 
-    let rf_engine = RfEngine::open(
-        data_dir.join("rfengine").as_path(),
-        &rfengine_cfg,
-        Some(data_dir),
-        None,
-    )
+    let rf_engine = if budgeted_raft_io {
+        RfEngine::open_with_io_budget(
+            data_dir.join("rfengine").as_path(),
+            &rfengine_cfg,
+            Some(data_dir),
+            None,
+            IoAdmissionConfig {
+                minimum_free: 0,
+                admission_headroom: 0,
+            },
+        )
+    } else {
+        RfEngine::open(
+            data_dir.join("rfengine").as_path(),
+            &rfengine_cfg,
+            Some(data_dir),
+            None,
+        )
+    }
     .unwrap();
 
     let rate_limiter = Arc::new(IoRateLimiter::new_for_test());

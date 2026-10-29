@@ -32,6 +32,7 @@ use raftstore::{
     coprocessor::{ObserveHandle, RegionChangeReason},
     store::{fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT},
 };
+use rfengine::{OwnerIoLimits, WITNESS_APPLY_STATE_KEY};
 use tikv_util::{
     codec::bytes::encode_bytes,
     config::ReadableDuration,
@@ -49,6 +50,10 @@ use crate::{
         peer::{
             RECOVERY_TRANSFER_LEADER_REPLY_CTX, RECOVERY_TRANSFER_LEADER_REQUEST_CTX,
             RecoveryTransfer,
+        },
+        witness_drain::{
+            DrainLimits, DrainOwnerRecord, DrainReclaimProgress, DrainSelection, DrainStart,
+            StoreDrainOwner,
         },
         *,
     },
@@ -1502,6 +1507,154 @@ fn test_witness_rejects_data_request() {
     ));
 
     set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_owner_post_apply_prepays_and_isolates_control_cursor() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let mut region = initial_region(1, 1, 1);
+    region.mut_peers()[0].set_is_witness(true);
+    append_peer(&mut region, 2, 2);
+    append_peer(&mut region, 3, 3);
+    let (engines, _directory) = new_test_engines_with_io_budget(&region);
+    let mut fsm = new_test_peer_fsm(engines.clone(), &region).unwrap();
+    let mut raft_ctx = new_test_raft_ctx(engines.clone(), None);
+    let owner = Arc::new(StoreDrainOwner::load(&engines.raft).unwrap());
+    let store = fsm.peer.get_store();
+    let last_index = store.last_index();
+    let candidate = DrainOwnerRecord::candidate(
+        &region,
+        fsm.peer.peer_id(),
+        fsm.peer.term(),
+        DrainStart {
+            data_persisted_index: store.snapshot_index(),
+            truncated_index: store.truncated_index(),
+            last_index,
+        },
+        DrainLimits {
+            business_bytes: 1024,
+            io: OwnerIoLimits {
+                uncompressed_bytes: 1 << 20,
+                log_entries: 64,
+                peer_images: 2,
+                ready_batches: 2,
+                manifest_growth_bytes: 1 << 20,
+            },
+        },
+    )
+    .unwrap();
+    let owner_id = candidate.id();
+    assert_eq!(
+        owner.try_select(candidate, &engines.raft).unwrap(),
+        DrainSelection::Selected(owner_id)
+    );
+    raft_ctx.global.witness_drain_owner = Some(owner.clone());
+    let (io_sender, io_receiver) = tikv_util::mpsc::unbounded();
+    raft_ctx.owner_io_sender = Some(io_sender);
+    let pending_truncate = (fsm.peer.term(), last_index);
+    fsm.peer.pending_truncate = Some(pending_truncate);
+
+    // An unrelated Store write pending in the loop must get its own task.
+    raft_ctx.raft_wb.set_state(2, 2, 0, b"other-peer", b"value");
+    let initial_apply_state = fsm.peer.get_store().apply_state();
+    let mut entry = Entry::default();
+    entry.set_index(last_index + 1);
+    entry.set_term(fsm.peer.term());
+    fsm.peer.raft_group.raft.raft_log.append(&[entry]);
+    fsm.peer.raft_group.raft.raft_log.commit_to(last_index + 1);
+    let apply_state = RaftApplyState::new(last_index + 1, fsm.peer.term());
+    let apply_result = MsgApplyResult {
+        peer_id: fsm.peer.peer_id(),
+        results: VecDeque::default(),
+        apply_state,
+        metrics: ApplyMetrics::default(),
+        bucket_stat: None,
+        encryption_paused_index: None,
+    };
+    // An unfunded owner image, another peer for the same Region, and Store
+    // root state all need a separate owner protocol before they can publish.
+    for (peer_id, region_id) in [(1, 1), (4, 1), (0, 0)] {
+        raft_ctx
+            .raft_wb
+            .set_state(peer_id, region_id, 0, b"unfunded-owner", b"value");
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fsm.peer.post_apply(&mut raft_ctx, &apply_result)
+            }))
+            .is_err()
+        );
+        assert_eq!(fsm.peer.get_store().apply_state(), initial_apply_state);
+        assert!(io_receiver.try_recv().is_err());
+        raft_ctx.raft_wb.clear_peer(peer_id);
+    }
+
+    fsm.peer.post_apply(&mut raft_ctx, &apply_result);
+    assert_eq!(fsm.peer.pending_truncate, Some(pending_truncate));
+    let ordinary = match io_receiver.try_recv().unwrap().unwrap() {
+        IoWorkerTask::IoTask(task) => task,
+        IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
+    };
+    let funded = match io_receiver.try_recv().unwrap().unwrap() {
+        IoWorkerTask::IoTask(task) => task,
+        IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
+    };
+    assert!(ordinary.drain_token.is_none());
+    assert_eq!(
+        ordinary.raft_wb.get_state(2, b"other-peer"),
+        Some(&b"value"[..])
+    );
+    assert!(
+        ordinary
+            .raft_wb
+            .get_state(1, WITNESS_APPLY_STATE_KEY)
+            .is_none()
+    );
+    assert!(funded.drain_token.is_some());
+    assert_eq!(funded.raft_wb.get_truncated_idx(2), None);
+    let expected_cursor = apply_state.marshal();
+    assert_eq!(
+        funded.raft_wb.get_state(1, WITNESS_APPLY_STATE_KEY),
+        Some(expected_cursor.as_ref())
+    );
+    assert!(io_receiver.try_recv().is_err());
+
+    let progress = DrainReclaimProgress {
+        data_persisted_index: last_index,
+        control_applied_index: apply_state.applied_index,
+        truncated_index: last_index,
+        has_parent: false,
+        has_dependents: false,
+    };
+    assert!(!owner.logical_reclaim_ready(owner_id, progress));
+    engines.raft.persist(ordinary.raft_wb).unwrap();
+    assert!(!owner.logical_reclaim_ready(owner_id, progress));
+    engines.raft.persist(funded.raft_wb).unwrap();
+    owner.on_persisted(funded.drain_token.unwrap());
+    assert_eq!(
+        engines.raft.get_state(1, WITNESS_APPLY_STATE_KEY).unwrap(),
+        expected_cursor
+    );
+    assert!(owner.logical_reclaim_ready(owner_id, progress));
+
+    // The next cursor must revoke the previous durable proof before its IO
+    // task finishes, and an exhausted budget must fail before memory changes.
+    fsm.peer.post_apply(&mut raft_ctx, &apply_result);
+    assert!(!owner.logical_reclaim_ready(owner_id, progress));
+    let _second = io_receiver.try_recv().unwrap().unwrap();
+    let mut failed_result = apply_result;
+    failed_result.encryption_paused_index = Some(last_index + 1);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fsm.peer.post_apply(&mut raft_ctx, &failed_result)
+        }))
+        .is_err()
+    );
+    assert_eq!(fsm.peer.encryption_paused_index, None);
+    assert_eq!(fsm.peer.get_store().apply_state(), apply_state);
+    assert!(!owner.logical_reclaim_ready(owner_id, progress));
+    assert!(io_receiver.try_recv().is_err());
     mark_shutdown();
 }
 

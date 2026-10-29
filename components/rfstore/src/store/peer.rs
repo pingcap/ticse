@@ -4352,6 +4352,45 @@ impl Peer {
         let apply_state = apply_result.apply_state;
         let applied_index = apply_state.applied_index;
         let applied_index_term = apply_state.applied_index_term;
+        // A witness owner may already have a durable Ready when this apply
+        // result arrives. Its new control cursor must invalidate that proof
+        // before the in-memory applied index can be used for reclamation.
+        // Owner issuance must also cover Store FSM topology results that run
+        // before post_apply and the separate witness GC state-only producer.
+        let owner_state_write = ctx
+            .global
+            .witness_drain_owner
+            .as_ref()
+            .and_then(|owner| owner.record().map(|record| (owner.clone(), record)))
+            .filter(|(_, record)| {
+                record.region_id() == self.region_id && record.peer_id() == self.peer_id()
+            })
+            .map(|(owner, record)| {
+                // Removing a witness needs its own owner lifecycle transition.
+                // The ordinary witness-budget tombstone is not part of this
+                // prepaid control-cursor image.
+                assert!(self.is_witness() && !self.pending_remove);
+                assert!(
+                    self.region()
+                        .get_peers()
+                        .iter()
+                        .any(|peer| peer.get_id() == self.peer_id() && peer.get_is_witness())
+                );
+                assert!(
+                    self.get_preprocessed_region()
+                        .get_peers()
+                        .iter()
+                        .any(|peer| peer.get_id() == self.peer_id() && peer.get_is_witness())
+                );
+                ctx.flush_before_owner_state(self.region_id, self.peer_id());
+                let mut batch = rfengine::WriteBatch::new();
+                self.get_store()
+                    .write_witness_apply_state_for(&mut batch, &apply_state);
+                let token = owner
+                    .prepare_state_write(record.id(), &mut batch)
+                    .expect("cannot fund witness owner control cursor");
+                (batch, token)
+            });
         self.update_encryption_pause_from_apply_result(
             apply_result.encryption_paused_index,
             applied_index,
@@ -4364,7 +4403,11 @@ impl Peer {
             }
         }
 
-        self.truncate_pending_raft_log(ctx, applied_index);
+        // Owner truncation uses the separate witness GC publication path.
+        // Keep this Full-only write out of the prepaid control-cursor batch.
+        if owner_state_write.is_none() {
+            self.truncate_pending_raft_log(ctx, applied_index);
+        }
 
         self.cmd_epoch_checker.advance_apply(
             applied_index,
@@ -4374,10 +4417,16 @@ impl Peer {
 
         let progress_to_be_updated = self.mut_store().applied_index_term() != applied_index_term;
         self.mut_store().set_applied_state(apply_state);
-        self.mut_store()
-            .maybe_clear_witness_budget(&mut ctx.raft_wb);
-        if self.is_witness() {
-            self.get_store().write_witness_apply_state(&mut ctx.raft_wb);
+        if let Some((batch, token)) = owner_state_write {
+            // Nothing after preparation may enter the Store-wide batch before
+            // this exact funded task is published to the IO worker.
+            ctx.publish_owner_state(batch, token);
+        } else {
+            self.mut_store()
+                .maybe_clear_witness_budget(&mut ctx.raft_wb);
+            if self.is_witness() {
+                self.get_store().write_witness_apply_state(&mut ctx.raft_wb);
+            }
         }
         self.peer_stat.written_keys += apply_result.metrics.written_keys;
         self.peer_stat.written_bytes += apply_result.metrics.written_bytes;

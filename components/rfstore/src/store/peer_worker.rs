@@ -281,7 +281,7 @@ const PEER_INBOX_STATISTIC_COUNT: usize = 5;
 
 impl RaftWorker {
     pub(crate) fn new(
-        ctx: StoreContext,
+        mut ctx: StoreContext,
         receiver: RaftRouterReceiver,
         router: RaftRouter,
         io_sender: Sender<Option<IoWorkerTask>>,
@@ -302,6 +302,7 @@ impl RaftWorker {
                 .max(ctx.cfg.raft_base_tick_interval.as_millis()),
             COLD_REGION_SEGMENTS,
         );
+        ctx.raft_ctx.owner_io_sender = Some(io_sender.clone());
         Self {
             ctx,
             receiver,
@@ -894,7 +895,8 @@ impl RaftAuxWorker {
         io_sender: Sender<Option<IoWorkerTask>>,
         apply_pool: FuturePool,
     ) -> (Self, Receiver<Vec<PeerTickScheduleUpdate>>) {
-        let ctx = RaftContext::new(ctx);
+        let mut ctx = RaftContext::new(ctx);
+        ctx.owner_io_sender = Some(io_sender.clone());
         let (task_tx, task_rx) = tikv_util::mpsc::bounded(1);
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(1);
         (
@@ -971,6 +973,63 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
         send_time: Instant::now(),
     };
     io_sender.send(Some(IoWorkerTask::IoTask(io_task))).unwrap();
+}
+
+impl RaftContext {
+    /// Flush earlier Store/peer writes before an owner state-only publication.
+    /// A pending write for this owner without a ticket is a programming error:
+    /// publishing its new applied cursor could otherwise certify old debt.
+    /// Root state and another peer image for the same Region are ambiguous
+    /// owner side effects, so defer those shapes until they have their own
+    /// owner publication protocol.
+    pub(crate) fn flush_before_owner_state(&mut self, owner_region_id: u64, owner_peer_id: u64) {
+        let has_unfunded_owner_write = self.drain_token.is_none()
+            && (self
+                .dfs_file_adoptions
+                .iter()
+                .any(|change_set| change_set.get_shard_id() == owner_region_id)
+                || self.remove_dependents.iter().any(|(parent, dependent)| {
+                    *parent == owner_region_id || *dependent == owner_region_id
+                })
+                || self.persist_readies.iter().any(|ready| {
+                    ready.region_id == owner_region_id || ready.peer_id == owner_peer_id
+                })
+                || (!self.raft_wb.is_empty() && {
+                    // The map can collapse two peer IDs for one Region; compare
+                    // its size with the batch to reject that ambiguous shape.
+                    let peers = self.raft_wb.get_region_peer_map();
+                    self.raft_wb.get_truncated_idx(owner_peer_id).is_some()
+                        || self.raft_wb.get_truncated_idx(0).is_some()
+                        || peers.contains_key(&owner_region_id)
+                        || peers.len() != self.raft_wb.len()
+                }));
+        assert!(
+            !has_unfunded_owner_write,
+            "unfunded owner peer write precedes post-apply publication"
+        );
+        let sender = self
+            .owner_io_sender
+            .as_ref()
+            .expect("LogOnly owner has no Raft IO sender")
+            .clone();
+        persist_states(self, &sender);
+        assert!(self.raft_wb.is_empty() && self.persist_readies.is_empty());
+        assert!(self.dfs_file_adoptions.is_empty() && self.remove_dependents.is_empty());
+        assert!(self.raft_wb_entry_trackers.is_empty());
+    }
+
+    /// Publish exactly the batch prepaid by StoreDrainOwner. The producer
+    /// mutates no other Raft write batch between preparation and this call.
+    pub(crate) fn publish_owner_state(&mut self, batch: WriteBatch, token: DrainWriteToken) {
+        assert!(self.raft_wb.is_empty() && self.persist_readies.is_empty());
+        assert!(self.dfs_file_adoptions.is_empty() && self.remove_dependents.is_empty());
+        assert!(self.raft_wb_entry_trackers.is_empty());
+        assert!(self.drain_token.is_none());
+        let (owner_region_id, owner_peer_id) = token.peer();
+        self.raft_wb = batch;
+        self.drain_token = Some(token);
+        self.flush_before_owner_state(owner_region_id, owner_peer_id);
+    }
 }
 
 // The token can only come from StoreDrainOwner::prepare_ready or
@@ -1648,6 +1707,9 @@ mod tests {
     fn test_persisted_state_only_drain_task_settles_without_ready() {
         let (_directory, engine, owner, _region) = new_test_drain_owner();
         let id = owner.record().unwrap().id();
+        let mut ordinary = WriteBatch::new();
+        ordinary.set_state(2, 2, 0, b"other-peer", b"value");
+        prepare_and_apply_raft_batch(&engine, &mut ordinary, None, &[], &[], &[]);
         let mut batch = WriteBatch::new();
         batch.set_state(1, 1, 0, b"control-cursor", b"1");
         let token = owner.prepare_state_write(id, &mut batch).unwrap();
@@ -1669,15 +1731,34 @@ mod tests {
             false,
             Arc::new(AtomicU64::new(0)),
         );
-        worker.handle_tasks(vec![IoTask {
-            dfs_file_adoptions: Vec::new(),
-            readies: Vec::new(),
-            raft_wb: batch,
-            drain_token: Some(token),
-            remove_dependents: Vec::new(),
-            raft_wb_entry_trackers: Vec::new(),
-            send_time: Instant::now(),
-        }]);
+        worker.handle_tasks(vec![
+            IoTask {
+                dfs_file_adoptions: Vec::new(),
+                readies: Vec::new(),
+                raft_wb: ordinary,
+                drain_token: None,
+                remove_dependents: Vec::new(),
+                raft_wb_entry_trackers: Vec::new(),
+                send_time: Instant::now(),
+            },
+            IoTask {
+                dfs_file_adoptions: Vec::new(),
+                readies: Vec::new(),
+                raft_wb: batch,
+                drain_token: Some(token),
+                remove_dependents: Vec::new(),
+                raft_wb_entry_trackers: Vec::new(),
+                send_time: Instant::now(),
+            },
+        ]);
+        assert_eq!(
+            engine.get_state(2, b"other-peer").unwrap().as_ref(),
+            &b"value"[..]
+        );
+        assert_eq!(
+            engine.get_state(1, b"control-cursor").unwrap().as_ref(),
+            &b"1"[..]
+        );
         assert!(owner.logical_reclaim_ready(id, test_drain_progress()));
         tikv_util::thread_group::mark_shutdown();
     }

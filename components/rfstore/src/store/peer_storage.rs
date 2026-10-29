@@ -1050,6 +1050,16 @@ impl PeerStorage {
     }
 
     pub(crate) fn write_witness_apply_state(&self, wb: &mut rfengine::WriteBatch) {
+        self.write_witness_apply_state_for(wb, &self.apply_state);
+    }
+
+    /// Encode a prospective control cursor before publishing it in memory.
+    /// Owner-backed state-only writes must be funded from this exact image.
+    pub(crate) fn write_witness_apply_state_for(
+        &self,
+        wb: &mut rfengine::WriteBatch,
+        apply_state: &RaftApplyState,
+    ) {
         let keyspace_id = self
             .shard_meta
             .as_ref()
@@ -1060,7 +1070,7 @@ impl PeerStorage {
             self.get_region_id(),
             keyspace_id,
             WITNESS_APPLY_STATE_KEY,
-            &self.apply_state.marshal(),
+            &apply_state.marshal(),
         );
     }
 
