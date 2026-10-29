@@ -1672,9 +1672,9 @@ Why:
   release unused reservations and protection.
 - Stores a local "meta file" for quick access to table metadata.
 - IA futures polled directly by TiKV read or scheduler pools must remain
-  executor-neutral because those pools can use either Tokio or Yatp. Use the
-  global async timer helpers for sleeps and deadlines instead of ambient Tokio
-  timers.
+  executor-neutral because the read pool runs on Yatp and the scheduler pool can
+  use either Tokio or Yatp. Use the global async timer helpers for sleeps and
+  deadlines instead of ambient Tokio timers.
 - Tokio-specific IA and DFS work must cross an explicit runtime boundary. A
   scoped `enter_runtime()` may select the IA runtime for `tokio::spawn`, but it
   does not move the surrounding future off its caller's executor; any work

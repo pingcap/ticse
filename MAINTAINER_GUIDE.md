@@ -467,7 +467,7 @@ Why two paths exist:
 ### 8.2 Read pools and isolation
 
 cloud_server isolates read execution through a dedicated read pool.
-The read pool can be backed by a Tokio or Yatp runtime.
+The read pool is backed by a Yatp thread pool.
 This avoids blocking gRPC threads with storage IO.
 
 Why this matters:
@@ -494,9 +494,6 @@ the explicit name mapping. See `src/storage/lock_hints.rs` for rule precedence.
 Declared origins are client metadata, not an authentication boundary.
 
 Keyspace fairness and admission:
-- Keyspace fairness is a Yatp read-pool feature. Do not enable it with the Tokio
-  read pool unless that runtime grows an equivalent custom queue and accounting
-  path.
 - The implementation entry point is `components/tikv_util/src/yatp_pool/mod.rs`.
   `YatpPoolBuilder::build_keyspace_fair_pool` installs a custom Yatp queue,
   `YatpKeyspaceFairQueue` routes tasks by keyspace, and
@@ -558,9 +555,9 @@ Keyspace fairness and admission:
   exists. The context starts at the beginning of each `Future::poll`, is
   discarded whenever that poll returns, and is rebuilt after `Pending`.
   Deadline-bypassed tasks therefore still receive wall-time rescheduling even
-  without a fair-CPU permit, while fairness-disabled tasks and Tokio read pools
-  do not. The optional HTTP worker fair pool installs the same reschedule context
-  without attaching a global CPU gate.
+  without a fair-CPU permit, while fairness-disabled tasks do not. The optional
+  HTTP worker fair pool installs the same reschedule context without attaching
+  a global CPU gate.
 - `tikv_util::task_reschedule` owns only the poll's wall-time slice. Its context
   contains `poll_started_at` and the slice snapshotted when the context was
   installed, and its helper performs a work-conserving Yatp reschedule when that
@@ -587,13 +584,14 @@ Keyspace fairness and admission:
 - The wall-time and fair-CPU helpers are independently inert when their own
   contexts are absent. `RangesScanner` explicitly falls back to its own
   wall-time / 32-key checker when neither new context is active, preserving
-  Tokio, remote-coprocessor, Analyze/Checksum, and other legacy coprocessor
-  behavior. That fallback slice is a separate mechanism from the read pool's:
-  it restarts after each yield and covers only the scanner loop, whereas the
-  poll slice starts at the poll and covers all work in that poll. The two are
-  therefore configured separately, by `storage.range-scan-max-time-slice-us`
-  and `readpool.unified.keyspace-fairness.max-time-slice-us`, and only one of
-  them is ever active for a given scan. `ScanRescheduleOptions` carries both
+  fairness-disabled read-pool, remote-coprocessor, Analyze/Checksum, and other
+  legacy coprocessor behavior. That fallback slice is a separate mechanism
+  from the read pool's: it restarts after each yield and covers only the
+  scanner loop, whereas the poll slice starts at the poll and covers all work
+  in that poll. The two are therefore configured separately, by
+  `storage.range-scan-max-time-slice-us` and
+  `readpool.unified.keyspace-fairness.max-time-slice-us`, and only one of them
+  is ever active for a given scan. `ScanRescheduleOptions` carries both
   the key cadence and the fallback slice, so a request snapshots one policy
   instead of threading independent scalars.
 - Upper storage traits expose snapshot locality as `is_snapshot_sync`; they do

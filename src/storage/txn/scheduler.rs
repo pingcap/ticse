@@ -2652,8 +2652,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        config::UnifiedReadPoolConfig,
-        read_pool::build_tokio_pool,
+        config::StorageReadPoolConfig,
+        read_pool::ReadPool,
         storage::{
             BTreeEngine, TestEngineBuilder, TxnStatus,
             kv::{Error as KvError, ErrorInner as KvErrorInner},
@@ -2661,6 +2661,7 @@ mod tests {
                 MockLockManager, WaitTimeout, lock_wait_context::LockWaitContextSharedState,
             },
             mvcc::{self, Mutation, MvccTxn},
+            read_pool::build_read_pool_for_test,
             test_util::latest_feature_gate,
             txn::{commands, commands::TypedCommand, flow_controller::FlowController, latch::*},
             types::PessimisticLockParameters,
@@ -2868,8 +2869,9 @@ mod tests {
     }
 
     fn new_read_pool_handle<E: Engine>(engine: E) -> ReadPoolHandle {
-        let read_pool_cfg = UnifiedReadPoolConfig::default();
-        build_tokio_pool(&read_pool_cfg, DummyReporter, engine.clone()).handle()
+        let read_pool =
+            build_read_pool_for_test(&StorageReadPoolConfig::default_for_test(), engine);
+        ReadPool::from(read_pool).handle()
     }
 
     fn context_with_keyspace_id(keyspace_id: u32) -> Context {

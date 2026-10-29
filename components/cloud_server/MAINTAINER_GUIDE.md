@@ -166,7 +166,7 @@ These are configured to isolate workloads and avoid starvation.
 
 Thread pools used by cloud_server.
 - gRPC worker threads (grpcio env, sized by cpu_cores quota and grpc_concurrency_factor).
-- Read pools (unified read pool, tokio or yatp based).
+- Read pools (unified yatp read pool).
 - Scheduler worker pool, which defaults to a dedicated pool and only reuses
   the unified read pool when `storage.use-separated-scheduler-pool` is false.
 - Debug thread pool (used by diagnostics).
@@ -188,8 +188,6 @@ Worker loops and schedulers.
 - Resource metering workers (recorder, reporter, single target).
 
 Read pool selection.
-- Unified read pool can run on tokio or yatp based on config.
-- The choice is made during init_servers and affects storage reads.
 - `storage.enable-get-in-read-pool` controls whether transactional point-get
   storage work executes as one task in the unified read pool. It can be changed
   online. Keyspace fairness takes precedence and always sends that task through
@@ -370,7 +368,7 @@ It builds storage, coprocessor, lock manager, and the gRPC server.
 
 Key wiring steps.
 - Create LockManager and register deadlock observer hooks.
-- Build unified read pool (tokio or yatp).
+- Build the unified yatp read pool.
 - Create debug thread pool shared by diagnostics service.
 - Initialize resource metering recorder, reporter, and sink workers.
 - Register ConfigController modules for resource metering.

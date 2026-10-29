@@ -102,10 +102,6 @@ impl SimulatorReadPool {
     pub(crate) fn worker_cpu_time_source(&self) -> Arc<dyn WorkerCpuTimeSource> {
         self.worker_cpu_time.clone()
     }
-
-    pub fn shutdown(self) {
-        self.read_pool.shutdown();
-    }
 }
 
 struct WorkerCpuTimeSampler {
@@ -298,7 +294,6 @@ mod tests {
         let metric_store = KeyspaceMetricStore::new().unwrap();
         let pool = SimulatorReadPool::new(&config, metric_store.keyspace_metrics()).unwrap();
         assert!(pool.handle().uses_fair_global_cpu_gate());
-        pool.shutdown();
     }
 
     #[test]
@@ -310,6 +305,5 @@ mod tests {
         let metric_store = KeyspaceMetricStore::new().unwrap();
         let pool = SimulatorReadPool::new(&config, metric_store.keyspace_metrics()).unwrap();
         assert!(!pool.handle().uses_fair_global_cpu_gate());
-        pool.shutdown();
     }
 }
