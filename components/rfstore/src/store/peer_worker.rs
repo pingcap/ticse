@@ -3532,9 +3532,13 @@ mod tests {
 
         // Dispatching the exact parked Heartbeat records the plan/owner pair
         // before Raft step, so the next pressure response can acknowledge it.
+        eprintln!("selector-test: dispatch parked heartbeat");
         worker.process_received_inboxes(vec![], &mut []);
+        eprintln!("selector-test: parked heartbeat dispatched");
         assert!(worker.deferred_peer_inboxes.is_empty());
+        eprintln!("selector-test: lock peer");
         let peer_fsm = peer.peer_fsm.lock().unwrap();
+        eprintln!("selector-test: build pressure response");
         let response = peer_fsm
             .peer
             .witness_pressure
@@ -3553,15 +3557,21 @@ mod tests {
                 &cfg,
             )
             .unwrap();
+        eprintln!("selector-test: pressure response built");
         assert_eq!(response.get_accepted_drain_plan_id(), plan_id.as_bytes());
         assert_eq!(response.get_drain_owner_id(), owner_record.id().as_bytes());
         drop(peer_fsm);
 
+        eprintln!("selector-test: stop IO worker");
         io_sender.send(None).unwrap();
         io_thread.join().unwrap();
+        eprintln!("selector-test: stop read worker");
         read_worker.stop();
+        eprintln!("selector-test: drop directory");
         drop(directory);
+        eprintln!("selector-test: mark shutdown");
         tikv_util::thread_group::mark_shutdown();
+        eprintln!("selector-test: done");
     }
 
     #[test]
