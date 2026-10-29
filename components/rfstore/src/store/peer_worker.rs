@@ -1244,13 +1244,20 @@ impl RaftAuxWorker {
 }
 
 fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>>) {
-    if ctx.persist_readies.is_empty() && ctx.raft_wb.is_empty() && ctx.drain_token.is_none() {
+    if ctx.persist_readies.is_empty()
+        && ctx.raft_wb.is_empty()
+        && ctx.drain_token.is_none()
+        && ctx.dfs_file_adoptions.is_empty()
+        && ctx.add_dependents.borrow().is_empty()
+        && ctx.remove_dependents.is_empty()
+    {
         return;
     }
     let mut raft_wb = mem::take(&mut ctx.raft_wb);
     let readies = mem::take(&mut ctx.persist_readies);
     let drain_token = ctx.drain_token.take();
     let dfs_file_adoptions = mem::take(&mut ctx.dfs_file_adoptions);
+    let add_dependents = mem::take(ctx.add_dependents.get_mut());
     let remove_dependents = mem::take(&mut ctx.remove_dependents);
     prepare_and_apply_raft_batch(
         &ctx.global.engines.raft,
@@ -1258,6 +1265,7 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
         drain_token.as_ref(),
         &readies,
         &dfs_file_adoptions,
+        &add_dependents,
         &remove_dependents,
     );
     let raft_wb_entry_trackers = mem::take(&mut ctx.raft_wb_entry_trackers);
@@ -1266,6 +1274,7 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
         raft_wb,
         drain_token,
         readies,
+        add_dependents,
         remove_dependents,
         raft_wb_entry_trackers,
         send_time: Instant::now(),
@@ -1286,6 +1295,13 @@ impl RaftContext {
                 .dfs_file_adoptions
                 .iter()
                 .any(|change_set| change_set.get_shard_id() == owner_region_id)
+                || self
+                    .add_dependents
+                    .borrow()
+                    .iter()
+                    .any(|(parent, dependent)| {
+                        *parent == owner_region_id || *dependent == owner_region_id
+                    })
                 || self.remove_dependents.iter().any(|(parent, dependent)| {
                     *parent == owner_region_id || *dependent == owner_region_id
                 })
@@ -1313,6 +1329,7 @@ impl RaftContext {
         persist_states(self, &sender);
         assert!(self.raft_wb.is_empty() && self.persist_readies.is_empty());
         assert!(self.dfs_file_adoptions.is_empty() && self.remove_dependents.is_empty());
+        assert!(self.add_dependents.borrow().is_empty());
         assert!(self.raft_wb_entry_trackers.is_empty());
     }
 
@@ -1321,6 +1338,7 @@ impl RaftContext {
     pub(crate) fn publish_owner_state(&mut self, batch: WriteBatch, token: DrainWriteToken) {
         assert!(self.raft_wb.is_empty() && self.persist_readies.is_empty());
         assert!(self.dfs_file_adoptions.is_empty() && self.remove_dependents.is_empty());
+        assert!(self.add_dependents.borrow().is_empty());
         assert!(self.raft_wb_entry_trackers.is_empty());
         assert!(self.drain_token.is_none());
         let (owner_region_id, owner_peer_id) = token.peer();
@@ -1339,6 +1357,7 @@ fn validate_prepaid_owner_batch(
     drain_token: Option<&DrainWriteToken>,
     readies: &[PersistReady],
     dfs_file_adoptions: &[kvenginepb::ChangeSet],
+    add_dependents: &[(u64, u64)],
     remove_dependents: &[(u64, u64)],
 ) -> std::result::Result<bool, &'static str> {
     let Some(token) = drain_token else {
@@ -1347,7 +1366,11 @@ fn validate_prepaid_owner_batch(
         }
         return Ok(false);
     };
-    if readies.len() > 1 || !dfs_file_adoptions.is_empty() || !remove_dependents.is_empty() {
+    if readies.len() > 1
+        || !dfs_file_adoptions.is_empty()
+        || !add_dependents.is_empty()
+        || !remove_dependents.is_empty()
+    {
         return Err("Store drain write must have an isolated IO task");
     }
     let (region_id, peer_id) = token.peer();
@@ -1381,6 +1404,7 @@ fn prepare_and_apply_raft_batch(
     drain_token: Option<&DrainWriteToken>,
     readies: &[PersistReady],
     dfs_file_adoptions: &[kvenginepb::ChangeSet],
+    add_dependents: &[(u64, u64)],
     remove_dependents: &[(u64, u64)],
 ) {
     let prepaid = validate_prepaid_owner_batch(
@@ -1388,6 +1412,7 @@ fn prepare_and_apply_raft_batch(
         drain_token,
         readies,
         dfs_file_adoptions,
+        add_dependents,
         remove_dependents,
     )
     .expect("validate Store drain write isolation before apply");
@@ -1738,6 +1763,7 @@ impl IoWorker {
                 task.drain_token.as_ref(),
                 &task.readies,
                 &task.dfs_file_adoptions,
+                &task.add_dependents,
                 &task.remove_dependents,
             )
             .expect("validate Store drain IO task before merge");
@@ -2117,6 +2143,7 @@ mod tests {
             readies: Vec::new(),
             raft_wb: batch,
             drain_token: Some(token),
+            add_dependents: Vec::new(),
             remove_dependents: Vec::new(),
             raft_wb_entry_trackers: Vec::new(),
             send_time: Instant::now(),
@@ -2142,6 +2169,7 @@ mod tests {
             &engine,
             &mut task.raft_wb,
             task.drain_token.as_ref(),
+            &[],
             &[],
             &[],
             &[],
@@ -2323,6 +2351,7 @@ mod tests {
             std::slice::from_ref(&ready),
             &[],
             &[],
+            &[],
         );
         assert!(!owner.logical_reclaim_ready(id, test_drain_progress()));
         worker.handle_tasks(vec![IoTask {
@@ -2330,6 +2359,7 @@ mod tests {
             readies: vec![ready],
             raft_wb: batch,
             drain_token: Some(token),
+            add_dependents: Vec::new(),
             remove_dependents: Vec::new(),
             raft_wb_entry_trackers: Vec::new(),
             send_time: Instant::now(),
@@ -2344,11 +2374,11 @@ mod tests {
         let id = owner.record().unwrap().id();
         let mut ordinary = WriteBatch::new();
         ordinary.set_state(2, 2, 0, b"other-peer", b"value");
-        prepare_and_apply_raft_batch(&engine, &mut ordinary, None, &[], &[], &[]);
+        prepare_and_apply_raft_batch(&engine, &mut ordinary, None, &[], &[], &[], &[]);
         let mut batch = WriteBatch::new();
         batch.set_state(1, 1, 0, b"control-cursor", b"1");
         let token = owner.prepare_state_write(id, &mut batch).unwrap();
-        prepare_and_apply_raft_batch(&engine, &mut batch, Some(&token), &[], &[], &[]);
+        prepare_and_apply_raft_batch(&engine, &mut batch, Some(&token), &[], &[], &[], &[]);
         assert!(!owner.logical_reclaim_ready(id, test_drain_progress()));
 
         let (peer_sender, _peer_receiver) = crate::raft_router_peer_channel(0);
@@ -2372,6 +2402,7 @@ mod tests {
                 readies: Vec::new(),
                 raft_wb: ordinary,
                 drain_token: None,
+                add_dependents: Vec::new(),
                 remove_dependents: Vec::new(),
                 raft_wb_entry_trackers: Vec::new(),
                 send_time: Instant::now(),
@@ -2381,6 +2412,7 @@ mod tests {
                 readies: Vec::new(),
                 raft_wb: batch,
                 drain_token: Some(token),
+                add_dependents: Vec::new(),
                 remove_dependents: Vec::new(),
                 raft_wb_entry_trackers: Vec::new(),
                 send_time: Instant::now(),
@@ -2456,7 +2488,7 @@ mod tests {
         );
         let mut ordinary = WriteBatch::new();
         ordinary.set_state(2, 2, 0, b"ordinary", b"value");
-        prepare_and_apply_raft_batch(&engine, &mut ordinary, None, &[], &[], &[]);
+        prepare_and_apply_raft_batch(&engine, &mut ordinary, None, &[], &[], &[], &[]);
         assert_eq!(
             engine.get_state(2, b"ordinary").as_deref(),
             Some(&b"value"[..])

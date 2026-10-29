@@ -3397,6 +3397,9 @@ pub enum PreprocessScene<'a> {
     Online {
         kv: &'a kvengine::Engine,
         router: &'a RaftRouter,
+        /// Optional exact effect recorder for owner Ready validation. The
+        /// dependency is still installed immediately as a conservative GC pin.
+        add_dependents: Option<&'a std::cell::RefCell<Vec<(u64, u64)>>>,
     },
     /// Pure metadata projection before accepting witness IO. Its output must
     /// remain in a private WriteBatch; it cannot resolve keys, prepare files,
@@ -6988,6 +6991,7 @@ impl<'a> PreprocessContext<'a> {
             scene: PreprocessScene::Online {
                 kv: &raft_ctx.global.engines.kv,
                 router: &raft_ctx.global.router,
+                add_dependents: Some(&raft_ctx.add_dependents),
             },
         }
     }
@@ -7014,10 +7018,19 @@ impl<'a> PreprocessContext<'a> {
     /// Publish split dependencies only for a real preprocessing pass. An
     /// admission projection owns neither the engine graph nor its GC pins.
     pub fn add_dependent(&mut self, parent_id: u64, dependent_id: u64) {
-        if let PreprocessScene::Admission { add_dependents } = self.scene {
-            add_dependents.borrow_mut().push((parent_id, dependent_id));
-        } else {
-            self.raft.add_dependent(parent_id, dependent_id);
+        match self.scene {
+            PreprocessScene::Admission { add_dependents } => {
+                add_dependents.borrow_mut().push((parent_id, dependent_id));
+            }
+            PreprocessScene::Online { add_dependents, .. } => {
+                if let Some(add_dependents) = add_dependents {
+                    add_dependents.borrow_mut().push((parent_id, dependent_id));
+                }
+                self.raft.add_dependent(parent_id, dependent_id);
+            }
+            PreprocessScene::Restore | PreprocessScene::MergedEngine { .. } => {
+                self.raft.add_dependent(parent_id, dependent_id);
+            }
         }
     }
 

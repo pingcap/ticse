@@ -1659,6 +1659,10 @@ Ready projection requires an empty pending Store batch and follows committed
 preprocessing, snapshot, append and final HardState order. Future owner funding
 must normalize unordered metadata fields on both sides, bind the exact write
 set and ordered effects to the actual Ready, then publish the prepaid batch.
+Online preprocessing records dependency additions beside the same Store batch
+as DFS adoptions and dependency removals. Additions remain immediate,
+conservative GC pins, but IO never replays them after persistence; their
+retained identities exist for exact owner-effect comparison.
 Normalization is owner-only and preserves log payloads and diff/field order.
 The owner schema rejects unknown fields/nonempty maps before constructing ShardMeta;
 matching byte counts or a peer-ID wildcard is unsafe.

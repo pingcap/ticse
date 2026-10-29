@@ -142,6 +142,7 @@ fn online_with_pending(
         scene: PreprocessScene::Online {
             kv: &engines.kv,
             router: &router,
+            add_dependents: None,
         },
     };
     for entry in entries {
@@ -688,6 +689,10 @@ fn compare_ready_with_config(
         context.dfs_file_adoptions
     );
     assert_eq!(
+        projection.effects().add_dependents,
+        *context.add_dependents.borrow()
+    );
+    assert_eq!(
         projection.effects().remove_dependents,
         context.remove_dependents
     );
@@ -892,6 +897,7 @@ fn test_snapshot_restore_releases_parent_only_after_io_persists_checkpoint() {
             readies: vec![],
             raft_wb: std::mem::take(&mut context.raft_wb),
             drain_token: None,
+            add_dependents: std::mem::take(context.add_dependents.get_mut()),
             remove_dependents: std::mem::take(&mut context.remove_dependents),
             raft_wb_entry_trackers: vec![],
             send_time: tikv_util::time::Instant::now(),

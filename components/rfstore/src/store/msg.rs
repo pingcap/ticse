@@ -360,6 +360,10 @@ pub(crate) struct IoTask {
     /// Covers the complete original task, including state-only writes with no
     /// Raft Ready. Settle it after persistence even if peer callbacks vanish.
     pub(crate) drain_token: Option<DrainWriteToken>,
+    /// Dependency additions already installed by online preprocessing. They
+    /// remain attached for exact owner-effect validation; IO does not replay
+    /// them after persistence.
+    pub(crate) add_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
     pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
     pub(crate) send_time: Instant,

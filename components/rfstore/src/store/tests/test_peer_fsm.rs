@@ -3905,6 +3905,7 @@ fn test_preprocess_restore_shard_respects_scene() {
             "online" => PreprocessScene::Online {
                 kv: &kv,
                 router: &router,
+                add_dependents: None,
             },
             "restore" => PreprocessScene::Restore,
             "merged_engine_without_router" => PreprocessScene::MergedEngine { router: None },
@@ -4064,6 +4065,7 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
             "online" => PreprocessScene::Online {
                 kv: &kv,
                 router: &router,
+                add_dependents: None,
             },
             "merged_engine_without_router" => PreprocessScene::MergedEngine { router: None },
             "merged_engine_with_router" => PreprocessScene::MergedEngine {

@@ -57,6 +57,7 @@ fn preprocess_split(
         scene: PreprocessScene::Online {
             kv: &engines.kv,
             router: &router,
+            add_dependents: None,
         },
     };
     let result =

@@ -3,6 +3,7 @@
 
 use core::panic;
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet, btree_map::BTreeMap},
     ops::{
         Bound::{Excluded, Included, Unbounded},
@@ -1597,6 +1598,10 @@ pub(crate) struct RaftContext {
     /// owner must publish its isolated state-only batch before the next peer.
     pub(crate) owner_io_sender: Option<Sender<Option<IoWorkerTask>>>,
     pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
+    /// Split/merge dependency pins installed by the online preprocessing pass.
+    /// Keep their exact ordered identities beside the Ready write batch so a
+    /// prepaid owner can compare topology effects as well as encoded writes.
+    pub(crate) add_dependents: RefCell<Vec<(u64 /* parent_id */, u64 /* dependent_id */)>>,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
     pub(crate) current_time: Option<Timespec>,
     pub(crate) raft_metrics: RaftMetrics,
@@ -1719,6 +1724,7 @@ impl RaftContext {
             drain_token: None,
             owner_io_sender: None,
             raft_wb_entry_trackers: vec![],
+            add_dependents: RefCell::new(vec![]),
             remove_dependents: vec![],
             current_time: None,
             raft_metrics: RaftMetrics::new(cfg.waterfall_metrics),
