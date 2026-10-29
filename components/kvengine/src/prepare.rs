@@ -96,8 +96,7 @@ impl EngineCore {
 
         use collections::HashSet;
         use dashmap::DashMap;
-        use tikv_util::{mpsc, rolling_retriever::RollingRetriever};
-        use txn_types::ClusterGcStates;
+        use tikv_util::mpsc;
 
         // Simplest possible IdAllocator for testing
         struct TestIdAllocator;
@@ -163,6 +162,7 @@ impl EngineCore {
             columnar_meta_cache.clone(),
         );
 
+        let cluster_gc_states = crate::engine::GcStatesCache::new(opts.enable_watch_gc_states);
         Self {
             engine_id: AtomicU64::new(1),
             shards: papaya::HashMap::new(),
@@ -181,14 +181,8 @@ impl EngineCore {
             loaded: std::sync::atomic::AtomicBool::new(false),
             file_locks,
             shutting_down: std::sync::atomic::AtomicBool::new(false),
-            fallback_to_legacy_gc_api: std::sync::atomic::AtomicBool::new(false),
             ks_safepoint_v2: None,
-            cluster_gc_states: RollingRetriever::new_with(|| {
-                Arc::new(ClusterGcStates::new(
-                    HashMap::default(),
-                    Instant::now_coarse(),
-                ))
-            }),
+            cluster_gc_states,
             master_key: test_master_key,
             encryption_key_manager: test_encryption_key_manager,
             txn_chunk_mgr: txn_chunk_manager::TxnChunkManager::new(
