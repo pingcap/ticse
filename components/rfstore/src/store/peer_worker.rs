@@ -682,6 +682,11 @@ impl RaftWorker {
                         completion: suffix_tx,
                     };
                     if self.ctx.global.read_scheduler.schedule(task).is_err() {
+                        warn!(
+                            "deny witness owner because suffix read scheduling failed";
+                            "region_id" => fence.region_id,
+                            "peer_id" => fence.peer_id,
+                        );
                         Self::complete_witness_pre_step(
                             generation,
                             fence,
@@ -707,12 +712,19 @@ impl RaftWorker {
                         barrier_rx,
                     });
                 }
-                Err(StdTryRecvError::Disconnected) => Self::complete_witness_pre_step(
-                    generation,
-                    fence,
-                    &completion_tx,
-                    WitnessPreStepResult::Denied,
-                ),
+                Err(StdTryRecvError::Disconnected) => {
+                    warn!(
+                        "deny witness owner because IO barrier completion was lost";
+                        "region_id" => fence.region_id,
+                        "peer_id" => fence.peer_id,
+                    );
+                    Self::complete_witness_pre_step(
+                        generation,
+                        fence,
+                        &completion_tx,
+                        WitnessPreStepResult::Denied,
+                    );
+                }
             },
             WitnessPreStepWork::AwaitingSuffix {
                 generation,
@@ -737,12 +749,19 @@ impl RaftWorker {
                         suffix_rx,
                     });
                 }
-                Err(StdTryRecvError::Disconnected) => Self::complete_witness_pre_step(
-                    generation,
-                    fence,
-                    &completion_tx,
-                    WitnessPreStepResult::Denied,
-                ),
+                Err(StdTryRecvError::Disconnected) => {
+                    warn!(
+                        "deny witness owner because suffix read completion was lost";
+                        "region_id" => fence.region_id,
+                        "peer_id" => fence.peer_id,
+                    );
+                    Self::complete_witness_pre_step(
+                        generation,
+                        fence,
+                        &completion_tx,
+                        WitnessPreStepResult::Denied,
+                    );
+                }
             },
         }
     }
@@ -766,6 +785,11 @@ impl RaftWorker {
             raft_message_matches_witness_pre_step(message, fence)
                 && raft_message_requests_witness_owner(message)
         }) else {
+            warn!(
+                "deny witness owner because parked leader message changed";
+                "region_id" => fence.region_id,
+                "peer_id" => fence.peer_id,
+            );
             Self::complete_witness_pre_step(
                 generation,
                 fence,
@@ -775,6 +799,11 @@ impl RaftWorker {
             return;
         };
         let Some(peer) = self.ctx.try_get_peer(fence.region_id) else {
+            warn!(
+                "deny witness owner because parked peer disappeared";
+                "region_id" => fence.region_id,
+                "peer_id" => fence.peer_id,
+            );
             Self::complete_witness_pre_step(
                 generation,
                 fence,
@@ -840,6 +869,11 @@ impl RaftWorker {
             completion: completion_tx.clone(),
         };
         if self.io_sender.send(Some(task)).is_err() {
+            warn!(
+                "deny witness owner because IO selection scheduling failed";
+                "region_id" => fence.region_id,
+                "peer_id" => fence.peer_id,
+            );
             Self::complete_witness_pre_step(
                 generation,
                 fence,
@@ -2218,6 +2252,11 @@ impl IoWorker {
         completion: Sender<WitnessPreStepCompletion>,
     ) {
         let Some(owner) = self.witness_drain_owner.as_deref() else {
+            warn!(
+                "deny witness owner because IO worker has no Store owner controller";
+                "region_id" => fence.region_id,
+                "peer_id" => fence.peer_id,
+            );
             let _ = completion.try_send(WitnessPreStepCompletion {
                 generation,
                 fence,
@@ -2231,6 +2270,11 @@ impl IoWorker {
                 (WitnessPreStepResult::Admitted(owner_id), Some(owner_id))
             }
             Ok(DrainSelection::Existing(_) | DrainSelection::Busy) => {
+                warn!(
+                    "deny witness owner because Store owner slot is already occupied";
+                    "region_id" => fence.region_id,
+                    "peer_id" => fence.peer_id,
+                );
                 (WitnessPreStepResult::Denied, None)
             }
             Err(error) => {
