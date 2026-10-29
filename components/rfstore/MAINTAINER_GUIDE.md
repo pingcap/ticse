@@ -462,8 +462,12 @@ fixed-size owner record reads legacy v2 active state and encodes a v3 terminal
 state when an owned witness peer is destroyed. Peer tombstone, all-log truncation,
 and the terminal Store marker share one isolated prepaid batch. On restart the
 terminal marker requires the matching durable peer tombstone and truncation; it
-keeps the owner claim even though no live peer is loaded. Terminal state alone
-does not authorize physical reclamation or another owner. The reserved
+keeps the owner claim even though no live peer is loaded. The joined IO worker
+drives terminal owners through seal, physical proof, and all-copy durable clear,
+including after restart without a peer FSM. Single-flight backend callbacks are
+polled with bounded idle retries; shutdown never waits for them or releases an
+unfinished claim. Active-owner sealing requires the main admission frontier to
+be frozen first; engine indices alone cannot authorize it. The reserved
 `cse-store-capability` declaration advertises this local authority to PD;
 ordinary placement labels never authorize a different local mode. Explicit-mode
 leaders query/cache immutable destination declarations before adding/promoting a

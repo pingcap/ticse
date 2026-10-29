@@ -388,6 +388,10 @@ impl CompactWorker {
                     };
                     let _ = callback.send(result);
                 }
+                CompactTask::RefreshReclamation { callback } => {
+                    self.manifest.refresh_reclamation_facts();
+                    let _ = callback.send(());
+                }
                 CompactTask::RecoveryCredit { epoch_id, io } => {
                     self.budgeted_epochs.insert(epoch_id);
                     self.io_by_epoch.entry(epoch_id).or_default().push(io);
@@ -1206,6 +1210,9 @@ pub(crate) enum CompactTask {
     Barrier {
         target_epoch: u32,
         callback: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    RefreshReclamation {
+        callback: tokio::sync::oneshot::Sender<()>,
     },
     RecoveryCredit {
         epoch_id: u32,

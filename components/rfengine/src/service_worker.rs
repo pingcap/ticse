@@ -107,6 +107,9 @@ pub(crate) enum ServiceTask {
         target_epoch: u32,
         callback: tokio::sync::oneshot::Sender<Result<()>>,
     },
+    RefreshReclamation {
+        callback: tokio::sync::oneshot::Sender<()>,
+    },
     Backup(BackupTask),
     Truncates(Vec<Vec<RaftLogBlock>>),
     Upload(NotifyOnDrop),
@@ -132,6 +135,9 @@ impl fmt::Debug for ServiceTask {
             ServiceTask::RecoveryCredits { .. } => write!(f, "ServiceTask::RecoveryCredits"),
             ServiceTask::RecoveryBarrier => write!(f, "ServiceTask::RecoveryBarrier"),
             ServiceTask::SealBarrier { .. } => write!(f, "ServiceTask::SealBarrier"),
+            ServiceTask::RefreshReclamation { .. } => {
+                write!(f, "ServiceTask::RefreshReclamation")
+            }
             ServiceTask::Backup(_) => write!(f, "ServiceTask::Backup"),
             ServiceTask::Truncates(_) => write!(f, "ServiceTask::Truncates"),
             ServiceTask::Upload(_) => write!(f, "ServiceTask::Upload"),
@@ -342,6 +348,10 @@ impl ServiceWorker {
                         target_epoch,
                         callback,
                     });
+                }
+                ServiceTask::RefreshReclamation { callback } => {
+                    self.compact_worker_handle
+                        .try_send(CompactTask::RefreshReclamation { callback });
                 }
                 ServiceTask::RecoveryBarrier => {
                     if let Some(writer) = &self.async_wal_writer {

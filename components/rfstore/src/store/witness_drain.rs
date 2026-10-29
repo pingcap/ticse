@@ -4,7 +4,7 @@
 //! owner and holding its complete IO bundle are one atomic decision. Logical
 //! checkpoint progress never releases this owner without backend reclamation.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use bytes::{Buf, BufMut};
 use kvproto::{
@@ -775,6 +775,36 @@ impl StoreDrainOwner {
         if current.phase != DrainPhase::Active || !logical_reclaim_ready(current, progress) {
             return Ok(None);
         }
+        self.seal_owner(guard, id, raft).map(Some)
+    }
+
+    /// Seal a durably removed peer without requiring its former peer FSM.
+    /// The terminal batch is already closed to further owner writes. Unlike
+    /// active-owner sealing, no live admission frontier needs to be frozen.
+    pub fn begin_tombstone_seal(&self, id: Uuid, raft: &RfEngine) -> Result<Option<DrainSeal>> {
+        let mut guard = self.owner.lock().unwrap();
+        let current = matching_owner(&mut guard, id)?;
+        if current.phase != DrainPhase::Tombstoned
+            || !current.durable
+            || raft.has_dependents(current.record.region_id)
+        {
+            return Ok(None);
+        }
+        if !durable_owner_tombstone(raft, &current.record) {
+            return Err(tikv_util::box_err!(
+                "terminal witness owner lost its durable peer tombstone"
+            ));
+        }
+        self.seal_owner(guard, id, raft).map(Some)
+    }
+
+    fn seal_owner(
+        &self,
+        mut guard: MutexGuard<'_, Option<CurrentOwner>>,
+        id: Uuid,
+        raft: &RfEngine,
+    ) -> Result<DrainSeal> {
+        let current = matching_owner(&mut guard, id)?;
         let mut bundle = current.bundle.take().ok_or_else(|| {
             Error::Other(tikv_util::box_err!("unfunded witness owner cannot seal"))
         })?;
@@ -790,13 +820,13 @@ impl StoreDrainOwner {
         current.session = Some(session);
         current.operation = None;
         match result {
-            Ok(completion) => Ok(Some(DrainSeal {
+            Ok(completion) => Ok(DrainSeal {
                 token: DrainSealToken {
                     generation: self.generation,
                     owner: id,
                 },
                 completion,
-            })),
+            }),
             Err(error) => {
                 current.phase = DrainPhase::Failed;
                 Err(error.into())

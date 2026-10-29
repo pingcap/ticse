@@ -659,7 +659,10 @@ Invariant:
   generation captures the existing WAL epoch and every later actual persisted
   epoch, rather than trusting a caller's shortened log index after overwrite.
   Durable MANIFEST publication also publishes peer-scoped physical deletion
-  debt; an unrelated peer's failed unlink does not freeze this owner. Retained
+  debt; an unrelated peer's failed unlink does not freeze this owner. Idle
+  reclamation refreshes use the ordered service/compact queues to retry unlink,
+  directory sync and orphan discovery without new WAL IO or seal credits. Their
+  completion reports an attempt, not a physical reclamation proof. Retained
   live control tails become actual occupied baseline bytes, never a reclaimed
   credit. Lifecycle readiness alone still cannot release ownership: capacity
   rollover and complete clear-copy durability are required. The Store must durably clear its

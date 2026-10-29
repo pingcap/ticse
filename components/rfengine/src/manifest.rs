@@ -271,6 +271,16 @@ impl Manifest {
     /// Retry retired paths even when no new business arrives. A pending unlink
     /// remains scoped to its affected peers and never becomes a reclaimed byte.
     pub(crate) fn refresh_reclamation_facts(&mut self) {
+        if self.orphan_scan_needed && self.epoch_id > 0 {
+            match self.discover_orphan_rlog_files() {
+                Ok(()) => self.orphan_scan_needed = false,
+                Err(error) => error!(
+                    "{} failed to refresh orphan rlogs: {:?}",
+                    self.get_engine_id(),
+                    error
+                ),
+            }
+        }
         self.retry_pending_deletions();
         self.publish_reclamation_facts();
     }

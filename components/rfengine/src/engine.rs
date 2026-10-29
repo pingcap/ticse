@@ -599,6 +599,16 @@ impl RfEngineCore {
         )
     }
 
+    /// Retry obsolete rlog deletion and publish its current retirement facts
+    /// without rotating another WAL epoch or consuming another seal round.
+    /// Completion only reports that the attempt ran; the owner must still
+    /// obtain the backend's physical proof before clearing its marker.
+    pub fn refresh_owner_reclamation(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (callback, result) = tokio::sync::oneshot::channel();
+        self.try_send_task(ServiceTask::RefreshReclamation { callback });
+        result
+    }
+
     /// Submits exactly the backend's isolated clear; coalescing unrelated
     /// metadata or logs is forbidden. Success here is the ordinary first-copy
     /// response; only PendingReclamation::is_durable/finish observes all

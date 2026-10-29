@@ -40,7 +40,10 @@ use tikv_util::{
 };
 
 use super::{
-    witness_drain::{DrainWriteToken, StoreDrainOwner, valid_owner_store_state},
+    witness_drain::{
+        DrainOwnerState, DrainPhase, DrainSeal, DrainWriteToken, StoreDrainOwner,
+        valid_owner_store_state,
+    },
     *,
 };
 use crate::{
@@ -60,6 +63,7 @@ const COLD_READ_INDEX_TIMEOUT_MAX_PER_TICK: usize = 64;
 const COLD_DEADLINE_HEAP_REBUILD_SLACK: usize = 1024;
 const COLD_REGION_SEGMENTS: usize = 4096;
 const WITNESS_PRE_STEP_TIMEOUT: Duration = Duration::from_secs(30);
+const WITNESS_RECLAIM_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 const STARTUP_PEER_STATE_UNMANAGED: u8 = 0;
 const STARTUP_PEER_STATE_INACTIVE: u8 = 1;
@@ -1458,6 +1462,7 @@ fn batch_end(ctx: &mut RaftContext, batch_duration: Duration) {
 pub(crate) struct IoWorker {
     engine: rfengine::RfEngine,
     witness_drain_owner: Option<Arc<StoreDrainOwner>>,
+    witness_reclaimer: WitnessReclaimer,
     dfs: Arc<dyn kvengine::dfs::Dfs>,
     receiver: Receiver<Option<IoWorkerTask>>,
     router: RaftRouter,
@@ -1470,6 +1475,109 @@ pub(crate) struct IoWorker {
 
     metrics: StoreWriteMetrics,
     last_raft_append_success_at_millis: Arc<AtomicU64>,
+}
+
+/// Driven by the joined IO worker, including when the removed peer no longer
+/// has a mailbox. Pending backend callbacks never hold up Store shutdown.
+struct WitnessReclaimer {
+    seal: Option<DrainSeal>,
+    refresh: Option<tokio::sync::oneshot::Receiver<()>>,
+    next_poll: StdInstant,
+}
+
+impl WitnessReclaimer {
+    fn new() -> Self {
+        Self {
+            seal: None,
+            refresh: None,
+            next_poll: StdInstant::now(),
+        }
+    }
+
+    fn has_work(&self, owner: &StoreDrainOwner) -> bool {
+        owner.record().is_some_and(|record| {
+            record.state() == DrainOwnerState::Tombstoned
+                && matches!(
+                    owner.phase(record.id()),
+                    Some(
+                        DrainPhase::Tombstoned
+                            | DrainPhase::Sealing
+                            | DrainPhase::Sealed
+                            | DrainPhase::Clearing
+                    )
+                )
+        })
+    }
+
+    fn poll(&mut self, owner: &StoreDrainOwner, engine: &rfengine::RfEngine) -> crate::Result<()> {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        self.next_poll = StdInstant::now() + WITNESS_RECLAIM_POLL_INTERVAL;
+        if let Some(mut seal) = self.seal.take() {
+            match seal.completion.try_recv() {
+                Ok(result) => {
+                    owner.on_sealed(seal.token, result)?;
+                }
+                Err(TryRecvError::Empty) => self.seal = Some(seal),
+                Err(TryRecvError::Closed) => {
+                    owner.on_sealed(
+                        seal.token,
+                        Err(rfengine::Error::Other(
+                            "witness owner seal callback was lost".into(),
+                        )),
+                    )?;
+                }
+            }
+        }
+        if let Some(mut refresh) = self.refresh.take() {
+            match refresh.try_recv() {
+                Ok(()) => {}
+                Err(TryRecvError::Empty) => self.refresh = Some(refresh),
+                Err(TryRecvError::Closed) => {
+                    return Err(tikv_util::box_err!(
+                        "witness owner reclamation refresh callback was lost"
+                    ));
+                }
+            }
+        }
+        let Some(record) = owner.record() else {
+            return Ok(());
+        };
+        let id = record.id();
+        match owner.phase(id) {
+            Some(DrainPhase::Tombstoned) => {
+                self.seal = owner.begin_tombstone_seal(id, engine)?;
+            }
+            Some(DrainPhase::Sealed) if self.refresh.is_none() => {
+                match owner.begin_reclamation(id, engine) {
+                    Ok(true) => {}
+                    // Retrying physical retirement or capacity must not consume
+                    // another seal round or release the original owner claim.
+                    Ok(false) => self.refresh = Some(engine.refresh_owner_reclamation()),
+                    Err(error)
+                        if owner.phase(id) == Some(DrainPhase::Sealed)
+                            && matches!(
+                                error,
+                                crate::Error::RfEngineError(rfengine::Error::DiskBudget(
+                                    rfengine::disk_budget::BudgetError::UnknownSpace(_)
+                                        | rfengine::disk_budget::BudgetError::Exhausted(_)
+                                ))
+                            ) =>
+                    {
+                        self.refresh = Some(engine.refresh_owner_reclamation());
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Some(DrainPhase::Clearing) => {
+                owner.finish_reclamation(id)?;
+            }
+            // Active owners require a frozen main-worker admission frontier;
+            // observing their current engine indices cannot establish it.
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 // Settle the Store-owned durability fence before delivering the peer callback.
@@ -1510,6 +1618,7 @@ impl IoWorker {
             Self {
                 engine,
                 witness_drain_owner,
+                witness_reclaimer: WitnessReclaimer::new(),
                 dfs,
                 receiver,
                 router,
@@ -1536,7 +1645,35 @@ impl IoWorker {
 
     pub(crate) fn run(&mut self) {
         super::file_refs::ensure_immutable_gc_mode(&self.engine, self.dfs.as_ref()).unwrap();
-        while let Ok(Some(t)) = self.receiver.recv() {
+        loop {
+            let pending = self
+                .witness_drain_owner
+                .as_deref()
+                .is_some_and(|owner| self.witness_reclaimer.has_work(owner));
+            let task = if pending {
+                if StdInstant::now() >= self.witness_reclaimer.next_poll {
+                    self.witness_reclaimer
+                        .poll(self.witness_drain_owner.as_deref().unwrap(), &self.engine)
+                        .expect("advance witness owner reclamation");
+                }
+                match self.receiver.recv_timeout(
+                    self.witness_reclaimer
+                        .next_poll
+                        .saturating_duration_since(StdInstant::now()),
+                ) {
+                    Ok(task) => task,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match self.receiver.recv() {
+                    Ok(task) => task,
+                    Err(_) => break,
+                }
+            };
+            let Some(t) = task else {
+                break;
+            };
             match t {
                 IoWorkerTask::IoTask(io_task) => {
                     let len = self.receiver.len();
@@ -1836,7 +1973,7 @@ fn rebuild_cold_deadline_heap_if_needed(
 mod tests {
     use std::sync::atomic::AtomicBool;
 
-    use kvproto::metapb::Region;
+    use kvproto::{metapb::Region, raft_serverpb::PeerState};
     use raft_proto::eraftpb::Entry;
     use rfengine::{IoAdmissionConfig, OwnerIoLimits, RfEngine, RfEngineConfig};
     use tempfile::TempDir;
@@ -1846,13 +1983,9 @@ mod tests {
         DrainLimits, DrainOwnerRecord, DrainReady, DrainReclaimProgress, DrainSelection, DrainStart,
     };
 
-    fn new_test_drain_owner() -> (TempDir, RfEngine, Arc<StoreDrainOwner>, Region) {
-        tikv_util::thread_group::set_properties(Some(
-            tikv_util::thread_group::GroupProperties::default(),
-        ));
-        let directory = tempfile::tempdir().unwrap();
-        let engine = RfEngine::open_with_io_budget(
-            directory.path(),
+    fn open_test_drain_engine(path: &std::path::Path) -> RfEngine {
+        RfEngine::open_with_io_budget(
+            path,
             &RfEngineConfig::default(),
             None,
             None,
@@ -1861,7 +1994,15 @@ mod tests {
                 admission_headroom: 0,
             },
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    fn new_test_drain_owner() -> (TempDir, RfEngine, Arc<StoreDrainOwner>, Region) {
+        tikv_util::thread_group::set_properties(Some(
+            tikv_util::thread_group::GroupProperties::default(),
+        ));
+        let directory = tempfile::tempdir().unwrap();
+        let engine = open_test_drain_engine(directory.path());
         let mut region = initial_region(1, 1, 1);
         region.mut_peers()[0].set_is_witness(true);
         let candidate = DrainOwnerRecord::candidate(
@@ -1940,6 +2081,209 @@ mod tests {
             has_parent: false,
             has_dependents: false,
         }
+    }
+
+    fn new_test_drain_io_worker(
+        engine: &RfEngine,
+        owner: &Arc<StoreDrainOwner>,
+    ) -> (IoWorker, Sender<Option<IoWorkerTask>>) {
+        let (peer_sender, peer_receiver) = crate::raft_router_peer_channel(0);
+        drop(peer_receiver);
+        let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
+        IoWorker::new(
+            engine.clone(),
+            Some(owner.clone()),
+            Arc::new(kvengine::dfs::InMemFs::new()),
+            RaftRouter::new(peer_sender, store_sender),
+            Box::new(crate::store::tests::MockTransport::new()),
+            1 << 20,
+            Duration::ZERO,
+            0,
+            false,
+            Arc::new(AtomicU64::new(0)),
+        )
+    }
+
+    fn prepare_test_terminal_task(owner: &StoreDrainOwner, region: &Region) -> IoTask {
+        let mut batch = WriteBatch::new();
+        write_peer_state(&mut batch, 1, region, PeerState::Tombstone, None);
+        batch.truncate_raft_log(1, 1, 0, rfengine::TRUNCATE_ALL_INDEX);
+        let token = owner
+            .prepare_tombstone_write(owner.record().unwrap().id(), &mut batch)
+            .unwrap();
+        IoTask {
+            dfs_file_adoptions: Vec::new(),
+            readies: Vec::new(),
+            raft_wb: batch,
+            drain_token: Some(token),
+            remove_dependents: Vec::new(),
+            raft_wb_entry_trackers: Vec::new(),
+            send_time: Instant::now(),
+        }
+    }
+
+    fn wait_for_drain(condition: impl Fn() -> bool) {
+        let deadline = StdInstant::now() + Duration::from_secs(15);
+        while !condition() {
+            assert!(
+                StdInstant::now() < deadline,
+                "witness owner did not advance"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn test_terminal_drain_reclaims_without_live_peer_or_more_io() {
+        let (_directory, engine, owner, region) = new_test_drain_owner();
+        let mut task = prepare_test_terminal_task(&owner, &region);
+        prepare_and_apply_raft_batch(
+            &engine,
+            &mut task.raft_wb,
+            task.drain_token.as_ref(),
+            &[],
+            &[],
+            &[],
+        );
+        let (mut worker, sender) = new_test_drain_io_worker(&engine, &owner);
+        let worker_thread = std::thread::spawn(move || worker.run());
+        sender.send(Some(IoWorkerTask::IoTask(task))).unwrap();
+        wait_for_drain(|| owner.record().is_none());
+        assert!(
+            engine
+                .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+                .is_none()
+        );
+        sender.send(None).unwrap();
+        worker_thread.join().unwrap();
+        tikv_util::thread_group::mark_shutdown();
+    }
+
+    #[test]
+    fn test_terminal_drain_restart_recovers_lost_persist_callback() {
+        let (directory, engine, owner, region) = new_test_drain_owner();
+        let id = owner.record().unwrap().id();
+        // Persist the terminal batch but lose its IO callback, as at a crash.
+        let task = prepare_test_terminal_task(&owner, &region);
+        engine.write(task.raft_wb).unwrap();
+        drop(task.drain_token);
+        drop(owner);
+        drop(engine);
+
+        let engine = open_test_drain_engine(directory.path());
+        let owner = Arc::new(StoreDrainOwner::load(&engine).unwrap());
+        owner.restore_bundle(id, &engine).unwrap();
+        let (mut worker, sender) = new_test_drain_io_worker(&engine, &owner);
+        let worker_thread = std::thread::spawn(move || worker.run());
+        wait_for_drain(|| owner.record().is_none());
+        sender.send(None).unwrap();
+        worker_thread.join().unwrap();
+        drop(owner);
+        drop(engine);
+
+        // Successful clear survives another restart without recreating a peer.
+        let engine = open_test_drain_engine(directory.path());
+        assert!(StoreDrainOwner::load(&engine).unwrap().record().is_none());
+        tikv_util::thread_group::mark_shutdown();
+    }
+
+    #[test]
+    fn test_terminal_drain_retries_failed_unlink_while_idle() {
+        let (directory, engine, owner, region) = new_test_drain_owner();
+        let id = owner.record().unwrap().id();
+        // A canonical orphan path is discovered by the first MANIFEST update.
+        // Making it a directory causes real unlink failure without failpoints.
+        let retired = directory
+            .path()
+            .join("0000000000000001_0000000000000001_0000000000000001.rlog");
+        std::fs::create_dir(&retired).unwrap();
+        let task = prepare_test_terminal_task(&owner, &region);
+        engine.write(task.raft_wb).unwrap();
+        owner.on_persisted(task.drain_token.unwrap());
+        let (mut worker, sender) = new_test_drain_io_worker(&engine, &owner);
+        let worker_thread = std::thread::spawn(move || worker.run());
+        wait_for_drain(|| owner.phase(id) == Some(DrainPhase::Sealed));
+        std::thread::sleep(WITNESS_RECLAIM_POLL_INTERVAL + Duration::from_millis(100));
+        assert_eq!(owner.phase(id), Some(DrainPhase::Sealed));
+        assert!(
+            engine
+                .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+                .is_some()
+        );
+
+        // No new Ready or WAL write follows. The joined worker must request
+        // another physical retirement attempt without another seal rotation.
+        std::fs::remove_dir(retired).unwrap();
+        wait_for_drain(|| owner.record().is_none());
+        sender.send(None).unwrap();
+        worker_thread.join().unwrap();
+        tikv_util::thread_group::mark_shutdown();
+    }
+
+    #[test]
+    fn test_terminal_drain_shutdown_does_not_wait_for_backend_callback() {
+        let (_directory, engine, owner, region) = new_test_drain_owner();
+        let task = prepare_test_terminal_task(&owner, &region);
+        engine.write(task.raft_wb).unwrap();
+        owner.on_persisted(task.drain_token.unwrap());
+        let (mut worker, sender) = new_test_drain_io_worker(&engine, &owner);
+        let (_callback, pending) = tokio::sync::oneshot::channel();
+        worker.witness_reclaimer.refresh = Some(pending);
+        sender.send(None).unwrap();
+        let (finished, completion) = std::sync::mpsc::channel();
+        let worker_thread = std::thread::spawn(move || {
+            worker.run();
+            finished.send(()).unwrap();
+        });
+        completion.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker_thread.join().unwrap();
+        assert!(owner.record().is_some());
+        assert!(
+            engine
+                .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+                .is_some()
+        );
+        tikv_util::thread_group::mark_shutdown();
+    }
+
+    #[test]
+    fn test_terminal_drain_restart_retains_failed_retirement() {
+        let (directory, engine, owner, region) = new_test_drain_owner();
+        let id = owner.record().unwrap().id();
+        let retired = directory
+            .path()
+            .join("0000000000000001_0000000000000001_0000000000000001.rlog");
+        std::fs::create_dir(&retired).unwrap();
+        let task = prepare_test_terminal_task(&owner, &region);
+        engine.write(task.raft_wb).unwrap();
+        owner.on_persisted(task.drain_token.unwrap());
+        let (mut worker, sender) = new_test_drain_io_worker(&engine, &owner);
+        let worker_thread = std::thread::spawn(move || worker.run());
+        wait_for_drain(|| owner.phase(id) == Some(DrainPhase::Sealed));
+        sender.send(None).unwrap();
+        worker_thread.join().unwrap();
+        drop(owner);
+        drop(engine);
+
+        // The durable terminal marker and orphan debt both survive losing the
+        // in-memory seal/proof handles. Restart must reacquire the full claim.
+        let engine = open_test_drain_engine(directory.path());
+        let owner = Arc::new(StoreDrainOwner::load(&engine).unwrap());
+        owner.restore_bundle(id, &engine).unwrap();
+        assert_eq!(owner.phase(id), Some(DrainPhase::Tombstoned));
+        let (mut worker, sender) = new_test_drain_io_worker(&engine, &owner);
+        let worker_thread = std::thread::spawn(move || worker.run());
+        wait_for_drain(|| owner.phase(id) == Some(DrainPhase::Sealed));
+        assert!(
+            engine
+                .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+                .is_some()
+        );
+        std::fs::remove_dir(retired).unwrap();
+        wait_for_drain(|| owner.record().is_none());
+        sender.send(None).unwrap();
+        worker_thread.join().unwrap();
+        tikv_util::thread_group::mark_shutdown();
     }
 
     #[test]
