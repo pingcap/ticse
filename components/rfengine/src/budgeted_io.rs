@@ -13,6 +13,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use tikv_util::debug;
 use uuid::Uuid;
 
 use crate::{
@@ -170,6 +171,15 @@ impl BatchIoStages {
                 clear,
             }),
         });
+        if clear.is_some() {
+            debug!(
+                "created isolated witness owner clear IO pipeline";
+                "wal_copies" => u8::from(primary)
+                    + u8::from(secondary)
+                    + u8::from(asynchronous),
+                "has_compaction" => compaction,
+            );
+        }
         let stage = |wal| IoStage {
             completion: completion.clone(),
             begun: false,
@@ -223,6 +233,13 @@ impl IoStage {
                 state.wal_failed |= !success || cancelled;
                 state.wal_remaining -= 1;
                 if let Some(clear) = &state.clear {
+                    debug!(
+                        "finished isolated witness owner clear WAL copy";
+                        "success" => success,
+                        "cancelled" => cancelled,
+                        "wal_failed" => state.wal_failed,
+                        "wal_remaining" => state.wal_remaining,
+                    );
                     if state.wal_failed {
                         clear.fail();
                     }
