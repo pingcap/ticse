@@ -504,7 +504,7 @@ boolinator = { version = "2.4.0", default-features = true }
 bstr = { version = "0.2.17", default-features = true }
 bytemuck = { version = "1.14.3", default-features = true }
 byteorder = { version = "1.5.0", default-features = true }
-bytes = { version = "1.11.1", default-features = true }
+bytes = { version = "1.11.1", default-features = true, features = ["serde"] }
 cargo_metadata = { version = "0.9", default-features = true }
 cc = { version = "1.0", default-features = true }
 charabia = { version = "0.9.6", features = [

@@ -139,6 +139,27 @@ make_static_metric! {
     pub struct IaIoThroughputCapVec: IntGauge {
         "type" => IaIoType,
     }
+
+    pub label_enum RemoteCompactMemoryLimitStage {
+        lower_bound,
+        measured,
+    }
+
+    pub struct RemoteCompactMemoryLimitCounterVec: IntCounter {
+        "stage" => RemoteCompactMemoryLimitStage,
+    }
+
+    pub label_enum StreamingDecision {
+        streamed,
+        streamed_clamped,
+        below_min_streamed_input_size,
+        no_streamable_input,
+        no_old_kv_size,
+    }
+
+    pub struct StreamingDecisionCounterVec: IntCounter {
+        "result" => StreamingDecision,
+    }
 }
 
 make_auto_flush_static_metric! {
@@ -580,9 +601,11 @@ lazy_static! {
     )
     .unwrap();
 
-    pub static ref ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER: IntCounter = register_int_counter!(
+    pub static ref ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC: RemoteCompactMemoryLimitCounterVec = register_static_int_counter_vec!(
+        RemoteCompactMemoryLimitCounterVec,
         "kv_engine_remote_compact_exceed_memory_limit_counter",
-        "Total number of remote compaction requests that exceed memory limit",
+        "Total number of remote compaction requests that exceed memory limit, by admission stage",
+        &["stage"]
     ).unwrap();
     pub static ref ENGINE_VECTOR_INDEX_CACHE_HIT: IntCounter = register_int_counter!(
         "kv_engine_vector_index_cache_hit",
@@ -874,6 +897,64 @@ lazy_static! {
         "Half-split checks that hit the per-check file-load or byte budget. The file cap counts attempted index loads (cached and failed), not skipped oversized tables. Distinct from index-load errors. The check returns no in-span key so last-resort bucket fallback can still run.",
     )
     .unwrap();
+}
+
+// Streamed compaction inputs, in their own block because the blocks above are
+// at the macro recursion limit. `wait_seconds` records every read that had to
+// block on a late prefetch: many short waits point at too little read-ahead,
+// long waits at slow S3.
+lazy_static! {
+    pub static ref ENGINE_COMPACTION_STREAMING_WAIT_SECONDS: Histogram = register_histogram!(
+        "kv_engine_compaction_streaming_wait_seconds",
+        "Time a compaction read blocked because its segment's prefetch was late",
+        exponential_buckets(0.0005, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS: IntGauge = register_int_gauge!(
+        "kv_engine_compaction_streaming_inflight_segments",
+        "Segments held or being fetched across all compaction prefetch buffers",
+    )
+    .unwrap();
+    pub static ref ENGINE_COMPACTION_STREAMING_DECISION_TOTAL: StreamingDecisionCounterVec =
+        register_static_int_counter_vec!(
+            StreamingDecisionCounterVec,
+            "kv_engine_compaction_streaming_decision_total",
+            "Admitted remote L0, L1Plus and Major compactions, by whether they have streamed inputs",
+            &["result"]
+        )
+        .unwrap();
+    pub static ref ENGINE_COMPACTION_STREAMING_RESIDENT_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_compaction_streaming_resident_bytes",
+        "Bytes fetched and resident in memory across all compaction prefetch buffers, \
+         excluding in-flight downloads",
+    )
+    .unwrap();
+    pub static ref ENGINE_COMPACTION_STREAMING_WASTED_BYTES_TOTAL: IntCounter =
+        register_int_counter!(
+            "kv_engine_compaction_streaming_wasted_bytes_total",
+            "Bytes fetched for compaction and then skipped past without being read",
+        )
+        .unwrap();
+    pub static ref ENGINE_COMPACTION_STREAMING_BACKWARD_READ_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_compaction_streaming_backward_read_total",
+            "Compaction reads that went backwards over a streamed input. Should stay at zero; \
+             non-zero means the monotonic-read invariant is broken.",
+            &["file_type"]
+        )
+        .unwrap();
+    pub static ref ENGINE_COMPACTION_STREAMING_META_SECONDS: Histogram = register_histogram!(
+        "kv_engine_compaction_streaming_meta_seconds",
+        "Time to download every input file's meta tail before a streaming compaction starts",
+        exponential_buckets(0.001, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref ENGINE_COMPACTION_STREAMING_FETCHED_BYTES_TOTAL: IntCounter =
+        register_int_counter!(
+            "kv_engine_compaction_streaming_fetched_bytes_total",
+            "Bytes fetched from DFS by streamed compaction inputs",
+        )
+        .unwrap();
 }
 
 lazy_static! {

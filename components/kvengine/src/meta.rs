@@ -2230,7 +2230,9 @@ impl BoundedDataSet for ShardMeta {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
 pub struct FileMeta {
     pub cf: i8,
     pub level: u8,
@@ -2313,6 +2315,18 @@ impl FileMeta {
             FileType::Blob => true,
             _ => false,
         }
+    }
+
+    /// Whether compaction may read this file by segment; used
+    /// through `CompactionRequest::streamed_input_metas`. A `table_meta_off` of
+    /// 0 is old metadata that `fix_table_meta_offset` has not filled in
+    /// yet, or a request that carried none.
+    pub fn can_stream_for_compaction(&self) -> bool {
+        self.table_meta_off != 0
+            && self.can_use_ia()
+            // Columnar / VectorIndex / FTS pass `can_use_ia` but compaction
+            // reads them whole; adding one here needs a matching loader.
+            && matches!(self.file_type, FileType::Sst | FileType::Blob)
     }
 
     pub fn get_snap_version(&self) -> SnapVersion {
@@ -4555,5 +4569,74 @@ mod tests {
             None,
             "Non-Major Case 5: Should ignore overlap with columnar files"
         );
+    }
+
+    #[test]
+    fn test_file_meta_json_round_trip_keeps_every_field() {
+        let original = FileMeta::new(
+            WRITE_CF as i32,
+            2,
+            FileType::Columnar,
+            b"smallest",
+            b"biggest",
+            17,
+            4096,
+            Some(SnapVersion::from(9)),
+        );
+        let decoded: FileMeta =
+            serde_json::from_str(&serde_json::to_string(&original).unwrap()).unwrap();
+        assert_eq!(decoded.cf, original.cf);
+        assert_eq!(decoded.level, original.level);
+        assert_eq!(decoded.file_type, original.file_type);
+        assert_eq!(decoded.smallest, original.smallest);
+        assert_eq!(decoded.biggest, original.biggest);
+        assert_eq!(decoded.l0_size, original.l0_size);
+        assert_eq!(decoded.table_meta_off, original.table_meta_off);
+        assert_eq!(decoded.snap_version, original.snap_version);
+    }
+
+    // Pinned here rather than derived from `can_use_ia`, which admits file types
+    // compaction has no loader for.
+    #[test]
+    fn test_can_stream_for_compaction_admits_only_l1_plus_write_ssts_and_blobs() {
+        let meta = |cf: usize, level: u8, file_type: FileType| FileMeta {
+            cf: cf as i8,
+            level,
+            file_type,
+            table_meta_off: 4096,
+            ..Default::default()
+        };
+
+        assert!(meta(WRITE_CF, 1, FileType::Sst).can_stream_for_compaction());
+        assert!(meta(WRITE_CF, 3, FileType::Sst).can_stream_for_compaction());
+        assert!(!meta(WRITE_CF, 0, FileType::Sst).can_stream_for_compaction());
+        assert!(!meta(LOCK_CF, 1, FileType::Sst).can_stream_for_compaction());
+        assert!(!meta(EXTRA_CF, 1, FileType::Sst).can_stream_for_compaction());
+
+        assert!(meta(WRITE_CF, 1, FileType::Blob).can_stream_for_compaction());
+
+        // Types `can_use_ia` admits for the IA cache but compaction reads
+        // whole.
+        for file_type in [
+            FileType::Columnar,
+            FileType::VectorIndex,
+            FileType::FtsPackedFile,
+            FileType::FtsDedicatedFile,
+        ] {
+            let fm = meta(WRITE_CF, 1, file_type);
+            assert!(
+                fm.can_use_ia(),
+                "{:?} should still pass can_use_ia",
+                file_type
+            );
+            assert!(!fm.can_stream_for_compaction(), "{:?}", file_type);
+        }
+
+        // Legacy metadata with no meta offset is never eligible.
+        for file_type in [FileType::Sst, FileType::Blob] {
+            let mut fm = meta(WRITE_CF, 1, file_type);
+            fm.table_meta_off = 0;
+            assert!(!fm.can_stream_for_compaction(), "{:?}", file_type);
+        }
     }
 }
