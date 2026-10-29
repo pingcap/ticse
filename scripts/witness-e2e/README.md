@@ -242,6 +242,11 @@ so selecting a custom run label silently allows Store co-location. The live
 pool API does not advertise which instance-size labels are available, so do not
 invent selector values: obtain the pool's authoritative label/SKU mapping
 before allocation.
+The A/B/C/W placement groups are logical PD groups, not evidence of physical
+availability zones. The live 2026-10-29 inventory has no zone labels on any of
+the eleven pool nodes. These runs can verify distinct-host placement and node
+failures; a cross-AZ claim additionally requires authoritative failure-domain
+labels and discovery evidence for each group's actual zone.
 The test-infra repository's 2026-10-16 node-cost baseline lists all eleven
 `ksyun-benchbot` nodes as the same KSYun model (72 logical / 60 allocatable CPU,
 CNY 3366 per month). With that pool configuration, run without selectors only

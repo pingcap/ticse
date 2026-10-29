@@ -35,8 +35,9 @@ min 0/45、max 1151/1106），所以这轮也不是“每个 Full 接近上限�
 严格密度校准结果为 `no-passing-stage`：1151-peer 配对样本在 Full leader 上记录
 23 次 W pressure write rejection，另一个 254-peer 样本记录 33 次。拒绝次数随
 密度不单调，根因是直接使用 raft-rs 会周期清零的 `recent_active`，并非已证明的
-W 容量上限；当前分支已用真实 Full Append/Heartbeat response lease 修复，并在
-Log Store 启用了共享物理 IO admission。因此必须用最终新镜像重新校准，旧样本
+W 容量上限；当前分支已用真实 Full Append/Heartbeat response lease 修复，并已实现
+共享物理 IO ledger 和 owner 预付的基础设施，但完整的生产 owner admission 仍未接入。
+因此必须用最终新镜像重新校准，旧样本
 不能填写 `K`，也不能据此进入低密 N−1 故障验收。
 
 节点发现显示两臂所有 TiKV 都落在同一类 72-core、约 404GB RAM 的宿主机，W
@@ -54,7 +55,12 @@ Log Store 启用了共享物理 IO admission。因此必须用最终新镜像重
 
 `R` 包括独立 PD 集群的全部 Region，系统/引导 Region 也计入 W 压力。数据集中的应用 Region 单独记录。不同 run 的 Region ID 可以不同，但逻辑表、key range、数据/校验和与负载必须匹配。报告各 Store 的 min/mean/max 分布，不能只以 R/n 掩盖不均衡。
 
-三个 `TIDB_CLUSTER` 分别持有静态 `witness-e2e-group=A/B/C|W` 标签，后两个用 `cluster.name=tc` 共享第一个的 PD；每组一条 count=1 的 PD capability + group 规则。所有 TiKV Pod 使用同一 run 标签的 required host anti-affinity；discovery 必须验证全部 TiKV 实际位于不同 host。Pod 请求变小不等于底层 VM SKU 变小或独占硬件，必须另留 node/实例证据。
+三个 `TIDB_CLUSTER` 分别持有静态 `witness-e2e-group=A/B/C|W` 标签，后两个用 `cluster.name=tc` 共享第一个的 PD；每组一条 count=1 的 PD capability + group 规则。所有 TiKV Pod 使用 Operator 实际生成的 `app.kubernetes.io/name=tidb-cluster` 和 `app.kubernetes.io/component=tikv` 标签，在本次独立 namespace 内执行 required host anti-affinity；discovery 必须验证全部 TiKV 实际位于不同 host。Pod 请求变小不等于底层 VM SKU 变小或独占硬件，必须另留 node/实例证据。
+
+A/B/C/W 是 PD 放置分组，不是物理 AZ 证明。2026-10-29 的实时节点清单中，
+`ksyun-benchbot` 的 11 个节点均没有 zone 标签。因此当前形状只验证不同 host
+的异构放置和节点故障，不能据此宣称跨 AZ 容灾。跨 AZ 验收还需要权威的
+failure-domain 标签，并由 discovery 验证每组实际所在的 AZ。
 
 当前 test-infra `main` 的 typed `TiDBClusterComponentSpec` 虽不声明组件级
 `nodeSelector`，但创建路径会把 raw spec 以 unstructured map 合并到 TiDBCluster，
