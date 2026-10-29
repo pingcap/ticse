@@ -1658,6 +1658,12 @@ must be rechecked against term, epoch, incarnation and tip; the future owner
 selector must separately capture the complete pending Store state overlay.
 Unknown, partial or oversized reads authorize no owner. This raw log evidence
 neither proves metadata durability nor reserves IO.
+The Store pre-step frontier parks only a fenced, nonempty witness Append. A
+denied, timed-out or stale selection reopens the frontier only after dropping
+that retransmittable trigger and every later Raft network message already in
+the same peer inbox; local ticks, apply results and callbacks remain queued.
+This prevents both a Store-wide fail-stop on ordinary capacity denial and a
+later Append from bypassing the rejected owner's IO decision.
 Its Admission scene records dependency effects without publishing them,
 resolving encryption keys, or dispatching data/apply work. The separate complete
 Ready projection requires an empty pending Store batch and follows committed
