@@ -4858,6 +4858,18 @@ impl Properties {
         }
     }
 
+    /// Copies mutable property storage while sharing only immutable values.
+    pub(crate) fn detached_clone(&self) -> Self {
+        Self {
+            m: Arc::new(RwLock::new(self.m.read().unwrap().clone())),
+        }
+    }
+
+    /// Identifies aliases that an owned metadata copy must preserve internally.
+    pub(crate) fn shares_storage_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.m, &other.m)
+    }
+
     pub fn set(&self, key: &str, val: &[u8]) {
         let mut m = self.m.write().unwrap();
         m.insert(key.to_string(), Bytes::copy_from_slice(val));

@@ -212,6 +212,10 @@ Why:
 - `ShardData` holds memtables, L0 tables, L1+ tables, columnar levels,
   vector indexes, FTS levels, and blob table mapping.
 - `ShardMeta` is persisted metadata used at startup and recovery.
+- `ShardMeta::clone` shares mutable Properties. Isolated projections use
+  `detached_clone`, preserving memory-only txn locks and property aliases
+  within the copied parent chain while detaching every alias from live state.
+  The caller still owns capture serialization against live mutations.
 
 Why separate ShardData and ShardMeta:
 
