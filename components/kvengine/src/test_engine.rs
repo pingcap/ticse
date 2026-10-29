@@ -680,7 +680,7 @@ pub fn new_test_options(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::table::{InnerKey, SnapVersion, memtable::CfTable};
+    use crate::table::{SnapVersion, memtable::CfTable};
 
     fn incomplete_initial_fixture() -> EngineTester {
         let tester = EngineTester::new(false, DEF_BLOCK_SIZE);
@@ -852,7 +852,7 @@ mod tests {
         materialized.set_snap_version(SnapVersion::from(30));
         let mut batch = table::memtable::WriteBatch::new();
         let key = engine.key_builder.i_to_inner_key(1);
-        batch.put(InnerKey::from_inner_buf(key.as_ref()), 0, &[], 1, b"value");
+        batch.put(key.as_ref(), 0, &[], 1, b"value");
         materialized
             .get_cf(WRITE_CF)
             .put_batch(&mut batch, None, WRITE_CF);
