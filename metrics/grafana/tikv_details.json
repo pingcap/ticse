@@ -46795,7 +46795,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "The execution time used by each level in YATP thread pools per second. Level 0 refers to small queries.",
+          "description": "Thread CPU time inside each poll; includes work after an early RPC response.",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -46822,6 +46822,1527 @@
           "height": null,
           "hideTimeOverride": false,
           "id": 341,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null as zero",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [
+            {
+              "alias": "/^count/",
+              "bars": false,
+              "dashLength": 1,
+              "dashes": true,
+              "fill": 2,
+              "fillBelowTo": null,
+              "lines": true,
+              "spaceLength": 1,
+              "transform": "negative-Y",
+              "yaxis": 2,
+              "zindex": -3
+            },
+            {
+              "alias": "/^avg/",
+              "bars": false,
+              "fill": 7,
+              "fillBelowTo": null,
+              "lines": true,
+              "yaxis": 1,
+              "zindex": 0
+            }
+          ],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "histogram_quantile(0.9999,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "format": "time_series",
+              "hide": true,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "99.99%-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "histogram_quantile(0.9999,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "histogram_quantile(0.99,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "99%-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "histogram_quantile(0.99,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "(sum(rate(\n    tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id)  / sum(rate(\n    tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) )",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "avg-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "(sum(rate(\n    tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id)  / sum(rate(\n    tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) )",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum(rate(\n    tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) ",
+              "format": "time_series",
+              "hide": true,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "count-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "sum(rate(\n    tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "thresholds": [],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Scheduler Poll CPU Duration",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "graph",
+          "xaxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "yaxes": [
+            {
+              "decimals": null,
+              "format": "s",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            },
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        },
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "Total wall time inside all polls of a completed task, including work after an early RPC response. Excludes queued and suspended time. Cancelled tasks have no completion sample; older TiKV versions do not provide this distribution.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "fill": 0,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 0
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 342,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null as zero",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [
+            {
+              "alias": "/^count/",
+              "bars": false,
+              "dashLength": 1,
+              "dashes": true,
+              "fill": 2,
+              "fillBelowTo": null,
+              "lines": true,
+              "spaceLength": 1,
+              "transform": "negative-Y",
+              "yaxis": 2,
+              "zindex": -3
+            },
+            {
+              "alias": "/^avg/",
+              "bars": false,
+              "fill": 7,
+              "fillBelowTo": null,
+              "lines": true,
+              "yaxis": 1,
+              "zindex": 0
+            }
+          ],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "histogram_quantile(0.9999,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_task_active_wall_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "format": "time_series",
+              "hide": true,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "99.99%-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "histogram_quantile(0.9999,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_task_active_wall_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "histogram_quantile(0.99,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_task_active_wall_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "99%-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "histogram_quantile(0.99,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_task_active_wall_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "(sum(rate(\n    tikv_yatp_pool_keyspace_task_active_wall_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id)  / sum(rate(\n    tikv_yatp_pool_keyspace_task_active_wall_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) )",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "avg-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "(sum(rate(\n    tikv_yatp_pool_keyspace_task_active_wall_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id)  / sum(rate(\n    tikv_yatp_pool_keyspace_task_active_wall_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) )",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum(rate(\n    tikv_yatp_pool_keyspace_task_active_wall_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) ",
+              "format": "time_series",
+              "hide": true,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "count-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "sum(rate(\n    tikv_yatp_pool_keyspace_task_active_wall_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "thresholds": [],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Scheduler Task Active Wall Duration",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "graph",
+          "xaxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "yaxes": [
+            {
+              "decimals": null,
+              "format": "s",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            },
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        },
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "CPU seconds/second measures cores consumed by task polls. Wall seconds/second measures poll occupancy, including preemption; neither includes suspended I/O time.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "fill": 0,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 7
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 343,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null as zero",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum(rate(\n    tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) ",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "CPU-{{instance}}-KSID-{{keyspace_id}}",
+              "metric": "",
+              "query": "sum(rate(\n    tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum(rate(\n    tikv_yatp_pool_keyspace_task_wall_seconds_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) ",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "wall-{{instance}}-KSID-{{keyspace_id}}",
+              "metric": "",
+              "query": "sum(rate(\n    tikv_yatp_pool_keyspace_task_wall_seconds_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "thresholds": [],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Scheduler CPU and Poll Wall Time Rate",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "graph",
+          "xaxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "yaxes": [
+            {
+              "decimals": null,
+              "format": "none",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            },
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        },
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "Enqueue to worker dispatch, including the first dispatch, wakeups and cooperative requeues. Excludes suspended time and immediate repolls; available with or without fairness. Older TiKV versions fall back to fair-queue enqueue-to-pop wait.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "fill": 0,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 7
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 344,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null as zero",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [
+            {
+              "alias": "/^count/",
+              "bars": false,
+              "dashLength": 1,
+              "dashes": true,
+              "fill": 2,
+              "fillBelowTo": null,
+              "lines": true,
+              "spaceLength": 1,
+              "transform": "negative-Y",
+              "yaxis": 2,
+              "zindex": -3
+            },
+            {
+              "alias": "/^avg/",
+              "bars": false,
+              "fill": 7,
+              "fillBelowTo": null,
+              "lines": true,
+              "yaxis": 1,
+              "zindex": 0
+            }
+          ],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "histogram_quantile(0.9999,(\n    sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "format": "time_series",
+              "hide": true,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "99.99%-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "histogram_quantile(0.9999,(\n    sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "histogram_quantile(0.99,(\n    sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "99%-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "histogram_quantile(0.99,(\n    sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "(sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (instance, keyspace_id)  / sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (instance, keyspace_id) )",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "avg-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "(sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (instance, keyspace_id)  / sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (instance, keyspace_id) )",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (instance, keyspace_id) ",
+              "format": "time_series",
+              "hide": true,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "count-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (instance, keyspace_id) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "thresholds": [],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Scheduler Dispatch Queue Wait",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "graph",
+          "xaxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "yaxes": [
+            {
+              "decimals": null,
+              "format": "s",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            },
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        },
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "Fairness only: per-keyspace runnable queue length sampled before each push, not an instantaneous gauge.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "fill": 0,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 14
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 345,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null as zero",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [
+            {
+              "alias": "/^count/",
+              "bars": false,
+              "dashLength": 1,
+              "dashes": true,
+              "fill": 2,
+              "fillBelowTo": null,
+              "lines": true,
+              "spaceLength": 1,
+              "transform": "negative-Y",
+              "yaxis": 2,
+              "zindex": -3
+            },
+            {
+              "alias": "/^avg/",
+              "bars": false,
+              "fill": 7,
+              "fillBelowTo": null,
+              "lines": true,
+              "yaxis": 1,
+              "zindex": 0
+            }
+          ],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "histogram_quantile(0.9999,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_length_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "format": "time_series",
+              "hide": true,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "99.99%-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "histogram_quantile(0.9999,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_length_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "histogram_quantile(0.99,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_length_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "99%-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "histogram_quantile(0.99,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_length_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "(sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_length_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id)  / sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_length_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) )",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "avg-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "(sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_length_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id)  / sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_length_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) )",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_length_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) ",
+              "format": "time_series",
+              "hide": true,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "count-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_length_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "thresholds": [],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Scheduler Fair Queue Length",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "graph",
+          "xaxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "yaxes": [
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            },
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        },
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "Fairness only: successful pool-wide pops while this slice was queued, including the same tenant.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "fill": 0,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 14
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 346,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null as zero",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [
+            {
+              "alias": "/^count/",
+              "bars": false,
+              "dashLength": 1,
+              "dashes": true,
+              "fill": 2,
+              "fillBelowTo": null,
+              "lines": true,
+              "spaceLength": 1,
+              "transform": "negative-Y",
+              "yaxis": 2,
+              "zindex": -3
+            },
+            {
+              "alias": "/^avg/",
+              "bars": false,
+              "fill": 7,
+              "fillBelowTo": null,
+              "lines": true,
+              "yaxis": 1,
+              "zindex": 0
+            }
+          ],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "histogram_quantile(0.9999,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_waits_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "format": "time_series",
+              "hide": true,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "99.99%-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "histogram_quantile(0.9999,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_waits_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "histogram_quantile(0.99,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_waits_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "99%-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "histogram_quantile(0.99,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_waits_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "(sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_waits_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id)  / sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_waits_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) )",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "avg-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "(sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_waits_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id)  / sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_waits_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) )",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_waits_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) ",
+              "format": "time_series",
+              "hide": true,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "count-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_waits_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "thresholds": [],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Scheduler Fair Queue Waited Slices",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "graph",
+          "xaxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "yaxes": [
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            },
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        },
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "Fairness only: time since the later of this tenant's previous pop and this slice's enqueue; excludes idle gaps without work.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "fill": 0,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 21
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 347,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null as zero",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [
+            {
+              "alias": "/^count/",
+              "bars": false,
+              "dashLength": 1,
+              "dashes": true,
+              "fill": 2,
+              "fillBelowTo": null,
+              "lines": true,
+              "spaceLength": 1,
+              "transform": "negative-Y",
+              "yaxis": 2,
+              "zindex": -3
+            },
+            {
+              "alias": "/^avg/",
+              "bars": false,
+              "fill": 7,
+              "fillBelowTo": null,
+              "lines": true,
+              "yaxis": 1,
+              "zindex": 0
+            }
+          ],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "histogram_quantile(0.9999,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "format": "time_series",
+              "hide": true,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "99.99%-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "histogram_quantile(0.9999,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "histogram_quantile(0.99,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "99%-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "histogram_quantile(0.99,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id, le) \n    \n    \n))  ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "(sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id)  / sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) )",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "avg-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "(sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id)  / sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) )",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) ",
+              "format": "time_series",
+              "hide": true,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "count-{{instance}}-{{keyspace_id}}",
+              "metric": "",
+              "query": "sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "thresholds": [],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Scheduler Fair Scheduling Interval",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "graph",
+          "xaxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "yaxes": [
+            {
+              "decimals": null,
+              "format": "s",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            },
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        },
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "Registered fair-queue groups, including idle groups awaiting cleanup. Updated by periodic queue maintenance; not a count of currently runnable tenants.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "fill": 0,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 21
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 348,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null as zero",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "max((\n    tikv_yatp_pool_keyspace_fair_queue_group_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\"}\n    \n)) by (instance) ",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{instance}}",
+              "metric": "",
+              "query": "max((\n    tikv_yatp_pool_keyspace_fair_queue_group_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=\"sched-yatp-pool\"}\n    \n)) by (instance) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "thresholds": [],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Scheduler Registered Keyspace Groups",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "graph",
+          "xaxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "yaxes": [
+            {
+              "decimals": null,
+              "format": "none",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            },
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        }
+      ],
+      "repeat": null,
+      "repeatDirection": null,
+      "span": null,
+      "targets": [],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Scheduler Keyspace Metrics",
+      "transformations": [],
+      "transparent": false,
+      "type": "row"
+    },
+    {
+      "cacheTimeout": null,
+      "collapsed": true,
+      "datasource": null,
+      "description": null,
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          }
+        }
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "height": null,
+      "hideTimeOverride": false,
+      "id": 349,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "maxPerRow": null,
+      "minSpan": null,
+      "panels": [
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "The execution time used by each level in YATP thread pools per second. Level 0 refers to small queries.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "fill": 0,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 0
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 350,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -46953,7 +48474,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 342,
+          "id": 351,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -47085,7 +48606,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 343,
+          "id": 352,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -47285,7 +48806,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 344,
+          "id": 353,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -47485,7 +49006,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 345,
+          "id": 354,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -47685,7 +49206,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 346,
+          "id": 355,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -47889,7 +49410,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 347,
+      "id": 356,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -47927,7 +49448,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 348,
+          "id": 357,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -48074,7 +49595,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 349,
+          "id": 358,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -48274,7 +49795,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 350,
+          "id": 359,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -48474,7 +49995,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 351,
+          "id": 360,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -48674,7 +50195,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 352,
+          "id": 361,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -48874,7 +50395,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 353,
+          "id": 362,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -49006,7 +50527,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 354,
+          "id": 363,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -49138,7 +50659,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 355,
+          "id": 364,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -49270,7 +50791,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 356,
+          "id": 365,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -49402,7 +50923,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 357,
+          "id": 366,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -49610,7 +51131,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 358,
+          "id": 367,
           "interval": null,
           "legend": {
             "show": false
@@ -49711,7 +51232,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 359,
+      "id": 368,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -49757,7 +51278,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 360,
+          "id": 369,
           "interval": null,
           "legend": {
             "show": false
@@ -49854,7 +51375,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 361,
+          "id": 370,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -50054,7 +51575,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 362,
+          "id": 371,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -50186,7 +51707,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 363,
+          "id": 372,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -50318,7 +51839,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 364,
+          "id": 373,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -50450,7 +51971,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 365,
+          "id": 374,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -50582,7 +52103,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 366,
+          "id": 375,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -50782,7 +52303,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 367,
+          "id": 376,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -50914,7 +52435,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 368,
+          "id": 377,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -51046,7 +52567,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 369,
+          "id": 378,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -51182,7 +52703,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 370,
+      "id": 379,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -51220,7 +52741,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 371,
+          "id": 380,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -51420,7 +52941,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 372,
+          "id": 381,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -51620,7 +53141,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 373,
+          "id": 382,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -51820,7 +53341,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 374,
+          "id": 383,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -52020,7 +53541,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 375,
+          "id": 384,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -52152,7 +53673,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 376,
+          "id": 385,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -52284,7 +53805,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 377,
+          "id": 386,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -52416,7 +53937,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 378,
+          "id": 387,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -52548,7 +54069,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 379,
+          "id": 388,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -52680,7 +54201,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 380,
+          "id": 389,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -52812,7 +54333,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 381,
+          "id": 390,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -52952,7 +54473,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 382,
+          "id": 391,
           "interval": null,
           "legend": {
             "show": false
@@ -53049,7 +54570,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 383,
+          "id": 392,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -53253,7 +54774,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 384,
+      "id": 393,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -53291,7 +54812,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 385,
+          "id": 394,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -53438,7 +54959,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 386,
+          "id": 395,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -53570,7 +55091,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 387,
+          "id": 396,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -53717,7 +55238,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 388,
+          "id": 397,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -53849,7 +55370,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 389,
+          "id": 398,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -53981,7 +55502,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 390,
+          "id": 399,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -54113,7 +55634,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 391,
+          "id": 400,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -54313,7 +55834,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 392,
+          "id": 401,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -54434,7 +55955,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Duration from pushing a task slice into the YATP keyspace fair queue to popping it for each keyspace.",
+          "description": "Enqueue to worker dispatch, including the first dispatch; excludes suspended time and immediate repolls. Available with or without fairness. Older TiKV versions fall back to fair-queue enqueue-to-pop wait.",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -54460,7 +55981,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 393,
+          "id": 402,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -54526,7 +56047,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "histogram_quantile(0.9999,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id, le) \n    \n    \n))  ",
+              "expr": "histogram_quantile(0.9999,(\n    sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (keyspace_id, le) \n    \n    \n))  ",
               "format": "time_series",
               "hide": true,
               "instant": false,
@@ -54534,14 +56055,14 @@
               "intervalFactor": 1,
               "legendFormat": "99.99%-KSID-{{keyspace_id}}",
               "metric": "",
-              "query": "histogram_quantile(0.9999,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id, le) \n    \n    \n))  ",
+              "query": "histogram_quantile(0.9999,(\n    sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (keyspace_id, le) \n    \n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "histogram_quantile(0.99,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id, le) \n    \n    \n))  ",
+              "expr": "histogram_quantile(0.99,(\n    sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (keyspace_id, le) \n    \n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -54549,14 +56070,14 @@
               "intervalFactor": 1,
               "legendFormat": "99%-KSID-{{keyspace_id}}",
               "metric": "",
-              "query": "histogram_quantile(0.99,(\n    sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id, le) \n    \n    \n))  ",
+              "query": "histogram_quantile(0.99,(\n    sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (keyspace_id, le) \n    \n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "(sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id)  / sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id) )",
+              "expr": "(sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (keyspace_id)  / sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (keyspace_id) )",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -54564,14 +56085,14 @@
               "intervalFactor": 1,
               "legendFormat": "avg-KSID-{{keyspace_id}}",
               "metric": "",
-              "query": "(sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id)  / sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id) )",
+              "query": "(sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (keyspace_id)  / sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (keyspace_id) )",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id) ",
+              "expr": "sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (keyspace_id) ",
               "format": "time_series",
               "hide": true,
               "instant": false,
@@ -54579,7 +56100,7 @@
               "intervalFactor": 1,
               "legendFormat": "count-KSID-{{keyspace_id}}",
               "metric": "",
-              "query": "sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id) ",
+              "query": "sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (keyspace_id) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -54588,7 +56109,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "Keyspace Fair Queue Slice Wait Duration",
+          "title": "Keyspace Dispatch Queue Wait Duration",
           "tooltip": {
             "msResolution": true,
             "shared": true,
@@ -54660,7 +56181,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 394,
+          "id": 403,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -54868,7 +56389,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 395,
+          "id": 404,
           "interval": null,
           "legend": {
             "show": false
@@ -54939,7 +56460,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Average CPU and wall time consumed by each popped YATP read-pool task slice for each keyspace.",
+          "description": "Average CPU and wall time per YATP read-pool dispatch for each keyspace. Older TiKV versions use fair-queue pops as the denominator.",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -54965,7 +56486,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 396,
+          "id": 405,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -55008,7 +56529,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "((sum(rate(\n    tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id)  / sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id) ) * 1000)",
+              "expr": "((sum(rate(\n    tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id)  / sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (keyspace_id) ) * 1000)",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -55016,14 +56537,14 @@
               "intervalFactor": 1,
               "legendFormat": "cpu-KSID-{{keyspace_id}}",
               "metric": "",
-              "query": "((sum(rate(\n    tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id)  / sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id) ) * 1000)",
+              "query": "((sum(rate(\n    tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id)  / sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (keyspace_id) ) * 1000)",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "((sum(rate(\n    tikv_yatp_pool_keyspace_task_wall_seconds_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id)  / sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id) ) * 1000)",
+              "expr": "((sum(rate(\n    tikv_yatp_pool_keyspace_task_wall_seconds_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id)  / sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (keyspace_id) ) * 1000)",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -55031,7 +56552,7 @@
               "intervalFactor": 1,
               "legendFormat": "wall-KSID-{{keyspace_id}}",
               "metric": "",
-              "query": "((sum(rate(\n    tikv_yatp_pool_keyspace_task_wall_seconds_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id)  / sum(rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id) ) * 1000)",
+              "query": "((sum(rate(\n    tikv_yatp_pool_keyspace_task_wall_seconds_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n)) by (keyspace_id)  / sum((\n    (rate(\n    tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))   or (rate(\n    tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}\n    [$__rate_interval]\n))  \n    \n    \n)) by (keyspace_id) ) * 1000)",
               "refId": "",
               "step": 10,
               "target": ""
@@ -55040,7 +56561,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "Keyspace Avg Task CPU / Wall Time Per Slice",
+          "title": "Keyspace Avg Task CPU / Wall Time Per Dispatch",
           "tooltip": {
             "msResolution": true,
             "shared": true,
@@ -55112,7 +56633,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 397,
+          "id": 406,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -55244,7 +56765,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 398,
+          "id": 407,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -55444,7 +56965,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 399,
+          "id": 408,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -55648,7 +57169,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 400,
+      "id": 409,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -55686,7 +57207,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 401,
+          "id": 410,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -55848,7 +57369,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 402,
+          "id": 411,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -56048,7 +57569,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 403,
+          "id": 412,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -56180,7 +57701,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 404,
+          "id": 413,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -56312,7 +57833,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 405,
+          "id": 414,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -56444,7 +57965,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 406,
+          "id": 415,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -56576,7 +58097,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 407,
+          "id": 416,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -56708,7 +58229,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 408,
+          "id": 417,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -56855,7 +58376,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 409,
+          "id": 418,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -56987,7 +58508,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 410,
+          "id": 419,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -57119,7 +58640,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 411,
+          "id": 420,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -57371,7 +58892,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 412,
+          "id": 421,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -57503,7 +59024,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 413,
+          "id": 422,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -57639,7 +59160,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 414,
+      "id": 423,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -57677,7 +59198,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 415,
+          "id": 424,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -57809,7 +59330,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 416,
+          "id": 425,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -57958,7 +59479,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 417,
+          "id": 426,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -58090,7 +59611,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 418,
+          "id": 427,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -58290,7 +59811,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 419,
+          "id": 428,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -58437,7 +59958,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 420,
+          "id": 429,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -58637,7 +60158,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 421,
+          "id": 430,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -58769,7 +60290,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 422,
+          "id": 431,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -58901,7 +60422,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 423,
+          "id": 432,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -59033,7 +60554,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 424,
+          "id": 433,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -59165,7 +60686,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 425,
+          "id": 434,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -59305,7 +60826,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 426,
+          "id": 435,
           "interval": null,
           "legend": {
             "show": false
@@ -59402,7 +60923,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 427,
+          "id": 436,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -59606,7 +61127,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 428,
+      "id": 437,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -59644,7 +61165,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 429,
+          "id": 438,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -59776,7 +61297,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 430,
+          "id": 439,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -59908,7 +61429,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 431,
+          "id": 440,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -60040,7 +61561,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 432,
+          "id": 441,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -60176,7 +61697,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 433,
+      "id": 442,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -60214,7 +61735,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 434,
+          "id": 443,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -60346,7 +61867,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 435,
+          "id": 444,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -60478,7 +61999,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 436,
+          "id": 445,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -60625,7 +62146,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 437,
+          "id": 446,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -60757,7 +62278,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 438,
+          "id": 447,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -60889,7 +62410,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 439,
+          "id": 448,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -61021,7 +62542,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 440,
+          "id": 449,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -61157,7 +62678,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 441,
+      "id": 450,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -61195,7 +62716,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 442,
+          "id": 451,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -61342,7 +62863,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 443,
+          "id": 452,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -61478,7 +62999,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 444,
+      "id": 453,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -61516,7 +63037,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 445,
+          "id": 454,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -61648,7 +63169,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 446,
+          "id": 455,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -61780,7 +63301,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 447,
+          "id": 456,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -61927,7 +63448,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 448,
+          "id": 457,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -62089,7 +63610,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 449,
+          "id": 458,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -62221,7 +63742,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 450,
+          "id": 459,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -62353,7 +63874,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 451,
+          "id": 460,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -62515,7 +64036,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 452,
+          "id": 461,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -62662,7 +64183,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 453,
+          "id": 462,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -62798,7 +64319,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 454,
+      "id": 463,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -62836,7 +64357,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 455,
+          "id": 464,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -62968,7 +64489,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 456,
+          "id": 465,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -63117,7 +64638,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 457,
+          "id": 466,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -63249,7 +64770,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 458,
+          "id": 467,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -63398,7 +64919,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 459,
+          "id": 468,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -63530,7 +65051,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 460,
+          "id": 469,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -63679,7 +65200,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 461,
+          "id": 470,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -63811,7 +65332,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 462,
+          "id": 471,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -63943,7 +65464,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 463,
+          "id": 472,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -64075,7 +65596,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 464,
+          "id": 473,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -64207,7 +65728,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 465,
+          "id": 474,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -64339,7 +65860,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 466,
+          "id": 475,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -64479,7 +66000,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 467,
+          "id": 476,
           "interval": null,
           "legend": {
             "show": false
@@ -64576,7 +66097,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 468,
+          "id": 477,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -64708,7 +66229,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 469,
+          "id": 478,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -64855,7 +66376,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 470,
+          "id": 479,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -65002,7 +66523,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 471,
+          "id": 480,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -65142,7 +66663,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 472,
+          "id": 481,
           "interval": null,
           "legend": {
             "show": false
@@ -65239,7 +66760,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 473,
+          "id": 482,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -65371,7 +66892,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 474,
+          "id": 483,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -65507,7 +67028,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 475,
+      "id": 484,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -65545,7 +67066,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 476,
+          "id": 485,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -65677,7 +67198,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 477,
+          "id": 486,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -65826,7 +67347,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 478,
+          "id": 487,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -65988,7 +67509,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 479,
+          "id": 488,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -66135,7 +67656,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 480,
+          "id": 489,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -66267,7 +67788,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 481,
+          "id": 490,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -66407,7 +67928,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 482,
+          "id": 491,
           "interval": null,
           "legend": {
             "show": false
@@ -66512,7 +68033,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 483,
+          "id": 492,
           "interval": null,
           "legend": {
             "show": false
@@ -66617,7 +68138,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 484,
+          "id": 493,
           "interval": null,
           "legend": {
             "show": false
@@ -66714,7 +68235,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 485,
+          "id": 494,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -66854,7 +68375,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 486,
+          "id": 495,
           "interval": null,
           "legend": {
             "show": false
@@ -66959,7 +68480,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 487,
+          "id": 496,
           "interval": null,
           "legend": {
             "show": false
@@ -67064,7 +68585,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 488,
+          "id": 497,
           "interval": null,
           "legend": {
             "show": false
@@ -67161,7 +68682,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 489,
+          "id": 498,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -67293,7 +68814,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 490,
+          "id": 499,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -67425,7 +68946,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 491,
+          "id": 500,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -67565,7 +69086,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 492,
+          "id": 501,
           "interval": null,
           "legend": {
             "show": false
@@ -67662,7 +69183,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 493,
+          "id": 502,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -67798,7 +69319,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 494,
+      "id": 503,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -67836,7 +69357,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 495,
+          "id": 504,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -67968,7 +69489,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 496,
+          "id": 505,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -68117,7 +69638,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 497,
+          "id": 506,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -68249,7 +69770,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 498,
+          "id": 507,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -68389,7 +69910,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 499,
+          "id": 508,
           "interval": null,
           "legend": {
             "show": false
@@ -68494,7 +70015,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 500,
+          "id": 509,
           "interval": null,
           "legend": {
             "show": false
@@ -68591,7 +70112,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 501,
+          "id": 510,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -68746,7 +70267,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 502,
+          "id": 511,
           "interval": null,
           "legend": {
             "show": false
@@ -68851,7 +70372,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 503,
+          "id": 512,
           "interval": null,
           "legend": {
             "show": false
@@ -68956,7 +70477,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 504,
+          "id": 513,
           "interval": null,
           "legend": {
             "show": false
@@ -69053,7 +70574,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 505,
+          "id": 514,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -69223,7 +70744,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 506,
+          "id": 515,
           "interval": null,
           "legend": {
             "show": false
@@ -69320,7 +70841,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 507,
+          "id": 516,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -69520,7 +71041,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 508,
+          "id": 517,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -69720,7 +71241,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 509,
+          "id": 518,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -69852,7 +71373,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 510,
+          "id": 519,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -69984,7 +71505,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 511,
+          "id": 520,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70133,7 +71654,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 512,
+          "id": 521,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70265,7 +71786,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 513,
+          "id": 522,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70397,7 +71918,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 514,
+          "id": 523,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70597,7 +72118,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 515,
+          "id": 524,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70729,7 +72250,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 516,
+          "id": 525,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70869,7 +72390,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 517,
+          "id": 526,
           "interval": null,
           "legend": {
             "show": false
@@ -70974,7 +72495,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 518,
+          "id": 527,
           "interval": null,
           "legend": {
             "show": false
@@ -71079,7 +72600,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 519,
+          "id": 528,
           "interval": null,
           "legend": {
             "show": false
@@ -71184,7 +72705,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 520,
+          "id": 529,
           "interval": null,
           "legend": {
             "show": false
@@ -71289,7 +72810,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 521,
+          "id": 530,
           "interval": null,
           "legend": {
             "show": false
@@ -71394,7 +72915,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 522,
+          "id": 531,
           "interval": null,
           "legend": {
             "show": false
@@ -71499,7 +73020,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 523,
+          "id": 532,
           "interval": null,
           "legend": {
             "show": false
@@ -71596,7 +73117,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 524,
+          "id": 533,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -71743,7 +73264,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 525,
+          "id": 534,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -71875,7 +73396,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 526,
+          "id": 535,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -72007,7 +73528,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 527,
+          "id": 536,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -72154,7 +73675,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 528,
+          "id": 537,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -72290,7 +73811,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 529,
+      "id": 538,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -72341,7 +73862,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 530,
+          "id": 539,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -72437,7 +73958,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 531,
+          "id": 540,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -72512,7 +74033,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 532,
+          "id": 541,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -72587,7 +74108,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 533,
+          "id": 542,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -72662,7 +74183,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 534,
+          "id": 543,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -72737,7 +74258,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 535,
+          "id": 544,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -72812,7 +74333,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 536,
+          "id": 545,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -72887,7 +74408,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 537,
+          "id": 546,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -72965,7 +74486,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 538,
+          "id": 547,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -73114,7 +74635,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 539,
+          "id": 548,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -73246,7 +74767,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 540,
+          "id": 549,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -73378,7 +74899,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 541,
+          "id": 550,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -73510,7 +75031,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 542,
+          "id": 551,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -73642,7 +75163,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 543,
+          "id": 552,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -73789,7 +75310,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 544,
+          "id": 553,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -73921,7 +75442,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 545,
+          "id": 554,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -74053,7 +75574,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 546,
+          "id": 555,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -74219,7 +75740,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 547,
+          "id": 556,
           "interval": null,
           "legend": {
             "show": false
@@ -74324,7 +75845,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 548,
+          "id": 557,
           "interval": null,
           "legend": {
             "show": false
@@ -74429,7 +75950,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 549,
+          "id": 558,
           "interval": null,
           "legend": {
             "show": false
@@ -74534,7 +76055,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 550,
+          "id": 559,
           "interval": null,
           "legend": {
             "show": false
@@ -74639,7 +76160,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 551,
+          "id": 560,
           "interval": null,
           "legend": {
             "show": false
@@ -74744,7 +76265,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 552,
+          "id": 561,
           "interval": null,
           "legend": {
             "show": false
@@ -74849,7 +76370,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 553,
+          "id": 562,
           "interval": null,
           "legend": {
             "show": false
@@ -74954,7 +76475,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 554,
+          "id": 563,
           "interval": null,
           "legend": {
             "show": false
@@ -75051,7 +76572,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 555,
+          "id": 564,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -75183,7 +76704,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 556,
+          "id": 565,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -75315,7 +76836,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 557,
+          "id": 566,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -75447,7 +76968,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 558,
+          "id": 567,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -75579,7 +77100,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 559,
+          "id": 568,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -75711,7 +77232,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 560,
+          "id": 569,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -75843,7 +77364,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 561,
+          "id": 570,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -75975,7 +77496,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 562,
+          "id": 571,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -76115,7 +77636,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 563,
+          "id": 572,
           "interval": null,
           "legend": {
             "show": false
@@ -76220,7 +77741,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 564,
+          "id": 573,
           "interval": null,
           "legend": {
             "show": false
@@ -76317,7 +77838,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 565,
+          "id": 574,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -76449,7 +77970,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 566,
+          "id": 575,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -76581,7 +78102,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 567,
+          "id": 576,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -76713,7 +78234,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 568,
+          "id": 577,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -76845,7 +78366,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 569,
+          "id": 578,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -76977,7 +78498,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 570,
+          "id": 579,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77113,7 +78634,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 571,
+      "id": 580,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -77151,7 +78672,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 572,
+          "id": 581,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77298,7 +78819,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 573,
+          "id": 582,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77430,7 +78951,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 574,
+          "id": 583,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77562,7 +79083,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 575,
+          "id": 584,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77698,7 +79219,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 576,
+      "id": 585,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -77736,7 +79257,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 577,
+          "id": 586,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77868,7 +79389,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 578,
+          "id": 587,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78000,7 +79521,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 579,
+          "id": 588,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78132,7 +79653,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 580,
+          "id": 589,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78264,7 +79785,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 581,
+          "id": 590,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78396,7 +79917,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 582,
+          "id": 591,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78528,7 +80049,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 583,
+          "id": 592,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78664,7 +80185,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 584,
+      "id": 593,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -78702,7 +80223,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 585,
+          "id": 594,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78834,7 +80355,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 586,
+          "id": 595,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78966,7 +80487,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 587,
+          "id": 596,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -79113,7 +80634,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 588,
+          "id": 597,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -79245,7 +80766,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 589,
+          "id": 598,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -79377,7 +80898,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 590,
+          "id": 599,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -79509,7 +81030,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 591,
+          "id": 600,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -79641,7 +81162,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 592,
+          "id": 601,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -79773,7 +81294,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 593,
+          "id": 602,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -79905,7 +81426,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 594,
+          "id": 603,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -80037,7 +81558,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 595,
+          "id": 604,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -80169,7 +81690,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 596,
+          "id": 605,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -80301,7 +81822,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 597,
+          "id": 606,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -80433,7 +81954,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 598,
+          "id": 607,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -80580,7 +82101,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 599,
+          "id": 608,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -80727,7 +82248,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 600,
+          "id": 609,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -80874,7 +82395,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 601,
+          "id": 610,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -81021,7 +82542,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 602,
+          "id": 611,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -81153,7 +82674,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 603,
+          "id": 612,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -81300,7 +82821,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 604,
+          "id": 613,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -81432,7 +82953,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 605,
+          "id": 614,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -81564,7 +83085,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 606,
+          "id": 615,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -81696,7 +83217,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 607,
+          "id": 616,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -81843,7 +83364,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 608,
+          "id": 617,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -81990,7 +83511,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 609,
+          "id": 618,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -82137,7 +83658,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 610,
+          "id": 619,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -82284,7 +83805,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 611,
+          "id": 620,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -82416,7 +83937,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 612,
+          "id": 621,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -82552,7 +84073,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 613,
+      "id": 622,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -82590,7 +84111,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 614,
+          "id": 623,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -82790,7 +84311,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 615,
+          "id": 624,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -82926,7 +84447,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 616,
+      "id": 625,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -82964,7 +84485,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 617,
+          "id": 626,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -83096,7 +84617,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 618,
+          "id": 627,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -83237,7 +84758,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 619,
+          "id": 628,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -83408,7 +84929,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 620,
+          "id": 629,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -83608,7 +85129,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 621,
+          "id": 630,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -83808,7 +85329,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 622,
+          "id": 631,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -84008,7 +85529,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 623,
+          "id": 632,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -84208,7 +85729,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 624,
+          "id": 633,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -84344,7 +85865,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 625,
+      "id": 634,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -84382,7 +85903,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 626,
+          "id": 635,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -84514,7 +86035,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 627,
+          "id": 636,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -84646,7 +86167,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 628,
+          "id": 637,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -84778,7 +86299,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 629,
+          "id": 638,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -84910,7 +86431,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 630,
+          "id": 639,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -85107,7 +86628,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 631,
+          "id": 640,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,

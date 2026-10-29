@@ -202,25 +202,37 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let runtime = ScalableTokioRuntime::new(raw_runtime, TEST_THREAD_COUNT, 2);
+        let (paused_tx, paused_rx) = crate::mpsc::unbounded();
+        let runtime = ScalableTokioRuntime::new_with_before_pause(
+            raw_runtime,
+            TEST_THREAD_COUNT,
+            2,
+            move || paused_tx.send(()).unwrap(),
+        );
         let handle = runtime.handle().unwrap();
+        for _ in 2..TEST_THREAD_COUNT {
+            paused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
 
         fn check_pool_size(handle: &ScalableTokioHandle, pool_size: usize) {
-            // first spawn a simple task to ensure the thread pool can handle tasks.
-            let (tx, rx) = crate::mpsc::bounded(1);
-            handle.spawn(async move {
-                tx.send(()).unwrap();
-            });
-            rx.recv_timeout(Duration::from_millis(500)).unwrap();
-
-            // spawn N-1 blocking tasks to hold all running threads
+            // Wait for every blocking task to occupy a worker before submitting
+            // the probe; Tokio does not guarantee execution in submission order.
+            let (started_tx, started_rx) = crate::mpsc::bounded(pool_size);
+            let (finished_tx, finished_rx) = crate::mpsc::bounded(pool_size);
             let mut senders = vec![];
             for _i in 0..pool_size {
                 let (tx, rx) = crate::mpsc::bounded(1);
+                let started_tx = started_tx.clone();
+                let finished_tx = finished_tx.clone();
                 handle.spawn(async move {
-                    rx.recv().unwrap();
+                    started_tx.send(()).unwrap();
+                    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    finished_tx.send(()).unwrap();
                 });
                 senders.push(tx);
+            }
+            for _ in 0..pool_size {
+                started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             }
 
             // spawn another task, it should be block due to no available running threads.
@@ -228,22 +240,32 @@ mod tests {
             handle.spawn(async move {
                 tx.send(()).unwrap();
             });
-            rx.recv_timeout(Duration::from_millis(500)).unwrap_err();
+            assert_eq!(
+                rx.recv_timeout(Duration::from_millis(500)),
+                Err(crossbeam::channel::RecvTimeoutError::Timeout)
+            );
             // release a blocking tasks.
             senders[0].send(()).unwrap();
             // the test task should execute now.
-            rx.recv_timeout(Duration::from_millis(500)).unwrap();
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
             // clean up.
             for i in 1..pool_size {
                 senders[i].send(()).unwrap();
+            }
+            for _ in 0..pool_size {
+                finished_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             }
         }
 
         check_pool_size(&handle, 2);
 
         for size in [4, 1, 2, 3, 4, 2, 1] {
+            let previous_size = handle.get_pool_size();
             handle.scale_pool_size(size);
+            for _ in size..previous_size {
+                paused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
             check_pool_size(&handle, size);
         }
     }

@@ -107,7 +107,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
         let mut new_locked_keys = Vec::with_capacity(total_keys);
         let mut shared_lock_lifecycle = false;
 
-        for item in self.items.into_iter() {
+        for (index, item) in self.items.into_iter().enumerate() {
             let ResumedPessimisticLockItem {
                 key,
                 should_not_exist,
@@ -190,6 +190,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                     ));
                 }
             };
+            super::check_command_batch_reschedule(index + 1).await;
         }
 
         let mut new_acquired_locks = vec![];

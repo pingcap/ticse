@@ -1030,6 +1030,8 @@ impl TikvServer {
                     flow_reporter_for_scheduler,
                     self.pd_client.feature_gate().clone(),
                     "sched-yatp-pool",
+                    self.config.storage.scheduler_keyspace_fairness,
+                    self.config.storage.scheduler_enable_yatp_keyspace_metrics,
                 )
             };
             tikv::storage::txn::SchedulerPool::Separated(pool)
