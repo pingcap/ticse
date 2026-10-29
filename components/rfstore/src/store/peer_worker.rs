@@ -2440,19 +2440,32 @@ mod tests {
                 Some(&token),
                 std::slice::from_ref(&ready),
                 &[],
+                &[],
                 &[]
             ),
             Ok(true)
         );
         assert_eq!(
-            validate_prepaid_owner_batch(&batch, None, &[], &[], &[]),
+            validate_prepaid_owner_batch(&batch, None, &[], &[], &[], &[]),
             Err("Store drain marker is missing its task token")
+        );
+        assert_eq!(
+            validate_prepaid_owner_batch(
+                &batch,
+                Some(&token),
+                std::slice::from_ref(&ready),
+                &[],
+                &[(1, 2)],
+                &[],
+            ),
+            Err("Store drain write must have an isolated IO task")
         );
         assert_eq!(
             validate_prepaid_owner_batch(
                 &WriteBatch::new(),
                 Some(&token),
                 std::slice::from_ref(&ready),
+                &[],
                 &[],
                 &[]
             ),
@@ -2465,6 +2478,7 @@ mod tests {
                 Some(&token),
                 std::slice::from_ref(&ready),
                 &[],
+                &[],
                 &[]
             ),
             Err("Store drain write contains unrelated peer state")
@@ -2476,6 +2490,7 @@ mod tests {
                 &batch,
                 Some(&token),
                 std::slice::from_ref(&ready),
+                &[],
                 &[],
                 &[]
             ),
