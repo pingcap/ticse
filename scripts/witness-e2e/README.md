@@ -1,9 +1,10 @@
 # Isolated witness tests on ksyun-benchbot
 
-This directory contains the deployment and experiment draft for the LogOnly
-witness feature. Push this code to its draft PR before building images,
-allocating a testbed, or running any validation. No execution result is claimed
-by adding these scripts.
+This directory contains the deployment and experiment harness for the LogOnly
+witness feature. Push code to its draft PR before building images, allocating a
+testbed, or running validation. The 2026-10-29 prototype results are summarized
+in [the heterogeneous measurement plan](HETEROGENEOUS_PLAN.md); they predate the
+latest admission fixes and are not final acceptance evidence.
 
 The bounded profile requests 24.5 application CPUs, leaving approximately 0.5 CPU
 for test-infra helpers. RMS creates one TidbMonitor per TidbCluster even when

@@ -1,6 +1,47 @@
 # 异构密度、低密故障与成本对照计划
 
-状态：计划与离线 harness，尚无远端测量结果。优先 2:2:1 对 2:2:2；资源许可后再做 3:3:1 对 3:3:3。所有结果、实际 SKU、价格及容量限额均待实测，不能以请求值填充。
+状态：harness 已完成一轮 2:2:1 对 2:2:2 的远端原型实测，但该样本使用的
+TiKV source 早于最新 admission 修复，且没有形成通过/失败密度 bracket，不能作为
+最终验收。优先用最终镜像重跑 2:2:1 对 2:2:2；资源许可后再做 3:3:1 对
+3:3:3。实际 SKU、价格及容量限额仍不能以请求值填充。
+
+## 2026-10-29 原型样本（非最终验收）
+
+已在 `ksyun-benchbot` 顺序执行并释放 `witness-20261029-paired-2f1w-a`
+（execution 8214297）与 `witness-20261029-paired-3f-b`（execution 8250122）。
+两臂冻结相同 TiKV source `baa9a36b9c45597daa06e4d22ec5472fb69ddbd2`、
+PD source `9640b12b2680b1d95ba721b2ebade5822a217763`、数据 checksum、
+1151 个总 Region，以及 360 秒、并发 4、50% 写的闭环负载。
+
+| 指标 | 2:2:1 | 2:2:2 | 2:2:1 相对变化 |
+| --- | ---: | ---: | ---: |
+| 吞吐（ops/s） | 1443.09 | 1445.13 | -0.14% |
+| 读 P99 上界（µs） | 4482.92 | 4806.30 | -6.73% |
+| 写 P99 上界（µs） | 10868.34 | 11086.79 | -1.97% |
+| TiKV 总平均 CPU（core） | 1.232 | 1.180 | +4.43% |
+| TiKV sampled peak RSS 合计 | 3.68GB | 4.42GB | -16.86% |
+| 实际 Pod CPU request | 25 | 29 | -13.79% |
+| 实际 Pod memory request | 96.09GB | 113.27GB | -15.17% |
+| fast-disk 单位 | 5 | 6 | -16.67% |
+| data PVC request | 85GiB | 120GiB | -29.17% |
+| Raft PVC request | 40GiB | 30GiB | +33.33% |
+
+单个 W Store 承载 1151 个 W peer，是每组 Full Store 平均 575.5 peer 的 2 倍；
+其平均 CPU 为 0.248 core，sampled peak RSS 为 729.8MB。这个结果证明了
+`2:2:1` 的单 W 高密放置和 5GiB W data PVC request 能在原型集群运行，但不能
+证明 5GiB 是强制磁盘限额或生产容量下界。Full peer 分布仍明显不均衡（各组
+min 0/45、max 1151/1106），所以这轮也不是“每个 Full 接近上限”的均衡容量测量。
+
+严格密度校准结果为 `no-passing-stage`：1151-peer 配对样本在 Full leader 上记录
+23 次 W pressure write rejection，另一个 254-peer 样本记录 33 次。拒绝次数随
+密度不单调，根因是直接使用 raft-rs 会周期清零的 `recent_active`，并非已证明的
+W 容量上限；当前分支已用真实 Full Append/Heartbeat response lease 修复，并在
+Log Store 启用了共享物理 IO admission。因此必须用最终新镜像重新校准，旧样本
+不能填写 `K`，也不能据此进入低密 N−1 故障验收。
+
+节点发现显示两臂所有 TiKV 都落在同一类 72-core、约 404GB RAM 的宿主机，W
+没有更小物理 SKU，故物理异构结论仍为 `not-demonstrated`。没有带来源证明的
+价格输入，货币成本保持 `unmeasured`；上表只能作为请求量和运行时资源差额。
 
 ## 公平拓扑
 
@@ -49,10 +90,14 @@ PVC/PV/StorageClass 和 data/Raft 不同 device；任一字段被静默丢弃都
 
 下面是当前 renderer 的开发对照请求，不是测得的硬件容量、IOPS 或报价：
 
-| 角色 | CPU | RAM | 独立 main data PVC | 独立 Raft PVC | IOPS/底层 SKU |
+| 角色 | 当前 fallback CPU | 当前 fallback RAM | 独立 main data PVC | 独立 Raft PVC | IOPS/底层 SKU |
 | --- | --- | --- | --- | --- | --- |
-| 每 Full | 1 core | 4GiB | 20GiB，fast-disks | 5GiB，local-path | 待 PV/设备/账单证明 |
-| 单 W | 500m | 2GiB | **5GiB，local-path，仍必须挂载** | **20GiB，fast-disks** | 独立选型；不能假定随 data 盘缩小 |
+| 每 Full | 4 core | 16GiB | 20GiB，fast-disks | 5GiB，local-path | 待 PV/设备/账单证明 |
+| 单 W | 4 core | 16GiB | **5GiB，local-path，仍必须挂载** | **20GiB，fast-disks** | 独立选型；不能假定随 data 盘缩小 |
+
+目标异构规格仍是 Full `8C/32GiB`、W `4C/16GiB`；当前资源池无法稳定满足该
+请求时，两者统一回退到 `4C/16GiB`，W 绝不能大于 Full。该 fallback 可验证功能、
+peer 密度和运行时开销，但不能证明计算规格降本。
 
 W Raft 请求先大于 Full，是为了预留集中 peer 的日志空间；20GiB 仍只是候选值。最终应按保留日志峰值、raw WAL/async backlog、metadata image、compaction 临时文件、unlink/dirsync 延迟和物理 owner reserve 重新定容量及 IOPS。独立 PVC 不自动证明独立物理设备，必须核对 mount device ID/FSID；相同设备的费用与物理压力不能重复计算。 Full/W 两臂都要求 data/Raft 的 mounted device ID 可读、非 overlay 且不同；同设备记 `separation_verified=false`，缺字段或 overlay 记 unknown。新形状在 discovery/首次观测即 gate，证据不完整不能继续独立盘成本结论。即使 device ID 不同，底层磁盘层级/物理 SKU 仍需 PV 与设备证据。
 
@@ -62,30 +107,31 @@ W Raft 请求先大于 Full，是为了预留集中 peer 的日志空间；20GiB
 
 | shape | 实际 Pod CPU 上界含 SDK | TCMS CPU 估计 | TCMS RAM 估计 | fast-disk 单位 |
 | --- | --- | --- | --- | --- |
-| 2:2:1 | 7.5 | 12 | 28148MiB | 5 |
-| 2:2:2 | 9 | 13 | 34292MiB | 6 |
-| 3:3:1 | 9.5 | 14 | 36340MiB | 7 |
-| 3:3:3 | 12 | 16 | 46580MiB | 9 |
+| 2:2:1 | 25 | 29.5 | 95732MiB | 5 |
+| 2:2:2 | 29 | 33.5 | 112116MiB | 6 |
+| 3:3:1 | 33 | 37.5 | 128500MiB | 7 |
+| 3:3:3 | 41 | 45.5 | 161268MiB | 9 |
 
 按当前冻结 manifest，2:2:1 相对 2:2:2 的静态请求差额为：实际 Pod CPU
-`7.5 vs 9`（-16.7%），TCMS 调度 CPU `12 vs 13`（-7.7%），TCMS RAM
-`28148MiB vs 34292MiB`（-6144MiB，-17.9%），fast-disk 单位 `5 vs 6`
+`25 vs 29`（-13.8%），TCMS 调度 CPU `29.5 vs 33.5`（-11.9%），TCMS RAM
+`95732MiB vs 112116MiB`（-16384MiB，-14.6%），fast-disk 单位 `5 vs 6`
 （-16.7%）。TiKV main data PVC 合计 `85GiB vs 120GiB`（-35GiB，-29.2%），
 独立 Raft PVC 合计 `40GiB vs 30GiB`（+10GiB，+33.3%），两类 PVC 合计
 `125GiB vs 150GiB`（-25GiB，-16.7%）。这些只是调度/容量请求差额；没有
 运行时使用量、底层 SKU、独占关系和账单证据时，不能换算成已实现的货币节省。
 
-以 manifest 重新计算 preflight，不能沿用 legacy 的 7 CPU / 11.5 CPU 常量，也不能通过降低 fractional CPU requests 绕过 TCMS 向上取整。公平对照顺序运行并彻底清理，不能同时占用两组资源。真正提交前还须 TCMS dryrun 与 fresh RMS/TPS/priority 预检；这些新形状目前未获执行。
+以 manifest 重新计算 preflight，不能沿用旧的低规格资源常量，也不能通过降低
+fractional CPU requests 绕过 TCMS 向上取整。公平对照顺序运行并彻底清理，不能
+同时占用两组资源。最终镜像重跑前仍须 TCMS dryrun 与 fresh RMS/TPS/priority
+预检；本节开头的原型 execution 不能替代这次预检。
 
-2026-10-27 12:59 UTC 使用最新 harness/policy SHA 重新生成了独立的 2:2:1 与
-2:2:2 高密私有目录，均未带 node selector。只读 preflight 按 RMS total 减
-non-testbed 和全部 testbed occupation 后，free CPU **63.979**、
-memory1678583095552B、fastDisk10；2:2:1 需要 CPU12、memory29515317248B、
-fastDisk5，2:2:2 需要 CPU13、memory35957768192B、fastDisk6，容量项均满足。
-相同资源池仍有 priority100 的 execution8189855 PENDING，而两个 run 均为
-priority50；preflight 因此拒绝提交。两目录都没有 allocation journal、kubeconfig
-或 namespace。TCMS pool metadata 不持久化 fastDisk，不能把其零字段当 RMS 的
-实际零盘；vcore 汇总也不能替代 occupation 扣减。
+2026-10-29 两个已执行原型 run 的 fresh preflight 都按 RMS total 减
+non-testbed 和全部 testbed occupation，并确认没有更高优先级 pending execution。
+2:2:1 提交前 free CPU 34.379、memory 1633313972480B、fastDisk7，请求
+29.5/100382277632B/5；2:2:2 提交前 free CPU 89.679、memory
+1840126714112B、fastDisk11，请求 33.5/117562146816B/6。TCMS pool metadata
+不持久化 fastDisk，不能把其零字段当 RMS 的实际零盘；vcore 汇总也不能替代
+occupation 扣减。最终镜像重跑仍需重新采样，不能沿用这些历史可用量。
 
 现有 RMS 聚合接口及 TCMS pool metadata 未提供可核实的 KEC 小实例 SKU、真实地域/账单、StorageClass IOPS 或卷强制配额。没有借用别的 namespace/kubeconfig/credentials 查询。不得把 `local-path` 的 5GiB request、PVC status.capacity 或较小 Pod request 当成实际 5GiB 限额、独立 EBS SKU 或降本证据。
 
