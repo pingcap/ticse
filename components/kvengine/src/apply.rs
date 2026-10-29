@@ -666,10 +666,10 @@ impl EngineCore {
             }
         }
         if let Some(snap_version) = removed_snap_version {
-            self.normal_flush_obligations.complete_applied(
+            self.flush_obligations.complete_applied(
                 shard.id,
                 shard.ver,
-                shard.normal_flush_incarnation(),
+                shard.flush_incarnation(),
                 snap_version,
             );
         }
@@ -728,10 +728,10 @@ impl EngineCore {
         let new_data = builder.build();
         info!("{} apply_initial_flush", shard.tag(); "seq" => cs.sequence);
         shard.set_data(new_data);
-        self.normal_flush_obligations.complete_applied_generations(
+        self.flush_obligations.complete_applied_generations(
             shard.id,
             shard.ver,
-            shard.normal_flush_incarnation(),
+            shard.flush_incarnation(),
             flushed_mem_tbl_versions,
         );
         shard.clear_finished_txn_file_refs(max_flushed_mem_tbl_version);

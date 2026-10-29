@@ -448,11 +448,12 @@ Legacy encryption mode is established before any such preparation. Quote or
 rebuild failure is represented as Unknown and never fails ordinary KV apply.
 Triggering a flush only claims an existing sealed/recovered generation; it must
 not recreate ledger state from a potentially stale `ShardData` snapshot.
-The production per-shard ledger evidence is revisioned and covers only
-registered immutable generations. Initial flush, an unfinished seal transition,
-unquoted generations, and claimed flushes with pending results report Unknown.
-The writable generation and future switches still need separate bounds before
-this evidence can participate in a Witness owner IO plan.
+Normal-flush evidence covers only registered immutable generations. Initial
+flush, unfinished seal transitions, unquoted generations, and claimed normal
+flushes with pending results report Unknown. Initial-flush evidence separately
+identifies one captured task, its worker/proposal phase, and its ChangeSet bound.
+Both share a revision; neither bounds writable generations, future switches,
+or complete Witness owner IO.
 
 ### 7.3 Flush Scheduling
 
@@ -961,8 +962,13 @@ Property handling during flush:
   and adds normal-flush debt for each selected immutable memtable, including
   the extra unconverted-L0 IDs when columnar tracking is active. Unloaded
   tables, missing txn-file summaries, invalid properties, and arithmetic
-  overflow leave the quote Unknown. This ChangeSet bound alone does not cover
-  worker queues or a complete owner IO reservation.
+  overflow leave the quote Unknown. The trigger claims one immutable input
+  snapshot; its typed obligation follows worker retries, result routing, and
+  Raft proposal through apply. A conflicting quote or oversized result stays
+  Unknown. Queue clearing rearms only task-owned claims; accepted proposals
+  remain charged until apply. Startup reconstructs incomplete initial flush
+  as Unknown until a new worker quotes it, and incarnation/claim IDs fence
+  delayed callbacks. Known covers only that captured initial ChangeSet.
 
 ### 14.3 Apply Flush Consistency Checks
 

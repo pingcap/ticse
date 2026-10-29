@@ -24,6 +24,8 @@ use tikv_util::{
 use tokio::sync::mpsc::{UnboundedSender as Sender, unbounded_channel};
 
 use crate::{
+    flush_debt::InitialFlushDebt,
+    flush_obligation::InitialFlushObligation,
     table::{
         BoundedDataSet, InnerKey, NO_COMPRESSION, SnapVersion, memtable, memtable::CfTable,
         sstable, sstable::Builder,
@@ -48,7 +50,7 @@ pub(crate) struct FlushTask {
     pub(crate) normal: Option<memtable::CfTable>,
     pub(crate) initial: Option<InitialFlush>,
     pub(crate) encryption_state: EncryptionState,
-    pub(crate) normal_flush_obligation: Option<Arc<Mutex<Option<NormalFlushObligation>>>>,
+    pub(crate) flush_obligation: Option<Arc<Mutex<Option<FlushObligation>>>>,
 }
 
 impl FlushTask {
@@ -57,16 +59,16 @@ impl FlushTask {
         normal: Option<memtable::CfTable>,
         initial: Option<InitialFlush>,
         encryption_state: EncryptionState,
-        normal_flush_obligation: Option<NormalFlushObligation>,
+        flush_obligation: Option<FlushObligation>,
     ) -> Self {
         Self {
             id_ver: IdVer::new(shard.id, shard.ver),
-            shard_incarnation: shard.normal_flush_incarnation(),
+            shard_incarnation: shard.flush_incarnation(),
             range: shard.range.clone(),
             normal,
             initial,
             encryption_state,
-            normal_flush_obligation: normal_flush_obligation
+            flush_obligation: flush_obligation
                 .map(|obligation| Arc::new(Mutex::new(Some(obligation)))),
         }
     }
@@ -89,29 +91,53 @@ impl FlushTask {
             Some(mem_tbl),
             None,
             shard.get_encryption_state(),
-            Some(obligation),
+            Some(FlushObligation::normal(obligation)),
         )
     }
 
-    pub(crate) fn new_initial(shard: &Shard, initial: InitialFlush) -> Self {
+    pub(crate) fn new_initial(
+        shard: &Shard,
+        initial: InitialFlush,
+        obligation: InitialFlushObligation,
+    ) -> Self {
         Self::new(
             shard,
             None,
             Some(initial),
             shard.get_encryption_state(),
-            None,
+            Some(FlushObligation::initial(obligation)),
         )
     }
 
-    fn take_normal_flush_obligation(&self) -> Option<NormalFlushObligation> {
-        self.normal_flush_obligation
+    fn take_flush_obligation(&self) -> Option<FlushObligation> {
+        self.flush_obligation
             .as_ref()
             .and_then(|obligation| obligation.lock().unwrap().take())
     }
 
-    fn rearm_normal_flush_obligation(&self) {
-        if let Some(obligation) = self.take_normal_flush_obligation() {
+    fn rearm_flush_obligation(&self) {
+        if let Some(obligation) = self.take_flush_obligation() {
             obligation.retry();
+        }
+    }
+
+    fn quote_initial_obligation(&self, ignore_columnar_table_load: bool) {
+        if self.initial.is_none() {
+            return;
+        }
+        let debt = InitialFlushDebt::capture(self, ignore_columnar_table_load).ok();
+        if let Some(obligation) = self.flush_obligation.as_ref() {
+            if let Some(obligation) = obligation.lock().unwrap().as_ref() {
+                obligation.quote_initial(debt);
+            }
+        }
+    }
+
+    fn record_flush_result(&self, change: &pb::ChangeSet) {
+        if let Some(obligation) = self.flush_obligation.as_ref() {
+            if let Some(obligation) = obligation.lock().unwrap().as_ref() {
+                obligation.result_ready(change);
+            }
         }
     }
 
@@ -728,9 +754,7 @@ pub(crate) struct FlushWorker {
 }
 
 fn is_current_flush_work(shard: &Shard, id_ver: IdVer, shard_incarnation: u64) -> bool {
-    shard.is_active()
-        && shard.id_ver() == id_ver
-        && shard.normal_flush_incarnation() == shard_incarnation
+    shard.is_active() && shard.id_ver() == id_ver && shard.flush_incarnation() == shard_incarnation
 }
 
 impl FlushWorker {
@@ -744,7 +768,7 @@ impl FlushWorker {
                                 is_current_flush_work(&shard, task.id_ver, task.shard_incarnation)
                             });
                         if !task_is_current {
-                            task.rearm_normal_flush_obligation();
+                            task.rearm_flush_obligation();
                             continue;
                         }
                         let task_manager = self.get_shard_task_manager(task.id_ver.id);
@@ -833,6 +857,7 @@ impl FlushWorker {
             let id_ver = task.id_ver;
             let shard_incarnation = task.shard_incarnation;
             tikv_util::set_current_region(id_ver.id);
+            task.quote_initial_obligation(engine.opts.ignore_columnar_table_load);
             let res = match task.resolve_encryption_key() {
                 Ok(()) if task.normal.is_some() => engine.flush_normal(task).await,
                 Ok(()) => engine.flush_initial(task).await,
@@ -917,7 +942,7 @@ impl ShardTaskManager {
     /// in-flight DFS task whose obsolete result may arrive later.
     fn rearm_pending_obligations(&self) {
         for task in &self.task_queue {
-            task.rearm_normal_flush_obligation();
+            task.rearm_flush_obligation();
         }
     }
 
@@ -934,6 +959,13 @@ impl ShardTaskManager {
         let snap_version = res.snap_version;
         match res.res {
             Ok(cs) => {
+                if let Some(task) = self
+                    .task_queue
+                    .iter()
+                    .find(|task| task.snap_version() == snap_version)
+                {
+                    task.record_flush_result(&cs);
+                }
                 self.finished.insert(snap_version, cs);
                 Either::Left(
                     self.notified
@@ -975,12 +1007,12 @@ impl ShardTaskManager {
     fn take_finished_task_for_notify(&mut self) -> Option<EngineMetaChange> {
         if let Some(task) = self.task_queue.front() {
             if let Some(cs) = self.finished.remove(&task.snap_version()) {
-                let obligation = task.take_normal_flush_obligation();
+                let obligation = task.take_flush_obligation();
                 self.task_queue.pop_front();
                 self.release_idle_buffers();
                 self.notified = Some(Box::new(cs.clone()));
                 return Some(match obligation {
-                    Some(obligation) => EngineMetaChange::normal_flush(cs, obligation),
+                    Some(obligation) => EngineMetaChange::flush(cs, obligation),
                     None => EngineMetaChange::new(cs),
                 });
             }
@@ -1026,7 +1058,7 @@ mod tests {
     use cloud_encryption::EncryptionKeyManager;
 
     use super::*;
-    use crate::{flush_debt::NormalFlushDebt, flush_obligation::NormalFlushObligationLedger};
+    use crate::{flush_debt::NormalFlushDebt, flush_obligation::FlushObligationLedger};
 
     fn pending_encryption_state() -> EncryptionState {
         EncryptionState::Pending {
@@ -1048,7 +1080,7 @@ mod tests {
             normal: Some(mem_table),
             initial: None,
             encryption_state: pending_encryption_state(),
-            normal_flush_obligation: None,
+            flush_obligation: None,
         };
 
         let mut task_manager = ShardTaskManager::new();
@@ -1071,7 +1103,7 @@ mod tests {
             normal: Some(mem_table),
             initial: None,
             encryption_state: pending_encryption_state(),
-            normal_flush_obligation: None,
+            flush_obligation: None,
         };
         let mut task_manager = ShardTaskManager::new();
         assert!(task_manager.enqueue_task(&task));
@@ -1092,7 +1124,7 @@ mod tests {
 
     #[test]
     fn test_flush_retry_clones_share_one_obligation() {
-        let ledger = NormalFlushObligationLedger::new();
+        let ledger = FlushObligationLedger::new();
         let snap_version = SnapVersion::from(1);
         ledger.replace_shard(
             10,
@@ -1109,7 +1141,7 @@ mod tests {
             )],
         );
         let obligation = ledger.claim(10, 1, 77, snap_version).unwrap();
-        let shared_obligation = Arc::new(Mutex::new(Some(obligation)));
+        let shared_obligation = Arc::new(Mutex::new(Some(FlushObligation::normal(obligation))));
         let mem_table = CfTable::new();
         mem_table.set_snap_version(snap_version);
         let task = FlushTask {
@@ -1119,7 +1151,7 @@ mod tests {
             normal: Some(mem_table),
             initial: None,
             encryption_state: EncryptionState::Disabled,
-            normal_flush_obligation: Some(shared_obligation.clone()),
+            flush_obligation: Some(shared_obligation.clone()),
         };
         let mut task_manager = ShardTaskManager::new();
         assert!(task_manager.enqueue_task(&task));
@@ -1136,24 +1168,20 @@ mod tests {
             Either::Left(_) => panic!("failed flush should return a retry task"),
         };
         assert!(Arc::ptr_eq(
-            retry.normal_flush_obligation.as_ref().unwrap(),
+            retry.flush_obligation.as_ref().unwrap(),
             &shared_obligation,
         ));
 
-        let obligation = retry.take_normal_flush_obligation().unwrap();
-        assert!(task.take_normal_flush_obligation().is_none());
-        assert!(
-            task_manager.task_queue[0]
-                .take_normal_flush_obligation()
-                .is_none()
-        );
+        let obligation = retry.take_flush_obligation().unwrap();
+        assert!(task.take_flush_obligation().is_none());
+        assert!(task_manager.task_queue[0].take_flush_obligation().is_none());
         obligation.retry();
         assert!(ledger.claim(10, 1, 77, snap_version).is_some());
     }
 
     #[test]
     fn test_clear_rearms_task_owned_obligation() {
-        let ledger = NormalFlushObligationLedger::new();
+        let ledger = FlushObligationLedger::new();
         let snap_version = SnapVersion::from(2);
         ledger.replace_shard(
             10,
@@ -1170,7 +1198,7 @@ mod tests {
             )],
         );
         let obligation = ledger.claim(10, 1, 77, snap_version).unwrap();
-        let shared_obligation = Arc::new(Mutex::new(Some(obligation)));
+        let shared_obligation = Arc::new(Mutex::new(Some(FlushObligation::normal(obligation))));
         let mem_table = CfTable::new();
         mem_table.set_snap_version(snap_version);
         let task = FlushTask {
@@ -1180,19 +1208,98 @@ mod tests {
             normal: Some(mem_table),
             initial: None,
             encryption_state: EncryptionState::Disabled,
-            normal_flush_obligation: Some(shared_obligation),
+            flush_obligation: Some(shared_obligation),
         };
         let mut task_manager = ShardTaskManager::new();
         assert!(task_manager.enqueue_task(&task));
 
         task_manager.rearm_pending_obligations();
 
-        assert!(task.take_normal_flush_obligation().is_none());
-        assert!(
-            task_manager.task_queue[0]
-                .take_normal_flush_obligation()
-                .is_none()
-        );
+        assert!(task.take_flush_obligation().is_none());
+        assert!(task_manager.task_queue[0].take_flush_obligation().is_none());
         assert!(ledger.claim(10, 1, 77, snap_version).is_some());
+    }
+
+    #[test]
+    fn test_initial_flush_clear_fences_lost_worker_result() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        let shard = engine.get_shard(1).unwrap();
+        let ledger = FlushObligationLedger::new();
+        ledger.replace_shard(shard.id, shard.ver, shard.flush_incarnation(), true, []);
+        let initial = InitialFlush {
+            mem_tbls: vec![],
+            base_version: shard.get_base_version(),
+            data_sequence: shard.get_meta_sequence(),
+            shard_data: shard.get_data(),
+            columnar_table_ids: vec![],
+            max_ts: 0,
+            properties: None,
+        };
+        let claim = || {
+            ledger
+                .claim_initial(
+                    shard.id,
+                    shard.ver,
+                    shard.flush_incarnation(),
+                    initial.base_version,
+                    initial.data_sequence,
+                    vec![],
+                )
+                .unwrap()
+        };
+        let task = FlushTask::new_initial(&shard, initial.clone(), claim());
+        task.quote_initial_obligation(false);
+        let mut old_manager = ShardTaskManager::new();
+        assert!(old_manager.enqueue_task(&task));
+        let old_term = old_manager.term;
+        let delayed_worker = task.clone();
+        old_manager.rearm_pending_obligations();
+        assert!(delayed_worker.take_flush_obligation().is_none());
+
+        let current = FlushTask::new_initial(&shard, initial.clone(), claim());
+        current.quote_initial_obligation(false);
+        let mut manager = ShardTaskManager::new();
+        manager.term = old_term + 1;
+        assert!(manager.enqueue_task(&current));
+        let expected = ledger.initial_evidence(shard.id, shard.ver, shard.flush_incarnation());
+        let result =
+            build_initial_flush_metadata(&task, &initial, &HashSet::new(), &HashSet::new(), false)
+                .unwrap();
+        let delayed = FlushResult {
+            id_ver: task.id_ver,
+            shard_incarnation: task.shard_incarnation,
+            snap_version: task.snap_version(),
+            term: old_term,
+            res: Ok(result.clone()),
+        };
+        assert!(matches!(
+            manager.handle_flush_result(shard.tag(), delayed),
+            Either::Left(None)
+        ));
+        assert_eq!(
+            ledger.initial_evidence(shard.id, shard.ver, shard.flush_incarnation()),
+            expected
+        );
+
+        let completed = FlushResult {
+            id_ver: current.id_ver,
+            shard_incarnation: current.shard_incarnation,
+            snap_version: current.snap_version(),
+            term: manager.term,
+            res: Ok(result),
+        };
+        let Either::Left(Some(envelope)) = manager.handle_flush_result(shard.tag(), completed)
+        else {
+            panic!("the current initial result must be routed");
+        };
+        manager.rearm_pending_obligations();
+        assert!(envelope.flush_is_live());
+        // Dropping a pre-proposal envelope rearms only its
+        // own claim; clearing the drained worker queue did not take it.
+        drop(envelope);
+        assert_eq!(
+            ledger.initial_evidence(shard.id, shard.ver, shard.flush_incarnation()),
+            InitialFlushObligationEvidence::Unknown(InitialFlushUnknownReason::TaskNotCaptured)
+        );
     }
 }

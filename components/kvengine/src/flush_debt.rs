@@ -1,9 +1,8 @@
 // Copyright 2026 PingCAP, Inc.
 
-//! Conservative metadata debt for one normal flush. This does not describe
-//! initial-flush inventories, pending task queues, or a complete checkpoint.
-//! Full witness admission must account for those separately before accepting
-//! IO.
+//! Conservative metadata debt for one normal or captured initial flush.
+//! Complete pending work, writable generations and checkpoint IO require
+//! separate accounting before Full witness admission can accept owner IO.
 
 use std::collections::HashSet;
 
@@ -43,14 +42,23 @@ const INITIAL_FLUSH_SCALAR_ALLOWANCE_BYTES: u64 = 256;
 /// Conservative metadata size for one captured initial-flush task. This only
 /// quotes its own ChangeSet; it does not include worker queues or owner IO.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // The worker-state snapshot will consume this in a later step.
-pub(crate) struct InitialFlushDebt {
-    pub(crate) change_set_bytes: u64,
-    pub(crate) l0_files: u64,
+pub struct InitialFlushDebt {
+    /// Maximum ChangeSet bytes, including later Raft and recovery-size
+    /// metadata.
+    pub change_set_bytes: u64,
+    /// Maximum inherited and newly created L0 descriptors.
+    pub l0_files: u64,
 }
 
-#[allow(dead_code)] // Keep initial flush Unknown until the worker-state contract exists.
 impl InitialFlushDebt {
+    /// Check a built result while retaining the proven maximum 128-byte late
+    /// metadata expansion inside the more conservative 256-byte allowance.
+    pub(crate) fn covers_result(&self, encoded_bytes: u64) -> bool {
+        encoded_bytes
+            .checked_add(128)
+            .is_some_and(|bytes| bytes <= self.change_set_bytes)
+    }
+
     /// Include every inherited file, then bound each selected immutable
     /// memtable independently. Missing data or summary evidence is an error.
     pub(crate) fn capture(task: &FlushTask, ignore_columnar_table_load: bool) -> Result<Self> {

@@ -85,7 +85,7 @@ fn test_normal_flush_debt_covers_real_split_outputs_for_both_memtable_backends()
                 normal: Some(memtable),
                 initial: None,
                 encryption_state: EncryptionState::Disabled,
-                normal_flush_obligation: None,
+                flush_obligation: None,
             };
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

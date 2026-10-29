@@ -61,7 +61,7 @@ fn initial_task(
             properties,
         }),
         encryption_state: EncryptionState::Disabled,
-        normal_flush_obligation: None,
+        flush_obligation: None,
     }
 }
 

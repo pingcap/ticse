@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc.
 
-//! Store-wide semantic ownership for normal-flush work. The ledger is rebuilt
+//! Store-wide semantic ownership for flush work. The ledger is rebuilt
 //! from recovered shards before background flush starts; RFengine physical IO
 //! reservations are a separate layer and are deliberately not activated here.
 
@@ -15,8 +15,12 @@ use std::{
 };
 
 use kvenginepb::ChangeSet;
+use protobuf::Message;
 
-use crate::{flush_debt::NormalFlushDebt, table::SnapVersion};
+use crate::{
+    flush_debt::{InitialFlushDebt, NormalFlushDebt},
+    table::SnapVersion,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ObligationPhase {
@@ -40,7 +44,27 @@ struct ShardObligations {
     shard_ver: u64,
     incarnation: u64,
     initial_flush_incomplete: bool,
+    initial_task: Option<InitialTaskObligation>,
     generations: HashMap<SnapVersion, GenerationObligation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InitialFlushKey {
+    shard_id: u64,
+    shard_ver: u64,
+    incarnation: u64,
+    base_version: u64,
+    data_sequence: u64,
+}
+
+#[derive(Debug)]
+struct InitialTaskObligation {
+    key: InitialFlushKey,
+    claim_id: u64,
+    memtable_versions: Vec<u64>,
+    debt: Option<InitialFlushDebt>,
+    terminal_unknown: bool,
+    phase: InitialFlushPhase,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -51,19 +75,19 @@ struct ObligationKey {
     snap_version: SnapVersion,
 }
 
-/// Store-wide normal-flush obligations owned by one KVEngine instance.
+/// Store-wide flush obligations owned by one KVEngine instance.
 ///
 /// The ledger itself is intentionally memory-only. Startup reconstructs it
 /// from ShardMeta plus replayed immutable memtables before the flush worker is
 /// published. Runtime incarnation IDs fence callbacks from replaced shards.
-pub(crate) struct NormalFlushObligationLedger {
+pub(crate) struct FlushObligationLedger {
     shards: Mutex<HashMap<u64, ShardObligations>>,
     revision: AtomicU64,
     next_transition_id: AtomicU64,
     next_claim_id: AtomicU64,
 }
 
-impl NormalFlushObligationLedger {
+impl FlushObligationLedger {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             shards: Mutex::new(HashMap::new()),
@@ -187,6 +211,9 @@ impl NormalFlushObligationLedger {
                     }
                 }
                 shard.initial_flush_incomplete = initial_flush_incomplete;
+                if !initial_flush_incomplete {
+                    shard.initial_task = None;
+                }
                 self.advance_revision();
                 return;
             }
@@ -197,6 +224,7 @@ impl NormalFlushObligationLedger {
                 shard_ver,
                 incarnation,
                 initial_flush_incomplete,
+                initial_task: None,
                 generations,
             },
         );
@@ -230,6 +258,7 @@ impl NormalFlushObligationLedger {
             shard_ver,
             incarnation,
             initial_flush_incomplete,
+            initial_task: None,
             generations: HashMap::new(),
         });
         if shard.shard_ver != shard_ver || shard.incarnation != incarnation {
@@ -305,6 +334,7 @@ impl NormalFlushObligationLedger {
             shard_ver,
             incarnation,
             initial_flush_incomplete,
+            initial_task: None,
             generations: HashMap::new(),
         });
         if shard.shard_ver != shard_ver || shard.incarnation != incarnation {
@@ -372,6 +402,140 @@ impl NormalFlushObligationLedger {
             key,
             claim_id,
             armed: true,
+        })
+    }
+
+    /// Claims the captured initial-flush snapshot before publishing its task.
+    /// A duplicate trigger cannot create another result for the same shard.
+    pub(crate) fn claim_initial(
+        self: &Arc<Self>,
+        shard_id: u64,
+        shard_ver: u64,
+        incarnation: u64,
+        base_version: u64,
+        data_sequence: u64,
+        memtable_versions: Vec<u64>,
+    ) -> Option<InitialFlushObligation> {
+        let mut shards = self.shards.lock().unwrap();
+        let shard = shards.get_mut(&shard_id)?;
+        if (shard.shard_ver, shard.incarnation) != (shard_ver, incarnation)
+            || !shard.initial_flush_incomplete
+            || shard.initial_task.is_some()
+        {
+            return None;
+        }
+        let claim_id = self.next_claim_id.fetch_add(1, Ordering::Relaxed);
+        assert_ne!(claim_id, 0, "flush obligation claim id wrapped");
+        let key = InitialFlushKey {
+            shard_id,
+            shard_ver,
+            incarnation,
+            base_version,
+            data_sequence,
+        };
+        shard.initial_task = Some(InitialTaskObligation {
+            key,
+            claim_id,
+            memtable_versions,
+            debt: None,
+            terminal_unknown: false,
+            phase: InitialFlushPhase::Queued,
+        });
+        self.advance_revision();
+        Some(InitialFlushObligation {
+            ledger: self.clone(),
+            key,
+            claim_id,
+            armed: true,
+        })
+    }
+
+    fn update_initial(
+        &self,
+        key: InitialFlushKey,
+        claim_id: u64,
+        update: impl FnOnce(&mut InitialTaskObligation),
+    ) {
+        let mut shards = self.shards.lock().unwrap();
+        let Some(shard) = shards.get_mut(&key.shard_id) else {
+            return;
+        };
+        let Some(task) = shard.initial_task.as_mut() else {
+            return;
+        };
+        if task.key == key && task.claim_id == claim_id {
+            update(task);
+            self.advance_revision();
+        }
+    }
+
+    fn rearm_initial(&self, key: InitialFlushKey, claim_id: u64, explicit_rejection: bool) {
+        let mut shards = self.shards.lock().unwrap();
+        let Some(shard) = shards.get_mut(&key.shard_id) else {
+            return;
+        };
+        if shard.initial_task.as_ref().is_some_and(|task| {
+            task.key == key
+                && task.claim_id == claim_id
+                && ((explicit_rejection && !matches!(task.phase, InitialFlushPhase::Committed(_)))
+                    || matches!(
+                        task.phase,
+                        InitialFlushPhase::Queued
+                            | InitialFlushPhase::Running
+                            | InitialFlushPhase::ResultReady
+                            | InitialFlushPhase::Routed
+                    ))
+        }) {
+            shard.initial_task = None;
+            self.advance_revision();
+        }
+    }
+
+    pub(crate) fn initial_evidence(
+        &self,
+        shard_id: u64,
+        shard_ver: u64,
+        incarnation: u64,
+    ) -> InitialFlushObligationEvidence {
+        let shards = self.shards.lock().unwrap();
+        let Some(shard) = shards.get(&shard_id) else {
+            return InitialFlushObligationEvidence::Unknown(
+                InitialFlushUnknownReason::LedgerMissing,
+            );
+        };
+        if (shard.shard_ver, shard.incarnation) != (shard_ver, incarnation) {
+            return InitialFlushObligationEvidence::Unknown(
+                InitialFlushUnknownReason::LedgerIdentityChanged,
+            );
+        }
+        let task = if shard.initial_flush_incomplete {
+            let Some(task) = shard.initial_task.as_ref() else {
+                return InitialFlushObligationEvidence::Unknown(
+                    InitialFlushUnknownReason::TaskNotCaptured,
+                );
+            };
+            let Some(debt) = task.debt.filter(|_| !task.terminal_unknown) else {
+                return InitialFlushObligationEvidence::Unknown(
+                    InitialFlushUnknownReason::UnquotedTask,
+                );
+            };
+            Some(InitialFlushTaskDebt {
+                capture_id: task.claim_id,
+                base_version: task.key.base_version,
+                data_sequence: task.key.data_sequence,
+                memtable_versions: task.memtable_versions.clone(),
+                phase: task.phase,
+                debt,
+            })
+        } else {
+            None
+        };
+        InitialFlushObligationEvidence::Known(InitialFlushKnownObligations {
+            shard_id,
+            shard_ver,
+            incarnation,
+            revision: self.revision.load(Ordering::Relaxed),
+            task,
         })
     }
 
@@ -619,7 +783,7 @@ fn merge_observed_debt(
 /// Dropping it publishes Unknown, keeping admission fail-closed after an early
 /// return while allowing the immutable generation to be flushed normally.
 pub(crate) struct NormalFlushTransition {
-    ledger: Arc<NormalFlushObligationLedger>,
+    ledger: Arc<FlushObligationLedger>,
     key: ObligationKey,
     transition_id: u64,
     finished: bool,
@@ -649,7 +813,7 @@ impl Drop for NormalFlushTransition {
 /// reconciliation. A replaced shard incarnation makes old callbacks harmless.
 #[must_use = "dropping a pre-proposal obligation rearms its flush generation"]
 pub struct NormalFlushObligation {
-    ledger: Arc<NormalFlushObligationLedger>,
+    ledger: Arc<FlushObligationLedger>,
     key: ObligationKey,
     claim_id: u64,
     armed: bool,
@@ -758,59 +922,316 @@ impl Drop for NormalFlushObligation {
     }
 }
 
-/// Local envelope carried from KVEngine flush completion to rfstore proposal.
-/// The authority is never encoded into the replicated ChangeSet.
-#[derive(Debug)]
-#[must_use = "dropping a metadata change may rearm its normal-flush obligation"]
-pub struct EngineMetaChange {
-    change_set: ChangeSet,
-    normal_flush_obligation: Option<NormalFlushObligation>,
+/// Move-only authority for one captured initial-flush task. Its immutable
+/// input identity and quote follow every worker retry and Raft callback.
+#[must_use = "dropping a pre-proposal obligation rearms its initial flush"]
+pub(crate) struct InitialFlushObligation {
+    ledger: Arc<FlushObligationLedger>,
+    key: InitialFlushKey,
+    claim_id: u64,
+    armed: bool,
 }
 
-impl EngineMetaChange {
-    /// Wraps a metadata change that has no normal-flush obligation.
-    pub fn new(change_set: ChangeSet) -> Self {
+impl fmt::Debug for InitialFlushObligation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InitialFlushObligation")
+            .field("key", &self.key)
+            .field("claim_id", &self.claim_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl InitialFlushObligation {
+    fn matches(&self, change: &ChangeSet) -> bool {
+        change.has_initial_flush()
+            && change.shard_id == self.key.shard_id
+            && change.shard_ver == self.key.shard_ver
+            && change.get_initial_flush().base_version == self.key.base_version
+            && change.get_initial_flush().data_sequence == self.key.data_sequence
+    }
+
+    fn is_live(&self) -> bool {
+        self.ledger
+            .shards
+            .lock()
+            .unwrap()
+            .get(&self.key.shard_id)
+            .and_then(|shard| shard.initial_task.as_ref())
+            .is_some_and(|task| task.key == self.key && task.claim_id == self.claim_id)
+    }
+
+    fn quote(&self, debt: Option<InitialFlushDebt>) {
+        self.ledger.update_initial(self.key, self.claim_id, |task| {
+            if !matches!(
+                task.phase,
+                InitialFlushPhase::Queued | InitialFlushPhase::Running
+            ) {
+                return;
+            }
+            task.phase = InitialFlushPhase::Running;
+            if task.terminal_unknown {
+                return;
+            }
+            match (task.debt, debt) {
+                (Some(current), Some(observed)) if current != observed => {
+                    task.debt = None;
+                    task.terminal_unknown = true;
+                }
+                (Some(_), _) => {}
+                (None, observed) => task.debt = observed,
+            }
+        });
+    }
+
+    fn result_ready(&self, change: &ChangeSet) {
+        // Serialize on the flush worker, never under the ledger lock or on a
+        // Raft/apply thread. Late RFStore metadata has a separate allowance.
+        let encoded_bytes = self
+            .matches(change)
+            .then(|| change.write_to_bytes().ok().map(|bytes| bytes.len() as u64))
+            .flatten();
+        self.ledger.update_initial(self.key, self.claim_id, |task| {
+            if !matches!(
+                task.phase,
+                InitialFlushPhase::Running | InitialFlushPhase::ResultReady
+            ) {
+                return;
+            }
+            if !encoded_bytes.zip(task.debt).is_some_and(|(bytes, debt)| {
+                debt.covers_result(bytes)
+                    && change.get_initial_flush().l0_creates.len() as u64 <= debt.l0_files
+            }) {
+                task.debt = None;
+                task.terminal_unknown = true;
+            }
+            task.phase = InitialFlushPhase::ResultReady;
+        });
+    }
+
+    fn routed(&self) {
+        self.ledger.update_initial(self.key, self.claim_id, |task| {
+            if matches!(
+                task.phase,
+                InitialFlushPhase::ResultReady | InitialFlushPhase::Routed
+            ) {
+                task.phase = InitialFlushPhase::Routed;
+            }
+        });
+    }
+
+    fn proposed(&self, index: u64) {
+        self.ledger.update_initial(self.key, self.claim_id, |task| {
+            if matches!(task.phase, InitialFlushPhase::Routed) {
+                task.phase = InitialFlushPhase::Proposed(index);
+            }
+        });
+    }
+
+    fn committed(&self, index: u64) {
+        self.ledger.update_initial(self.key, self.claim_id, |task| {
+            if task.phase == InitialFlushPhase::Proposed(index) {
+                task.phase = InitialFlushPhase::Committed(index);
+            }
+        });
+    }
+
+    fn reroute(&self) {
+        self.ledger.update_initial(self.key, self.claim_id, |task| {
+            if matches!(
+                task.phase,
+                InitialFlushPhase::Routed | InitialFlushPhase::Proposed(_)
+            ) {
+                task.phase = InitialFlushPhase::Routed;
+            }
+        });
+    }
+
+    fn retry(mut self) {
+        self.ledger.rearm_initial(self.key, self.claim_id, true);
+        self.armed = false;
+    }
+
+    fn applied(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InitialFlushObligation {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ledger.rearm_initial(self.key, self.claim_id, false);
+        }
+    }
+}
+
+#[derive(Debug)]
+enum FlushObligationKind {
+    Normal(NormalFlushObligation),
+    Initial(InitialFlushObligation),
+}
+
+/// Local authority carried from one flush task through Raft proposal and
+/// apply. It is never serialized into the replicated ChangeSet.
+#[derive(Debug)]
+#[must_use = "dropping a pre-proposal obligation rearms its flush"]
+pub struct FlushObligation {
+    kind: FlushObligationKind,
+}
+
+impl FlushObligation {
+    pub(crate) fn normal(obligation: NormalFlushObligation) -> Self {
         Self {
-            change_set,
-            normal_flush_obligation: None,
+            kind: FlushObligationKind::Normal(obligation),
         }
     }
 
-    pub(crate) fn normal_flush_shard_identity(&self) -> Option<(u64, u64, u64)> {
-        self.normal_flush_obligation
-            .as_ref()
-            .map(NormalFlushObligation::shard_identity)
+    pub(crate) fn initial(obligation: InitialFlushObligation) -> Self {
+        Self {
+            kind: FlushObligationKind::Initial(obligation),
+        }
     }
 
-    pub(crate) fn normal_flush(change_set: ChangeSet, obligation: NormalFlushObligation) -> Self {
-        assert!(obligation.matches(&change_set));
-        obligation.change_set_ready();
+    fn shard_identity(&self) -> (u64, u64, u64) {
+        match &self.kind {
+            FlushObligationKind::Normal(obligation) => obligation.shard_identity(),
+            FlushObligationKind::Initial(obligation) => (
+                obligation.key.shard_id,
+                obligation.key.shard_ver,
+                obligation.key.incarnation,
+            ),
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        match &self.kind {
+            FlushObligationKind::Normal(_) => true,
+            FlushObligationKind::Initial(obligation) => obligation.is_live(),
+        }
+    }
+
+    fn matches(&self, change: &ChangeSet) -> bool {
+        match &self.kind {
+            FlushObligationKind::Normal(obligation) => obligation.matches(change),
+            FlushObligationKind::Initial(obligation) => obligation.matches(change),
+        }
+    }
+
+    pub(crate) fn quote_initial(&self, debt: Option<InitialFlushDebt>) {
+        if let FlushObligationKind::Initial(obligation) = &self.kind {
+            obligation.quote(debt);
+        }
+    }
+
+    pub(crate) fn result_ready(&self, change: &ChangeSet) {
+        if let FlushObligationKind::Initial(obligation) = &self.kind {
+            obligation.result_ready(change);
+        }
+    }
+
+    fn routed(&self) {
+        match &self.kind {
+            FlushObligationKind::Normal(obligation) => obligation.change_set_ready(),
+            FlushObligationKind::Initial(obligation) => obligation.routed(),
+        }
+    }
+
+    /// Records the exact Raft proposal index without releasing the debt.
+    pub fn proposed(&self, index: u64) {
+        match &self.kind {
+            FlushObligationKind::Normal(obligation) => obligation.proposed(index),
+            FlushObligationKind::Initial(obligation) => obligation.proposed(index),
+        }
+    }
+
+    /// Records commit; only state-machine apply retires the obligation.
+    pub fn committed(&self, index: u64) {
+        match &self.kind {
+            FlushObligationKind::Normal(obligation) => obligation.committed(index),
+            FlushObligationKind::Initial(obligation) => obligation.committed(index),
+        }
+    }
+
+    /// Keeps the same claim after Raft explicitly drops the prior attempt.
+    pub fn reroute(&self) {
+        match &self.kind {
+            FlushObligationKind::Normal(obligation) => obligation.reroute(),
+            FlushObligationKind::Initial(obligation) => obligation.reroute(),
+        }
+    }
+
+    /// Rearms the task after an explicit rejected proposal.
+    pub fn retry(self) {
+        match self.kind {
+            FlushObligationKind::Normal(obligation) => obligation.retry(),
+            FlushObligationKind::Initial(obligation) => obligation.retry(),
+        }
+    }
+
+    /// Disarms the callback after the apply path has settled the ledger.
+    pub fn applied(self) {
+        match self.kind {
+            FlushObligationKind::Normal(obligation) => obligation.applied(),
+            FlushObligationKind::Initial(obligation) => obligation.applied(),
+        }
+    }
+}
+
+/// Local envelope carried from KVEngine flush completion to rfstore proposal.
+/// The authority is never encoded into the replicated ChangeSet.
+#[derive(Debug)]
+#[must_use = "dropping a metadata change may rearm its flush obligation"]
+pub struct EngineMetaChange {
+    change_set: ChangeSet,
+    flush_obligation: Option<FlushObligation>,
+}
+
+impl EngineMetaChange {
+    /// Wraps a metadata change that has no local flush obligation.
+    pub fn new(change_set: ChangeSet) -> Self {
         Self {
             change_set,
-            normal_flush_obligation: Some(obligation),
+            flush_obligation: None,
+        }
+    }
+
+    pub(crate) fn flush_shard_identity(&self) -> Option<(u64, u64, u64)> {
+        self.flush_obligation
+            .as_ref()
+            .map(FlushObligation::shard_identity)
+    }
+
+    pub(crate) fn flush_is_live(&self) -> bool {
+        self.flush_obligation
+            .as_ref()
+            .is_none_or(FlushObligation::is_live)
+    }
+
+    pub(crate) fn flush(change_set: ChangeSet, obligation: FlushObligation) -> Self {
+        assert!(obligation.matches(&change_set));
+        obligation.routed();
+        Self {
+            change_set,
+            flush_obligation: Some(obligation),
         }
     }
 
     /// Splits the local envelope into its replicated command and move-only
-    /// normal-flush authority.
-    pub fn into_parts(self) -> (ChangeSet, Option<NormalFlushObligation>) {
-        (self.change_set, self.normal_flush_obligation)
+    /// flush authority.
+    pub fn into_parts(self) -> (ChangeSet, Option<FlushObligation>) {
+        (self.change_set, self.flush_obligation)
     }
 
     /// Reassembles an envelope while preserving proposal-retry ownership.
-    pub fn from_parts(
-        change_set: ChangeSet,
-        normal_flush_obligation: Option<NormalFlushObligation>,
-    ) -> Self {
+    pub fn from_parts(change_set: ChangeSet, flush_obligation: Option<FlushObligation>) -> Self {
         assert!(
-            normal_flush_obligation
+            flush_obligation
                 .as_ref()
                 .is_none_or(|obligation| obligation.matches(&change_set)),
-            "normal flush obligation does not match ChangeSet"
+            "flush obligation does not match ChangeSet"
         );
         Self {
             change_set,
-            normal_flush_obligation,
+            flush_obligation,
         }
     }
 }
@@ -821,6 +1242,86 @@ impl Deref for EngineMetaChange {
     fn deref(&self) -> &Self::Target {
         &self.change_set
     }
+}
+
+/// Worker and proposal phase of one captured initial-flush snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitialFlushPhase {
+    /// The task is published, but its worker has not computed a quote.
+    Queued,
+    /// A worker attempt is preparing or persisting the captured data.
+    Running,
+    /// DFS output is ready and waiting behind older shard work.
+    ResultReady,
+    /// The result is routed to Raft but has not been accepted there.
+    Routed,
+    /// The result was accepted at this Raft index.
+    Proposed(u64),
+    /// The result committed at this index and is waiting for apply.
+    Committed(u64),
+}
+
+/// Evidence for the single captured initial-flush task. This excludes normal
+/// generations, the writable memtable, future work and physical owner IO.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InitialFlushObligationEvidence {
+    /// The captured task has a quote, or initial flush is already applied.
+    Known(InitialFlushKnownObligations),
+    /// Current task identity or its metadata bound is not proven.
+    Unknown(InitialFlushUnknownReason),
+}
+
+/// Reason an initial-flush task cannot be used as quoted evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitialFlushUnknownReason {
+    /// No installed shard exists.
+    ShardMissing,
+    /// The installed shard version changed.
+    ShardVersionChanged,
+    /// The installed shard was replaced during capture.
+    ShardReplaced,
+    /// No reconstructed ledger record exists.
+    LedgerMissing,
+    /// The ledger describes another shard incarnation.
+    LedgerIdentityChanged,
+    /// A concurrent ledger mutation invalidated the evidence read.
+    LedgerChanged,
+    /// Initial flush is needed, but no task owns its captured snapshot yet.
+    TaskNotCaptured,
+    /// The task quote is absent, conflicting, or contradicted by its result.
+    UnquotedTask,
+}
+
+/// Versioned view of one installed shard's initial-flush obligation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitialFlushKnownObligations {
+    /// Installed shard identifier.
+    pub shard_id: u64,
+    /// Installed shard epoch version.
+    pub shard_ver: u64,
+    /// Process-local shard identity; restart and replacement invalidate it.
+    pub incarnation: u64,
+    /// Revision shared by all local flush-obligation mutations.
+    pub revision: u64,
+    /// The captured initial task, or None only after initial flush is applied.
+    pub task: Option<InitialFlushTaskDebt>,
+}
+
+/// Metadata debt and immutable identity of the worker's captured initial task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitialFlushTaskDebt {
+    /// Unique local capture/claim identity, preserved across all task retries.
+    pub capture_id: u64,
+    /// Captured snapshot base version.
+    pub base_version: u64,
+    /// Captured snapshot data sequence.
+    pub data_sequence: u64,
+    /// Exact immutable memtables selected by this captured task.
+    pub memtable_versions: Vec<u64>,
+    /// Current worker/proposal lifecycle phase.
+    pub phase: InitialFlushPhase,
+    /// Upper bound for this one initial-flush ChangeSet only.
+    pub debt: InitialFlushDebt,
 }
 
 /// A read-only view of normal-flush metadata debt for one installed shard.
@@ -953,7 +1454,7 @@ mod tests {
 
     #[test]
     fn test_generations_are_charged_once_and_complete_independently() {
-        let ledger = NormalFlushObligationLedger::new();
+        let ledger = FlushObligationLedger::new();
         ledger.replace_shard(
             7,
             3,
@@ -978,7 +1479,7 @@ mod tests {
 
     #[test]
     fn test_drop_rearms_and_old_incarnation_cannot_release_new_debt() {
-        let ledger = NormalFlushObligationLedger::new();
+        let ledger = FlushObligationLedger::new();
         ledger.replace_shard(7, 3, 11, false, [(SnapVersion::from(10), Some(debt(100)))]);
         let old = ledger.claim(7, 3, 11, SnapVersion::from(10)).unwrap();
         drop(old);
@@ -993,7 +1494,7 @@ mod tests {
 
     #[test]
     fn test_stale_register_cannot_replace_new_incarnation() {
-        let ledger = NormalFlushObligationLedger::new();
+        let ledger = FlushObligationLedger::new();
         ledger.replace_shard(7, 3, 12, false, [(SnapVersion::from(10), Some(debt(500)))]);
         assert!(!ledger.register(7, 3, 11, SnapVersion::from(20), Some(debt(100)), false,));
         let snapshot = ledger.snapshot();
@@ -1004,7 +1505,7 @@ mod tests {
 
     #[test]
     fn test_transition_is_unknown_until_its_token_finalizes() {
-        let ledger = NormalFlushObligationLedger::new();
+        let ledger = FlushObligationLedger::new();
         ledger.replace_shard(7, 3, 12, false, []);
         let transition = ledger
             .begin_transition(7, 3, 12, SnapVersion::from(10), false)
@@ -1038,7 +1539,7 @@ mod tests {
 
     #[test]
     fn test_dropped_transition_finalizes_unknown() {
-        let ledger = NormalFlushObligationLedger::new();
+        let ledger = FlushObligationLedger::new();
         let transition = ledger
             .begin_transition(7, 3, 12, SnapVersion::from(10), false)
             .unwrap();
@@ -1057,7 +1558,7 @@ mod tests {
 
     #[test]
     fn test_stale_transition_cannot_finalize_replacement_incarnation() {
-        let ledger = NormalFlushObligationLedger::new();
+        let ledger = FlushObligationLedger::new();
         let transition = ledger
             .begin_transition(7, 3, 11, SnapVersion::from(10), false)
             .unwrap();
@@ -1073,7 +1574,7 @@ mod tests {
 
     #[test]
     fn test_same_incarnation_reconcile_keeps_unobserved_generation() {
-        let ledger = NormalFlushObligationLedger::new();
+        let ledger = FlushObligationLedger::new();
         ledger.replace_shard(7, 3, 12, false, [(SnapVersion::from(10), Some(debt(500)))]);
         let obligation = ledger.claim(7, 3, 12, SnapVersion::from(10)).unwrap();
         obligation.change_set_ready();
@@ -1091,7 +1592,7 @@ mod tests {
 
     #[test]
     fn test_recovery_reconcile_adds_parent_generation() {
-        let ledger = NormalFlushObligationLedger::new();
+        let ledger = FlushObligationLedger::new();
         ledger.replace_shard(7, 3, 12, true, [(SnapVersion::from(10), Some(debt(100)))]);
 
         ledger.replace_shard_from_recovery(
@@ -1112,7 +1613,7 @@ mod tests {
 
     #[test]
     fn test_initial_flush_retires_only_observed_generations() {
-        let ledger = NormalFlushObligationLedger::new();
+        let ledger = FlushObligationLedger::new();
         ledger.replace_shard(
             7,
             3,
@@ -1142,7 +1643,7 @@ mod tests {
 
     #[test]
     fn test_same_incarnation_reconcile_preserves_claim_and_phase() {
-        let ledger = NormalFlushObligationLedger::new();
+        let ledger = FlushObligationLedger::new();
         ledger.replace_shard(7, 3, 12, true, [(SnapVersion::from(10), Some(debt(500)))]);
         let obligation = ledger.claim(7, 3, 12, SnapVersion::from(10)).unwrap();
         obligation.change_set_ready();
@@ -1180,7 +1681,7 @@ mod tests {
 
     #[test]
     fn test_conflicting_quote_becomes_unknown_without_releasing_claim() {
-        let ledger = NormalFlushObligationLedger::new();
+        let ledger = FlushObligationLedger::new();
         ledger.replace_shard(7, 3, 12, false, [(SnapVersion::from(10), Some(debt(500)))]);
         let obligation = ledger.claim(7, 3, 12, SnapVersion::from(10)).unwrap();
         assert!(ledger.register(7, 3, 12, SnapVersion::from(10), Some(debt(600)), false,));
@@ -1202,7 +1703,7 @@ mod tests {
 
     #[test]
     fn test_drop_after_proposal_does_not_rearm() {
-        let ledger = NormalFlushObligationLedger::new();
+        let ledger = FlushObligationLedger::new();
         ledger.replace_shard(7, 3, 11, false, [(SnapVersion::from(10), Some(debt(100)))]);
         let obligation = ledger.claim(7, 3, 11, SnapVersion::from(10)).unwrap();
         obligation.change_set_ready();
@@ -1216,7 +1717,7 @@ mod tests {
 
     #[test]
     fn test_rejected_proposal_reuses_the_same_generation() {
-        let ledger = NormalFlushObligationLedger::new();
+        let ledger = FlushObligationLedger::new();
         ledger.replace_shard(8, 4, 21, false, [(SnapVersion::from(40), None)]);
         let obligation = ledger.claim(8, 4, 21, SnapVersion::from(40)).unwrap();
         obligation.change_set_ready();
@@ -1233,7 +1734,7 @@ mod tests {
 
     #[test]
     fn test_dropped_proposal_can_record_retry_index() {
-        let ledger = NormalFlushObligationLedger::new();
+        let ledger = FlushObligationLedger::new();
         ledger.replace_shard(8, 4, 21, false, [(SnapVersion::from(40), None)]);
         let obligation = ledger.claim(8, 4, 21, SnapVersion::from(40)).unwrap();
         obligation.change_set_ready();
@@ -1252,7 +1753,7 @@ mod tests {
 
     #[test]
     fn test_production_evidence_quotes_only_unclaimed_immutable_generations() {
-        let ledger = NormalFlushObligationLedger::new();
+        let ledger = FlushObligationLedger::new();
         ledger.replace_shard(
             7,
             3,
@@ -1289,7 +1790,7 @@ mod tests {
 
     #[test]
     fn test_production_evidence_fails_closed_for_incomplete_or_replaced_shard() {
-        let ledger = NormalFlushObligationLedger::new();
+        let ledger = FlushObligationLedger::new();
         assert_eq!(
             ledger.evidence(7, 3, 11),
             NormalFlushObligationEvidence::Unknown(NormalFlushUnknownReason::LedgerMissing)
@@ -1332,7 +1833,7 @@ mod tests {
 
     #[test]
     fn test_duplicate_transition_invalidates_known_evidence_when_initial_flush_changes() {
-        let ledger = NormalFlushObligationLedger::new();
+        let ledger = FlushObligationLedger::new();
         let snap_version = SnapVersion::from(10);
         ledger.replace_shard(7, 3, 11, false, [(snap_version, Some(debt(100)))]);
         let NormalFlushObligationEvidence::Known(known) = ledger.evidence(7, 3, 11) else {
@@ -1353,3 +1854,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests/test_initial_flush_obligation.rs"]
+mod initial_tests;

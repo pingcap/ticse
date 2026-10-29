@@ -423,7 +423,7 @@ pub trait MetaIterator {
 }
 
 pub trait MetaChangeListener: DynClone + Sync + Send {
-    /// Delivers a local metadata change and its optional move-only normal-flush
+    /// Delivers a local metadata change and its optional move-only flush
     /// obligation. The obligation must follow proposal retries and is retired
     /// only after successful apply.
     fn on_change_set(&self, change: crate::EngineMetaChange);

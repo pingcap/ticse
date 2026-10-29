@@ -46,7 +46,7 @@ use crate::{
     context::{IaCtx, PrepareType},
     disk_sync_progress::LocalDiskSyncProgressRegistration,
     flush_debt::NormalFlushDebt,
-    flush_obligation::{NormalFlushObligationLedger, NormalFlushTransition},
+    flush_obligation::{FlushObligationLedger, NormalFlushTransition},
     ia::manager::IaManager,
     limiter::{DfsCacheMemoryRejection, DfsLoadLimiter, StoreLimiter},
     meta::{LegacyIngestLevelSnapshot, ShardMeta},
@@ -240,7 +240,7 @@ impl Engine {
             worker_handles: Default::default(),
             meta_pack_scheduler: recoverer.meta_pack_scheduler().cloned(),
             file_gc_compaction_trigger_limiter: FileGcCompactionTriggerLimiter::new(),
-            normal_flush_obligations: NormalFlushObligationLedger::new(),
+            flush_obligations: FlushObligationLedger::new(),
         };
         let en = Engine {
             core: Arc::new(core),
@@ -550,7 +550,7 @@ pub struct EngineCore {
     pub(crate) local_disk_sync_progress: OnceLock<Vec<LocalDiskSyncProgressRegistration>>,
     pub(crate) worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
     pub(crate) file_gc_compaction_trigger_limiter: FileGcCompactionTriggerLimiter,
-    pub(crate) normal_flush_obligations: Arc<NormalFlushObligationLedger>,
+    pub(crate) flush_obligations: Arc<FlushObligationLedger>,
 }
 
 impl Drop for EngineCore {
@@ -626,18 +626,18 @@ impl EngineCore {
             })
             .collect::<Vec<_>>();
         if from_recovery {
-            self.normal_flush_obligations.replace_shard_from_recovery(
+            self.flush_obligations.replace_shard_from_recovery(
                 shard.id,
                 shard.ver,
-                shard.normal_flush_incarnation(),
+                shard.flush_incarnation(),
                 !shard.get_initial_flushed(),
                 generations,
             );
         } else {
-            self.normal_flush_obligations.replace_shard(
+            self.flush_obligations.replace_shard(
                 shard.id,
                 shard.ver,
-                shard.normal_flush_incarnation(),
+                shard.flush_incarnation(),
                 !shard.get_initial_flushed(),
                 generations,
             );
@@ -658,10 +658,10 @@ impl EngineCore {
         shard: &Shard,
         snap_version: SnapVersion,
     ) -> Option<NormalFlushTransition> {
-        self.normal_flush_obligations.begin_transition(
+        self.flush_obligations.begin_transition(
             shard.id,
             shard.ver,
-            shard.normal_flush_incarnation(),
+            shard.flush_incarnation(),
             snap_version,
             !shard.get_initial_flushed(),
         )
@@ -670,10 +670,10 @@ impl EngineCore {
     pub(crate) fn register_normal_flush_obligation(&self, shard: &Shard, mem_table: &CfTable) {
         let snap_version = mem_table.get_snap_version();
         let debt = self.normal_flush_debt(shard, mem_table, false);
-        if !self.normal_flush_obligations.register(
+        if !self.flush_obligations.register(
             shard.id,
             shard.ver,
-            shard.normal_flush_incarnation(),
+            shard.flush_incarnation(),
             snap_version,
             debt,
             !shard.get_initial_flushed(),
@@ -682,7 +682,7 @@ impl EngineCore {
                 "{} ignored stale normal flush registration",
                 shard.tag();
                 "snap_version" => %snap_version,
-                "incarnation" => shard.normal_flush_incarnation(),
+                "incarnation" => shard.flush_incarnation(),
             );
         }
     }
@@ -692,12 +692,8 @@ impl EngineCore {
         shard: &Shard,
         snap_version: SnapVersion,
     ) -> Option<NormalFlushObligation> {
-        self.normal_flush_obligations.claim(
-            shard.id,
-            shard.ver,
-            shard.normal_flush_incarnation(),
-            snap_version,
-        )
+        self.flush_obligations
+            .claim(shard.id, shard.ver, shard.flush_incarnation(), snap_version)
     }
 
     /// Read the registered immutable normal-flush debt for one installed shard.
@@ -718,11 +714,9 @@ impl EngineCore {
                 NormalFlushUnknownReason::ShardVersionChanged,
             );
         }
-        let evidence = self.normal_flush_obligations.evidence(
-            shard_id,
-            shard_ver,
-            shard.normal_flush_incarnation(),
-        );
+        let evidence =
+            self.flush_obligations
+                .evidence(shard_id, shard_ver, shard.flush_incarnation());
         if self
             .get_shard(shard_id)
             .is_none_or(|current| !Arc::ptr_eq(&current, &shard))
@@ -730,7 +724,7 @@ impl EngineCore {
             return NormalFlushObligationEvidence::Unknown(NormalFlushUnknownReason::ShardReplaced);
         }
         if let NormalFlushObligationEvidence::Known(known) = &evidence {
-            if self.normal_flush_obligations.revision() != known.revision {
+            if self.flush_obligations.revision() != known.revision {
                 return NormalFlushObligationEvidence::Unknown(
                     NormalFlushUnknownReason::LedgerChanged,
                 );
@@ -739,21 +733,63 @@ impl EngineCore {
         evidence
     }
 
-    #[cfg(any(test, feature = "testexport"))]
-    pub fn normal_flush_obligation_snapshot(&self) -> NormalFlushObligationSnapshot {
-        self.normal_flush_obligations.snapshot()
+    /// Read the worker's captured initial-flush ChangeSet debt. This excludes
+    /// normal/writable/future flushes and physical owner IO. The caller must
+    /// revalidate both shard identity and the shared ledger revision.
+    pub fn initial_flush_obligation_evidence(
+        &self,
+        shard_id: u64,
+        shard_ver: u64,
+    ) -> InitialFlushObligationEvidence {
+        let Some(shard) = self.get_shard(shard_id) else {
+            return InitialFlushObligationEvidence::Unknown(
+                InitialFlushUnknownReason::ShardMissing,
+            );
+        };
+        if shard.ver != shard_ver {
+            return InitialFlushObligationEvidence::Unknown(
+                InitialFlushUnknownReason::ShardVersionChanged,
+            );
+        }
+        let evidence =
+            self.flush_obligations
+                .initial_evidence(shard_id, shard_ver, shard.flush_incarnation());
+        if self
+            .get_shard(shard_id)
+            .is_none_or(|current| !Arc::ptr_eq(&current, &shard))
+        {
+            return InitialFlushObligationEvidence::Unknown(
+                InitialFlushUnknownReason::ShardReplaced,
+            );
+        }
+        if let InitialFlushObligationEvidence::Known(known) = &evidence {
+            if self.flush_obligations.revision() != known.revision {
+                return InitialFlushObligationEvidence::Unknown(
+                    InitialFlushUnknownReason::LedgerChanged,
+                );
+            }
+        }
+        evidence
     }
 
-    /// Rejects a local normal-flush envelope after its process-local shard was
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn normal_flush_obligation_snapshot(&self) -> NormalFlushObligationSnapshot {
+        self.flush_obligations.snapshot()
+    }
+
+    /// Rejects a local flush envelope after its process-local shard was
     /// replaced, even when the replicated shard id/version stayed unchanged.
-    /// Non-flush metadata changes do not carry this local identity.
+    /// Settled initial-flush claims are rejected too, so delayed callbacks
+    /// cannot propose work after its debt was retired. Non-flush metadata
+    /// changes do not carry this local identity.
     pub fn is_current_engine_meta_change(&self, change: &EngineMetaChange) -> bool {
-        let Some((shard_id, shard_ver, incarnation)) = change.normal_flush_shard_identity() else {
+        let Some((shard_id, shard_ver, incarnation)) = change.flush_shard_identity() else {
             return true;
         };
-        self.get_shard(shard_id).is_some_and(|shard| {
-            shard.ver == shard_ver && shard.normal_flush_incarnation() == incarnation
-        })
+        change.flush_is_live()
+            && self.get_shard(shard_id).is_some_and(|shard| {
+                shard.ver == shard_ver && shard.flush_incarnation() == incarnation
+            })
     }
 
     pub fn local_disk_sync_progress_targets(&self) -> Vec<(PathBuf, Arc<AtomicU64>)> {
@@ -1075,8 +1111,8 @@ impl EngineCore {
         let x = shards.remove(&shard_id).cloned();
         drop(shards);
         if let Some(shard) = x {
-            self.normal_flush_obligations
-                .invalidate_shard(shard_id, shard.normal_flush_incarnation());
+            self.flush_obligations
+                .invalidate_shard(shard_id, shard.flush_incarnation());
             if let Some(shards) = self.keyspace_shard_ids(shard.keyspace_id) {
                 shards.wl().remove(&shard_id);
             }
@@ -1095,8 +1131,8 @@ impl EngineCore {
         let shards = self.shards.pin();
         for shard_id in &shard_ids {
             if let Some(shard) = shards.remove(shard_id) {
-                self.normal_flush_obligations
-                    .invalidate_shard(*shard_id, shard.normal_flush_incarnation());
+                self.flush_obligations
+                    .invalidate_shard(*shard_id, shard.flush_incarnation());
             }
         }
         Some(shard_ids)
@@ -1239,6 +1275,20 @@ impl EngineCore {
             }
         }
         let columnar_table_ids = data.columnar_table_ids.clone();
+        let memtable_versions = mem_tbls
+            .iter()
+            .map(|table| table.get_snap_version().into_inner())
+            .collect();
+        let Some(obligation) = self.flush_obligations.claim_initial(
+            shard.id,
+            shard.ver,
+            shard.flush_incarnation(),
+            base_version,
+            data_sequence,
+            memtable_versions,
+        ) else {
+            return Ok(());
+        };
         self.send_flush_msg(FlushMsg::Tasks(vec![FlushTask::new_initial(
             shard,
             InitialFlush {
@@ -1250,6 +1300,7 @@ impl EngineCore {
                 max_ts,
                 properties,
             },
+            obligation,
         )]));
         Ok(())
     }
@@ -2282,13 +2333,13 @@ mod tests {
         else {
             panic!("the installed test shard has a complete empty ledger");
         };
-        assert_eq!(known.incarnation, shard.normal_flush_incarnation());
+        assert_eq!(known.incarnation, shard.flush_incarnation());
         assert!(known.generations.is_empty());
 
-        engine.normal_flush_obligations.replace_shard(
+        engine.flush_obligations.replace_shard(
             shard.id,
             shard.ver,
-            shard.normal_flush_incarnation() + 1,
+            shard.flush_incarnation() + 1,
             false,
             [],
         );
