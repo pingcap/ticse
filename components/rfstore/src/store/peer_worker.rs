@@ -2512,6 +2512,24 @@ mod tests {
     }
 
     #[test]
+    fn test_persist_states_carries_dependency_additions_without_writes() {
+        let (engines, _directory) = crate::store::tests::new_test_engines();
+        let mut context = crate::store::tests::new_test_raft_ctx(engines, None);
+        context.add_dependents.borrow_mut().extend([(7, 8), (7, 9)]);
+        let (sender, receiver) = tikv_util::mpsc::unbounded();
+
+        persist_states(&mut context, &sender);
+
+        let Some(IoWorkerTask::IoTask(task)) = receiver.recv().unwrap() else {
+            panic!("dependency effects must cross the Store IO boundary");
+        };
+        assert_eq!(task.add_dependents, vec![(7, 8), (7, 9)]);
+        assert!(task.raft_wb.is_empty());
+        assert!(task.readies.is_empty());
+        assert!(context.add_dependents.borrow().is_empty());
+    }
+
+    #[test]
     fn test_stale_drain_ready_cannot_acknowledge_restored_owner() {
         let (_directory, engine, owner, region) = new_test_drain_owner();
         let id = owner.record().unwrap().id();
