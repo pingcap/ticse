@@ -66,6 +66,11 @@ struct RemotePressure {
     critical_report: Option<WitnessLogPressure>,
     normal_observed_at: Option<Instant>,
     accepted_drain_owner: Option<(Uuid, Uuid)>,
+    // One pressure episode may close the writable memtable only once. The
+    // immutable drain plan prices that SwitchMemTable plus the resulting
+    // ChangeSets; retrying it for every report would manufacture unbounded
+    // control logs after the owner has reserved a finite window.
+    flush_requested: bool,
 }
 
 /// Region-scoped pressure admission. It reserves a bounded Raft window and
@@ -110,6 +115,7 @@ impl WitnessPressure {
                 pressure.request = 0;
                 pressure.normal_observed_at = None;
                 pressure.accepted_drain_owner = None;
+                pressure.flush_requested = false;
             }
             self.full_observed_at.clear();
         }
@@ -523,8 +529,14 @@ impl WitnessPressure {
             && !unknown
             && report.get_level() == WitnessLogPressureLevel::PressureNormal)
             .then(Instant::now);
-        self.flush_pending |=
+        let needs_flush =
             pressure.critical || report.get_level() != WitnessLogPressureLevel::PressureNormal;
+        if needs_flush && !pressure.flush_requested {
+            pressure.flush_requested = true;
+            self.flush_pending = true;
+        } else if !needs_flush {
+            pressure.flush_requested = false;
+        }
         ReportStatus::Accepted
     }
 
@@ -554,7 +566,10 @@ impl WitnessPressure {
         if pressure.critical_report.is_none() {
             pressure.critical_report = Some(WitnessLogPressure::default());
         }
-        self.flush_pending = true;
+        if !pressure.flush_requested {
+            pressure.flush_requested = true;
+            self.flush_pending = true;
+        }
     }
 
     pub fn retain_peers(&mut self, peers: &[kvproto::metapb::Peer]) {
@@ -1036,6 +1051,79 @@ mod tests {
         assert!(state.blocks_business());
         state.retain_peers(&[]); // Only committed removal releases this W's obligation.
         assert!(!state.blocks_business());
+    }
+
+    #[test]
+    fn test_pressure_episode_requests_only_one_memtable_flush() {
+        let cfg = Config::default();
+        let epoch = epoch();
+        let mut state = WitnessPressure::default();
+
+        let request = state.request(9, &epoch);
+        let critical = report(
+            &request,
+            WitnessLogPressureLevel::PressureCritical,
+            cfg.witness_log_retention_hard_limit.0,
+            Some(cfg.witness_control_reserve.0 * 4),
+        );
+        assert_eq!(
+            state.receive_report(4, 9, &epoch, &critical, &cfg),
+            ReportStatus::Accepted
+        );
+        assert!(state.take_flush_request(Duration::ZERO));
+
+        let request = state.request(9, &epoch);
+        let repeated = report(
+            &request,
+            WitnessLogPressureLevel::PressureCritical,
+            cfg.witness_log_retention_hard_limit.0,
+            Some(cfg.witness_control_reserve.0 * 4),
+        );
+        assert_eq!(
+            state.receive_report(4, 9, &epoch, &repeated, &cfg),
+            ReportStatus::Accepted
+        );
+        state.missing_report(4, 9, &epoch);
+        assert!(!state.take_flush_request(Duration::ZERO));
+
+        let request = state.request(9, &epoch);
+        let normal = report(
+            &request,
+            WitnessLogPressureLevel::PressureNormal,
+            0,
+            Some(cfg.witness_control_reserve.0 * 4),
+        );
+        assert_eq!(
+            state.receive_report(4, 9, &epoch, &normal, &cfg),
+            ReportStatus::Accepted
+        );
+        assert!(!state.blocks_business());
+
+        let request = state.request(9, &epoch);
+        let critical = report(
+            &request,
+            WitnessLogPressureLevel::PressureCritical,
+            cfg.witness_log_retention_hard_limit.0,
+            Some(cfg.witness_control_reserve.0 * 4),
+        );
+        assert_eq!(
+            state.receive_report(4, 9, &epoch, &critical, &cfg),
+            ReportStatus::Accepted
+        );
+        assert!(state.take_flush_request(Duration::ZERO));
+
+        let request = state.request(10, &epoch);
+        let critical = report(
+            &request,
+            WitnessLogPressureLevel::PressureCritical,
+            cfg.witness_log_retention_hard_limit.0,
+            Some(cfg.witness_control_reserve.0 * 4),
+        );
+        assert_eq!(
+            state.receive_report(4, 10, &epoch, &critical, &cfg),
+            ReportStatus::Accepted
+        );
+        assert!(state.take_flush_request(Duration::ZERO));
     }
 
     #[test]

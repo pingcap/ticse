@@ -404,6 +404,22 @@ fn recover_lagging_full_voter_without_pd(fixed_stores: bool) {
             b"acknowledged",
         );
     }
+
+    // The fixed 90%-used sample above drives owner selection but cannot
+    // observe space reclaimed by the test RFEngine. Reopen W with the healthy
+    // sample after the protected recovery has handed leadership to F. PD is
+    // still unavailable, so the restored owner must finish locally and the
+    // fresh normal report must reopen business admission without PD help.
+    cluster.cfg.raft_store.witness_disk_stats_for_test = healthy_disk_stats;
+    restart_recovery_witness(&mut cluster, fixed_stores);
+    let started = std::time::Instant::now();
+    while local_leader(2) != Some(3) {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "restarted W did not rejoin the recovered Full leader"
+        );
+        sleep_ms(10);
+    }
     let mut write = new_write_request(
         region_id,
         region.get_region_epoch().clone(),
