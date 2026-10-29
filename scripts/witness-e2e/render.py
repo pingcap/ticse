@@ -253,11 +253,16 @@ def render(args) -> tuple[dict, dict]:
            "s3-key-id": credentials["WITNESS_S3_KEY_ID"],
            "s3-secret-key": credentials["WITNESS_S3_SECRET_KEY"],
            "remote-compactor-addr": "http://tikv-worker-peer:19000/compact"}
+    # A one-second threshold is useful for low-density fault recovery, but at
+    # high peer density normal heartbeat jitter continuously marks healthy
+    # peers down and prevents a stable resource-measurement census.
+    max_peer_down_duration = "1s" if density_mode == "low" else "10s"
     common = {"storage": {"api-version": 2, "enable-ttl": True}, "dfs": dfs,
               "kvengine": {"remote-worker-addr": "http://tikv-worker-peer:19000/coprocessor"},
               "log": {"format": "json", "file": {"filename": "/var/lib/tikv/log/tikv.log"}},
               "raftstore": {"hibernate-regions": False, "raft-log-gc-tick-interval": "100ms",
-                            "raft-log-gc-size-limit": "64KiB", "max-peer-down-duration": "1s"}}
+                            "raft-log-gc-size-limit": "64KiB",
+                            "max-peer-down-duration": max_peer_down_duration}}
     full = copy.deepcopy(common)
     full["raftstore"]["store-capability"] = "full"
     full["server"] = {"labels": {"store-class": "full"}}

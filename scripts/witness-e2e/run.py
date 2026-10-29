@@ -1404,9 +1404,6 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
             raise RuntimeError("density intent is immutable for one run directory")
         if (self.directory / result_name).exists():
             raise RuntimeError("density stage result already frozen; use a new density label")
-        if not resume:
-            self.save(intent_name, intent)
-
         self.phase_name = "prepare-density"
         if resume:
             # A previous attempt may have completed the expensive deterministic
@@ -1418,6 +1415,11 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
             self.sql(f"DROP TABLE IF EXISTS `{self.database}`.`{DENSITY_TABLE}`")
             self.sql(f"CREATE TABLE `{self.database}`.`{DENSITY_TABLE}` "
                      "(id BIGINT PRIMARY KEY, v VARBINARY(32768), version BIGINT NOT NULL DEFAULT 0)")
+            # Freeze the intent only after the table exists. A failure before
+            # this point is safely restartable by recreating the empty table;
+            # once split starts, the intent must exist to make retries prove
+            # the exact pre-existing layout instead of mutating it again.
+            self.save(intent_name, intent)
             boundaries = [(rows * index) // target_regions for index in range(1, target_regions)]
             if len(boundaries) != len(set(boundaries)) or any(value <= 0 or value >= rows for value in boundaries):
                 raise RuntimeError("density split boundaries are not exact and unique")
@@ -1595,7 +1597,8 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
     def collect_steady_window(self, rows, payload_bytes, expected_membership_sha256,
                               seconds, interval, concurrency, write_percent, verification_sql):
         """Collect one immutable-topology workload and process-resource observation window."""
-        before = self.census(layout_timeout=120)
+        layout_timeout = 600 if self.identity.get("density_mode") == "high" else 120
+        before = self.census(layout_timeout=layout_timeout)
         if before["membership_sha256"] != expected_membership_sha256:
             raise RuntimeError("Region layout changed since the selected density stage")
         self.capture_volumes()
@@ -1618,7 +1621,7 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
                     break
                 time.sleep(interval)
             workload_result = workload.result()
-        after = self.census(layout_timeout=120)
+        after = self.census(layout_timeout=layout_timeout)
         if before["membership_sha256"] != after["membership_sha256"]:
             raise RuntimeError("Region layout changed during the steady workload")
         summary = self.sql(verification_sql)

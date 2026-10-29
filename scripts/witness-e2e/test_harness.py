@@ -156,6 +156,8 @@ class ManifestTests(unittest.TestCase):
             log_config = component_config(logs, 'tikv')
             self.assertEqual(full_config['raftstore']['store-capability'], 'full')
             self.assertEqual(log_config['raftstore']['store-capability'], 'log-only')
+            self.assertEqual(full_config['raftstore']['max-peer-down-duration'], '1s')
+            self.assertEqual(log_config['raftstore']['max-peer-down-duration'], '1s')
             self.assertEqual(full_config['server']['labels']['store-class'], 'full')
             self.assertEqual(log_config['server']['labels']['store-class'], 'log')
             self.assertIsInstance(log_config['storage']['api-version'], int)
@@ -350,10 +352,14 @@ class GroupedProfileTests(unittest.TestCase):
             args.slo_policy=write_slo_policy(directory)
             with mock.patch.dict(os.environ,{'WITNESS_S3_KEY_ID':'fixture-key',
                                               'WITNESS_S3_SECRET_KEY':'fixture-secret'}):
-                _,identity=render.render(args)
+                manifest,identity=render.render(args)
             self.assertEqual(identity['slo_policy_sha256'],hashlib.sha256(
                 args.slo_policy.read_bytes()).hexdigest())
             self.assertEqual(identity['harness_sha256'],render.harness_sha256())
+            for item in manifest['items']:
+                if item['type']=='TIDB_CLUSTER' and 'tikv' in item['spec']:
+                    config_value=component_config(item['spec'],'tikv')
+                    self.assertEqual(config_value['raftstore']['max-peer-down-duration'],'10s')
 
     def test_low_density_requires_source_bound_calibration_and_rejects_manual_limit(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -518,6 +524,22 @@ class GroupedProfileTests(unittest.TestCase):
                 with self.subTest(label=label),mock.patch.object(exp,'sql') as sql,self.assertRaises(ValueError):
                     exp.prepare_density(4,16,8,density_label=label)
                 sql.assert_not_called()
+
+    def test_prepare_density_freezes_intent_only_after_table_creation(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw),'high')
+            with mock.patch.object(exp,'sql',side_effect=[[],RuntimeError('drop failed')]), \
+                    self.assertRaisesRegex(RuntimeError,'drop failed'):
+                exp.prepare_density(4,16,8)
+            self.assertFalse((exp.directory/'density-intent.json').exists())
+
+            split_failures=[RuntimeError('split failed')]*run.DENSITY_SPLIT_RETRIES
+            with mock.patch.object(exp,'sql',side_effect=[[],[],[],*split_failures]), \
+                    self.assertRaisesRegex(RuntimeError,'split failed'):
+                exp.prepare_density(4,16,8)
+            intent=json.loads((exp.directory/'density-intent.json').read_text())
+            self.assertEqual(intent['target_regions'],4)
+            self.assertEqual(intent['rows'],16)
 
     def test_density_split_retries_the_idempotent_batch_after_transport_failure(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -826,7 +848,7 @@ class GroupedProfileTests(unittest.TestCase):
             volumes.assert_called_once();metrics.assert_called_once_with('steady-workload')
             freeze.assert_called_once_with('default');restore.assert_called_once_with()
             self.assertEqual(census_call.call_args_list,
-                             [mock.call(layout_timeout=120),mock.call(layout_timeout=120)])
+                             [mock.call(layout_timeout=600),mock.call(layout_timeout=600)])
             storage.assert_called_once_with('steady-workload');runner.assert_called_once_with(16,1,2,20)
             self.assertEqual(result['samples'],1)
             self.assertEqual(result['runtime_metrics']['sample_count'],1)
