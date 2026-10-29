@@ -1557,9 +1557,9 @@ impl RaftWorker {
                     "append_prev_index" => raft_message.get_index(),
                     "first_index" => first.map(|entry| entry.get_index()),
                     "last_index" => raft_message.get_entries().last().map(|entry| entry.get_index()),
-                    "first_entry_type" => first.map(|entry| entry.get_entry_type()),
+                    "first_entry_type" => ?first.map(|entry| entry.get_entry_type()),
                     "first_entry_data_bytes" => first.map(|entry| entry.get_data().len()),
-                    "first_entry_context" => first.map(|entry| entry.get_context()),
+                    "first_entry_context" => ?first.map(|entry| entry.get_context()),
                     "first_entry_is_business" => first.map(super::witness_pressure::is_business_entry),
                     "first_entry_is_drain_control" => first.map(super::witness_pressure::is_witness_drain_control_entry),
                 );
