@@ -110,7 +110,11 @@ mod tests {
         (cert, key)
     }
 
-    fn serve<I, C>(incoming: I, config: SecurityConfig) -> (oneshot::Sender<()>, JoinHandle<()>)
+    fn serve<I, C>(
+        incoming: I,
+        config: SecurityConfig,
+        gc_engines: Option<(kvengine::Engine, rfengine::RfEngine)>,
+    ) -> (oneshot::Sender<()>, JoinHandle<()>)
     where
         I: Accept<Conn = C, Error = io::Error> + Send + 'static,
         C: ServerConnection + AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -123,24 +127,42 @@ mod tests {
                 assert!(identity.common_name().is_none());
             }
             let config = config.clone();
+            let gc_engines = gc_engines.clone();
             std::future::ready(Ok::<_, Infallible>(service_fn(
                 move |req: Request<Body>| {
-                    let status = if is_authorized(
-                        &config,
-                        peer_identity.as_ref(),
-                        req.method(),
-                        req.uri().path(),
-                    ) {
-                        StatusCode::OK
-                    } else {
-                        StatusCode::FORBIDDEN
-                    };
-                    std::future::ready(Ok::<_, Infallible>(
-                        Response::builder()
-                            .status(status)
-                            .body(Body::empty())
-                            .unwrap(),
-                    ))
+                    let config = config.clone();
+                    let peer_identity = peer_identity.clone();
+                    let gc_engines = gc_engines.clone();
+                    async move {
+                        if !is_authorized(
+                            &config,
+                            peer_identity.as_ref(),
+                            req.method(),
+                            req.uri().path(),
+                        ) {
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::FORBIDDEN)
+                                    .body(Body::empty())
+                                    .unwrap(),
+                            );
+                        }
+                        if let Some((kv, raft)) = gc_engines {
+                            if req.method() == Method::GET
+                                && matches!(
+                                    req.uri().path(),
+                                    "/kvengine/gc_file_refs" | "/kvengine/files"
+                                )
+                            {
+                                return Ok(super::super::StatusServer::dump_kvengine_stats(
+                                    req, &kv, &raft,
+                                )
+                                .await
+                                .unwrap());
+                            }
+                        }
+                        Ok(Response::new(Body::empty()))
+                    }
                 },
             )))
         }));
@@ -156,7 +178,11 @@ mod tests {
         (shutdown_tx, task)
     }
 
-    async fn request(sender: &mut SendRequest<Body>, method: Method, path: &str) -> StatusCode {
+    async fn request_with_body(
+        sender: &mut SendRequest<Body>,
+        method: Method,
+        path: &str,
+    ) -> (StatusCode, hyper::body::Bytes) {
         let request = Request::builder()
             .method(method)
             .uri(path)
@@ -167,8 +193,12 @@ mod tests {
             .unwrap()
             .unwrap();
         let status = response.status();
-        hyper::body::to_bytes(response.into_body()).await.unwrap();
-        status
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        (status, body)
+    }
+
+    async fn request(sender: &mut SendRequest<Body>, method: Method, path: &str) -> StatusCode {
+        request_with_body(sender, method, path).await.0
     }
 
     #[tokio::test]
@@ -200,6 +230,31 @@ mod tests {
         fs::write(&cert_path, allowed.0.pem()).unwrap();
         fs::write(&key_path, allowed.1.serialize_pem()).unwrap();
 
+        #[cfg(feature = "testexport")]
+        let (engine, _apply_sender) = kvengine::test_engine::new_test_engine();
+        #[cfg(feature = "testexport")]
+        let raft_dir = tempfile::tempdir().unwrap();
+        #[cfg(feature = "testexport")]
+        let gc_engines = {
+            let raft = rfengine::RfEngine::open(
+                raft_dir.path(),
+                &rfengine::RfEngineConfig::default(),
+                None,
+                None,
+            )
+            .unwrap();
+            let mut ident = kvproto::raft_serverpb::StoreIdent::default();
+            ident.set_cluster_id(11);
+            ident.set_store_id(22);
+            rfengine::save_store_ident(&raft, &ident);
+            let mut wb = rfengine::WriteBatch::new();
+            wb.set_state(0, 0, 0, rfengine::WITNESS_DFS_GC_FENCE_KEY, b"1");
+            raft.write(wb).unwrap();
+            Some((engine.engine.clone(), raft))
+        };
+        #[cfg(not(feature = "testexport"))]
+        let gc_engines = None;
+
         for enforce_cn in [true, false] {
             let config = SecurityConfig {
                 ca_path: ca_path.to_str().unwrap().to_owned(),
@@ -224,7 +279,7 @@ mod tests {
             else {
                 panic!("TLS acceptor expected");
             };
-            let (shutdown_tx, server) = serve(acceptor, config);
+            let (shutdown_tx, server) = serve(acceptor, config, gc_engines.clone());
 
             for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
                 let cases = [
@@ -309,6 +364,32 @@ mod tests {
                             "{name}, {version:?}, enforce_cn={enforce_cn}, {path}"
                         );
                     }
+                    #[cfg(feature = "testexport")]
+                    {
+                        let (status, body) =
+                            request_with_body(&mut sender, Method::GET, "/kvengine/gc_file_refs")
+                                .await;
+                        assert_eq!(status, protected_status, "{name}, {version:?}");
+                        if status == StatusCode::OK {
+                            let refs: rfstore::store::file_refs::GcFileReferences =
+                                serde_json::from_slice(&body).unwrap();
+                            assert_eq!(
+                                refs.version,
+                                rfstore::store::file_refs::GC_FILE_REFERENCES_VERSION
+                            );
+                            assert_eq!((refs.cluster_id, refs.store_id), (11, 22));
+                            assert!(refs.gc_fenced);
+                        }
+                        assert_eq!(
+                            request(&mut sender, Method::GET, "/kvengine/files").await,
+                            if protected_status == StatusCode::OK {
+                                StatusCode::SERVICE_UNAVAILABLE
+                            } else {
+                                StatusCode::FORBIDDEN
+                            },
+                            "{name}, {version:?}"
+                        );
+                    }
                     drop(sender);
                     task.await.unwrap().unwrap();
                 }
@@ -326,7 +407,7 @@ mod tests {
         };
         let incoming = AddrIncoming::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = incoming.local_addr();
-        let (shutdown_tx, server) = serve(incoming, config);
+        let (shutdown_tx, server) = serve(incoming, config, None);
         let stream = TcpStream::connect(addr).await.unwrap();
         let (mut sender, connection) = hyper::client::conn::handshake(stream).await.unwrap();
         let task = tokio::spawn(connection);

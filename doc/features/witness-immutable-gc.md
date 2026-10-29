@@ -61,6 +61,13 @@ Set `immutable-gc = true` under `[dfs]` (or `DFS_IMMUTABLE_GC=true`) on every Ti
 and on `cse-ctl dfs-gc` sharing the namespace. Upgrade all participants and retire
 old collectors before enabling it. The v2 inventory requires matching mode;
 legacy inventory endpoints remain blocked after a store uses the feature.
+When status HTTP uses TLS and a nonempty `security.cert-allowed-cn`, the
+`cse-ctl dfs-gc` client certificate's subject CN must be in that allowlist on
+every target TiKV Store. Configure the collector's `--cacert`, `--cert` and
+`--key` to trust and authenticate to those status endpoints. A missing or
+disallowed CN returns HTTP 403; collection aborts the page without marking
+objects. Verify access to `GET /kvengine/gc_file_refs` on every Store before
+enabling scheduled GC.
 Tag-based S3-compatible storage uses ordinary copy/list/read/tag operations.
 GCS and Azure are rejected when this mode is requested; their retention
 semantics require separate provider implementations. No
