@@ -774,7 +774,7 @@ impl RaftWorker {
             );
             return;
         };
-        let Some(peer) = self.ctx.try_get_peer(fence.region_id).cloned() else {
+        let Some(peer) = self.ctx.try_get_peer(fence.region_id) else {
             Self::complete_witness_pre_step(
                 generation,
                 fence,
@@ -1262,7 +1262,7 @@ impl RaftWorker {
         else {
             return false;
         };
-        let mut peer_fsm = inbox.peer.peer_fsm.lock().unwrap();
+        let peer_fsm = inbox.peer.peer_fsm.lock().unwrap();
         let epoch = peer_fsm.peer.region().get_region_epoch();
         let fence = WitnessPreStepFence {
             region_id: peer_fsm.peer.region_id,
@@ -3374,7 +3374,7 @@ mod tests {
         cfg.store_capability = StoreCapability::LogOnly;
         let mut ctx = new_test_raft_ctx(engines.clone(), None);
         ctx.cfg = cfg.clone();
-        ctx.global.cfg = Arc::new(online_config::VersionTrack::new(cfg.clone()));
+        ctx.global.cfg = Arc::new(tikv_util::config::VersionTrack::new(cfg.clone()));
         ctx.global.store.set_id(1);
         let fsm = PeerFsm::create(
             1,
