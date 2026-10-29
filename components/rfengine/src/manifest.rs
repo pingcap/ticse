@@ -834,6 +834,37 @@ mod tests {
     }
 
     #[test]
+    fn test_idle_refresh_retries_failed_initial_orphan_scan() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("data");
+        let unavailable = root.path().join("unavailable");
+        fs::create_dir(&dir).unwrap();
+        let mut manifest = Manifest::open(&dir, Arc::new(AtomicU64::new(1))).unwrap();
+        let registry = Arc::new(OwnerIoRegistry::new());
+        let owner = registry.register_at(uuid::Uuid::new_v4(), 7, 1).unwrap();
+        let barrier = owner.capture_barrier().unwrap();
+        manifest.owner_io = Some(registry.clone());
+        write_rlog_file(&dir, 7, 1, 10);
+
+        // The open MANIFEST can persist its first update, but the following
+        // directory scan fails. Unknown orphan debt must withhold the proof.
+        fs::rename(&dir, &unavailable).unwrap();
+        let mut cs = rfenginepb::ChangeSet::default();
+        cs.epoch_id = 1;
+        manifest.handle_compaction(cs).unwrap();
+        assert!(manifest.orphan_scan_needed);
+        assert!(!registry.backing_retired(&barrier));
+
+        // An idle refresh discovers and retires the orphan without another
+        // MANIFEST update or seal round.
+        fs::rename(&unavailable, &dir).unwrap();
+        manifest.refresh_reclamation_facts();
+        assert!(!manifest.orphan_scan_needed);
+        assert!(!raft_log_file_name(&dir, 7, 1, 10).exists());
+        assert!(registry.backing_retired(&barrier));
+    }
+
+    #[test]
     fn test_failed_rlog_unlink_retries_after_metadata_pruning() {
         let dir = tempfile::tempdir().unwrap();
         let mut manifest = Manifest::open(dir.path(), Arc::new(AtomicU64::new(1))).unwrap();
