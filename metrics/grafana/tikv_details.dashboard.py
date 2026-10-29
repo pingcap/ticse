@@ -1393,14 +1393,14 @@ def gRPC() -> RowPanel:
                         expr=expr_sum_rate(
                             "tikv_grpc_batch_commands_incoming_request_total",
                         ),
-                        legend_format="incoming " + OPTIONAL_QUANTILE_INPUT,
+                        legend_format="incoming {{instance}}",
                         additional_groupby=True,
                     ),
                     target(
                         expr=expr_sum_rate(
                             "tikv_grpc_batch_commands_outgoing_request_total",
                         ),
-                        legend_format="outgoing " + OPTIONAL_QUANTILE_INPUT,
+                        legend_format="outgoing {{instance}}",
                         additional_groupby=True,
                     ),
                 ],
