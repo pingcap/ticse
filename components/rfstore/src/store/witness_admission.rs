@@ -7,6 +7,7 @@
 
 use std::{
     cell::RefCell,
+    cmp,
     sync::{Mutex, MutexGuard},
 };
 
@@ -16,7 +17,7 @@ use kvengine::ShardMeta;
 use kvproto::{
     metapb::{self, PeerRole},
     raft_cmdpb::{AdminCmdType, RaftCmdRequest},
-    raft_serverpb::{MergeState, PeerState},
+    raft_serverpb::{MergeState, PeerState, RaftMessage},
 };
 use protobuf::Message;
 use raft_proto::eraftpb::{self, Entry, EntryType};
@@ -29,6 +30,9 @@ use super::{
     peer_storage::{decode_snap_data, write_engine_meta, write_peer_state, write_raft_state},
     rlog::{CustomRaftLog, is_engine_meta_log, is_txn_file_ref},
     split_gen_new_region_metas,
+    witness_drain::{DrainLimits, DrainOwnerRecord, DrainStart},
+    witness_drain_plan::{WitnessOwnerFiniteBatches, validate_witness_drain_plan},
+    witness_suffix::WitnessSuffixEntries,
 };
 use crate::Result;
 
@@ -81,6 +85,7 @@ pub struct WitnessMetadataFrontier<'a> {
 /// changes.
 pub struct WitnessMetadataProjection {
     batch: WriteBatch,
+    terminal_bound: WriteBatch,
     region: metapb::Region,
     metadata: ShardMeta,
     preprocessed_index: u64,
@@ -104,6 +109,13 @@ impl WitnessMetadataProjection {
         &self.batch
     }
 
+    /// Conservative key-complete terminal state after this metadata suffix.
+    /// It is capacity evidence only and must never be published before peer
+    /// removal enters the owner lifecycle.
+    pub fn terminal_bound(&self) -> &WriteBatch {
+        &self.terminal_bound
+    }
+
     /// Region after the entire projected suffix, including membership changes.
     pub fn region(&self) -> &metapb::Region {
         &self.region
@@ -124,6 +136,269 @@ impl WitnessMetadataProjection {
     pub fn into_batch(self) -> WriteBatch {
         self.batch
     }
+}
+
+/// One fully priced, still-unselected Store owner candidate. Construction is
+/// side-effect-free; only `StoreDrainOwner::try_select` may reserve its IO and
+/// choose the owner. Keep this private to the future production pre-step path.
+#[allow(dead_code)]
+pub(crate) struct WitnessPreStepOwnerPlan {
+    plan_id: uuid::Uuid,
+    candidate: DrainOwnerRecord,
+}
+
+#[allow(dead_code)]
+impl WitnessPreStepOwnerPlan {
+    pub(crate) fn plan_id(&self) -> uuid::Uuid {
+        self.plan_id
+    }
+
+    pub(crate) fn owner_id(&self) -> uuid::Uuid {
+        self.candidate.id()
+    }
+
+    pub(crate) fn into_candidate(self) -> DrainOwnerRecord {
+        self.candidate
+    }
+}
+
+/// Reconcile one parked Append with complete asynchronous local suffix
+/// evidence, project its committed metadata without stepping Raft, and price
+/// the complete finite owner episode. The Full plan is accepted only when its
+/// sealed source is already present locally; entries after that source must be
+/// control. This keeps unknown future catch-up/business logs outside owner
+/// admission.
+#[allow(dead_code)]
+pub(crate) fn project_witness_pre_step_append(
+    peer: &mut super::Peer,
+    raft: &RfEngine,
+    cfg: &Config,
+    destroying: &std::collections::HashSet<u64>,
+    frontier: &WitnessMetadataFrontier<'_>,
+    suffix: WitnessSuffixEntries,
+    message: &RaftMessage,
+) -> Result<WitnessPreStepOwnerPlan> {
+    if !frontier.pending.is_empty()
+        || message.get_region_id() != peer.region_id
+        || message.get_region_epoch() != peer.region().get_region_epoch()
+        || message.get_to_peer().get_id() != peer.peer_id()
+        || message.get_to_peer().get_store_id() != peer.peer.get_store_id()
+        || !message.get_to_peer().get_is_witness()
+        || message.get_from_peer().get_is_witness()
+        || !peer
+            .region()
+            .get_peers()
+            .iter()
+            .any(|member| member == message.get_from_peer())
+        || !message.has_witness_log_pressure()
+        || message.get_witness_log_pressure().get_response()
+        || !message.get_witness_log_pressure().has_drain_plan()
+    {
+        return Err(box_err!("invalid witness pre-step envelope"));
+    }
+    let raft_message = message.get_message();
+    if raft_message.get_msg_type() != eraftpb::MessageType::MsgAppend
+        || raft_message.get_entries().is_empty()
+        || raft_message.get_term() < peer.term()
+    {
+        return Err(box_err!("invalid witness pre-step Append"));
+    }
+    let plan = validate_witness_drain_plan(message.get_witness_log_pressure().get_drain_plan())?;
+    let (
+        base_index,
+        store_last_index,
+        store_commit_index,
+        store_applied_index,
+        store_data_persisted_index,
+        store_truncated_index,
+        store_budget_index,
+        store_raft_state,
+    ) = {
+        let store = peer.get_store();
+        (
+            store
+                .raft_state
+                .last_preprocessed_index
+                .max(peer.preprocessed_index),
+            store.last_index(),
+            store.commit_index(),
+            store.applied_index(),
+            store.data_persisted_log_index().unwrap_or_default(),
+            store.truncated_index(),
+            store.witness_budget_index(),
+            store.raft_state,
+        )
+    };
+    if suffix.base_index != base_index
+        || suffix.base_term == 0
+        || store_last_index < plan.source_index
+        || store_commit_index > store_last_index
+    {
+        return Err(box_err!("stale witness pre-step suffix"));
+    }
+    let mut combined = reconcile_witness_append(suffix, raft_message)?;
+    let final_last_index = combined
+        .last()
+        .map_or(base_index, |entry| entry.get_index());
+    let final_commit = cmp::max(
+        store_commit_index,
+        cmp::min(raft_message.get_commit(), final_last_index),
+    );
+    if final_commit > final_last_index || plan.source_index > final_commit {
+        return Err(box_err!("witness drain source is not committed locally"));
+    }
+    if combined.iter().any(|entry| {
+        entry.get_index() > plan.source_index && super::witness_pressure::is_business_entry(entry)
+    }) {
+        return Err(box_err!("witness drain suffix contains future business"));
+    }
+    let committed_len = combined.partition_point(|entry| entry.get_index() <= final_commit);
+    combined.truncate(committed_len);
+
+    let projection = project_witness_metadata(
+        &PreprocessRef::from_peer(peer),
+        raft,
+        cfg,
+        destroying,
+        frontier,
+        &combined,
+    )?;
+    let peer_id = peer.peer_id();
+    let region_id = projection.region.get_id();
+    let keyspace_id = projection.metadata.range.keyspace_id;
+    let current_shard_meta_bytes = u64::try_from(projection.metadata.marshal().len())
+        .map_err(|_| crate::Error::Other(box_err!("Witness ShardMeta size overflow")))?;
+    let maximum_full_snapshot_targets = u64::try_from(
+        projection
+            .region
+            .get_peers()
+            .iter()
+            .filter(|member| !member.get_is_witness() && member.get_role() != PeerRole::Learner)
+            .count(),
+    )
+    .map_err(|_| crate::Error::Other(box_err!("Witness Full target count overflow")))?;
+    let mut triggering_bound = projection.batch;
+    for entry in raft_message.get_entries() {
+        triggering_bound.append_raft_log(peer_id, region_id, keyspace_id, entry);
+    }
+    let mut budget_index = store_budget_index;
+    for entry in raft_message.get_entries() {
+        if super::witness_log_budget::entry_adds_witness(entry)
+            && entry.get_index() > store_applied_index
+        {
+            budget_index =
+                Some(budget_index.map_or(entry.get_index(), |old| old.min(entry.get_index())));
+        }
+    }
+    if let Some(index) = budget_index {
+        triggering_bound.set_state(
+            peer_id,
+            region_id,
+            keyspace_id,
+            super::witness_log_budget::REQUIRED_KEY,
+            &index.to_le_bytes(),
+        );
+    }
+    let mut raft_state = store_raft_state;
+    if raft_message.get_term() > raft_state.term {
+        raft_state.term = raft_message.get_term();
+        raft_state.vote = 0;
+    }
+    raft_state.commit = final_commit;
+    raft_state.last_index = final_last_index;
+    raft_state.last_preprocessed_index = projection.preprocessed_index;
+    write_raft_state(
+        &mut triggering_bound,
+        peer_id,
+        &projection.metadata,
+        &raft_state,
+    );
+    canonicalize_witness_ready_metadata(&mut triggering_bound, &mut vec![])?;
+    let io = plan.complete_owner_io_limits(
+        raft,
+        WitnessOwnerFiniteBatches {
+            triggering_ready: &triggering_bound,
+            terminal_bound: &projection.terminal_bound,
+            region_id,
+            peer_id,
+        },
+        current_shard_meta_bytes,
+        maximum_full_snapshot_targets,
+    )?;
+    let business_bytes = raft_message
+        .get_entries()
+        .iter()
+        .filter(|entry| super::witness_pressure::is_business_entry(entry))
+        .try_fold(0u64, |bytes, entry| {
+            bytes.checked_add(entry.get_data().len() as u64)
+        })
+        .ok_or_else(|| crate::Error::Other(box_err!("Witness business byte overflow")))?
+        .max(1);
+    let candidate = DrainOwnerRecord::candidate(
+        &projection.region,
+        peer_id,
+        raft_message.get_term(),
+        DrainStart {
+            data_persisted_index: store_data_persisted_index,
+            truncated_index: store_truncated_index,
+            last_index: store_last_index,
+        },
+        DrainLimits { business_bytes, io },
+    )?;
+    Ok(WitnessPreStepOwnerPlan {
+        plan_id: plan.id,
+        candidate,
+    })
+}
+
+fn reconcile_witness_append(
+    suffix: WitnessSuffixEntries,
+    message: &eraftpb::Message,
+) -> Result<Vec<Entry>> {
+    if suffix.entries.iter().enumerate().any(|(offset, entry)| {
+        entry.get_index() != suffix.base_index + offset as u64 + 1 || entry.get_term() == 0
+    }) || message
+        .get_entries()
+        .iter()
+        .enumerate()
+        .any(|(offset, entry)| {
+            entry.get_index() != message.get_index() + offset as u64 + 1 || entry.get_term() == 0
+        })
+        || message.get_index() < suffix.base_index
+    {
+        return Err(box_err!("non-contiguous witness pre-step suffix"));
+    }
+    let previous_term = if message.get_index() == suffix.base_index {
+        Some(suffix.base_term)
+    } else {
+        message
+            .get_index()
+            .checked_sub(suffix.base_index + 1)
+            .and_then(|offset| suffix.entries.get(offset as usize))
+            .map(|entry| entry.get_term())
+    };
+    if previous_term != Some(message.get_log_term()) {
+        return Err(box_err!("witness pre-step prev_log_term mismatch"));
+    }
+    let mut combined = suffix.entries;
+    for entry in message.get_entries() {
+        let offset = entry
+            .get_index()
+            .checked_sub(suffix.base_index + 1)
+            .ok_or_else(|| crate::Error::Other(box_err!("witness Append index underflow")))?;
+        let offset = usize::try_from(offset)
+            .map_err(|_| crate::Error::Other(box_err!("witness Append offset overflow")))?;
+        match combined.get(offset) {
+            Some(current) if current.get_term() == entry.get_term() => {}
+            Some(_) => {
+                combined.truncate(offset);
+                combined.push(entry.clone());
+            }
+            None if offset == combined.len() => combined.push(entry.clone()),
+            None => return Err(box_err!("witness Append contains a log gap")),
+        }
+    }
+    Ok(combined)
 }
 
 /// Project a complete, contiguous pending suffix without mutating the peer,
@@ -204,8 +479,22 @@ pub fn project_witness_metadata(
             .checked_add(1)
             .ok_or_else(|| crate::Error::Other(box_err!("witness metadata suffix overflow")))?;
     }
+    let region = shadow
+        .preprocessed_region
+        .as_ref()
+        .unwrap_or(&shadow.region);
+    let metadata = shadow.shard_meta.as_ref().unwrap();
+    let terminal_bound = project_witness_terminal_bound(
+        raft,
+        &batch,
+        shadow.peer.get_id(),
+        region,
+        metadata,
+        shadow.pending_merge_state.clone(),
+    )?;
     Ok(WitnessMetadataProjection {
         batch,
+        terminal_bound,
         region: shadow.preprocessed_region.unwrap_or(shadow.region),
         metadata: shadow.shard_meta.unwrap(),
         preprocessed_index: shadow.preprocessed_index,
@@ -297,8 +586,17 @@ pub fn project_witness_snapshot(
         rfengine::WITNESS_APPLY_STATE_KEY,
         &RaftApplyState::new(index, term).marshal(),
     );
+    let terminal_bound = project_witness_terminal_bound(
+        raft,
+        &batch,
+        peer_id,
+        &region,
+        &metadata,
+        shadow.pending_merge_state,
+    )?;
     Ok(WitnessMetadataProjection {
         batch,
+        terminal_bound,
         region,
         metadata,
         preprocessed_index: index,
@@ -517,13 +815,23 @@ pub(crate) fn project_witness_ready(
         write_raft_state(&mut batch, peer_id, metadata, &shadow.raft_state);
     }
     canonicalize_witness_ready_metadata(&mut batch, &mut effects.dfs_file_adoptions)?;
-    let terminal_bound = project_witness_terminal_bound(raft, &batch, &shadow)?;
-    let epoch = shadow
+    let region = shadow
         .preprocessed_region
         .as_ref()
-        .unwrap_or(&shadow.region)
-        .get_region_epoch()
-        .clone();
+        .unwrap_or(&shadow.region);
+    let metadata = shadow
+        .shard_meta
+        .as_ref()
+        .ok_or_else(|| crate::Error::Other(box_err!("witness terminal bound has no ShardMeta")))?;
+    let terminal_bound = project_witness_terminal_bound(
+        raft,
+        &batch,
+        shadow.peer.get_id(),
+        region,
+        metadata,
+        shadow.pending_merge_state.clone(),
+    )?;
+    let epoch = region.get_region_epoch().clone();
     Ok(WitnessReadyProjection {
         batch,
         terminal_bound,
@@ -541,17 +849,11 @@ pub(crate) fn project_witness_ready(
 fn project_witness_terminal_bound(
     raft: &RfEngine,
     projected_ready: &WriteBatch,
-    shadow: &ShadowMetadata,
+    peer_id: u64,
+    region: &metapb::Region,
+    metadata: &ShardMeta,
+    pending_merge_state: Option<MergeState>,
 ) -> Result<WriteBatch> {
-    let region = shadow
-        .preprocessed_region
-        .as_ref()
-        .unwrap_or(&shadow.region);
-    let metadata = shadow
-        .shard_meta
-        .as_ref()
-        .ok_or_else(|| crate::Error::Other(box_err!("witness terminal bound has no ShardMeta")))?;
-    let peer_id = shadow.peer.get_id();
     let region_id = region.get_id();
     let keyspace_id = metadata.range.keyspace_id;
     let mut terminal = WriteBatch::new();
@@ -598,7 +900,7 @@ fn project_witness_terminal_bound(
         peer_id,
         region,
         PeerState::Tombstone,
-        shadow.pending_merge_state.clone(),
+        pending_merge_state,
     );
     Ok(terminal)
 }

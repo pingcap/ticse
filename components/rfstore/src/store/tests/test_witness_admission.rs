@@ -18,6 +18,7 @@ use crate::store::{
     witness_drain::{
         DrainLimits, DrainOwnerRecord, DrainReady, DrainSelection, DrainStart, StoreDrainOwner,
     },
+    witness_suffix::WitnessSuffixEntries,
 };
 
 fn fixture() -> (Engines, PeerFsm, tempfile::TempDir) {
@@ -125,6 +126,127 @@ fn metadata_entry(change: &kvenginepb::ChangeSet, index: u64) -> Entry {
     entry.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
     entry.set_data(request.write_to_bytes().unwrap().into());
     entry
+}
+
+fn pre_step_message(fsm: &PeerFsm, source_index: u64, entry: Entry) -> (RaftMessage, uuid::Uuid) {
+    let plan_id = uuid::Uuid::new_v4();
+    let mut plan = kvproto::raft_serverpb::WitnessDrainPlan::default();
+    plan.set_format_version(super::super::witness_drain_plan::WITNESS_DRAIN_PLAN_FORMAT_VERSION);
+    plan.set_plan_id(plan_id.as_bytes().to_vec());
+    plan.set_source_applied_index(source_index);
+    plan.set_source_commit_index(source_index);
+    plan.set_source_last_index(source_index);
+    plan.set_flush_ledger_incarnation(1);
+    plan.set_flush_ledger_revision(1);
+    plan.set_writable_generation(1);
+    plan.set_writable_write_sequence(1);
+    plan.set_flush_change_sets(1);
+    plan.set_flush_change_set_bytes(1024);
+    plan.set_flush_l0_files(1);
+    plan.set_max_flush_change_set_bytes(1024);
+    let mut pressure = kvproto::raft_serverpb::WitnessLogPressure::default();
+    pressure.set_session_id(uuid::Uuid::new_v4().as_bytes().to_vec());
+    pressure.set_request_id(1);
+    pressure.set_drain_plan(plan);
+
+    let store = fsm.peer.get_store();
+    let mut raft = eraftpb::Message::default();
+    raft.set_msg_type(eraftpb::MessageType::MsgAppend);
+    raft.set_from(2);
+    raft.set_to(1);
+    raft.set_term(fsm.peer.term());
+    raft.set_index(store.last_index());
+    raft.set_log_term(store.last_term());
+    raft.set_commit(entry.get_index());
+    raft.set_entries(vec![entry].into());
+    let mut message = RaftMessage::default();
+    message.set_region_id(fsm.peer.region_id);
+    message.set_region_epoch(fsm.peer.region().get_region_epoch().clone());
+    message.set_from_peer(fsm.peer.region().get_peers()[1].clone());
+    message.set_to_peer(fsm.peer.peer.clone());
+    message.set_message(raft);
+    message.set_witness_log_pressure(pressure);
+    (message, plan_id)
+}
+
+#[test]
+fn test_witness_pre_step_prices_sealed_source_and_rejects_unknown_future_business() {
+    let (engines, mut fsm, _directory) = fixture_with_io_budget(true);
+    let before = durable_states(&engines.raft);
+    let base_index = fsm.peer.get_store().last_index();
+    let base_term = fsm.peer.get_store().last_term();
+    let mut control = Entry::default();
+    control.set_index(base_index + 1);
+    control.set_term(fsm.peer.term());
+    let (message, plan_id) = pre_step_message(&fsm, base_index, control);
+    let admission = WitnessMetadataAdmission::default();
+    let frontier = admission.capture(|_| {});
+    let projection = project_witness_pre_step_append(
+        &mut fsm.peer,
+        &engines.raft,
+        &Config::default(),
+        &std::collections::HashSet::new(),
+        &frontier,
+        WitnessSuffixEntries {
+            base_index,
+            base_term,
+            entries: vec![],
+            encoded_bytes: 0,
+        },
+        &message,
+    )
+    .unwrap();
+    assert_eq!(projection.plan_id(), plan_id);
+    assert!(!projection.owner_id().is_nil());
+    let candidate = projection.into_candidate();
+    assert_eq!(candidate.region_id(), 1);
+    assert_eq!(candidate.peer_id(), 1);
+    assert!(candidate.limits().io.log_entries > 0);
+    assert!(candidate.limits().io.ready_batches > 1);
+    assert_eq!(durable_states(&engines.raft), before);
+
+    let mut business = Entry::default();
+    business.set_index(base_index + 1);
+    business.set_term(fsm.peer.term());
+    business.set_data(vec![1].into());
+    let (message, _) = pre_step_message(&fsm, base_index, business);
+    project_witness_pre_step_append(
+        &mut fsm.peer,
+        &engines.raft,
+        &Config::default(),
+        &std::collections::HashSet::new(),
+        &frontier,
+        WitnessSuffixEntries {
+            base_index,
+            base_term,
+            entries: vec![],
+            encoded_bytes: 0,
+        },
+        &message,
+    )
+    .unwrap_err();
+
+    let mut control = Entry::default();
+    control.set_index(base_index + 1);
+    control.set_term(fsm.peer.term());
+    let (message, _) = pre_step_message(&fsm, base_index + 1, control);
+    project_witness_pre_step_append(
+        &mut fsm.peer,
+        &engines.raft,
+        &Config::default(),
+        &std::collections::HashSet::new(),
+        &frontier,
+        WitnessSuffixEntries {
+            base_index,
+            base_term,
+            entries: vec![],
+            encoded_bytes: 0,
+        },
+        &message,
+    )
+    .unwrap_err();
+    assert_eq!(durable_states(&engines.raft), before);
+    mark_shutdown();
 }
 
 fn online(engines: &Engines, fsm: &mut PeerFsm, entries: &[Entry]) -> WriteBatch {

@@ -1683,11 +1683,17 @@ for each Full target it charges all eight growing pin images and all eight
 late-ACK shrinking images (N² full ChangeSet payloads), plus their Region/Store
 state batches and a per-Ready WAL limit check. The typed complete-quote builder
 combines those bounds with the exact projected triggering Ready/local suffix,
-a conservative key-complete terminal tombstone bound, future flush work, and an initial GC
-round plus one checkpoint-driven GC round per future ChangeSet. Constructing
-that quote does not reserve capacity; the production selector must still build
-and revalidate both exact batches before reserving one all-copy RFEngine owner
-bundle.
+a conservative key-complete terminal tombstone bound, future flush work, and an
+initial GC round plus one checkpoint-driven GC round per future ChangeSet.
+Constructing that quote does not reserve capacity; the production selector must
+still build and revalidate both exact batches before reserving one all-copy
+RFEngine owner bundle. The pre-step projector reconciles a parked Append
+against the bounded local suffix and its frontier term, requires the sealed
+Full source to be locally committed, rejects business entries after that
+source, projects committed metadata and returns a fully priced but unselected
+owner candidate. It neither steps Raft nor reserves IO; worker integration must
+still revalidate the suffix identity and atomically select the candidate before
+dispatch.
 The fixed Store owner marker is an overlay on every owner-funded Region/state
 batch, not an independent Ready sequence: its exact RFEngine bytes repeat for
 each bounded batch, its Store peer image adds to a Region-only batch, and its
