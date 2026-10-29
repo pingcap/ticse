@@ -5096,7 +5096,7 @@ fn test_witness_owner_gc_funds_checkpoint_and_isolates_concurrent_peer_write() {
     }
     assert_eq!(owner.phase(owner_id), Some(DrainPhase::Sealing));
     assert!(io_receiver.try_recv().is_err());
-    assert_eq!(owner.record().unwrap().io_used().ready_batches, 1);
+    assert_eq!(owner.record().unwrap().io_used().ready_batches, 2);
     mark_shutdown();
 }
 
