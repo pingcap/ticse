@@ -2444,8 +2444,21 @@ impl IoWorker {
             )
             .expect("validate Store drain IO task before merge");
             if !task.raft_wb.is_empty() {
+                #[cfg(test)]
+                eprintln!(
+                    "io-worker-test: merge batch old_peers={} task_peers={} task_bytes={}",
+                    self.wb.len(),
+                    task.raft_wb.len(),
+                    task.raft_wb.estimated_size()
+                );
                 let wb = mem::take(&mut task.raft_wb);
                 self.wb.merge_write_batch(wb);
+                #[cfg(test)]
+                eprintln!(
+                    "io-worker-test: batch merged peers={} bytes={}",
+                    self.wb.len(),
+                    self.wb.estimated_size()
+                );
             }
             snapshots.append(&mut task.dfs_file_adoptions);
             // Waterfall metrics: record the timestamp right before persisting raft entries.
