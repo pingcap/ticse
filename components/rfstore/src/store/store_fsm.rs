@@ -3932,6 +3932,14 @@ mod tests {
                     ready_batches: 16,
                     manifest_growth_bytes: 1 << 20,
                 },
+                recovery_io: OwnerIoLimits {
+                    uncompressed_bytes: 1 << 17,
+                    log_entries: 16,
+                    peer_images: 2,
+                    ready_batches: 4,
+                    manifest_growth_bytes: 1 << 17,
+                },
+                full_control_entries: 8,
             },
         )
         .unwrap();
@@ -3952,6 +3960,7 @@ mod tests {
                     term: 6,
                     epoch: region.get_region_epoch(),
                     entries: &[entry],
+                    recovery_control: false,
                 },
                 &mut batch,
             )
@@ -3991,6 +4000,7 @@ mod tests {
                     term: 6,
                     epoch: region.get_region_epoch(),
                     entries: &[],
+                    recovery_control: true,
                 },
                 &mut batch,
             )

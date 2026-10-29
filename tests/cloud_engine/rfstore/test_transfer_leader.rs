@@ -253,6 +253,7 @@ fn recover_lagging_full_voter_without_pd(fixed_stores: bool) {
     use tikv_util::{HandyRwLock, config::ReadableDuration, store::new_witness_peer};
 
     let mut cluster = new_node_cluster(0, 3);
+    let healthy_disk_stats = cluster.cfg.raft_store.witness_disk_stats_for_test;
     cluster.cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(20);
     cluster.cfg.raft_store.raft_heartbeat_ticks = 2;
     cluster.cfg.raft_store.raft_election_timeout_ticks = 10;
@@ -301,12 +302,25 @@ fn recover_lagging_full_voter_without_pd(fixed_stores: bool) {
         sleep_ms(10);
     }
     assert!(cluster.raft_state(3, 3).unwrap().get_last_index() < committed);
-    if fixed_stores {
-        // Recreate W's GlobalContext, including an empty remote capability
-        // cache, before PD goes down. Recovery must use only existing members.
-        restart_recovery_witness(&mut cluster, true);
-        shard_must_not_exist(&cluster.get_engine(2), region_id);
+    // Select and durably publish the finite Store owner before the outage.
+    // The subsequent election, repair and transfer must consume its protected
+    // recovery sub-budget while PD remains unavailable.
+    let capacity = healthy_disk_stats.unwrap().0;
+    cluster.cfg.raft_store.witness_disk_stats_for_test = Some((capacity, capacity / 10));
+    restart_recovery_witness(&mut cluster, fixed_stores);
+    let started = std::time::Instant::now();
+    while cluster
+        .get_raft_engine(2)
+        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+        .is_none()
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "critical W did not durably publish its Store owner"
+        );
+        sleep_ms(10);
     }
+    shard_must_not_exist(&cluster.get_engine(2), region_id);
 
     // Drop the first TimeoutNow to exercise autonomous retry after raft-rs'
     // transfer timeout, while observing that W really performs the handoff.
@@ -544,6 +558,18 @@ fn recover_full_voter_from_snapshot_without_pd(fixed_stores: bool) {
         cluster.truncated_state(2, 2).unwrap().get_index(),
         snapshot_index
     );
+    let started = std::time::Instant::now();
+    while cluster
+        .get_raft_engine(2)
+        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+        .is_some()
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "completed checkpoint owner was not reclaimed"
+        );
+        sleep_ms(10);
+    }
     assert!(
         cluster
             .get_raft_engine(2)
@@ -579,6 +605,24 @@ fn recover_full_voter_from_snapshot_without_pd(fixed_stores: bool) {
         .is_none_or(|state| state.get_applied_index() < committed)
     {
         assert!(started.elapsed() < Duration::from_secs(10));
+        sleep_ms(10);
+    }
+    // Re-enter critical pressure only after the unflushed suffix is durable on
+    // W. This selects the finite owner without moving the DFS checkpoint, so
+    // recovery must use both the snapshot and the retained suffix from the
+    // protected election/transfer IO window.
+    cluster.cfg.raft_store.witness_disk_stats_for_test = Some((capacity, capacity / 10));
+    restart_recovery_witness(&mut cluster, fixed_stores);
+    let started = std::time::Instant::now();
+    while cluster
+        .get_raft_engine(2)
+        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+        .is_none()
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "critical W did not publish an owner before snapshot recovery"
+        );
         sleep_ms(10);
     }
     region = pd.get_region(b"baseline").unwrap();

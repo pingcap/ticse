@@ -1617,6 +1617,14 @@ fn test_witness_owner_post_apply_prepays_and_isolates_control_cursor() {
                 ready_batches: 2,
                 manifest_growth_bytes: 1 << 20,
             },
+            recovery_io: OwnerIoLimits {
+                uncompressed_bytes: 1 << 17,
+                log_entries: 16,
+                peer_images: 2,
+                ready_batches: 1,
+                manifest_growth_bytes: 1 << 17,
+            },
+            full_control_entries: 8,
         },
     )
     .unwrap();
@@ -4956,6 +4964,14 @@ fn test_witness_owner_gc_funds_checkpoint_and_isolates_concurrent_peer_write() {
                 ready_batches: 2,
                 manifest_growth_bytes: 1 << 20,
             },
+            recovery_io: OwnerIoLimits {
+                uncompressed_bytes: 1 << 17,
+                log_entries: 16,
+                peer_images: 2,
+                ready_batches: 1,
+                manifest_growth_bytes: 1 << 17,
+            },
+            full_control_entries: 8,
         },
     )
     .unwrap();
@@ -5069,9 +5085,17 @@ fn test_witness_owner_gc_budget_failure_does_not_advance_memory() {
                 uncompressed_bytes: 1 << 20,
                 log_entries: 64,
                 peer_images: 2,
-                ready_batches: 1,
+                ready_batches: 2,
                 manifest_growth_bytes: 1 << 20,
             },
+            recovery_io: OwnerIoLimits {
+                uncompressed_bytes: 1 << 17,
+                log_entries: 16,
+                peer_images: 2,
+                ready_batches: 1,
+                manifest_growth_bytes: 1 << 17,
+            },
+            full_control_entries: 8,
         },
     )
     .unwrap();
@@ -5205,9 +5229,17 @@ fn test_witness_owner_gc_crash_child() {
                 uncompressed_bytes: 1 << 20,
                 log_entries: 64,
                 peer_images: 2,
-                ready_batches: 1,
+                ready_batches: 2,
                 manifest_growth_bytes: 1 << 20,
             },
+            recovery_io: OwnerIoLimits {
+                uncompressed_bytes: 1 << 17,
+                log_entries: 16,
+                peer_images: 2,
+                ready_batches: 1,
+                manifest_growth_bytes: 1 << 17,
+            },
+            full_control_entries: 8,
         },
     )
     .unwrap();

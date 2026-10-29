@@ -16,7 +16,9 @@ use rfengine::{
 };
 use uuid::Uuid;
 
-use super::witness_drain::{include_drain_owner_marker_io, valid_owner_store_state};
+use super::witness_drain::{
+    include_drain_owner_marker_io, include_existing_drain_owner_marker_io, valid_owner_store_state,
+};
 use crate::{Error, Result};
 
 pub(crate) const WITNESS_DRAIN_PLAN_FORMAT_VERSION: u32 = 2;
@@ -39,6 +41,18 @@ const RECOVERY_ROOT_ITEM_FRAMING_BYTES: u64 = 16;
 // One LogOnly GC batch rewrites the final ShardMeta, Region/control state and
 // truncation cursor. The dynamic final ShardMeta image is charged separately.
 const WITNESS_GC_READY_FIXED_BYTES: u64 = 4096;
+// One failed Full leader can force W through candidate hard-state writes, a
+// current-term no-op, F catch-up, typed transfer and the replacement Full's
+// no-op. Repeated elections remain finite: after this many incomplete rounds
+// the owner fails closed rather than manufacturing a new disk allowance.
+pub(crate) const MAX_RECOVERY_ELECTION_ROUNDS: u64 = 16;
+const RECOVERY_READY_BATCHES_PER_ROUND: u64 = 8;
+const RECOVERY_LOG_ENTRIES_PER_ROUND: u64 = 2;
+// A Ready can combine a recovery no-op with already quoted Full flush control
+// entries. Reserve a small bounded number of complete metadata projections;
+// pure election/transfer Readies use only the fixed state allowance.
+const MAX_RECOVERY_MIXED_READY_BATCHES: u64 = 4;
+const RECOVERY_CONTROL_READY_FIXED_BYTES: u64 = 8192;
 
 /// Finite batches that the W selector can construct only after projecting the
 /// bounded local suffix and triggering Append. The trigger is exact; terminal
@@ -49,6 +63,16 @@ pub(crate) struct WitnessOwnerFiniteBatches<'a> {
     pub(crate) terminal_bound: &'a WriteBatch,
     pub(crate) region_id: u64,
     pub(crate) peer_id: u64,
+}
+
+/// The complete physical ticket and the protected part that only recovery
+/// election/transfer Ready batches may consume. `recovery` is already priced
+/// with the existing fixed-width owner marker, but not its one-time MANIFEST
+/// growth: the triggering Full Ready creates that key before recovery starts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WitnessOwnerIoLimits {
+    pub(crate) total: OwnerIoLimits,
+    pub(crate) recovery: OwnerIoLimits,
 }
 
 /// Full Raft frontier at the instant business input is sealed. A drain plan is
@@ -298,14 +322,83 @@ impl ValidatedWitnessDrainPlan {
         })
     }
 
+    /// Quote the bounded W-election, F-repair and typed-transfer control path.
+    ///
+    /// Most recovery Readies only update Raft state or append an empty no-op.
+    /// A bounded number may also apply an already quoted flush control entry in
+    /// the same Ready, so those batches conservatively carry two final-size
+    /// ShardMeta images. The runtime keeps this component inaccessible to Full
+    /// flush/control Ready batches.
+    pub(crate) fn recovery_control_io_limits(
+        self,
+        raft: &RfEngine,
+        current_shard_meta_bytes: u64,
+    ) -> Result<OwnerIoLimits> {
+        let raw = self.recovery_control_raw_io_limits(current_shard_meta_bytes)?;
+        include_existing_drain_owner_marker_io(raft, raw, 2)
+    }
+
+    fn recovery_control_raw_io_limits(
+        self,
+        current_shard_meta_bytes: u64,
+    ) -> Result<OwnerIoLimits> {
+        if current_shard_meta_bytes == 0 {
+            return Err(invalid_plan("empty Witness recovery-control quote"));
+        }
+        let final_meta_bytes = self
+            .flush
+            .final_shard_meta_bytes_bound(current_shard_meta_bytes)?;
+        let ready_batches = MAX_RECOVERY_ELECTION_ROUNDS
+            .checked_mul(RECOVERY_READY_BATCHES_PER_ROUND)
+            .ok_or_else(|| invalid_plan("Witness recovery Ready count overflow"))?;
+        let log_entries = MAX_RECOVERY_ELECTION_ROUNDS
+            .checked_mul(RECOVERY_LOG_ENTRIES_PER_ROUND)
+            .ok_or_else(|| invalid_plan("Witness recovery log count overflow"))?;
+        let maximum_mixed_ready = final_meta_bytes
+            .checked_mul(2)
+            .and_then(|bytes| bytes.checked_add(RECOVERY_CONTROL_READY_FIXED_BYTES))
+            .ok_or_else(|| invalid_plan("Witness recovery mixed Ready overflow"))?;
+        if maximum_mixed_ready > MAX_PREPAID_WAL_BATCH_SIZE {
+            return Err(invalid_plan(
+                "Witness recovery mixed Ready exceeds RFEngine limit",
+            ));
+        }
+        let uncompressed_bytes = ready_batches
+            .checked_mul(RECOVERY_CONTROL_READY_FIXED_BYTES)
+            .and_then(|bytes| {
+                final_meta_bytes
+                    .checked_mul(2)
+                    .and_then(|image| image.checked_mul(MAX_RECOVERY_MIXED_READY_BATCHES))
+                    .and_then(|images| bytes.checked_add(images))
+            })
+            .ok_or_else(|| invalid_plan("Witness recovery-control bytes overflow"))?;
+        let manifest_growth_bytes = final_meta_bytes
+            .checked_mul(2)
+            .and_then(|bytes| bytes.checked_add(RECOVERY_CONTROL_READY_FIXED_BYTES))
+            .and_then(|bytes| {
+                ready_batches
+                    .checked_mul(96)
+                    .and_then(|rlog| bytes.checked_add(rlog))
+            })
+            .ok_or_else(|| invalid_plan("Witness recovery-control metadata overflow"))?;
+        Ok(OwnerIoLimits {
+            uncompressed_bytes,
+            log_entries,
+            peer_images: 1,
+            ready_batches,
+            manifest_growth_bytes,
+        })
+    }
+
     /// Compose one complete finite physical owner quote without reserving it.
     ///
     /// The triggering Ready already contains the bounded local suffix plus the
     /// parked Append and exact projected topology effects. The terminal bound
     /// is the selector's projected all-log truncation and peer tombstone,
     /// including every state key that finite future work may create. This
-    /// method adds future flush, outgoing snapshot-root and GC sequences, then
-    /// overlays the durable Store owner marker on every batch exactly once.
+    /// method adds future flush, outgoing snapshot-root, GC and bounded
+    /// election/transfer recovery sequences, then overlays the durable Store
+    /// owner marker on every batch exactly once.
     /// Snapshot-root batches already contain a Store0 image, so their marker
     /// does not increase the maximum peer count.
     pub(crate) fn complete_owner_io_limits(
@@ -314,7 +407,7 @@ impl ValidatedWitnessDrainPlan {
         exact: WitnessOwnerFiniteBatches<'_>,
         current_shard_meta_bytes: u64,
         maximum_full_snapshot_targets: u64,
-    ) -> Result<OwnerIoLimits> {
+    ) -> Result<WitnessOwnerIoLimits> {
         let (triggering, triggering_has_store) =
             exact_ready_io_limits(raft, exact.triggering_ready)?;
         validate_terminal_ready(exact.terminal_bound, exact.region_id, exact.peer_id)?;
@@ -327,12 +420,15 @@ impl ValidatedWitnessDrainPlan {
         let snapshots = self
             .recovery_snapshot_io_limits(current_shard_meta_bytes, maximum_full_snapshot_targets)?;
         let gc = self.witness_gc_io_limits(current_shard_meta_bytes)?;
+        let recovery_raw = self.recovery_control_raw_io_limits(current_shard_meta_bytes)?;
+        let recovery = include_existing_drain_owner_marker_io(raft, recovery_raw, 2)?;
 
         let maximum_peer_images_with_marker = [
             marker_peer_images(triggering, triggering_has_store)?,
             marker_peer_images(future_flush, false)?,
             marker_peer_images(snapshots, true)?,
             marker_peer_images(gc, false)?,
+            recovery.peer_images,
             marker_peer_images(terminal, terminal_has_store)?,
         ]
         .iter()
@@ -343,9 +439,11 @@ impl ValidatedWitnessDrainPlan {
             .checked_add(future_flush)
             .and_then(|limits| limits.checked_add(snapshots))
             .and_then(|limits| limits.checked_add(gc))
+            .and_then(|limits| limits.checked_add(recovery_raw))
             .and_then(|limits| limits.checked_add(terminal))
             .map_err(|error| Error::Other(Box::new(error)))?;
-        include_drain_owner_marker_io(raft, combined, maximum_peer_images_with_marker)
+        let total = include_drain_owner_marker_io(raft, combined, maximum_peer_images_with_marker)?;
+        Ok(WitnessOwnerIoLimits { total, recovery })
     }
 }
 
@@ -734,11 +832,14 @@ mod tests {
                 2,
             )
             .unwrap();
-        assert_eq!(limits.log_entries, 5); // two trigger entries + three future commands
-        assert_eq!(limits.peer_images, 2); // Store0 marker overlays the root image
-        assert_eq!(limits.ready_batches, 1 + 6 + 32 + 3 + 1);
-        assert!(limits.uncompressed_bytes > 1024);
-        assert!(limits.manifest_growth_bytes > 1024);
+        assert_eq!(limits.recovery.log_entries, 32);
+        assert_eq!(limits.recovery.ready_batches, 128);
+        assert_eq!(limits.recovery.peer_images, 2);
+        assert_eq!(limits.total.log_entries, 5 + 32); // trigger/flush plus recovery no-ops
+        assert_eq!(limits.total.peer_images, 2); // Store0 marker overlays the root image
+        assert_eq!(limits.total.ready_batches, 1 + 6 + 32 + 3 + 128 + 1);
+        assert!(limits.total.uncompressed_bytes > limits.recovery.uncompressed_bytes);
+        assert!(limits.total.manifest_growth_bytes > 1024);
 
         let mut heartbeat_trigger = WriteBatch::new();
         heartbeat_trigger.set_state(1, 1, 0, b"heartbeat-hard-state", &[0; 32]);
@@ -755,8 +856,8 @@ mod tests {
                 2,
             )
             .unwrap();
-        assert_eq!(heartbeat_limits.log_entries, 3); // future flush commands only
-        assert!(heartbeat_limits.ready_batches > 1);
+        assert_eq!(heartbeat_limits.total.log_entries, 3 + 32);
+        assert!(heartbeat_limits.total.ready_batches > 1);
 
         let mut invalid_terminal = WriteBatch::new();
         crate::store::peer_storage::write_peer_state(

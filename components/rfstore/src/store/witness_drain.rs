@@ -29,21 +29,41 @@ use crate::{Error, Result};
 
 // Store-owned metadata deliberately survives peer removal, like namespace
 // capability fences. Its lifecycle is separate from region tombstone cleanup.
-const ACTIVE_RECORD_VERSION: u64 = 2;
-const TOMBSTONED_RECORD_VERSION: u64 = 3;
-const RECORD_BYTES: usize = 21 * 8 + 16;
+const ACTIVE_RECORD_VERSION: u64 = 4;
+const TOMBSTONED_RECORD_VERSION: u64 = 5;
+// Version, UUID and 31 fixed-width words. Versions 2/3 deliberately fail
+// closed: their physical quote did not reserve recovery-election IO and their
+// shorter marker cannot be expanded safely after disk pressure begins.
+const RECORD_BYTES: usize = 32 * 8 + 16;
 
 /// Add the fixed Store owner marker to every finite Ready/state batch in a
 /// complete plan. The marker shares each batch with Region work, so its bytes
 /// and peer image are an overlay rather than another Ready sequence. Its key
 /// and value keep one fixed shape; only the first write can grow MANIFEST.
-// This is composed by the complete pre-step quote builder in the next slice;
-// keeping it inactive here avoids admitting a plan that omits the other work.
-#[allow(dead_code)]
 pub(crate) fn include_drain_owner_marker_io(
     raft: &RfEngine,
     plan: OwnerIoLimits,
     maximum_peer_images_with_marker: u64,
+) -> Result<OwnerIoLimits> {
+    include_owner_marker_io(raft, plan, maximum_peer_images_with_marker, true)
+}
+
+/// Add repeated fixed-width marker bytes to a sub-plan after the triggering
+/// Ready has already created the Store key. The sub-plan therefore needs no
+/// second MANIFEST-growth allowance for that marker.
+pub(crate) fn include_existing_drain_owner_marker_io(
+    raft: &RfEngine,
+    plan: OwnerIoLimits,
+    maximum_peer_images_with_marker: u64,
+) -> Result<OwnerIoLimits> {
+    include_owner_marker_io(raft, plan, maximum_peer_images_with_marker, false)
+}
+
+fn include_owner_marker_io(
+    raft: &RfEngine,
+    plan: OwnerIoLimits,
+    maximum_peer_images_with_marker: u64,
+    include_manifest_growth: bool,
 ) -> Result<OwnerIoLimits> {
     if plan.ready_batches == 0 || plan.peer_images == 0 {
         return Err(tikv_util::box_err!("empty witness owner IO plan"));
@@ -72,10 +92,15 @@ pub(crate) fn include_drain_owner_marker_io(
         log_entries: plan.log_entries,
         peer_images: maximum_peer_images_with_marker,
         ready_batches: plan.ready_batches,
-        manifest_growth_bytes: plan
-            .manifest_growth_bytes
-            .checked_add(marker.manifest_growth_bytes)
-            .ok_or_else(|| Error::Other(tikv_util::box_err!("owner marker metadata overflow")))?,
+        manifest_growth_bytes: if include_manifest_growth {
+            plan.manifest_growth_bytes
+                .checked_add(marker.manifest_growth_bytes)
+                .ok_or_else(|| {
+                    Error::Other(tikv_util::box_err!("owner marker metadata overflow"))
+                })?
+        } else {
+            plan.manifest_growth_bytes
+        },
     })
 }
 
@@ -132,6 +157,13 @@ pub struct DrainLimits {
     /// control plan. A raw byte sum or per-Region pressure hint is
     /// insufficient.
     pub io: OwnerIoLimits,
+    /// Protected subset of `io` used only by W election, F repair and typed
+    /// leadership transfer. Full flush/control work cannot consume it.
+    pub recovery_io: OwnerIoLimits,
+    /// Number of future SwitchMemTable/flush entries covered by the immutable
+    /// Full drain evidence. The triggering exact Ready is accounted
+    /// separately and does not consume this counter.
+    pub full_control_entries: u64,
 }
 
 /// Log/checkpoint state before the first entry borrows the recovery window.
@@ -154,6 +186,8 @@ pub struct DrainOwnerRecord {
     limits: DrainLimits,
     business_used: u64,
     io_used: OwnerIoUsage,
+    recovery_io_used: OwnerIoUsage,
+    full_control_entries_used: u64,
     required_data_index: u64,
     accepted_through: u64,
     initial_data_index: u64,
@@ -171,9 +205,11 @@ impl DrainOwnerRecord {
         start: DrainStart,
         limits: DrainLimits,
     ) -> Result<Self> {
+        validate_partitioned_io(limits, OwnerIoUsage::default(), OwnerIoUsage::default())?;
         if term == 0
             || region.get_id() == 0
             || limits.business_bytes == 0
+            || limits.full_control_entries == 0
             || limits.io.ready_batches == 0
             || limits.io.log_entries == 0
             || limits.io.peer_images < 2
@@ -198,6 +234,8 @@ impl DrainOwnerRecord {
             limits,
             business_used: 0,
             io_used: OwnerIoUsage::default(),
+            recovery_io_used: OwnerIoUsage::default(),
+            full_control_entries_used: 0,
             required_data_index: start.last_index,
             accepted_through: start.last_index,
             initial_data_index: start.data_persisted_index,
@@ -238,6 +276,28 @@ impl DrainOwnerRecord {
         self.required_data_index
     }
 
+    /// Highest log index already accepted into a funded owner Ready.
+    pub(crate) fn accepted_through(&self) -> u64 {
+        self.accepted_through
+    }
+
+    /// Future Full flush/control entries still covered by the immutable plan.
+    pub(crate) fn remaining_full_control_entries(&self) -> u64 {
+        self.limits
+            .full_control_entries
+            .checked_sub(self.full_control_entries_used)
+            .expect("validated witness control usage")
+    }
+
+    /// Recovery log entries still covered by the protected sub-plan.
+    pub(crate) fn remaining_recovery_log_entries(&self) -> u64 {
+        self.limits
+            .recovery_io
+            .log_entries
+            .checked_sub(self.recovery_io_used.log_entries)
+            .expect("validated witness recovery usage")
+    }
+
     /// Remaining all-copy work after a restart. Completed and uncertain IO is
     /// accounted by fresh physical samples; original limits never replenish.
     pub fn remaining_io(&self) -> Result<OwnerIoLimits> {
@@ -276,10 +336,21 @@ impl DrainOwnerRecord {
             self.limits.io.peer_images,
             self.limits.io.ready_batches,
             self.limits.io.manifest_growth_bytes,
+            self.limits.recovery_io.uncompressed_bytes,
+            self.limits.recovery_io.log_entries,
+            self.limits.recovery_io.peer_images,
+            self.limits.recovery_io.ready_batches,
+            self.limits.recovery_io.manifest_growth_bytes,
             self.io_used.uncompressed_bytes,
             self.io_used.log_entries,
             self.io_used.ready_batches,
             self.io_used.manifest_growth_bytes,
+            self.recovery_io_used.uncompressed_bytes,
+            self.recovery_io_used.log_entries,
+            self.recovery_io_used.ready_batches,
+            self.recovery_io_used.manifest_growth_bytes,
+            self.limits.full_control_entries,
+            self.full_control_entries_used,
         ] {
             value.put_u64_le(word);
         }
@@ -318,25 +389,47 @@ impl DrainOwnerRecord {
             ready_batches: value.get_u64_le(),
             manifest_growth_bytes: value.get_u64_le(),
         };
+        let recovery_io = OwnerIoLimits {
+            uncompressed_bytes: value.get_u64_le(),
+            log_entries: value.get_u64_le(),
+            peer_images: value.get_u64_le(),
+            ready_batches: value.get_u64_le(),
+            manifest_growth_bytes: value.get_u64_le(),
+        };
         let io_used = OwnerIoUsage {
             uncompressed_bytes: value.get_u64_le(),
             log_entries: value.get_u64_le(),
             ready_batches: value.get_u64_le(),
             manifest_growth_bytes: value.get_u64_le(),
         };
-        io.remaining(io_used)
-            .map_err(|error| Error::Other(Box::new(error)))?;
+        let recovery_io_used = OwnerIoUsage {
+            uncompressed_bytes: value.get_u64_le(),
+            log_entries: value.get_u64_le(),
+            ready_batches: value.get_u64_le(),
+            manifest_growth_bytes: value.get_u64_le(),
+        };
+        let full_control_entries = value.get_u64_le();
+        let full_control_entries_used = value.get_u64_le();
+        let limits = DrainLimits {
+            business_bytes: business_limit,
+            io,
+            recovery_io,
+            full_control_entries,
+        };
+        validate_partitioned_io(limits, io_used, recovery_io_used)?;
         if id.is_nil()
             || region_id == 0
             || peer_id == 0
             || term == 0
             || business_limit == 0
+            || full_control_entries == 0
             || io.ready_batches == 0
             || io.log_entries == 0
             || io.peer_images < 2
             || io.uncompressed_bytes < business_limit
             || io.manifest_growth_bytes == 0
             || business_used > business_limit
+            || full_control_entries_used > full_control_entries
             || required_data_index > accepted_through
             || initial_truncated_index > initial_data_index
         {
@@ -351,12 +444,11 @@ impl DrainOwnerRecord {
             peer_id,
             term,
             epoch,
-            limits: DrainLimits {
-                business_bytes: business_limit,
-                io,
-            },
+            limits,
             business_used,
             io_used,
+            recovery_io_used,
+            full_control_entries_used,
             required_data_index,
             accepted_through,
             initial_data_index,
@@ -467,6 +559,14 @@ impl StoreDrainOwner {
         mut candidate: DrainOwnerRecord,
         raft: &RfEngine,
     ) -> Result<DrainSelection> {
+        validate_partitioned_io(
+            candidate.limits,
+            candidate.io_used,
+            candidate.recovery_io_used,
+        )?;
+        if candidate.full_control_entries_used > candidate.limits.full_control_entries {
+            return Err(tikv_util::box_err!("invalid witness Full control usage"));
+        }
         let mut owner = self.owner.lock().unwrap();
         if let Some(current) = owner.as_ref() {
             return Ok(
@@ -642,6 +742,7 @@ impl StoreDrainOwner {
         {
             return Err(tikv_util::box_err!("stale witness drain Ready"));
         }
+        let triggering_ready = current.record.io_used.ready_batches == 0;
         let mut record = current.record.clone();
         if ready.entries.iter().any(|entry| entry.index == 0)
             || ready
@@ -673,14 +774,44 @@ impl StoreDrainOwner {
             }
             record.accepted_through = ready.entries.last().unwrap().index;
         }
+        if !triggering_ready {
+            let additional = ready
+                .entries
+                .iter()
+                .filter(|entry| !entry.data.is_empty())
+                .try_fold(0u64, |count, _| count.checked_add(1))
+                .ok_or_else(|| {
+                    Error::Other(tikv_util::box_err!(
+                        "witness Full control entry count overflow"
+                    ))
+                })?;
+            record.full_control_entries_used = record
+                .full_control_entries_used
+                .checked_add(additional)
+                .ok_or_else(|| {
+                    Error::Other(tikv_util::box_err!("witness Full control usage overflow"))
+                })?;
+        }
         if record.business_used > record.limits.business_bytes {
             return Err(tikv_util::box_err!(
                 "witness drain business window exhausted"
             ));
         }
+        if record.full_control_entries_used > record.limits.full_control_entries {
+            return Err(tikv_util::box_err!(
+                "witness Full control entry window exhausted"
+            ));
+        }
         record.term = ready.term;
         record.epoch = ready.epoch.clone();
-        let mut token = self.fund_write(current, record, batch)?;
+        // The first Ready is the exact triggering batch already priced outside
+        // both future partitions, even when a Heartbeat makes it state-only.
+        let mut token = self.fund_write(
+            current,
+            record,
+            batch,
+            ready.recovery_control && !triggering_ready,
+        )?;
         token.ready_number = Some(ready.number);
         current.last_ready = ready.number;
         Ok(token)
@@ -709,6 +840,7 @@ impl StoreDrainOwner {
                 term: ready.term,
                 epoch: &projected_epoch,
                 entries: ready.entries,
+                recovery_control: ready.recovery_control,
             },
             &mut batch,
         )?;
@@ -821,7 +953,7 @@ impl StoreDrainOwner {
         if tombstone {
             record.state = DrainOwnerState::Tombstoned;
         }
-        let token = self.fund_write(current, record, batch)?;
+        let token = self.fund_write(current, record, batch, false)?;
         if tombstone {
             current.phase = DrainPhase::Tombstoned;
         }
@@ -833,6 +965,7 @@ impl StoreDrainOwner {
         current: &mut CurrentOwner,
         mut record: DrainOwnerRecord,
         batch: &mut WriteBatch,
+        recovery_control: bool,
     ) -> Result<DrainWriteToken> {
         let number = current
             .last_write
@@ -846,7 +979,7 @@ impl StoreDrainOwner {
         // Include a fixed-size marker before funding. The returned usage only
         // changes its fixed-width words; actual WB shape remains unchanged.
         batch.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, &record.encode());
-        record.io_used = match current
+        let io_used = match current
             .bundle
             .as_mut()
             .unwrap()
@@ -860,6 +993,23 @@ impl StoreDrainOwner {
                 return Err(Error::Other(Box::new(error)));
             }
         };
+        let delta = usage_delta(io_used, current.record.io_used)?;
+        if recovery_control {
+            if batch.get_region_peer_map().len() as u64 > record.limits.recovery_io.peer_images {
+                current.phase = DrainPhase::Failed;
+                return Err(tikv_util::box_err!(
+                    "witness recovery Ready exceeds protected peer-image bound"
+                ));
+            }
+            record.recovery_io_used = usage_add(record.recovery_io_used, delta)?;
+        }
+        record.io_used = io_used;
+        if let Err(error) =
+            validate_partitioned_io(record.limits, record.io_used, record.recovery_io_used)
+        {
+            current.phase = DrainPhase::Failed;
+            return Err(error);
+        }
         batch.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, &record.encode());
         current.record = record;
         current.last_write = number;
@@ -1249,6 +1399,9 @@ pub struct DrainReady<'a> {
     pub term: u64,
     pub epoch: &'a RegionEpoch,
     pub entries: &'a [Entry],
+    /// True only for W election/F repair/typed-transfer Ready work. This
+    /// consumes the protected recovery sub-plan rather than Full control IO.
+    pub recovery_control: bool,
 }
 
 /// Caller-observed logical fences; this type is not a backend reclaim proof.
@@ -1287,6 +1440,97 @@ fn plan_covers(held: OwnerIoLimits, required: OwnerIoLimits) -> bool {
         && held.peer_images >= required.peer_images
         && held.ready_batches >= required.ready_batches
         && held.manifest_growth_bytes >= required.manifest_growth_bytes
+}
+
+fn validate_partitioned_io(
+    limits: DrainLimits,
+    io_used: OwnerIoUsage,
+    recovery_io_used: OwnerIoUsage,
+) -> Result<()> {
+    if !plan_covers(limits.io, limits.recovery_io)
+        || limits.recovery_io.uncompressed_bytes == 0
+        || limits.recovery_io.log_entries == 0
+        || limits.recovery_io.peer_images < 2
+        || limits.recovery_io.ready_batches == 0
+        || limits.recovery_io.manifest_growth_bytes == 0
+    {
+        return Err(tikv_util::box_err!("invalid witness recovery IO partition"));
+    }
+    limits
+        .io
+        .remaining(io_used)
+        .map_err(|error| Error::Other(Box::new(error)))?;
+    limits
+        .recovery_io
+        .remaining(recovery_io_used)
+        .map_err(|error| Error::Other(Box::new(error)))?;
+    let non_recovery_limits = limits
+        .io
+        .remaining(limits_as_usage(limits.recovery_io))
+        .map_err(|error| Error::Other(Box::new(error)))?;
+    let non_recovery_used = usage_delta(io_used, recovery_io_used)?;
+    non_recovery_limits
+        .remaining(non_recovery_used)
+        .map_err(|error| Error::Other(Box::new(error)))?;
+    if non_recovery_limits.log_entries == 0 || non_recovery_limits.ready_batches == 0 {
+        return Err(tikv_util::box_err!(
+            "empty witness non-recovery IO partition"
+        ));
+    }
+    Ok(())
+}
+
+fn limits_as_usage(limits: OwnerIoLimits) -> OwnerIoUsage {
+    OwnerIoUsage {
+        uncompressed_bytes: limits.uncompressed_bytes,
+        log_entries: limits.log_entries,
+        ready_batches: limits.ready_batches,
+        manifest_growth_bytes: limits.manifest_growth_bytes,
+    }
+}
+
+fn usage_delta(total: OwnerIoUsage, part: OwnerIoUsage) -> Result<OwnerIoUsage> {
+    Ok(OwnerIoUsage {
+        uncompressed_bytes: total
+            .uncompressed_bytes
+            .checked_sub(part.uncompressed_bytes)
+            .ok_or_else(|| Error::Other(tikv_util::box_err!("owner byte partition underflow")))?,
+        log_entries: total
+            .log_entries
+            .checked_sub(part.log_entries)
+            .ok_or_else(|| Error::Other(tikv_util::box_err!("owner log partition underflow")))?,
+        ready_batches: total
+            .ready_batches
+            .checked_sub(part.ready_batches)
+            .ok_or_else(|| Error::Other(tikv_util::box_err!("owner Ready partition underflow")))?,
+        manifest_growth_bytes: total
+            .manifest_growth_bytes
+            .checked_sub(part.manifest_growth_bytes)
+            .ok_or_else(|| {
+                Error::Other(tikv_util::box_err!("owner metadata partition underflow"))
+            })?,
+    })
+}
+
+fn usage_add(current: OwnerIoUsage, delta: OwnerIoUsage) -> Result<OwnerIoUsage> {
+    Ok(OwnerIoUsage {
+        uncompressed_bytes: current
+            .uncompressed_bytes
+            .checked_add(delta.uncompressed_bytes)
+            .ok_or_else(|| Error::Other(tikv_util::box_err!("owner byte usage overflow")))?,
+        log_entries: current
+            .log_entries
+            .checked_add(delta.log_entries)
+            .ok_or_else(|| Error::Other(tikv_util::box_err!("owner log usage overflow")))?,
+        ready_batches: current
+            .ready_batches
+            .checked_add(delta.ready_batches)
+            .ok_or_else(|| Error::Other(tikv_util::box_err!("owner Ready usage overflow")))?,
+        manifest_growth_bytes: current
+            .manifest_growth_bytes
+            .checked_add(delta.manifest_growth_bytes)
+            .ok_or_else(|| Error::Other(tikv_util::box_err!("owner metadata usage overflow")))?,
+    })
 }
 
 fn matching_owner(current: &mut Option<CurrentOwner>, id: Uuid) -> Result<&mut CurrentOwner> {
@@ -1347,6 +1591,14 @@ mod tests {
                     ready_batches: 16,
                     manifest_growth_bytes: 1 << 20,
                 },
+                recovery_io: OwnerIoLimits {
+                    uncompressed_bytes: 1 << 17,
+                    log_entries: 16,
+                    peer_images: 2,
+                    ready_batches: 4,
+                    manifest_growth_bytes: 1 << 17,
+                },
+                full_control_entries: 8,
             },
         )
         .unwrap()
@@ -1470,6 +1722,7 @@ mod tests {
                     term: 6,
                     epoch: region.get_region_epoch(),
                     entries: &[entry],
+                    recovery_control: false,
                 },
                 &mut batch,
             )
@@ -1502,6 +1755,7 @@ mod tests {
                     term: 6,
                     epoch: region.get_region_epoch(),
                     entries: &[entry],
+                    recovery_control: false,
                 },
                 &mut batch,
             )
@@ -1530,6 +1784,7 @@ mod tests {
                     term: 7,
                     epoch: region.get_region_epoch(),
                     entries: &[],
+                    recovery_control: true,
                 },
                 &mut batch,
             )
@@ -1572,7 +1827,8 @@ mod tests {
         let (_directory, engine) = engine();
         let owner = StoreDrainOwner::load(&engine).unwrap();
         let mut initial = candidate(1, 6);
-        initial.limits.io.ready_batches = 1;
+        initial.limits.io.ready_batches = 2;
+        initial.limits.recovery_io.ready_batches = 1;
         let id = initial.id();
         owner.try_select(initial, &engine).unwrap();
         let region = crate::store::initial_region(1, 1, 1);
@@ -1589,6 +1845,7 @@ mod tests {
                     term: 6,
                     epoch: region.get_region_epoch(),
                     entries: &[noop],
+                    recovery_control: true,
                 },
                 &mut batch,
             )
@@ -1608,6 +1865,7 @@ mod tests {
                     term: 7,
                     epoch: region.get_region_epoch(),
                     entries: &[],
+                    recovery_control: true,
                 },
                 &mut batch,
             )
@@ -1633,6 +1891,92 @@ mod tests {
     }
 
     #[test]
+    fn test_full_control_cannot_consume_protected_recovery_io() {
+        let (_directory, engine) = engine();
+        let owner = StoreDrainOwner::load(&engine).unwrap();
+        let mut initial = candidate(1, 6);
+        initial.limits.io.log_entries = 3;
+        initial.limits.io.ready_batches = 3;
+        initial.limits.recovery_io.log_entries = 1;
+        initial.limits.recovery_io.ready_batches = 1;
+        let id = initial.id();
+        owner.try_select(initial, &engine).unwrap();
+        let region = crate::store::initial_region(1, 1, 1);
+
+        let mut triggering = Entry::default();
+        triggering.set_index(6);
+        triggering.set_term(6);
+        triggering.set_data(vec![1; 16].into());
+        let mut batch = WriteBatch::new();
+        batch.append_raft_log(1, 1, 0, &triggering);
+        let token = owner
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: 1,
+                    term: 6,
+                    epoch: region.get_region_epoch(),
+                    entries: &[triggering],
+                    recovery_control: false,
+                },
+                &mut batch,
+            )
+            .unwrap();
+        engine.write(batch).unwrap();
+        owner.on_persisted(token);
+
+        let mut control = Entry::default();
+        control.set_index(7);
+        control.set_term(6);
+        control.set_data(vec![2; 16].into());
+        control.set_context(crate::store::ProposalContext::CONTROL.to_vec().into());
+        let mut batch = WriteBatch::new();
+        batch.append_raft_log(1, 1, 0, &control);
+        let token = owner
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: 2,
+                    term: 6,
+                    epoch: region.get_region_epoch(),
+                    entries: &[control],
+                    recovery_control: false,
+                },
+                &mut batch,
+            )
+            .unwrap();
+        engine.write(batch).unwrap();
+        owner.on_persisted(token);
+        assert_eq!(owner.record().unwrap().remaining_recovery_log_entries(), 1);
+
+        let mut recovery_noop = Entry::default();
+        recovery_noop.set_index(8);
+        recovery_noop.set_term(7);
+        let mut batch = WriteBatch::new();
+        batch.append_raft_log(1, 1, 0, &recovery_noop);
+        let token = owner
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: 3,
+                    term: 7,
+                    epoch: region.get_region_epoch(),
+                    entries: &[recovery_noop],
+                    recovery_control: true,
+                },
+                &mut batch,
+            )
+            .unwrap();
+        engine.write(batch).unwrap();
+        owner.on_persisted(token);
+        let record = owner.record().unwrap();
+        assert_eq!(record.io_used().log_entries, 3);
+        assert_eq!(record.io_used().ready_batches, 3);
+        assert_eq!(record.remaining_recovery_log_entries(), 0);
+        mark_shutdown();
+    }
+
+    #[test]
     fn test_store_drain_state_write_keeps_reclaim_fenced_until_persisted() {
         let (_directory, engine) = engine();
         let owner = StoreDrainOwner::load(&engine).unwrap();
@@ -1654,6 +1998,7 @@ mod tests {
                     term: 6,
                     epoch: region.get_region_epoch(),
                     entries: &[entry],
+                    recovery_control: false,
                 },
                 &mut ready_batch,
             )
@@ -1729,6 +2074,7 @@ mod tests {
                     term: 6,
                     epoch: region.get_region_epoch(),
                     entries: &[],
+                    recovery_control: true,
                 },
                 &mut batch,
             )
@@ -1756,6 +2102,7 @@ mod tests {
                     term: 7,
                     epoch: region.get_region_epoch(),
                     entries: &[],
+                    recovery_control: true,
                 },
                 &mut rejected,
             )
@@ -1836,6 +2183,7 @@ mod tests {
                     term: 6,
                     epoch: region.get_region_epoch(),
                     entries: &[],
+                    recovery_control: true,
                 },
                 &mut batch,
             )
@@ -1881,6 +2229,7 @@ mod tests {
                         term: 7,
                         epoch: region.get_region_epoch(),
                         entries: &[],
+                        recovery_control: true,
                     },
                     &mut rejected,
                 )
@@ -1998,6 +2347,7 @@ mod tests {
                     term: 6,
                     epoch: region.get_region_epoch(),
                     entries: &[],
+                    recovery_control: true,
                 },
                 &mut first,
             )
@@ -2005,7 +2355,7 @@ mod tests {
         engine.write(first).unwrap();
         owner.on_persisted(token);
 
-        // A crash before the atomic terminal batch persists leaves the v2
+        // A crash before the atomic terminal batch persists leaves the v4
         // active marker and the original peer state unchanged.
         let mut terminal = WriteBatch::new();
         terminal.truncate_raft_log(1, 1, 0, TRUNCATE_ALL_INDEX);

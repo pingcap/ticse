@@ -458,8 +458,10 @@ then enforce it at peer creation, member proposals and snapshot admission. The
 durable Store drain owner is loaded before Store workers start. A LogOnly Store
 re-reserves its unfinished physical IO plan on restart; failed re-reservation
 stops startup, and Full/Legacy cannot ignore a retained owner marker. The
-fixed-size owner record reads legacy v2 active state and encodes a v3 terminal
-state when an owned witness peer is destroyed. Peer tombstone, all-log truncation,
+fixed-size v4/v5 owner record persists separate total/recovery IO counters and
+the remaining Full flush-command count. Legacy v2/v3 records fail startup
+closed: their physical quote omitted recovery-election IO, and expanding their
+shorter marker after pressure begins is unsafe. Peer tombstone, all-log truncation,
 and the terminal Store marker share one isolated prepaid batch. On restart the
 terminal marker requires the matching durable peer tombstone and truncation; it
 keeps the owner claim even though no live peer is loaded. The joined IO worker
@@ -1603,7 +1605,10 @@ Why some defaults differ from upstream raftstore.
 W pressure is carried with ordinary Append/Heartbeat exchanges using a Full
 leader's term/epoch/session/request fence. The Full consumes it before stepping
 the ACK. Critical/unknown feedback pauses business proposals, while checkpoint,
-flush, no-op and membership/topology control remain admissible. A new term or a
+flush, no-op and membership/topology control remain admissible until a finite
+Store owner is selected. After selection, new network log input is restricted
+to quoted SwitchMemTable/flush entries and recovery no-ops; topology/config
+changes wait for the recovered Full leader. A new term or a
 timeout does not clear known critical pressure; a fresh low-resource report or
 removal of that exact W does. An unreachable W does not stop two healthy Fulls.
 Duplicate ACK nonces are obsolete evidence: they neither refresh normal-report
@@ -1685,7 +1690,12 @@ late-ACK shrinking images (N² full ChangeSet payloads), plus their Region/Store
 state batches and a per-Ready WAL limit check. The typed complete-quote builder
 combines those bounds with the exact projected triggering Ready/local suffix,
 a conservative key-complete terminal tombstone bound, future flush work, and an
-initial GC round plus one checkpoint-driven GC round per future ChangeSet.
+initial GC round plus one checkpoint-driven GC round per future ChangeSet. It
+also reserves a finite recovery component for repeated W election hard-state
+writes/no-ops, F catch-up, typed transfer, and the replacement Full's no-op.
+That component is persisted as a protected sub-budget: Full flush/control
+Ready batches are charged only to the non-recovery partition and cannot consume
+the last IO needed to finish recovery.
 Constructing that quote does not reserve capacity. The production selector
 builds and revalidates both exact batches before reserving one all-copy RFEngine
 owner bundle. The pre-step projector reconciles a parked Append or Heartbeat
@@ -1698,7 +1708,13 @@ barrier before scheduling the suffix read. It revalidates the suffix and peer
 identity under the Store metadata frontier, then the IO worker atomically
 selects the candidate. Only a matching successful completion releases the
 packet; `on_raft_message` binds that exact plan UUID and owner UUID before Raft
-step. New peers cannot enter this path because a valid plan requires the W to
+step. While that owner is active, the main worker checks every Append before
+raft-rs: duplicates require the locally retained term, new entries must be
+bounded recovery no-ops or the quoted flush command family, and incoming
+snapshots are rejected. The check is aggregated across one peer inbox so
+several messages cannot spend the same persisted counter. Invalid packets are
+dropped individually, preserving election/transfer messages needed for
+PD-independent recovery. New peers cannot enter this path because a valid plan requires the W to
 have already persisted and acknowledged the sealed source.
 The fixed Store owner marker is an overlay on every owner-funded Region/state
 batch, not an independent Ready sequence: its exact RFEngine bytes repeat for

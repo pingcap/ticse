@@ -678,6 +678,41 @@ pub fn is_business_entry(entry: &Entry) -> bool {
             .contains(super::ProposalContext::CONTROL)
 }
 
+/// Accept only the finite Full work represented by a sealed drain plan.
+/// Encrypted CONTROL entries are limited by the proposer contract to
+/// SwitchMemTable: metadata entries carry PRE_PROCESS and remain parseable on
+/// W. Plaintext entries are checked down to flush/initial-flush ChangeSets so
+/// unrelated compaction, topology or trim work cannot borrow the owner quote.
+pub(crate) fn is_witness_drain_control_entry(entry: &Entry) -> bool {
+    if entry.get_entry_type() != EntryType::EntryNormal || entry.get_data().is_empty() {
+        return false;
+    }
+    let context = super::ProposalContext::from_bytes(entry.get_context());
+    if !context.contains(super::ProposalContext::CONTROL) {
+        return false;
+    }
+    if context.contains(super::ProposalContext::ENCRYPTED) {
+        return !context.contains(super::ProposalContext::PRE_PROCESS);
+    }
+    let Ok(request) = protobuf::parse_from_bytes::<RaftCmdRequest>(entry.get_data()) else {
+        return false;
+    };
+    if request.has_admin_request()
+        || !request.has_custom_request()
+        || request.get_custom_request().get_data().is_empty()
+    {
+        return false;
+    }
+    let log = CustomRaftLog::new_from_data(request.get_custom_request().get_data());
+    match log.get_type() {
+        CustomRaftLogType::SwitchMemTable => true,
+        CustomRaftLogType::EngineMeta => log
+            .get_change_set()
+            .is_ok_and(|change| change.has_flush() || change.has_initial_flush()),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use kvengine::{
@@ -1264,5 +1299,55 @@ mod tests {
         assert!(!is_business_entry(&entry));
         entry.clear_context();
         assert!(is_business_entry(&entry));
+    }
+
+    #[test]
+    fn test_drain_control_entry_accepts_only_switch_and_flush() {
+        let entry = |request: &RaftCmdRequest| {
+            let mut entry = Entry::default();
+            entry.set_index(7);
+            entry.set_term(3);
+            entry.set_data(request.write_to_bytes().unwrap().into());
+            entry.set_context(super::super::ProposalContext::CONTROL.to_vec().into());
+            entry
+        };
+
+        let mut switch = RaftCmdRequest::default();
+        let mut builder = CustomBuilder::new();
+        builder.set_switch_mem_table(9);
+        switch.set_custom_request(builder.build());
+        assert!(is_witness_drain_control_entry(&entry(&switch)));
+
+        let mut flush = RaftCmdRequest::default();
+        let mut change = kvengine::new_change_set(1, 1);
+        change.mut_flush();
+        let mut builder = CustomBuilder::new();
+        builder.set_change_set(&change);
+        flush.set_custom_request(builder.build());
+        assert!(is_witness_drain_control_entry(&entry(&flush)));
+
+        change.clear_flush();
+        change.mut_compaction();
+        let mut builder = CustomBuilder::new();
+        builder.set_change_set(&change);
+        flush.set_custom_request(builder.build());
+        assert!(!is_witness_drain_control_entry(&entry(&flush)));
+
+        let mut admin = RaftCmdRequest::default();
+        admin
+            .mut_admin_request()
+            .set_cmd_type(AdminCmdType::ChangePeerV2);
+        assert!(!is_witness_drain_control_entry(&entry(&admin)));
+
+        let mut encrypted_switch = Entry::default();
+        encrypted_switch.set_data(vec![0; 32].into());
+        encrypted_switch.set_context(
+            (super::super::ProposalContext::CONTROL | super::super::ProposalContext::ENCRYPTED)
+                .to_vec()
+                .into(),
+        );
+        assert!(is_witness_drain_control_entry(&encrypted_switch));
+        encrypted_switch.set_entry_type(EntryType::EntryConfChangeV2);
+        assert!(!is_witness_drain_control_entry(&encrypted_switch));
     }
 }

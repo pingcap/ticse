@@ -3242,6 +3242,17 @@ impl Peer {
             );
         }
         let mut ready = self.raft_group.ready();
+        let recovery_control_ready = ready.entries().iter().any(|entry| {
+            entry.get_entry_type() == raft_proto::eraftpb::EntryType::EntryNormal
+                && entry.get_data().is_empty()
+        }) || ready
+            .entries()
+            .iter()
+            .chain(ready.committed_entries())
+            .all(|entry| {
+                entry.get_entry_type() == raft_proto::eraftpb::EntryType::EntryNormal
+                    && entry.get_data().is_empty()
+            });
         let funded_ready = owner_ready.as_ref().map(|(owner, record)| {
             let projection = witness_admission::project_witness_ready(
                 self,
@@ -3260,6 +3271,7 @@ impl Peer {
                         term: self.term(),
                         epoch: self.region().get_region_epoch(),
                         entries: ready.entries(),
+                        recovery_control: recovery_control_ready,
                     },
                     projection,
                 )

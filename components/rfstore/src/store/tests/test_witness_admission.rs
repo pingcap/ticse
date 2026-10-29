@@ -970,6 +970,14 @@ fn test_projected_owner_ready_binds_multi_peer_writes_and_effects() {
                 ready_batches: 4,
                 manifest_growth_bytes: 1 << 24,
             },
+            recovery_io: rfengine::OwnerIoLimits {
+                uncompressed_bytes: 1 << 20,
+                log_entries: 16,
+                peer_images: 2,
+                ready_batches: 1,
+                manifest_growth_bytes: 1 << 20,
+            },
+            full_control_entries: 8,
         },
     )
     .unwrap();
@@ -987,6 +995,7 @@ fn test_projected_owner_ready_binds_multi_peer_writes_and_effects() {
                 term: fsm.peer.term(),
                 epoch: fsm.peer.region().get_region_epoch(),
                 entries: ready.entries(),
+                recovery_control: false,
             },
             projection,
         )
@@ -1089,6 +1098,14 @@ fn test_active_owner_handle_ready_publishes_projected_split_task() {
                 ready_batches: 4,
                 manifest_growth_bytes: 1 << 24,
             },
+            recovery_io: rfengine::OwnerIoLimits {
+                uncompressed_bytes: 1 << 20,
+                log_entries: 16,
+                peer_images: 2,
+                ready_batches: 1,
+                manifest_growth_bytes: 1 << 20,
+            },
+            full_control_entries: 8,
         },
     )
     .unwrap();

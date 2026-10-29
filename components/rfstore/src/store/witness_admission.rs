@@ -327,7 +327,7 @@ pub(crate) fn project_witness_pre_step_message(
         &raft_state,
     );
     canonicalize_witness_ready_metadata(&mut triggering_bound, &mut [])?;
-    let io = plan.complete_owner_io_limits(
+    let owner_io = plan.complete_owner_io_limits(
         raft,
         WitnessOwnerFiniteBatches {
             triggering_ready: &triggering_bound,
@@ -347,6 +347,11 @@ pub(crate) fn project_witness_pre_step_message(
         })
         .ok_or_else(|| crate::Error::Other(box_err!("Witness business byte overflow")))?
         .max(1);
+    let full_control_entries = plan
+        .flush
+        .change_sets
+        .checked_add(1)
+        .ok_or_else(|| crate::Error::Other(box_err!("Witness control count overflow")))?;
     let candidate = DrainOwnerRecord::candidate(
         &projection.region,
         peer_id,
@@ -356,7 +361,12 @@ pub(crate) fn project_witness_pre_step_message(
             truncated_index: store_truncated_index,
             last_index: store_last_index,
         },
-        DrainLimits { business_bytes, io },
+        DrainLimits {
+            business_bytes,
+            io: owner_io.total,
+            recovery_io: owner_io.recovery,
+            full_control_entries,
+        },
     )?;
     Ok(WitnessPreStepOwnerPlan {
         #[cfg(test)]
