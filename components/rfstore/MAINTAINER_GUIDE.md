@@ -1671,6 +1671,11 @@ batch per future SwitchMemTable/flush command and two final-size ShardMeta
 images per flush Ready, then must append its exact local suffix/metadata
 projection, Store marker, GC/snapshot-root and lifecycle work before reserving
 one all-copy RFEngine owner bundle.
+The fixed Store owner marker is an overlay on every owner-funded Region/state
+batch, not an independent Ready sequence: its exact RFEngine bytes repeat for
+each bounded batch, its Store peer image adds to the same-Ready maximum, and
+its fixed key/value shape can grow the retained MANIFEST only once. Applying
+the sequential-plan `peer_images = max` rule directly would underquote it.
 Pressure responses clear the request's plan payload and acknowledge admission
 only with both the matching plan UUID and the selected Store owner UUID. A
 partial, unsent, stale-session or same-ID/different-evidence acknowledgement is

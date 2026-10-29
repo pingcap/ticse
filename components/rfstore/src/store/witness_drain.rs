@@ -32,6 +32,42 @@ const ACTIVE_RECORD_VERSION: u64 = 2;
 const TOMBSTONED_RECORD_VERSION: u64 = 3;
 const RECORD_BYTES: usize = 21 * 8 + 16;
 
+/// Add the fixed Store owner marker to every finite Ready/state batch in a
+/// complete plan. The marker shares each batch with Region work, so its bytes
+/// and peer image are an overlay rather than another Ready sequence. Its key
+/// and value keep one fixed shape; only the first write can grow MANIFEST.
+pub(crate) fn include_drain_owner_marker_io(
+    raft: &RfEngine,
+    plan: OwnerIoLimits,
+) -> Result<OwnerIoLimits> {
+    if plan.ready_batches == 0 || plan.peer_images == 0 {
+        return Err(tikv_util::box_err!("empty witness owner IO plan"));
+    }
+    let mut marker = WriteBatch::new();
+    marker.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, &[0; RECORD_BYTES]);
+    let marker = raft.owner_io_footprint(&marker)?;
+    debug_assert_eq!(marker.log_entries, 0);
+    debug_assert_eq!(marker.peer_images, 1);
+    debug_assert_eq!(marker.ready_batches, 1);
+    Ok(OwnerIoLimits {
+        uncompressed_bytes: marker
+            .uncompressed_bytes
+            .checked_mul(plan.ready_batches)
+            .and_then(|bytes| plan.uncompressed_bytes.checked_add(bytes))
+            .ok_or_else(|| Error::Other(tikv_util::box_err!("owner marker bytes overflow")))?,
+        log_entries: plan.log_entries,
+        peer_images: plan
+            .peer_images
+            .checked_add(marker.peer_images)
+            .ok_or_else(|| Error::Other(tikv_util::box_err!("owner marker peers overflow")))?,
+        ready_batches: plan.ready_batches,
+        manifest_growth_bytes: plan
+            .manifest_growth_bytes
+            .checked_add(marker.manifest_growth_bytes)
+            .ok_or_else(|| Error::Other(tikv_util::box_err!("owner marker metadata overflow")))?,
+    })
+}
+
 /// Durable owner lifecycle. The version word carries this state without
 /// changing the funded marker's fixed on-disk size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1294,6 +1330,43 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_owner_marker_overlays_every_batch_but_grows_manifest_once() {
+        let (_directory, engine) = engine();
+        let plan = OwnerIoLimits {
+            uncompressed_bytes: 100,
+            log_entries: 3,
+            peer_images: 2,
+            ready_batches: 4,
+            manifest_growth_bytes: 200,
+        };
+        let mut marker = WriteBatch::new();
+        marker.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, &[0; RECORD_BYTES]);
+        let marker = engine.owner_io_footprint(&marker).unwrap();
+        let quoted = include_drain_owner_marker_io(&engine, plan).unwrap();
+        assert_eq!(
+            quoted.uncompressed_bytes,
+            plan.uncompressed_bytes + marker.uncompressed_bytes * plan.ready_batches
+        );
+        assert_eq!(quoted.log_entries, plan.log_entries);
+        assert_eq!(quoted.peer_images, plan.peer_images + 1);
+        assert_eq!(quoted.ready_batches, plan.ready_batches);
+        assert_eq!(
+            quoted.manifest_growth_bytes,
+            plan.manifest_growth_bytes + marker.manifest_growth_bytes
+        );
+
+        include_drain_owner_marker_io(
+            &engine,
+            OwnerIoLimits {
+                ready_batches: u64::MAX,
+                ..plan
+            },
+        )
+        .unwrap_err();
+        mark_shutdown();
     }
 
     #[test]
