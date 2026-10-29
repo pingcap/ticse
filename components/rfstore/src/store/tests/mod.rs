@@ -52,7 +52,7 @@ fn new_test_engines_with_region(region: &metapb::Region) -> (Engines, TempDir) {
     new_test_engines_with_options(region, |_| {})
 }
 
-fn new_test_engines_with_io_budget(region: &metapb::Region) -> (Engines, TempDir) {
+pub(crate) fn new_test_engines_with_io_budget(region: &metapb::Region) -> (Engines, TempDir) {
     new_test_engines_with_options_and_budget(region, |_| {}, true)
 }
 
@@ -259,6 +259,7 @@ pub(crate) fn new_test_raft_ctx(
         cold_store_liveness: Arc::default(),
         store_capabilities: Arc::default(),
         witness_drain_owner: None,
+        witness_metadata_admission: Arc::default(),
         trans: Box::new(trans),
         pd_scheduler,
         gc_scheduler: gc_worker.scheduler(),

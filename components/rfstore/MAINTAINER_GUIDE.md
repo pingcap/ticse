@@ -610,8 +610,13 @@ In raft thread persistence.
 - `persist_states` applies the write batch to rfengine and sends an `IoTask`.
 - `IoTask` contains persisted readies and merged write batches.
 - An owner-funded batch bypasses generic `prepare_io` only when its IO task
-  contains its witness peer and Store owner marker; checkpoint GC may also
-  rewrite the fixed sticky DFS fence in that Store image. Its task token can
+  still matches the exact logical write set captured after funding finalized
+  the Store owner marker. Raw Ready/state tokens remain restricted to the
+  witness peer and permitted Store image. A token minted from the private
+  complete Ready projection may additionally carry its exact split/merge peer
+  images and ordered DFS/dependency effects; the IO boundary validates all of
+  them again and rejects post-prepayment mutation. Checkpoint GC may also
+  rewrite the fixed sticky DFS fence in that Store image. A task token can
   cover state-only control/GC writes with no Raft Ready number, after the
   producer constructs the prospective batch before changing live state.
   `post_apply` flushes earlier Store writes, funds a private prospective control
@@ -1656,9 +1661,12 @@ neither proves metadata durability nor reserves IO.
 Its Admission scene records dependency effects without publishing them,
 resolving encryption keys, or dispatching data/apply work. The separate complete
 Ready projection requires an empty pending Store batch and follows committed
-preprocessing, snapshot, append and final HardState order. Future owner funding
-must normalize unordered metadata fields on both sides, bind the exact write
-set and ordered effects to the actual Ready, then publish the prepaid batch.
+preprocessing, snapshot, append and final HardState order. Moving this private
+projection into owner funding captures the finalized logical write set, Ready
+identity, and ordered effects in the task token. The independent online pass
+must normalize unordered metadata on both sides and match that complete plan
+before publishing; a mismatch poisons the owner because live state may already
+have changed. The IO boundary checks the same binding again.
 Online preprocessing records dependency additions beside the same Store batch
 as DFS adoptions and dependency removals. Additions remain immediate,
 conservative GC pins, but IO never replays them after persistence; their
@@ -1666,7 +1674,11 @@ retained identities exist for exact owner-effect comparison.
 Normalization is owner-only and preserves log payloads and diff/field order.
 The owner schema rejects unknown fields/nonempty maps before constructing ShardMeta;
 matching byte counts or a peer-ID wildcard is unsafe.
-These plans are not IO tickets and production owner admission remains disabled.
+An unfunded projection is not an IO ticket. `handle_raft_ready` uses this path
+only for an already active Store owner: it first drains the earlier Store batch,
+holds the Store-wide frontier through projection and the online pass, and then
+publishes the isolated prepaid task. Production pre-step owner selection remains
+disabled, so ordinary operation cannot create such an owner yet.
 Later apply-cursor and snapshot-root writes require separate finite charges.
 Snapshot replacement clears engine-visible and pending metadata keys; it keeps
 parent dependencies until the new checkpoint and DFS references are durable.

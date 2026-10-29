@@ -13,12 +13,17 @@ use kvproto::{
 };
 use raft_proto::eraftpb::Entry;
 use rfengine::{
-    DRAIN_OWNER_STATE_KEY, OwnerIoBundle, OwnerIoLimits, OwnerIoSession, OwnerIoUsage,
-    PendingReclamation, RfEngine, TRUNCATE_ALL_INDEX, WITNESS_DFS_GC_FENCE_KEY, WriteBatch,
+    DRAIN_OWNER_STATE_KEY, LogicalWriteSet, OwnerIoBundle, OwnerIoLimits, OwnerIoSession,
+    OwnerIoUsage, PendingReclamation, RfEngine, TRUNCATE_ALL_INDEX, WITNESS_DFS_GC_FENCE_KEY,
+    WriteBatch,
 };
 use uuid::Uuid;
 
-use super::{peer_storage::load_last_peer_state, witness_pressure::is_business_entry};
+use super::{
+    peer_storage::load_last_peer_state,
+    witness_admission::{WitnessReadyEffects, WitnessReadyProjection},
+    witness_pressure::is_business_entry,
+};
 use crate::{Error, Result};
 
 // Store-owned metadata deliberately survives peer removal, like namespace
@@ -159,6 +164,10 @@ impl DrainOwnerRecord {
     /// Witness peer covered by the original physical bundle.
     pub fn peer_id(&self) -> u64 {
         self.peer_id
+    }
+    /// Latest Region epoch covered by a funded Ready.
+    pub fn epoch(&self) -> &RegionEpoch {
+        &self.epoch
     }
     /// Immutable original business and all-copy IO limits.
     pub fn limits(&self) -> DrainLimits {
@@ -579,9 +588,67 @@ impl StoreDrainOwner {
         }
         record.term = ready.term;
         record.epoch = ready.epoch.clone();
-        let token = self.fund_write(current, record, batch)?;
+        let mut token = self.fund_write(current, record, batch)?;
+        token.ready_number = Some(ready.number);
         current.last_ready = ready.number;
         Ok(token)
+    }
+
+    /// Fund the exact multi-peer writes and ordered effects constructed by the
+    /// private Ready projector. A raw caller cannot use `prepare_ready` to
+    /// authorize split/merge peers or topology effects.
+    pub(crate) fn prepare_projected_ready(
+        &self,
+        id: Uuid,
+        ready: DrainReady<'_>,
+        projection: WitnessReadyProjection,
+    ) -> Result<FundedWitnessReady> {
+        if projection.number() != ready.number {
+            return Err(tikv_util::box_err!(
+                "witness Ready projection identity changed"
+            ));
+        }
+        let projected_epoch = projection.epoch().clone();
+        let (mut batch, effects) = projection.into_parts();
+        let mut token = self.prepare_ready(
+            id,
+            DrainReady {
+                number: ready.number,
+                term: ready.term,
+                epoch: &projected_epoch,
+                entries: ready.entries,
+            },
+            &mut batch,
+        )?;
+        token.projected_ready = true;
+        token.expected_effects = effects.clone();
+        Ok(FundedWitnessReady {
+            batch,
+            effects,
+            token,
+        })
+    }
+
+    /// Validate the independent online pass before publication. A mismatch is
+    /// a broken pre-step isolation invariant, so the owner is poisoned rather
+    /// than left active for a caller to retry with mutated live state.
+    pub(crate) fn validate_projected_ready(
+        &self,
+        funded: &FundedWitnessReady,
+        actual_batch: &mut WriteBatch,
+        actual_effects: &WitnessReadyEffects,
+    ) -> Result<()> {
+        let result = funded.matches_actual(actual_batch, actual_effects);
+        if result.is_err() && funded.token.generation == self.generation {
+            let mut guard = self.owner.lock().unwrap();
+            if let Some(current) = guard
+                .as_mut()
+                .filter(|current| current.record.id == funded.token.owner)
+            {
+                current.phase = DrainPhase::Failed;
+            }
+        }
+        result
     }
 
     /// Fund an isolated state-only write for the current owner. The caller
@@ -712,6 +779,10 @@ impl StoreDrainOwner {
             region_id: current.record.region_id,
             peer_id: current.record.peer_id,
             number,
+            ready_number: None,
+            projected_ready: false,
+            expected_writes: batch.logical_writes(),
+            expected_effects: WitnessReadyEffects::default(),
         })
     }
 
@@ -1006,11 +1077,76 @@ pub struct DrainWriteToken {
     region_id: u64,
     peer_id: u64,
     number: u64,
+    ready_number: Option<u64>,
+    projected_ready: bool,
+    expected_writes: LogicalWriteSet,
+    expected_effects: WitnessReadyEffects,
 }
 
 impl DrainWriteToken {
     pub(crate) fn peer(&self) -> (u64, u64) {
         (self.region_id, self.peer_id)
+    }
+
+    pub(crate) fn validates_task(
+        &self,
+        batch: &WriteBatch,
+        readies: &[super::PersistReady],
+        dfs_file_adoptions: &[kvenginepb::ChangeSet],
+        add_dependents: &[(u64, u64)],
+        remove_dependents: &[(u64, u64)],
+    ) -> bool {
+        self.expected_writes.matches(batch)
+            && self.expected_effects.dfs_file_adoptions == dfs_file_adoptions
+            && self.expected_effects.add_dependents == add_dependents
+            && self.expected_effects.remove_dependents == remove_dependents
+            && match self.ready_number {
+                Some(number) => {
+                    readies.len() == 1
+                        && readies[0].ready_number == number
+                        && (readies[0].region_id, readies[0].peer_id) == self.peer()
+                }
+                None => readies.is_empty(),
+            }
+    }
+
+    pub(crate) fn authorizes_projected_ready(&self) -> bool {
+        self.projected_ready
+    }
+}
+
+/// A funded projection kept private until the independent online pass produces
+/// exactly the same writes and ordered effects.
+pub(crate) struct FundedWitnessReady {
+    batch: WriteBatch,
+    effects: WitnessReadyEffects,
+    token: DrainWriteToken,
+}
+
+impl FundedWitnessReady {
+    /// Compare the actual online pass with the projection. The owner marker is
+    /// copied only into this disposable actual batch so logical equality also
+    /// binds the final fixed-width owner state written by funding.
+    fn matches_actual(
+        &self,
+        actual_batch: &mut WriteBatch,
+        actual_effects: &WitnessReadyEffects,
+    ) -> Result<()> {
+        let marker = self
+            .batch
+            .get_state(0, DRAIN_OWNER_STATE_KEY)
+            .ok_or_else(|| Error::Other(tikv_util::box_err!("funded Ready has no owner marker")))?;
+        actual_batch.set_state(0, 0, 0, DRAIN_OWNER_STATE_KEY, marker);
+        if !self.batch.same_writes(actual_batch) || self.effects != *actual_effects {
+            return Err(tikv_util::box_err!(
+                "actual witness Ready differs from funded projection"
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn into_parts(self) -> (WriteBatch, WitnessReadyEffects, DrainWriteToken) {
+        (self.batch, self.effects, self.token)
     }
 }
 
@@ -1228,6 +1364,10 @@ mod tests {
             region_id: 1,
             peer_id: 1,
             number: 1,
+            ready_number: None,
+            projected_ready: false,
+            expected_writes: WriteBatch::new().logical_writes(),
+            expected_effects: WitnessReadyEffects::default(),
         });
         assert!(!recovered.logical_reclaim_ready(id, progress()));
         recovered.on_persisted(current_ack);
@@ -1361,6 +1501,10 @@ mod tests {
             region_id: 1,
             peer_id: 1,
             number: 1,
+            ready_number: None,
+            projected_ready: false,
+            expected_writes: WriteBatch::new().logical_writes(),
+            expected_effects: WitnessReadyEffects::default(),
         });
         assert!(!owner.logical_reclaim_ready(id, progress));
         owner.on_persisted(state_token);

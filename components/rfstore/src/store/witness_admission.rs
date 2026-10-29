@@ -318,6 +318,7 @@ pub fn project_witness_snapshot(
 pub struct WitnessReadyProjection {
     batch: WriteBatch,
     number: u64,
+    epoch: metapb::RegionEpoch,
     effects: WitnessReadyEffects,
 }
 
@@ -325,7 +326,7 @@ pub struct WitnessReadyProjection {
 /// persistence; dependency retirement runs after persistence. Additions are
 /// installed when the admitted live preprocessing pass executes. None of these
 /// effects are executed by projection.
-#[derive(Default, Debug, PartialEq)]
+#[derive(Clone, Default, Debug, PartialEq)]
 pub struct WitnessReadyEffects {
     pub dfs_file_adoptions: Vec<kvenginepb::ChangeSet>,
     pub add_dependents: Vec<(u64, u64)>,
@@ -341,6 +342,11 @@ impl WitnessReadyProjection {
     /// Raft Ready identity to bind to the owner's write token.
     pub fn number(&self) -> u64 {
         self.number
+    }
+
+    /// Region epoch after committed preprocessing and snapshot replacement.
+    pub fn epoch(&self) -> &metapb::RegionEpoch {
+        &self.epoch
     }
 
     /// Ordered topology operations to bind to the same owner write token.
@@ -369,7 +375,6 @@ impl WitnessReadyProjection {
 /// any of its fields.
 // Production activation also requires the typed owner/IO contract described
 // above; do not call this only for ordinary appends and bypass topology.
-#[allow(dead_code)]
 pub(crate) fn project_witness_ready(
     peer: &mut super::Peer,
     raft: &RfEngine,
@@ -448,6 +453,7 @@ pub(crate) fn project_witness_ready(
         let (_, change_set) = decode_snap_data(ready.snapshot().get_data())?;
         effects.dfs_file_adoptions.push(change_set);
         shadow.region = snapshot.region;
+        shadow.preprocessed_region = None;
         shadow.shard_meta = Some(snapshot.metadata);
         batch.merge_write_batch(snapshot.batch);
         let metadata = ready.snapshot().get_metadata();
@@ -495,9 +501,16 @@ pub(crate) fn project_witness_ready(
         write_raft_state(&mut batch, peer_id, metadata, &shadow.raft_state);
     }
     canonicalize_witness_ready_metadata(&mut batch, &mut effects.dfs_file_adoptions)?;
+    let epoch = shadow
+        .preprocessed_region
+        .as_ref()
+        .unwrap_or(&shadow.region)
+        .get_region_epoch()
+        .clone();
     Ok(WitnessReadyProjection {
         batch,
         number: ready.number(),
+        epoch,
         effects,
     })
 }

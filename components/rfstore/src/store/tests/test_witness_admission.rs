@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use protobuf::Message;
 use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
@@ -8,22 +8,39 @@ use txn_types::Key;
 
 use super::*;
 use crate::store::{
-    Engines, PeerFsm, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM,
+    Engines, IoWorkerTask, PeerFsm, PersistReady, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM,
     peer_storage::{
         encode_log_only_snap_data, load_engine_meta, load_last_peer_state, load_last_raft_state,
     },
+    peer_worker::validate_prepaid_owner_batch,
     rlog::CustomBuilder,
-    tests::new_test_engines,
+    tests::{new_test_engines, new_test_engines_with_io_budget},
+    witness_drain::{
+        DrainLimits, DrainOwnerRecord, DrainReady, DrainSelection, DrainStart, StoreDrainOwner,
+    },
 };
 
 fn fixture() -> (Engines, PeerFsm, tempfile::TempDir) {
+    fixture_with_io_budget(false)
+}
+
+fn fixture_with_io_budget(budgeted: bool) -> (Engines, PeerFsm, tempfile::TempDir) {
     set_properties(Some(GroupProperties::default()));
-    let (engines, directory) = new_test_engines();
+    let mut base_region = super::super::initial_region(1, 1, 1);
+    base_region.mut_peers()[0].set_is_witness(true);
+    base_region
+        .mut_peers()
+        .push(tikv_util::store::new_peer(2, 2));
+    base_region
+        .mut_peers()
+        .push(tikv_util::store::new_peer(3, 3));
+    let (engines, directory) = if budgeted {
+        new_test_engines_with_io_budget(&base_region)
+    } else {
+        new_test_engines()
+    };
     engines.kv.remove_shard(1);
-    let mut region = super::super::initial_region(1, 1, 1);
-    region.mut_peers()[0].set_is_witness(true);
-    region.mut_peers().push(tikv_util::store::new_peer(2, 2));
-    region.mut_peers().push(tikv_util::store::new_peer(3, 3));
+    let region = base_region;
     let mut batch = WriteBatch::new();
     write_peer_state(&mut batch, 1, &region, PeerState::Normal, None);
     batch.set_state(
@@ -542,6 +559,11 @@ fn committed_ready_with_new_tail(
     fsm: &mut PeerFsm,
     entries: Vec<Entry>,
 ) -> raft::Ready {
+    stage_committed_ready_with_new_tail(engines, fsm, entries);
+    fsm.peer.raft_group.ready()
+}
+
+fn stage_committed_ready_with_new_tail(engines: &Engines, fsm: &mut PeerFsm, entries: Vec<Entry>) {
     let committed = entries.last().unwrap().index;
     let mut ready = append_ready(fsm, entries, committed);
     // raft-rs only releases committed entries after their append is durable.
@@ -576,7 +598,6 @@ fn committed_ready_with_new_tail(
     message.set_commit(committed);
     message.set_entries(vec![entry].into());
     fsm.peer.raft_group.step(message).unwrap();
-    fsm.peer.raft_group.ready()
 }
 
 fn assert_ready_writes_equal(expected: &WriteBatch, actual: &WriteBatch) {
@@ -721,6 +742,216 @@ fn test_witness_ready_projects_split_children_logs_and_final_hard_state() {
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].index, 7);
     });
+    mark_shutdown();
+}
+
+#[test]
+fn test_projected_owner_ready_binds_multi_peer_writes_and_effects() {
+    let (engines, mut fsm, _directory) = fixture_with_io_budget(true);
+    let split = split_entry(fsm.peer.region());
+    let mut ready = committed_ready_with_new_tail(&engines, &mut fsm, vec![split]);
+    let admission = WitnessMetadataAdmission::default();
+    let frontier = admission.capture(|_| {});
+    let projection = project_witness_ready(
+        &mut fsm.peer,
+        &engines.raft,
+        &Config::default(),
+        &Default::default(),
+        &frontier,
+        &ready,
+    )
+    .unwrap();
+
+    let store = fsm.peer.get_store();
+    let candidate = DrainOwnerRecord::candidate(
+        fsm.peer.region(),
+        fsm.peer.peer_id(),
+        fsm.peer.term(),
+        DrainStart {
+            data_persisted_index: store.snapshot_index(),
+            truncated_index: store.truncated_index(),
+            last_index: store.last_index(),
+        },
+        DrainLimits {
+            business_bytes: 1 << 20,
+            io: rfengine::OwnerIoLimits {
+                uncompressed_bytes: 1 << 24,
+                log_entries: 64,
+                peer_images: 32,
+                ready_batches: 4,
+                manifest_growth_bytes: 1 << 24,
+            },
+        },
+    )
+    .unwrap();
+    let owner_id = candidate.id();
+    let owner = StoreDrainOwner::load(&engines.raft).unwrap();
+    assert_eq!(
+        owner.try_select(candidate, &engines.raft).unwrap(),
+        DrainSelection::Selected(owner_id)
+    );
+    let funded = owner
+        .prepare_projected_ready(
+            owner_id,
+            DrainReady {
+                number: ready.number(),
+                term: fsm.peer.term(),
+                epoch: fsm.peer.region().get_region_epoch(),
+                entries: ready.entries(),
+            },
+            projection,
+        )
+        .unwrap();
+
+    // Run the independent online path after funding, then compare every write
+    // and ordered effect before the prepaid task may cross the IO boundary.
+    let mut context = crate::store::tests::new_test_raft_ctx(engines.clone(), None);
+    context.global.store.set_id(1);
+    let role = ready.ss().map(|state| state.raft_state);
+    fsm.peer
+        .handle_raft_committed_entries(&mut context, ready.take_committed_entries(), role);
+    let last_applying = fsm.peer.last_applying_idx;
+    fsm.peer
+        .mut_store()
+        .handle_raft_ready(&mut context, &mut ready, last_applying);
+    canonicalize_witness_ready_metadata(&mut context.raft_wb, &mut context.dfs_file_adoptions)
+        .unwrap();
+    let actual_effects = WitnessReadyEffects {
+        dfs_file_adoptions: context.dfs_file_adoptions.clone(),
+        add_dependents: context.add_dependents.borrow().clone(),
+        remove_dependents: context.remove_dependents.clone(),
+    };
+    owner
+        .validate_projected_ready(&funded, &mut context.raft_wb, &actual_effects)
+        .unwrap();
+    let (mut batch, effects, token) = funded.into_parts();
+    let persisted = PersistReady {
+        region_id: fsm.peer.region_id,
+        peer_id: fsm.peer.peer_id(),
+        ready_number: ready.number(),
+        _commit_idx: fsm.peer.get_store().commit_index(),
+        raft_messages: Vec::new(),
+    };
+    assert_eq!(
+        validate_prepaid_owner_batch(
+            &batch,
+            Some(&token),
+            std::slice::from_ref(&persisted),
+            &effects.dfs_file_adoptions,
+            &effects.add_dependents,
+            &effects.remove_dependents,
+        ),
+        Ok(true)
+    );
+
+    // A caller cannot reuse the same token after changing either a child
+    // image or one ordered topology effect.
+    batch.set_state(999, 999, 0, b"unfunded", b"write");
+    assert_eq!(
+        validate_prepaid_owner_batch(
+            &batch,
+            Some(&token),
+            std::slice::from_ref(&persisted),
+            &effects.dfs_file_adoptions,
+            &effects.add_dependents,
+            &effects.remove_dependents,
+        ),
+        Err("projected Store drain Ready changed after prepayment")
+    );
+    batch.clear_peer(999);
+    let mut changed_adds = effects.add_dependents.clone();
+    changed_adds.push((1, 999));
+    assert_eq!(
+        validate_prepaid_owner_batch(
+            &batch,
+            Some(&token),
+            std::slice::from_ref(&persisted),
+            &effects.dfs_file_adoptions,
+            &changed_adds,
+            &effects.remove_dependents,
+        ),
+        Err("projected Store drain Ready changed after prepayment")
+    );
+    mark_shutdown();
+}
+
+#[test]
+fn test_active_owner_handle_ready_publishes_projected_split_task() {
+    let (engines, mut fsm, _directory) = fixture_with_io_budget(true);
+    let split = split_entry(fsm.peer.region());
+    stage_committed_ready_with_new_tail(&engines, &mut fsm, vec![split]);
+
+    let store = fsm.peer.get_store();
+    let candidate = DrainOwnerRecord::candidate(
+        fsm.peer.region(),
+        fsm.peer.peer_id(),
+        fsm.peer.term(),
+        DrainStart {
+            data_persisted_index: store.snapshot_index(),
+            truncated_index: store.truncated_index(),
+            last_index: store.last_index(),
+        },
+        DrainLimits {
+            business_bytes: 1 << 20,
+            io: rfengine::OwnerIoLimits {
+                uncompressed_bytes: 1 << 24,
+                log_entries: 64,
+                peer_images: 32,
+                ready_batches: 4,
+                manifest_growth_bytes: 1 << 24,
+            },
+        },
+    )
+    .unwrap();
+    let owner_id = candidate.id();
+    let owner = Arc::new(StoreDrainOwner::load(&engines.raft).unwrap());
+    assert_eq!(
+        owner.try_select(candidate, &engines.raft).unwrap(),
+        DrainSelection::Selected(owner_id)
+    );
+    let mut context = crate::store::tests::new_test_raft_ctx(engines.clone(), None);
+    context.global.store.set_id(1);
+    context.global.witness_drain_owner = Some(owner.clone());
+    let (io_sender, io_receiver) = tikv_util::mpsc::unbounded();
+    context.owner_io_sender = Some(io_sender);
+
+    // The production handler must hold the Store admission frontier across
+    // projection, online preprocessing, exact comparison and IO publication.
+    fsm.peer.handle_raft_ready(&mut context, None);
+    assert!(context.raft_wb.is_empty());
+    assert!(context.persist_readies.is_empty());
+    assert!(context.dfs_file_adoptions.is_empty());
+    assert!(context.add_dependents.borrow().is_empty());
+    assert!(context.remove_dependents.is_empty());
+    let mut task = match io_receiver.try_recv().unwrap().unwrap() {
+        IoWorkerTask::IoTask(task) => task,
+        IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
+    };
+    assert!(io_receiver.try_recv().is_err());
+    assert_eq!(task.readies.len(), 1);
+    assert_eq!(task.readies[0].region_id, 1);
+    assert_eq!(task.readies[0].peer_id, 1);
+    assert_eq!(task.dfs_file_adoptions.len(), 4);
+    assert_eq!(task.add_dependents.len(), 4);
+    assert!(task.drain_token.is_some());
+    assert!(
+        task.raft_wb
+            .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+            .is_some()
+    );
+    for child in [10, 11, 12] {
+        assert!(
+            task.raft_wb
+                .get_state(child, rfengine::WITNESS_APPLY_STATE_KEY)
+                .is_some()
+        );
+    }
+    assert_eq!(
+        owner.record().unwrap().epoch(),
+        fsm.peer.get_preprocessed_region().get_region_epoch()
+    );
+    engines.raft.persist(task.raft_wb).unwrap();
+    owner.on_persisted(task.drain_token.take().unwrap());
     mark_shutdown();
 }
 

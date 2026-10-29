@@ -20,6 +20,40 @@ pub struct WriteBatch {
     pub(crate) io_funding: Vec<PreparedIo>,
 }
 
+/// Immutable logical writes captured before a prepaid batch is published.
+/// IO funding and owner tokens are deliberately excluded: this snapshot binds
+/// peer identity, state bytes, log bytes, and truncation without duplicating
+/// or transferring the physical reservation handles.
+pub struct LogicalWriteSet {
+    peers: HashMap<u64, PeerBatch>,
+}
+
+impl std::fmt::Debug for LogicalWriteSet {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LogicalWriteSet")
+            .field("peer_count", &self.peers.len())
+            .finish()
+    }
+}
+
+impl LogicalWriteSet {
+    /// Return whether `actual` still contains exactly the captured writes.
+    pub fn matches(&self, actual: &WriteBatch) -> bool {
+        self.peers.len() == actual.peers.len()
+            && self.peers.iter().all(|(id, peer)| {
+                actual.peers.get(id).is_some_and(|other| {
+                    peer.peer_id == other.peer_id
+                        && peer.region_id == other.region_id
+                        && peer.keyspace_id == other.keyspace_id
+                        && peer.truncated_idx == other.truncated_idx
+                        && peer.states == other.states
+                        && peer.raft_logs == other.raft_logs
+                })
+            })
+    }
+}
+
 impl WriteBatch {
     pub fn new() -> Self {
         Self {
@@ -141,6 +175,15 @@ impl WriteBatch {
                         && peer.raft_logs == other.raft_logs
                 })
             })
+    }
+
+    /// Capture the exact logical writes without copying physical IO tokens.
+    /// Owner admission uses this after funding has finalized its Store marker
+    /// and validates it again before apply and on the IO worker.
+    pub fn logical_writes(&self) -> LogicalWriteSet {
+        LogicalWriteSet {
+            peers: self.peers.clone(),
+        }
     }
 
     pub fn clear_peer(&mut self, peer_id: u64) {

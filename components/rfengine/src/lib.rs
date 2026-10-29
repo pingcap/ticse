@@ -65,7 +65,7 @@ pub use reclamation::{
 use thiserror::Error as ThisError;
 use tikv_util::errors::IoError;
 pub use utils::*;
-pub use write_batch::WriteBatch;
+pub use write_batch::{LogicalWriteSet, WriteBatch};
 pub use writer::*;
 
 pub type Result<T> = std::result::Result<T, Error>;

@@ -299,6 +299,7 @@ impl RaftBatchSystem {
             cold_store_liveness,
             store_capabilities: Arc::default(),
             witness_drain_owner,
+            witness_metadata_admission: Arc::default(),
             trans,
             pd_scheduler,
             gc_scheduler,
@@ -1253,6 +1254,10 @@ pub(crate) struct GlobalContext {
     pub(crate) cold_store_liveness: Arc<ColdStoreLiveness>,
     pub(crate) store_capabilities: Arc<StoreCapabilityCache>,
     pub(crate) witness_drain_owner: Option<Arc<StoreDrainOwner>>,
+    /// One Store-wide serialization frontier shared by every active owner
+    /// Ready. LogOnly Stores stay on the main worker so this guard covers the
+    /// complete pending Raft batch.
+    pub(crate) witness_metadata_admission: Arc<witness_admission::WitnessMetadataAdmission>,
     pub(crate) trans: Box<dyn Transport>,
     pub(crate) pd_scheduler: Scheduler<PdTask>,
     pub(crate) gc_scheduler: Scheduler<GcTask>,

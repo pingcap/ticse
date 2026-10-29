@@ -77,7 +77,12 @@ use tracker::GLOBAL_TRACKERS;
 use txn_types::{Key, WriteBatchFlags};
 use uuid::Uuid;
 
-use super::{recovery_status::RegionSize, witness_pressure::WitnessPressure, *};
+use super::{
+    recovery_status::RegionSize,
+    witness_drain::{DrainPhase, DrainReady},
+    witness_pressure::WitnessPressure,
+    *,
+};
 use crate::{
     RaftRouter, RaftStoreRouter,
     errors::*,
@@ -3040,6 +3045,28 @@ impl Peer {
                 return;
             }
         }
+        let owner_ready = ctx
+            .global
+            .witness_drain_owner
+            .as_ref()
+            .and_then(|owner| owner.record().map(|record| (owner.clone(), record)))
+            .filter(|(_, record)| {
+                record.region_id() == self.region_id && record.peer_id() == self.peer_id()
+            });
+        if let Some((owner, record)) = &owner_ready {
+            assert!(self.is_witness());
+            assert_eq!(owner.phase(record.id()), Some(DrainPhase::Active));
+            // Earlier Store tasks are applied to rfengine before capturing the
+            // empty pending frontier. Keep the Store-wide admission guard
+            // through projection, the online pass, and isolated publication.
+            ctx.flush_before_owner_state(self.region_id, self.peer_id());
+        }
+        let owner_admission = owner_ready
+            .as_ref()
+            .map(|_| ctx.global.witness_metadata_admission.clone());
+        let owner_frontier = owner_admission
+            .as_ref()
+            .map(|admission| admission.capture(|_| {}));
         if self.reported_leader_id != self.raft_group.raft.leader_id {
             self.reported_leader_id = self.raft_group.raft.leader_id;
             ctx.global.coprocessor_host.on_region_changed(
@@ -3049,6 +3076,29 @@ impl Peer {
             );
         }
         let mut ready = self.raft_group.ready();
+        let funded_ready = owner_ready.as_ref().map(|(owner, record)| {
+            let projection = witness_admission::project_witness_ready(
+                self,
+                &ctx.global.engines.raft,
+                &ctx.cfg,
+                &ctx.global.destroying,
+                owner_frontier.as_ref().unwrap(),
+                &ready,
+            )
+            .expect("cannot project active witness owner Ready");
+            owner
+                .prepare_projected_ready(
+                    record.id(),
+                    DrainReady {
+                        number: ready.number(),
+                        term: self.term(),
+                        epoch: self.region().get_region_epoch(),
+                        entries: ready.entries(),
+                    },
+                    projection,
+                )
+                .expect("cannot fund active witness owner Ready")
+        });
         let ready_stats = ReadyStats::new(&ready);
         self.on_role_changed(ctx, &ready);
         self.add_ready_metric(&ready, &mut ctx.raft_metrics);
@@ -3132,6 +3182,10 @@ impl Peer {
                 self.peer = peer;
             };
             if !self.update_store_meta_for_snap(snap_res, store_meta.unwrap()) {
+                assert!(
+                    funded_ready.is_none(),
+                    "active witness owner snapshot cannot abandon a funded Ready"
+                );
                 return;
             }
         }
@@ -3151,6 +3205,25 @@ impl Peer {
         if !ready.snapshot().is_empty() {
             self.mut_store().on_apply_snapshot_msgs = std::mem::take(&mut persist_messages);
         }
+        let funded_parts = funded_ready.map(|funded| {
+            witness_admission::canonicalize_witness_ready_metadata(
+                &mut ctx.raft_wb,
+                &mut ctx.dfs_file_adoptions,
+            )
+            .expect("cannot canonicalize active witness owner Ready");
+            let actual_effects = witness_admission::WitnessReadyEffects {
+                dfs_file_adoptions: ctx.dfs_file_adoptions.clone(),
+                add_dependents: ctx.add_dependents.borrow().clone(),
+                remove_dependents: ctx.remove_dependents.clone(),
+            };
+            owner_ready
+                .as_ref()
+                .unwrap()
+                .0
+                .validate_projected_ready(&funded, &mut ctx.raft_wb, &actual_effects)
+                .expect("active witness owner Ready differs from its projection");
+            funded.into_parts()
+        });
         ctx.persist_readies.push(PersistReady {
             region_id: self.region_id,
             ready_number: ready.number(),
@@ -3159,6 +3232,9 @@ impl Peer {
             raft_messages: persist_messages,
         });
         self.raft_group.advance_append_async(ready);
+        if let Some((batch, effects, token)) = funded_parts {
+            ctx.publish_owner_ready(batch, effects, token);
+        }
         let handle_end = tikv_util::time::Instant::now_coarse();
         let handle_duration = handle_end.saturating_duration_since(handle_start);
         if handle_duration > SLOW_LOG_DURATION {

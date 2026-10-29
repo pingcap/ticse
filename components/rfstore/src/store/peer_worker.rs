@@ -1346,13 +1346,49 @@ impl RaftContext {
         self.drain_token = Some(token);
         self.flush_before_owner_state(owner_region_id, owner_peer_id);
     }
+
+    /// Replace a validated online Ready with its identical prepaid projection
+    /// and publish the writes, Ready callback, and ordered topology effects as
+    /// one isolated IO task. Dependency additions have already installed their
+    /// conservative GC pins; IO retains their identities but never replays
+    /// them.
+    pub(crate) fn publish_owner_ready(
+        &mut self,
+        batch: WriteBatch,
+        effects: witness_admission::WitnessReadyEffects,
+        token: DrainWriteToken,
+    ) {
+        assert!(self.drain_token.is_none());
+        assert_eq!(self.persist_readies.len(), 1);
+        assert_eq!(self.raft_wb_entry_trackers.len(), 1);
+        let (owner_region_id, owner_peer_id) = token.peer();
+        assert_eq!(
+            (
+                self.persist_readies[0].region_id,
+                self.persist_readies[0].peer_id
+            ),
+            (owner_region_id, owner_peer_id)
+        );
+        let witness_admission::WitnessReadyEffects {
+            dfs_file_adoptions,
+            add_dependents,
+            remove_dependents,
+        } = effects;
+        self.raft_wb = batch;
+        self.dfs_file_adoptions = dfs_file_adoptions;
+        *self.add_dependents.get_mut() = add_dependents;
+        self.remove_dependents = remove_dependents;
+        self.drain_token = Some(token);
+        self.flush_before_owner_state(owner_region_id, owner_peer_id);
+    }
 }
 
-// The token can only come from StoreDrainOwner::prepare_ready or
-// prepare_state_write, which prepays this exact task. Do not run generic
-// prepare_io over its Store marker. Until a full metadata projection admits
-// split/merge, restrict this boundary to one witness peer and the marker.
-fn validate_prepaid_owner_batch(
+// The token can only come from StoreDrainOwner::prepare_ready,
+// prepare_projected_ready, or prepare_state_write. Each token captures the
+// finalized logical writes; projected tokens additionally bind the private
+// projection's ordered topology effects. Do not run generic prepare_io over
+// the Store marker.
+pub(crate) fn validate_prepaid_owner_batch(
     wb: &WriteBatch,
     drain_token: Option<&DrainWriteToken>,
     readies: &[PersistReady],
@@ -1366,6 +1402,28 @@ fn validate_prepaid_owner_batch(
         }
         return Ok(false);
     };
+    let (region_id, peer_id) = token.peer();
+    if wb
+        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+        .is_none_or(|marker| marker.is_empty())
+    {
+        return Err("Store drain Ready is missing its marker");
+    }
+    if token.authorizes_projected_ready() {
+        if !valid_owner_store_state(wb, true) {
+            return Err("projected Store drain Ready contains invalid Store state");
+        }
+        if !token.validates_task(
+            wb,
+            readies,
+            dfs_file_adoptions,
+            add_dependents,
+            remove_dependents,
+        ) {
+            return Err("projected Store drain Ready changed after prepayment");
+        }
+        return Ok(true);
+    }
     if readies.len() > 1
         || !dfs_file_adoptions.is_empty()
         || !add_dependents.is_empty()
@@ -1373,18 +1431,11 @@ fn validate_prepaid_owner_batch(
     {
         return Err("Store drain write must have an isolated IO task");
     }
-    let (region_id, peer_id) = token.peer();
     if readies
         .first()
         .is_some_and(|ready| (ready.region_id, ready.peer_id) != (region_id, peer_id))
     {
         return Err("Store drain Ready belongs to another peer");
-    }
-    if wb
-        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
-        .is_none_or(|marker| marker.is_empty())
-    {
-        return Err("Store drain Ready is missing its marker");
     }
     let peers = wb.get_region_peer_map();
     if !valid_owner_store_state(wb, true)
@@ -1394,6 +1445,15 @@ fn validate_prepaid_owner_batch(
         })
     {
         return Err("Store drain write contains unrelated peer state");
+    }
+    if !token.validates_task(
+        wb,
+        readies,
+        dfs_file_adoptions,
+        add_dependents,
+        remove_dependents,
+    ) {
+        return Err("Store drain write changed after prepayment");
     }
     Ok(true)
 }
@@ -2445,6 +2505,23 @@ mod tests {
             ),
             Ok(true)
         );
+        let marker = batch
+            .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+            .unwrap()
+            .to_vec();
+        batch.set_state(0, 0, 0, rfengine::DRAIN_OWNER_STATE_KEY, b"changed");
+        assert_eq!(
+            validate_prepaid_owner_batch(
+                &batch,
+                Some(&token),
+                std::slice::from_ref(&ready),
+                &[],
+                &[],
+                &[]
+            ),
+            Err("Store drain write changed after prepayment")
+        );
+        batch.set_state(0, 0, 0, rfengine::DRAIN_OWNER_STATE_KEY, &marker);
         assert_eq!(
             validate_prepaid_owner_batch(&batch, None, &[], &[], &[], &[]),
             Err("Store drain marker is missing its task token")
