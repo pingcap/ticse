@@ -36,6 +36,9 @@ const RECORD_BYTES: usize = 21 * 8 + 16;
 /// complete plan. The marker shares each batch with Region work, so its bytes
 /// and peer image are an overlay rather than another Ready sequence. Its key
 /// and value keep one fixed shape; only the first write can grow MANIFEST.
+// This is composed by the complete pre-step quote builder in the next slice;
+// keeping it inactive here avoids admitting a plan that omits the other work.
+#[allow(dead_code)]
 pub(crate) fn include_drain_owner_marker_io(
     raft: &RfEngine,
     plan: OwnerIoLimits,
