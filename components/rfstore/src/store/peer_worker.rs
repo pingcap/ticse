@@ -933,19 +933,19 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
         return;
     }
     let mut raft_wb = mem::take(&mut ctx.raft_wb);
-    let remove_dependents = mem::take(&mut ctx.remove_dependents);
-    if !raft_wb.is_empty() {
-        ctx.global
-            .engines
-            .raft
-            .prepare_io(&mut raft_wb)
-            .unwrap_or_else(|error| panic!("reserve Raft Ready IO before apply: {}", error));
-        ctx.global.engines.raft.apply(&raft_wb);
-    }
-    let raft_wb_entry_trackers = mem::take(&mut ctx.raft_wb_entry_trackers);
     let readies = mem::take(&mut ctx.persist_readies);
+    let dfs_file_adoptions = mem::take(&mut ctx.dfs_file_adoptions);
+    let remove_dependents = mem::take(&mut ctx.remove_dependents);
+    prepare_and_apply_raft_batch(
+        &ctx.global.engines.raft,
+        &mut raft_wb,
+        &readies,
+        &dfs_file_adoptions,
+        &remove_dependents,
+    );
+    let raft_wb_entry_trackers = mem::take(&mut ctx.raft_wb_entry_trackers);
     let io_task = IoTask {
-        dfs_file_adoptions: mem::take(&mut ctx.dfs_file_adoptions),
+        dfs_file_adoptions,
         raft_wb,
         readies,
         remove_dependents,
@@ -953,6 +953,73 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
         send_time: Instant::now(),
     };
     io_sender.send(Some(IoWorkerTask::IoTask(io_task))).unwrap();
+}
+
+// The token can only come from StoreDrainOwner::prepare_ready, which prepays
+// this exact write batch. Do not run generic prepare_io over its Store marker.
+// Until a full metadata projection admits split/merge, restrict this boundary
+// to one witness peer and the Store owner marker.
+fn validate_prepaid_owner_ready(
+    wb: &WriteBatch,
+    readies: &[PersistReady],
+    dfs_file_adoptions: &[kvenginepb::ChangeSet],
+    remove_dependents: &[(u64, u64)],
+) -> std::result::Result<bool, &'static str> {
+    let Some(ready) = readies.iter().find(|ready| ready.drain_token.is_some()) else {
+        if wb.get_state(0, rfengine::DRAIN_OWNER_STATE_KEY).is_some() {
+            return Err("Store drain marker is missing its Ready token");
+        }
+        return Ok(false);
+    };
+    if readies.len() != 1 || !dfs_file_adoptions.is_empty() || !remove_dependents.is_empty() {
+        return Err("Store drain Ready must have an isolated IO task");
+    }
+    if wb
+        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+        .is_none_or(|marker| marker.is_empty())
+    {
+        return Err("Store drain Ready is missing its marker");
+    }
+    let mut store_marker_only = true;
+    wb.iterate_peer_states_bytes(0, |key, _| {
+        store_marker_only &= key.as_ref() == rfengine::DRAIN_OWNER_STATE_KEY;
+    });
+    wb.read_peer_logs(0, |logs| store_marker_only &= logs.is_empty());
+    if !store_marker_only
+        || wb.get_truncated_idx(0) != Some(0)
+        || wb
+            .get_region_peer_map()
+            .into_iter()
+            .any(|(region_id, peer_id)| {
+                (region_id, peer_id) != (0, 0)
+                    && (region_id, peer_id) != (ready.region_id, ready.peer_id)
+            })
+    {
+        return Err("Store drain Ready contains unrelated peer state");
+    }
+    Ok(true)
+}
+
+fn prepare_and_apply_raft_batch(
+    engine: &rfengine::RfEngine,
+    wb: &mut WriteBatch,
+    readies: &[PersistReady],
+    dfs_file_adoptions: &[kvenginepb::ChangeSet],
+    remove_dependents: &[(u64, u64)],
+) {
+    let prepaid = validate_prepaid_owner_ready(wb, readies, dfs_file_adoptions, remove_dependents)
+        .expect("validate Store drain Ready isolation before apply");
+    if wb.is_empty() {
+        return;
+    }
+    if !prepaid {
+        engine
+            .prepare_io(wb)
+            .unwrap_or_else(|error| panic!("reserve Raft Ready IO before apply: {}", error));
+    }
+    // RFEngine validates the exact funding ticket, marker length, peer images
+    // and metadata shapes here and again on the IO worker before persistence.
+    engine.apply(wb);
 }
 
 fn for_each_raft_wb_entry_tracker(
@@ -1503,7 +1570,7 @@ mod tests {
         entry.set_index(1);
         entry.set_term(6);
         entry.set_data(vec![1; 16].into());
-        let (batch, ready) = prepare_test_drain_ready(&owner, &region, 1, 6, &[entry]);
+        let (mut batch, ready) = prepare_test_drain_ready(&owner, &region, 1, 6, &[entry]);
         assert!(!owner.logical_reclaim_ready(id, test_drain_progress()));
 
         // The peer receiver may already be gone by the time the IO worker
@@ -1524,7 +1591,7 @@ mod tests {
             false,
             Arc::new(AtomicU64::new(0)),
         );
-        engine.apply(&batch);
+        prepare_and_apply_raft_batch(&engine, &mut batch, std::slice::from_ref(&ready), &[], &[]);
         assert!(!owner.logical_reclaim_ready(id, test_drain_progress()));
         worker.handle_tasks(vec![IoTask {
             dfs_file_adoptions: Vec::new(),
@@ -1535,6 +1602,47 @@ mod tests {
             send_time: Instant::now(),
         }]);
         assert!(owner.logical_reclaim_ready(id, test_drain_progress()));
+        tikv_util::thread_group::mark_shutdown();
+    }
+
+    #[test]
+    fn test_owner_ready_rejects_mixed_peer_state_before_apply() {
+        let (_directory, engine, owner, region) = new_test_drain_owner();
+        let (mut batch, ready) = prepare_test_drain_ready(&owner, &region, 1, 6, &[]);
+        assert_eq!(
+            validate_prepaid_owner_ready(&batch, std::slice::from_ref(&ready), &[], &[]),
+            Ok(true)
+        );
+        assert_eq!(
+            validate_prepaid_owner_ready(&batch, &[], &[], &[]),
+            Err("Store drain marker is missing its Ready token")
+        );
+        assert_eq!(
+            validate_prepaid_owner_ready(
+                &WriteBatch::new(),
+                std::slice::from_ref(&ready),
+                &[],
+                &[]
+            ),
+            Err("Store drain Ready is missing its marker")
+        );
+        batch.set_state(2, 2, 0, b"other-peer", b"unfunded");
+        assert_eq!(
+            validate_prepaid_owner_ready(&batch, std::slice::from_ref(&ready), &[], &[]),
+            Err("Store drain Ready contains unrelated peer state")
+        );
+        assert!(
+            engine
+                .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+                .is_none()
+        );
+        let mut ordinary = WriteBatch::new();
+        ordinary.set_state(2, 2, 0, b"ordinary", b"value");
+        prepare_and_apply_raft_batch(&engine, &mut ordinary, &[], &[], &[]);
+        assert_eq!(
+            engine.get_state(2, b"ordinary").as_deref(),
+            Some(&b"value"[..])
+        );
         tikv_util::thread_group::mark_shutdown();
     }
 

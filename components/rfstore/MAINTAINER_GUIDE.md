@@ -595,6 +595,10 @@ In raft thread persistence.
 - `RaftContext` collects `raft_wb` and `persist_readies` per batch.
 - `persist_states` applies the write batch to rfengine and sends an `IoTask`.
 - `IoTask` contains persisted readies and merged write batches.
+- An owner-funded Ready bypasses generic `prepare_io` only when its IO task
+  contains at most its witness peer and the Store owner marker. RFEngine
+  validates its original funding at apply and persist; mixed peer state fails
+  before apply.
 
 IO worker flow.
 - `IoWorker` receives `IoTask` and merges write batches.
