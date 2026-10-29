@@ -161,7 +161,7 @@ fn test_witness_pressure_limits_w_append_window_and_uncommitted_business_bytes()
 fn test_witness_pressure_startup_requires_full_quorum_or_fresh_w_space() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-    let (mut fsm, context, _directory) = pressure_full_env();
+    let (mut fsm, mut context, _directory) = pressure_full_env();
     let write = new_valid_read_request(&fsm, CmdType::Put);
     assert!(fsm.peer.full_voter_quorum_available(&context.cfg));
     assert!(!fsm.peer.witness_blocks_business(&context.cfg, &write));
@@ -288,7 +288,8 @@ fn test_witness_pressure_startup_checks_both_joint_voter_majorities() {
     incoming.set_role(metapb::PeerRole::IncomingVoter);
     region.mut_peers().push(witness);
     region.mut_peers().push(incoming);
-    let (mut fsm, context, _directory) = build_test_env_with_region(TestConfig::default(), region);
+    let (mut fsm, mut context, _directory) =
+        build_test_env_with_region(TestConfig::default(), region);
     fsm.peer.raft_group.raft.state = Leader;
     fsm.peer.raft_group.raft.term = fsm.peer.get_store().applied_index_term();
     let committed = fsm.peer.raft_group.raft.raft_log.committed;
