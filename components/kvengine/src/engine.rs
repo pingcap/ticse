@@ -608,7 +608,8 @@ impl EngineCore {
     }
 
     pub(crate) fn writable_flush_debt(&self, shard: &Shard) -> Option<NormalFlushDebt> {
-        let memtable = shard.get_data().get_writable_mem_table();
+        let data = shard.get_data();
+        let memtable = data.get_writable_mem_table();
         let properties = shard.properties.to_pb(shard.id);
         match NormalFlushDebt::capture_writable(&memtable, properties) {
             Ok(debt) => Some(debt),
