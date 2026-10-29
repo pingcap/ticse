@@ -943,7 +943,6 @@ impl NormalFlushObligation {
                 | ObligationPhase::Queued
                 | ObligationPhase::Running
                 | ObligationPhase::ResultReady
-                | ObligationPhase::Routed
                 | ObligationPhase::Proposed(_)
                 | ObligationPhase::Committed(_) => None,
             });
