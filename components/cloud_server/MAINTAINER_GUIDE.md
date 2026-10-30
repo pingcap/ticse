@@ -194,6 +194,13 @@ Read pool selection.
   the keyspace fair queue; gRPC request decoding and response encoding remain
   on the gRPC side.
 
+Write scheduler selection.
+- `storage.scheduler-keyspace-fairness.enabled` requires a separated YATP pool.
+  It is startup-only and default off. The server passes the write fairness
+  policy into `SchedPool::new_yatp`; read CPU gates and read-pool task limits
+  are not attached to this pool. See the
+  [write scheduler contract](../../doc/features/scheduler-keyspace-fairness.md).
+
 Design rationale.
 - Keep admin and debug work off the data plane.
 - Avoid blocking gRPC threads with heavy IO.
@@ -1062,12 +1069,18 @@ The status server accepts either plain or TLS connections.
 It uses the PD security manager to build the acceptor.
 
 Certificate gating.
-- Most endpoints require a valid peer cert by CN allowlist.
-- Some GET endpoints are allowed without cert.
+- With TLS and a nonempty CN allowlist, protected endpoints require a trusted
+  client certificate with an exactly matching subject CN. Missing or unsupported
+  CNs return HTTP 403. Without TLS or with an empty allowlist, this gate is skipped.
+- TLS handshakes stay optional for client certificates so public GET endpoints
+  remain accessible. Hyper captures a shared peer identity before the lazy
+  handshake; the TLS stream fills it before processing the first HTTP request.
+- Authorization runs per request, including on reused connections and before
+  failpoint dispatch. See [authorization.rs](src/status_server/authorization.rs).
 
 Allowlist behavior.
-- If cert_allowed_cn is empty, the check is skipped.
-- If present, common name must match allowed patterns.
+- Supported certificates and renewal templates use UTF8String or PrintableString
+  CNs; legacy DirectoryString encodings are rejected on protected endpoints.
 
 Endpoints allowed without cert.
 - /metrics
@@ -1284,7 +1297,8 @@ Understanding them is key to safe changes.
 - Paused stores return DiscardReason::Paused and do not reconnect.
 
 ### Status server failure modes
-- Missing TLS or invalid cert returns 403 for sensitive endpoints.
+- With TLS and a nonempty CN allowlist, absent or disallowed client identities
+  return 403 for protected endpoints; untrusted certificates fail the handshake.
 - DFS file reads can fail with too many concurrent requests.
 - PD stats failures return stale data until max TTL expires.
 

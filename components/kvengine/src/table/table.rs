@@ -649,6 +649,8 @@ pub enum Error {
     NeedEncryptionKey { chunk_id: u64, encryption_ver: u32 },
     #[error("Encryption key unavailable: {0}")]
     EncryptionKeyUnavailable(String),
+    #[error("memory limit exceeded for {0} bytes")]
+    MemoryLimitExceeded(u64),
     #[error("IA manager error: {0}")]
     IaMgr(String),
     #[error("Deadline is exceeded: {0}")]
@@ -890,8 +892,10 @@ impl OwnedInnerKey {
         }
     }
 
+    /// Borrows the normalized inner key without stripping another keyspace
+    /// prefix.
     pub fn as_ref(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(&self.inner)
+        InnerKey { key: &self.inner }
     }
 
     pub fn into_inner(self) -> bytes::Bytes {

@@ -43,6 +43,7 @@ mod replica_read;
 mod rfengine;
 mod rfengine_online_config;
 mod rfstore;
+mod scheduler_keyspace_fairness;
 mod small_keyspace_memory;
 mod split;
 mod storage_class;

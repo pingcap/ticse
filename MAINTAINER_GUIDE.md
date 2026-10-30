@@ -426,6 +426,21 @@ Why this design exists:
 - It keeps raft log structure stable across versions of dependencies.
 - It provides a predictable mapping between log entries and rfengine batches.
 
+### 7.5 Foreground scheduler fairness
+
+- `storage.scheduler-keyspace-fairness` is startup-only, disabled by default,
+  and requires the separated YATP scheduler. It reuses the read pool's generic
+  fair queue and poll recorder with an independent ledger and no read CPU gate.
+- Preserve keyspace/priority/task metadata at every spawn. Charge every poll
+  independently of request diagnostics and RPC lifetime. High-priority
+  internal work must remain accepted; its priority applies within a keyspace.
+- Batch-command and MVCC-scan checkpoints require asynchronous execution of
+  both read and write commands, including local snapshots. They run between
+  completed keys or iterator operations, outside short-lived lock guards.
+  A zero write-pool time slice disables the cooperative context
+  for queue-only comparisons; it does not change read-pool slice semantics.
+- See [the execution and rollout contract](doc/features/scheduler-keyspace-fairness.md).
+
 ## 8. Read path and coprocessor execution
 
 The read path balances latency and consistency with multiple mechanisms.
@@ -485,6 +500,25 @@ Keyspace fairness and admission:
   number of mostly stable groups, such as active keyspaces. Group creation and
   cleanup take the registry write lock and should remain rare; per-task or
   high-churn group keys are a poor fit.
+- `keyspace-fairness.max-active-keyspaces = K > 0` bounds the groups for nodes
+  with many keyspaces (`yatp_pool/active_keyspace.rs`). At most K heavy
+  keyspaces keep their own group; all others hash into K / 2 shared lanes and
+  keep no per-keyspace state. A keyspace whose share of recent poll usage
+  reaches 1/K is promoted once per second. Tail usage uses a 1024-entry reservoir
+  of weighted records; scale retained usage by the inverse retention probability
+  before classification. Atomic slots pack keyspace ids and usage weights,
+  accepting out-of-order stores for approximate classification. Switch buffers
+  through ArcSwap and finish old writers before aggregation. A full set replaces
+  only members below half that share, and there is no other demotion. Keep lanes
+  fewer than K: a keyspace inside a lane cannot exceed the lane's share, so it
+  could never reach the threshold otherwise. A promoted group starts without catch-up
+  credit, its lane drops to the lag floor, and `pop` moves slices queued in the
+  lane before the promotion into the new group. Each poll is charged to the
+  group its dispatch popped the task from (`YatpDispatchContext`), not to the
+  keyspace's current group, so membership changes never misattribute queued
+  work. Lane keyspaces share the
+  `keyspace_id="tail"` metrics. See
+  [the design](doc/features/large-scale-keyspace-fairness.md).
 - Per-keyspace read-pool metrics are disabled by default. When
   `readpool.unified.enable-yatp-keyspace-metrics` is enabled and the keyspace-fair
   YATP queue is in use, the fair queue reports a histogram of each keyspace

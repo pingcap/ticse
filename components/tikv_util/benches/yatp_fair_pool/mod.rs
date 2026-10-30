@@ -483,10 +483,11 @@ impl WorkloadReport {
 struct MetricCounters {
     queue_length: HistogramVec,
     queue_task_slice_waits: HistogramVec,
-    queue_task_slice_wait_duration: HistogramVec,
+    task_dispatch_wait_duration: HistogramVec,
     task_slice_schedule_interval: HistogramVec,
     task_slice_cpu_duration: HistogramVec,
     task_wall_time: CounterVec,
+    task_active_wall_duration: HistogramVec,
     group_count: IntGauge,
     keyspaces: usize,
 }
@@ -510,10 +511,10 @@ impl MetricCounters {
                 &["name", "keyspace_id"],
             )
             .unwrap(),
-            queue_task_slice_wait_duration: HistogramVec::new(
+            task_dispatch_wait_duration: HistogramVec::new(
                 prometheus::HistogramOpts::new(
-                    "bench_yatp_fair_pool_keyspace_task_slice_wait_duration_seconds",
-                    "bench yatp fair pool keyspace task slice wait duration",
+                    "bench_yatp_fair_pool_keyspace_task_dispatch_wait_duration_seconds",
+                    "bench yatp fair pool keyspace dispatch wait duration",
                 ),
                 &["name", "keyspace_id"],
             )
@@ -530,6 +531,14 @@ impl MetricCounters {
                 prometheus::HistogramOpts::new(
                     "bench_yatp_fair_pool_keyspace_task_slice_cpu_duration_seconds",
                     "bench yatp fair pool keyspace task cpu time",
+                ),
+                &["name", "keyspace_id"],
+            )
+            .unwrap(),
+            task_active_wall_duration: HistogramVec::new(
+                prometheus::HistogramOpts::new(
+                    "bench_yatp_fair_pool_keyspace_task_active_wall_duration_seconds",
+                    "bench yatp fair pool keyspace completed task active wall time",
                 ),
                 &["name", "keyspace_id"],
             )
@@ -554,22 +563,23 @@ impl MetricCounters {
     fn keyspace_metrics(&self) -> Arc<KeyspaceMetrics> {
         let queue_length = self.queue_length.clone();
         let queue_task_slice_waits = self.queue_task_slice_waits.clone();
-        let queue_task_slice_wait_duration = self.queue_task_slice_wait_duration.clone();
+        let task_dispatch_wait_duration = self.task_dispatch_wait_duration.clone();
         let task_slice_schedule_interval = self.task_slice_schedule_interval.clone();
         let task_slice_cpu_duration = self.task_slice_cpu_duration.clone();
         let task_wall_time = self.task_wall_time.clone();
+        let task_active_wall_duration = self.task_active_wall_duration.clone();
         KeyspaceMetrics::new(
             self.group_count.clone(),
-            move |keyspace_id| {
-                let keyspace_id = keyspace_id.to_string();
-                let labels = ["bench-yatp-fair-pool", keyspace_id.as_str()];
+            move |keyspace_id: &str| {
+                let labels = ["bench-yatp-fair-pool", keyspace_id];
                 KeyspaceInnerMetrics::new(
                     queue_length.with_label_values(&labels),
                     queue_task_slice_waits.with_label_values(&labels),
-                    queue_task_slice_wait_duration.with_label_values(&labels),
+                    task_dispatch_wait_duration.with_label_values(&labels),
                     task_slice_schedule_interval.with_label_values(&labels),
                     task_slice_cpu_duration.with_label_values(&labels),
                     task_wall_time.with_label_values(&labels),
+                    task_active_wall_duration.with_label_values(&labels),
                 )
             },
             |_| {},

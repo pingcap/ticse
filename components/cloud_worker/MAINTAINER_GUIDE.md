@@ -244,7 +244,7 @@ stress different resources.
 
 ### MemoryLimiter
 
-- Constructed from `memory_upper_threshold`.
+- Shares request and IA memory-mode accounting; RSS protection is independent.
 - Used when building snapshots for remote coprocessor.
 - Used when performing remote compaction.
 - Returns `SERVICE_UNAVAILABLE` for memory exhaustion.
@@ -341,15 +341,9 @@ Behavior:
 
 ### IA prefetch (when enabled)
 
-If IA is enabled and the request is DAG:
-- The worker prefetches IA segments for the requested key ranges.
-- Cache hit ratios are tracked for observability.
-- If prefetch exceeds the request deadline,
-  the handler returns `503 Service Unavailable`.
-
-Rationale:
-- IA prefetch is helpful when the DFS cache misses.
-- It avoids partially executing large DAG requests.
+DAG prefetch is skipped when memory quota is insufficient. In memory mode,
+prefetched segments stay accessible until execution finishes, so FIFO eviction
+cannot force the same request to download them again.
 
 ### Error handling
 
@@ -1169,7 +1163,8 @@ Why these are local:
 ## Security and Networking
 
 The worker relies on `SecurityManager` for:
-- TLS settings.
+- TLS settings; the HTTP acceptor requires a trusted client certificate whose
+  subject CN matches `cert_allowed_cn` when the allowlist is nonempty.
 - Building HTTPS URIs for store status endpoints.
 - Creating HTTP clients for internal calls.
 - Binding gRPC servers with TLS settings.

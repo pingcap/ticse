@@ -379,9 +379,11 @@ Memtable storage invariants:
   release it. Uniquely owned version tails are detached iteratively during
   destruction to avoid recursive drops for hot keys with deep version chains.
 - The owning Crossbeam iterator entry extends the dependency's borrow lifetime.
-  Its wrapper owns the same skiplist and explicitly drops the entry first. Its
-  `Send` proof relies on the pinned Crossbeam revision keeping only an atomic
-  node reference, while navigation and release pin the calling thread. Any
+  Each iterator creates a private `Arc<SkipList>` shared with its entries so
+  repositioning does not update the shared core's reference count. The entry
+  wrapper drops the entry before its owner. Its `Send` proof relies on the
+  pinned Crossbeam revision keeping only an atomic node reference, while
+  navigation and release pin the calling thread. Any
   Crossbeam revision change must re-audit `Entry`/`RefEntry`, navigation,
   release, and drop order, then rerun the forward/reverse deletion and
   cross-thread iterator tests.
@@ -604,7 +606,9 @@ Why:
 
 - `Iterator::set_range` keeps the current cursor for a monotonic range only
   when the writable memtable has no key of the iterator's CF in the new range.
-  Otherwise it seeks every source.
+  Otherwise it seeks every source. The check borrows the skiplist for a fresh
+  lower-bound lookup of physical keys, including tombstones, without creating
+  an iterator or consulting the length counter.
 
 Why:
 
@@ -1130,6 +1134,15 @@ Why:
   - L0 (PackedFile): comes from columnar L0 files → index quickly
   - L1 (PackedFile): merged from multiple FTS L0 files → read fewer files
   - L2 (DedicatedFile): target at single logical partition, optimize for read, use compaction similar as Tantivy (size tiered)
+- DedicatedFile IA sub-file boundaries use raw Tantivy component offsets.
+  `TermInfo` ranges are field-local: postings start after each field's 8-byte
+  header, while positions start at the field slice itself. Recover physical
+  field ranges from Tantivy's `SegmentReader::postings_field_range` and
+  `positions_field_range` before selecting term boundaries; fields without
+  positions contribute no position boundaries.
+  The range conversion and multi-field read-boundary tests in
+  [dedicated_file](src/table/fts/dedicated_file/) must be reviewed together when
+  changing the Tantivy file format.
 - Brute-force is used where index structures are not yet available.
 
 ### 20.2 Tracking And Watermarks
@@ -1403,8 +1416,10 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
-- Remote-read memory admission uses the configured small queue cap, plus a
+- Disk-backed remote-read memory admission uses the configured small queue cap, plus a
   fixed concurrent-read buffer with a small segment-size multiplier.
+- Downloads own admission until IO stops; completed results retain the memory
+  charge until consumed or dropped, including cancellation races.
 - IA remote reads and local segment-cache writes have independent byte-rate
   limiters. They protect object storage and local disk without throttling
   non-IA DFS loads. In TiKV server, these two limiter fields are online
@@ -1429,6 +1444,20 @@ Why:
   size before the full-file read starts. If the size lookup fails, the
   transition falls back to unbounded loading for that file instead of failing the
   whole reload.
+- Memory-mode segment backing shares the worker request quota. Eviction only
+  releases FIFO ownership; quota returns when the last reader releases the bytes.
+- Fully admitted reads are tracked until their loading lock and backing are
+  released, so quota-blocked async execution gives the current read batch a
+  short chance to finish before aborting at the request boundary. This releases
+  held resources without returning errors through infallible SST iterators.
+  Synchronous reads keep waiting.
+- Memory-mode retention leaves two configured segment sizes of download headroom,
+  capped at half the shared budget. The fixed main-queue cap is bounded by the
+  configured queue target and the retention budget minus the small queue.
+  Cacheable reads enforce the retention waterline against shared usage, including
+  requests and pinned backing; demand reads may use the remaining budget with
+  caching bypassed. Prefetch, handles, and mmap slices keep backing discoverable
+  until release despite FIFO eviction.
 - Stores a local "meta file" for quick access to table metadata.
 - IA futures polled directly by TiKV read or scheduler pools must remain
   executor-neutral because those pools can use either Tokio or Yatp. Use the

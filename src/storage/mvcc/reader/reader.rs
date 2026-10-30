@@ -221,9 +221,9 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
         Ok(vec![])
     }
 
-    // TODO: support async.
-    pub fn seek_ts(&mut self, ts: TimeStamp) -> Result<Option<Key>> {
-        self.cloud_reader.seek_ts(ts)
+    #[maybe_async::both]
+    pub async fn seek_ts(&mut self, ts: TimeStamp) -> Result<Option<Key>> {
+        self.cloud_reader.seek_ts(ts).await
     }
 
     /// Scans locks from both storage and in-memory pessimistic locks.
@@ -234,7 +234,8 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
     ///
     /// The results are merged and sorted by key, with in-memory locks taking
     /// precedence over storage locks for the same key.
-    pub fn scan_locks<F>(
+    #[maybe_async::both]
+    pub async fn scan_locks<F>(
         &mut self,
         start: Option<&Key>,
         end: Option<&Key>,
@@ -251,6 +252,7 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
         });
         self.cloud_reader
             .scan_locks(in_memory_ctx, start, end, filter, limit)
+            .await
     }
 }
 

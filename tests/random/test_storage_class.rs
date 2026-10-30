@@ -116,8 +116,9 @@ async fn alter_storage_class(
 ) -> Result<()> {
     let pool = connect_tidb(tc, keyspace_manager, table.keyspace_id()).await;
     let mut conn = pool.acquire().await.context("acquire")?;
+    // An omitted storage_class preserves existing settings, so reset must specify
+    // STANDARD.
     let engine_attr_str = match sc_spec.to_tidb() {
-        (None, None) => "".to_string(),
         (tier, None) => serde_json::to_string(&TidbEngineAttrStr {
             storage_class: tier.unwrap_or_else(|| STORAGE_CLASS_TIER_STANDARD.to_string()),
         })

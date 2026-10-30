@@ -306,6 +306,12 @@ lazy_static! {
         "Number of transaction file locks",
     )
     .unwrap();
+    pub static ref ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER: IntCounter =
+        register_int_counter!(
+            "kv_engine_txn_file_extra_cf_unexpected_entries_total",
+            "Non-deleted EXTRA_CF entries skipped by txn-file conflict scans for a missing timestamp suffix, invalid user metadata, or mismatched start timestamp",
+        )
+        .unwrap();
     pub static ref ENGINE_COLUMNAR_FILES_COUNT: IntGaugeVec = register_int_gauge_vec!(
         "kv_engine_columnar_files_count",
         "Number of columnar files in the engine",
@@ -774,6 +780,32 @@ lazy_static! {
     pub static ref META_PACKER_METAS_COUNT: IntGauge = register_int_gauge!(
         "kv_engine_meta_packer_metas_count",
         "Number of metas in meta packer",
+    )
+    .unwrap();
+}
+
+lazy_static! {
+    pub static ref ENGINE_IA_MEMORY_STORE_BACKING_BYTES: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_ia_memory_store_backing_bytes",
+        "Live IA payload backing, including readers after eviction",
+        &["pool"]
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_MEMORY_STORE_READ_RESERVED_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_ia_memory_store_read_reserved_bytes",
+        "Expected IA download bytes reserved until consumption or cancellation"
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_MEMORY_STORE_ADMISSION_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_ia_memory_store_admission_total",
+            "IA memory backend admission outcomes",
+            &["outcome"]
+        )
+        .unwrap();
+    pub static ref ENGINE_IA_MEMORY_STORE_MAIN_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_ia_memory_store_main_bytes",
+        "Logical IA main queue bytes in the bounded memory backend"
     )
     .unwrap();
 }

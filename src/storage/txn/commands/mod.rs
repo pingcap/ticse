@@ -76,6 +76,21 @@ use crate::storage::{
     },
 };
 
+/// Safe point between fully processed keys. `maybe_async` generates the
+/// async call by appending `_async`; the synchronous command path stays inert.
+#[inline]
+fn check_command_batch_reschedule(_completed_keys: usize) {}
+
+#[inline]
+async fn check_command_batch_reschedule_async(completed_keys: usize) {
+    // Check time once per small batch, avoiding clock reads for every key.
+    // Scheduler latches and owned MVCC guards already survive async storage
+    // waits; no engine TLS borrow or short-lived lock guard may reach this point.
+    if completed_keys.is_multiple_of(32) {
+        tikv_util::cooperative_checkpoint().await;
+    }
+}
+
 /// Store Transaction scheduler commands.
 ///
 /// Learn more about our transaction system at
@@ -581,7 +596,7 @@ pub(crate) async fn find_mvcc_infos_by_key<S: Snapshot>(
             }
         });
     let mut writes = reader.cloud_reader.scan_write_for_key(key, ts).await?;
-    writes.extend(reader.cloud_reader.get_extras(key)?);
+    writes.extend(reader.cloud_reader.get_extras(key).await?);
     for (ts, v) in reader.scan_values_in_default(key)? {
         values.push((ts, v));
     }
@@ -858,7 +873,8 @@ pub trait ReadCommand<S: Snapshot>: CommandExt {
 #[macro_export]
 macro_rules! command_process_read {
     ($cmd:expr, $snapshot:expr, $statistics:expr) => {{
-        if $snapshot.is_sync() {
+        // Local snapshots still need the async path to reach cooperative safe points.
+        if $snapshot.is_sync() && !tikv_util::cooperative_safe_points_active() {
             $cmd.process_read($snapshot, $statistics)
         } else {
             $cmd.process_read_async($snapshot, $statistics).await
@@ -877,7 +893,9 @@ pub trait WriteCommand<S: Snapshot, L: LockManager>: CommandExt {
 #[macro_export]
 macro_rules! command_process_write {
     ($cmd:expr, $snapshot:expr, $context:expr, $sample:expr) => {{
-        if $snapshot.is_sync() {
+        // The synchronous command variant cannot reach cooperative checkpoints,
+        // even when all snapshot reads are local and immediately ready.
+        if $snapshot.is_sync() && !tikv_util::cooperative_safe_points_active() {
             if let Some(sample) = $sample.as_mut() {
                 let _guard = sample.observe_cpu();
                 $cmd.process_write($snapshot, $context)
@@ -896,13 +914,211 @@ macro_rules! command_process_write {
         }
     }};
     ($cmd:expr, $snapshot:expr, $context:expr) => {{
-        if $snapshot.is_sync() {
+        if $snapshot.is_sync() && !tikv_util::cooperative_safe_points_active() {
             $cmd.process_write($snapshot, $context)
         } else {
             let task = async { $cmd.process_write_async($snapshot, $context).await };
             task.await
         }
     }};
+}
+
+#[cfg(test)]
+mod fairness_tests {
+    use std::{
+        future::Future,
+        task::{Context, Poll},
+        time::{Duration, Instant},
+    };
+
+    use futures::task::noop_waker;
+    use tikv_util::task_reschedule::PollRescheduleContextGuard;
+
+    struct LocalSnapshot;
+
+    impl LocalSnapshot {
+        fn is_sync(&self) -> bool {
+            true
+        }
+    }
+
+    struct CommandWithCheckpoint;
+
+    impl CommandWithCheckpoint {
+        fn process_write(self, _snapshot: LocalSnapshot, _context: ()) -> bool {
+            false
+        }
+
+        async fn process_write_async(self, _snapshot: LocalSnapshot, _context: ()) -> bool {
+            super::check_command_batch_reschedule_async(32).await;
+            true
+        }
+
+        fn process_read(self, _snapshot: LocalSnapshot, _statistics: ()) -> bool {
+            false
+        }
+
+        async fn process_read_async(self, _snapshot: LocalSnapshot, _statistics: ()) -> bool {
+            super::check_command_batch_reschedule_async(32).await;
+            true
+        }
+    }
+
+    #[test]
+    fn test_scheduler_keyspace_fairness_local_reads_reach_checkpoints() {
+        for active in [false, true] {
+            let mut future =
+                Box::pin(async { command_process_read!(CommandWithCheckpoint, LocalSnapshot, ()) });
+            let _guard =
+                active.then(|| PollRescheduleContextGuard::new(Instant::now(), Duration::ZERO));
+            let waker = noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            if active {
+                assert!(future.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(active));
+        }
+    }
+
+    #[test]
+    fn test_mvcc_by_start_ts_local_scan_yields_and_preserves_results() {
+        use kvengine::{
+            EXTRA_CF, UserMeta, WRITE_CF, WriteBatch, encode_extra_txn_status_key,
+            test_engine::{ApplyTask, new_test_engine},
+        };
+        use rfstore::store::RegionSnapshot;
+        use txn_types::Key;
+
+        use super::{MvccByStartTs, ProcessResult};
+
+        // Put the matching transaction after a full checkpoint interval of
+        // unrelated keys, then give it long WRITE_CF and EXTRA_CF histories.
+        // Write versions in ascending order to retain the entire memtable chain.
+        let (engine, apply_tx) = new_test_engine();
+        let mut batch = WriteBatch::default();
+        batch.reset(1);
+        for i in 0..600 {
+            batch.put(
+                WRITE_CF,
+                format!("key-{i:04}").as_bytes(),
+                b"value",
+                0,
+                &UserMeta::new(1, 2).to_array(),
+                2,
+            );
+        }
+        let raw_key = b"key-history";
+        let key = Key::from_raw(raw_key);
+        for ts in 10..610 {
+            batch.put(
+                WRITE_CF,
+                raw_key,
+                b"history",
+                0,
+                &UserMeta::new(ts, ts + 1000).to_array(),
+                ts + 1000,
+            );
+            batch.put(
+                EXTRA_CF,
+                &encode_extra_txn_status_key(raw_key, ts + 2000),
+                &[0],
+                0,
+                &UserMeta::new(ts + 2000, 0).to_array(),
+                ts + 2000,
+            );
+        }
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        apply_tx.send(ApplyTask::new_wb(batch, tx)).unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let snapshot = RegionSnapshot::from_snapshot(
+            engine.get_shard(1).unwrap().new_snap_access(),
+            None,
+            None,
+        );
+        assert!(snapshot.is_sync());
+        for ts in [609, 9999] {
+            let mut expected = None;
+            for active in [false, true] {
+                let cmd = MvccByStartTs::new(ts.into(), Default::default()).cmd;
+                let snapshot = snapshot.clone();
+                let mut future = Box::pin(async {
+                    let mut statistics = Default::default();
+                    command_process_read!(cmd, snapshot, &mut statistics)
+                });
+                let waker = noop_waker();
+                let mut cx = Context::from_waker(&waker);
+                let mut yields = 0;
+                let result = loop {
+                    let _guard = active
+                        .then(|| PollRescheduleContextGuard::new(Instant::now(), Duration::ZERO));
+                    match future.as_mut().poll(&mut cx) {
+                        Poll::Pending => {
+                            yields += 1;
+                            assert!(yields < 100, "scan must make progress across yields");
+                        }
+                        Poll::Ready(result) => break result.unwrap(),
+                    }
+                };
+                if active {
+                    assert!(yields >= if ts == 609 { 3 } else { 1 });
+                } else {
+                    assert_eq!(yields, 0);
+                }
+                let ProcessResult::MvccStartTs { mvcc } = result else {
+                    panic!("unexpected MVCC response");
+                };
+                let actual = mvcc.map(|(found, info)| {
+                    assert_eq!(found, key);
+                    assert_eq!(info.writes.len(), 1200);
+                    info.into_proto()
+                });
+                assert_eq!(actual.is_some(), ts == 609);
+                if active {
+                    assert_eq!(actual, expected);
+                } else {
+                    expected = actual;
+                }
+            }
+        }
+    }
+
+    struct Sample;
+
+    impl Sample {
+        fn observe_cpu(&self) -> Instant {
+            Instant::now()
+        }
+        async fn observe_cpu_async<F: Future>(&self, future: F) -> (Duration, F::Output) {
+            (Duration::ZERO, future.await)
+        }
+        fn add_cpu_time(&self, _duration: Duration) {}
+    }
+
+    #[test]
+    fn test_scheduler_keyspace_fairness_local_writes_reach_checkpoints_with_or_without_quota() {
+        // Both macro forms must take the async branch for local snapshots when
+        // cooperative scheduling is active. The legacy path stays synchronous.
+        for active in [false, true] {
+            for sampled in [false, true] {
+                let mut future = Box::pin(async move {
+                    if sampled {
+                        let mut sample = Some(Sample);
+                        command_process_write!(CommandWithCheckpoint, LocalSnapshot, (), sample)
+                    } else {
+                        command_process_write!(CommandWithCheckpoint, LocalSnapshot, ())
+                    }
+                });
+                let _guard =
+                    active.then(|| PollRescheduleContextGuard::new(Instant::now(), Duration::ZERO));
+                let waker = noop_waker();
+                let mut cx = Context::from_waker(&waker);
+                if active {
+                    assert!(future.as_mut().poll(&mut cx).is_pending());
+                }
+                assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(active));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
