@@ -48,6 +48,7 @@ where
     is_cache_enabled: bool,
     paging_size: Option<u64>,
     paging_size_bytes: Option<u64>,
+    cop_request_memory_page_drain_threshold: Option<u64>,
     max_resp_size: u64,
     quota_limiter: Option<Arc<QuotaLimiter>>,
     reschedule: ScanRescheduleOptions,
@@ -84,6 +85,7 @@ where
             is_cache_enabled,
             paging_size,
             paging_size_bytes,
+            cop_request_memory_page_drain_threshold: None,
             max_resp_size,
             quota_limiter: None,
             reschedule,
@@ -112,9 +114,17 @@ where
         self
     }
 
+    /// Sets the optional per-request tracked-memory paging threshold.
+    #[must_use]
+    pub fn cop_request_memory_page_drain_threshold(mut self, threshold: Option<u64>) -> Self {
+        self.cop_request_memory_page_drain_threshold = threshold;
+        self
+    }
+
     pub fn build<F: KvFormat>(self) -> Result<Box<dyn RequestHandler>> {
         COPR_DAG_REQ_COUNT.with_label_values(&["batch"]).inc();
-        Ok(BatchDagHandler::new_with_quota::<_, F>(
+        let threshold = self.cop_request_memory_page_drain_threshold;
+        let mut handler = BatchDagHandler::new_with_quota::<_, F>(
             self.req,
             self.ranges,
             self.scan_limiter,
@@ -130,8 +140,11 @@ where
             self.quota_limiter,
             self.cop_request_memory_tracker,
             self.reschedule,
-        )?
-        .into_boxed())
+        )?;
+        handler
+            .runner
+            .set_cop_request_memory_page_drain_threshold(threshold);
+        Ok(handler.into_boxed())
     }
 }
 
@@ -273,7 +286,10 @@ impl BatchDagHandler {
 impl RequestHandler for BatchDagHandler {
     async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let result = self.runner.handle_request().await;
-        handle_qe_response(
+        if self.runner.memory_page_drain_triggered() {
+            COPR_MEMORY_PAGE_DRAIN_TOTAL.inc();
+        }
+        let output = handle_qe_response(
             result,
             self.runner.can_be_cached(),
             self.data_version,
@@ -281,7 +297,9 @@ impl RequestHandler for BatchDagHandler {
         )
         .map(|response| {
             HandlerOutput::ready_for_cop_request(response, &self.cop_request_memory_tracker)
-        })
+        });
+        observe_cop_request_memory(&self.cop_request_memory_tracker);
+        output
     }
 
     async fn handle_streaming_request(&mut self) -> Result<(Option<Response>, bool)> {

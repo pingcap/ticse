@@ -6,10 +6,41 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+/// A coprocessor memory category recorded on the owning request.
+#[derive(Clone, Copy, Debug)]
+pub enum CopRequestMemoryCategory {
+    ScanBatch = 0,
+    SimpleAggrState = 1,
+    Output = 2,
+}
+
+impl CopRequestMemoryCategory {
+    /// Returns the fixed Prometheus label for this category.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ScanBatch => "scan_batch",
+            Self::SimpleAggrState => "simple_aggr_state",
+            Self::Output => "output",
+        }
+    }
+}
+
+const COP_REQUEST_MEMORY_CATEGORY_COUNT: usize = 3;
+
 /// A flat, thread-safe counter for estimated memory held by live owners.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MemoryTracker {
     current_bytes: AtomicU64,
+    cop_request_category: Option<CopRequestMemoryCategory>,
+}
+
+impl Default for MemoryTracker {
+    fn default() -> Self {
+        Self {
+            current_bytes: AtomicU64::new(0),
+            cop_request_category: None,
+        }
+    }
 }
 
 /// Current and peak estimated memory held by one coprocessor request.
@@ -17,6 +48,8 @@ pub struct MemoryTracker {
 pub struct CopRequestMemoryTracker {
     current_bytes: AtomicU64,
     peak_bytes: AtomicU64,
+    current_bytes_by_category: [AtomicU64; COP_REQUEST_MEMORY_CATEGORY_COUNT],
+    peak_bytes_by_category: [AtomicU64; COP_REQUEST_MEMORY_CATEGORY_COUNT],
 }
 
 impl CopRequestMemoryTracker {
@@ -30,7 +63,17 @@ impl CopRequestMemoryTracker {
         self.peak_bytes.load(Ordering::Relaxed)
     }
 
-    fn add(&self, bytes: u64) {
+    /// Returns the current estimated bytes held by this request category.
+    pub fn current_bytes_by_category(&self, category: CopRequestMemoryCategory) -> u64 {
+        self.current_bytes_by_category[category as usize].load(Ordering::Relaxed)
+    }
+
+    /// Returns the peak estimated bytes held by this request category.
+    pub fn peak_bytes_by_category(&self, category: CopRequestMemoryCategory) -> u64 {
+        self.peak_bytes_by_category[category as usize].load(Ordering::Relaxed)
+    }
+
+    fn add(&self, bytes: u64, category: Option<CopRequestMemoryCategory>) {
         let current = self
             .current_bytes
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
@@ -39,14 +82,31 @@ impl CopRequestMemoryTracker {
             .expect("coprocessor request memory byte count overflow")
             + bytes;
         self.peak_bytes.fetch_max(current, Ordering::Relaxed);
+        if let Some(category) = category {
+            let category_current = self.current_bytes_by_category[category as usize]
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                    current.checked_add(bytes)
+                })
+                .expect("coprocessor request category memory byte count overflow")
+                + bytes;
+            self.peak_bytes_by_category[category as usize]
+                .fetch_max(category_current, Ordering::Relaxed);
+        }
     }
 
-    fn subtract(&self, bytes: u64) {
+    fn subtract(&self, bytes: u64, category: Option<CopRequestMemoryCategory>) {
         self.current_bytes
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_sub(bytes)
             })
             .expect("coprocessor request memory byte count underflow");
+        if let Some(category) = category {
+            self.current_bytes_by_category[category as usize]
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                    current.checked_sub(bytes)
+                })
+                .expect("coprocessor request category memory byte count underflow");
+        }
     }
 }
 
@@ -62,6 +122,7 @@ impl MemoryTracker {
         MemoryCharge {
             tracker: Arc::clone(self),
             request_tracker: None,
+            request_category: None,
             bytes,
         }
     }
@@ -73,11 +134,20 @@ impl MemoryTracker {
         request_tracker: &Arc<CopRequestMemoryTracker>,
     ) -> MemoryCharge {
         self.add(bytes);
-        request_tracker.add(bytes);
+        request_tracker.add(bytes, self.cop_request_category);
         MemoryCharge {
             tracker: Arc::clone(self),
             request_tracker: Some(Arc::clone(request_tracker)),
+            request_category: self.cop_request_category,
             bytes,
+        }
+    }
+
+    /// Creates a tracker that attributes request charges to `category`.
+    pub fn for_cop_request_category(category: CopRequestMemoryCategory) -> Self {
+        Self {
+            current_bytes: AtomicU64::new(0),
+            cop_request_category: Some(category),
         }
     }
 
@@ -103,6 +173,7 @@ impl MemoryTracker {
 pub struct MemoryCharge {
     tracker: Arc<MemoryTracker>,
     request_tracker: Option<Arc<CopRequestMemoryTracker>>,
+    request_category: Option<CopRequestMemoryCategory>,
     bytes: u64,
 }
 
@@ -112,12 +183,12 @@ impl MemoryCharge {
         if bytes > self.bytes {
             self.tracker.add(bytes - self.bytes);
             if let Some(request_tracker) = &self.request_tracker {
-                request_tracker.add(bytes - self.bytes);
+                request_tracker.add(bytes - self.bytes, self.request_category);
             }
         } else if bytes < self.bytes {
             self.tracker.subtract(self.bytes - bytes);
             if let Some(request_tracker) = &self.request_tracker {
-                request_tracker.subtract(self.bytes - bytes);
+                request_tracker.subtract(self.bytes - bytes, self.request_category);
             }
         }
         self.bytes = bytes;
@@ -133,7 +204,7 @@ impl Drop for MemoryCharge {
     fn drop(&mut self) {
         self.tracker.subtract(self.bytes);
         if let Some(request_tracker) = &self.request_tracker {
-            request_tracker.subtract(self.bytes);
+            request_tracker.subtract(self.bytes, self.request_category);
         }
     }
 }

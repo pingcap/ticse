@@ -9,17 +9,22 @@ use std::sync::{
 };
 
 use lazy_static::lazy_static;
-use tikv_alloc::MemoryTracker;
+use tikv_alloc::{CopRequestMemoryCategory, MemoryTracker};
 
 pub use self::{lazy_column::LazyBatchColumn, lazy_column_vec::LazyBatchColumnVec};
 
 lazy_static! {
     /// Current estimated heap capacity held by tracked scan batch columns.
-    pub static ref COPR_SCAN_BATCH_MEMORY: Arc<MemoryTracker> = Arc::default();
+    pub static ref COPR_SCAN_BATCH_MEMORY: Arc<MemoryTracker> = Arc::new(
+        MemoryTracker::for_cop_request_category(CopRequestMemoryCategory::ScanBatch)
+    );
     /// Current estimated heap capacity held by covered simple aggregation state.
-    pub static ref COPR_SIMPLE_AGGR_STATE_MEMORY: Arc<MemoryTracker> = Arc::default();
+    pub static ref COPR_SIMPLE_AGGR_STATE_MEMORY: Arc<MemoryTracker> = Arc::new(
+        MemoryTracker::for_cop_request_category(CopRequestMemoryCategory::SimpleAggrState)
+    );
     /// Current estimated heap capacity held by coprocessor output buffers.
-    pub static ref COPR_OUTPUT_MEMORY: Arc<MemoryTracker> = Arc::default();
+    pub static ref COPR_OUTPUT_MEMORY: Arc<MemoryTracker> =
+        Arc::new(MemoryTracker::for_cop_request_category(CopRequestMemoryCategory::Output));
 }
 
 /// Number of scans that encountered a column type not yet included in the

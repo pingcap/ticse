@@ -263,6 +263,17 @@ pub struct Config {
     /// endpoint memory quota.
     #[online_config(skip)]
     pub coprocessor_memory_reject_enabled: bool,
+    /// Fraction of the endpoint memory quota at which new coprocessor requests
+    /// are rejected when memory rejection is enabled. Must be in (0, 1].
+    #[online_config(skip)]
+    pub coprocessor_memory_reject_threshold: f64,
+    /// Enables automatic paging when one request exceeds its tracked memory
+    /// threshold.
+    #[online_config(skip)]
+    pub cop_request_memory_page_drain_enabled: bool,
+    /// Tracked current-memory threshold for automatic cop request paging.
+    #[online_config(skip)]
+    pub cop_request_memory_page_drain_threshold: ReadableSize,
     /// Test knob that delays completed coprocessor responses for one keyspace.
     /// Leave unset to disable it. The delay keeps requests and their responses
     /// in flight and can exhaust read-pool capacity when enabled under load.
@@ -402,6 +413,9 @@ impl Default for Config {
             end_point_memory_quota: *DEFAULT_ENDPOINT_MEMORY_QUOTA,
             coprocessor_memory_tracking_enabled: true,
             coprocessor_memory_reject_enabled: false,
+            coprocessor_memory_reject_threshold: 0.90,
+            cop_request_memory_page_drain_enabled: false,
+            cop_request_memory_page_drain_threshold: ReadableSize::mb(1),
             coprocessor_response_hold_keyspace_id: None,
             coprocessor_response_hold_ms: 0,
             snap_max_total_size: ReadableSize(0),
@@ -533,6 +547,28 @@ impl Config {
         if self.coprocessor_memory_reject_enabled && !self.coprocessor_memory_tracking_enabled {
             return Err(box_err!(
                 "server.coprocessor-memory-reject-enabled requires coprocessor-memory-tracking-enabled"
+            ));
+        }
+
+        if !self.coprocessor_memory_reject_threshold.is_finite()
+            || self.coprocessor_memory_reject_threshold <= 0.0
+            || self.coprocessor_memory_reject_threshold > 1.0
+        {
+            return Err(box_err!(
+                "server.coprocessor-memory-reject-threshold must be in (0, 1]"
+            ));
+        }
+
+        if self.cop_request_memory_page_drain_enabled && !self.coprocessor_memory_tracking_enabled {
+            return Err(box_err!(
+                "server.cop-request-memory-page-drain-enabled requires coprocessor-memory-tracking-enabled"
+            ));
+        }
+        if self.cop_request_memory_page_drain_enabled
+            && self.cop_request_memory_page_drain_threshold.0 == 0
+        {
+            return Err(box_err!(
+                "server.cop-request-memory-page-drain-threshold must be greater than 0 when memory page drain is enabled"
             ));
         }
 
@@ -715,6 +751,7 @@ mod tests {
         assert_eq!(cfg.coprocessor_response_hold_keyspace_id, None);
         assert_eq!(cfg.coprocessor_response_hold_ms, 0);
         assert!(!cfg.coprocessor_memory_reject_enabled);
+        assert_eq!(cfg.coprocessor_memory_reject_threshold, 0.90);
         assert!(cfg.advertise_addr.is_empty());
         assert!(cfg.advertise_status_addr.is_empty());
         cfg.validate().unwrap();
@@ -748,6 +785,14 @@ mod tests {
         let mut invalid_cfg = cfg.clone();
         invalid_cfg.coprocessor_memory_tracking_enabled = false;
         invalid_cfg.coprocessor_memory_reject_enabled = true;
+        assert!(invalid_cfg.validate().is_err());
+
+        let mut invalid_cfg = cfg.clone();
+        invalid_cfg.coprocessor_memory_reject_threshold = 0.0;
+        assert!(invalid_cfg.validate().is_err());
+
+        let mut invalid_cfg = cfg.clone();
+        invalid_cfg.coprocessor_memory_reject_threshold = 1.01;
         assert!(invalid_cfg.validate().is_err());
 
         let mut invalid_cfg = cfg.clone();

@@ -236,6 +236,18 @@ lazy_static! {
         "Total number of legacy delegate coprocessor requests bypassing the coprocessor memory quota admission path",
     )
     .unwrap();
+    pub static ref COPR_MEMORY_PAGE_DRAIN_TOTAL: IntCounter = register_int_counter!(
+        "tikv_coprocessor_memory_page_drain_total",
+        "Total number of batch DAG coprocessor requests paged early after exceeding their tracked-memory threshold",
+    )
+    .unwrap();
+    pub static ref COPR_REQUEST_MEMORY_BYTES: HistogramVec = register_histogram_vec!(
+        "tikv_coprocessor_request_memory_bytes",
+        "Peak estimated tracked memory per coprocessor request by category",
+        &["category"],
+        exponential_buckets(1024.0, 2.0, 21).unwrap(),
+    )
+    .unwrap();
     pub static ref MEM_LOCK_CHECK_HISTOGRAM_VEC: HistogramVec =
         register_histogram_vec!(
             "tikv_coprocessor_mem_lock_check_duration_seconds",
@@ -246,6 +258,24 @@ lazy_static! {
         .unwrap();
     pub static ref MEM_LOCK_CHECK_HISTOGRAM_VEC_STATIC: MemLockCheckHistogramVec =
         auto_flush_from!(MEM_LOCK_CHECK_HISTOGRAM_VEC, MemLockCheckHistogramVec);
+}
+
+/// Records the per-request peak of each tracked coprocessor memory category.
+pub fn observe_cop_request_memory(tracker: &tikv_alloc::CopRequestMemoryTracker) {
+    use tikv_alloc::CopRequestMemoryCategory;
+
+    for category in [
+        CopRequestMemoryCategory::ScanBatch,
+        CopRequestMemoryCategory::SimpleAggrState,
+        CopRequestMemoryCategory::Output,
+    ] {
+        COPR_REQUEST_MEMORY_BYTES
+            .with_label_values(&[category.as_str()])
+            .observe(tracker.peak_bytes_by_category(category) as f64);
+    }
+    COPR_REQUEST_MEMORY_BYTES
+        .with_label_values(&["total"])
+        .observe(tracker.peak_bytes() as f64);
 }
 
 make_static_metric! {
@@ -422,6 +452,8 @@ pub fn register_coprocessor_memory_quota_metrics(source: Arc<MemoryQuota>) {
 }
 
 pub fn register_coprocessor_tracked_memory_metrics() {
+    let _ = &*COPR_MEMORY_PAGE_DRAIN_TOTAL;
+    let _ = &*COPR_REQUEST_MEMORY_BYTES;
     struct TrackedMemoryCollector {
         gauges: IntGaugeVec,
         unsupported: IntGauge,

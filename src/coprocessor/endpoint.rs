@@ -124,17 +124,26 @@ use crate::{
 /// Requests that need less than this amount of execution time are considered
 /// light and can finish without acquiring a concurrency permit.
 const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
-const COPROCESSOR_MEMORY_REJECT_THRESHOLD_PERCENT: u128 = 95;
 
 fn coprocessor_memory_threshold_exceeded(
     enabled: bool,
     tracked_bytes: u64,
     quota_capacity: usize,
+    threshold: f64,
 ) -> bool {
-    enabled
-        && quota_capacity > 0
-        && (tracked_bytes as u128) * 100
-            > (quota_capacity as u128) * COPROCESSOR_MEMORY_REJECT_THRESHOLD_PERCENT
+    enabled && quota_capacity > 0 && (tracked_bytes as f64) > (quota_capacity as f64) * threshold
+}
+
+fn check_coprocessor_memory_reject_threshold(
+    enabled: bool,
+    tracked_bytes: u64,
+    quota_capacity: usize,
+    threshold: f64,
+) -> Result<()> {
+    if coprocessor_memory_threshold_exceeded(enabled, tracked_bytes, quota_capacity, threshold) {
+        return Err(Error::MemoryQuotaExceeded);
+    }
+    Ok(())
 }
 
 // Minimum interval between warning logs about additional CPU token checks.
@@ -581,6 +590,9 @@ pub struct Endpoint<E: Engine> {
     /// The memory quota for coprocessor requests.
     memory_quota: Arc<MemoryQuota>,
     coprocessor_memory_reject_enabled: bool,
+    coprocessor_memory_reject_threshold: f64,
+    cop_request_memory_page_drain_enabled: bool,
+    cop_request_memory_page_drain_threshold: u64,
 
     cop_response_hold_keyspace_id: Option<u32>,
     cop_response_hold_duration: Duration,
@@ -884,6 +896,9 @@ impl<E: Engine> Endpoint<E> {
             semaphore,
             memory_quota,
             coprocessor_memory_reject_enabled: cfg.coprocessor_memory_reject_enabled,
+            coprocessor_memory_reject_threshold: cfg.coprocessor_memory_reject_threshold,
+            cop_request_memory_page_drain_enabled: cfg.cop_request_memory_page_drain_enabled,
+            cop_request_memory_page_drain_threshold: cfg.cop_request_memory_page_drain_threshold.0,
             cop_response_hold_keyspace_id: cfg.coprocessor_response_hold_keyspace_id,
             cop_response_hold_duration: Duration::from_millis(cfg.coprocessor_response_hold_ms),
             concurrency_manager,
@@ -1165,6 +1180,9 @@ impl<E: Engine> Endpoint<E> {
                             )
                         })
                         .unwrap_or_default();
+                let memory_page_drain_threshold = self
+                    .cop_request_memory_page_drain_enabled
+                    .then_some(self.cop_request_memory_page_drain_threshold);
                 builder = Box::new(move |snap, req_ctx| {
                     let remote_handler = try_remote_dag_handler(
                         snap.get_kvengine_snap(),
@@ -1186,6 +1204,7 @@ impl<E: Engine> Endpoint<E> {
                     let local_max_resp_size = max_resp_size;
                     let local_paging_size = paging_size;
                     let local_paging_size_bytes = paging_size_bytes;
+                    let local_memory_page_drain_threshold = memory_page_drain_threshold;
                     let local_is_cache_enabled = req.get_is_cache_enabled();
                     let local_batch_row_limit = batch_row_limit;
                     let local_start_ts = start_ts;
@@ -1222,6 +1241,7 @@ impl<E: Engine> Endpoint<E> {
                         )
                         .quota_limiter(local_quota_limiter)
                         .scan_limiter(local_scan_limiter)
+                        .cop_request_memory_page_drain_threshold(local_memory_page_drain_threshold)
                         .data_version(data_version)
                         .build::<F>()
                     };
@@ -2001,6 +2021,7 @@ impl<E: Engine> Endpoint<E> {
         };
         let read_pool = self.read_pool.clone();
         let coprocessor_memory_reject_enabled = self.coprocessor_memory_reject_enabled;
+        let coprocessor_memory_reject_threshold = self.coprocessor_memory_reject_threshold;
         let coprocessor_memory_quota_capacity = self.memory_quota.capacity();
         TrackedFuture::new(async move {
             Self::read_pool_spawn_with_memory_quota_check(
@@ -2008,6 +2029,7 @@ impl<E: Engine> Endpoint<E> {
                 allocated_bytes,
                 remote_dispatch_precharge_bytes,
                 coprocessor_memory_reject_enabled,
+                coprocessor_memory_reject_threshold,
                 coprocessor_memory_quota_capacity,
                 future,
                 request_memory_quota_guard,
@@ -2404,6 +2426,7 @@ impl<E: Engine> Endpoint<E> {
             allocated_bytes,
             remote_dispatch_precharge_bytes,
             self.coprocessor_memory_reject_enabled,
+            self.coprocessor_memory_reject_threshold,
             self.memory_quota.capacity(),
             future,
             request_memory_quota_guard,
@@ -2481,18 +2504,18 @@ impl<E: Engine> Endpoint<E> {
             "start_ts" => req.start_ts,
         );
         let coprocessor_memory_reject_enabled = self.coprocessor_memory_reject_enabled;
+        let coprocessor_memory_reject_threshold = self.coprocessor_memory_reject_threshold;
         let coprocessor_memory_quota_capacity = self.memory_quota.capacity();
         let res = self
             .read_pool
             .spawn_handle(
                 async move {
-                    if coprocessor_memory_threshold_exceeded(
+                    check_coprocessor_memory_reject_threshold(
                         coprocessor_memory_reject_enabled,
                         metrics::coprocessor_tracked_memory_bytes(),
                         coprocessor_memory_quota_capacity,
-                    ) {
-                        return Err(Error::MemoryQuotaExceeded);
-                    }
+                        coprocessor_memory_reject_threshold,
+                    )?;
                     check_mem_res?;
                     let snapshot =
                         unsafe { with_tls_engine(|engine| Self::async_snapshot(engine, &req_ctx)) }
@@ -2542,6 +2565,7 @@ impl<E: Engine> Endpoint<E> {
         allocated_bytes: usize,
         remote_dispatch_precharge_bytes: usize,
         coprocessor_memory_reject_enabled: bool,
+        coprocessor_memory_reject_threshold: f64,
         coprocessor_memory_quota_capacity: usize,
         future: F,
         request_memory_quota_guard: SharedOwnedAllocated,
@@ -2553,13 +2577,12 @@ impl<E: Engine> Endpoint<E> {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        if coprocessor_memory_threshold_exceeded(
+        check_coprocessor_memory_reject_threshold(
             coprocessor_memory_reject_enabled,
             metrics::coprocessor_tracked_memory_bytes(),
             coprocessor_memory_quota_capacity,
-        ) {
-            return Err(Error::MemoryQuotaExceeded);
-        }
+            coprocessor_memory_reject_threshold,
+        )?;
 
         let request_memory_quota_bytes =
             allocated_bytes + remote_dispatch_precharge_bytes + mem::size_of_val(&future);
@@ -9451,11 +9474,24 @@ mod tests {
     #[test]
     fn test_coprocessor_memory_reject_threshold() {
         assert!(!coprocessor_memory_threshold_exceeded(
-            false, 10_000, 10_000
+            false, 10_000, 10_000, 0.95
         ));
-        assert!(!coprocessor_memory_threshold_exceeded(true, 950, 1_000));
-        assert!(coprocessor_memory_threshold_exceeded(true, 951, 1_000));
-        assert!(!coprocessor_memory_threshold_exceeded(true, 1, 0));
+        assert!(!coprocessor_memory_threshold_exceeded(
+            true, 950, 1_000, 0.95
+        ));
+        assert!(coprocessor_memory_threshold_exceeded(
+            true, 951, 1_000, 0.95
+        ));
+        assert!(!coprocessor_memory_threshold_exceeded(
+            true, 900, 1_000, 0.9
+        ));
+        assert!(coprocessor_memory_threshold_exceeded(true, 901, 1_000, 0.9));
+        assert!(!coprocessor_memory_threshold_exceeded(true, 1, 0, 0.95));
+
+        assert!(matches!(
+            check_coprocessor_memory_reject_threshold(true, 951, 1_000, 0.95),
+            Err(Error::MemoryQuotaExceeded)
+        ));
     }
 
     #[test]

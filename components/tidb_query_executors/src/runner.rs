@@ -19,7 +19,7 @@ use tidb_query_datatype::{
     codec::table::{CommonHandle, IntHandle},
     expr::{EvalConfig, EvalContext, EvalWarnings},
 };
-use tikv_alloc::CopRequestMemoryTracker;
+use tikv_alloc::{CopRequestMemoryTracker, MemoryCharge};
 use tikv_util::{
     cpu_observe::CpuObserveFuture,
     deadline::Deadline,
@@ -180,6 +180,11 @@ pub struct BatchExecutorsRunner<SS> {
     /// Byte-budget counterpart of `paging_size`. It stops once the storage
     /// scanned bytes reach the threshold.
     paging_size_bytes: Option<u64>,
+
+    /// Per-request tracked-memory threshold for automatic paging.
+    cop_request_memory_page_drain_threshold: Option<u64>,
+    can_resume_by_scanned_range_only: bool,
+    memory_page_drain_triggered: bool,
 
     /// The maximum size of the response. If the response size exceeds this
     /// value, the response will be returned early and the the client will
@@ -810,8 +815,9 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
     ) -> Result<Self> {
         let executors_len = req.get_executors().len();
         let collect_exec_summary = req.get_collect_execution_summaries();
-        let paging_size_bytes = if paging_size_bytes.is_some()
-            && !can_resume_by_scanned_range_only(req.get_executors())
+        let can_resume_by_scanned_range_only =
+            can_resume_by_scanned_range_only(req.get_executors());
+        let paging_size_bytes = if paging_size_bytes.is_some() && !can_resume_by_scanned_range_only
         {
             // Byte-budget paging resumes only from the returned scanned range.
             // Executors with cross-batch state cannot be reconstructed from
@@ -906,6 +912,9 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             encode_type,
             paging_size,
             paging_size_bytes,
+            cop_request_memory_page_drain_threshold: None,
+            can_resume_by_scanned_range_only,
+            memory_page_drain_triggered: false,
             max_resp_size,
             quota_limiter,
             copr_runtime_budget: None,
@@ -913,6 +922,18 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             reserved_intermediate_results: None,
             last_streaming_ru_stats: None,
         })
+    }
+
+    /// Enables automatic per-request memory paging for range-resumable plans.
+    pub fn set_cop_request_memory_page_drain_threshold(&mut self, threshold: Option<u64>) {
+        self.cop_request_memory_page_drain_threshold =
+            threshold.filter(|threshold| *threshold > 0 && self.can_resume_by_scanned_range_only);
+    }
+
+    /// Returns whether this request returned a page after meeting its memory
+    /// threshold.
+    pub fn memory_page_drain_triggered(&self) -> bool {
+        self.memory_page_drain_triggered
     }
 
     pub fn set_copr_runtime_budget(&mut self, budget: Option<CoprRuntimeBudgetRef>) {
@@ -962,6 +983,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
     /// ranges. e.g.: [(k1 -> k2), (k4 -> k5)] may got response (k1, k2, k4)
     /// with IntervalRange like (k1, k4).
     pub async fn handle_request(&mut self) -> Result<(SelectResponse, Option<IntervalRange>)> {
+        self.memory_page_drain_triggered = false;
         let mut chunks = vec![];
         let mut batch_size = Self::batch_initial_size();
         let mut warnings = self.config.new_eval_warnings();
@@ -969,6 +991,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         let mut record_all = 0;
         let mut scanned_bytes_all = 0;
         let mut chunks_size = 0u64;
+        let mut chunks_memory_charge: Option<MemoryCharge> = None;
         let mut intermediate_output_chunks = if self.intermediate_channels.is_empty() {
             vec![]
         } else {
@@ -1032,29 +1055,49 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                 chunks_size += chunk.compute_size() as u64;
                 chunks.push(chunk);
                 record_all += record_len;
+                if tidb_query_datatype::codec::batch::copr_memory_tracking_enabled() {
+                    if let Some(charge) = &mut chunks_memory_charge {
+                        charge.resize(chunks_size);
+                    } else if let Some(request_tracker) = &self.config.cop_request_memory_tracker {
+                        chunks_memory_charge = Some(
+                            tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY
+                                .charge_for_request(chunks_size, request_tracker),
+                        );
+                    }
+                }
                 if chunks_size > self.max_resp_size {
                     tikv_util::info!("reach max response size, row count {}", record_all);
                     self.paging_size = Some(record_all as u64);
                 }
             }
 
+            let should_drain_for_memory = self
+                .cop_request_memory_page_drain_threshold
+                .zip(self.config.cop_request_memory_tracker.as_ref())
+                .is_some_and(|(threshold, tracker)| tracker.current_bytes() > threshold);
+
             if drained.stop()
                 || self.paging_size.is_some_and(|p| record_all >= p as usize)
                 || self
                     .paging_size_bytes
                     .is_some_and(|p| scanned_bytes_all >= p as usize)
+                || should_drain_for_memory
             {
                 self.out_most_executor
                     .collect_exec_stats(&mut self.exec_stats);
                 let range = if drained == BatchExecIsDrain::Drain {
                     None
-                } else if self.paging_size.is_some() || self.paging_size_bytes.is_some() {
+                } else if self.paging_size.is_some()
+                    || self.paging_size_bytes.is_some()
+                    || should_drain_for_memory
+                {
                     // Return scanned range whenever this response is cut short
                     // by a paging budget so the caller can resume.
                     Some(self.out_most_executor.take_scanned_range())
                 } else {
                     None
                 };
+                self.memory_page_drain_triggered = should_drain_for_memory && range.is_some();
 
                 let mut sel_resp = SelectResponse::default();
                 sel_resp.set_chunks(chunks.into());

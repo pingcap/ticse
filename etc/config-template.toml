@@ -302,10 +302,16 @@
 ## Max time to handle Coprocessor requests before timeout.
 # end-point-request-max-handle-duration = "60s"
 
-## Reject new coprocessor requests when tracked coprocessor memory exceeds 95% of
-## end-point-memory-quota. Requires coprocessor-memory-tracking-enabled.
+## Reject new coprocessor requests when tracked coprocessor memory exceeds the
+## configured fraction of end-point-memory-quota. Requires
+## coprocessor-memory-tracking-enabled.
 ## Disabled by default.
 # coprocessor-memory-reject-enabled = false
+# coprocessor-memory-reject-threshold = 0.90
+# Enables automatic paging when a cop request exceeds its tracked memory threshold.
+# cop-request-memory-page-drain-enabled = false
+# Tracked current-memory threshold for automatic cop request paging.
+# cop-request-memory-page-drain-threshold = "1MB"
 
 ## Max bytes that snapshot can be written to disk in one second.
 ## It should be set based on your disk performance.
