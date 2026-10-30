@@ -15,10 +15,10 @@ use crate::table::{
         BLOCK_V1_FORMAT_ID, BlockFormat,
         cache_item::DataBlockHandle,
         split_columns_block_codec::{
-            RecordKind, RowEntry, RowV2MaterializationBuffer, SplitColumnsBlockView,
+            RecordKind, RowEntry, RowV2MaterializationBuffer, SplitColumnsBlockView, SplitRowBlock,
         },
     },
-    table::{self, VALUE_VERSION_LEN, Value, is_old_version},
+    table::{self, RowValueEntry, VALUE_VERSION_LEN, Value, is_old_version},
 };
 
 /// Operations every SST block format must provide.
@@ -119,6 +119,13 @@ pub(super) trait SstBlockIterator: BlockIterator + Sized {
 
     /// Attaches a query-local cursor to one cached immutable block.
     fn attach(block: DataBlockHandle) -> table::Result<Self>;
+
+    /// Returns an owning row view when this format supports direct field
+    /// reads. The projection count lets the format retain byte access for
+    /// full physical rows. Ordinary byte consumers never initialize this path.
+    fn row_value(&self, _projected_column_count: usize) -> Option<RowValueEntry<'_>> {
+        None
+    }
 }
 
 #[inline]
@@ -545,6 +552,9 @@ pub(super) struct SplitColumnsBlockIterator {
     err: Option<table::Error>,
     current: Option<RowEntry>,
     row_v2_materialization: RefCell<RowV2MaterializationBuffer>,
+    // Initialized only by direct coprocessor row reads. The directory belongs
+    // to the scan, so ordinary reads do not allocate it or change cache weight.
+    row_block: RefCell<Option<Arc<SplitRowBlock>>>,
 }
 impl fmt::Debug for SplitColumnsBlockIterator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -569,6 +579,7 @@ impl SplitColumnsBlockIterator {
             err: Some(table::Error::Eof),
             current: None,
             row_v2_materialization: RefCell::new(RowV2MaterializationBuffer::default()),
+            row_block: RefCell::new(None),
         }
     }
 
@@ -655,6 +666,19 @@ impl SplitColumnsBlockIterator {
     pub(super) fn materialization_counts(&self) -> (usize, usize) {
         self.row_v2_materialization.borrow().work_counts()
     }
+
+    #[cfg(test)]
+    pub(super) fn row_view_owner_count(&self) -> Option<usize> {
+        self.row_block.borrow().as_ref().map(Arc::strong_count)
+    }
+
+    #[cfg(test)]
+    pub(super) fn indexed_variable_columns(&self) -> usize {
+        self.row_block
+            .borrow()
+            .as_ref()
+            .map_or(0, |block| block.indexed_variable_columns())
+    }
 }
 
 impl SstBlockIterator for SplitColumnsBlockIterator {
@@ -662,6 +686,47 @@ impl SstBlockIterator for SplitColumnsBlockIterator {
 
     fn attach(block: DataBlockHandle) -> table::Result<Self> {
         Ok(Self::from_view(block.into_split_columns()?))
+    }
+
+    fn row_value(&self, projected_column_count: usize) -> Option<RowValueEntry<'_>> {
+        let entry = *self.current();
+        if !self.view.supports_row_view(entry) {
+            return None;
+        }
+        // Preparing the exact logical length also validates row-owned cells
+        // and rejects IDs duplicated in the selected-column directory.
+        self.value_len();
+        // Prefer the byte path when field probes would reach the present-field
+        // count. This cost hint does not imply the same IDs are requested.
+        // value() reuses this prepared layout and encodes the row only once.
+        if projected_column_count >= self.row_v2_materialization.borrow().present_column_count() {
+            return None;
+        }
+        let block = {
+            let mut cached = self.row_block.borrow_mut();
+            if let Some(block) = cached.as_ref() {
+                block.clone()
+            } else {
+                let block = Arc::new(
+                    SplitRowBlock::new(self.view.clone(), &self.row_v2_materialization.borrow())
+                        .unwrap_or_else(|error| {
+                            panic!("failed to prepare SplitColumnsBlock row view: {:?}", error)
+                        }),
+                );
+                *cached = Some(block.clone());
+                block
+            }
+        };
+        Some(RowValueEntry {
+            value: block
+                .row_value(entry.row, &self.row_v2_materialization.borrow())
+                .unwrap_or_else(|error| {
+                    panic!("failed to index SplitColumnsBlock row view: {:?}", error)
+                }),
+            meta: entry.meta,
+            version: entry.version,
+            user_meta: self.user_meta(),
+        })
     }
 }
 

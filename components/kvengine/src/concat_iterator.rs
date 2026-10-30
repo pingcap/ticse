@@ -5,7 +5,7 @@ use std::{fmt, iter::Iterator as _};
 
 use crate::{
     LevelHandler, next, next_async, next_version, next_version_async,
-    table::{InnerKey, Iterator, Value, search, sstable::SsTable},
+    table::{InnerKey, Iterator, RowValueEntry, Value, search, sstable::SsTable},
 };
 
 /// Concatenates the ordered, non-overlapping SSTs in one level or table list.
@@ -176,6 +176,13 @@ impl Iterator for ConcatIterator {
 
     fn value(&self) -> Value {
         self.iter.as_ref().unwrap().value()
+    }
+
+    fn row_value(&self, projected_column_count: usize) -> Option<RowValueEntry<'_>> {
+        self.iter
+            .as_ref()
+            .unwrap()
+            .row_value(projected_column_count)
     }
 
     fn version(&self) -> u64 {

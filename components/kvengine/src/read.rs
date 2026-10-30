@@ -25,6 +25,7 @@ use log_wrappers::Value as LogValue;
 use protobuf::Message;
 use schema::schema::StorageClassSpec;
 use serde::{Deserialize, Serialize};
+use tidb_query_common::storage::RowValue;
 use tidb_query_datatype::{
     FieldTypeFlag,
     codec::{
@@ -697,6 +698,8 @@ impl SnapAccessCore {
             met_newer_ts: false,
             key,
             val: table::Value::new(),
+            row_value_column_count: None,
+            row_value: None,
             skipped_tombstones: 0,
             inner: self
                 .new_table_iterator(cf, reversed, fill_cache, None)
@@ -733,6 +736,8 @@ impl SnapAccessCore {
             met_newer_ts: false,
             key,
             val: table::Value::new(),
+            row_value_column_count: None,
+            row_value: None,
             skipped_tombstones: 0,
             inner: self
                 .new_table_iterator(cf, reversed, fill_cache, None)
@@ -766,6 +771,8 @@ impl SnapAccessCore {
             met_newer_ts: false,
             key,
             val: table::Value::new(),
+            row_value_column_count: None,
+            row_value: None,
             skipped_tombstones: 0,
             inner: self.new_mem_table_iterator(cf, reversed),
             iter_stats: IterStats::default(),
@@ -809,6 +816,8 @@ impl SnapAccessCore {
             met_newer_ts: false,
             key,
             val: table::Value::new(),
+            row_value_column_count: None,
+            row_value: None,
             skipped_tombstones: 0,
             inner: self.new_delta_write_iterator(since_ts).await,
             iter_stats: IterStats::default(),
@@ -1782,6 +1791,8 @@ impl SnapAccessCore {
             met_newer_ts: false,
             key,
             val: table::Value::new(),
+            row_value_column_count: None,
+            row_value: None,
             skipped_tombstones: 0,
             inner: merge_iter,
             iter_stats: IterStats::default(),
@@ -3305,6 +3316,10 @@ pub struct Iterator {
     met_newer_ts: bool,
     pub(crate) key: BytesMut,
     val: table::Value,
+    // Only field-aware consumers opt in. `val` retains metadata while the
+    // owned row view supplies the payload, including lazy legacy byte access.
+    row_value_column_count: Option<usize>,
+    row_value: Option<RowValue>,
     skipped_tombstones: usize,
     pub(crate) inner: Box<dyn table::Iterator>,
     is_blob_value_record: bool,
@@ -3335,7 +3350,43 @@ impl Iterator {
         self.key.chunk()
     }
 
+    /// Offers field access for a projection of this many stored columns.
+    /// `None` retains byte access. Full physical rows may also use bytes;
+    /// blob resolution is unchanged.
+    pub fn set_row_value_column_count(&mut self, projected_column_count: Option<usize>) {
+        if self.row_value_column_count == projected_column_count {
+            return;
+        }
+        self.row_value_column_count = projected_column_count;
+        // A reused scanner may already be positioned. Preserve a resolved blob
+        // and its statistics; blobs never expose field-addressable rows.
+        if self.valid() && !table::is_blob_ref(self.inner.meta()) {
+            self.update_item();
+        }
+    }
+
+    /// Retains the current row independently of subsequent iterator movement.
+    /// Byte-backed entries are copied once; split rows share their block.
+    pub fn row_val(&mut self) -> RowValue {
+        match &self.row_value {
+            Some(row) => row.clone(),
+            None => self.val().to_vec().into(),
+        }
+    }
+
+    /// Returns the logical payload length without encoding a split row.
+    /// Blob-backed values preserve the byte interface's resolution/statistics.
+    pub fn value_len(&mut self) -> usize {
+        match &self.row_value {
+            Some(row) => row.len(),
+            None => self.val().len(),
+        }
+    }
+
     pub fn val(&mut self) -> &[u8] {
+        if let Some(row) = &self.row_value {
+            return row.as_bytes();
+        }
         if !self.skip_blob && self.val.is_blob_ref() {
             if let Some(prefetcher) = &mut self.blob_prefetcher {
                 let blob_ref = self.val.get_blob_ref();
@@ -3402,6 +3453,19 @@ impl Iterator {
         self.is_blob_value_record = false;
         self.key.truncate(self.data.keyspace_prefix_len());
         self.key.extend_from_slice(self.inner.key().deref());
+        self.row_value = None;
+        if let Some(projected_column_count) = self.row_value_column_count {
+            if let Some(entry) = self.inner.row_value(projected_column_count) {
+                self.val = table::Value::new_with_meta_version(
+                    entry.meta,
+                    entry.version,
+                    entry.user_meta.len() as u8,
+                    entry.user_meta,
+                );
+                self.row_value = Some(entry.value);
+                return;
+            }
+        }
         self.val = self.inner.value();
     }
 
@@ -3466,6 +3530,7 @@ impl Iterator {
             return;
         }
         self.owned_blob = None;
+        self.row_value = None;
         self.val = table::Value::new();
     }
 
@@ -6606,6 +6671,124 @@ mod tests {
         new_snap_access_with_sst(sst).new_iterator(WRITE_CF, false, false, Some(read_ts), false)
     }
 
+    #[maybe_async::test]
+    async fn test_split_row_views_preserve_mvcc_and_survive_scan_drop() {
+        use tidb_query_common::storage::{RowCell, RowValue};
+        use tidb_query_datatype::{
+            codec::{
+                data_type::ScalarValue,
+                row::v2::{
+                    RowSlice,
+                    encoder_for_test::{Column, RowEncoder},
+                },
+                table::encode_row_key,
+            },
+            expr::EvalContext,
+        };
+
+        use crate::table::sstable::{BlockFormat, FormatBuilder};
+
+        let sst_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut builder = FormatBuilder::new(
+            BlockFormat::SplitColumnsBlock,
+            sst_id,
+            2048,
+            NO_COMPRESSION,
+            0,
+            ChecksumType::Crc32c,
+            None,
+        );
+        let mut expected = Vec::new();
+        for handle in 1..=8 {
+            let key = encode_row_key(42, handle);
+            for version in (1..=70u64).rev() {
+                let mut row = Vec::new();
+                row.write_row(
+                    &mut EvalContext::default(),
+                    vec![
+                        Column::new(1, ScalarValue::Bytes(Some(vec![b'x'; 256]))),
+                        Column::new(2, ScalarValue::Int(Some(version as i64))),
+                        Column::new(4, ScalarValue::Bytes(None)),
+                    ],
+                )
+                .unwrap();
+                let deleted = handle == 4 && version == 37;
+                let user_meta = UserMeta::new(version - 1, version).to_array();
+                let encoded = table::Value::encode_buf(
+                    if deleted { table::BIT_DELETE } else { OP_PUT },
+                    &user_meta,
+                    version,
+                    if deleted { &[] } else { &row },
+                );
+                builder
+                    .add(
+                        InnerKey::from_inner_buf(&key),
+                        &table::Value::decode(&encoded),
+                        None,
+                    )
+                    .unwrap();
+                if version == 37 && !deleted {
+                    expected.push((key.clone(), row));
+                }
+            }
+        }
+        let mut bytes = Vec::new();
+        builder.finish(0, &mut bytes).unwrap();
+        let file = InMemFile::new(sst_id, bytes.into()).await;
+        let sst =
+            SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap();
+        assert!(sst.footer().old_data_len() > 0);
+
+        for reversed in [false, true] {
+            let snap = new_snap_access_with_sst(sst.clone());
+            let mut iter = snap
+                .new_iterator(WRITE_CF, reversed, false, Some(37), false)
+                .await;
+            iter.set_row_value_column_count(Some(0));
+            iter.rewind().await;
+            let mut retained = Vec::new();
+            while iter.valid() {
+                assert_eq!(iter.version(), 37);
+                assert_eq!(iter.user_meta(), UserMeta::new(36, 37).to_array());
+                let value = iter.row_val();
+                assert!(matches!(value, RowValue::Columns(_)));
+                assert_eq!(value.len(), iter.value_len());
+                retained.push((iter.key().to_vec(), value));
+                iter.next().await;
+            }
+            assert!(iter.met_newer_ts());
+            assert_eq!(iter.take_skipped_tombstones(), 1);
+            drop(iter);
+            drop(snap);
+
+            // Retained rows keep old-version blocks alive after navigation
+            // crosses those blocks and the scanner and snapshot are dropped.
+            let expected_rows: Vec<_> = if reversed {
+                expected.iter().rev().collect()
+            } else {
+                expected.iter().collect()
+            };
+            assert_eq!(retained.len(), expected_rows.len());
+            let mut scratch = Vec::new();
+            for ((key, value), (expected_key, expected_row)) in
+                retained.into_iter().zip(expected_rows)
+            {
+                assert_eq!(&key, expected_key);
+                let RowValue::Columns(row) = &value else {
+                    unreachable!();
+                };
+                let expected_cells = RowSlice::from_bytes(expected_row).unwrap();
+                assert_eq!(
+                    row.cell(2, &mut scratch).unwrap(),
+                    RowCell::Value(expected_cells.get(2).unwrap().unwrap())
+                );
+                assert_eq!(row.cell(3, &mut scratch).unwrap(), RowCell::Missing);
+                assert_eq!(row.cell(4, &mut scratch).unwrap(), RowCell::Null);
+                assert_eq!(value.try_into_bytes().unwrap(), *expected_row);
+            }
+        }
+    }
+
     #[test]
     fn test_async_blob_prefetch_selects_only_overlapping_tables() {
         let sst = build_test_table_with_kvs(&vec![("key00".to_owned(), "value".to_owned())]);
@@ -6716,7 +6899,20 @@ mod tests {
             let mut got = vec![];
             iter.rewind_async().await;
             while iter.valid() {
-                got.push((iter.key().to_vec(), iter.val().to_vec()));
+                let value = iter.val().to_vec();
+                let stats = iter.iter_stats();
+                assert!(iter.owned_blob.is_some());
+                assert!(!iter.val.is_blob_ref());
+                // Resolving a blob clears its value flag. Switching scan
+                // modes must preserve that payload and its one-time charge.
+                for projected_column_count in [Some(0), None, Some(0)] {
+                    iter.set_row_value_column_count(projected_column_count);
+                    assert_eq!(iter.val(), value);
+                    assert_eq!(iter.row_val().try_into_bytes().unwrap(), value);
+                    assert_eq!(iter.value_len(), value.len());
+                    assert_eq!(iter.iter_stats(), stats);
+                }
+                got.push((iter.key().to_vec(), value));
                 iter.next_async().await;
             }
             got

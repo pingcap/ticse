@@ -1,6 +1,7 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
+use tidb_query_common::storage::RowValue;
 use txn_types::{Key, KvPair, OldValue, TimeStamp, Value, ValueEntry, WriteRef};
 
 use super::{Error, ErrorInner, Result};
@@ -142,6 +143,19 @@ pub trait Scanner: Send {
     /// Get the next key-value pair with optional MVCC metadata.
     #[maybe_async]
     fn next_entry(&mut self) -> Result<Option<(Key, ValueEntry)>>;
+
+    /// Offers owned row views for a projection of this many stored columns.
+    /// `None` retains the original byte interface.
+    fn set_row_value_column_count(&mut self, _projected_column_count: Option<usize>) {}
+
+    /// Gets the next row without requiring a serialized value when supported.
+    #[maybe_async]
+    async fn next_row_entry(&mut self) -> Result<Option<(Key, RowValue, Option<TimeStamp>)>> {
+        Ok(self
+            .next_entry()
+            .await?
+            .map(|(key, entry)| (key, RowValue::Bytes(entry.value), entry.commit_ts)))
+    }
 
     /// Returns whether the underlying snapshot can be read synchronously.
     fn is_snapshot_sync(&self) -> bool;

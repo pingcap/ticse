@@ -792,7 +792,19 @@ disables only the Region-wide fallback, not the hot-span search.
   cache retains one parsed Split view and includes its backing body, view, and
   shared-allocation overhead in the cache weight. Iterators retain parsed views
   through `Arc`; cache-neutral reads construct the same pointer-backed view
-  without inserting it. Row projection is not exposed here.
+  without inserting it. TableScan passes its distinct requested stored-field
+  count `Q` through the scanner, excluding integer handles and virtual fields.
+  Split returns bytes when `Q >= P`, where `P` counts the row's present fields
+  including NULLs. This is a cost heuristic, not an ID-coverage check. Otherwise
+  it returns a row view; `None` and KV point reads, IndexScan, and TableScan point
+  ranges retain byte access. A request-owned `SplitRowBlock` reuses validated
+  directory descriptors and shares the immutable block across retained rows.
+  Lookup checks selected IDs first, borrowing their descriptors; selected
+  missing states never fall back to inline fields. Only present inline fields
+  get a per-row index, and requested variable-length columns lazily index value
+  ends. This backing outlives iterators without changing global cache weight.
+  The common `RowBlock` contract hides offsets; TableScan applies defaults and
+  fills projected columns directly; byte fallbacks reuse the prepared row layout.
 - `Error::Eof` is the only normal block boundary. Decoder and corruption errors
   fail stop rather than appearing as a miss. An error from `Builder::add`
   invalidates the enclosing builder; callers must discard it.

@@ -655,6 +655,14 @@ impl<BlockIter: SstBlockIterator> table::Iterator for TableIterator<BlockIter> {
         }
     }
 
+    fn row_value(&self, projected_column_count: usize) -> Option<table::RowValueEntry<'_>> {
+        if self.iter_state == IterState::NewVersion {
+            self.current().row_value(projected_column_count)
+        } else {
+            self.old().row_value(projected_column_count)
+        }
+    }
+
     fn version(&self) -> u64 {
         self.value_version()
     }

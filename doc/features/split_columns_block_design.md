@@ -295,6 +295,7 @@ these operations:
 | `version()` / `meta()` | Read version or flags without parsing fields or encoding RowV2. |
 | `value_len()` | Prepare field descriptors and calculate the exact logical payload length, excluding the Value header and user metadata. No RowV2 encoding. |
 | `value()` | Reuse prepared descriptors and encode the complete RowV2 payload when needed. |
+| `row_value(Q)` | Offer a field-addressable row for a projection of `Q` stored fields; unsupported rows and count-based fallbacks use `value()`. |
 
 Table, Concat, Merge, and prefixed-row iterators delegate these operations to the
 active child. Ordering and MVCC filtering use metadata; statistics use logical
@@ -327,12 +328,59 @@ Raw values can borrow block bytes. Tombstones return an empty payload, and
 BlobRefs use the existing blob resolution path. Converted rows still require
 field traversal and output copying when a full value is requested.
 
+### Coprocessor table scans
+
+TableScan passes the number `Q` of distinct requested stored fields through the
+scanner. Integer handles and virtual fields are excluded; common-handle fields
+count because stored cells take precedence over key values. `None` retains byte
+access for ordinary KV scans and IndexScan. Get, BatchGet, and TableScan point
+ranges also retain their existing byte interfaces.
+
+For each convertible row, preparation gives its present-field count `P`, including
+explicit NULLs and excluding missing fields. When `Q >= P`, Split reuses the
+prepared layout to encode RowV2 through the byte path; otherwise it returns a
+row view. This is a cost heuristic, not an ID-coverage check: a sparse row can
+use bytes even when the requested IDs differ from its present IDs.
+
+`RowValue` carries either owned bytes or a row reference backed by an immutable
+block. The shared `RowBlock` contract exposes encoded field access and complete
+row encoding; Split offsets and directory entries remain private to kvengine.
+Merge and version filtering retain the existing iterator flow. Only visible
+rows reach the storage scanner and then the executor's batch.
+
+The first retained row view creates a shared `SplitRowBlock` with the original
+block view, directory descriptors already validated during preparation, and
+compact sorted column IDs. Row references retain this owner and a physical row
+number. Present inline fields get a compact ID and value-range index from the
+prepared descriptors; column-only rows need no per-row index. These references
+outlive iterator movement, cache eviction, and scanner destruction. The parsed
+directory belongs to the request and its retained rows. It does not enlarge the
+global block cache and is not created for byte fallbacks or ordinary point reads.
+
+The executor gathers rows in batches bounded by the scan's scheduling cadence,
+then fills each output column across consecutive rows backed by views. Each
+decoded batch, including the final partial batch, checks the scan's CPU and
+wall-time policy. Field lookup checks the shared column IDs and
+borrows the matching descriptor, then checks the inline index only for IDs
+outside the directory. A selected field's missing state never falls back to the
+row area. Requested variable-length columns lazily cache cumulative value ends,
+avoiding repeated checkpoint decoding. Unrequested columns build no such index.
+Column states distinguish missing, NULL, and a stored value; missing inline
+fields have no entry. Byte-plane values use reusable cell scratch. SQL defaults,
+handles, and virtual columns remain the executor's responsibility. Byte-backed
+rows use the existing decoder, so a batch may mix either representation.
+
+Retained row views avoid full RowV2 encoding and reparsing until a caller
+explicitly requests bytes. Exact length accounting still prepares the row layout,
+and block loading still reads the whole block. A storage or decode error preserves
+the complete successful prefix of the output batch.
+
 ### Block cache and validation
 
 The cache can retain an immutable `Arc<SplitColumnsBlockView>` and its backing
 body. Its charge includes backing bytes, the view, and shared allocation
-overhead. Column descriptors, prepared rows, and mutable cursors belong to each
-iterator. The shared view does not predecode every directory or value. Disabling
+overhead. Prepared rows and mutable cursors belong to each iterator; row views
+own their shared directory. The cached view does not predecode every value. Disabling
 cache insertion can reuse existing hits; a miss creates a view without inserting
 it.
 

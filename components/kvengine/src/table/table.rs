@@ -18,6 +18,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
 use log_wrappers::Value as LogValue;
 use thiserror::Error;
+use tidb_query_common::storage::RowValue;
 
 use super::blobtable::BlobRef;
 use crate::{GLOBAL_SHARD_END_KEY, dfs};
@@ -118,6 +119,15 @@ pub struct SourceCursor {
     pub version: u64,
 }
 
+/// A positioned entry whose payload owns its backing independently of the
+/// iterator. User metadata is borrowed until the iterator moves.
+pub struct RowValueEntry<'a> {
+    pub value: RowValue,
+    pub meta: u8,
+    pub version: u64,
+    pub user_meta: &'a [u8],
+}
+
 #[maybe_async::async_trait]
 pub trait Iterator: Send {
     // next returns the next entry with different key on the latest version.
@@ -184,6 +194,15 @@ pub trait Iterator: Send {
     fn key(&self) -> InnerKey<'_>;
 
     fn value(&self) -> Value;
+
+    /// Returns an owned field-addressable row when the current entry supports
+    /// it. Callers fall back to `value()` for byte values. Requires a valid
+    /// position; requesting metadata alone must not call this method.
+    /// `projected_column_count` excludes integer handles and virtual fields.
+    /// Implementations may keep full physical rows on the byte path.
+    fn row_value(&self, _projected_column_count: usize) -> Option<RowValueEntry<'_>> {
+        None
+    }
 
     /// Returns the current entry's version. The iterator must be valid.
     ///

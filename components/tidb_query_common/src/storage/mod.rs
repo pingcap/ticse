@@ -3,6 +3,7 @@
 
 mod range;
 pub mod ranges_iter;
+mod row_value;
 pub mod scanner;
 pub mod test_fixture;
 
@@ -11,7 +12,10 @@ use async_trait::async_trait;
 use kvproto::{coprocessor::KeyRange, metapb::Region};
 use raft;
 
-pub use self::range::*;
+pub use self::{
+    range::*,
+    row_value::{ColumnRow, RowBlock, RowCell, RowValue},
+};
 use crate::error::StorageError;
 
 pub type Result<T> = std::result::Result<T, crate::error::StorageError>;
@@ -25,6 +29,25 @@ pub struct OwnedKvPairEntry {
     pub value: Vec<u8>,
     /// The commit timestamp of `value`, or `None` when it was not requested.
     pub commit_ts: Option<u64>,
+}
+
+/// An owned query row that can retain shared storage backing across scan steps.
+#[derive(Debug)]
+pub struct OwnedRowPairEntry {
+    pub key: Vec<u8>,
+    pub value: RowValue,
+    /// The commit timestamp, when requested by the scan.
+    pub commit_ts: Option<u64>,
+}
+
+impl From<OwnedKvPairEntry> for OwnedRowPairEntry {
+    fn from(entry: OwnedKvPairEntry) -> Self {
+        Self {
+            key: entry.key,
+            value: entry.value.into(),
+            commit_ts: entry.commit_ts,
+        }
+    }
 }
 
 /// The abstract storage interface. The table scan and index scan executor
@@ -46,6 +69,17 @@ pub trait Storage: Send {
 
     #[maybe_async]
     fn scan_next_entry(&mut self) -> Result<Option<OwnedKvPairEntry>>;
+
+    /// Offers field access with the number of deduplicated stored columns to
+    /// read. `None` retains byte access; a storage implementation may also
+    /// return bytes when this count is at least the row's present-field count.
+    fn set_row_value_column_count(&mut self, _projected_column_count: Option<usize>) {}
+
+    /// Fetches the next row, retaining storage backing when supported.
+    #[maybe_async]
+    fn scan_next_row_entry(&mut self) -> Result<Option<OwnedRowPairEntry>> {
+        Ok(self.scan_next_entry().await?.map(Into::into))
+    }
 
     #[maybe_async]
     fn get_entry(
@@ -92,6 +126,15 @@ impl<T: Storage + ?Sized> Storage for Box<T> {
     #[maybe_async]
     async fn scan_next_entry(&mut self) -> Result<Option<OwnedKvPairEntry>> {
         (**self).scan_next_entry().await
+    }
+
+    fn set_row_value_column_count(&mut self, projected_column_count: Option<usize>) {
+        (**self).set_row_value_column_count(projected_column_count);
+    }
+
+    #[maybe_async]
+    async fn scan_next_row_entry(&mut self) -> Result<Option<OwnedRowPairEntry>> {
+        (**self).scan_next_row_entry().await
     }
 
     #[maybe_async]

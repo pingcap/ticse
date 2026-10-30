@@ -10,8 +10,8 @@ use rand::{Rng, SeedableRng, rngs::StdRng};
 use tidb_query_common::{
     Result,
     storage::{
-        IntervalRange, Range, Storage,
-        scanner::{RangesScanner, RangesScannerOptions, ScanRescheduleOptions},
+        IntervalRange, Range, RowValue, Storage,
+        scanner::{IndexedKvPair, RangesScanner, RangesScannerOptions, ScanRescheduleOptions},
     },
 };
 use tidb_query_datatype::{codec::batch::LazyBatchColumnVec, expr::EvalContext};
@@ -21,6 +21,12 @@ use crate::{interface::*, util::columnar_scanner::ColumnarScanner};
 
 /// Common interfaces for table scan and index scan implementations.
 pub trait ScanExecutorImpl: Send {
+    /// Number of deduplicated stored columns read through row views, or
+    /// `None` when this executor requires byte values.
+    fn row_value_column_count(&self) -> Option<usize> {
+        None
+    }
+
     /// Gets the schema.
     fn schema(&self) -> &[FieldType];
 
@@ -41,6 +47,27 @@ pub trait ScanExecutorImpl: Send {
         columns: &mut LazyBatchColumnVec,
         commit_ts: Option<u64>,
     ) -> Result<()>;
+
+    /// Fills a batch in input order. On error, retains the complete successful
+    /// prefix and leaves every output column at the same length.
+    fn process_kv_batch(
+        &mut self,
+        rows: &[IndexedKvPair],
+        columns: &mut LazyBatchColumnVec,
+    ) -> Result<()> {
+        for row in rows {
+            if let Err(err) = self.process_kv_pair(
+                row.key(),
+                row.row_val().try_as_bytes()?,
+                columns,
+                row.commit_ts(),
+            ) {
+                columns.truncate_into_equal_length();
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A shared executor implementation for both table scan and index scan.
@@ -109,19 +136,21 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
         if is_backward {
             key_ranges.reverse();
         }
+        let mut scanner = RangesScanner::new(RangesScannerOptions {
+            storage,
+            ranges: key_ranges
+                .into_iter()
+                .map(|r| Range::from_pb_range(r, accept_prefix_next_point))
+                .collect(),
+            scan_backward_in_range: is_backward,
+            is_key_only,
+            load_commit_ts,
+            reschedule,
+        });
+        scanner.set_row_value_column_count(imp.row_value_column_count());
         Ok(Self {
             imp,
-            scanner: RangesScanner::new(RangesScannerOptions {
-                storage,
-                ranges: key_ranges
-                    .into_iter()
-                    .map(|r| Range::from_pb_range(r, accept_prefix_next_point))
-                    .collect(),
-                scan_backward_in_range: is_backward,
-                is_key_only,
-                load_commit_ts,
-                reschedule,
-            }),
+            scanner,
             columnar_scanner,
             is_ended: false,
             scan_limiter,
@@ -148,17 +177,53 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
         assert!(scan_rows > 0);
 
         let mut batch_bytes = 0usize;
+        let batch_rows = self.imp.row_value_column_count().is_some();
+        let row_batch_size = self
+            .scanner
+            .decode_batch_size()
+            .unwrap_or(scan_rows)
+            .min(scan_rows);
+        let mut rows = Vec::new();
+        let mut outcome = Ok(false);
         for i in 0..scan_rows {
-            let some_row = self.scanner.next_opt(i == scan_rows - 1).await?;
+            let some_row = match self.scanner.next_opt(i == scan_rows - 1).await {
+                Ok(row) => row,
+                Err(err) => {
+                    if !batch_rows {
+                        return Err(err.into());
+                    }
+                    outcome = Err(err.into());
+                    break;
+                }
+            };
             if let Some(row) = some_row {
                 // Retrieved one row from point range or non-point range.
-                batch_bytes = batch_bytes.saturating_add(row.key().len() + row.value().len());
+                batch_bytes = batch_bytes.saturating_add(row.key().len() + row.row_val().len());
                 if let Some(sampler) = &mut self.row_sampler {
                     if sampler.rng.gen_range(0.0..1.0) >= sampler.keep_rate {
                         continue;
                     }
                 }
 
+                if batch_rows && matches!(row.row_val(), RowValue::Columns(_)) {
+                    if rows.capacity() == 0 {
+                        rows.reserve(row_batch_size);
+                    }
+                    rows.push(row);
+                    if rows.len() == row_batch_size {
+                        if let Err(err) = self.process_row_batch(&mut rows, columns).await {
+                            outcome = Err(err);
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if !rows.is_empty() {
+                    if let Err(err) = self.process_row_batch(&mut rows, columns).await {
+                        outcome = Err(err);
+                        break;
+                    }
+                }
                 if let Err(e) =
                     self.imp
                         .process_kv_pair(row.key(), row.value(), columns, row.commit_ts())
@@ -170,19 +235,35 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
                     // further cause future executors to panic. So let's truncate these columns to
                     // make they all have N-1 rows in that case.
                     columns.truncate_into_equal_length();
-                    Self::apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
-                    return Err(e);
+                    outcome = Err(e);
+                    break;
                 }
             } else {
-                // Drained
-                Self::apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
-                return Ok(true);
+                outcome = Ok(true);
+                break;
             }
         }
 
+        if !rows.is_empty() {
+            // Preserve rows obtained before a storage error. A decode failure
+            // in that prefix takes precedence over the later storage error.
+            if let Err(err) = self.process_row_batch(&mut rows, columns).await {
+                outcome = Err(err);
+            }
+        }
         Self::apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
-        // Not drained
-        Ok(false)
+        outcome
+    }
+
+    async fn process_row_batch(
+        &mut self,
+        rows: &mut Vec<IndexedKvPair>,
+        columns: &mut LazyBatchColumnVec,
+    ) -> Result<()> {
+        let result = self.imp.process_kv_batch(rows, columns);
+        rows.clear();
+        self.scanner.check_reschedule_after_decode().await;
+        result
     }
 
     async fn apply_scan_limiter(

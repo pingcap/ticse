@@ -13,10 +13,14 @@
 //! test-only referenced layout retains row IDs and points some values into
 //! column arrays.
 
-use std::convert::TryFrom;
+use std::{
+    convert::TryFrom,
+    sync::{Arc, OnceLock},
+};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
+use tidb_query_common::storage::{self, RowBlock, RowCell, RowValue};
 use tidb_query_datatype::codec::row::v2::CODEC_VERSION as ROW_V2_VERSION;
 
 use crate::table::{
@@ -475,6 +479,12 @@ enum RowMaterializationState {
 impl RowV2MaterializationBuffer {
     pub(super) fn value(&self) -> &[u8] {
         &self.value[..self.value_len]
+    }
+
+    /// Returns the present field count after preparing the current row,
+    /// including explicit NULL fields and excluding missing fields.
+    pub(super) fn present_column_count(&self) -> usize {
+        self.cells.len()
     }
 
     /// Returns whether the current row has encoded bytes in the output buffer.
@@ -1242,6 +1252,46 @@ impl SplitColumnsBlockView {
         self.body.len()
     }
 
+    /// Returns whether this row uses the production Hybrid representation.
+    /// Raw records and the test-only referenced layout retain byte reads.
+    pub(super) fn supports_row_view(&self, entry: RowEntry) -> bool {
+        self.mode == BlockMode::Hybrid
+            && entry.kind == RecordKind::RowV2Columns
+            && !self.is_referenced_layout()
+    }
+
+    fn cell_value<'a>(
+        &'a self,
+        value: MaterializedValue,
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<&'a [u8]> {
+        match value {
+            MaterializedValue::None => Err(invalid("value cell has no payload")),
+            MaterializedValue::Contiguous { start, end } => {
+                self.body().get(start..end).ok_or_else(invalid_file_size)
+            }
+            MaterializedValue::BytePlane {
+                start,
+                rank,
+                count,
+                width,
+            } => {
+                if count == 0 || rank >= count {
+                    return Err(invalid("byte-plane cell rank is out of range"));
+                }
+                let end = width
+                    .checked_mul(count)
+                    .and_then(|len| start.checked_add(len))
+                    .ok_or_else(invalid_file_size)?;
+                let bytes = self.body().get(start..end).ok_or_else(invalid_file_size)?;
+                scratch.clear();
+                scratch.reserve(width);
+                scratch.extend(bytes.chunks_exact(count).map(|plane| plane[rank]));
+                Ok(scratch)
+            }
+        }
+    }
+
     /// Clones the encoded body handle without copying its bytes.
     pub(super) fn body_bytes(&self) -> Bytes {
         self.body.clone()
@@ -2006,7 +2056,7 @@ impl SplitColumnsBlockView {
         for _ in 0..layout.column_count {
             let column =
                 self.column_directory_entry(layout, &mut cursor, previous_id, &mut area_cursor)?;
-            self.validate_column_state_extents(layout, column)?;
+            self.validate_column_state_extents(layout, &column)?;
             previous_id = column.id;
             columns.push(column);
         }
@@ -2019,7 +2069,7 @@ impl SplitColumnsBlockView {
     fn validate_column_state_extents(
         &self,
         layout: ColumnLayout,
-        column: ColumnDirectoryEntry,
+        column: &ColumnDirectoryEntry,
     ) -> Result<()> {
         if column.state_encoding != RowV2ColumnStateEncoding::Bitmaps {
             return Ok(());
@@ -2042,7 +2092,7 @@ impl SplitColumnsBlockView {
 
     fn column_rank_checkpoint(
         &self,
-        column: ColumnDirectoryEntry,
+        column: &ColumnDirectoryEntry,
         checkpoint: usize,
     ) -> Result<usize> {
         let start = column
@@ -2067,10 +2117,11 @@ impl SplitColumnsBlockView {
         Ok(LittleEndian::read_u32(entry) as usize)
     }
 
+    #[inline]
     fn state_and_rank(
         &self,
         layout: ColumnLayout,
-        column: ColumnDirectoryEntry,
+        column: &ColumnDirectoryEntry,
         local_row: usize,
     ) -> Result<(RowV2CellState, usize)> {
         if local_row >= layout.row_count {
@@ -2139,7 +2190,7 @@ impl SplitColumnsBlockView {
     fn forward_state_and_rank(
         &self,
         layout: ColumnLayout,
-        column: ColumnDirectoryEntry,
+        column: &ColumnDirectoryEntry,
         local_row: usize,
         cursor: ForwardColumnCursor,
     ) -> Result<(RowV2CellState, usize)> {
@@ -2195,7 +2246,7 @@ impl SplitColumnsBlockView {
         Ok((state, cursor.rank))
     }
 
-    fn column_value_bytes(&self, column: ColumnDirectoryEntry) -> Result<(&[u8], usize)> {
+    fn column_value_bytes(&self, column: &ColumnDirectoryEntry) -> Result<(&[u8], usize)> {
         let (bytes, body_start) = if column.inline_value {
             (
                 self.mode_section_1
@@ -2222,7 +2273,7 @@ impl SplitColumnsBlockView {
         Ok((bytes, body_start))
     }
 
-    fn variable_end_before(&self, column: ColumnDirectoryEntry, rank: usize) -> Result<usize> {
+    fn variable_end_before(&self, column: &ColumnDirectoryEntry, rank: usize) -> Result<usize> {
         let width = match column.value_encoding {
             RowV2ColumnValueEncoding::Offset16 => 2,
             RowV2ColumnValueEncoding::Offset32 => 4,
@@ -2251,7 +2302,7 @@ impl SplitColumnsBlockView {
 
     fn column_value(
         &self,
-        column: ColumnDirectoryEntry,
+        column: &ColumnDirectoryEntry,
         rank: usize,
         variable_start: usize,
     ) -> Result<(MaterializedValue, usize)> {
@@ -2494,7 +2545,7 @@ impl SplitColumnsBlockView {
             } else {
                 None
             };
-            let (cursor, end) = self.sparse_row_cursor(entry, previous_end)?;
+            let (cursor, end) = self.sparse_row_cursor(entry.row, previous_end)?;
             (cursor, Some(end))
         } else {
             (SparseRowCursor::default(), None)
@@ -2522,7 +2573,7 @@ impl SplitColumnsBlockView {
         buffer.cells.reserve(buffer.cached_columns.len().min(64));
         let mut row_layout = RowV2LayoutBuilder::default();
         let mut row_cell = row_cursor.next_cell()?;
-        for (index, &column) in buffer.cached_columns.iter().enumerate() {
+        for (index, column) in buffer.cached_columns.iter().enumerate() {
             while let Some(cell) = row_cell {
                 if cell.id >= column.id {
                     break;
@@ -2593,7 +2644,7 @@ impl SplitColumnsBlockView {
         } else {
             None
         };
-        let (mut cursor, end) = self.sparse_row_cursor(entry, previous_end)?;
+        let (mut cursor, end) = self.sparse_row_cursor(entry.row, previous_end)?;
         buffer.cells.clear();
         buffer.cells.reserve(cursor.remaining.min(64));
         let mut row_layout = RowV2LayoutBuilder::default();
@@ -2607,10 +2658,10 @@ impl SplitColumnsBlockView {
 
     fn sparse_row_cursor(
         &self,
-        entry: RowEntry,
+        row: usize,
         previous_end: Option<usize>,
     ) -> Result<(SparseRowCursor<'_>, usize)> {
-        let (start, end) = self.sparse_row_range(entry.row, previous_end)?;
+        let (start, end) = self.sparse_row_range(row, previous_end)?;
         if start == end {
             return Err(invalid("columnized row has no row record"));
         }
@@ -2702,7 +2753,7 @@ impl SplitColumnsBlockView {
                         .cached_columns
                         .binary_search_by_key(&id, |column| column.id)
                         .map_err(|_| invalid("referenced column is missing"))?;
-                    let column = buffer.cached_columns[index];
+                    let column = &buffer.cached_columns[index];
                     if ordinal >= column.value_count {
                         return Err(invalid("referenced ordinal is out of range"));
                     }
@@ -2733,6 +2784,353 @@ impl SplitColumnsBlockView {
             writer.write_cell(cell, body)?;
         }
         writer.finish()
+    }
+}
+
+/// Query-owned field lookup state shared by the retained rows of one block.
+/// It pins the immutable cached body, but the cache does not retain or pay for
+/// this directory after the scan releases its rows.
+pub(super) struct SplitRowBlock {
+    view: Arc<SplitColumnsBlockView>,
+    column_directory: Box<[ColumnDirectoryEntry]>,
+    // Search compact IDs without touching one large descriptor per probe.
+    column_ids: Box<[u32]>,
+    variable_ends: VariableColumnEnds,
+}
+
+/// Scan-owned cumulative ends, initialized only for columns whose values are
+/// requested. The slot map follows the directory; non-variable entries are
+/// ignored. Keeping these separate preserves the directory's lookup stride.
+#[derive(Default)]
+struct VariableColumnEnds {
+    column_slots: Box<[u32]>,
+    ends: Box<[CachedValueEnds]>,
+}
+
+type CachedValueEnds = OnceLock<std::result::Result<Box<[u32]>, Box<Error>>>;
+
+impl VariableColumnEnds {
+    fn new(columns: &[ColumnDirectoryEntry]) -> Result<Self> {
+        let count = columns
+            .iter()
+            .filter(|column| {
+                matches!(
+                    column.value_encoding,
+                    RowV2ColumnValueEncoding::Offset16 | RowV2ColumnValueEncoding::Offset32
+                )
+            })
+            .count();
+        if count == 0 {
+            return Ok(Self::default());
+        }
+        let mut column_slots = Vec::with_capacity(columns.len());
+        let mut ends = Vec::with_capacity(count);
+        for column in columns {
+            column_slots.push(u32::try_from(ends.len()).map_err(|_| invalid_file_size())?);
+            if matches!(
+                column.value_encoding,
+                RowV2ColumnValueEncoding::Offset16 | RowV2ColumnValueEncoding::Offset32
+            ) {
+                ends.push(OnceLock::new());
+            }
+        }
+        Ok(Self {
+            column_slots: column_slots.into_boxed_slice(),
+            ends: ends.into_boxed_slice(),
+        })
+    }
+
+    fn decode(view: &SplitColumnsBlockView, column: &ColumnDirectoryEntry) -> Result<Box<[u32]>> {
+        if column.value_count == 0 {
+            return Err(invalid("variable column has no values"));
+        }
+        // Validate the full offset stream's byte extent before reserving an
+        // index sized by the persisted value count.
+        let (_, mut end) = view.column_value(column, 0, 0)?;
+        let mut ends = Vec::with_capacity(column.value_count);
+        ends.push(u32::try_from(end).map_err(|_| invalid_file_size())?);
+        for rank in 1..column.value_count {
+            // Reuse the sequential decoder's checkpoint and extent checks.
+            let (_, next_end) = view.column_value(column, rank, end)?;
+            end = next_end;
+            ends.push(u32::try_from(end).map_err(|_| invalid_file_size())?);
+        }
+        Ok(ends.into_boxed_slice())
+    }
+
+    fn end_before(
+        &self,
+        view: &SplitColumnsBlockView,
+        column: &ColumnDirectoryEntry,
+        column_index: usize,
+        rank: usize,
+    ) -> Result<usize> {
+        let slot = *self
+            .column_slots
+            .get(column_index)
+            .ok_or_else(invalid_file_size)? as usize;
+        let ends = self
+            .ends
+            .get(slot)
+            .ok_or_else(invalid_file_size)?
+            .get_or_init(|| Self::decode(view, column).map_err(Box::new))
+            .as_ref()
+            .map_err(|error| (**error).clone())?;
+        if rank == 0 {
+            return Ok(0);
+        }
+        ends.get(rank - 1)
+            .map(|&end| end as usize)
+            .ok_or_else(invalid_file_size)
+    }
+}
+
+impl SplitRowBlock {
+    /// Reuses descriptors validated while preparing the first retained row.
+    pub(super) fn new(
+        view: Arc<SplitColumnsBlockView>,
+        buffer: &RowV2MaterializationBuffer,
+    ) -> Result<Self> {
+        if buffer.cached_columns.len() != view.hybrid_column_count() {
+            return Err(invalid("row view directory has not been prepared"));
+        }
+        Ok(Self {
+            variable_ends: VariableColumnEnds::new(&buffer.cached_columns)?,
+            view,
+            column_ids: buffer
+                .cached_columns
+                .iter()
+                .map(|column| column.id)
+                .collect(),
+            column_directory: buffer.cached_columns.clone().into_boxed_slice(),
+        })
+    }
+
+    /// `None` means this ID belongs outside the column directory. A selected
+    /// column's missing state remains `Some(Missing)` and never falls back to
+    /// an inline row field.
+    fn column_cell<'a>(
+        &'a self,
+        row: usize,
+        column_id: i64,
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<Option<RowCell<'a>>> {
+        let view = &self.view;
+        let tag = view.row_tag_at(row)?;
+        if view.mode != BlockMode::Hybrid
+            || view.is_referenced_layout()
+            || tag & !ROW_TAG_KNOWN_BITS != 0
+            || tag & ROW_TAG_KIND_MASK != RecordKind::RowV2Columns as u8
+        {
+            return Err(invalid("row does not support direct cell reads"));
+        }
+        let Ok(column_id) = u32::try_from(column_id) else {
+            return Ok(None);
+        };
+        if let Ok(index) = self.column_ids.binary_search(&column_id) {
+            let column = &self.column_directory[index];
+            let (state, rank) = view.state_and_rank(view.implicit_column_layout()?, column, row)?;
+            let cell = match state {
+                RowV2CellState::Absent => RowCell::Missing,
+                RowV2CellState::Null => RowCell::Null,
+                RowV2CellState::Value => {
+                    let start = match column.value_encoding {
+                        RowV2ColumnValueEncoding::Offset16 | RowV2ColumnValueEncoding::Offset32 => {
+                            self.variable_ends.end_before(view, column, index, rank)?
+                        }
+                        _ => 0,
+                    };
+                    let (value, _) = view.column_value(column, rank, start)?;
+                    RowCell::Value(view.cell_value(value, scratch)?)
+                }
+            };
+            return Ok(Some(cell));
+        }
+        Ok(None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn indexed_variable_columns(&self) -> usize {
+        self.variable_ends
+            .ends
+            .iter()
+            .filter(|ends| ends.get().is_some())
+            .count()
+    }
+
+    /// Retains only row-owned descriptors from the already prepared row.
+    /// Selected fields keep using the shared column directory; their absent
+    /// states must never fall back to the inline index.
+    pub(super) fn row_value(
+        self: &Arc<Self>,
+        row: usize,
+        buffer: &RowV2MaterializationBuffer,
+    ) -> Result<RowValue> {
+        let layout = buffer
+            .prepared_layout_for(row)
+            .ok_or_else(|| invalid("row view has not been prepared"))?;
+        if row >= self.view.row_count {
+            return Err(invalid("row view index is out of range"));
+        }
+        if !self.view.has_row_records() {
+            return Ok(RowValue::from_columns(
+                self.clone(),
+                row,
+                layout.encoded_len,
+            ));
+        }
+
+        let mut inline_cells = Vec::with_capacity(
+            buffer
+                .cells
+                .len()
+                .saturating_sub(self.column_directory.len()),
+        );
+        let mut column_index = 0;
+        for cell in &buffer.cells {
+            while self
+                .column_directory
+                .get(column_index)
+                .is_some_and(|column| column.id < cell.id)
+            {
+                column_index += 1;
+            }
+            if self
+                .column_directory
+                .get(column_index)
+                .is_some_and(|column| column.id == cell.id)
+            {
+                continue;
+            }
+            let value = match (cell.state, cell.value) {
+                (RowV2CellState::Null, MaterializedValue::None) => None,
+                (RowV2CellState::Value, MaterializedValue::Contiguous { start, end }) => {
+                    if start > end || end > self.view.body_len() {
+                        return Err(invalid("inline row value extent is out of range"));
+                    }
+                    Some((
+                        u32::try_from(start).map_err(|_| invalid_file_size())?,
+                        u32::try_from(end).map_err(|_| invalid_file_size())?,
+                    ))
+                }
+                _ => return Err(invalid("inline row cell has an invalid representation")),
+            };
+            inline_cells.push(InlineCell { id: cell.id, value });
+        }
+        if inline_cells.is_empty() {
+            return Ok(RowValue::from_columns(
+                self.clone(),
+                row,
+                layout.encoded_len,
+            ));
+        }
+        let indexed = SplitIndexedRow {
+            block: self.clone(),
+            row,
+            inline_cells: inline_cells.into_boxed_slice(),
+        };
+        Ok(RowValue::from_columns(
+            Arc::new(indexed),
+            row,
+            layout.encoded_len,
+        ))
+    }
+}
+
+impl RowBlock for SplitRowBlock {
+    fn cell<'a>(
+        &'a self,
+        row: usize,
+        column_id: i64,
+        scratch: &'a mut Vec<u8>,
+    ) -> storage::Result<RowCell<'a>> {
+        self.column_cell(row, column_id, scratch)
+            .map(|cell| cell.unwrap_or(RowCell::Missing))
+            .map_err(|error| anyhow::Error::new(error).into())
+    }
+
+    fn encode_row(&self, row: usize, output: &mut Vec<u8>) -> storage::Result<()> {
+        let result = (|| {
+            let entry = self.view.row_entry(row)?;
+            if !self.view.supports_row_view(entry) {
+                return Err(invalid("row does not support direct cell reads"));
+            }
+            let mut buffer = RowV2MaterializationBuffer::default();
+            let layout = self.view.prepare_row_for_entry(entry, &mut buffer)?;
+            output.resize(layout.encoded_len, 0);
+            SplitColumnsBlockView::encode_collected_row(
+                &layout,
+                output,
+                &buffer.cells,
+                self.view.body(),
+            )
+        })();
+        result.map_err(|error| anyhow::Error::new(error).into())
+    }
+}
+
+/// An inline value uses body-relative bounds. NULL has no bounds; an empty
+/// value has equal bounds, and a missing field has no index entry.
+struct InlineCell {
+    id: u32,
+    value: Option<(u32, u32)>,
+}
+
+/// One retained row's compact inline index. The sorted IDs support arbitrary
+/// projection order without repeatedly decoding its sparse row record.
+struct SplitIndexedRow {
+    block: Arc<SplitRowBlock>,
+    row: usize,
+    inline_cells: Box<[InlineCell]>,
+}
+
+impl RowBlock for SplitIndexedRow {
+    fn cell<'a>(
+        &'a self,
+        row: usize,
+        column_id: i64,
+        scratch: &'a mut Vec<u8>,
+    ) -> storage::Result<RowCell<'a>> {
+        if row != self.row {
+            return Err(anyhow::Error::new(invalid("inline index belongs to another row")).into());
+        }
+        let Ok(column_id) = u32::try_from(column_id) else {
+            return Ok(RowCell::Missing);
+        };
+        if !self.block.column_directory.is_empty() {
+            if let Some(cell) = self
+                .block
+                .column_cell(row, i64::from(column_id), scratch)
+                .map_err(anyhow::Error::new)?
+            {
+                return Ok(cell);
+            }
+        }
+        if let Ok(index) = self
+            .inline_cells
+            .binary_search_by_key(&column_id, |cell| cell.id)
+        {
+            return match self.inline_cells[index].value {
+                None => Ok(RowCell::Null),
+                Some((start, end)) => self
+                    .block
+                    .view
+                    .body()
+                    .get(start as usize..end as usize)
+                    .map(RowCell::Value)
+                    .ok_or_else(|| {
+                        anyhow::Error::new(invalid("inline cell bounds are invalid")).into()
+                    }),
+            };
+        }
+        Ok(RowCell::Missing)
+    }
+
+    fn encode_row(&self, row: usize, output: &mut Vec<u8>) -> storage::Result<()> {
+        if row != self.row {
+            return Err(anyhow::Error::new(invalid("inline index belongs to another row")).into());
+        }
+        self.block.encode_row(row, output)
     }
 }
 

@@ -11,7 +11,10 @@ use kvproto::coprocessor::KeyRange;
 use smallvec::SmallVec;
 use tidb_query_common::{
     Result,
-    storage::{IntervalRange, Storage, scanner::ScanRescheduleOptions},
+    storage::{
+        IntervalRange, RowCell, RowValue, Storage,
+        scanner::{IndexedKvPair, ScanRescheduleOptions},
+    },
 };
 use tidb_query_datatype::{
     EvalType, FieldTypeAccessor,
@@ -22,7 +25,7 @@ use tidb_query_datatype::{
     },
     expr::{EvalConfig, EvalContext},
 };
-use tikv_util::error;
+use tikv_util::{buffer_vec::BufferVec, error};
 use tipb::{FieldType, TableScan};
 
 use super::util::scan_executor::*;
@@ -34,6 +37,9 @@ use crate::{
 pub struct BatchTableScanExecutor<S: Storage, F>(ScanExecutor<S, TableScanExecutorImpl, F>);
 
 type HandleIndicesVec = SmallVec<[usize; 2]>;
+
+#[cfg(test)]
+mod row_value_tests;
 
 // We assign a dummy type `Box<dyn Storage<Statistics = ()>>` so that we can
 // omit the type when calling `check_supported`.
@@ -105,6 +111,7 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         let mut schema = Vec::with_capacity(columns_info.len());
         let mut columns_default_value = Vec::with_capacity(columns_info.len());
         let mut column_id_index = HashMap::default();
+        let mut column_ids = vec![None; columns_info.len()];
 
         let primary_column_ids_set = primary_column_ids.iter().collect::<HashSet<_>>();
         let primary_prefix_column_ids_set =
@@ -128,7 +135,10 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
                 {
                     is_key_only = false;
                 }
-                column_id_index.insert(ci.get_column_id(), index);
+                if let Some(previous) = column_id_index.insert(ci.get_column_id(), index) {
+                    column_ids[previous] = None;
+                }
+                column_ids[index] = Some(ci.get_column_id());
             }
 
             // Note: if two PK handles are given, we will only preserve the
@@ -142,6 +152,7 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
             schema,
             columns_default_value,
             column_id_index,
+            column_ids,
             handle_indices,
             primary_column_ids,
             is_column_filled,
@@ -235,6 +246,10 @@ struct TableScanExecutorImpl {
     /// The output position in the schema giving the column id.
     column_id_index: HashMap<i64, usize>,
 
+    /// Column IDs in output order, excluding integer handles and overwritten
+    /// duplicate IDs. This avoids per-batch directory construction.
+    column_ids: Vec<Option<i64>>,
+
     /// Vec of indices in output row to put the handle. The indices must be
     /// sorted in the vec.
     handle_indices: HandleIndicesVec,
@@ -249,6 +264,211 @@ struct TableScanExecutorImpl {
 }
 
 impl TableScanExecutorImpl {
+    #[inline(always)]
+    fn push_default(
+        &self,
+        index: usize,
+        key: &[u8],
+        value: Option<&[u8]>,
+        output: &mut BufferVec,
+    ) -> Result<()> {
+        use tidb_query_datatype::codec::datum;
+
+        if !self.columns_default_value[index].is_empty() {
+            output.push(self.columns_default_value[index].as_slice());
+        } else if !self.schema[index]
+            .as_accessor()
+            .flag()
+            .contains(tidb_query_datatype::FieldTypeFlag::NOT_NULL)
+        {
+            // Preserve the fixed one-byte length instead of merging NULL
+            // with the variable-length default-value copy.
+            output.push(datum::DATUM_DATA_NULL);
+        } else {
+            return Err(self.missing_required_column_error(index, key, value));
+        }
+        Ok(())
+    }
+
+    // Keep error logging out of the default-value loop: sparse rows can fill
+    // hundreds of missing fields through push_default.
+    #[cold]
+    fn missing_required_column_error(
+        &self,
+        index: usize,
+        key: &[u8],
+        value: Option<&[u8]>,
+    ) -> tidb_query_common::Error {
+        // Column-backed rows need not be encoded merely for error logging.
+        let value = value.unwrap_or_default();
+        let logging_value = value.get(..10000).unwrap_or(value);
+        error!("Value required for NOT NULL column with no default";
+            "column_offset" => index,
+            "table_scan_executor" => ?self,
+            "id_handle" => ?table::decode_int_handle(key).ok(),
+            "common_handle" => ?table::decode_common_handle(key).ok(),
+            "key" => log_wrappers::Value::key(key),
+            "value" => log_wrappers::Value::value(logging_value),
+        );
+        other_err!(
+            "Value required for NOT NULL column with no default (column offset = {})",
+            index
+        )
+    }
+
+    fn check_row_key(&self, key: &[u8]) -> Result<()> {
+        if !self.handle_indices.is_empty() {
+            table::decode_int_handle(key)?;
+        } else if !self.primary_column_ids.is_empty() {
+            let mut handle = table::decode_common_handle(key)?;
+            for _ in &self.primary_column_ids {
+                handle = tidb_query_datatype::codec::datum::split_datum(handle, false)?.1;
+            }
+        } else {
+            table::check_record_key(key)?;
+        }
+        Ok(())
+    }
+
+    fn process_missing_column_field(
+        &self,
+        index: usize,
+        column_id: i64,
+        key: &[u8],
+        output: &mut BufferVec,
+    ) -> Result<()> {
+        use tidb_query_datatype::codec::datum;
+
+        // Common-handle values are used only when the stored row omits the
+        // field; restored data and explicit NULL retain their precedence.
+        if let Some(position) = self
+            .primary_column_ids
+            .iter()
+            .position(|id| self.handle_indices.is_empty() && *id == column_id)
+        {
+            let mut handle = table::decode_common_handle(key)?;
+            for ordinal in 0..=position {
+                let (value, remaining) = datum::split_datum(handle, false)?;
+                if ordinal == position {
+                    output.push(value);
+                    return Ok(());
+                }
+                handle = remaining;
+            }
+        }
+        self.push_default(index, key, None, output)
+    }
+
+    /// Fills one output column and reports the first row that failed. Column
+    /// metadata and output representation are resolved once for the batch.
+    fn process_column(
+        &self,
+        rows: &[IndexedKvPair],
+        index: usize,
+        column: &mut LazyBatchColumn,
+        scratch: &mut Vec<u8>,
+    ) -> std::result::Result<(), (usize, tidb_query_common::Error)> {
+        use tidb_query_datatype::codec::{datum, row::v2::V1CompatibleEncoder};
+
+        if self.handle_indices.binary_search(&index).is_ok() {
+            let output = column.mut_decoded();
+            for (row_index, row) in rows.iter().enumerate() {
+                let handle =
+                    table::decode_int_handle(row.key()).map_err(|err| (row_index, err.into()))?;
+                output.push_int(Some(handle));
+            }
+            return Ok(());
+        }
+        match self.column_ids[index] {
+            Some(table::EXTRA_PHYSICAL_TABLE_ID_COL_ID) => {
+                let output = column.mut_decoded();
+                for (row_index, row) in rows.iter().enumerate() {
+                    let table_id =
+                        table::decode_table_id(row.key()).map_err(|err| (row_index, err.into()))?;
+                    output.push_int(Some(table_id));
+                }
+            }
+            Some(EXTRA_COMMIT_TS_COL_ID) => {
+                let output = column.mut_decoded();
+                for (row_index, row) in rows.iter().enumerate() {
+                    let commit_ts = row.commit_ts().ok_or_else(|| {
+                        (
+                            row_index,
+                            other_err!("Query asks for _tidb_commit_ts, but the data is missing"),
+                        )
+                    })?;
+                    output.push_int(Some(commit_ts as i64));
+                }
+            }
+            Some(column_id) => {
+                let output = column.mut_raw();
+                let field_type = &self.schema[index];
+                for (row_index, row) in rows.iter().enumerate() {
+                    let RowValue::Columns(value) = row.row_val() else {
+                        unreachable!()
+                    };
+                    match value
+                        .cell(column_id, scratch)
+                        .map_err(|err| (row_index, err.into()))?
+                    {
+                        RowCell::Value(value) => output
+                            .begin_concat_extend()
+                            .write_v2_as_datum(value, field_type)
+                            .map_err(|err| (row_index, err.into()))?,
+                        RowCell::Null => output.push(datum::DATUM_DATA_NULL),
+                        RowCell::Missing => self
+                            .process_missing_column_field(index, column_id, row.key(), output)
+                            .map_err(|err| (row_index, err))?,
+                    }
+                }
+            }
+            None => {
+                let output = column.mut_raw();
+                for (row_index, row) in rows.iter().enumerate() {
+                    self.push_default(index, row.key(), None, output)
+                        .map_err(|err| (row_index, err))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn process_column_rows(
+        &self,
+        rows: &[IndexedKvPair],
+        columns: &mut LazyBatchColumnVec,
+        scratch: &mut Vec<u8>,
+    ) -> Result<()> {
+        let initial_len = columns.rows_len();
+        let mut successful_rows = rows.len();
+        let mut error = None;
+        for (index, row) in rows.iter().enumerate() {
+            if let Err(err) = self.check_row_key(row.key()) {
+                successful_rows = index;
+                error = Some(err);
+                break;
+            }
+        }
+        for (index, column) in columns.as_mut_slice().iter_mut().enumerate() {
+            if let Err((row_index, err)) =
+                self.process_column(&rows[..successful_rows], index, column, scratch)
+            {
+                successful_rows = row_index;
+                error = Some(err);
+            }
+        }
+
+        if let Some(err) = error {
+            // Later columns still fill the successful prefix after one column
+            // fails. Earlier columns may already contain additional rows.
+            for column in columns.as_mut_slice() {
+                column.truncate(initial_len + successful_rows);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
     fn process_v1(
         &mut self,
         key: &[u8],
@@ -310,20 +530,23 @@ impl TableScanExecutorImpl {
         };
 
         let row = RowSlice::from_bytes(value)?;
-        for (col_id, idx) in &self.column_id_index {
-            if self.is_column_filled[*idx] {
+        for (idx, col_id) in self.column_ids.iter().enumerate() {
+            let Some(col_id) = col_id else {
+                continue;
+            };
+            if self.is_column_filled[idx] {
                 continue;
             }
             if let Some((start, offset)) = row.search_in_non_null_ids(*col_id)? {
-                let mut buffer_to_write = columns[*idx].mut_raw().begin_concat_extend();
+                let mut buffer_to_write = columns[idx].mut_raw().begin_concat_extend();
                 buffer_to_write
-                    .write_v2_as_datum(&row.values()[start..offset], &self.schema[*idx])?;
+                    .write_v2_as_datum(&row.values()[start..offset], &self.schema[idx])?;
                 *decoded_columns += 1;
-                self.is_column_filled[*idx] = true;
+                self.is_column_filled[idx] = true;
             } else if row.search_in_null_ids(*col_id) {
-                columns[*idx].mut_raw().push(datum::DATUM_DATA_NULL);
+                columns[idx].mut_raw().push(datum::DATUM_DATA_NULL);
                 *decoded_columns += 1;
-                self.is_column_filled[*idx] = true;
+                self.is_column_filled[idx] = true;
             } else {
                 // This column is missing. It will be filled with default values
                 // later.
@@ -334,6 +557,52 @@ impl TableScanExecutorImpl {
 }
 
 impl ScanExecutorImpl for TableScanExecutorImpl {
+    fn row_value_column_count(&self) -> Option<usize> {
+        // This output-order list already excludes integer handles and
+        // overwritten duplicate IDs. Common-handle fields still count because
+        // stored cells take precedence over values restored from the key.
+        Some(
+            self.column_ids
+                .iter()
+                .flatten()
+                .filter(|&&id| {
+                    id != table::EXTRA_PHYSICAL_TABLE_ID_COL_ID && id != EXTRA_COMMIT_TS_COL_ID
+                })
+                .count(),
+        )
+    }
+
+    fn process_kv_batch(
+        &mut self,
+        rows: &[IndexedKvPair],
+        columns: &mut LazyBatchColumnVec,
+    ) -> Result<()> {
+        let mut remaining = rows;
+        let mut scratch = Vec::new();
+        while let Some(row) = remaining.first() {
+            if matches!(row.row_val(), RowValue::Columns(_)) {
+                let end = remaining
+                    .iter()
+                    .position(|row| matches!(row.row_val(), RowValue::Bytes(_)))
+                    .unwrap_or(remaining.len());
+                self.process_column_rows(&remaining[..end], columns, &mut scratch)?;
+                remaining = &remaining[end..];
+            } else {
+                if let Err(err) = self.process_kv_pair(
+                    row.key(),
+                    row.row_val().try_as_bytes()?,
+                    columns,
+                    row.commit_ts(),
+                ) {
+                    columns.truncate_into_equal_length();
+                    return Err(err);
+                }
+                remaining = &remaining[1..];
+            }
+        }
+        Ok(())
+    }
+
     #[inline]
     fn schema(&self) -> &[FieldType] {
         &self.schema
@@ -490,34 +759,7 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
                 // Missing fields must not be a primary key, so it must be
                 // `LazyBatchColumn::raw`.
 
-                let default_value = if !self.columns_default_value[i].is_empty() {
-                    // default value is provided, use the default value
-                    self.columns_default_value[i].as_slice()
-                } else if !self.schema[i]
-                    .as_accessor()
-                    .flag()
-                    .contains(tidb_query_datatype::FieldTypeFlag::NOT_NULL)
-                {
-                    // NULL is allowed, use NULL
-                    datum::DATUM_DATA_NULL
-                } else {
-                    // In case of value is too large, truncate to 10k bytes for logging.
-                    let logging_value = value.get(0..10000).unwrap_or(value);
-                    error!("Value required for NOT NULL column with no default";
-                        "column_offset" => i,
-                        "table_scan_executor" => ?self,
-                        "id_handle" => ?table::decode_int_handle(key).ok(),
-                        "common_handle" => ?table::decode_common_handle(key).ok(),
-                        "key" => log_wrappers::Value::key(key),
-                        "value" => log_wrappers::Value::value(logging_value),
-                    );
-                    return Err(other_err!(
-                        "Value required for NOT NULL column with no default (column offset = {})",
-                        i
-                    ));
-                };
-
-                columns[i].mut_raw().push(default_value);
+                self.push_default(i, key, Some(value), columns[i].mut_raw())?;
             } else {
                 // Reset to not-filled, prepare for next function call.
                 self.is_column_filled[i] = false;

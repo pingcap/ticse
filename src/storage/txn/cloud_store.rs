@@ -6,6 +6,7 @@ use std::{collections::VecDeque, marker::PhantomData};
 use bytes::{Buf, Bytes};
 use kvengine::{Item, LOCK_CF, SnapAccess, UserMeta, ValueCacheValue, WRITE_CF, read};
 use kvproto::kvrpcpb::IsolationLevel;
+use tidb_query_common::storage::RowValue;
 use tikv_kv::{Snapshot, Statistics};
 use tikv_util::{Either, txn_debug};
 use txn_types::{
@@ -1484,7 +1485,7 @@ enum CloudStoreScanItem {
     Write {
         key: Key,
         user_meta: UserMeta,
-        value: Value,
+        value: RowValue,
     },
 }
 
@@ -1678,7 +1679,7 @@ impl CloudStoreScanner {
                 let key_len = iter_key.len();
                 let key = Key::from_raw(iter_key);
                 let user_meta = UserMeta::from_slice(self.iter.user_meta());
-                let value = self.iter.val().to_vec();
+                let value = self.iter.row_val();
                 self.stats.write.flow_stats.read_keys += 1;
                 self.stats.write.flow_stats.read_bytes += key_len + value.len();
                 if !value.is_empty() || self.output_delete {
@@ -1720,7 +1721,7 @@ impl CloudStoreScanner {
                 // Count but discard the write candidate, including a prior
                 // tombstone, so it cannot be returned a second time.
                 let w_key_len = self.iter.key().len();
-                let w_val_len = self.iter.val().len();
+                let w_val_len = self.iter.value_len();
                 self.stats.write.flow_stats.read_keys += 1;
                 self.stats.write.flow_stats.read_bytes += w_key_len + w_val_len;
                 if w_val_len == 0 {
@@ -1743,7 +1744,7 @@ impl CloudStoreScanner {
                 key,
                 user_meta,
                 value,
-            } => Ok(Some((key, user_meta, value))),
+            } => Ok(Some((key, user_meta, value.into_bytes()))),
             // The committed-lock hint has no commit ts or complete UserMeta.
             CloudStoreScanItem::CommittedLock { .. } => Err(ErrorInner::Other(box_err!(
                 "committed lock hint cannot provide user metadata"
@@ -1759,7 +1760,7 @@ impl super::Scanner for CloudStoreScanner {
     async fn next(&mut self) -> Result<Option<(Key, Value)>> {
         let result = self.next_inner().await?.map(|item| match item {
             CloudStoreScanItem::CommittedLock { key, entry } => (key, entry.value),
-            CloudStoreScanItem::Write { key, value, .. } => (key, value),
+            CloudStoreScanItem::Write { key, value, .. } => (key, value.into_bytes()),
         });
 
         txn_debug!(trace_event::types::Category::ReadDetails,
@@ -1787,7 +1788,7 @@ impl super::Scanner for CloudStoreScanner {
                 let commit_ts = self
                     .load_commit_ts
                     .then(|| TimeStamp::new(user_meta.commit_ts));
-                (key, ValueEntry::new(value, commit_ts))
+                (key, ValueEntry::new(value.into_bytes(), commit_ts))
             }
         });
         txn_debug!(trace_event::types::Category::ReadDetails,
@@ -1804,6 +1805,39 @@ impl super::Scanner for CloudStoreScanner {
             })
         );
 
+        Ok(result)
+    }
+
+    fn set_row_value_column_count(&mut self, projected_column_count: Option<usize>) {
+        self.iter.set_row_value_column_count(projected_column_count);
+    }
+
+    #[maybe_async]
+    async fn next_row_entry(&mut self) -> Result<Option<(Key, RowValue, Option<TimeStamp>)>> {
+        let result = self.next_inner().await?.map(|item| match item {
+            CloudStoreScanItem::CommittedLock { key, entry } => {
+                (key, RowValue::Bytes(entry.value), entry.commit_ts)
+            }
+            CloudStoreScanItem::Write {
+                key,
+                user_meta,
+                value,
+            } => {
+                let commit_ts = self
+                    .load_commit_ts
+                    .then(|| TimeStamp::new(user_meta.commit_ts));
+                (key, value, commit_ts)
+            }
+        });
+        txn_debug!(trace_event::types::Category::ReadDetails,
+            "CloudStoreScanner::next_row_entry";
+            "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snap.get_keyspace_id(),
+            "region_id" => self.snap.get_id(),
+            "result" => ?result.as_ref().map(|(key, value, commit_ts)| {
+                (key, value.len(), commit_ts)
+            })
+        );
         Ok(result)
     }
 
@@ -1870,6 +1904,7 @@ impl super::TxnEntryScanner for CloudStoreScanner {
                 ))
                 .into());
             };
+            let val = val.into_bytes();
             let write_key = key.append_ts(TimeStamp::new(user_meta.commit_ts));
             let write_type = if val.is_empty() {
                 WriteType::Delete
@@ -3214,6 +3249,139 @@ mod tests {
                 assert_eq!(stats.write.processed_keys, 2);
                 assert_eq!(stats.write.flow_stats.read_keys, 5);
                 assert_eq!(stats.write.next_tombstone, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn test_cloud_store_row_scan_preserves_mvcc_locks_statistics_and_reset() {
+        let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let kb = engine.key_builder();
+        let keys = (410..415)
+            .map(|index| kb.i_to_outer_key(index))
+            .collect::<Vec<_>>();
+        write_value(&applier_tx, &keys[0], b"visible", 4, 5);
+        write_value(&applier_tx, &keys[0], b"too-new", 24, 25);
+        write_value(&applier_tx, &keys[1], b"old-put", 4, 5);
+        write_value(&applier_tx, &keys[2], b"old-delete", 4, 5);
+        write_delete(&applier_tx, &keys[3], 6, 8);
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        for (key, lock_type) in [(&keys[1], LockType::Put), (&keys[2], LockType::Delete)] {
+            wb.put(
+                LOCK_CF,
+                key,
+                &lock_bytes_with_type(key, 10, lock_type),
+                0,
+                &[],
+                0,
+            );
+        }
+        write_data(wb, &applier_tx);
+
+        for desc in [false, true] {
+            for load_commit_ts in [false, true] {
+                for use_async in [false, true] {
+                    let new_scanner = || {
+                        CloudStoreScanner::new(
+                            engine.get_shard(1).unwrap().new_snap_access(),
+                            desc,
+                            false,
+                            if load_commit_ts {
+                                TsSet::from_u64s(vec![10])
+                            } else {
+                                TsSet::Empty
+                            },
+                            TsSet::from_u64s(vec![10]),
+                            20,
+                            Some(Key::from_raw(&keys[0])),
+                            Some(Key::from_raw(&keys[4])),
+                            true,
+                            true,
+                            load_commit_ts,
+                            runtime_config_with_fair_cpu_checkpoint_entries(0),
+                        )
+                        .unwrap()
+                    };
+                    let mut bytes = new_scanner();
+                    let mut rows = new_scanner();
+                    TxnScanner::set_row_value_column_count(&mut rows, Some(0));
+
+                    // The row path shares visibility, lock overlay and logical byte counters.
+                    loop {
+                        let expected = TxnScanner::next_entry(&mut bytes).unwrap();
+                        let actual = if use_async {
+                            block_on(TxnScanner::next_row_entry_async(&mut rows)).unwrap()
+                        } else {
+                            TxnScanner::next_row_entry(&mut rows).unwrap()
+                        };
+                        let actual = actual.map(|(key, value, commit_ts)| {
+                            (key, ValueEntry::new(value.into_bytes(), commit_ts))
+                        });
+                        let exhausted = expected.is_none();
+                        assert_eq!(actual, expected);
+                        let actual_stats = TxnScanner::statistics(&rows);
+                        let expected_stats = TxnScanner::statistics(&bytes);
+                        assert_eq!(actual_stats.processed_size, expected_stats.processed_size);
+                        assert_eq!(actual_stats.total_size, expected_stats.total_size);
+                        assert_eq!(
+                            actual_stats.write.flow_stats.read_keys,
+                            expected_stats.write.flow_stats.read_keys
+                        );
+                        assert_eq!(
+                            actual_stats.write.flow_stats.read_bytes,
+                            expected_stats.write.flow_stats.read_bytes
+                        );
+                        assert_eq!(
+                            actual_stats.write.processed_keys,
+                            expected_stats.write.processed_keys
+                        );
+                        assert_eq!(
+                            actual_stats.lock.readthrough,
+                            expected_stats.lock.readthrough
+                        );
+                        if exhausted {
+                            break;
+                        }
+                    }
+                    assert_eq!(rows.met_newer_ts_data(), bytes.met_newer_ts_data());
+                    assert_eq!(rows.met_newer_ts_data(), NewerTsCheckState::Met);
+
+                    // Reusing the row scanner retains the mode and applies the new timestamp
+                    // option.
+                    assert!(
+                        TxnScanner::reset_range(
+                            &mut rows,
+                            desc,
+                            true,
+                            Some(Key::from_raw(&keys[0])),
+                            Some(Key::from_raw(&keys[1])),
+                        )
+                        .unwrap()
+                    );
+                    let (key, value, commit_ts) =
+                        TxnScanner::next_row_entry(&mut rows).unwrap().unwrap();
+                    assert_eq!(key.into_raw().unwrap(), keys[0]);
+                    assert_eq!(value.into_bytes(), b"visible");
+                    assert_eq!(commit_ts, Some(TimeStamp::new(5)));
+                    assert!(TxnScanner::next_row_entry(&mut rows).unwrap().is_none());
+
+                    // A read-through hint still cannot supply a requested commit timestamp.
+                    if !load_commit_ts {
+                        assert!(
+                            TxnScanner::reset_range(
+                                &mut rows,
+                                desc,
+                                true,
+                                Some(Key::from_raw(&keys[1])),
+                                Some(Key::from_raw(&keys[2])),
+                            )
+                            .unwrap()
+                        );
+                        let err = TxnScanner::next_row_entry(&mut rows).unwrap_err();
+                        assert_scan_key_is_locked(err, &keys[1], 10);
+                    }
+                }
             }
         }
     }
