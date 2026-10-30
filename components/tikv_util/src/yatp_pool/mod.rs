@@ -25,10 +25,16 @@ use crossbeam::queue::SegQueue;
 use fail::fail_point;
 pub use future_pool::{Full, FuturePool};
 use lazy_static::lazy_static;
-pub use metrics::{YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS, create_keyspace_metrics};
+pub use metrics::{
+    YATP_POOL_EXECUTION_SECONDS, YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS,
+    create_keyspace_metrics,
+};
 use parking_lot::{Mutex, RwLock};
 pub use poll_fairness::KeyspaceFairnessRecorder;
-use prometheus::{Counter, Histogram, IntGauge, local::LocalHistogram};
+use prometheus::{
+    Counter, Histogram, IntGauge,
+    local::{LocalCounter, LocalHistogram},
+};
 use rand::prelude::*;
 pub use task_metrics::KeyspaceTaskObserver;
 pub use tokio_pool::{ScalableTokioHandle, ScalableTokioRuntime};
@@ -448,6 +454,7 @@ pub struct YatpPoolRunner<T: PoolTicker> {
 
     // Statistics about the schedule wait duration.
     schedule_wait_duration: LocalHistogram,
+    execution_seconds: LocalCounter,
 }
 
 impl<T: PoolTicker> Runner for YatpPoolRunner<T> {
@@ -475,14 +482,19 @@ impl<T: PoolTicker> Runner for YatpPoolRunner<T> {
                 .observe(schedule_time.elapsed().as_secs_f64());
         }
         let _fair_cpu_guard = maybe_fair_cpu_guard();
+        let started = std::time::Instant::now();
         let finished = self.inner.handle(local, task_cell);
+        self.execution_seconds
+            .inc_by(started.elapsed().as_secs_f64());
         if self.ticker.try_tick() {
             self.schedule_wait_duration.flush();
+            self.execution_seconds.flush();
         }
         finished
     }
 
     fn pause(&mut self, local: &mut Local<Self::TaskCell>) -> bool {
+        self.execution_seconds.flush();
         if let Some(f) = self.before_pause.as_ref() {
             f();
         }
@@ -498,6 +510,7 @@ impl<T: PoolTicker> Runner for YatpPoolRunner<T> {
             f();
         }
         self.ticker.on_tick();
+        self.execution_seconds.flush();
         self.inner.end(local);
         tikv_alloc::remove_thread_memory_accessor();
         crate::sys::thread::remove_thread_name_from_map()
@@ -511,7 +524,7 @@ impl<T: PoolTicker> YatpPoolRunner<T> {
         after_start: Option<Arc<dyn Fn() + Send + Sync>>,
         before_stop: Option<Arc<dyn Fn() + Send + Sync>>,
         before_pause: Option<Arc<dyn Fn() + Send + Sync>>,
-        schedule_wait_duration: Histogram,
+        name: &str,
     ) -> Self {
         YatpPoolRunner {
             inner,
@@ -520,7 +533,12 @@ impl<T: PoolTicker> YatpPoolRunner<T> {
             after_start,
             before_stop,
             before_pause,
-            schedule_wait_duration: schedule_wait_duration.local(),
+            schedule_wait_duration: metrics::YATP_POOL_SCHEDULE_WAIT_DURATION_VEC
+                .with_label_values(&[name])
+                .local(),
+            execution_seconds: metrics::YATP_POOL_EXECUTION_SECONDS
+                .with_label_values(&[name])
+                .local(),
         }
     }
 }
@@ -677,15 +695,13 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
         let after_start = self.after_start.take();
         let before_stop = self.before_stop.take();
         let before_pause = self.before_pause.take();
-        let schedule_wait_duration =
-            metrics::YATP_POOL_SCHEDULE_WAIT_DURATION_VEC.with_label_values(&[name]);
         let read_pool_runner = YatpPoolRunner::new(
             Default::default(),
             self.ticker.clone(),
             after_start,
             before_stop,
             before_pause,
-            schedule_wait_duration,
+            name,
         );
         (builder, read_pool_runner)
     }
@@ -1937,7 +1953,7 @@ mod tests {
             None,
             None,
             None,
-            metrics::YATP_POOL_SCHEDULE_WAIT_DURATION_VEC.with_label_values(&[name]),
+            name,
         );
         let runner_builder = custom_builder.runner_builder(CloneRunnerBuilder(runner));
         let mut builder = yatp::Builder::new(thd_name!(name));

@@ -13,7 +13,7 @@ use std::{
 
 use fail::fail_point;
 use futures::channel::oneshot::{self, Canceled};
-use prometheus::{IntCounter, IntGauge};
+use prometheus::{Counter, IntCounter, IntGauge};
 use tracker::TrackedFuture;
 use yatp::{queue::Extras, task::future};
 
@@ -25,6 +25,7 @@ use super::metrics;
 struct Env {
     metrics_running_task_count: IntGauge,
     metrics_handled_task_count: IntCounter,
+    execution_seconds: Counter,
 }
 
 #[derive(Clone)]
@@ -48,6 +49,7 @@ impl FuturePool {
                 .with_label_values(&[name]),
             metrics_handled_task_count: metrics::FUTUREPOOL_HANDLED_TASK_VEC
                 .with_label_values(&[name]),
+            execution_seconds: metrics::YATP_POOL_EXECUTION_SECONDS.with_label_values(&[name]),
         };
         FuturePool {
             inner: Arc::new(PoolInner {
@@ -80,6 +82,12 @@ impl FuturePool {
     /// Returns whether the pool would reject another normal task.
     pub fn is_full(&self) -> bool {
         self.inner.is_full()
+    }
+
+    /// Returns cumulative task execution seconds and the configured worker
+    /// count. Execution excludes time queued or suspended between polls.
+    pub fn execution_stats(&self) -> (f64, usize) {
+        (self.inner.env.execution_seconds.get(), self.get_pool_size())
     }
 
     /// Spawns a future in the pool.
@@ -444,6 +452,43 @@ mod tests {
         let handle = pool.spawn_handle(async { 42 });
 
         assert_eq!(block_on(handle.unwrap()).unwrap(), 42);
+    }
+
+    #[test]
+    fn test_execution_stats_exclude_suspension_for_all_queue_types() {
+        for queue in ["single", "multi", "fair"] {
+            let name = format!("execution-stats-{queue}");
+            let mut builder = Builder::new(DefaultTicker);
+            builder.name_prefix(&name).thread_count(1, 1, 1);
+            let pool = match queue {
+                "single" => builder.build_future_pool(),
+                "multi" => FuturePool::from_pool(builder.build_multi_level_pool(), &name, 1, 100),
+                _ => FuturePool::from_pool(builder.build_keyspace_fair_pool(None).0, &name, 1, 100),
+            };
+            let (wake, wait) = oneshot::channel::<()>();
+            let (started_tx, started_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            pool.spawn(async move {
+                started_tx.send(()).unwrap();
+                wait.await.unwrap();
+                // Synchronous work occupies the worker; asynchronous waiting does not.
+                thread::sleep(Duration::from_millis(10));
+                done_tx.send(()).unwrap();
+            })
+            .unwrap();
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            block_on(pool.spawn_handle(async {}).unwrap()).unwrap();
+            let suspended = std::time::Instant::now();
+            thread::sleep(Duration::from_millis(200));
+            let suspended_seconds = suspended.elapsed().as_secs_f64();
+            wake.send(()).unwrap();
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            pool.shutdown();
+            let (execution, workers) = pool.execution_stats();
+            assert_eq!(workers, 1);
+            assert!(execution >= 0.01, "{}: {}", queue, execution);
+            assert!(execution < suspended_seconds, "{}: {}", queue, execution);
+        }
     }
 
     #[test]

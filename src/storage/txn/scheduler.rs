@@ -148,6 +148,14 @@ pub enum SchedulerPool {
 }
 
 impl SchedulerPool {
+    /// Returns cumulative task execution seconds and the active worker count.
+    pub fn execution_stats(&self) -> (f64, usize) {
+        match self {
+            Self::Merged(pool) => pool.execution_stats(),
+            Self::Separated(pool) => pool.execution_stats(),
+        }
+    }
+
     pub fn spawn<F>(
         &self,
         future: F,
@@ -247,7 +255,6 @@ struct TaskContext {
     write_bytes: usize,
     keyspace_id: u32,
     tag: CommandKind,
-    waiting_for_latch: bool,
     // How long it waits on latches.
     // latch_timer: Option<Instant>,
     latch_timer: Instant,
@@ -288,7 +295,6 @@ impl TaskContext {
             write_bytes,
             keyspace_id,
             tag,
-            waiting_for_latch: false,
             latch_timer: Instant::now(),
             _cmd_timer: CmdTimer {
                 tag,
@@ -374,7 +380,6 @@ struct SchedulerInner<L: LockManager> {
 
     // used to control write flow
     running_write_bytes: CachePadded<AtomicUsize>,
-    pending_commands: Arc<AtomicUsize>,
     running_write_bytes_by_keyspace: PapayaHashMap<u32, CachePadded<AtomicUsize>>,
 
     flow_controller: Arc<FlowController>,
@@ -498,10 +503,6 @@ impl<L: LockManager> SchedulerInner<L> {
     fn dequeue_task_context(&self, cid: u64) -> TaskContext {
         let tctx = self.get_task_slot(cid).remove(&cid).unwrap();
 
-        if tctx.waiting_for_latch {
-            self.pending_commands.fetch_sub(1, Ordering::AcqRel);
-        }
-
         let (running_write_bytes, _) =
             self.dec_running_write_bytes(tctx.keyspace_id, tctx.write_bytes);
         SCHED_WRITING_BYTES_GAUGE.set(running_write_bytes as i64);
@@ -572,10 +573,6 @@ impl<L: LockManager> SchedulerInner<L> {
             panic!("cid {} not in task slot", cid);
         });
         if self.latches.acquire(&mut tctx.lock, cid) {
-            if tctx.waiting_for_latch {
-                tctx.waiting_for_latch = false;
-                self.pending_commands.fetch_sub(1, Ordering::AcqRel);
-            }
             // Check deadline early.
             // TODO: implement a fast path to release without acquiring the latch.
             if let Err(e) = tctx.task.as_ref().unwrap().cmd.deadline().check() {
@@ -630,32 +627,9 @@ pub struct Scheduler<E: Engine, L: LockManager> {
     _engine: PhantomData<E>,
 }
 
-/// Read-only view of the scheduler's Store-wide pending write commands.
-#[derive(Clone)]
-pub struct PendingWriteCapacity {
-    pending_commands: Arc<AtomicUsize>,
-}
-
-impl PendingWriteCapacity {
-    /// Returns whether any write command is waiting for a scheduler latch.
-    /// This is deliberately count-based: a byte threshold is a throughput
-    /// backpressure setting and cannot express transfer safety across
-    /// workloads with different request sizes.
-    pub fn has_pending_commands(&self) -> bool {
-        self.pending_commands.load(Ordering::Acquire) != 0
-    }
-}
-
 unsafe impl<E: Engine, L: LockManager> Send for Scheduler<E, L> {}
 
 impl<E: Engine, L: LockManager> Scheduler<E, L> {
-    /// Returns a read-only view of Store-wide latch backlog.
-    pub fn pending_write_capacity(&self) -> PendingWriteCapacity {
-        PendingWriteCapacity {
-            pending_commands: self.inner.pending_commands.clone(),
-        }
-    }
-
     fn mark_txn_file_pessimistic_locks_deleted(
         start_ts: TimeStamp,
         pessimistic_locks: &mut raftstore::store::PeerPessimisticLocks,
@@ -726,7 +700,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             latches: GlobalLatches::new(config.scheduler_concurrency),
             engine: engine.get_kvengine(),
             running_write_bytes: AtomicUsize::new(0).into(),
-            pending_commands: Arc::new(AtomicUsize::new(0)),
             running_write_bytes_by_keyspace: PapayaHashMap::new(),
             sched_pending_write_threshold,
             sched_pending_write_threshold_per_keyspace,
@@ -985,10 +958,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             return;
         }
         let task = tctx.task.as_ref().unwrap();
-        if !tctx.waiting_for_latch {
-            tctx.waiting_for_latch = true;
-            self.inner.pending_commands.fetch_add(1, Ordering::AcqRel);
-        }
         let deadline = task.cmd.deadline();
         let cmd_ctx = task.cmd.ctx().clone();
         self.fail_fast_or_check_deadline(cid, tag, cmd_ctx, deadline);
@@ -2951,12 +2920,10 @@ mod tests {
     }
 
     #[test]
-    fn test_pending_write_capacity_ignores_expired_waiters() {
+    fn test_expired_latch_waiter_does_not_block_new_commands() {
         let (scheduler, _engine, _read_pool) =
             new_test_scheduler_with_pending_write_threshold(100 * 1024 * 1024, 1);
 
-        let capacity = scheduler.pending_write_capacity();
-        assert!(!capacity.has_pending_commands());
         let mut lock = Lock::new(0, &[Key::from_raw(b"b")], None);
         let cid = scheduler.inner.gen_id();
         assert!(scheduler.inner.latches.acquire(&mut lock, cid));
@@ -2968,7 +2935,6 @@ mod tests {
         let cmd: TypedCommand<()> = req.into();
         let (cb, f) = paired_future_callback();
         scheduler.run_cmd(cmd.cmd, StorageCallback::Boolean(cb));
-        assert!(capacity.has_pending_commands());
 
         // The task waits for 200ms until it acquires the latch, but the execution
         // time limit is 100ms. Before the latch is released, it should return
@@ -2979,7 +2945,6 @@ mod tests {
             Err(StorageError(box StorageErrorInner::DeadlineExceeded))
         ));
         scheduler.release_latches(lock, cid, None);
-        assert!(!capacity.has_pending_commands());
 
         // A new request should not be blocked.
         let mut ctx = Context::default();

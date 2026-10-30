@@ -147,6 +147,21 @@ impl<R: FlowStatsReporter> SchedTickerHandle for yatp_pool::TickerWrapper<SchedT
 }
 
 impl SchedPool {
+    /// Returns cumulative task execution seconds and the active worker count.
+    /// Only future polls count as execution, excluding external I/O suspension.
+    pub fn execution_stats(&self) -> (f64, usize) {
+        match self {
+            Self::Yatp { pool, .. } => pool.execution_stats(),
+            Self::Tokio {
+                handle,
+                task_monitor,
+            } => (
+                task_monitor.cumulative().total_poll_duration.as_secs_f64(),
+                handle.get_pool_size(),
+            ),
+        }
+    }
+
     pub fn new_yatp<E: Engine, R: FlowStatsReporter>(
         engine: E,
         pool_size: usize,
@@ -935,6 +950,8 @@ mod tests {
             latest_feature_gate(),
             "sched-tokio-flush-test",
         );
+        // Paused runtime workers must not inflate available scheduler capacity.
+        assert_eq!(pool.execution_stats().1, 1);
 
         let scan_counter = KV_COMMAND_SCAN_DETAILS.with_label_values(&[TEST_CMD, CF_LOCK, "get"]);
         let scan_count_before = scan_counter.get();
@@ -968,5 +985,6 @@ mod tests {
         );
 
         runtime.shutdown();
+        assert!(pool.execution_stats().0 > 0.0);
     }
 }

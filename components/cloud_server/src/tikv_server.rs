@@ -100,7 +100,7 @@ use tikv::{
         config_manager::StorageConfigManager,
         txn::{
             flow_controller::{CLOUD_MIN_THROTTLE_SPEED, FlowController},
-            scheduler::PendingWriteCapacity,
+            scheduler::SchedulerPool,
         },
     },
     tikv_build_version,
@@ -168,6 +168,26 @@ const PRESSURE_FLOW: u64 = 1 << 2;
 const PRESSURE_CPU: u64 = 1 << 3;
 const PRESSURE_CPU_KNOWN: u64 = 1 << 4;
 const PRESSURE_SAMPLED: u64 = 1 << 5;
+
+// Normalize execution by worker capacity, not by workload-dependent queue
+// latency. Discard intervals spanning a resize because their capacity is not
+// constant.
+fn pool_is_pressured(
+    current: (f64, usize),
+    previous: &mut (Instant, f64, usize),
+    now: Instant,
+    threshold: f64,
+) -> bool {
+    let elapsed = now.saturating_duration_since(previous.0).as_secs_f64();
+    let execution = current.0 - previous.1;
+    let same_size = current.1 == previous.2;
+    *previous = (now, current.0, current.1);
+    same_size
+        && current.1 != 0
+        && elapsed > 0.0
+        && execution > 0.0
+        && execution >= threshold * elapsed * current.1 as f64
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct LeaderTransferPressure {
@@ -256,8 +276,10 @@ impl LeaderTransferPressure {
 
 #[derive(Clone)]
 struct StorageLeaderTransferAdmission {
-    scheduler: PendingWriteCapacity,
+    scheduler: SchedulerPool,
+    scheduler_execution_stats: (Instant, f64, usize),
     read_pool: tikv::read_pool::ReadPoolHandle,
+    read_pool_execution_stats: (Instant, f64, usize),
     flow_controller: Arc<FlowController>,
     total_cpu_monitor: Arc<TotalCpuMonitor>,
     cpu_pressure_threshold_bits: Arc<AtomicU64>,
@@ -266,12 +288,26 @@ struct StorageLeaderTransferAdmission {
 }
 
 impl StorageLeaderTransferAdmission {
-    fn pressure(&self) -> LeaderTransferPressure {
+    fn pressure(&mut self) -> LeaderTransferPressure {
         let cpu_pressure_threshold =
             f64::from_bits(self.cpu_pressure_threshold_bits.load(Ordering::Acquire));
+        let now = Instant::now();
+        let scheduler = matches!(self.scheduler, SchedulerPool::Separated(_))
+            && pool_is_pressured(
+                self.scheduler.execution_stats(),
+                &mut self.scheduler_execution_stats,
+                now,
+                cpu_pressure_threshold,
+            );
+        let read_busy = pool_is_pressured(
+            self.read_pool.execution_stats(),
+            &mut self.read_pool_execution_stats,
+            now,
+            cpu_pressure_threshold,
+        );
         LeaderTransferPressure {
-            scheduler: self.scheduler.has_pending_commands(),
-            read_pool: self.read_pool.has_store_pressure(),
+            scheduler,
+            read_pool: self.read_pool.has_store_pressure() || read_busy,
             flow: self.flow_controller.enabled() && !self.flow_controller.is_unlimited(0),
             cpu: self
                 .total_cpu_monitor
@@ -1231,9 +1267,16 @@ impl TikvServer {
         )
         .unwrap_or_else(|e| fatal!("failed to create raft storage: {}", e));
 
+        let scheduler = storage.get_scheduler().get_sched_pool().clone();
+        let read_pool = unified_read_pool.handle();
+        let now = Instant::now();
+        let (scheduler_seconds, scheduler_workers) = scheduler.execution_stats();
+        let (read_seconds, read_workers) = read_pool.execution_stats();
         let leader_transfer_admission = Arc::new(StorageLeaderTransferAdmission {
-            scheduler: storage.get_scheduler().pending_write_capacity(),
-            read_pool: unified_read_pool.handle(),
+            scheduler_execution_stats: (now, scheduler_seconds, scheduler_workers),
+            scheduler,
+            read_pool_execution_stats: (now, read_seconds, read_workers),
+            read_pool,
             flow_controller: self.flow_controller.clone(),
             total_cpu_monitor: self.resource_controller.total_cpu_monitor(),
             cpu_pressure_threshold_bits: Arc::new(AtomicU64::new(
@@ -2507,6 +2550,44 @@ impl Stop for Arc<resource_control::ServiceLimitFetcher> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_leader_transfer_pool_pressure_tracks_capacity_and_recovers() {
+        let start = Instant::now();
+        let mut previous = (start, 1000.0, 4);
+        let mut now = start;
+        // Use the same capacity ratio across different sampling intervals.
+        for (seconds, busy_seconds, expected) in [(1, 2.0, false), (2, 7.6, true), (1, 0.0, false)]
+        {
+            now += Duration::from_secs(seconds);
+            let current = (previous.1 + busy_seconds, 4);
+            assert_eq!(
+                pool_is_pressured(current, &mut previous, now, 0.9),
+                expected
+            );
+        }
+        // A resize discards the mixed-capacity interval, then uses the new size.
+        now += Duration::from_secs(1);
+        let current = (previous.1 + 4.0, 2);
+        assert!(!pool_is_pressured(current, &mut previous, now, 0.9));
+        now += Duration::from_secs(1);
+        let current = (previous.1 + 1.9, 2);
+        assert!(pool_is_pressured(current, &mut previous, now, 0.9));
+        // Repeated reads, counter resets and zero capacity must not create pressure.
+        assert!(!pool_is_pressured(current, &mut previous, now, 0.9));
+        assert!(!pool_is_pressured(
+            (0.0, 2),
+            &mut previous,
+            now + Duration::from_secs(1),
+            0.9
+        ));
+        assert!(!pool_is_pressured(
+            (1.0, 0),
+            &mut previous,
+            now + Duration::from_secs(2),
+            0.9
+        ));
+    }
 
     #[test]
     fn test_leader_transfer_pressure_snapshot_reason() {

@@ -581,6 +581,15 @@ commands without a second rate limit. Periodic pressure observations adjust the
 rate independently of retry frequency. Admission precedes the pre-transfer ACK;
 an admitted lock-persistence fence finishes without another admission check.
 
+Scheduler and read-pool pressure normalize task execution wall time by the
+sample interval and active worker count, using the existing exhausted-resource
+ratio. Queue latency, waiting for latches and suspended asynchronous I/O do not
+consume worker execution capacity. Merged scheduling uses the read-pool signal
+once; intervals spanning a worker-count change are discarded. Fair read pools
+also retain their enforced global CPU gate. Execution observations are published
+after polling, independently of the task-cap, flow and total-CPU safeguards.
+No additional probe tasks or timers are started.
+
 ### Coprocessor concurrency compatibility
 `server.end-point-max-concurrency` retains the pre-fairness concurrency bound
 for the regular YATP read pool. Unary coprocessor work may run for up to 5ms
