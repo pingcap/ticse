@@ -1135,6 +1135,13 @@ Why:
   excluding deleted rows as for regular columns. Missing indexes in older files
   conservatively retain packs during predicate filtering.
 - Metadata section maps tables and columns to pack offsets.
+- Static TIMESTAMP rough filters receive session timezone through `TableScanCtx`.
+  Stored min/max stay in UTC; UTC and zero-offset sessions compare packed values
+  directly. Other sessions project temporary bounds and TIMESTAMP literals to
+  session time, preserving DATETIME literals. An optional owned
+  `TimestampProjector` binds both conversions to the caller's row evaluator;
+  without it named zones retain packs. Failed proofs retain packs, including
+  under boolean NOT, and never fall back to a different projection provider.
 - Table metadata can carry pack-level MVCC flags for delete markers and
   repeated handles. Readers must ignore missing or malformed flags and fall
   back to the normal handle/version path.
