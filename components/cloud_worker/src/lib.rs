@@ -10,6 +10,7 @@ pub mod local_gc;
 mod metrics;
 pub mod native_br; // pub for tests.
 mod remote_cop;
+mod remote_cop_batch;
 mod schema_manager;
 mod server;
 mod txn_chunk;
@@ -504,7 +505,7 @@ fn start_server_impl(
         strict_file_memory_quota_wait_timeout,
     });
     let memory_pressure_observer = spawn_memory_pressure_observer(&ctx);
-    let acceptor = security_mgr.acceptor(incoming).unwrap();
+    let acceptor = security_mgr.acceptor_with_cn_check(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
 
     if config.schema_manager.enabled {

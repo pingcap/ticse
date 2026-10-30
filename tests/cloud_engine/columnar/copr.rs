@@ -199,7 +199,6 @@ fn test_coprocessor() {
                 table_scan,
                 vec![key_range.clone()],
                 Some(snap.clone()),
-                None,
                 true,
                 ScanRescheduleOptions::default(),
             )

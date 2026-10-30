@@ -53,6 +53,10 @@ use crate::{
 pub const REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60 * 5);
 
 pub const REMOTE_COP_FORMAT_V1: u32 = 1;
+/// Leading `u32` of a V2 body: one Analyze batch envelope wrapping several
+/// opaque V1 bodies. Each decoder rejects the other marker, so a V2 body can
+/// never be mistaken for a V1 request.
+pub const REMOTE_COP_FORMAT_V2: u32 = 2;
 
 const RETRY_MAX_ATTEMPTS: usize = 10;
 const REMOTE_MIN_PAGING_SIZE: u64 = 4096;
@@ -1012,7 +1016,6 @@ impl RemoteThenLocalFallbackDagHandler {
         );
         let (cpu_time, result) = crate::coprocessor::endpoint::run_with_cpu_token_check(
             local.handle_request(),
-            None,
             runtime_check_handle,
             cpu_metrics_ctx.resource_debug,
             cpu_metrics_ctx.keyspace_id,
@@ -1507,6 +1510,88 @@ pub fn encode_remote_request_body(
     (key, req_body, met_newer_ts)
 }
 
+/// V2 `version`, `serial`, and `top-len`; see `decode_remote_analyze_batch`.
+const REMOTE_ANALYZE_BATCH_HEADER_LEN: usize = 3 * mem::size_of::<u32>();
+/// V2 child `task-id` and `body-len`; see `decode_remote_analyze_batch`.
+const REMOTE_ANALYZE_BATCH_CHILD_HEADER_LEN: usize = mem::size_of::<u64>() + mem::size_of::<u32>();
+
+/// A V2 envelope after strict validation.
+pub struct DecodedRemoteAnalyzeBatch<'a> {
+    /// Whether worker items execute one at a time in envelope order.
+    pub execute_serially: bool,
+    /// The top request's opaque V1 remote-coprocessor body.
+    pub top: &'a [u8],
+    /// Child task IDs and their opaque V1 bodies, in envelope order.
+    pub children: Vec<(u64, &'a [u8])>,
+}
+
+/// Decodes a V2 batch envelope. Integers are little-endian.
+///
+/// ```text
+/// +---------+--------+---------+-----+-------------+---------+-----+---------+
+/// | version | serial | top-len | top | child-count | child 1 | ... | child N |
+/// |   u32   |  u32   |   u32   |     |     u32     |         |     |         |
+/// +---------+--------+---------+-----+-------------+---------+-----+---------+
+///
+/// child:
+/// +---------+----------+------+
+/// | task-id | body-len | body |
+/// |   u64   |   u32    |      |
+/// +---------+----------+------+
+/// ```
+pub fn decode_remote_analyze_batch(body: &[u8]) -> Result<DecodedRemoteAnalyzeBatch<'_>> {
+    // A child body is never empty.
+    const MIN_CHILD_LEN: usize = REMOTE_ANALYZE_BATCH_CHILD_HEADER_LEN + 1;
+    let mut input = body;
+    let invalid = || Error::Other("failed to decode remote Analyze batch".to_owned());
+    if input.remaining() < REMOTE_ANALYZE_BATCH_HEADER_LEN
+        || input.get_u32_le() != REMOTE_COP_FORMAT_V2
+    {
+        return Err(invalid());
+    }
+    let execute_serially = match input.get_u32_le() {
+        0 => false,
+        1 => true,
+        _ => return Err(invalid()),
+    };
+    let top_len = input.get_u32_le() as usize;
+    let top_and_child_count_len = top_len
+        .checked_add(mem::size_of::<u32>())
+        .ok_or_else(|| invalid())?;
+    if top_len == 0 || input.remaining() < top_and_child_count_len {
+        return Err(invalid());
+    }
+    let top = &input[..top_len];
+    input.advance(top_len);
+    let child_count = input.get_u32_le() as usize;
+    // `child_count` comes from the sender, so reject a count that the remaining
+    // bytes cannot hold before `with_capacity` allocates for it.
+    if child_count == 0 || child_count > input.remaining() / MIN_CHILD_LEN {
+        return Err(invalid());
+    }
+    let mut children = Vec::with_capacity(child_count);
+    for _ in 0..child_count {
+        if input.remaining() < REMOTE_ANALYZE_BATCH_CHILD_HEADER_LEN {
+            return Err(invalid());
+        }
+        let task_id = input.get_u64_le();
+        let body_len = input.get_u32_le() as usize;
+        if body_len == 0 || input.remaining() < body_len {
+            return Err(invalid());
+        }
+        children.push((task_id, &input[..body_len]));
+        input.advance(body_len);
+    }
+    if input.has_remaining() {
+        return Err(invalid());
+    }
+    Ok(DecodedRemoteAnalyzeBatch {
+        execute_serially,
+        top,
+        children,
+    })
+}
+
 pub fn encode_remote_cop_request(cop_req: &[u8], mem_data: &[u8], snap_data: &[u8]) -> Vec<u8> {
     let extra_len = 4 * 4;
     let mut req_body: Vec<u8> =
@@ -1951,6 +2036,79 @@ mod tests {
         assert_eq!(cop_req, "cop_req".as_bytes());
         assert_eq!(mem_data, "".as_bytes());
         assert_eq!(snap_data, "snap_data".as_bytes());
+    }
+
+    fn encoded_remote_analyze_batch(
+        serial: bool,
+        top: &[u8],
+        children: &[(u64, &[u8])],
+    ) -> Vec<u8> {
+        let mut encoded = Vec::new();
+        encoded.put_u32_le(REMOTE_COP_FORMAT_V2);
+        encoded.put_u32_le(u32::from(serial));
+        encoded.put_u32_le(top.len() as u32);
+        encoded.extend_from_slice(top);
+        encoded.put_u32_le(children.len() as u32);
+        for (task_id, body) in children {
+            encoded.put_u64_le(*task_id);
+            encoded.put_u32_le(body.len() as u32);
+            encoded.extend_from_slice(body);
+        }
+        encoded
+    }
+
+    fn valid_remote_analyze_batch() -> Vec<u8> {
+        encoded_remote_analyze_batch(
+            true,
+            b"top",
+            &[(7, b"first".as_slice()), (8, b"second".as_slice())],
+        )
+    }
+
+    #[test]
+    fn test_remote_analyze_batch_decode_preserves_flags_ids_and_order() {
+        let children = [(7, b"first".as_slice()), (8, b"second".as_slice())];
+        for serial in [false, true] {
+            let encoded = encoded_remote_analyze_batch(serial, b"top", &children);
+            let decoded = decode_remote_analyze_batch(&encoded).unwrap();
+            assert_eq!(decoded.execute_serially, serial);
+            assert_eq!(decoded.top, b"top");
+            assert_eq!(decoded.children, children);
+        }
+    }
+
+    fn corrupt_remote_analyze_batch(range: std::ops::Range<usize>, value: u32) -> Vec<u8> {
+        let mut encoded = valid_remote_analyze_batch();
+        encoded[range].copy_from_slice(&value.to_le_bytes());
+        encoded
+    }
+
+    #[test]
+    fn test_remote_analyze_batch_decode_rejects_malformed_inputs() {
+        let mut trailing = valid_remote_analyze_batch();
+        trailing.push(0);
+        let malformed = [
+            corrupt_remote_analyze_batch(0..4, REMOTE_COP_FORMAT_V1),
+            corrupt_remote_analyze_batch(4..8, 2),
+            encoded_remote_analyze_batch(true, b"", &[(7, b"first".as_slice())]),
+            encoded_remote_analyze_batch(true, b"top", &[]),
+            // The second child makes the body long enough for the child count,
+            // so only the empty-body check can reject the first child.
+            encoded_remote_analyze_batch(
+                true,
+                b"top",
+                &[(7, b"".as_slice()), (8, b"second".as_slice())],
+            ),
+            trailing,
+        ];
+        for encoded in malformed {
+            assert!(decode_remote_analyze_batch(&encoded).is_err());
+        }
+
+        let encoded = valid_remote_analyze_batch();
+        for truncated_len in 0..encoded.len() {
+            assert!(decode_remote_analyze_batch(&encoded[..truncated_len]).is_err());
+        }
     }
 
     #[test]

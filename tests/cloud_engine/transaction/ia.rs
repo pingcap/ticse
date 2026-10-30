@@ -617,12 +617,10 @@ fn prepare_cluster_inner(
         match pool_mode {
             PoolMode::Default => {}
             PoolMode::YatpSeparated => {
-                conf.readpool.unified.use_tokio = false;
                 conf.storage.use_separated_scheduler_pool = true;
                 conf.storage.scheduler_use_tokio = false;
             }
             PoolMode::YatpMerged => {
-                conf.readpool.unified.use_tokio = false;
                 conf.storage.use_separated_scheduler_pool = false;
             }
         }
