@@ -7296,6 +7296,19 @@ mod tests {
         use futures::task::noop_waker;
         use tidb_query_datatype::FieldTypeTp;
 
+        use crate::{
+            config::{FairnessConfig, UnifiedReadPoolConfig},
+            read_pool::build_yatp_read_pool,
+        };
+
+        #[derive(Clone)]
+        struct DummyReadPoolReporter;
+
+        impl tikv_kv::FlowStatsReporter for DummyReadPoolReporter {
+            fn report_read_stats(&self, _read_stats: raftstore::store::ReadStats) {}
+            fn report_write_stats(&self, _write_stats: raftstore::store::WriteStats) {}
+        }
+
         struct RecordCompletion {
             inner: Box<dyn RequestHandler>,
             name: &'static str,

@@ -616,7 +616,7 @@ impl SnapAccessCore {
         let data = shard.get_data();
         // Blob values are resolved while iterating WRITE_CF, so async (IA) blob
         // tables require the async read path too.
-        let is_sync = data.is_sync() && data.blob_tbl_map.values().all(|t| t.is_sync());
+        let is_sync = data.is_sync() && data.blob_tbl_map.files.values().all(|t| t.is_sync());
         let storage_class_spec = shard.get_storage_class_spec();
         Self {
             tag: shard.tag(),
@@ -772,7 +772,7 @@ impl SnapAccessCore {
     /// remote IO.
     fn new_blob_prefetcher(&self, reversed: bool) -> Option<BlobPrefetcher> {
         let blob_tbl_map = &self.data.blob_tbl_map;
-        if blob_tbl_map.is_empty() || blob_tbl_map.values().any(|tbl| !tbl.is_sync()) {
+        if blob_tbl_map.files.is_empty() || blob_tbl_map.files.values().any(|tbl| !tbl.is_sync()) {
             return None;
         }
         Some(BlobPrefetcher::new(
@@ -827,7 +827,7 @@ impl SnapAccessCore {
         let blob_table = self
             .data
             .blob_tbl_map
-            .get(&blob_ref.fid)
+            .get_by_ref(&blob_ref)
             .unwrap_or_else(|| {
                 panic!(
                     "[{}] blob table not found {:?}, blob table id: {}",
@@ -1416,7 +1416,8 @@ impl SnapAccessCore {
             snap.mut_l0_creates().push(v.to_l0_create());
             l0_ids.insert(v.id());
         }
-        for (k, v) in self.data.blob_tbl_map.iter() {
+        snap.blob_id_map = self.data.blob_tbl_map.id_map.clone();
+        for (k, v) in self.data.blob_tbl_map.files.iter() {
             assert_eq!(k, &v.id());
             count += 1;
             // FIXME: Overlap check
@@ -2617,7 +2618,7 @@ impl SnapAccessCore {
         }
 
         let blob_tbls =
-            (!self.data.blob_tbl_map.is_empty()).then(|| self.data.blob_tbl_map.clone());
+            (!self.data.blob_tbl_map.files.is_empty()).then(|| self.data.blob_tbl_map.clone());
         let row_reader = RowMvccReader::new(
             schema.clone(),
             iters,
@@ -3098,7 +3099,7 @@ impl SnapAccessCore {
             }
         }
         let mut blob_tables = vec![];
-        for blob_table in self.data.blob_tbl_map.values() {
+        for blob_table in self.data.blob_tbl_map.files.values() {
             if !blob_table.is_sync() && blob_table.data_bound().overlap_bound(data_bound) {
                 blob_tables.push(blob_table.clone());
             }
@@ -3378,7 +3379,7 @@ impl Iterator {
         let blob_table = self
             .data
             .blob_tbl_map
-            .get(&blob_ref.fid)
+            .get_by_ref(&blob_ref)
             .unwrap_or_else(|| {
                 panic!("blob table not found, blob_ref: {:?}", blob_ref);
             });
@@ -6535,7 +6536,13 @@ mod tests {
             ShardCf::new(LOCK_CF),
             ShardCf::new(EXTRA_CF),
         ]);
-        builder.set_blob_tbls(blobs.into_iter().map(|t| (t.id(), t)).collect());
+        builder.set_blob_tbls(
+            blobs
+                .into_iter()
+                .map(|t| (t.id(), t))
+                .collect::<std::collections::HashMap<_, _>>()
+                .into(),
+        );
         shard.set_data(builder.build());
 
         shard.new_snap_access()

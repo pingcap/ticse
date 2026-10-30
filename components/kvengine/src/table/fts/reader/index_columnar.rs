@@ -10,7 +10,7 @@ use tikv_util::sys::SysQuota;
 
 use crate::table::{
     self, Error, Result,
-    blobtable::blobtable::BlobTable,
+    blobtable::BlobTables,
     columnar::{Block, ColumnarReader},
     fts::{
         CommonPk, FtsDeltaCache, FtsIndexReader, IntPk, PkType,
@@ -53,7 +53,7 @@ pub struct FtsIndexColumnarReader {
     delta_sources: Vec<FtsDeltaSource>,
     delta_build_specs: Vec<FtsDeltaBuildSpec>,
     fts_delta_cache: FtsDeltaCache,
-    blob_tables: Arc<std::collections::HashMap<u64, BlobTable>>,
+    blob_tables: Arc<BlobTables>,
     encryption_key: Option<EncryptionKey>,
     start_handle: Option<Bytes>, // Inclusive
     end_handle: Option<Bytes>,   // Exclusive
@@ -74,7 +74,7 @@ impl FtsIndexColumnarReader {
         delta_sources: Vec<FtsDeltaSource>,
         delta_build_specs: Vec<FtsDeltaBuildSpec>,
         fts_delta_cache: FtsDeltaCache,
-        blob_tables: Arc<std::collections::HashMap<u64, BlobTable>>,
+        blob_tables: Arc<BlobTables>,
         encryption_key: Option<EncryptionKey>,
         start_handle: Option<Bytes>, // Inclusive
         end_handle: Option<Bytes>,   // Exclusive
@@ -113,7 +113,7 @@ impl FtsIndexColumnarReader {
         delta_sources: Vec<FtsDeltaSource>,
         delta_build_specs: Vec<FtsDeltaBuildSpec>,
         fts_delta_cache: FtsDeltaCache,
-        blob_tables: Arc<std::collections::HashMap<u64, BlobTable>>,
+        blob_tables: Arc<BlobTables>,
         encryption_key: Option<EncryptionKey>,
         // Handle bounds for FTS index search.
         //
@@ -353,7 +353,7 @@ mod tests {
             vec![],
             vec![],
             FtsDeltaCache::disabled(),
-            Arc::new(std::collections::HashMap::new()),
+            Arc::new(crate::table::blobtable::BlobTables::default()),
             None,
             None,
             None,
@@ -414,7 +414,7 @@ mod tests {
             vec![],
             vec![],
             FtsDeltaCache::disabled(),
-            Arc::new(std::collections::HashMap::new()),
+            Arc::new(crate::table::blobtable::BlobTables::default()),
             None,
             None,
             None,
@@ -475,7 +475,7 @@ mod tests {
             vec![],
             vec![],
             FtsDeltaCache::disabled(),
-            Arc::new(std::collections::HashMap::new()),
+            Arc::new(crate::table::blobtable::BlobTables::default()),
             None,
             None,
             None,

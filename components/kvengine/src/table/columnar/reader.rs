@@ -55,7 +55,7 @@ use crate::{
     next_async, next_version_async,
     table::{
         self, InnerKey,
-        blobtable::blobtable::BlobTable,
+        blobtable::BlobTables,
         columnar::{
             columnar::{
                 Block, ColumnBuffer, ColumnMeta, ColumnarFile, TableMeta, decompress_pack,
@@ -2780,7 +2780,7 @@ pub(crate) fn parse_default_val(col_info: &ColumnInfo) -> table::Result<Option<V
 pub struct ColumnarRowTableReader {
     schema: Schema,
     iter: Box<dyn table::Iterator>,
-    blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+    blob_tbls: Option<Arc<BlobTables>>,
     prefix: Vec<u8>,
     default_vals: Vec<Option<Vec<u8>>>,
     is_int_handle: bool,
@@ -2795,7 +2795,7 @@ impl ColumnarRowTableReader {
     pub fn new(
         schema: Schema,
         iter: Box<dyn table::Iterator>,
-        blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+        blob_tbls: Option<Arc<BlobTables>>,
         check_schema: bool,
         encryption_key: Option<EncryptionKey>,
     ) -> table::Result<ColumnarRowTableReader> {
@@ -2805,7 +2805,7 @@ impl ColumnarRowTableReader {
     pub fn new_with_schema_version(
         schema: Schema,
         iter: Box<dyn table::Iterator>,
-        blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+        blob_tbls: Option<Arc<BlobTables>>,
         check_schema: bool,
         encryption_key: Option<EncryptionKey>,
         schema_version: i64,
@@ -2896,7 +2896,7 @@ impl ColumnarRowTableReader {
             let blob_tbl = self
                 .blob_tbls
                 .as_ref()
-                .and_then(|tbls| tbls.get(&blob_ref.fid))
+                .and_then(|tbls| tbls.get_by_ref(&blob_ref))
                 .ok_or_else(|| {
                     table::Error::Other(format!(
                         "{ctx} blob table not found (fid={})",
@@ -3422,7 +3422,7 @@ impl RowMvccReader {
     pub fn new(
         schema: Schema,
         iters: Vec<Box<dyn table::Iterator>>,
-        blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+        blob_tbls: Option<Arc<BlobTables>>,
         check_schema: bool,
         encryption_key: Option<EncryptionKey>,
         read_ts: u64,
@@ -3530,7 +3530,7 @@ impl RowToColumnarReader {
     pub fn new(
         schema: Schema,
         iters: Vec<Box<dyn table::Iterator>>,
-        blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+        blob_tbls: Option<Arc<BlobTables>>,
         check_schema: bool,
         encryption_key: Option<EncryptionKey>,
         schema_version: i64,
