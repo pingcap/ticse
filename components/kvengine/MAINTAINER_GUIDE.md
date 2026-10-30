@@ -479,7 +479,9 @@ Why:
 
 - Values may be stored as BlobRef in the main LSM.
 - Resolve BlobRef via (file id, offset).
-- Reads may prefetch blob data to reduce tail latency.
+- Reads may prefetch blob data to reduce tail latency. Prefetching reads
+  synchronously, so it is used only when every blob table is local; a snapshot
+  with async (IA) blob tables is async and resolves blobs with async reads.
 - Metadata-only probes such as `SnapAccess::has_newer` must not resolve BlobRef
   payloads. Coprocessor cache admission only needs to know whether a newer
   version exists and must not add object-store IO or failures for an invisible
@@ -688,14 +690,46 @@ Why:
 
 ### 11.2 Blob Table Build
 
-- Blob tables are created during compaction or flush when values exceed size.
-- L0 and L1+ tables reference blob entries for large values.
-- Blob table size contributes to shard estimated size and GC decisions.
+- Blob storage is enabled per keyspace. Flush never builds blob tables; any
+  compaction writing WRITE_CF L1+ files (L0, L1+, major) separates values of at
+  least `min_blob_size` when its inputs hold at least `target_blob_table_size`
+  of them. Every flush and compaction records that size per WRITE_CF SST as
+  `blob_eligible_inline_size`; the compaction request carries `min_blob_size`
+  because remote compactors do not share the engine config. Tables without the
+  property fall back to a KV-size estimate, which nets small values against
+  large ones.
+- A WRITE_CF-only L0 holding that much large data is compacted instead of moved
+  down, because a move-down keeps its values inline.
+- L0 and L1+ compactions pass existing BlobRefs through; only major compaction
+  rewrites blob tables.
+- SST rotation counts the blob bytes an SST references, because split keys and
+  buckets are sampled at SST boundaries. For the same reason, the "too many
+  small L1 tables" rule of L0 compaction judges tables by that logical size.
+- A blob table can rotate between the versions of a key, unlike an SST, so a
+  key with a long history of large values cannot exceed the 4GiB blob format.
+- Compaction writes blob records with its checksum type; the blob footer records
+  it per file.
+- Every SST records `in_use_total_blob_size`, the stored bytes of all blob
+  references including old versions, for shard-level blob GC accounting.
+- Blob tables follow the shard storage class like L1+ WRITE_CF SSTs, including
+  auto IA by their `max_ts` (the newest value version) and reloads on storage
+  class changes. See [Blob Store](../../doc/features/blob_store.md#storage-class).
 
 Why:
 
 - Large values dominate compaction cost when embedded in SSTs;
 - Blob tables reduce write amplification and support tiering policies.
+
+### 11.3 Blob Table GC
+
+- Blob tables are reclaimed only by major compaction, which copies referenced
+  blobs into new tables, or inlines them when blob storage is disabled for the
+  keyspace (`refresh_shard_states` schedules it then).
+- The GC trigger weighs the blob garbage (stored bytes minus referenced bytes)
+  against the SST plus blob bytes the major rewrites, with an absolute garbage
+  floor, and counts only the shard's part of the SSTs and blob tables shared
+  after a split. It ranks below size-triggered compactions. See
+  [Blob Store](../../doc/features/blob_store.md#gc-blob).
 
 ## 12. ChangeSet: Deterministic Metadata Updates
 
@@ -1363,6 +1397,9 @@ Why:
 - IA files keep only metadata locally; data blocks are fetched on demand.
 - IA files are built for SST, columnar, vector, blob, and FTS file types.
 - Segment offsets are used to align remote fetches to block boundaries.
+- Row-store IA size reports count SST and blob file bytes in the shard range,
+  using the existing half-file estimate for files crossing a boundary.
+  Logical KV bytes remain accounted through SST properties.
 
 Why:
 
@@ -1371,7 +1408,8 @@ Why:
 
 ### 23.3 IaAutoFile And Transitions
 
-- IaAutoFile can transition between storage classes based on rules.
+- IaAutoFile can transition between storage classes based on rules. L1+
+  WRITE_CF SSTs and blob tables are auto IA files.
 - Decision uses timestamps and configured transit rules.
 - Transition logic is designed to be safe for concurrent reads.
 
@@ -1442,7 +1480,8 @@ Why:
 ### 23.5 Storage Class Updates
 
 - Storage class changes are applied via a ChangeSet with `STORAGE_CLASS_KEY`.
-- ChangeSet can include reloaded L1+ tables with updated storage class.
+- ChangeSet can include reloaded L1+ WRITE_CF tables and blob tables with
+  updated storage class.
 - If the new spec is unspecified, the property is cleared and only reloads
   are applied.
 

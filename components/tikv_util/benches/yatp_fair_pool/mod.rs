@@ -570,9 +570,8 @@ impl MetricCounters {
         let task_active_wall_duration = self.task_active_wall_duration.clone();
         KeyspaceMetrics::new(
             self.group_count.clone(),
-            move |keyspace_id| {
-                let keyspace_id = keyspace_id.to_string();
-                let labels = ["bench-yatp-fair-pool", keyspace_id.as_str()];
+            move |keyspace_id: &str| {
+                let labels = ["bench-yatp-fair-pool", keyspace_id];
                 KeyspaceInnerMetrics::new(
                     queue_length.with_label_values(&labels),
                     queue_task_slice_waits.with_label_values(&labels),

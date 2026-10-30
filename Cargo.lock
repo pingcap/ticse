@@ -11263,6 +11263,7 @@ dependencies = [
 name = "tikv_util"
 version = "0.1.0"
 dependencies = [
+ "arc-swap 1.7.1",
  "async-speed-limit",
  "backtrace",
  "byteorder",
