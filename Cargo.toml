@@ -120,7 +120,6 @@ num-traits = { workspace = true }
 num_cpus = { workspace = true }
 online_config = { workspace = true }
 openssl = { workspace = true }
-overload_protector = { workspace = true }
 papaya = { workspace = true }
 parking_lot = { workspace = true }
 paste = { workspace = true }
@@ -287,7 +286,6 @@ members = [
     "components/merged_engine",
     "components/native_br",
     "components/online_config",
-    "components/overload_protector",
     "components/panic_hook",
     "components/pd_client",
     "components/profiler",
@@ -382,7 +380,6 @@ memory_profile = { path = "components/memory_profile" }
 merged_engine = { path = "components/merged_engine" }
 native_br = { path = "components/native_br" }
 online_config = { path = "components/online_config" }
-overload_protector = { path = "components/overload_protector" }
 panic_hook = { path = "components/panic_hook" }
 pd_client = { path = "components/pd_client", default-features = false }
 profiler = { path = "components/profiler" }
@@ -507,7 +504,7 @@ boolinator = { version = "2.4.0", default-features = true }
 bstr = { version = "0.2.17", default-features = true }
 bytemuck = { version = "1.14.3", default-features = true }
 byteorder = { version = "1.5.0", default-features = true }
-bytes = { version = "1.11.1", default-features = true }
+bytes = { version = "1.11.1", default-features = true, features = ["serde"] }
 cargo_metadata = { version = "0.9", default-features = true }
 cc = { version = "1.0", default-features = true }
 charabia = { version = "0.9.6", features = [
@@ -671,6 +668,7 @@ raft-proto = { version = "0.7.0", default-features = false }
 rand = { version = "0.8", default-features = true }
 rand_isaac = { version = "0.3", default-features = true }
 rand_xorshift = { version = "0.3", default-features = true }
+rcgen = { version = "0.13", features = ["crypto", "pem", "ring"], default-features = false }
 regex = { version = "1.9.5", default-features = true }
 reqwest = { version = "0.11", features = [
     "blocking",
@@ -788,6 +786,7 @@ uuid = { version = "0.8.1", features = [
 ], default-features = true }
 vlog = { version = "0.1.4", default-features = true }
 walkdir = { version = "2", default-features = true }
+x509-parser = { version = "0.18", default-features = false }
 xorf = { git = "https://github.com/youjiali1995/xorf", branch = "0.8.0-custom-serde", features = [
     "serde",
 ], default-features = true }

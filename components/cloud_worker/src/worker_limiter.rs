@@ -22,8 +22,14 @@ use std::{
 };
 
 use dashmap::DashMap;
+use kvengine::DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE;
 use slog_global::warn;
-use tikv_util::{config::ReadableDuration, defer, sys::SysQuota, time::Instant};
+use tikv_util::{
+    config::{ReadableDuration, ReadableSize},
+    defer,
+    sys::SysQuota,
+    time::Instant,
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use crate::metrics::{
@@ -92,6 +98,10 @@ pub struct CompactionLimiterConfig {
     pub global_concurrency_factor: f64,
     pub max_queue_size: usize,
     pub wait_timeout: ReadableDuration,
+    /// Output bytes one compaction may keep uploading at once. Default 64 MiB,
+    /// the default `max_blob_table_size`. Raising it means re-checking
+    /// `global_concurrency_factor * reservation` against the pod budget.
+    pub max_inflight_upload_size: ReadableSize,
 }
 
 impl Default for CompactionLimiterConfig {
@@ -100,6 +110,7 @@ impl Default for CompactionLimiterConfig {
             global_concurrency_factor: 6.0,
             max_queue_size: 32,
             wait_timeout: ReadableDuration::secs(5),
+            max_inflight_upload_size: ReadableSize(DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE),
         }
     }
 }

@@ -12,20 +12,127 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{Mutex, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
 
 use api_version::ApiV2;
 use futures::executor::block_on;
+use kvengine::test_engine::{DEF_BLOCK_SIZE, new_test_engine_opt_with_custom_options};
 use more_asserts::assert_le;
 use pd_client::PdClient;
 use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, alloc_node_id_vec, keyspace::CreateKeyspaceOptions,
     util::request_major_compaction,
 };
-use txn_types::{Key, NULL_KEYSPACE_ID};
+use txn_types::{DEFAULT_KEYSPACE_ID, GcState, GcStateChange::Upsert, Key, NULL_KEYSPACE_ID};
+
+use super::FailpointGuard;
+
+fn gc_state(keyspace_id: u32, gc_safe_point: u64) -> GcState {
+    GcState::new(
+        keyspace_id,
+        keyspace_id != NULL_KEYSPACE_ID,
+        gc_safe_point.into(),
+        gc_safe_point.into(),
+        vec![],
+        tikv_util::time::Instant::now(),
+    )
+}
+
+fn pause_gc_watch_at(
+    name: &'static str,
+) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>, FailpointGuard) {
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (resume_tx, resume_rx) = mpsc::sync_channel(1);
+    let resume_rx = Mutex::new(Some(resume_rx));
+    let guard = FailpointGuard::new().cfg_callback(name, move || {
+        let Some(resume_rx) = resume_rx.lock().unwrap().take() else {
+            return;
+        };
+        if entered_tx.send(()).is_ok() {
+            // Dropping the sender also releases the writer on test failure.
+            match resume_rx.recv_timeout(Duration::from_secs(30)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("GC state writer was not resumed"),
+            }
+        }
+    });
+    (entered_rx, resume_tx, guard)
+}
+
+#[test]
+fn test_gc_watch_reset_and_partial_publication_keep_reads_conservative() {
+    for boundary in [
+        "kvengine_gc_states_after_reset",
+        "kvengine_gc_states_after_change",
+    ] {
+        let (engine, _apply_tx) =
+            new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |opts| {
+                opts.enable_watch_gc_states = true
+            });
+        engine.apply_gc_states_changes(
+            true,
+            vec![
+                Upsert(gc_state(NULL_KEYSPACE_ID, 90)),
+                Upsert(gc_state(DEFAULT_KEYSPACE_ID, 10)),
+                Upsert(gc_state(1000, 30)),
+            ],
+        );
+
+        // Pause either after clearing history or after publishing only null.
+        let changes = vec![
+            Upsert(gc_state(NULL_KEYSPACE_ID, 100)),
+            Upsert(gc_state(DEFAULT_KEYSPACE_ID, 10)),
+        ];
+        let (entered_rx, resume_tx, _guard) = pause_gc_watch_at(boundary);
+        let writer_engine = engine.engine.clone();
+        let writer = thread::spawn(move || writer_engine.apply_gc_states_changes(true, changes));
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("GC state writer did not reach boundary");
+
+        // No DashMap guard survives the callback. Missing default cannot use null,
+        // and the previous subscription's absent scopes must remain discarded.
+        let null = if boundary == "kvengine_gc_states_after_change" {
+            100
+        } else {
+            0
+        };
+        for (id, expected) in [
+            (NULL_KEYSPACE_ID, null),
+            (DEFAULT_KEYSPACE_ID, 0),
+            (1000, 0),
+        ] {
+            assert_eq!(
+                engine.get_gc_safe_point(id).into_inner(),
+                expected,
+                "{boundary}: {id}"
+            );
+        }
+        resume_tx.send(()).unwrap();
+        writer.join().unwrap();
+
+        assert_eq!(
+            engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+            10
+        );
+    }
+}
 
 #[test]
 fn test_gc_safe_point_passing_to_compaction() {
+    gc_safe_point_passing_to_compaction(false);
+}
+
+#[test]
+fn test_gc_watch_safe_point_passing_to_compaction() {
+    gc_safe_point_passing_to_compaction(true);
+}
+
+fn gc_safe_point_passing_to_compaction(watch: bool) {
     let node_ids = alloc_node_id_vec(3);
     fail::cfg(
         "rfstore_config_from_old_force_short_update_gc_safe_point_interval",
@@ -34,6 +141,7 @@ fn test_gc_safe_point_passing_to_compaction() {
     .unwrap();
     let cluster = ServerClusterBuilder::new(node_ids.clone(), |_, conf| {
         conf.raft_store.enable_inner_key_offset = true;
+        conf.raft_store.enable_watch_gc_states = watch;
     })
     .build();
     cluster.wait_region_replicated(&[], 3);
@@ -93,15 +201,43 @@ fn test_gc_safe_point_passing_to_compaction() {
         assert_eq!(gc_state.gc_safe_point, gc_safe_point.into());
     }
 
-    // Wait for store tick to update the GC safe poitns.
-    std::thread::sleep(
-        cluster
-            .get_node_config(node_ids[0])
-            .raft_store
-            .raft_base_tick_interval
-            .0
-            * 2,
-    );
+    // Wait for the background source to publish the effective boundaries.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for &node in &node_ids {
+        for (&keyspace_id, expected) in keyspace_ids.iter().zip([10003u64, 10005, 10007]) {
+            while cluster
+                .get_kvengine(node)
+                .get_gc_safe_point(keyspace_id)
+                .into_inner()
+                != expected
+            {
+                assert!(Instant::now() < deadline, "GC state did not reach engine");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    // Advance again after observing the first boundaries, so Watch must deliver
+    // live events even when its initial scan raced with the earlier advances.
+    for (&keyspace_id, point) in keyspace_ids.iter().zip([10013u64, 10015, 10017]) {
+        block_on(pd_client.advance_txn_safe_point(keyspace_id, (point + 1).into())).unwrap();
+        block_on(pd_client.advance_gc_safe_point(keyspace_id, point.into())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for &node in &node_ids {
+            while cluster
+                .get_kvengine(node)
+                .get_gc_safe_point(keyspace_id)
+                .into_inner()
+                != point
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "live GC update did not reach engine"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
 
     fail::cfg("trigger_major_compaction_no_skip_on_empty", "return").unwrap();
 
@@ -132,7 +268,7 @@ fn test_gc_safe_point_passing_to_compaction() {
         &cluster,
         &node_ids,
         ks1_region,
-        10003,
+        10013,
         Duration::from_secs(5),
     );
     let ks2_region = pd_client
@@ -143,7 +279,7 @@ fn test_gc_safe_point_passing_to_compaction() {
         &cluster,
         &node_ids,
         ks2_region,
-        10005,
+        10015,
         Duration::from_secs(5),
     );
     let ks3_region = pd_client
@@ -154,7 +290,36 @@ fn test_gc_safe_point_passing_to_compaction() {
         &cluster,
         &node_ids,
         ks3_region,
-        10007,
+        10017,
+        Duration::from_secs(5),
+    );
+
+    // Advance after the first compaction completes, then compact the same region
+    // again to verify it uses the new boundary delivered by the background source.
+    let keyspace_id = keyspace_ids[0];
+    block_on(pd_client.advance_txn_safe_point(keyspace_id, 10024.into())).unwrap();
+    block_on(pd_client.advance_gc_safe_point(keyspace_id, 10023.into())).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for &node in &node_ids {
+        while cluster
+            .get_kvengine(node)
+            .get_gc_safe_point(keyspace_id)
+            .into_inner()
+            != 10023
+        {
+            assert!(
+                Instant::now() < deadline,
+                "GC update after the first compaction did not reach engine"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    request_major_compaction(&runtime, &pd_client, keyspace_id);
+    wait_max_used_gc_safe_point(
+        &cluster,
+        &node_ids,
+        ks1_region,
+        10023,
         Duration::from_secs(5),
     );
 
@@ -171,11 +336,15 @@ fn wait_max_used_gc_safe_point(
     let start = Instant::now();
     while start.elapsed() < timeout {
         let satisfied = node_ids.iter().any(|&node_id| {
-            let max_used_gc_safe_point = cluster
-                .get_kvengine(node_id)
-                .get_max_used_gc_safe_point(region_id);
+            let engine = cluster.get_kvengine(node_id);
+            let max_used_gc_safe_point = engine.get_max_used_gc_safe_point(region_id);
             assert_le!(max_used_gc_safe_point, expected_gc_safe_point.into());
+            // The boundary is recorded before compaction runs. Wait for its
+            // result to apply before allowing another manual compaction request.
             max_used_gc_safe_point == expected_gc_safe_point.into()
+                && engine.get_shard(region_id).is_some_and(|shard| {
+                    !shard.has_pending_manual_major_compaction() && !shard.is_compacting()
+                })
         });
         if satisfied {
             return;

@@ -31,10 +31,7 @@ type BeforePause = Arc<dyn Fn() + Send + Sync>;
 struct ThreadPauser(Arc<(Mutex<bool>, Condvar)>);
 
 impl ThreadPauser {
-    fn pause(
-        &self,
-        before_pause: Option<BeforePause>,
-    ) -> impl Future<Output = ()> + Send + Sync + 'static {
+    fn pause(&self, before_pause: BeforePause) -> impl Future<Output = ()> + Send + Sync + 'static {
         {
             let mut paused = self.0.0.lock().unwrap();
             assert_eq!(*paused, false);
@@ -43,9 +40,7 @@ impl ThreadPauser {
 
         let pair = self.0.clone();
         async move {
-            if let Some(before_pause) = before_pause {
-                before_pause();
-            }
+            before_pause();
             let (lock, cvar) = &*pair;
             let mut is_paused = lock.lock().unwrap();
             while *is_paused {
@@ -68,17 +63,13 @@ pub struct ScalableTokioRuntime {
     // we use Mutex to ensure the thread pool scaling is always running sequentially.
     active_thread_count: Arc<Mutex<usize>>,
     thread_pausers: Arc<[ThreadPauser]>,
-    before_pause: Option<BeforePause>,
+    before_pause: BeforePause,
 }
 
 impl ScalableTokioRuntime {
-    pub fn new(runtime: Runtime, max_thread_count: usize, active_thread_count: usize) -> Self {
-        Self::new_inner(runtime, max_thread_count, active_thread_count, None)
-    }
-
     /// Builds a scalable Tokio runtime with a hook invoked by a worker thread
     /// before a scale-down pauser blocks that worker.
-    pub fn new_with_before_pause<F>(
+    pub fn new<F>(
         runtime: Runtime,
         max_thread_count: usize,
         active_thread_count: usize,
@@ -87,20 +78,7 @@ impl ScalableTokioRuntime {
     where
         F: Fn() + Send + Sync + 'static,
     {
-        Self::new_inner(
-            runtime,
-            max_thread_count,
-            active_thread_count,
-            Some(Arc::new(before_pause)),
-        )
-    }
-
-    fn new_inner(
-        runtime: Runtime,
-        max_thread_count: usize,
-        active_thread_count: usize,
-        before_pause: Option<BeforePause>,
-    ) -> Self {
+        let before_pause: BeforePause = Arc::new(before_pause);
         assert!(active_thread_count > 0 && active_thread_count <= max_thread_count);
         let mut thread_pausers = Vec::with_capacity(max_thread_count);
         for _i in 0..max_thread_count {
@@ -152,7 +130,7 @@ pub struct ScalableTokioHandle {
     handle: Handle,
     active_thread_count: Arc<Mutex<usize>>,
     thread_pausers: Arc<[ThreadPauser]>,
-    before_pause: Option<BeforePause>,
+    before_pause: BeforePause,
 }
 
 impl ScalableTokioHandle {
@@ -215,12 +193,9 @@ mod tests {
             .build()
             .unwrap();
         let (paused_tx, paused_rx) = crate::mpsc::unbounded();
-        let runtime = ScalableTokioRuntime::new_with_before_pause(
-            raw_runtime,
-            TEST_THREAD_COUNT,
-            2,
-            move || paused_tx.send(()).unwrap(),
-        );
+        let runtime = ScalableTokioRuntime::new(raw_runtime, TEST_THREAD_COUNT, 2, move || {
+            paused_tx.send(()).unwrap()
+        });
         let handle = runtime.handle().unwrap();
         for _ in 2..TEST_THREAD_COUNT {
             paused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -291,17 +266,13 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let runtime = ScalableTokioRuntime::new_with_before_pause(
-            raw_runtime,
-            TEST_THREAD_COUNT,
-            TEST_THREAD_COUNT,
-            {
+        let runtime =
+            ScalableTokioRuntime::new(raw_runtime, TEST_THREAD_COUNT, TEST_THREAD_COUNT, {
                 let before_pause_count = before_pause_count.clone();
                 move || {
                     before_pause_count.fetch_add(1, Ordering::SeqCst);
                 }
-            },
-        );
+            });
         let handle = runtime.handle().unwrap();
 
         handle.scale_pool_size(1);

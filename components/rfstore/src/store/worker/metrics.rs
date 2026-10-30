@@ -16,6 +16,27 @@ use lazy_static::lazy_static;
 use prometheus::*;
 
 lazy_static! {
+    pub static ref GC_STATES_ACTIVE_WATCHES: IntGauge = register_int_gauge!(
+        "tikv_gc_states_active_watches",
+        "Number of accepted GC state subscriptions."
+    )
+    .unwrap();
+    pub static ref GC_STATES_RECONNECTS: IntCounterVec = register_int_counter_vec!(
+        "tikv_gc_states_reconnects_total",
+        "GC state subscription interruptions and failed attempts.",
+        &["reason"]
+    )
+    .unwrap();
+    pub static ref GC_STATES_CHANGES: IntCounter = register_int_counter!(
+        "tikv_gc_states_changes_total",
+        "Number of GC state changes received from Watch."
+    )
+    .unwrap();
+    pub static ref GC_STATES_CACHE_ENTRIES: IntGauge = register_int_gauge!(
+        "tikv_gc_states_cache_entries",
+        "Number of scopes in the GC state cache."
+    )
+    .unwrap();
     pub static ref LOCAL_FILES: IntGauge = register_int_gauge!(
         "rfstore_local_file_on_disk",
         "Number of rfstore local files on disk.",

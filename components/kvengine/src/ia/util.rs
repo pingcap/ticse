@@ -356,11 +356,11 @@ pub enum IaCapacity {
         main_queue: QueueOptions,
     },
     MemoryCap(AbsoluteOrPercentSize),
-    /// Small queue in memory & main queue in disk.
+    /// Small queue in memory and a configured main-queue target.
     MemoryAndDiskCap(
         AbsoluteOrPercentSize, // mem_cap
         Vec<PathBuf>,          // local_dirs
-        AbsoluteOrPercentSize, // disk_cap
+        AbsoluteOrPercentSize, // main_queue_cap
     ),
 }
 
@@ -579,6 +579,8 @@ impl IaManagerOptionsBuilder {
             }
         };
         let options = IaManagerOptions {
+            bounded_memory_store: false,
+            memory_limiter: None,
             mem_cap: mem_cap.into(),
             disk_cap: disk_cap.into(),
             main_store_paths,
@@ -613,8 +615,8 @@ impl IaManagerOptionsBuilder {
     }
 }
 
-/// The config of IA (Infrequent Access) which use memory for small queue and
-/// disk for main queue.
+/// The config of IA (Infrequent Access). The worker selects the disk or memory
+/// main-queue target according to its configured segment-store backend.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -623,10 +625,18 @@ pub struct IaConfig {
     /// reserve temporary memory before entering the main queue.
     /// Switching between zero and nonzero requires a restart.
     pub mem_cap: AbsoluteOrPercentSize,
-    /// Absolute values cap IA cache bytes. Percentages use the filesystem
+    /// Main-queue capacity for disk-backed IA. Percentages use the filesystem
     /// total; ready dynamic managers subtract estimated non-IA usage from
-    /// that budget.
+    /// that budget. Ignored by memory-backed IA.
     pub disk_cap: AbsoluteOrPercentSize,
+    /// Main-queue capacity target for memory-backed IA. Percentages use the
+    /// process/container memory limit, so the same setting follows worker
+    /// resizing. The effective capacity can be smaller because the shared
+    /// memory budget also covers the small queue, block and metadata caches,
+    /// in-flight reads, and retained backing; in particular, it is capped by
+    /// `retention_limit - mem-cap`. Ignored by disk-backed IA.
+    #[online_config(skip)]
+    pub memory_main_queue_cap: AbsoluteOrPercentSize,
     #[online_config(skip)]
     pub segment_size: i64,
     #[online_config(skip)]
@@ -640,8 +650,8 @@ pub struct IaConfig {
     #[online_config(skip)]
     pub table_meta_mtime_interval: ReadableDuration,
     /// Whether periodic IA data-size reports dynamically adjust queue
-    /// capacities. When disabled, the configured memory and disk capacities
-    /// are the queue-capacity targets.
+    /// capacities. When disabled, the configured small and main capacities are
+    /// the queue-capacity targets.
     #[online_config(skip)]
     pub dynamic_capacity: bool,
     pub cache_cap_to_total_data_size_ratio: f64,
@@ -671,6 +681,7 @@ impl Default for IaConfig {
         Self {
             mem_cap: AbsoluteOrPercentSize::Percent(15.0),
             disk_cap: AbsoluteOrPercentSize::Percent(90.0),
+            memory_main_queue_cap: AbsoluteOrPercentSize::Percent(100.0),
             segment_size: IA_SEGMENT_SIZE_DEF,
             freq_update_interval: ReadableDuration(IA_FREQ_UPDATE_INTERVAL_DEF),
             dfs_concurrency: IA_DFS_CONCURRENCY_DEF,
@@ -696,7 +707,15 @@ impl Default for IaConfig {
 
 impl IaConfig {
     pub fn to_manager_options(&self, data_paths: Vec<PathBuf>) -> Result<IaManagerOptions> {
-        let cap = IaCapacity::MemoryAndDiskCap(self.mem_cap, data_paths, self.disk_cap);
+        self.to_manager_options_with_main_queue_cap(data_paths, self.disk_cap)
+    }
+
+    pub fn to_manager_options_with_main_queue_cap(
+        &self,
+        data_paths: Vec<PathBuf>,
+        main_queue_cap: AbsoluteOrPercentSize,
+    ) -> Result<IaManagerOptions> {
+        let cap = IaCapacity::MemoryAndDiskCap(self.mem_cap, data_paths, main_queue_cap);
         let sync_read_concurrency = if self.disable_sync_read {
             0
         } else {
@@ -732,6 +751,7 @@ impl IaConfig {
         Self {
             mem_cap: 0.into(),
             disk_cap: 0.into(),
+            memory_main_queue_cap: 0.into(),
             ..Default::default()
         }
     }

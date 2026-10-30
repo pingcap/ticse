@@ -10,6 +10,7 @@ pub mod local_gc;
 mod metrics;
 pub mod native_br; // pub for tests.
 mod remote_cop;
+mod remote_cop_batch;
 mod schema_manager;
 mod server;
 mod txn_chunk;
@@ -39,6 +40,7 @@ use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use cloud_server::fatal;
 use dashmap::DashMap;
 use kvengine::{
+    compaction::prefetch::SegmentFetcher,
     context::{IaCtx, new_meta_file_cache},
     dfs::{DFSConfig, Dfs},
     ia::{manager::IaManager, util::IaConfig},
@@ -71,7 +73,7 @@ use tikv_util::{
     memory::MemoryLimiter,
     shutdown_runtimes,
     sys::{
-        SysQuota,
+        SysQuota, get_global_memory_usage, record_global_memory_usage,
         thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
     },
     time::Instant,
@@ -365,11 +367,11 @@ fn start_server_impl(
     );
 
     // `memory_upper_threshold` represents the total cop-worker memory budget;
-    // subtract `cop_block_cache_size` so the residual MemoryLimiter cap covers
-    // only dynamic in-flight bytes. Without this, block cache + MemoryLimiter
-    // could sum past pod RSS limit and OOM under cop full-scan / checksum.
+    // subtract block and metadata caches so the residual MemoryLimiter cap
+    // covers admitted request and memory-store bytes.
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
     let cop_block_cache_size = config.cop_block_cache_size.0;
+    let meta_file_cache_size = config.meta_file_cache_size();
     let ia_enabled = config.is_ia_enabled();
     // Subtract the cop block cache only when IA is enabled: the coprocessor-
     // worker's remote DAG reads actually fill it, so the limiter must leave
@@ -377,7 +379,9 @@ fn start_server_impl(
     // worker analyze/checksum/compaction read fill_cache=false) it stays empty;
     // subtracting its 20% would just waste budget and cut memory utilization.
     let memory_limiter_cap = if ia_enabled {
-        memory_upper_threshold.saturating_sub(cop_block_cache_size)
+        memory_upper_threshold
+            .saturating_sub(cop_block_cache_size)
+            .saturating_sub(meta_file_cache_size)
     } else {
         memory_upper_threshold
     };
@@ -404,8 +408,9 @@ fn start_server_impl(
         "wait_timeout" => ?strict_file_memory_quota_wait_timeout,
     );
 
-    let ia_ctx = create_ia_ctx(&config, dfs.clone(), thread_pool.handle())
+    let ia_ctx = create_ia_ctx(&config, dfs.clone(), thread_pool.handle(), &memory_limiter)
         .expect("create IA context failed");
+    let segment_fetcher = SegmentFetcher::new(dfs.clone(), config.ia.dfs_concurrency);
 
     run_local_gc(&config, &ia_ctx, running_ctl.handle());
 
@@ -457,7 +462,6 @@ fn start_server_impl(
         None
     }
     .unzip();
-    let meta_file_cache_size = config.cop_block_cache_size.0 / 4;
     let meta_file_cache = new_meta_file_cache(meta_file_cache_size);
     let http_client = Arc::new(
         security_mgr
@@ -489,6 +493,7 @@ fn start_server_impl(
         compaction_limiter,
         txn_chunk_manager,
         ia_ctx,
+        segment_fetcher,
         read_columnar: config.read_columnar,
         meta_file_cache,
         http_client,
@@ -499,7 +504,8 @@ fn start_server_impl(
         strict_file_memory_quota,
         strict_file_memory_quota_wait_timeout,
     });
-    let acceptor = security_mgr.acceptor(incoming).unwrap();
+    let memory_pressure_observer = spawn_memory_pressure_observer(&ctx);
+    let acceptor = security_mgr.acceptor_with_cn_check(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
 
     if config.schema_manager.enabled {
@@ -567,6 +573,7 @@ fn start_server_impl(
     }
 
     let svc_handles = ServiceHandles {
+        memory_pressure_observer,
         io_capacity_observer: cloud_server::spawn_io_capacity_observer(
             ctx.dfs.get_runtime(),
             ctx.config.io_capacity.enabled,
@@ -585,6 +592,9 @@ fn start_server_impl(
 }
 
 fn stop_services(ctx: Arc<server::Context>, svc_handles: ServiceHandles, force: bool) {
+    if let Some(observer) = svc_handles.memory_pressure_observer {
+        observer.abort();
+    }
     if let Some(observer) = svc_handles.io_capacity_observer {
         observer.abort();
     }
@@ -651,18 +661,13 @@ fn create_ia_ctx(
     config: &Config,
     dfs: Arc<dyn Dfs>,
     runtime: &tokio::runtime::Handle,
+    memory_limiter: &MemoryLimiter,
 ) -> Result<IaCtx, String> {
     if config.is_ia_enabled() {
         let ia_path = PathBuf::from(&config.data_dir).join("ia");
 
-        let segment_path = ia_path.join("segment");
-        fs::create_dir_all(&segment_path)
-            .map_err(|err| format!("create segment path failed: {err:?}"))?;
-        let mut opts = config
-            .ia
-            .to_manager_options(vec![segment_path])
-            .map_err(|err| format!("build IA options failed: {err:?}"))?;
-        opts.dynamic_capacity = false; // Always disable dynamic capacity.
+        let mut opts = config.ia_manager_options()?;
+        opts.memory_limiter = Some(memory_limiter.clone());
 
         let ia_mgr = IaManager::new(opts, dfs, None, runtime.clone().into())
             .map_err(|err| format!("create IA manager failed: {err:?}"))?;
@@ -674,6 +679,41 @@ fn create_ia_ctx(
     } else {
         Ok(IaCtx::disabled(&config.ia))
     }
+}
+
+// Keep RSS sampling independent of heap dump/upload latency. One task owns
+// pressure reclamation, so rejected requests never enqueue FIFO scans.
+fn spawn_memory_pressure_observer(ctx: &server::Context) -> Option<tokio::task::JoinHandle<()>> {
+    if ctx.config.ia_segment_store != IaSegmentStore::Memory {
+        return None;
+    }
+    let IaCtx::Enabled(manager, _) = &ctx.ia_ctx else {
+        return None;
+    };
+    let manager = manager.clone();
+    let high_water = ctx.config.memory_upper_threshold.as_memory_size();
+    let segment_size = ctx.config.ia.segment_size as u64;
+    // Do not register a process-global threshold: embedded workers can share a
+    // process with TiKV instances whose high-water configuration differs.
+    record_global_memory_usage();
+    manager.set_memory_pressure(get_global_memory_usage() >= high_water);
+    Some(ctx.thread_pool.spawn(async move {
+        loop {
+            record_global_memory_usage();
+            let usage = get_global_memory_usage();
+            manager.set_memory_pressure(usage >= high_water);
+            if usage >= high_water {
+                // Leave room for one segment when exactly at the threshold.
+                // FIFO work is bounded and reader-held bytes remain charged.
+                let bytes = usage.saturating_sub(high_water).max(segment_size);
+                let _ = tokio::time::timeout(Duration::from_secs(1), manager.reclaim_memory(bytes))
+                    .await;
+            }
+            // Always wait after reclaiming before sampling again, even if the
+            // runtime was busy. Never catch up with a burst of stale RSS scans.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }))
 }
 
 fn run_local_gc(config: &Config, ia_ctx: &IaCtx, running: Running) {
@@ -1007,6 +1047,41 @@ async fn register_compactor_to_store(
 #[macro_use]
 extern crate serde_derive;
 
+/// `[compaction-streaming]`: remote compactions read their inputs by segment
+/// instead of downloading them whole.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+#[serde(deny_unknown_fields)]
+pub struct CompactionStreamingConfig {
+    /// Default true. `false` downloads every input whole. How far each read
+    /// stream reads ahead is set per stream in `kvengine::open_inputs`.
+    pub enabled: bool,
+    /// Requests whose streamable inputs total less than this download every
+    /// input whole. Default 128 MiB: below it, the extra GETs and read-ahead
+    /// waits slow the compaction more than streaming saves, since a streaming
+    /// request also reserves ~96 MiB of fixed output terms.
+    pub min_streamed_input_size: ReadableSize,
+}
+
+impl Default for CompactionStreamingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_streamed_input_size: ReadableSize::mb(128),
+        }
+    }
+}
+
+/// Restart-only storage backend for the IA main segment queue.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum IaSegmentStore {
+    #[default]
+    Disk,
+    Memory,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -1019,6 +1094,8 @@ pub struct Config {
     pub register: bool,
     pub cop_addr: String,
     pub cop_block_cache_size: ReadableSize,
+    /// Selects the main segment backend at startup. Metadata remains on disk.
+    pub ia_segment_store: IaSegmentStore,
     // Used to calculate block cache capacity of items. Should be the same as tikv-server.
     pub cop_block_size: ReadableSize,
     // Used to determine if the file is expired on the remote dfs cache.
@@ -1050,6 +1127,11 @@ pub struct Config {
     /// Enable columnar reader. Default is false.
     pub read_columnar: bool,
 
+    /// Worker process/container memory budget. In memory IA mode, block-cache
+    /// and metadata-cache reservations are deducted before the remaining
+    /// shared budget is used by requests, downloads, backing, and both IA
+    /// queues; the configured main-queue target is clamped again by that
+    /// remaining budget.
     pub memory_upper_threshold: AbsoluteOrPercentSize,
 
     /// Hard upper bound on heap-resident SST `Bytes` flowing through the
@@ -1101,13 +1183,16 @@ pub struct Config {
     pub coprocessor_fairness: tikv::config::FairnessConfig,
     pub coprocessor_limiter: CoprocessorLimiterConfig,
     pub compaction_limiter: CompactionLimiterConfig,
+    pub compaction_streaming: CompactionStreamingConfig,
     pub write_sst_limiter: WriteSstLimiterConfig,
     pub load_data: LoadDataWorkerConfig,
     pub schema_manager: SchemaManagerConfig,
     pub txn_chunk_manager: TxnChunkManagerConfig,
 
-    /// Enable IA for remote cop with a nonempty `data_dir` and `ia.disk_cap >
-    /// 0`. Set `ia.mem_cap` to 0 to disable only the small queue.
+    /// Enable IA for remote cop with a nonempty `data_dir` and a non-zero
+    /// main-queue cap. Disk mode uses `ia.disk-cap`; memory mode uses
+    /// `ia.memory-main-queue-cap`. Set `ia.mem-cap` to 0 to disable only the
+    /// small queue in disk mode.
     pub ia: IaConfig,
 
     pub local_gc: LocalGcConfig,
@@ -1141,6 +1226,7 @@ impl Default for Config {
             native_br: NativeBrConfig::default(),
             cop_addr: String::from("0.0.0.0:9500"),
             cop_block_cache_size: ReadableSize(block_cache_size),
+            ia_segment_store: IaSegmentStore::Disk,
             cop_block_size: ReadableSize::kb(32),
             cop_remote_dfs_cache_ttl: ReadableDuration::minutes(10),
             cop_max_resp_size: ReadableSize::mb(32),
@@ -1153,6 +1239,7 @@ impl Default for Config {
             coprocessor_keyspace_metrics: false,
             coprocessor_limiter: CoprocessorLimiterConfig::default(),
             compaction_limiter: CompactionLimiterConfig::default(),
+            compaction_streaming: CompactionStreamingConfig::default(),
             write_sst_limiter: WriteSstLimiterConfig::default(),
             load_data: LoadDataWorkerConfig::default(),
             schema_manager: SchemaManagerConfig::default(),
@@ -1243,7 +1330,65 @@ impl Config {
         self.write_sst_limiter.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.resource_metering.validate()?;
+        // Zero permits means `acquire().await` never returns, so every streaming
+        // compaction would hang on its first segment.
+        if self.compaction_streaming.enabled && self.ia.dfs_concurrency == 0 {
+            return Err(
+                "ia.dfs-concurrency must be positive when compaction-streaming is enabled".into(),
+            );
+        }
+        // A non-positive size cuts zero-length segments, which only a
+        // `debug_assert` would catch.
+        if self.compaction_streaming.enabled && self.ia.segment_size <= 0 {
+            return Err(
+                "ia.segment-size must be positive when compaction-streaming is enabled".into(),
+            );
+        }
+        if self.ia_segment_store == IaSegmentStore::Memory {
+            if !self.is_ia_enabled() || self.ia.dynamic_capacity {
+                return Err(
+                    "memory segment store requires enabled IA and static capacities".into(),
+                );
+            }
+            self.ia_manager_options()?
+                .validate_memory_store()
+                .map_err(|err| err.to_string())?;
+            let reservation = self.meta_file_cache_size();
+            let budget = self.memory_upper_threshold.as_memory_size();
+            if budget > SysQuota::memory_limit_in_bytes() {
+                return Err("memory-upper-threshold exceeds the process memory limit".into());
+            }
+            if reservation
+                .checked_add(self.cop_block_cache_size.0)
+                .is_none_or(|used| {
+                    budget.saturating_sub(used) / 2 < self.ia.mem_cap.as_memory_size()
+                })
+            {
+                return Err(
+                    "IA shared memory budget after cache reservations must be at least twice ia.mem-cap".into(),
+                );
+            }
+        }
         Ok(())
+    }
+
+    fn ia_manager_options(&self) -> Result<kvengine::ia::manager::IaManagerOptions, String> {
+        let paths = match self.ia_segment_store {
+            IaSegmentStore::Disk => vec![PathBuf::from(&self.data_dir).join("ia/segment")],
+            IaSegmentStore::Memory => vec![],
+        };
+        let mut opts = self
+            .ia
+            .to_manager_options_with_main_queue_cap(paths, self.active_main_queue_cap())
+            .map_err(|err| err.to_string())?;
+        opts.dynamic_capacity = false;
+        opts.bounded_memory_store = self.ia_segment_store == IaSegmentStore::Memory;
+        Ok(opts)
+    }
+
+    // Metadata stays in memory for both disk and memory segment stores.
+    fn meta_file_cache_size(&self) -> u64 {
+        self.cop_block_cache_size.0 / 4
     }
 
     pub fn is_remote_cop_enabled(&self) -> bool {
@@ -1251,11 +1396,21 @@ impl Config {
     }
 
     pub fn is_ia_enabled(&self) -> bool {
-        self.is_remote_cop_enabled() && !self.data_dir.is_empty() && !self.ia.disk_cap.is_zero()
+        self.is_remote_cop_enabled()
+            && !self.data_dir.is_empty()
+            && !self.active_main_queue_cap().is_zero()
+    }
+
+    fn active_main_queue_cap(&self) -> AbsoluteOrPercentSize {
+        match self.ia_segment_store {
+            IaSegmentStore::Disk => self.ia.disk_cap,
+            IaSegmentStore::Memory => self.ia.memory_main_queue_cap,
+        }
     }
 }
 
 struct ServiceHandles {
+    memory_pressure_observer: Option<tokio::task::JoinHandle<()>>,
     io_capacity_observer: Option<tokio::task::JoinHandle<()>>,
     coprocessor_pool: Option<coprocessor_pool::CoprocessorPool>,
     rep_handle: Option<thread::JoinHandle<()>>,
@@ -1279,10 +1434,109 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_memory_segment_store_config_and_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            addr: "127.0.0.1:19000".into(),
+            data_dir: dir.path().to_str().unwrap().into(),
+            ia_segment_store: IaSegmentStore::Memory,
+            cop_block_cache_size: ReadableSize::mb(4),
+            memory_upper_threshold: ReadableSize::mb(128).into(),
+            ia: IaConfig {
+                mem_cap: ReadableSize::mb(8).into(),
+                disk_cap: ReadableSize::mb(32).into(),
+                memory_main_queue_cap: ReadableSize::mb(32).into(),
+                dfs_concurrency: 2,
+                dfs_keyspace_concurrency: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.validate().unwrap();
+        assert_eq!(config.meta_file_cache_size(), ReadableSize::mb(1).0);
+        let serialized = toml::to_string(&config).unwrap();
+        let decoded: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(decoded.ia_segment_store, IaSegmentStore::Memory);
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fs = Arc::new(kvengine::dfs::InMemFs::new());
+        let memory_limiter = MemoryLimiter::new(ReadableSize::mb(123).0, None);
+        let ctx = create_ia_ctx(&config, fs.clone(), runtime.handle(), &memory_limiter).unwrap();
+        let IaCtx::Enabled(manager, meta_paths) = ctx else {
+            panic!("IA must be enabled")
+        };
+        assert!(manager.main_store_paths().is_empty());
+        assert!(!dir.path().join("ia/segment").exists());
+        assert_eq!(meta_paths.as_ref(), &vec![dir.path().join("ia/meta")]);
+        drop(manager);
+
+        config.ia_segment_store = IaSegmentStore::Disk;
+        assert_eq!(config.meta_file_cache_size(), ReadableSize::mb(1).0);
+        let ctx = create_ia_ctx(&config, fs, runtime.handle(), &memory_limiter).unwrap();
+        let IaCtx::Enabled(manager, _) = ctx else {
+            panic!("IA must be enabled")
+        };
+        assert_eq!(manager.main_store_paths(), &[dir.path().join("ia/segment")]);
+        assert!(dir.path().join("ia/segment").is_dir());
+        drop(manager);
+
+        config.ia_segment_store = IaSegmentStore::Memory;
+        config.ia.disk_cap = AbsoluteOrPercentSize::Percent(90.0);
+        config.ia.memory_main_queue_cap = AbsoluteOrPercentSize::Percent(50.0);
+        // Percentages follow the process/container memory limit. The shared
+        // budget clamps the effective queue capacity during manager startup.
+        config.validate().unwrap();
+        config.ia.memory_main_queue_cap = ReadableSize::gb(4).into();
+        // The main queue target may exceed the actual shared budget.
+        config.validate().unwrap();
+        let ctx = create_ia_ctx(
+            &config,
+            Arc::new(kvengine::dfs::InMemFs::new()),
+            runtime.handle(),
+            &memory_limiter,
+        )
+        .unwrap();
+        drop(ctx);
+        // Reserve 4 MiB for blocks and 1 MiB for metadata. The remaining
+        // budget must hold two reads as large as the 8 MiB small queue.
+        config.memory_upper_threshold = ReadableSize(ReadableSize::mb(21).0 - 1).into();
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("twice ia.mem-cap")
+        );
+        config.memory_upper_threshold = ReadableSize::mb(21).into();
+        config.validate().unwrap();
+        config.memory_upper_threshold = ReadableSize::mb(128).into();
+        config.ia.dynamic_capacity = true;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("static")
+        );
+        config.ia.dynamic_capacity = false;
+        config.ia.memory_main_queue_cap = 0.into();
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("enabled IA")
+        );
+    }
+
+    #[test]
     fn test_ia_enabled_with_zero_mem_capacity() {
         let mut cfg = Config::default();
         cfg.addr = "127.0.0.1:1234".to_string();
         cfg.data_dir = "/tmp/worker-ia-test".to_string();
+        cfg.ia_segment_store = IaSegmentStore::Memory;
+        assert!(!cfg.is_ia_enabled());
+        cfg.ia_segment_store = IaSegmentStore::Disk;
         cfg.ia.mem_cap = 0_u64.into();
         cfg.ia.disk_cap = (1_u64 << 20).into();
         assert!(cfg.is_ia_enabled());
@@ -1379,5 +1633,29 @@ report-wru = false
         let dumped = toml::to_string_pretty(&cfg).unwrap();
         assert!(!dumped.contains("\nreport-wru = true"));
         assert!(dumped.contains("[load-data]\nreport-wru = false"));
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_dfs_concurrency_with_streaming_on() {
+        // Streaming is on by default.
+        let mut cfg = Config::default();
+        cfg.validate().unwrap();
+        cfg.ia.dfs_concurrency = 0;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("dfs-concurrency"), "unexpected error: {}", err);
+
+        // Streaming off: nothing acquires a permit, so zero is harmless.
+        let mut cfg: Config = toml::from_str("[compaction-streaming]\nenabled = false\n").unwrap();
+        cfg.ia.dfs_concurrency = 0;
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn test_validate_rejects_non_positive_segment_size_with_streaming_on() {
+        let mut cfg = Config::default();
+        cfg.validate().unwrap();
+        cfg.ia.segment_size = 0;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("segment-size"), "unexpected error: {}", err);
     }
 }

@@ -402,7 +402,13 @@ mod tests {
             .runtime_handle()
             .block_on(async move {
                 ia_mgr_for_read
-                    .get_segment_handle(FileSegmentIdent::new(1, 0, 65), FileType::Sst, None, true)
+                    .get_segment_handle(
+                        FileSegmentIdent::new(1, 0, 65),
+                        FileType::Sst,
+                        None,
+                        true,
+                        true,
+                    )
                     .await
             })
             .unwrap_err();

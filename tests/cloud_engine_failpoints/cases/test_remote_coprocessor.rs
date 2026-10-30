@@ -465,11 +465,15 @@ enum WorkerSnapshot {
     Ia,
     IaBlob,
     IaEncrypted,
+    IaMemory,
 }
 
 impl WorkerSnapshot {
     fn uses_ia(self) -> bool {
-        matches!(self, Self::Ia | Self::IaBlob | Self::IaEncrypted)
+        matches!(
+            self,
+            Self::Ia | Self::IaBlob | Self::IaEncrypted | Self::IaMemory
+        )
     }
 }
 
@@ -534,6 +538,9 @@ impl WorkerHttpFixture {
             ia_segment_size: 4096,
             ..Default::default()
         };
+        if storage == WorkerSnapshot::IaMemory {
+            options.ia_segment_store = cloud_worker::IaSegmentStore::Memory;
+        }
         options.coprocessor_fairness.enabled = fairness;
         options.coprocessor_fairness.max_tasks_per_keyspace = 2;
         if !storage.uses_ia() {
@@ -1443,32 +1450,91 @@ fn check_http_worker_cold_io(fairness: bool) {
 
 #[test]
 fn test_http_worker_cancel_during_ia_read_releases_loading_state() {
-    check_http_worker_cancel_during_ia_read(false, tikv::coprocessor::REQ_TYPE_ANALYZE);
+    check_http_worker_cancel_during_ia_read(false, tikv::coprocessor::REQ_TYPE_ANALYZE, true);
 }
 
 #[test]
-fn test_http_worker_deadline_during_ia_read_releases_loading_state() {
-    check_http_worker_cancel_during_ia_read(true, tikv::coprocessor::REQ_TYPE_ANALYZE);
+fn test_http_worker_memory_exhaustion_releases_loading_state() {
+    for fairness in [false, true] {
+        let mut fixture = WorkerHttpFixture::with_execution(
+            fairness,
+            WorkerSnapshot::IaMemory,
+            2,
+            1,
+            tikv::coprocessor::REQ_TYPE_ANALYZE,
+        );
+        fixture.requests[0]
+            .0
+            .mut_context()
+            .set_max_execution_duration_ms(30_000);
+        // Fill the real shared quota only after snapshot preparation. Analyze
+        // reads cold SST blocks during execution, without DAG prefetch.
+        let guard = FailpointGuard::new()
+            .cfg("ia_memory_reserve_full", "off")
+            .cfg_callback("worker_cop_before_execute", || {
+                fail::cfg("ia_memory_reserve_full", "return").unwrap();
+            });
+        let sync_reads = kvengine::metrics::ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER.get();
+        let failures = remote_cop_failures("memory_limiter");
+        let request = fixture.send(1);
+        let (status, body) = fixture.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), request)
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(String::from_utf8_lossy(&body).contains("exceeding memory quota"));
+        assert_eq!(remote_cop_failures("memory_limiter"), failures + 1.0);
+        must_wait(
+            || worker_gauge("tikv_worker_memory_limiter_current_used") == 0.0,
+            5,
+            || "failed request retained quota".to_owned(),
+        );
+        drop(guard);
+        fixture.requests[0]
+            .0
+            .mut_context()
+            .set_max_execution_duration_ms(30_000);
+        let response = fixture.finish(fixture.send(1));
+        assert!(
+            response
+                .get_exec_details_v2()
+                .get_scan_detail_v2()
+                .get_ia_remote_read_segment_count()
+                > 0
+        );
+        assert_eq!(
+            kvengine::metrics::ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER.get(),
+            sync_reads
+        );
+    }
 }
 
 #[test]
 fn test_http_worker_cancel_during_prefetch_releases_resources_before_io_finishes() {
-    check_http_worker_cancel_during_ia_read(false, REQ_TYPE_DAG);
+    check_http_worker_cancel_during_ia_read(false, REQ_TYPE_DAG, true);
 }
 
 #[test]
 fn test_http_worker_deadline_during_prefetch_releases_resources_before_io_finishes() {
-    check_http_worker_cancel_during_ia_read(true, REQ_TYPE_DAG);
+    for fairness in [false, true] {
+        check_http_worker_cancel_during_ia_read(true, REQ_TYPE_DAG, fairness);
+    }
 }
 
-fn check_http_worker_cancel_during_ia_read(deadline: bool, request_type: i64) {
+fn check_http_worker_cancel_during_ia_read(deadline: bool, request_type: i64, fairness: bool) {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     };
-    let mut fixture =
-        WorkerHttpFixture::with_execution(true, WorkerSnapshot::Ia, 2, 1, request_type);
+    let storage = if fairness {
+        WorkerSnapshot::Ia
+    } else {
+        WorkerSnapshot::IaMemory
+    };
+    let mut fixture = WorkerHttpFixture::with_execution(fairness, storage, 2, 1, request_type);
     if deadline {
         fixture.requests[0]
             .0
@@ -1501,12 +1567,23 @@ fn check_http_worker_cancel_during_ia_read(deadline: bool, request_type: i64) {
         });
     let cancelled = remote_cop_failures("cancelled");
     let process_errors = remote_cop_failures("process_error");
-    let timeouts = remote_cop_failures("process_timeout");
+    let timeout_reason = if fairness {
+        "process_timeout"
+    } else {
+        "prefetch_timeout"
+    };
+    let timeouts = remote_cop_failures(timeout_reason);
     let request = (!deadline).then(|| fixture.connect(1));
     let response = deadline.then(|| fixture.send(1));
     reading_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    assert_eq!(worker_gauge("tikv_unified_read_pool_running_tasks"), 1.0);
+    assert_eq!(
+        worker_gauge("tikv_unified_read_pool_running_tasks"),
+        if fairness { 1.0 } else { 0.0 }
+    );
     assert!(worker_gauge("tikv_worker_memory_limiter_current_used") > 0.0);
+    if storage == WorkerSnapshot::IaMemory {
+        assert!(kvengine::metrics::ENGINE_IA_MEMORY_STORE_READ_RESERVED_BYTES.get() > 0);
+    }
     if let Some(response) = response {
         let (status, body) = fixture.runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(10), response)
@@ -1516,7 +1593,7 @@ fn check_http_worker_cancel_during_ia_read(deadline: bool, request_type: i64) {
         });
         assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
         assert!(String::from_utf8_lossy(&body).contains("DeadlineExceeded"));
-        assert_eq!(remote_cop_failures("process_timeout"), timeouts + 1.0);
+        assert_eq!(remote_cop_failures(timeout_reason), timeouts + 1.0);
     } else {
         drop(request);
         disconnected_rx
@@ -1533,9 +1610,17 @@ fn check_http_worker_cancel_during_ia_read(deadline: bool, request_type: i64) {
         5,
         || "cancelled IA execution did not drain".to_owned(),
     );
-    // This gauge tracks worker snapshot accounting. It does not establish
-    // whether the outstanding IA download retains its own admission.
-    assert_eq!(worker_gauge("tikv_worker_memory_limiter_current_used"), 0.0);
+    if storage == WorkerSnapshot::IaMemory {
+        // Cached backing can remain, but cancelled prefetch must return all
+        // download reservations while the mock response is still blocked.
+        must_wait(
+            || kvengine::metrics::ENGINE_IA_MEMORY_STORE_READ_RESERVED_BYTES.get() == 0,
+            5,
+            || "cancelled prefetch retained download reservations".to_owned(),
+        );
+    } else {
+        assert_eq!(worker_gauge("tikv_worker_memory_limiter_current_used"), 0.0);
+    }
     assert_eq!(remote_cop_failures("process_error"), process_errors);
     gate.release();
     fixture.requests[0]

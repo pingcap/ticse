@@ -247,6 +247,12 @@ impl SkipListExt {
         self.skl.clone()
     }
 
+    /// Checks only the skiplist for a physical key in `[start, end)`, including
+    /// tombstones. Transaction files are excluded.
+    pub fn has_skl_key_in_range(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
+        self.skl.has_key_in_range(start, end)
+    }
+
     pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
         self.skl.has_over_bound_data(start, end)
             || self

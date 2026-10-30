@@ -400,7 +400,7 @@ impl ColumnarTableBuilder {
             new_version_column_info(),
             pack_max_row_count,
             pack_max_size,
-            false,
+            need_min_max,
         );
         Self {
             schema,
@@ -427,13 +427,18 @@ impl ColumnarTableBuilder {
         if finish_pack {
             self.pack_mvcc_stats_builder.finish_pack();
         }
-        self.version_builder
-            .append(&block.versions, None, finish_pack, start_offset, end_offset);
         if self.need_min_max {
             block
                 .versions
                 .append_nulls_to(&mut self.del_marks, start_offset, end_offset);
         }
+        self.version_builder.append(
+            &block.versions,
+            Some(&self.del_marks),
+            finish_pack,
+            start_offset,
+            end_offset,
+        );
         for (i, col_buf) in block.columns.iter().enumerate() {
             let col_builder = &mut self.column_builders[i];
             col_builder.append(
@@ -453,7 +458,7 @@ impl ColumnarTableBuilder {
     fn finish_pack(&mut self) {
         self.handle_builder.finish_pack(None);
         self.pack_mvcc_stats_builder.finish_pack();
-        self.version_builder.finish_pack(None);
+        self.version_builder.finish_pack(Some(&self.del_marks));
         for col_builder in &mut self.column_builders {
             col_builder.finish_pack(Some(&self.del_marks));
         }
@@ -478,7 +483,8 @@ impl ColumnarTableBuilder {
             self.handle_builder.handle_index.push(next_handle);
         };
         self.compressed_handle_index = self.handle_builder.build_handle_index();
-        self.version_builder.finish_pack(None);
+        self.version_builder.finish_pack(Some(&self.del_marks));
+        self.version_builder.finish_min_max_pack();
         for col_builder in &mut self.column_builders {
             col_builder.finish_pack(Some(&self.del_marks));
         }

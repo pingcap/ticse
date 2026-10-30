@@ -172,8 +172,8 @@ pub fn new_test_engine_opt(
     )
 }
 
-#[cfg(test)]
-pub(crate) fn new_test_engine_opt_with_custom_options(
+/// Builds a test engine with options fixed before construction.
+pub fn new_test_engine_opt_with_custom_options(
     enable_inner_key_off: bool,
     block_size: usize,
     key_prefix: &str,

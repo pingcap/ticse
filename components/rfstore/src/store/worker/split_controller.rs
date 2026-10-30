@@ -518,11 +518,11 @@ impl AutoSplitController {
             cpu_stats
                 .records
                 .iter()
-                .filter(|(tag, _)| !tag.raw_key_ranges.is_empty())
+                .filter(|(tag, _)| !tag.raw_key_ranges().is_empty())
                 .for_each(|(tag, record)| {
                     // Calculate the Region ID -> CPU Time.
                     region_cpu_map
-                        .entry(RegionId(tag.region_id))
+                        .entry(RegionId(tag.region_id()))
                         .and_modify(|(cpu_time, ..)| {
                             cpu_time.0 += record.unified_read_cpu_time as f64
                         })
@@ -535,9 +535,9 @@ impl AutoSplitController {
                         });
                     // CPU is measured for the whole request, not for each range. Represent
                     // a multi-range request once by the span covering all of its ranges.
-                    let raw_key_span = request_key_span(&tag.raw_key_ranges).unwrap();
+                    let raw_key_span = request_key_span(tag.raw_key_ranges()).unwrap();
                     region_key_range_cpu_time_map
-                        .entry((RegionId(tag.region_id), raw_key_span))
+                        .entry((RegionId(tag.region_id()), raw_key_span))
                         .and_modify(|cpu_time: &mut CpuTime| {
                             cpu_time.0 += record.unified_read_cpu_time
                         })
@@ -1158,13 +1158,13 @@ mod tests {
         let mut raw_records = RawRecords::default();
         raw_records.duration = Duration::from_millis(100);
         for (idx, key_range) in key_ranges.iter().enumerate() {
-            let key_range_tag = Arc::new(TagInfos {
-                store_id: 0,
+            let key_range_tag = Arc::new(TagInfos::new(
+                0,
                 region_id,
-                peer_id: 0,
-                raw_key_ranges: vec![(key_range.start_key.clone(), key_range.end_key.clone())],
-                extra_attachment: Arc::new(vec![]),
-            });
+                0,
+                vec![(key_range.start_key.clone(), key_range.end_key.clone())],
+                Arc::new(vec![]),
+            ));
             raw_records.records.insert(
                 key_range_tag,
                 RawRecord {
@@ -1967,37 +1967,31 @@ mod tests {
         let region_cpu_map = auto_split_controller.collect_cpu_stats(&mut ctx, &cpu_stats_receiver);
         assert!(region_cpu_map.is_empty());
 
-        let ab_key_range_tag = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 1,
-            peer_id: 0,
-            raw_key_ranges: vec![(b"a".to_vec(), b"b".to_vec())],
-            extra_attachment: Arc::new(vec![]),
-        });
-        let cd_key_range_tag = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 1,
-            peer_id: 0,
-            raw_key_ranges: vec![(b"c".to_vec(), b"d".to_vec())],
-            extra_attachment: Arc::new(vec![]),
-        });
-        let multiple_key_ranges_tag = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 1,
-            peer_id: 0,
-            raw_key_ranges: vec![
+        let ab_key_range_tag = Arc::new(TagInfos::new(
+            0,
+            1,
+            0,
+            vec![(b"a".to_vec(), b"b".to_vec())],
+            Arc::new(vec![]),
+        ));
+        let cd_key_range_tag = Arc::new(TagInfos::new(
+            0,
+            1,
+            0,
+            vec![(b"c".to_vec(), b"d".to_vec())],
+            Arc::new(vec![]),
+        ));
+        let multiple_key_ranges_tag = Arc::new(TagInfos::new(
+            0,
+            1,
+            0,
+            vec![
                 (b"a".to_vec(), b"b".to_vec()),
                 (b"c".to_vec(), b"d".to_vec()),
             ],
-            extra_attachment: Arc::new(vec![]),
-        });
-        let empty_key_range_tag = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 1,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(vec![]),
-        });
+            Arc::new(vec![]),
+        ));
+        let empty_key_range_tag = Arc::new(TagInfos::new(0, 1, 0, vec![], Arc::new(vec![])));
 
         // The multi-range request is represented once by its [a, d) span.
         // (ab_cpu, cd_cpu, multi_cpu, empty_cpu, expected_hottest_key_range)

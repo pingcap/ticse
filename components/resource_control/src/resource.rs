@@ -234,7 +234,6 @@ pub enum ResourceType {
     Memory,
     Disk,
     Network,
-    Read,
     Write,
     PendingCompactionWal,
     MemTable,
@@ -259,7 +258,6 @@ pub enum Resource {
     Disk { used_bytes: u64 },
     Network { used_bytes: u64 },
     // Logical
-    Read { bytes: u64 },
     Write { bytes: u64 },
     PendingCompactionWal { count: u64 },
     MemTable { bytes: u64 },
@@ -306,10 +304,6 @@ impl Resource {
             Resource::Network { used_bytes } => Usage {
                 resource_type: ResourceType::Network,
                 resource_value: ResourceValue::Bytes { value: *used_bytes },
-            },
-            Resource::Read { bytes } => Usage {
-                resource_type: ResourceType::Read,
-                resource_value: ResourceValue::Bytes { value: *bytes },
             },
             Resource::Write { bytes } => Usage {
                 resource_type: ResourceType::Write,

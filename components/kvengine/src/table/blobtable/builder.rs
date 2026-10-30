@@ -410,7 +410,11 @@ impl BlobTableBuilder {
         footer.min_blob_size = self.min_blob_size;
         footer.magic = BLOB_MAGIC_NUMBER;
         footer.marshal(&mut self.buf);
-        mem::take(&mut self.buf).into()
+        // `buf` grew by doubling; the caller holds the frozen bytes while it
+        // uploads them, so keep only what the table uses.
+        let mut buf = mem::take(&mut self.buf);
+        buf.shrink_to_fit();
+        buf.into()
     }
 
     pub fn meta_offset(&self) -> usize {

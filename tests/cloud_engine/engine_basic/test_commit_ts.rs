@@ -141,7 +141,6 @@ fn test_commit_ts_column_for_interval_and_point_ranges() {
             descriptor,
             ranges,
             None,
-            None,
             true,
             ScanRescheduleOptions::default(),
         )
@@ -250,7 +249,6 @@ fn test_reject_commit_ts_with_cse_columnar_features() {
                 descriptor.clone(),
                 vec![],
                 None,
-                None,
                 allow_columnar_scanner,
                 ScanRescheduleOptions::default(),
             );
@@ -301,7 +299,6 @@ fn test_reject_commit_ts_column() {
         false,
         false,
         false,
-        None,
         ScanRescheduleOptions::default(),
     );
     let error = match result {

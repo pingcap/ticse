@@ -155,3 +155,11 @@ impl ClusterGcStates {
         }
     }
 }
+
+/// An ordered change to PD's effective GC state. Streamed states omit barriers;
+/// clients must use the effective safe points, not infer barrier lifetimes.
+#[derive(Clone, Debug)]
+pub enum GcStateChange {
+    Upsert(GcState),
+    Removed(u32),
+}
