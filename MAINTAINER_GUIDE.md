@@ -558,14 +558,15 @@ Keyspace fairness and admission:
   rescheduling makes the current poll return `Pending`.
 - The wall-time and fair-CPU helpers are independently inert when their own
   contexts are absent. `RangesScanner` explicitly falls back to its own
-  wall-time / 32-key checker when neither new context is active, preserving
-  Tokio, remote-coprocessor, Analyze/Checksum, and other legacy coprocessor
-  behavior. That fallback slice is a separate mechanism from the read pool's:
-  it restarts after each yield and covers only the scanner loop, whereas the
-  poll slice starts at the poll and covers all work in that poll. The two are
-  therefore configured separately, by `storage.range-scan-max-time-slice-us`
-  and `readpool.unified.keyspace-fairness.max-time-slice-us`, and only one of
-  them is ever active for a given scan. `ScanRescheduleOptions` carries both
+  wall-time / 32-key checker when neither context is active, preserving
+  fairness-disabled read-pool, remote-coprocessor, Analyze/Checksum, and other
+  legacy coprocessor behavior. Both paths check empty point/interval ranges
+  and returned rows. The fallback slice restarts after each yield and covers
+  only the scanner loop, whereas the poll slice starts at the poll and covers
+  all work in that poll. The two are therefore configured separately, by
+  `storage.range-scan-max-time-slice-us` and
+  `readpool.unified.keyspace-fairness.max-time-slice-us`, and only one of them
+  is ever active for a given scan. `ScanRescheduleOptions` carries both
   the key cadence and the fallback slice, so a request snapshots one policy
   instead of threading independent scalars.
 - Upper storage traits expose snapshot locality as `is_snapshot_sync`; they do
