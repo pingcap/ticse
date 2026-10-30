@@ -375,7 +375,7 @@ Unpacking allocates new physical IDs for blob files as well as SSTs. Snapshot
 `blob_id_map` preserves the IDs embedded in SST references and composes directly
 to the latest physical files on subsequent migrations. Restore range alignment
 must retain and merge these mappings with the selected blob files, rejecting
-conflicting references. See [packed backup blob IDs](../../doc/features/packed_backup_blob_id_map.md).
+conflicting references.
 
 ## Full restore: store and PD recovery
 

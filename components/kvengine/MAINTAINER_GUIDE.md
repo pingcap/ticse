@@ -736,8 +736,7 @@ Why:
   SST rewrites. Major compaction consumes them and drops entries with the old
   blob files. Row and columnar major requests carry mappings under the existing
   compactor protocol v3. Upgrade nodes and workers before enabling blob storage
-  or restoring mapped backups. See
-  [packed backup blob IDs](../../doc/features/packed_backup_blob_id_map.md).
+  or restoring mapped backups.
 
 ### 11.2 Blob Table Build
 

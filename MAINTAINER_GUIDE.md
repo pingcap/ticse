@@ -777,7 +777,7 @@ Row store and columnar store:
 - Columnar and row paths share ChangeSet semantics for determinism.
 - Packed-backup migration preserves SST blob references with a durable
   `Snapshot.blob_id_map`; file management uses physical IDs, while reads and
-  decryption retain reference IDs. See [the design](doc/features/packed_backup_blob_id_map.md).
+  decryption retain reference IDs.
 
 Vector index and FTS:
 - Vector and FTS features are built as pipeline stages in kvengine.
