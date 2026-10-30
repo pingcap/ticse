@@ -129,6 +129,8 @@ message RegionExportState {
     uint64 exported_index = 2;
     repeated FileDependency dependency_objects = 3;
     RegionExportStateVersion version = 4;
+    // Region epoch's range version. Conf changes preserve export progress.
+    uint64 epoch_version = 5;
 }
 
 // Snapshot selected only by Raft log index.

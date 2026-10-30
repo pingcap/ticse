@@ -32,16 +32,17 @@ use crate::{
 // Change it before merging.
 const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
-/// A durable upper bound for one Region. The exporter reads its starting index
-/// from rfengine's joined export state when publication runs.
+/// A preprocessed upper bound within one Region version. Reads its starting
+/// index from rfengine's joined export state when publication runs.
 pub(crate) struct Target {
     pub region_id: u64,
     pub peer_id: u64,
+    pub epoch_version: u64,
     pub keyspace_id: u32,
-    pub committed_index: u64,
+    pub backupable_index: u64,
 }
 
-/// One Store publication, carrying only identities and durable upper bounds.
+/// One Store publication, carrying identities and preprocessed upper bounds.
 pub(crate) struct Task {
     pub regions: Vec<Target>,
     pub publication: Weak<()>,
@@ -152,7 +153,7 @@ struct Publication {
 }
 
 impl Publication {
-    /// Fetch each Region's remaining durable range and encode its records and
+    /// Fetch each Region's remaining range and encode its records and
     /// dependencies together. Entry data exists only for this publication.
     fn encode(resources: &Resources, router: &RaftRouter, mut regions: Vec<Target>) -> Self {
         regions.sort_by_key(|region| (region.keyspace_id, region.region_id));
@@ -181,6 +182,7 @@ impl Publication {
                             region.region_id,
                             CasualMessage::RaftLogExportFailed {
                                 peer_id: region.peer_id,
+                                epoch_version: region.epoch_version,
                                 error: Box::new(error),
                             },
                         );
@@ -191,7 +193,8 @@ impl Publication {
                     region.region_id,
                     region.peer_id,
                     Published {
-                        exported_index: region.committed_index,
+                        epoch_version: region.epoch_version,
+                        exported_index: region.backupable_index,
                         new_file_deps: to_dependencies(dependencies),
                     },
                 ));
@@ -238,14 +241,15 @@ impl Publication {
     }
 
     fn report_error(&self, router: &RaftRouter, error: &crate::Error) {
-        for &(region_id, peer_id, _) in &self.updates {
+        for (region_id, peer_id, update) in &self.updates {
             router.send_casual_msg(
-                region_id,
+                *region_id,
                 CasualMessage::RaftLogExportFailed {
-                    peer_id,
+                    peer_id: *peer_id,
+                    epoch_version: update.epoch_version,
                     error: Box::new(crate::Error::ExportNotReady {
-                        region_id,
-                        peer_id,
+                        region_id: *region_id,
+                        peer_id: *peer_id,
                         message: error.to_string(),
                     }),
                 },
@@ -262,7 +266,10 @@ fn fetch_entries(raft: &rfengine::RfEngine, region: &Target) -> Result<Vec<Entry
         let Some(state) = load_export_state(raft, region.peer_id) else {
             return Ok(Vec::new());
         };
-        if state.exported_index >= region.committed_index {
+        if state.epoch_version != region.epoch_version
+            || !state.has_initial_snapshot()
+            || state.exported_index >= region.backupable_index
+        {
             return Ok(Vec::new());
         }
         let index = state.exported_index;
@@ -272,7 +279,7 @@ fn fetch_entries(raft: &rfengine::RfEngine, region: &Target) -> Result<Vec<Entry
         match raft.fetch_raft_entries_to(
             region.peer_id,
             index + 1,
-            region.committed_index + 1,
+            region.backupable_index + 1,
             None,
             &mut entries,
             None,
@@ -528,12 +535,13 @@ mod tests {
         }
     }
 
-    fn target(region_id: u64, peer_id: u64, keyspace_id: u32, committed_index: u64) -> Target {
+    fn target(region_id: u64, peer_id: u64, keyspace_id: u32, backupable_index: u64) -> Target {
         Target {
             region_id,
             peer_id,
+            epoch_version: 1,
             keyspace_id,
-            committed_index,
+            backupable_index,
         }
     }
 
@@ -638,11 +646,18 @@ mod tests {
     }
 
     fn seed(raft: &rfengine::RfEngine, target: &Target, exported_index: u64, entries: &[Entry]) {
-        let region = initial_region(13, target.region_id, target.peer_id);
-        let state = rfenginepb::RegionExportState {
+        let mut region = initial_region(13, target.region_id, target.peer_id);
+        region.mut_region_epoch().version = target.epoch_version;
+        let mut state = rfenginepb::RegionExportState {
+            epoch_version: target.epoch_version,
             exported_index,
             ..Default::default()
         };
+        let mut meta = kvengine::ShardMeta::default();
+        meta.id = target.region_id;
+        meta.ver = target.epoch_version;
+        meta.data_sequence = exported_index;
+        state.set_initial_snapshot(super::super::new_initial_snapshot(&region, &meta));
         let mut wb = rfengine::WriteBatch::new();
         write_export_state(&mut wb, target.peer_id, &region, &state);
         for entry in entries {
@@ -687,6 +702,52 @@ mod tests {
             }
             entries
         })
+    }
+
+    #[test]
+    fn test_publication_waits_for_a_snapshot_of_its_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let raft = super::super::open_test_raft(dir.path());
+        let dfs = Arc::new(InMemFs::new());
+        let pd = Arc::new(TestPdClient::new(907, false));
+        let exporter = Exporter::new(raft.clone(), dfs, pd);
+        let history = (6..=8)
+            .map(|index| entry(index, 7, b"data"))
+            .collect::<Vec<_>>();
+        let mut current = target(301, 501, 17, 8);
+        current.epoch_version = 2;
+        seed(&raft, &current, 5, &history);
+        assert!(
+            fetch_entries(&raft, &target(301, 501, 17, 8))
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut wb = rfengine::WriteBatch::new();
+        let mut region = initial_region(13, 301, 501);
+        region.mut_region_epoch().version = 2;
+        write_export_state(
+            &mut wb,
+            501,
+            &region,
+            &rfenginepb::RegionExportState {
+                epoch_version: 2,
+                ..Default::default()
+            },
+        );
+        raft.write(wb).unwrap();
+        assert!(fetch_entries(&raft, &current).unwrap().is_empty());
+
+        seed(&raft, &current, 5, &history);
+        let publication = Publication::encode(
+            &exporter.runner.resources,
+            &exporter.runner.router,
+            vec![current],
+        );
+        assert_eq!(publication.updates.len(), 1);
+        let update = &publication.updates[0].2;
+        assert_eq!(update.epoch_version, 2);
+        assert_eq!(update.exported_index, 8);
     }
 
     #[test]

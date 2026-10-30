@@ -73,6 +73,7 @@ fn test_future_export_state_gossip_preserves_published_progress_and_gc_fence() {
     let mut wb = rfengine::WriteBatch::new();
     crate::store::peer_storage::write_engine_meta(&mut wb, 103, meta);
     let mut published = rfenginepb::RegionExportState::new();
+    published.epoch_version = fsm.peer.region().get_region_epoch().version;
     let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
     published.set_initial_snapshot(exporting::new_initial_snapshot(fsm.peer.region(), meta));
     published.exported_index = 42;
@@ -3302,6 +3303,17 @@ fn test_preprocess_restore_shard_respects_scene() {
                     "{case_name}"
                 );
                 assert!(!ctx.raft_wb.is_empty(), "{}", case_name);
+                let state: rfenginepb::RegionExportState = protobuf::parse_from_bytes(
+                    ctx.raft_wb
+                        .get_state(
+                            preprocess_ref.peer.id,
+                            crate::store::peer_storage::RAFT_LOG_EXPORT_STATE_KEY,
+                        )
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(state.epoch_version, shard_ver + 1);
+                assert!(!state.has_initial_snapshot());
                 assert_eq!(ctx.apply_msgs.len(), 1, "{case_name}");
                 assert_eq!(
                     preprocess_ref.shard_meta.as_ref().unwrap().data_sequence,
@@ -3327,10 +3339,11 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
     tikv_util::defer!(mark_shutdown());
-    for (scene, expected_skip) in [
-        ("online", vec![]),
-        ("merged_engine_without_router", vec![1000]),
-        ("merged_engine_with_router", vec![1000]),
+    for (scene, child_exists, expected_skip) in [
+        ("online", false, vec![]),
+        ("online", true, vec![]),
+        ("merged_engine_without_router", true, vec![1000]),
+        ("merged_engine_with_router", true, vec![1000]),
     ] {
         let (mut fsm, ctx, _dir) = build_test_env(TestConfig::default());
         let control = exporting::Control {
@@ -3346,15 +3359,17 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
         let index = fsm.peer.get_store().snapshot_index() + 1;
         let split_key = encode_bytes(b"k50000");
 
-        // Independently construct the pre-existing local child Peer.
-        let mut child = initial_region(1, 1000, 1001);
-        child.mut_region_epoch().version = 2;
-        child.end_key = split_key.clone();
-        append_peer(&mut child, 2, 1002);
-        append_peer(&mut child, 3, 1003);
-        let mut wb = rfengine::WriteBatch::new();
-        write_peer_state(&mut wb, 1001, &child, PeerState::Normal, None);
-        ctx.global.engines.raft.write(wb).unwrap();
+        if child_exists {
+            // Independently construct the pre-existing local child Peer.
+            let mut child = initial_region(1, 1000, 1001);
+            child.mut_region_epoch().version = 2;
+            child.end_key = split_key.clone();
+            append_peer(&mut child, 2, 1002);
+            append_peer(&mut child, 3, 1003);
+            let mut wb = rfengine::WriteBatch::new();
+            write_peer_state(&mut wb, 1001, &child, PeerState::Normal, None);
+            ctx.global.engines.raft.write(wb).unwrap();
+        }
         let entry =
             build_batch_split_entry(&region, split_key, 1000, vec![1001, 1002, 1003], index, 7);
 
@@ -3366,8 +3381,25 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
             scene,
             result
         );
-        assert!(wb.get_latest_peer_state(1001).is_none());
-        assert!(wb.get_state(1001, rfengine::KV_ENGINE_META_KEY).is_none());
+        assert_eq!(wb.get_latest_peer_state(1001).is_none(), child_exists);
+        assert_eq!(
+            wb.get_state(1001, rfengine::KV_ENGINE_META_KEY).is_none(),
+            child_exists
+        );
+        for peer_id in [fsm.peer.peer_id(), 1001] {
+            let state = wb.get_state(
+                peer_id,
+                crate::store::peer_storage::RAFT_LOG_EXPORT_STATE_KEY,
+            );
+            if peer_id == 1001 && child_exists {
+                assert!(state.is_none());
+                continue;
+            }
+            let state: rfenginepb::RegionExportState =
+                protobuf::parse_from_bytes(state.unwrap()).unwrap();
+            assert_eq!(state.epoch_version, 2);
+            assert!(!state.has_initial_snapshot());
+        }
         let [ApplyMsg::PendingSplit(split)] = apply.msgs.as_slice() else {
             panic!("unexpected apply messages: {:?}", apply.msgs)
         };

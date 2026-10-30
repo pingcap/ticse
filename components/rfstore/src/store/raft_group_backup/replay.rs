@@ -621,6 +621,19 @@ mod tests {
 
         let committed = new_test_lock(b"committed", 20, b"committed value");
         let pending = new_test_lock(b"pending", 40, b"pending value");
+        // Historical topology entries retain their positions without changing the
+        // Region.
+        let mut rollback = kvproto::raft_cmdpb::RaftCmdRequest::default();
+        rollback.mut_header().mut_region_epoch().version = 1;
+        rollback
+            .mut_admin_request()
+            .set_cmd_type(kvproto::raft_cmdpb::AdminCmdType::RollbackMerge);
+        rollback.mut_admin_request().mut_rollback_merge().commit = 1;
+        let mut topology = empty_entry(6, 4);
+        topology.context = crate::store::peer::ProposalContext::PRE_PROCESS
+            .to_vec()
+            .into();
+        topology.data = rollback.write_to_bytes().unwrap().into();
         let history = [
             custom_entry(1, OnePc, |log| {
                 log.append_one_pc(b"k", b"old value", false, false, 1, 11)
@@ -635,7 +648,7 @@ mod tests {
             custom_entry(5, Prewrite, |log| {
                 log.append_lock(b"pending", &pending.to_bytes())
             }),
-            empty_entry(6, 4),
+            topology,
         ];
         let mut expected = SnapshotTestData::default();
         expected.put(b"k", 11, b"old value");

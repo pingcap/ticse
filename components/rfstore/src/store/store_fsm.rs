@@ -1793,8 +1793,9 @@ impl StoreFsm {
         }
     }
 
-    /// Send durable upper bounds once the Store traffic budget is reached or a
-    /// backup requests a partial publication. Entry reads run on the exporter.
+    /// Send preprocessed upper bounds once the Store traffic budget is reached
+    /// or a backup requests a partial publication. Entry reads run on the
+    /// exporter.
     pub(crate) fn publish_export(&mut self, ctx: &StoreContext) {
         if self.export_publication.is_some()
             || (self.export_requests.bytes < self.export_target_size
@@ -1817,7 +1818,12 @@ impl StoreFsm {
                     region_id,
                     peer_id: peer.peer_id(),
                     keyspace_id: peer.peer.get_store().keyspace_id,
-                    committed_index: peer.peer.durable_commit_index,
+                    epoch_version: peer
+                        .peer
+                        .get_preprocessed_region()
+                        .get_region_epoch()
+                        .version,
+                    backupable_index: peer.peer.backupable_index(),
                 })
             })
             .collect::<Vec<_>>();

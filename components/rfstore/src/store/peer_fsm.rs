@@ -948,13 +948,18 @@ impl<'a> PeerMsgHandler<'a> {
                         .apply_export_update(self.ctx, update, &mut self.fsm.export);
                 }
             }
-            CasualMessage::RaftLogExportFailed { peer_id, error } => {
-                if peer_id == self.fsm.peer.peer_id() {
-                    self.fsm.export.fail_log_export(
-                        &self.fsm.peer,
-                        &mut self.ctx.export_batch,
-                        *error,
-                    );
+            CasualMessage::RaftLogExportFailed {
+                peer_id,
+                epoch_version,
+                error,
+            } => {
+                let peer = &self.fsm.peer;
+                if peer_id == peer.peer_id()
+                    && epoch_version == peer.get_preprocessed_region().get_region_epoch().version
+                {
+                    self.fsm
+                        .export
+                        .fail_log_export(peer, &mut self.ctx.export_batch, *error);
                 }
             }
         }
@@ -3588,16 +3593,6 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
-        if ready.commit_index > self.fsm.peer.durable_commit_index {
-            self.fsm.peer.durable_commit_index = ready.commit_index;
-            self.fsm.export.schedule();
-        }
-        self.ctx.export_batch.requests.bytes = self
-            .ctx
-            .export_batch
-            .requests
-            .bytes
-            .saturating_add(ready.export_bytes);
         self.fsm.peer.on_persist_ready(self.ctx, ready.ready_number);
     }
 

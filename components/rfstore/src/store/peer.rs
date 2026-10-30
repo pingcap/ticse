@@ -529,8 +529,6 @@ pub(crate) struct Peer {
 
     /// Index of last scheduled committed raft log.
     pub(crate) last_applying_idx: u64,
-    /// Highest commit index known to have reached rfengine's durable WAL.
-    pub(crate) durable_commit_index: u64,
     /// The index of the latest urgent proposal index.
     pub(crate) last_urgent_proposal_idx: u64,
     /// The index of the latest committed split command.
@@ -749,7 +747,6 @@ impl Peer {
             enable_apply_unpersisted_log_state: false,
             min_safe_index_for_unpersisted_apply: last_index,
             last_applying_idx: applied_index,
-            durable_commit_index: committed_index,
             last_urgent_proposal_idx: u64::MAX,
             last_committed_split_idx: 0,
             last_sent_snapshot_idx: 0,
@@ -2385,7 +2382,12 @@ impl Peer {
         } else {
             0
         };
+        if !committed_entries.is_empty() {
+            export.schedule();
+        }
         self.handle_raft_committed_entries(ctx, committed_entries, new_role);
+        ctx.export_batch.requests.bytes =
+            ctx.export_batch.requests.bytes.saturating_add(export_bytes);
 
         // Waterfall metrics: record the timestamp when raft entries are sent to
         // IoWorker's queue.
@@ -2411,7 +2413,10 @@ impl Peer {
                 .handle_raft_ready(ctx, &mut ready, last_preprocessed_index)
         {
             self.last_applying_idx = snap_res.snap_last_index;
+            export.schedule();
             self.mut_store().preprocessed_region = None;
+            PreprocessContext::from_raft_context(ctx)
+                .reset_export_state(self.peer_id(), self.get_preprocessed_region());
             self.set_encryption_state(self.get_store().get_encryption_state());
             // The peer may change from learner to voter after snapshot persisted.
             let peer = self
@@ -2450,8 +2455,6 @@ impl Peer {
             region_id: self.region_id,
             ready_number: ready.number(),
             peer_id: self.peer_id(),
-            commit_index: self.get_store().commit_index(),
-            export_bytes,
             raft_messages: persist_messages,
         });
         self.raft_group.advance_append_async(ready);
@@ -2764,6 +2767,7 @@ impl PreprocessRef<'_> {
             };
         }
         *self.preprocessed_index = entry.index;
+        let previous_version = self.get_preprocessed_region().get_region_epoch().version;
         if let Some(cmd) = get_preprocess_cmd(entry) {
             if cmd.has_custom_request() {
                 let custom_req = cmd.get_custom_request();
@@ -2806,6 +2810,10 @@ impl PreprocessRef<'_> {
             }
         } else if entry.entry_type != eraftpb::EntryType::EntryNormal {
             self.preprocess_conf_change(ctx, entry);
+        }
+        let region = self.get_preprocessed_region();
+        if previous_version != region.get_region_epoch().version {
+            ctx.reset_export_state(self.peer_id(), region);
         }
         PreprocessResult::Ok
     }
@@ -3273,6 +3281,7 @@ impl PreprocessRef<'_> {
                     region_version,
                     keyspace_id,
                 );
+                ctx.reset_export_state(new_peer_id, new_region);
             }
             ctx.raft
                 .add_dependent(self.region_id(), new_region.get_id());

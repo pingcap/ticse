@@ -1241,13 +1241,32 @@ fn test_api_v1_x_raft_group_backup_and_restore() {
     br_cli.create_raft_group_backup(SOURCE_KEYSPACE_ID).unwrap();
     client.put_kv(0..DATA_LEN / 2, &source_key, random_value::<VALUE_SIZE>);
     br_cli.create_raft_group_backup(SOURCE_KEYSPACE_ID).unwrap();
-    client.put_kv(
-        DATA_LEN / 2..DATA_LEN,
-        &source_key,
-        random_value::<VALUE_SIZE>,
+
+    // Export through a split and merge while earlier publications remain in
+    // storage.
+    client.split(&source_key(DATA_LEN / 4));
+    let split_backup = TryWaiter::timeout(20).interval(1).must_wait_result(
+        || br_cli.create_raft_group_backup(SOURCE_KEYSPACE_ID),
+        || "split export snapshots are not ready".to_owned(),
     );
-    let backup = br_cli.create_raft_group_backup(SOURCE_KEYSPACE_ID).unwrap();
     let dfs = new_dfs_from_config(dfs_config.clone());
+    let split_meta =
+        native_br::raft_group_backup::load_backup_meta(dfs.as_ref(), &split_backup.backup_name)
+            .unwrap();
+    assert_eq!(split_meta.regions.len(), 3);
+    assert!(
+        split_meta
+            .regions
+            .iter()
+            .all(|region| region.epoch_version == region.get_state().epoch_version)
+    );
+    assert!(client.try_merge_and_wait(&source_key(0), &source_key(DATA_LEN / 4), 20));
+    TryWaiter::timeout(20).interval(1).must_wait_result(
+        || br_cli.create_raft_group_backup(SOURCE_KEYSPACE_ID),
+        || "merged export snapshot is not ready".to_owned(),
+    );
+    client.put_kv(0..DATA_LEN, &source_key, random_value::<VALUE_SIZE>);
+    let backup = br_cli.create_raft_group_backup(SOURCE_KEYSPACE_ID).unwrap();
     let original_meta =
         native_br::raft_group_backup::load_backup_meta(dfs.as_ref(), &backup.backup_name).unwrap();
 

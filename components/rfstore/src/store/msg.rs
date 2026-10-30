@@ -343,9 +343,6 @@ pub struct PersistReady {
     pub(crate) region_id: u64,
     pub(crate) peer_id: u64,
     pub(crate) ready_number: u64,
-    pub(crate) commit_index: u64,
-    /// New committed traffic contributing to the Store publication budget.
-    pub(crate) export_bytes: usize,
     pub(crate) raft_messages: Vec<RaftMessage>,
 }
 
@@ -784,6 +781,7 @@ pub enum CasualMessage {
     },
     RaftLogExportFailed {
         peer_id: u64,
+        epoch_version: u64,
         error: Box<crate::Error>,
     },
 }

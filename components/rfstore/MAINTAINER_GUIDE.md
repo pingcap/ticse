@@ -512,14 +512,14 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
   missing control means Stopped. Mode changes clear progress in the same batch,
   while repeated requests preserve progress and any stop reason. Metadata replay
   resolves requests using change-set sequence.
-- Peers retain the durable commit index and backup waiters, with no entry
-  buffer or second export cursor. Raft batch completion hands publication hints
-  to StoreFsm through the existing main/aux result boundary.
+- Export follows the committed, preprocessed prefix so version changes are
+  classified before publication. It reuses the apply scheduling position, with
+  no entry buffer or second cursor. Batch writes become visible before hints
+  cross the existing main/aux result boundary to StoreFsm.
 - Store-wide batching amortizes publication across Regions. A backup flush waits
   for all local preparations so per-Peer scheduling cannot fragment its
-  publication. The automatic traffic budget measures new durable commits rather
-  than historical tails exposed by enable, restart, or leader change; those tails
-  join the next publication.
+  publication. The traffic budget measures new preprocessed commits; historical
+  tails exposed by enable, restart, or leader change join the next publication.
 - Checksum zero-allocation permits allocations whose total size is fixed at
   compile time. If checksum processing requires input-dependent allocations
   before production, replace application checksums with objstorage file-level
@@ -542,24 +542,28 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
 - Rfstore retains the existing `RegionExportState` join, gossip, and backup
   contract. Publication gossip carries progress independently of leader transfer.
   A target that missed gossip can re-export under its local GC fence; transfer
-  messages therefore carry no export state. Initial snapshots are compared only
-  by Raft index. Metadata sequence can advance beyond persisted data; it only
-  deduplicates metadata changes and must not skip ordinary replay writes.
+  messages therefore carry no export state. Progress joins only within one
+  `epoch.version`; version changes atomically replace it with an empty interval.
+  Initial-flushed snapshots establish the new replay base, allowing historical
+  topology commands to be consumed as no-ops. Within a version, snapshots are
+  compared by Raft index. Metadata sequence only deduplicates metadata changes;
+  advancing it beyond persisted data must not skip ordinary replay writes.
 - Leadership gates new backup requests, while admitted requests survive leader
-  transfer. Published coverage satisfies a request independently of which
-  publication produced it. Backup callbacks must observe batch writes and run
+  transfer within the same version. Version changes invalidate pending requests;
+  completion rechecks the version after batch writes. Published coverage satisfies
+  a request independently of which publication produced it. Callbacks run
   off the Raft loop, including for batches containing no writes.
 - State installation uses rfengine's in-memory `apply`. Log GC persists progress
   together with truncation, so recovery cannot retain truncation ahead of export
   progress. Installation retries GC waiting on the fence using the selected
   state. Receiving a snapshot itself never proves that its logs were exported.
 - Admission and recovery integrity remain independent. Stopped Peers reject
-  publications and gossip; Running Peers can join an earlier complete state.
-  Installation requires an initial snapshot and coverage of current truncation.
-  Publication deltas require an installed complete state. Clear allows received
-  complete progress or a fresh durable snapshot to supply the next interval.
-  Enable/Disable operation tokens and toggle
-  counters add no recovery invariant and must not gate progress.
+  publications and gossip. Installation requires an initial snapshot and coverage
+  of current truncation. Publication deltas require an installed complete state.
+  Clear allows received complete progress or a fresh initial-flushed snapshot
+  to supply the next interval.
+  Enable/Disable operation tokens and toggle counters add no recovery invariant
+  and must not gate progress.
 - Dependencies comprise both incremental entry references and the initial
   snapshot's files, retaining their original cluster identity. External services
   own object retention and GC; export never archives or collects those objects.
