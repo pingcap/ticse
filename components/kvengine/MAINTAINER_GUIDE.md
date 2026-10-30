@@ -712,7 +712,7 @@ disables only the Region-wide fallback, not the hot-span search.
 - The versioned SST property `data_block_format = 2` selects
   SplitColumnsBlock for current and old-version sections. A missing property
   means Block V1. The SplitColumnsBlock body is replaced in place under ID 2
-  and `SPLT`; older SplitColumnsBlock bytes are unsupported by this codec.
+  and `SPLT`; the reader rejects Hybrid bodies without required row metadata.
 - One SST uses one codec for both data sections, although the sections and
   indexes remain physically separate and different SSTs may use different
   formats. `SsTable` is the reader selection boundary: `new_iterator` selects
@@ -757,11 +757,13 @@ disables only the Region-wide fallback, not the hot-span search.
   selected rows are checked lazily. With `ChecksumType::None`, untouched row
   payload corruption can go undetected until access. Decoder errors fail stop.
 - RawValue rows use a sparse cumulative-end stream to locate their payloads in
-  the shared raw arena. Columnized RowV2 rows do not persist the original
-  logical value length: readers derive the exact output length once from the
-  selected column states and row-record cells. BlobRefs use their fixed wire width,
-  and tombstones have no payload; neither requires a generic per-row length or
-  digest field.
+  the shared raw arena. Hybrid stores the original RowV2 length and present-field
+  count in two byte-plane arrays indexed by physical row; other record kinds
+  have zero entries. NULLs count as present; missing fields do not. Exact length
+  accounting and read-path selection must use these arrays without preparing
+  fields. Hybrid requires the row-metadata wire flag; older Hybrid bytes are
+  rejected. Raw mode is unchanged. BlobRefs retain their fixed wire width,
+  and tombstones have no payload.
 - RowV2 validation and encoded-cell traversal remain owned by `RowSlice`.
   Malformed, non-RowV2, and over-limit rows remain lossless `RawValue` rows.
   Tombstones and BlobRefs are separate record kinds and never enter column
@@ -783,28 +785,24 @@ disables only the Region-wide fallback, not the hot-span search.
   winner. This does not search all column subsets. `estimated_size` is a monotonic soft rotation estimate;
   `uncompressed_size` is the exact selected body size. Block V1 keeps its
   historical retrospective rotation behavior.
-- The public `Iterator` interface remains format-agnostic. Split reads version
-  and flags directly; length queries prepare field descriptors without encoding
-  RowV2. Preparation commits forward cursors once; subsequent value reads reuse
-  that layout and cache encoded bytes until navigation. Skips invalidate forward
-  reuse unless the requested row is exactly the next prepared row. Direct point
-  gets encode into caller-owned output. With cache filling enabled, the block
-  cache retains one parsed Split view and includes its backing body, view, and
-  shared-allocation overhead in the cache weight. Iterators retain parsed views
-  through `Arc`; cache-neutral reads construct the same pointer-backed view
-  without inserting it. TableScan passes its distinct requested stored-field
-  count `Q` through the scanner, excluding integer handles and virtual fields.
-  Split returns bytes when `Q >= P`, where `P` counts the row's present fields
-  including NULLs. This is a cost heuristic, not an ID-coverage check. Otherwise
-  it returns a row view; `None` and KV point reads, IndexScan, and TableScan point
-  ranges retain byte access. A request-owned `SplitRowBlock` reuses validated
-  directory descriptors and shares the immutable block across retained rows.
-  Lookup checks selected IDs first, borrowing their descriptors; selected
-  missing states never fall back to inline fields. Only present inline fields
-  get a per-row index, and requested variable-length columns lazily index value
-  ends. This backing outlives iterators without changing global cache weight.
-  The common `RowBlock` contract hides offsets; TableScan applies defaults and
-  fills projected columns directly; byte fallbacks reuse the prepared row layout.
+- The public `Iterator` interface remains format-agnostic. Split metadata and
+  row-view access never prepare complete-row field descriptors. Only complete
+  byte reads prepare and encode RowV2, caching the result until navigation.
+  Preparation commits forward cursors once; only the exact next physical row
+  can reuse them. Direct point gets encode into caller-owned output. The block
+  cache charges the parsed Split view, backing body, and shared-allocation
+  overhead; iterators retain the view through `Arc`. TableScan passes its distinct
+  requested stored-field count `Q`, excluding integer handles and virtual fields.
+  Split returns bytes when `Q >= P`, using the persisted present-field count `P`.
+  This is a cost heuristic, not an ID-coverage check. Otherwise it returns a row
+  view; `None`, KV point reads, IndexScan, and TableScan point ranges retain bytes.
+  The first view independently decodes the column directory into a request-owned
+  `SplitRowBlock`, shared across retained rows. Selected IDs never fall back to
+  inline fields, even when missing. Only the first inline lookup parses that
+  row's inline record and caches its index; column-only access skips it. Requested
+  variable-length columns lazily index value ends. This backing outlives iterators
+  without changing global cache weight. The common `RowBlock` contract hides
+  offsets; TableScan applies defaults and fills projected columns directly.
 - `Error::Eof` is the only normal block boundary. Decoder and corruption errors
   fail stop rather than appearing as a miss. An error from `Builder::add`
   invalidates the enclosing builder; callers must discard it.

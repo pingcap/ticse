@@ -25,15 +25,17 @@ use super::{
     split_columns_block_codec::{
         BLOB_REF_WIRE_LEN, BlockMode, COLUMN_HAS_AUX, COLUMN_INLINE_VALUE, COLUMN_RANK_ENTRY_LEN,
         COLUMN_VALUE_SHIFT, HAS_BLOB_REFS_FLAG, HAS_COLUMNS_FLAG, HAS_OLD_VERSIONS_FLAG,
-        HAS_USER_METAS_FLAG, HEADER_BLOB_REFS_OFFSET, HEADER_BLOCK_MODE_OFFSET,
-        HEADER_BODY_LEN_OFFSET, HEADER_COMMON_PREFIX_LEN_OFFSET, HEADER_FLAGS_OFFSET,
-        HEADER_KEY_END_WIDTH_OFFSET, HEADER_KEY_SUFFIXES_OFFSET, HEADER_LEN, HEADER_MAGIC_OFFSET,
-        HEADER_MODE_PARAMETER_OFFSET, HEADER_MODE_SECTION_1_OFFSET, HEADER_MODE_SECTION_2_OFFSET,
-        HEADER_OLD_VERSIONS_OFFSET, HEADER_RAW_VALUE_OFFSET_WIDTH_OFFSET, HEADER_RAW_VALUES_OFFSET,
-        HEADER_ROW_AREA_OFFSET, HEADER_ROW_COUNT_OFFSET, HEADER_USER_META_MODE_OFFSET,
-        HEADER_USER_METAS_OFFSET, HEADER_VERSION_BASE_OFFSET, HEADER_VERSION_WIDTH_OFFSET,
-        HYBRID_EXTERNAL_BASE_TOKEN, HYBRID_EXTERNAL_ESCAPE_TOKEN, HYBRID_INLINE_MAX_LEN,
-        HYBRID_LONG_INLINE_TOKEN, HYBRID_REFERENCED_FLAG, KNOWN_META_BITS, MAX_COLUMN_STATE_CELLS,
+        HAS_ROW_SUMMARIES_FLAG, HAS_USER_METAS_FLAG, HEADER_BLOB_REFS_OFFSET,
+        HEADER_BLOCK_MODE_OFFSET, HEADER_BODY_LEN_OFFSET, HEADER_COMMON_PREFIX_LEN_OFFSET,
+        HEADER_FLAGS_OFFSET, HEADER_KEY_END_WIDTH_OFFSET, HEADER_KEY_SUFFIXES_OFFSET, HEADER_LEN,
+        HEADER_MAGIC_OFFSET, HEADER_MODE_PARAMETER_OFFSET, HEADER_MODE_SECTION_1_OFFSET,
+        HEADER_MODE_SECTION_2_OFFSET, HEADER_OLD_VERSIONS_OFFSET,
+        HEADER_RAW_VALUE_OFFSET_WIDTH_OFFSET, HEADER_RAW_VALUES_OFFSET, HEADER_ROW_AREA_OFFSET,
+        HEADER_ROW_COUNT_OFFSET, HEADER_ROW_PRESENT_COUNT_WIDTH_OFFSET,
+        HEADER_ROW_VALUE_LEN_WIDTH_OFFSET, HEADER_USER_META_MODE_OFFSET, HEADER_USER_METAS_OFFSET,
+        HEADER_VERSION_BASE_OFFSET, HEADER_VERSION_WIDTH_OFFSET, HYBRID_EXTERNAL_BASE_TOKEN,
+        HYBRID_EXTERNAL_ESCAPE_TOKEN, HYBRID_INLINE_MAX_LEN, HYBRID_LONG_INLINE_TOKEN,
+        HYBRID_REFERENCED_FLAG, KNOWN_META_BITS, MAX_COLUMN_STATE_CELLS,
         MAX_COLUMNIZED_INPUT_BYTES, RANK_CHECKPOINT_STRIDE, ROW_RANK_ENTRY_LEN,
         ROW_TAG_HAS_OLD_VERSION, RecordKind, RowV2CellState as CellState,
         RowV2ColumnStateEncoding as StateEncoding, RowV2ColumnValueEncoding as ValueEncoding,
@@ -1089,6 +1091,8 @@ struct BlockSizeModel {
     row_count: usize,
     row_v2_input_bytes: usize,
     row_v2_cell_count: usize,
+    max_row_value_len: usize,
+    max_row_present_count: usize,
     raw_value_count: usize,
     non_row_v2_raw_value_count: usize,
     columns: BTreeMap<u32, ColumnSizeStats>,
@@ -1167,6 +1171,8 @@ impl BlockSizeModel {
             row_count: 0,
             row_v2_input_bytes: 0,
             row_v2_cell_count: 0,
+            max_row_value_len: 0,
+            max_row_present_count: 0,
             raw_value_count: 0,
             non_row_v2_raw_value_count: 0,
             columns: BTreeMap::new(),
@@ -1208,6 +1214,8 @@ impl BlockSizeModel {
             }
         }
         if entry.row_v2_cells.is_some() {
+            self.max_row_value_len = self.max_row_value_len.max(entry.input_value_len);
+            self.max_row_present_count = self.max_row_present_count.max(cells.len());
             self.row_v2_input_bytes = self
                 .row_v2_input_bytes
                 .checked_add(entry.input_value_len)
@@ -1951,6 +1959,7 @@ pub(super) struct SplitColumnsBlockBuilder {
     kinds: Vec<RecordKind>,
     blobs: Vec<Option<BlobRef>>,
     row_v2: Vec<bool>,
+    row_present_counts: Vec<u32>,
     row_v2_scratch: Vec<CellSpan>,
     projected_cells_scratch: Vec<ProjectedCellStats>,
     size_model: Option<BlockSizeModel>,
@@ -2018,6 +2027,25 @@ impl SplitColumnsBlockBuilder {
 
     fn row_count(&self) -> usize {
         self.keys.length()
+    }
+
+    // Eligible rows have a validated canonical RowV2 representation, so the
+    // input length and visited field count are also the reconstruction totals.
+    fn row_summary_widths(&self, pending: Option<&PreparedSplitEntry<'_>>) -> (usize, usize) {
+        let model = self.size_model.as_ref();
+        let pending = pending.filter(|entry| entry.row_v2_cells.is_some());
+        let max_len = model
+            .map_or(0, |model| model.max_row_value_len)
+            .max(pending.map_or(0, |entry| entry.input_value_len));
+        let max_count = model.map_or(0, |model| model.max_row_present_count).max(
+            pending
+                .and_then(|entry| entry.row_v2_cells)
+                .map_or(0, <[CellSpan]>::len),
+        );
+        (
+            packed_width(max_len as u64, &[1, 2, 4]),
+            packed_width(max_count as u64, &[1, 2, 4]),
+        )
     }
 
     fn prepare_entry<'a>(
@@ -2124,6 +2152,10 @@ impl SplitColumnsBlockBuilder {
         self.kinds.push(entry.kind);
         self.blobs.push(entry.blob);
         self.row_v2.push(entry.row_v2_cells.is_some());
+        self.row_present_counts.push(
+            u32::try_from(entry.row_v2_cells.map_or(0, <[CellSpan]>::len))
+                .map_err(|_| Error::InvalidFileSize)?,
+        );
         self.common_prefix_len = key_diff_idx(self.first_key(), self.last_key());
         self.estimated_body_size = prospective.body;
         self.soft_estimated_size = self.soft_estimated_size.max(prospective.body);
@@ -2355,7 +2387,13 @@ impl SplitColumnsBlockBuilder {
         ] {
             add_size(&mut shared_size, section_size)?;
         }
-        let body_for = |value_count: usize,
+        let (row_value_len_width, row_present_count_width) =
+            self.row_summary_widths(pending.map(|(_, entry)| entry));
+        let row_summaries_size = row_count
+            .checked_mul(row_value_len_width + row_present_count_width)
+            .ok_or(Error::InvalidFileSize)?;
+        let body_for = |hybrid: bool,
+                        value_count: usize,
                         value_bytes: usize,
                         mode_directory: usize,
                         mode_area: usize|
@@ -2365,9 +2403,16 @@ impl SplitColumnsBlockBuilder {
             let offsets = value_count
                 .checked_mul(width)
                 .ok_or(Error::InvalidFileSize)?;
-            checked_sum(&[shared_size, offsets, value_bytes, mode_directory, mode_area])
+            checked_sum(&[
+                shared_size,
+                if hybrid { row_summaries_size } else { 0 },
+                offsets,
+                value_bytes,
+                mode_directory,
+                mode_area,
+            ])
         };
-        let raw_body = body_for(raw_value_count, raw_value_bytes, 0, 0)?;
+        let raw_body = body_for(false, raw_value_count, raw_value_bytes, 0, 0)?;
         #[cfg(test)]
         let force_columns_only = self.force_columns_only_for_test;
         #[cfg(not(test))]
@@ -2376,6 +2421,7 @@ impl SplitColumnsBlockBuilder {
         if !projected_block.raw_only {
             if projected_block.columnized {
                 let dense_body = body_for(
+                    true,
                     non_row_v2_raw_count,
                     non_row_v2_raw_bytes,
                     projected_block.serialized.directory,
@@ -2391,6 +2437,7 @@ impl SplitColumnsBlockBuilder {
                     .checked_mul(sparse_width)
                     .ok_or(Error::InvalidFileSize)?;
                 let sparse_body = body_for(
+                    true,
                     non_row_v2_raw_count,
                     non_row_v2_raw_bytes,
                     sparse_ends_size,
@@ -2412,6 +2459,7 @@ impl SplitColumnsBlockBuilder {
                         .checked_mul(row_end_width)
                         .ok_or(Error::InvalidFileSize)?;
                     let hybrid_body = body_for(
+                        true,
                         non_row_v2_raw_count,
                         non_row_v2_raw_bytes,
                         row_ends_size
@@ -3036,6 +3084,11 @@ impl SplitColumnsBlockBuilder {
         } else {
             BlockMode::Raw
         };
+        let (row_value_len_width, row_present_count_width) = if mode == BlockMode::Hybrid {
+            self.row_summary_widths(None)
+        } else {
+            (0, 0)
+        };
         let mut row_kinds = self.kinds.clone();
         if mode != BlockMode::Raw {
             for (row, kind) in row_kinds.iter_mut().enumerate() {
@@ -3205,6 +3258,39 @@ impl SplitColumnsBlockBuilder {
                 .checked_sub(min_version)
                 .ok_or(Error::InvalidFileSize)
         })?;
+        let mut row_value_lengths = Vec::new();
+        let mut row_present_counts = Vec::new();
+        if mode == BlockMode::Hybrid {
+            encode_byte_planes(
+                &mut row_value_lengths,
+                row_count,
+                row_value_len_width,
+                |row| {
+                    if row_kinds[row] == RecordKind::RowV2Columns {
+                        u64::try_from(self.values.get_entry(row).len())
+                            .map_err(|_| Error::InvalidFileSize)
+                    } else {
+                        Ok(0)
+                    }
+                },
+            )?;
+            encode_byte_planes(
+                &mut row_present_counts,
+                row_count,
+                row_present_count_width,
+                |row| {
+                    if row_kinds[row] == RecordKind::RowV2Columns {
+                        self.row_present_counts
+                            .get(row)
+                            .copied()
+                            .map(u64::from)
+                            .ok_or(Error::InvalidFileSize)
+                    } else {
+                        Ok(0)
+                    }
+                },
+            )?;
+        }
         let raw_value_slices = row_kinds
             .iter()
             .copied()
@@ -3226,6 +3312,8 @@ impl SplitColumnsBlockBuilder {
             key_ends.len(),
             version_deltas.len(),
             tags.len(),
+            row_value_lengths.len(),
+            row_present_counts.len(),
             raw_value_offsets.len(),
             rank_entries.len(),
         ])?;
@@ -3275,7 +3363,7 @@ impl SplitColumnsBlockBuilder {
         header[HEADER_MAGIC_OFFSET..HEADER_MAGIC_OFFSET + SPLIT_COLUMNS_BLOCK_MAGIC.len()]
             .copy_from_slice(SPLIT_COLUMNS_BLOCK_MAGIC);
         let flags = if mode != BlockMode::Raw {
-            HAS_COLUMNS_FLAG
+            HAS_COLUMNS_FLAG | HAS_ROW_SUMMARIES_FLAG
         } else {
             0
         } | if blob_refs.is_empty() {
@@ -3297,6 +3385,8 @@ impl SplitColumnsBlockBuilder {
             u32::try_from(row_count).map_err(|_| Error::InvalidFileSize)?,
         );
         header[HEADER_BLOCK_MODE_OFFSET] = mode as u8;
+        header[HEADER_ROW_VALUE_LEN_WIDTH_OFFSET] = row_value_len_width as u8;
+        header[HEADER_ROW_PRESENT_COUNT_WIDTH_OFFSET] = row_present_count_width as u8;
         LittleEndian::write_u32(&mut header[HEADER_MODE_PARAMETER_OFFSET..], mode_parameter);
         LittleEndian::write_u32(
             &mut header[HEADER_COMMON_PREFIX_LEN_OFFSET..],
@@ -3324,6 +3414,8 @@ impl SplitColumnsBlockBuilder {
         body.extend_from_slice(&key_ends);
         body.extend_from_slice(&version_deltas);
         body.extend_from_slice(&tags);
+        body.extend_from_slice(&row_value_lengths);
+        body.extend_from_slice(&row_present_counts);
         body.extend_from_slice(&raw_value_offsets);
         body.extend_from_slice(&rank_entries);
         body.extend_from_slice(&mode_section_1);
@@ -3533,6 +3625,7 @@ impl BlockBuilder for SplitColumnsBlockBuilder {
         self.kinds.clear();
         self.blobs.clear();
         self.row_v2.clear();
+        self.row_present_counts.clear();
         self.row_v2_scratch.clear();
         self.projected_cells_scratch.clear();
         self.size_model = None;

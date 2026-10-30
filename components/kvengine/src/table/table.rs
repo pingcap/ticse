@@ -221,7 +221,7 @@ pub trait Iterator: Send {
     /// Returns the exact logical payload length, excluding user metadata and
     /// the encoded Value header. The iterator must be valid.
     ///
-    /// A split row may need its field layout parsed, but need not be encoded.
+    /// Split rows read persisted length metadata without parsing their fields.
     fn value_len(&self) -> usize {
         self.value().value_len()
     }

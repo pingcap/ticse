@@ -679,6 +679,14 @@ impl SplitColumnsBlockIterator {
             .as_ref()
             .map_or(0, |block| block.indexed_variable_columns())
     }
+
+    #[cfg(test)]
+    pub(super) fn indexed_inline_rows(&self) -> usize {
+        self.row_block
+            .borrow()
+            .as_ref()
+            .map_or(0, |block| block.indexed_inline_rows())
+    }
 }
 
 impl SstBlockIterator for SplitColumnsBlockIterator {
@@ -693,13 +701,12 @@ impl SstBlockIterator for SplitColumnsBlockIterator {
         if !self.view.supports_row_view(entry) {
             return None;
         }
-        // Preparing the exact logical length also validates row-owned cells
-        // and rejects IDs duplicated in the selected-column directory.
-        self.value_len();
+        let summary = self.view.row_summary(entry).unwrap_or_else(|error| {
+            panic!("failed to read SplitColumnsBlock row summary: {:?}", error)
+        });
         // Prefer the byte path when field probes would reach the present-field
         // count. This cost hint does not imply the same IDs are requested.
-        // value() reuses this prepared layout and encodes the row only once.
-        if projected_column_count >= self.row_v2_materialization.borrow().present_column_count() {
+        if projected_column_count >= summary.present_count {
             return None;
         }
         let block = {
@@ -707,19 +714,16 @@ impl SstBlockIterator for SplitColumnsBlockIterator {
             if let Some(block) = cached.as_ref() {
                 block.clone()
             } else {
-                let block = Arc::new(
-                    SplitRowBlock::new(self.view.clone(), &self.row_v2_materialization.borrow())
-                        .unwrap_or_else(|error| {
-                            panic!("failed to prepare SplitColumnsBlock row view: {:?}", error)
-                        }),
-                );
+                let block = Arc::new(SplitRowBlock::new(self.view.clone()).unwrap_or_else(
+                    |error| panic!("failed to prepare SplitColumnsBlock row view: {:?}", error),
+                ));
                 *cached = Some(block.clone());
                 block
             }
         };
         Some(RowValueEntry {
             value: block
-                .row_value(entry.row, &self.row_v2_materialization.borrow())
+                .row_value(entry.row, summary.logical_len)
                 .unwrap_or_else(|error| {
                     panic!("failed to index SplitColumnsBlock row view: {:?}", error)
                 }),
@@ -863,9 +867,10 @@ impl BlockIterator for SplitColumnsBlockIterator {
             RecordKind::Tombstone => 0,
             RecordKind::RowV2Columns => self
                 .view
-                .row_value_len_for_entry(entry, &mut self.row_v2_materialization.borrow_mut())
+                .row_summary(entry)
+                .map(|summary| summary.logical_len)
                 .unwrap_or_else(|error| {
-                    panic!("failed to prepare SplitColumnsBlock RowV2: {:?}", error)
+                    panic!("failed to read SplitColumnsBlock row summary: {:?}", error)
                 }),
         }
     }

@@ -29,10 +29,12 @@ use super::{
     split_columns_block_builder::SplitColumnsBlockBuilder,
     split_columns_block_codec::{
         BLOB_REF_WIRE_LEN, BlockMode, COLUMN_HAS_AUX, COLUMN_INLINE_VALUE, COLUMN_RANK_ENTRY_LEN,
-        COLUMN_VALUE_SHIFT, HEADER_BLOB_REFS_OFFSET, HEADER_BLOCK_MODE_OFFSET, HEADER_FLAGS_OFFSET,
-        HEADER_KEY_END_WIDTH_OFFSET, HEADER_KEY_SUFFIXES_OFFSET, HEADER_MAGIC_OFFSET,
-        HEADER_MODE_PARAMETER_OFFSET, HEADER_MODE_SECTION_1_OFFSET, HEADER_MODE_SECTION_2_OFFSET,
+        COLUMN_VALUE_SHIFT, HAS_ROW_SUMMARIES_FLAG, HEADER_BLOB_REFS_OFFSET,
+        HEADER_BLOCK_MODE_OFFSET, HEADER_FLAGS_OFFSET, HEADER_KEY_END_WIDTH_OFFSET,
+        HEADER_KEY_SUFFIXES_OFFSET, HEADER_MAGIC_OFFSET, HEADER_MODE_PARAMETER_OFFSET,
+        HEADER_MODE_SECTION_1_OFFSET, HEADER_MODE_SECTION_2_OFFSET,
         HEADER_RAW_VALUE_OFFSET_WIDTH_OFFSET, HEADER_RAW_VALUES_OFFSET, HEADER_ROW_AREA_OFFSET,
+        HEADER_ROW_PRESENT_COUNT_WIDTH_OFFSET, HEADER_ROW_VALUE_LEN_WIDTH_OFFSET,
         HEADER_USER_META_MODE_OFFSET, HEADER_USER_METAS_OFFSET, HEADER_VERSION_WIDTH_OFFSET,
         HYBRID_EXTERNAL_BASE_TOKEN, HYBRID_EXTERNAL_ESCAPE_TOKEN, HYBRID_REFERENCED_FLAG,
         RANK_CHECKPOINT_STRIDE, ROW_RANK_ENTRY_LEN, RecordKind, RowV2ColumnValueEncoding,
@@ -615,12 +617,31 @@ fn raw_value_offset_layout(block: &[u8], row_count: usize) -> (usize, usize, usi
         .filter(|tag| **tag & 0b11 == RecordKind::RawValue as u8)
         .count();
     let offset_width = usize::from(block[HEADER_RAW_VALUE_OFFSET_WIDTH_OFFSET]);
-    (tags_end, raw_count, offset_width)
+    let summary_width = usize::from(block[HEADER_ROW_VALUE_LEN_WIDTH_OFFSET])
+        + usize::from(block[HEADER_ROW_PRESENT_COUNT_WIDTH_OFFSET]);
+    (
+        tags_end + row_count * summary_width,
+        raw_count,
+        offset_width,
+    )
 }
 
 fn row_rank_checkpoint(block: &[u8], row_count: usize, checkpoint: usize) -> usize {
     let (offsets_start, raw_count, offset_width) = raw_value_offset_layout(block, row_count);
     offsets_start + raw_count * offset_width + checkpoint * ROW_RANK_ENTRY_LEN
+}
+
+fn row_summary_streams(block: &[u8], row_count: usize) -> [(usize, usize); 2] {
+    let row_area = LittleEndian::read_u32(&block[HEADER_ROW_AREA_OFFSET..]) as usize;
+    let key_width = usize::from(block[HEADER_KEY_END_WIDTH_OFFSET]);
+    let version_width = usize::from(block[HEADER_VERSION_WIDTH_OFFSET]);
+    let lengths_start = row_area + row_count * (key_width + version_width + 1);
+    let length_width = usize::from(block[HEADER_ROW_VALUE_LEN_WIDTH_OFFSET]);
+    let count_width = usize::from(block[HEADER_ROW_PRESENT_COUNT_WIDTH_OFFSET]);
+    [
+        (lengths_start, length_width),
+        (lengths_start + row_count * length_width, count_width),
+    ]
 }
 
 #[test]
@@ -1100,7 +1121,7 @@ fn split_hybrid_scan_preserves_values_across_checkpoints_and_navigation() {
 }
 
 #[test]
-fn split_hybrid_length_prepares_once_and_value_encodes_once() {
+fn split_hybrid_length_needs_no_preparation_and_value_encodes_once() {
     let rows = rows_with_implicit_and_inline_columns();
     for selected in [&[][..], &[5][..], &[2, 5, 1000][..]] {
         let block = build_block_with_implicit_columns(&rows, selected);
@@ -1111,14 +1132,14 @@ fn split_hybrid_length_prepares_once_and_value_encodes_once() {
             let expected = Value::decode(encoded);
             assert_eq!(iter.value_version(), expected.version);
             assert_eq!(iter.value_meta(), expected.meta);
-            assert_eq!(iter.materialization_counts(), (row, encodings));
+            assert_eq!(iter.materialization_counts(), (encodings, encodings));
 
             assert_eq!(iter.value_len(), expected.value_len());
             assert_eq!(iter.value_len(), expected.value_len());
-            assert_eq!(iter.materialization_counts(), (row + 1, encodings));
+            assert_eq!(iter.materialization_counts(), (encodings, encodings));
 
-            // Length-only rows must still advance column ranks exactly once.
-            // Exercise absent/NULL rows and both 64-row checkpoints this way.
+            // Length-only rows do not advance materialization cursors. A later
+            // value read must still handle absent/NULL rows and checkpoints.
             if !row.is_multiple_of(3) {
                 let value = iter.value();
                 assert_eq!(value.get_value(), expected.get_value());
@@ -1127,7 +1148,7 @@ fn split_hybrid_length_prepares_once_and_value_encodes_once() {
                 assert_eq!(iter.value().get_value().as_ptr(), pointer);
                 assert_eq!(value.get_value(), expected.get_value());
                 encodings += 1;
-                assert_eq!(iter.materialization_counts(), (row + 1, encodings));
+                assert_eq!(iter.materialization_counts(), (encodings, encodings));
             }
             iter.next();
         }
@@ -1165,22 +1186,22 @@ fn split_hybrid_length_prepares_once_and_value_encodes_once() {
 }
 
 #[test]
-fn split_hybrid_prepared_length_keeps_output_empty_until_encoded() {
+fn split_hybrid_summary_does_not_prepare_the_row_for_point_get() {
     let rows = rows_with_implicit_and_inline_columns();
     let block = build_block_with_implicit_columns(&rows, &[5]);
     let view = SplitColumnsBlockView::open(Bytes::from(block)).unwrap();
-    let mut buffer = RowV2MaterializationBuffer::default();
     let mut output = Vec::new();
     for row in [0, 1, 2, 63, 64, 65, 127, 128, 129, 0] {
+        let mut buffer = RowV2MaterializationBuffer::default();
         let entry = view.row_entry(row).unwrap();
         let expected = Value::decode(&rows[row].1);
         let before = buffer.work_counts();
         assert_eq!(
-            view.row_value_len_for_entry(entry, &mut buffer).unwrap(),
+            view.row_summary(entry).unwrap().logical_len,
             expected.value_len()
         );
         assert!(buffer.value().is_empty());
-        assert_eq!(buffer.work_counts(), (before.0 + 1, before.1));
+        assert_eq!(buffer.work_counts(), before);
 
         // Point gets encode into the caller's allocation and leave the
         // iterator's RowV2 allocation unmaterialized.
@@ -1198,7 +1219,91 @@ fn split_hybrid_prepared_length_keeps_output_empty_until_encoded() {
 }
 
 #[test]
-fn split_full_projection_reuses_prepared_row_on_the_byte_path() {
+fn split_hybrid_row_summaries_preserve_lengths_and_counts_at_width_boundaries() {
+    for (column_count, value_len, length_width, count_width) in [
+        (1, 8, 1, 1),
+        (1, 300, 2, 1),
+        (1, 70_000, 4, 1),
+        (300, 1, 2, 2),
+    ] {
+        let columns = (1..=column_count)
+            .map(|id| Column::new(id, ScalarValue::Bytes(Some(vec![b'x'; value_len]))))
+            .collect();
+        let rows = vec![
+            (
+                encode_row_key(320, 1),
+                encoded_value(0, &[], 1, &encode_row(columns)),
+            ),
+            (
+                encode_row_key(320, 2),
+                encoded_value(
+                    0,
+                    &[],
+                    2,
+                    &encode_row(vec![Column::new(1, ScalarValue::Bytes(None))]),
+                ),
+            ),
+            (
+                encode_row_key(320, 3),
+                encoded_value(0, &[], 3, &encode_row(Vec::new())),
+            ),
+        ];
+        let block = build_block_with_implicit_columns(&rows, &[]);
+        assert_eq!(block[HEADER_ROW_VALUE_LEN_WIDTH_OFFSET], length_width);
+        assert_eq!(block[HEADER_ROW_PRESENT_COUNT_WIDTH_OFFSET], count_width);
+        let view = SplitColumnsBlockView::open(Bytes::copy_from_slice(&block)).unwrap();
+        for (row, present_count) in [column_count as usize, 1, 0].iter().copied().enumerate() {
+            let summary = view.row_summary(view.row_entry(row).unwrap()).unwrap();
+            assert_eq!(summary.logical_len, Value::decode(&rows[row].1).value_len());
+            assert_eq!(summary.present_count, present_count);
+        }
+        assert_round_trip(&block, &rows);
+    }
+}
+
+#[test]
+fn split_hybrid_rejects_inconsistent_row_summaries_when_materializing() {
+    let rows = rows_with_implicit_and_inline_columns();
+    let block = build_block_with_implicit_columns(&rows, &[5]);
+    for (stream_start, _) in row_summary_streams(&block, rows.len()) {
+        let mut corrupted = block.clone();
+        // Both replacements remain within the legal summary bounds. Their
+        // disagreement with field data is detected only during full-row access.
+        corrupted[stream_start] ^= 1;
+        let view = SplitColumnsBlockView::open(Bytes::from(corrupted)).unwrap();
+        let entry = view.row_entry(0).unwrap();
+        view.row_summary(entry).unwrap();
+        let mut materialization = RowV2MaterializationBuffer::default();
+        let error = view
+            .materialize_row_for_entry(entry, &mut materialization)
+            .unwrap_err();
+        assert!(error.to_string().contains("row summary"));
+        assert!(materialization.value().is_empty());
+    }
+}
+
+#[test]
+fn split_hybrid_rejects_row_summaries_for_non_row_v2_records() {
+    let mut rows = rows_with_implicit_and_inline_columns();
+    rows[1].1 = encoded_value(0, &[], 2, b"raw-value");
+    rows[2].1 = encoded_value(BIT_DELETE, &[], 3, &[]);
+    rows[3].1 = encoded_value(BIT_BLOB_REF, &[], 4, &[0; BLOB_REF_WIRE_LEN]);
+    let block = build_block_with_implicit_columns(&rows, &[5]);
+    assert_round_trip(&block, &rows);
+    for (stream_start, width) in row_summary_streams(&block, rows.len()) {
+        for row in 1..=3 {
+            for plane in 0..width {
+                assert_eq!(block[stream_start + plane * rows.len() + row], 0);
+            }
+            let mut corrupted = block.clone();
+            corrupted[stream_start + row] = 1;
+            SplitColumnsBlockView::open(Bytes::from(corrupted)).unwrap_err();
+        }
+    }
+}
+
+#[test]
+fn split_full_projection_selects_the_byte_path_without_preparing_the_row() {
     let rows = vec![
         (
             encode_row_key(319, 1),
@@ -1231,10 +1336,10 @@ fn split_full_projection_reuses_prepared_row_on_the_byte_path() {
         let mut iter = open_block_iterator(Bytes::from(body));
         iter.seek_to_first();
 
-        // Explicit NULL counts as present. A full projection allocates no view
-        // directory and leaves the prepared descriptors for legacy value().
+        // Explicit NULL counts as present. Choosing the byte path allocates no
+        // view directory and does not prepare the row until value() is called.
         assert!(iter.row_value(3).is_none());
-        assert_eq!(iter.materialization_counts(), (1, 0));
+        assert_eq!(iter.materialization_counts(), (0, 0));
         assert_eq!(iter.row_view_owner_count(), None);
         assert_eq!(
             iter.value().get_value(),
@@ -1248,20 +1353,73 @@ fn split_full_projection_reuses_prepared_row_on_the_byte_path() {
         );
         assert_eq!(iter.materialization_counts(), (1, 1));
 
-        // A narrower projection can retain the same prepared row without
-        // another preparation or encoding, even after byte access.
+        // A narrower projection can retain a row view without another
+        // preparation or encoding, even after byte access.
         assert!(iter.row_value(2).is_some());
         assert_eq!(iter.materialization_counts(), (1, 1));
 
         // Missing fields are excluded from the next row's present count.
         iter.next();
         assert!(iter.row_value(1).is_none());
-        assert_eq!(iter.materialization_counts(), (2, 1));
+        assert_eq!(iter.materialization_counts(), (1, 1));
         assert_eq!(
             iter.value().get_value(),
             Value::decode(&rows[1].1).get_value()
         );
         assert_eq!(iter.materialization_counts(), (2, 2));
+    }
+}
+
+#[test]
+fn split_row_views_prepare_inline_fields_only_when_requested() {
+    let rows = rows_with_implicit_and_inline_columns();
+    let block = build_block_with_implicit_columns(&rows, &[5]);
+    let mut iter = open_block_iterator(Bytes::from(block));
+    let mut retained = Vec::new();
+    let mut scratch = Vec::new();
+
+    // These selected-column cells cover a value, a missing field, and NULL.
+    // Neither keeping a view nor reading its column cell needs inline fields.
+    for index in [0, 63, 64] {
+        iter.seek(InnerKey::from_inner_buf(&rows[index].0));
+        assert_eq!(iter.value_len(), Value::decode(&rows[index].1).value_len());
+        let value = iter.row_value(0).unwrap().value;
+        let RowValue::Columns(row) = &value else {
+            panic!("mixed Hybrid row must retain field access");
+        };
+        let expected = Value::decode(&rows[index].1);
+        let expected_row = RowSlice::from_bytes(expected.get_value()).unwrap();
+        let expected_cell = match index {
+            63 => RowCell::Missing,
+            64 => RowCell::Null,
+            _ => RowCell::Value(expected_row.get(5).unwrap().unwrap()),
+        };
+        assert_eq!(row.cell(5, &mut scratch).unwrap(), expected_cell);
+        assert_eq!(iter.indexed_inline_rows(), 0);
+        assert_eq!(iter.materialization_counts(), (0, 0));
+        retained.push(value);
+    }
+
+    let RowValue::Columns(first) = &retained[0] else {
+        unreachable!();
+    };
+    for id in [1000, 2, 1000, 1] {
+        let expected = Value::decode(&rows[0].1);
+        let expected_row = RowSlice::from_bytes(expected.get_value()).unwrap();
+        let expected_cell = expected_row
+            .get(id)
+            .unwrap()
+            .map_or(RowCell::Missing, RowCell::Value);
+        assert_eq!(first.cell(id, &mut scratch).unwrap(), expected_cell);
+        assert_eq!(iter.indexed_inline_rows(), 1);
+        assert_eq!(iter.materialization_counts(), (0, 0));
+    }
+    drop(iter);
+    for (value, index) in retained.into_iter().zip([0, 63, 64]) {
+        assert_eq!(
+            value.try_into_bytes().unwrap(),
+            Value::decode(&rows[index].1).get_value()
+        );
     }
 }
 
@@ -1282,7 +1440,7 @@ fn split_row_views_preserve_cells_after_iterator_navigation_and_drop() {
             assert_eq!(entry.value.len(), expected.value_len());
             retained.push((row, entry.value));
         }
-        assert_eq!(iter.materialization_counts().1, 0);
+        assert_eq!(iter.materialization_counts(), (0, 0));
         drop(iter);
 
         // These views own their backing even after backward seeks and after
@@ -1337,8 +1495,8 @@ fn split_row_views_index_inline_fields_for_arbitrary_projection_order() {
             )
         })
         .collect::<Vec<_>>();
-    // Interleaved selected IDs exercise the merge that excludes column-owned
-    // fields from each row's inline index, including absent selected cells.
+    // Interleaved selected IDs exercise lookups across inline and column-owned
+    // fields, including absent selected cells.
     let selected = (1..=1000u32).step_by(2).collect::<Vec<_>>();
     let body = build_block_with_implicit_columns(&rows, &selected);
     let mut iter = open_block_iterator(Bytes::from(body));
@@ -1348,7 +1506,8 @@ fn split_row_views_index_inline_fields_for_arbitrary_projection_order() {
         retained.push(iter.row_value(0).unwrap().value);
         iter.next();
     }
-    assert_eq!(iter.materialization_counts().1, 0);
+    assert_eq!(iter.materialization_counts(), (0, 0));
+    assert_eq!(iter.indexed_inline_rows(), 0);
     drop(iter);
 
     let mut scratch = Vec::new();
@@ -1412,7 +1571,7 @@ fn split_row_views_preserve_empty_and_byte_plane_cells() {
             assert_eq!(row.cell(4, &mut scratch).unwrap(), RowCell::Missing);
             iter.next();
         }
-        assert_eq!(iter.materialization_counts().1, 0);
+        assert_eq!(iter.materialization_counts(), (0, 0));
     }
 }
 
@@ -1424,8 +1583,18 @@ fn split_row_views_reject_inline_ids_owned_by_columns() {
     block[row_records + 1] = 5 << 1;
     let mut iter = open_block_iterator(Bytes::from(block));
     iter.seek_to_first();
-    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| iter.row_value(0))).is_err());
-    assert_eq!(iter.materialization_counts().1, 0);
+    let RowValue::Columns(row) = iter.row_value(0).unwrap().value else {
+        panic!("mixed Hybrid row must retain field access");
+    };
+    // Column access does not inspect unrelated inline bytes. A request for an
+    // inline field validates its record and rejects the duplicated selected ID.
+    let mut scratch = Vec::new();
+    assert!(matches!(
+        row.cell(5, &mut scratch).unwrap(),
+        RowCell::Value(_)
+    ));
+    row.cell(2, &mut scratch).unwrap_err();
+    assert_eq!(iter.materialization_counts(), (0, 0));
 }
 
 #[test]
@@ -1497,10 +1666,9 @@ fn split_hybrid_scan_rejects_trailing_record_bytes_and_clears_cursors() {
         let view = SplitColumnsBlockView::open(Bytes::from(block)).unwrap();
         let mut buffer = RowV2MaterializationBuffer::default();
         let first = view.row_entry(0).unwrap();
-        view.row_value_len_for_entry(first, &mut buffer).unwrap();
         view.materialize_row_for_entry(first, &mut buffer).unwrap();
         assert_eq!(buffer.value(), Value::decode(&rows[0].1).get_value());
-        view.row_value_len_for_entry(view.row_entry(1).unwrap(), &mut buffer)
+        view.materialize_row_for_entry(view.row_entry(1).unwrap(), &mut buffer)
             .unwrap_err();
         assert!(buffer.value().is_empty());
         // A failed row must not leave a cursor eligible for the next read.
@@ -2109,12 +2277,12 @@ fn split_hybrid_old_version_block_returns_exact_row_v2_values() {
 
     let mut old_iter = open_block_iterator(old_block);
     old_iter.seek_to_first();
-    for (row, encoded) in values.iter().skip(1).enumerate() {
+    for encoded in values.iter().skip(1) {
         let expected = Value::decode(encoded);
         assert_eq!(old_iter.value_version(), expected.version);
         assert_eq!(old_iter.value_meta(), expected.meta);
         assert_eq!(old_iter.value_len(), expected.value_len());
-        assert_eq!(old_iter.materialization_counts(), (row + 1, 0));
+        assert_eq!(old_iter.materialization_counts(), (0, 0));
         old_iter.next();
     }
     assert!(matches!(old_iter.error(), Some(crate::table::Error::Eof)));
@@ -2122,12 +2290,12 @@ fn split_hybrid_old_version_block_returns_exact_row_v2_values() {
     while old_iter.value_version() > 128 {
         old_iter.next();
     }
-    assert_eq!(old_iter.materialization_counts(), (values.len() - 1, 0));
+    assert_eq!(old_iter.materialization_counts(), (0, 0));
     assert_eq!(
         old_iter.value().get_value(),
         Value::decode(&values[192 - 128]).get_value()
     );
-    assert_eq!(old_iter.materialization_counts(), (values.len(), 1));
+    assert_eq!(old_iter.materialization_counts(), (1, 1));
 
     let mut newest = values[0].clone();
     newest[0] |= BIT_HAS_OLD_VERSION;
@@ -3502,12 +3670,14 @@ fn split_rank_checkpoints_cover_exact_stride_boundaries() {
         let version_width = usize::from(block[HEADER_VERSION_WIDTH_OFFSET]);
         let (raw_offsets_start, raw_count, raw_offset_width) =
             raw_value_offset_layout(&block, row_count);
+        let summary_width = usize::from(block[HEADER_ROW_VALUE_LEN_WIDTH_OFFSET])
+            + usize::from(block[HEADER_ROW_PRESENT_COUNT_WIDTH_OFFSET]);
         assert_eq!(
             raw_offsets_start,
-            row_area + row_count * (key_width + version_width + 1)
+            row_area + row_count * (key_width + version_width + 1 + summary_width)
         );
-        let fixed_streams =
-            row_count * (key_width + version_width + 1) + raw_count * raw_offset_width;
+        let fixed_streams = row_count * (key_width + version_width + 1 + summary_width)
+            + raw_count * raw_offset_width;
         assert_eq!(
             mode_directory - row_area - fixed_streams,
             row_count.div_ceil(RANK_CHECKPOINT_STRIDE) * ROW_RANK_ENTRY_LEN,
@@ -3780,7 +3950,7 @@ fn split_rejects_nonzero_mode_reserved_bytes_and_unknown_mode() {
         encoded_value(0, &[], 1, &row),
     )]);
     let mut reserved = block.clone();
-    reserved[HEADER_BLOCK_MODE_OFFSET + 1] = 1;
+    reserved[HEADER_BLOCK_MODE_OFFSET + 3] = 1;
     SplitColumnsBlockView::open(Bytes::from(reserved)).unwrap_err();
 
     for mode in [1, 2, 3, u8::MAX] {
@@ -3788,6 +3958,54 @@ fn split_rejects_nonzero_mode_reserved_bytes_and_unknown_mode() {
         unknown_mode[HEADER_BLOCK_MODE_OFFSET] = mode;
         let error = SplitColumnsBlockView::open(Bytes::from(unknown_mode)).unwrap_err();
         assert!(error.to_string().contains("unknown block mode"));
+    }
+}
+
+#[test]
+fn split_rejects_row_summary_flags_and_widths_inconsistent_with_block_mode() {
+    let rows = rows_with_implicit_and_inline_columns();
+    let hybrid = build_block_with_implicit_columns(&rows, &[5]);
+    let flags = LittleEndian::read_u16(&hybrid[HEADER_FLAGS_OFFSET..]);
+    assert_ne!(flags & HAS_ROW_SUMMARIES_FLAG, 0);
+    let mut missing_flag = hybrid.clone();
+    LittleEndian::write_u16(
+        &mut missing_flag[HEADER_FLAGS_OFFSET..],
+        flags & !HAS_ROW_SUMMARIES_FLAG,
+    );
+    SplitColumnsBlockView::open(Bytes::from(missing_flag)).unwrap_err();
+
+    for offset in [
+        HEADER_ROW_VALUE_LEN_WIDTH_OFFSET,
+        HEADER_ROW_PRESENT_COUNT_WIDTH_OFFSET,
+    ] {
+        for width in [0, 3, 8] {
+            let mut corrupted = hybrid.clone();
+            corrupted[offset] = width;
+            SplitColumnsBlockView::open(Bytes::from(corrupted)).unwrap_err();
+        }
+    }
+
+    let raw = build_block_with_default_layouts(&[(
+        b"k".to_vec(),
+        encoded_value(0, &[], 1, b"raw-value"),
+    )]);
+    assert_eq!(raw[HEADER_BLOCK_MODE_OFFSET], BlockMode::Raw as u8);
+    let flags = LittleEndian::read_u16(&raw[HEADER_FLAGS_OFFSET..]);
+    assert_eq!(flags & HAS_ROW_SUMMARIES_FLAG, 0);
+    let mut unexpected_flag = raw.clone();
+    LittleEndian::write_u16(
+        &mut unexpected_flag[HEADER_FLAGS_OFFSET..],
+        flags | HAS_ROW_SUMMARIES_FLAG,
+    );
+    SplitColumnsBlockView::open(Bytes::from(unexpected_flag)).unwrap_err();
+    for offset in [
+        HEADER_ROW_VALUE_LEN_WIDTH_OFFSET,
+        HEADER_ROW_PRESENT_COUNT_WIDTH_OFFSET,
+    ] {
+        assert_eq!(raw[offset], 0);
+        let mut corrupted = raw.clone();
+        corrupted[offset] = 1;
+        SplitColumnsBlockView::open(Bytes::from(corrupted)).unwrap_err();
     }
 }
 

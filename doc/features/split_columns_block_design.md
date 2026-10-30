@@ -75,7 +75,7 @@ relative to the start of the body.
 +------------------------------------------------------------+
 | Common key prefix                                          |
 +------------------------------------------------------------+
-| Row metadata: key ends, version deltas, tags, raw ends, rank |
+| Row metadata: key ends, versions, tags, extents, row stats   |
 +------------------------------------------------------------+
 | Mode section 1: optional row ends, then column directory     |
 +------------------------------------------------------------+
@@ -120,8 +120,12 @@ bounding the work needed to recover an offset.
 
 User metadata is omitted when empty, stored at a fixed width when every record
 has the same nonzero length, or addressed through an offset array otherwise.
-RowV2Columns records do not persist their original logical value length; readers
-derive it from field states and lengths.
+Hybrid also stores the original RowV2 byte length and present-field count in two
+arrays indexed by physical row number. Each array uses byte planes with a
+block-wide width of 1, 2, or 4 bytes. The count includes explicit NULLs and
+excludes missing fields; other record kinds have zero entries in both arrays.
+These values are available while writing and let readers account for bytes and
+choose a read path without inspecting fields. Raw mode needs neither array.
 
 ### Hybrid row records
 
@@ -293,17 +297,16 @@ these operations:
 | Operation | Work for a converted Split row |
 | --- | --- |
 | `version()` / `meta()` | Read version or flags without parsing fields or encoding RowV2. |
-| `value_len()` | Prepare field descriptors and calculate the exact logical payload length, excluding the Value header and user metadata. No RowV2 encoding. |
-| `value()` | Reuse prepared descriptors and encode the complete RowV2 payload when needed. |
+| `value_len()` | Read the stored RowV2 length, excluding the Value header and user metadata. No field traversal or RowV2 encoding. |
+| `value()` | Prepare field descriptors and encode the complete RowV2 payload when needed. |
 | `row_value(Q)` | Offer a field-addressable row for a projection of `Q` stored fields; unsupported rows and count-based fallbacks use `value()`. |
 
 Table, Concat, Merge, and prefixed-row iterators delegate these operations to the
-active child. Ordering and MVCC filtering use metadata; statistics use logical
-length. Length accounting can still prepare a row that is later skipped, but it
-does not require copying that row into RowV2. `has_newer` shares the LSM lookup
-order and checks SST version metadata without reconstructing a value or
-resolving its BlobRef. A lookup returning the value still performs the required
-reconstruction or blob read.
+active child. Ordering, MVCC filtering, and exact length accounting use metadata
+without preparing row fields. `has_newer` shares the LSM lookup order and checks
+SST version metadata without reconstructing a value or resolving its BlobRef.
+A lookup returning the value still performs the required reconstruction or
+blob read.
 
 ### Preparing and reconstructing a row
 
@@ -312,11 +315,12 @@ number, and locates their values through rank and offsets. It merges both
 sources by column ID and computes the RowV2 layout. Encoding then writes the
 non-NULL IDs, NULL IDs, offsets, and original cell bytes.
 
-The iterator owns three states for its current row: unprepared, prepared, and
-materialized. Repeated length requests reuse the layout; a later value request
-reuses its descriptors; repeated value requests reuse encoded bytes. Logical
-payload length is separate from valid output length so a prepared row cannot
-expose an older row's buffer.
+Preparation is needed only for complete bytes. The iterator owns three states
+for its current row: unprepared, prepared, and materialized. Encoding reuses the
+prepared descriptors; repeated value requests reuse encoded bytes. Metadata
+and row-view access do not advance these states. Logical payload length is
+separate from valid output length so an unmaterialized row cannot expose an
+older row's buffer.
 
 Successful preparation commits forward column cursors once. Reading the exact
 next physical row can reuse them; skips, seeks, reverse movement, block changes,
@@ -336,11 +340,12 @@ count because stored cells take precedence over key values. `None` retains byte
 access for ordinary KV scans and IndexScan. Get, BatchGet, and TableScan point
 ranges also retain their existing byte interfaces.
 
-For each convertible row, preparation gives its present-field count `P`, including
-explicit NULLs and excluding missing fields. When `Q >= P`, Split reuses the
-prepared layout to encode RowV2 through the byte path; otherwise it returns a
-row view. This is a cost heuristic, not an ID-coverage check: a sparse row can
-use bytes even when the requested IDs differ from its present IDs.
+For each convertible row, metadata gives its present-field count `P`, including
+explicit NULLs and excluding missing fields. When `Q >= P`, Split prepares and
+encodes RowV2 through the byte path; otherwise it returns a row view without
+preparing the complete row. This is a cost heuristic, not an ID-coverage check:
+a sparse row can use bytes even when the requested IDs differ from its present
+IDs.
 
 `RowValue` carries either owned bytes or a row reference backed by an immutable
 block. The shared `RowBlock` contract exposes encoded field access and complete
@@ -348,12 +353,12 @@ row encoding; Split offsets and directory entries remain private to kvengine.
 Merge and version filtering retain the existing iterator flow. Only visible
 rows reach the storage scanner and then the executor's batch.
 
-The first retained row view creates a shared `SplitRowBlock` with the original
-block view, directory descriptors already validated during preparation, and
-compact sorted column IDs. Row references retain this owner and a physical row
-number. Present inline fields get a compact ID and value-range index from the
-prepared descriptors; column-only rows need no per-row index. These references
-outlive iterator movement, cache eviction, and scanner destruction. The parsed
+The first retained row view creates a shared `SplitRowBlock` and independently
+decodes and validates the column directory once. Row references retain this
+owner and a physical row number. The first access to an inline field parses
+only that row's inline record and caches its ID and value-range index; accesses
+to selected columns do not initialize this index. These references outlive
+iterator movement, cache eviction, and scanner destruction. The parsed
 directory belongs to the request and its retained rows. It does not enlarge the
 global block cache and is not created for byte fallbacks or ordinary point reads.
 
@@ -370,10 +375,10 @@ fields have no entry. Byte-plane values use reusable cell scratch. SQL defaults,
 handles, and virtual columns remain the executor's responsibility. Byte-backed
 rows use the existing decoder, so a batch may mix either representation.
 
-Retained row views avoid full RowV2 encoding and reparsing until a caller
-explicitly requests bytes. Exact length accounting still prepares the row layout,
-and block loading still reads the whole block. A storage or decode error preserves
-the complete successful prefix of the output batch.
+Retained row views avoid complete-row preparation, RowV2 encoding, and reparsing
+until a caller explicitly requests bytes. Length accounting reads persisted
+metadata. Block loading still reads the whole block. A storage or decode error
+preserves the complete successful prefix of the output batch.
 
 ### Block cache and validation
 
@@ -411,10 +416,11 @@ The SST property `data_block_format = 2` selects SplitColumnsBlock; a missing
 property selects BlockV1. Unknown format IDs are errors. The Split body uses
 `SPLT` magic and mode values `Raw = 0` and `Hybrid = 4`.
 
-The current Split body replaces an earlier layout while retaining format ID 2
-and `SPLT`. Earlier Split files are unsupported, and these identifiers cannot
-distinguish the two layouts. Those files must be removed or rewritten by a
-compatible reader before deploying this layout. Existing BlockV1 files remain
+The current Split body replaces earlier layouts while retaining format ID 2
+and `SPLT`. Hybrid requires the row-metadata feature flag and rejects blocks
+without it; there is no legacy Hybrid reader. Earlier unsupported Split files
+must be removed or rewritten by a compatible reader before deploying this
+layout. Raw mode encoding is unchanged, and existing BlockV1 files remain
 readable.
 
 All readers must support Split before it is enabled. Remote compaction requires

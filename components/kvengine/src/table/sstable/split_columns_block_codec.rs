@@ -57,14 +57,20 @@ pub(super) const HAS_COLUMNS_FLAG: u16 = 1 << 0;
 pub(super) const HAS_BLOB_REFS_FLAG: u16 = 1 << 1;
 pub(super) const HAS_OLD_VERSIONS_FLAG: u16 = 1 << 2;
 pub(super) const HAS_USER_METAS_FLAG: u16 = 1 << 3;
-pub(super) const KNOWN_FLAGS: u16 =
-    HAS_COLUMNS_FLAG | HAS_BLOB_REFS_FLAG | HAS_OLD_VERSIONS_FLAG | HAS_USER_METAS_FLAG;
+pub(super) const HAS_ROW_SUMMARIES_FLAG: u16 = 1 << 4;
+pub(super) const KNOWN_FLAGS: u16 = HAS_COLUMNS_FLAG
+    | HAS_BLOB_REFS_FLAG
+    | HAS_OLD_VERSIONS_FLAG
+    | HAS_USER_METAS_FLAG
+    | HAS_ROW_SUMMARIES_FLAG;
 pub(super) const KNOWN_META_BITS: u8 = BIT_DELETE | BIT_HAS_OLD_VERSION | BIT_BLOB_REF;
 
 pub(super) const HEADER_MAGIC_OFFSET: usize = 0;
 pub(super) const HEADER_FLAGS_OFFSET: usize = 4;
 pub(super) const HEADER_ROW_COUNT_OFFSET: usize = 6;
 pub(super) const HEADER_BLOCK_MODE_OFFSET: usize = 10;
+pub(super) const HEADER_ROW_VALUE_LEN_WIDTH_OFFSET: usize = 11;
+pub(super) const HEADER_ROW_PRESENT_COUNT_WIDTH_OFFSET: usize = 12;
 pub(super) const HEADER_COMMON_PREFIX_LEN_OFFSET: usize = 14;
 pub(super) const HEADER_KEY_END_WIDTH_OFFSET: usize = 18;
 pub(super) const HEADER_VERSION_WIDTH_OFFSET: usize = 19;
@@ -399,6 +405,13 @@ pub(super) struct RowEntry {
     pub(super) kind: RecordKind,
 }
 
+/// Logical metadata for a converted row, independent of its field placement.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RowSummary {
+    pub(super) logical_len: usize,
+    pub(super) present_count: usize,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ColumnLayout {
     row_count: usize,
@@ -479,12 +492,6 @@ enum RowMaterializationState {
 impl RowV2MaterializationBuffer {
     pub(super) fn value(&self) -> &[u8] {
         &self.value[..self.value_len]
-    }
-
-    /// Returns the present field count after preparing the current row,
-    /// including explicit NULL fields and excluding missing fields.
-    pub(super) fn present_column_count(&self) -> usize {
-        self.cells.len()
     }
 
     /// Returns whether the current row has encoded bytes in the output buffer.
@@ -892,6 +899,8 @@ pub(super) struct SplitColumnsBlockView {
     key_end_width: usize,
     version_width: usize,
     raw_value_offset_width: usize,
+    row_value_len_width: usize,
+    row_present_count_width: usize,
     raw_value_count: usize,
     user_meta_mode: u8,
     version_base: u64,
@@ -900,6 +909,8 @@ pub(super) struct SplitColumnsBlockView {
     version_deltas: Section,
     raw_value_offsets: Section,
     row_tags: Section,
+    row_value_lengths: Section,
+    row_present_counts: Section,
     rank_checkpoints: Section,
     mode_section_1: Section,
     mode_section_2: Section,
@@ -938,7 +949,7 @@ impl SplitColumnsBlockView {
         let row_count = checked_u32(data, HEADER_ROW_COUNT_OFFSET)?;
         let mode = BlockMode::from_wire(data[HEADER_BLOCK_MODE_OFFSET])
             .ok_or_else(|| invalid("unknown block mode"))?;
-        if data[HEADER_BLOCK_MODE_OFFSET + 1..HEADER_COMMON_PREFIX_LEN_OFFSET]
+        if data[HEADER_ROW_PRESENT_COUNT_WIDTH_OFFSET + 1..HEADER_COMMON_PREFIX_LEN_OFFSET]
             .iter()
             .any(|byte| *byte != 0)
         {
@@ -951,10 +962,23 @@ impl SplitColumnsBlockView {
         let common_prefix_len = checked_u32(data, HEADER_COMMON_PREFIX_LEN_OFFSET)?;
         let key_end_width = usize::from(data[HEADER_KEY_END_WIDTH_OFFSET]);
         let version_width = usize::from(data[HEADER_VERSION_WIDTH_OFFSET]);
-        // The width in this header field applies only to the sparse
-        // RawValue cumulative-end stream. Columnized RowV2 rows have no
-        // persisted logical length.
+        // Raw extents and logical RowV2 lengths have independent streams.
         let raw_value_offset_width = usize::from(data[HEADER_RAW_VALUE_OFFSET_WIDTH_OFFSET]);
+        let row_value_len_width = usize::from(data[HEADER_ROW_VALUE_LEN_WIDTH_OFFSET]);
+        let row_present_count_width = usize::from(data[HEADER_ROW_PRESENT_COUNT_WIDTH_OFFSET]);
+        let has_row_summaries = flags & HAS_ROW_SUMMARIES_FLAG != 0;
+        if has_row_summaries != (mode == BlockMode::Hybrid)
+            || if has_row_summaries {
+                !valid_width(row_value_len_width, &[1, 2, 4])
+                    || !valid_width(row_present_count_width, &[1, 2, 4])
+            } else {
+                row_value_len_width != 0 || row_present_count_width != 0
+            }
+        {
+            return Err(invalid(
+                "row summary flags, widths, and block mode disagree",
+            ));
+        }
         let user_meta_mode = data[HEADER_USER_META_MODE_OFFSET];
         if !valid_width(key_end_width, &[2, 4])
             || !valid_width(version_width, &[1, 2, 4, 8])
@@ -1000,6 +1024,12 @@ impl SplitColumnsBlockView {
             .checked_mul(version_width)
             .ok_or(Error::InvalidFileSize)?;
         let tags_len = row_count;
+        let row_value_lengths_len = row_count
+            .checked_mul(row_value_len_width)
+            .ok_or(Error::InvalidFileSize)?;
+        let row_present_counts_len = row_count
+            .checked_mul(row_present_count_width)
+            .ok_or(Error::InvalidFileSize)?;
         // Tags precede the sparse raw-length stream so its extent can be
         // determined without another header field.
         let tags_start = offsets[0]
@@ -1030,6 +1060,8 @@ impl SplitColumnsBlockView {
         let row_area_len = key_ends_len
             .checked_add(versions_len)
             .and_then(|len| len.checked_add(tags_len))
+            .and_then(|len| len.checked_add(row_value_lengths_len))
+            .and_then(|len| len.checked_add(row_present_counts_len))
             .and_then(|len| len.checked_add(raw_value_offsets_len))
             .and_then(|len| len.checked_add(ranks_len))
             .ok_or(Error::InvalidFileSize)?;
@@ -1181,9 +1213,23 @@ impl SplitColumnsBlockView {
                 .checked_add(tags_len)
                 .ok_or(Error::InvalidFileSize)?,
         );
-        let raw_value_offsets = Section::new(
+        let row_value_lengths = Section::new(
             row_tags.end,
             row_tags
+                .end
+                .checked_add(row_value_lengths_len)
+                .ok_or(Error::InvalidFileSize)?,
+        );
+        let row_present_counts = Section::new(
+            row_value_lengths.end,
+            row_value_lengths
+                .end
+                .checked_add(row_present_counts_len)
+                .ok_or(Error::InvalidFileSize)?,
+        );
+        let raw_value_offsets = Section::new(
+            row_present_counts.end,
+            row_present_counts
                 .end
                 .checked_add(raw_value_offsets_len)
                 .ok_or(Error::InvalidFileSize)?,
@@ -1199,6 +1245,8 @@ impl SplitColumnsBlockView {
             key_end_width,
             version_width,
             raw_value_offset_width,
+            row_value_len_width,
+            row_present_count_width,
             raw_value_count,
             user_meta_mode,
             version_base,
@@ -1207,6 +1255,8 @@ impl SplitColumnsBlockView {
             version_deltas,
             raw_value_offsets,
             row_tags,
+            row_value_lengths,
+            row_present_counts,
             rank_checkpoints,
             mode_section_1: Section::new(offsets[1], offsets[2]),
             mode_section_2: Section::new(offsets[2], offsets[3]),
@@ -1218,6 +1268,26 @@ impl SplitColumnsBlockView {
         };
         view.validate_rank_checkpoint_extents()?;
         view.validate_raw_value_extents()?;
+        if has_row_summaries {
+            for (row, tag) in view.row_tags.get(view.body()).iter().enumerate() {
+                if tag & ROW_TAG_KIND_MASK != RecordKind::RowV2Columns as u8
+                    && (read_byte_plane_packed_at(
+                        view.row_value_lengths.get(view.body()),
+                        row,
+                        row_count,
+                        row_value_len_width,
+                    )? != 0
+                        || read_byte_plane_packed_at(
+                            view.row_present_counts.get(view.body()),
+                            row,
+                            row_count,
+                            row_present_count_width,
+                        )? != 0)
+                {
+                    return Err(invalid("non-columnized row has a row summary"));
+                }
+            }
+        }
         Ok(view)
     }
 
@@ -1258,6 +1328,39 @@ impl SplitColumnsBlockView {
         self.mode == BlockMode::Hybrid
             && entry.kind == RecordKind::RowV2Columns
             && !self.is_referenced_layout()
+    }
+
+    /// Reads exact payload length and present-field count without decoding
+    /// cells.
+    pub(super) fn row_summary(&self, entry: RowEntry) -> Result<RowSummary> {
+        if self.mode != BlockMode::Hybrid
+            || entry.kind != RecordKind::RowV2Columns
+            || entry.row >= self.row_count
+        {
+            return Err(invalid("row summary requires a columnized row"));
+        }
+        let logical_len = read_byte_plane_packed_at(
+            self.row_value_lengths.get(self.body()),
+            entry.row,
+            self.row_count,
+            self.row_value_len_width,
+        )? as usize;
+        let present_count = read_byte_plane_packed_at(
+            self.row_present_counts.get(self.body()),
+            entry.row,
+            self.row_count,
+            self.row_present_count_width,
+        )? as usize;
+        if !(ROW_V2_HEADER_LEN..=MAX_COLUMNIZED_INPUT_BYTES).contains(&logical_len)
+            || present_count > 2 * u16::MAX as usize
+            || present_count > logical_len - ROW_V2_HEADER_LEN
+        {
+            return Err(invalid("row summary is out of range"));
+        }
+        Ok(RowSummary {
+            logical_len,
+            present_count,
+        })
     }
 
     fn cell_value<'a>(
@@ -2440,17 +2543,6 @@ impl SplitColumnsBlockView {
         result
     }
 
-    /// Returns the exact RowV2 payload length without encoding its bytes.
-    /// The collected cells and forward cursors are reused by a later value
-    /// read.
-    pub(super) fn row_value_len_for_entry(
-        &self,
-        entry: RowEntry,
-        buffer: &mut RowV2MaterializationBuffer,
-    ) -> Result<usize> {
-        Ok(self.prepare_row_for_entry(entry, buffer)?.encoded_len)
-    }
-
     fn prepare_row_for_entry(
         &self,
         entry: RowEntry,
@@ -2462,6 +2554,12 @@ impl SplitColumnsBlockView {
         buffer.clear_current_row();
         let result = (|| {
             let layout = self.collect_row_v2_for_entry(entry, buffer)?;
+            let summary = self.row_summary(entry)?;
+            if layout.encoded_len != summary.logical_len
+                || buffer.cells.len() != summary.present_count
+            {
+                return Err(invalid("row summary differs from reconstructed RowV2"));
+            }
             if self.has_implicit_columns() {
                 buffer.commit_column_cache(self.implicit_column_layout()?)?;
             }
@@ -2796,6 +2894,8 @@ pub(super) struct SplitRowBlock {
     // Search compact IDs without touching one large descriptor per probe.
     column_ids: Box<[u32]>,
     variable_ends: VariableColumnEnds,
+    #[cfg(test)]
+    inline_index_builds: std::sync::atomic::AtomicUsize,
 }
 
 /// Scan-owned cumulative ends, initialized only for columns whose values are
@@ -2886,23 +2986,19 @@ impl VariableColumnEnds {
 }
 
 impl SplitRowBlock {
-    /// Reuses descriptors validated while preparing the first retained row.
-    pub(super) fn new(
-        view: Arc<SplitColumnsBlockView>,
-        buffer: &RowV2MaterializationBuffer,
-    ) -> Result<Self> {
-        if buffer.cached_columns.len() != view.hybrid_column_count() {
-            return Err(invalid("row view directory has not been prepared"));
+    /// Parses shared lookup metadata without preparing any row's fields.
+    pub(super) fn new(view: Arc<SplitColumnsBlockView>) -> Result<Self> {
+        let mut columns = Vec::new();
+        if view.has_implicit_columns() {
+            view.decode_column_directory(view.implicit_column_layout()?, &mut columns)?;
         }
         Ok(Self {
-            variable_ends: VariableColumnEnds::new(&buffer.cached_columns)?,
+            variable_ends: VariableColumnEnds::new(&columns)?,
             view,
-            column_ids: buffer
-                .cached_columns
-                .iter()
-                .map(|column| column.id)
-                .collect(),
-            column_directory: buffer.cached_columns.clone().into_boxed_slice(),
+            column_ids: columns.iter().map(|column| column.id).collect(),
+            column_directory: columns.into_boxed_slice(),
+            #[cfg(test)]
+            inline_index_builds: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -2958,82 +3054,27 @@ impl SplitRowBlock {
             .count()
     }
 
-    /// Retains only row-owned descriptors from the already prepared row.
-    /// Selected fields keep using the shared column directory; their absent
-    /// states must never fall back to the inline index.
-    pub(super) fn row_value(
-        self: &Arc<Self>,
-        row: usize,
-        buffer: &RowV2MaterializationBuffer,
-    ) -> Result<RowValue> {
-        let layout = buffer
-            .prepared_layout_for(row)
-            .ok_or_else(|| invalid("row view has not been prepared"))?;
+    #[cfg(test)]
+    pub(super) fn indexed_inline_rows(&self) -> usize {
+        self.inline_index_builds
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Retains a row without parsing its cells. Inline records are indexed
+    /// only when a requested field belongs outside the selected columns.
+    pub(super) fn row_value(self: &Arc<Self>, row: usize, logical_len: usize) -> Result<RowValue> {
         if row >= self.view.row_count {
             return Err(invalid("row view index is out of range"));
         }
         if !self.view.has_row_records() {
-            return Ok(RowValue::from_columns(
-                self.clone(),
-                row,
-                layout.encoded_len,
-            ));
-        }
-
-        let mut inline_cells = Vec::with_capacity(
-            buffer
-                .cells
-                .len()
-                .saturating_sub(self.column_directory.len()),
-        );
-        let mut column_index = 0;
-        for cell in &buffer.cells {
-            while self
-                .column_directory
-                .get(column_index)
-                .is_some_and(|column| column.id < cell.id)
-            {
-                column_index += 1;
-            }
-            if self
-                .column_directory
-                .get(column_index)
-                .is_some_and(|column| column.id == cell.id)
-            {
-                continue;
-            }
-            let value = match (cell.state, cell.value) {
-                (RowV2CellState::Null, MaterializedValue::None) => None,
-                (RowV2CellState::Value, MaterializedValue::Contiguous { start, end }) => {
-                    if start > end || end > self.view.body_len() {
-                        return Err(invalid("inline row value extent is out of range"));
-                    }
-                    Some((
-                        u32::try_from(start).map_err(|_| invalid_file_size())?,
-                        u32::try_from(end).map_err(|_| invalid_file_size())?,
-                    ))
-                }
-                _ => return Err(invalid("inline row cell has an invalid representation")),
-            };
-            inline_cells.push(InlineCell { id: cell.id, value });
-        }
-        if inline_cells.is_empty() {
-            return Ok(RowValue::from_columns(
-                self.clone(),
-                row,
-                layout.encoded_len,
-            ));
+            return Ok(RowValue::from_columns(self.clone(), row, logical_len));
         }
         let indexed = SplitIndexedRow {
             block: self.clone(),
             row,
-            inline_cells: inline_cells.into_boxed_slice(),
+            inline_cells: OnceLock::new(),
         };
-        Ok(RowValue::from_columns(
-            Arc::new(indexed),
-            row,
-            layout.encoded_len,
-        ))
+        Ok(RowValue::from_columns(Arc::new(indexed), row, logical_len))
     }
 }
 
@@ -3076,12 +3117,45 @@ struct InlineCell {
     value: Option<(u32, u32)>,
 }
 
-/// One retained row's compact inline index. The sorted IDs support arbitrary
-/// projection order without repeatedly decoding its sparse row record.
+/// One retained row's lazy inline index. Selected-column reads leave it empty.
+/// Sorted IDs support arbitrary projection order after its first inline read.
 struct SplitIndexedRow {
     block: Arc<SplitRowBlock>,
     row: usize,
-    inline_cells: Box<[InlineCell]>,
+    inline_cells: OnceLock<std::result::Result<Box<[InlineCell]>, Box<Error>>>,
+}
+
+impl SplitIndexedRow {
+    fn decode_inline_cells(&self) -> Result<Box<[InlineCell]>> {
+        let (mut cursor, _) = self.block.view.sparse_row_cursor(self.row, None)?;
+        let mut cells = Vec::with_capacity(cursor.remaining.min(64));
+        while let Some(cell) = cursor.next_cell()? {
+            if self.block.column_ids.binary_search(&cell.id).is_ok() {
+                return Err(invalid("row record duplicates an implicit column"));
+            }
+            let value = match (cell.state, cell.value) {
+                (RowV2CellState::Null, MaterializedValue::None) => None,
+                (RowV2CellState::Value, MaterializedValue::Contiguous { start, end }) => Some((
+                    u32::try_from(start).map_err(|_| invalid_file_size())?,
+                    u32::try_from(end).map_err(|_| invalid_file_size())?,
+                )),
+                _ => return Err(invalid("inline row cell has an invalid representation")),
+            };
+            cells.push(InlineCell { id: cell.id, value });
+        }
+        #[cfg(test)]
+        self.block
+            .inline_index_builds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(cells.into_boxed_slice())
+    }
+
+    fn inline_cells(&self) -> Result<&[InlineCell]> {
+        self.inline_cells
+            .get_or_init(|| self.decode_inline_cells().map_err(Box::new))
+            .as_deref()
+            .map_err(|error| (**error).clone())
+    }
 }
 
 impl RowBlock for SplitIndexedRow {
@@ -3106,11 +3180,9 @@ impl RowBlock for SplitIndexedRow {
                 return Ok(cell);
             }
         }
-        if let Ok(index) = self
-            .inline_cells
-            .binary_search_by_key(&column_id, |cell| cell.id)
-        {
-            return match self.inline_cells[index].value {
+        let inline_cells = self.inline_cells().map_err(anyhow::Error::new)?;
+        if let Ok(index) = inline_cells.binary_search_by_key(&column_id, |cell| cell.id) {
+            return match inline_cells[index].value {
                 None => Ok(RowCell::Null),
                 Some((start, end)) => self
                     .block
