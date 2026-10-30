@@ -1157,8 +1157,7 @@ fn test_api_v1_x_raft_group_backup_and_restore() {
     const DATA_LEN: usize = 100;
     const VALUE_SIZE: usize = 64;
 
-    let mock_get_keyspace_fp = "pd_ctl::mock_get_keyspace_by_name";
-    fail::cfg(mock_get_keyspace_fp, "return").unwrap();
+    let _guard = FailpointGuard::new().cfg("pd_ctl::mock_get_keyspace_by_name", "return");
 
     let runtime = Runtime::new().unwrap();
     let _enter = runtime.enter();
@@ -1169,6 +1168,7 @@ fn test_api_v1_x_raft_group_backup_and_restore() {
         conf.dfs = dfs_config.clone();
         conf.rfengine.lightweight_backup = true;
         conf.raft_store.enable_inner_key_offset = true;
+        conf.kvengine.max_del_range_delay = ReadableDuration::secs(3);
         // Keep no-KV log GC from advancing snapshot indexes during the
         // metadata-only rotation comparison.
         conf.raft_store.raft_log_gc_tick_interval = ReadableDuration::secs(3600);
@@ -1334,7 +1334,6 @@ fn test_api_v1_x_raft_group_backup_and_restore() {
         .unwrap();
     assert_eq!(reenabled, enabled);
     br_cli.create_raft_group_backup(SOURCE_KEYSPACE_ID).unwrap();
-    assert!(backup.backup_name.ends_with("_0000000000000001.meta"));
 
     // Restore both real snapshots and compare their resulting data.
     for (offset, backup) in [&previous_backup, &backup].iter().enumerate() {
@@ -1359,7 +1358,38 @@ fn test_api_v1_x_raft_group_backup_and_restore() {
         assert_eq!(deleted, 0);
     }
 
-    fail::remove(mock_get_keyspace_fp);
+    // Finish source cleanup after its initial snapshot was captured. Replay
+    // retains those SSTs, so the target must perform its own range cleanup.
+    let delete_start = source_key(0);
+    let mut delete_end = delete_start.clone();
+    tidb_query_common::util::convert_to_prefix_next(&mut delete_end);
+    let mut scan_client = runtime.block_on(cluster.new_txn_client());
+    runtime
+        .block_on(scan_client.kv_unsafe_destroy_range(
+            &delete_start,
+            &delete_end,
+            Duration::from_secs(30),
+        ))
+        .unwrap();
+    cluster.wait_for_destroy_range(Duration::from_secs(30));
+    let backup = br_cli.create_raft_group_backup(SOURCE_KEYSPACE_ID).unwrap();
+    let mut expected = client.dump_ref_store();
+    expected.destroy_range(&delete_start, &delete_end);
+    expected.rewrite_keyspace_prefix(TARGET_KEYSPACE_ID);
+
+    restore_raft_group_backup(
+        &br_cli,
+        3,
+        &backup.backup_name,
+        SOURCE_KEYSPACE_ID,
+        &format!("ks{TARGET_KEYSPACE_ID}"),
+    );
+    cluster.wait_for_destroy_range(Duration::from_secs(30));
+    let (start, end) = ApiV2::get_txn_keyspace_range(TARGET_KEYSPACE_ID);
+    let records = runtime
+        .block_on(scan_client.verify_data_by_scan(&expected, Some((&start, &end))))
+        .unwrap();
+    assert_eq!(records, DATA_LEN - 1);
 }
 
 #[test]

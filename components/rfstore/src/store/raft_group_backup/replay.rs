@@ -1,10 +1,9 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cell::RefCell, future::Future, sync::Arc};
+use std::{cell::RefCell, collections::VecDeque, future::Future, sync::Arc};
 
 use bytes::Buf;
 use kvengine::{Engine, FilePrepareType, PrepareOpts, Shard, ShardMeta};
-use kvenginepb::ChangeSet;
 use kvproto::metapb;
 use protobuf::Message;
 use raft_proto::eraftpb;
@@ -14,11 +13,10 @@ use tikv_util::{
     time::Instant,
     yatp_pool::{DefaultTicker, FuturePool, YatpPoolBuilder},
 };
-use trace_event::types::TraceContext;
 
 use crate::store::{
-    Applier as RfApplier, ApplyContext, ApplyLogError, RaftApplyState, TERM_KEY,
-    is_change_set_affect_mem_table, is_property_change_set,
+    Applier as RfApplier, ApplyContext, ApplyMsg, ApplyMsgs, Config, MsgApply, PreprocessContext,
+    PreprocessRef, PreprocessScene, RaftApplyState, TERM_KEY,
     metrics::{
         NATIVE_BR_RAFT_GROUP_BACKUP_REGION_ENTRY_COUNT,
         NATIVE_BR_RAFT_GROUP_BACKUP_REGION_KV_BYTES, NATIVE_BR_RAFT_GROUP_BACKUP_REGION_KV_COUNT,
@@ -27,13 +25,48 @@ use crate::store::{
     },
     peer::get_preprocess_cmd,
     peer_storage::encode_snap_data,
-    raft_group_backup::exporting,
-    recovery_log::{prepare_txn_file_ref, recover_change_set},
+    recovery_log::prepare_txn_file_ref,
     rlog,
 };
 
 thread_local! {
-    static REPLAY_CONTEXT: RefCell<Option<ApplyContext>> = const { RefCell::new(None) };
+    static REPLAY_CONTEXT: RefCell<Option<ReplayContext>> = const { RefCell::new(None) };
+}
+
+struct ReplayContext {
+    apply: ApplyContext,
+    raft: rfengine::RfEngine,
+    cfg: Config,
+}
+
+/// Buffers consecutive committed Raft entries.
+#[derive(Default)]
+struct RaftLogBuffer {
+    entries: VecDeque<eraftpb::Entry>,
+}
+
+impl RaftLogBuffer {
+    fn push(&mut self, entry: eraftpb::Entry) {
+        debug_assert!(
+            self.entries
+                .back()
+                .is_none_or(|last| last.index + 1 == entry.index)
+        );
+        self.entries.push_back(entry);
+    }
+
+    fn discard_through(&mut self, index: u64) {
+        let count = self.entries.partition_point(|entry| entry.index <= index);
+        self.entries.drain(..count);
+        // An idle Region should release the allocation of a much larger tail.
+        if self.entries.len() <= self.entries.capacity() / 4 {
+            self.entries.shrink_to_fit();
+        }
+    }
+
+    fn take(&mut self) -> VecDeque<eraftpb::Entry> {
+        std::mem::take(&mut self.entries)
+    }
 }
 
 /// Applies finite batches of committed Raft entries to an initialized KVEngine.
@@ -44,7 +77,7 @@ thread_local! {
 pub struct Replayer {
     region: Applier,
     source_region: metapb::Region,
-    tail: Vec<eraftpb::Entry>,
+    tail: RaftLogBuffer,
 }
 
 impl Replayer {
@@ -93,6 +126,10 @@ impl Replayer {
         Ok(Self {
             region: Applier {
                 shard,
+                // ShardMeta::clone shares mutable properties. Source cleanup
+                // must not clear delete prefixes for the retained target SSTs.
+                logical_meta: (!sequence.is_complete())
+                    .then(|| ShardMeta::new(meta.engine_id, &meta.to_change_set())),
                 meta,
                 region: Some(region),
                 store_id,
@@ -102,7 +139,7 @@ impl Replayer {
                 stats,
             },
             source_region,
-            tail: Vec::new(),
+            tail: RaftLogBuffer::default(),
         })
     }
 
@@ -119,7 +156,15 @@ impl Replayer {
         if self.region.sequence.is_complete() {
             return Ok(());
         }
-        for entry in entries {
+        with_replay_context(|ctx| self.replay_with_context(ctx, entries))
+    }
+
+    fn replay_with_context(
+        &mut self,
+        ctx: &mut ReplayContext,
+        entries: Vec<eraftpb::Entry>,
+    ) -> kvengine::Result<()> {
+        for mut entry in entries {
             if !self
                 .region
                 .sequence
@@ -127,10 +172,9 @@ impl Replayer {
             {
                 continue;
             }
-            self.region.preprocess_entry(&entry)?;
             self.region.stats.as_mut().unwrap().record_entry(&entry);
+            self.region.preprocess_entry(ctx, &mut entry)?;
             self.region.final_term = entry.term;
-            self.region.sequence.advance();
             self.tail.push(entry);
         }
         // REVIEW CAREFULLY: source hard-limit switches have no Raft entry of
@@ -138,18 +182,14 @@ impl Replayer {
         // additional writes. As in recovery, load persisted metadata first and
         // replay only entries above data_sequence. Switching at the flush record
         // would discard writes between the source switch and that record.
-        let data_sequence = self.region.meta.data_sequence;
-        self.tail.retain(|entry| entry.index > data_sequence);
+        self.tail.discard_through(self.region.meta.data_sequence);
         if !self.region.sequence.is_complete() {
             return Ok(());
         }
-        with_replay_context(|ctx| {
-            self.region.load_snapshot(ctx)?;
-            for entry in std::mem::take(&mut self.tail) {
-                self.region.replay_entry(ctx, &entry)?;
-            }
-            self.region.finalize(ctx)
-        })
+        let tail = self.tail.take();
+        self.region.load_snapshot(&ctx.apply)?;
+        self.region.replay_tail(&mut ctx.apply, tail)?;
+        self.region.finalize(&mut ctx.apply)
     }
 
     /// Returns the consumed Raft position, including entries without KV writes.
@@ -169,7 +209,7 @@ impl Replayer {
     }
 }
 
-fn with_replay_context<T>(f: impl FnOnce(&mut ApplyContext) -> T) -> T {
+fn with_replay_context<T>(f: impl FnOnce(&mut ReplayContext) -> T) -> T {
     REPLAY_CONTEXT.with_borrow_mut(|ctx| {
         f(ctx
             .as_mut()
@@ -177,13 +217,17 @@ fn with_replay_context<T>(f: impl FnOnce(&mut ApplyContext) -> T) -> T {
     })
 }
 
-fn init_replay_context(engine: Engine) {
+fn init_replay_context(engine: Engine, raft: rfengine::RfEngine) {
     REPLAY_CONTEXT.with_borrow_mut(|ctx| {
         assert!(
             ctx.is_none(),
             "raft-group backup replay context already initialized"
         );
-        *ctx = Some(ApplyContext::new(engine, None, None, None));
+        *ctx = Some(ReplayContext {
+            apply: ApplyContext::new(engine, None, None, None),
+            raft,
+            cfg: Config::default(),
+        });
     });
 }
 
@@ -204,13 +248,15 @@ pub struct Pool {
 
 impl Pool {
     /// Creates the workers used for snapshot loading, decoding, and replay.
-    pub fn new(engine: Engine, concurrency: usize) -> Self {
+    /// `raft` is an empty scratch engine required by preprocessing; this pool
+    /// never applies or persists metadata or Raft entries to it.
+    pub fn new(engine: Engine, raft: rfengine::RfEngine, concurrency: usize) -> Self {
         let concurrency = concurrency.max(1);
         let pool = YatpPoolBuilder::new(DefaultTicker)
             .name_prefix("raft-group-backup-replay")
             .stack_size(10 << 20)
             .thread_count(1, concurrency, concurrency)
-            .after_start(move || init_replay_context(engine.clone()))
+            .after_start(move || init_replay_context(engine.clone(), raft.clone()))
             .before_stop(destroy_replay_context)
             .build_future_pool();
         Self { pool }
@@ -247,6 +293,7 @@ impl Drop for Pool {
 /// Owns one Region's metadata while applying source entries in order.
 struct Applier {
     shard: Arc<Shard>,
+    logical_meta: Option<ShardMeta>,
     meta: ShardMeta,
     region: Option<metapb::Region>,
     store_id: u64,
@@ -257,34 +304,46 @@ struct Applier {
 }
 
 impl Applier {
-    fn preprocess_entry(&mut self, entry: &eraftpb::Entry) -> kvengine::Result<()> {
-        let Some(request) = get_preprocess_cmd(entry) else {
-            return Ok(());
+    fn preprocess_entry(
+        &mut self,
+        ctx: &mut ReplayContext,
+        entry: &mut eraftpb::Entry,
+    ) -> kvengine::Result<()> {
+        let region = self.region.as_mut().unwrap();
+        let mut peer = region.peers[0].clone();
+        // This scene filters topology commands before preprocessing. Their
+        // peer/merge bookkeeping is unused and need not survive this call.
+        let mut preprocess = PreprocessRef {
+            region,
+            preprocessed_region: &mut None,
+            peer: &mut peer,
+            shard_meta: &mut self.logical_meta,
+            raft_state: &mut Default::default(),
+            raft_hard_state: Default::default(),
+            is_leader: false,
+            preprocessed_index: &mut self.sequence.consumed_index,
+            last_committed_split_idx: &mut 0,
+            pending_truncate: &mut None,
+            pending_merge_state: &mut None,
+            want_rollback_merge_peers: &mut Default::default(),
+            learner_skip_idx: &mut 0,
+            encryption_state: &mut Default::default(),
         };
-        if request.get_header().get_region_epoch().version != self.shard.ver
-            || request.has_admin_request()
-        {
-            return Ok(());
-        }
-        let Some(custom) = rlog::get_custom_log(&request) else {
-            return Ok(());
+        let mut preprocess_ctx = PreprocessContext {
+            store_id: self.store_id,
+            raft: &ctx.raft,
+            raft_wb: &mut rfengine::WriteBatch::new(),
+            remove_dependents: &mut Vec::new(),
+            apply_msgs: &mut ApplyMsgs::default(),
+            cfg: &ctx.cfg,
+            destroying: &mut Default::default(),
+            scene: PreprocessScene::RaftGroupReplay {
+                target_meta: &mut self.meta,
+            },
         };
-        if custom.get_type() != rlog::CustomRaftLogType::EngineMeta {
-            return Ok(());
-        }
-        let mut change_set = custom.get_change_set().unwrap();
-        if !should_replay_change_set(&change_set)? {
-            return Ok(());
-        }
-        change_set.sequence = entry.index;
-        if change_set.shard_ver != self.meta.ver
-            || self.meta.is_duplicated_change_set(&mut change_set)
-        {
-            return Ok(());
-        }
-        exporting::prepare_export_control(&mut change_set, &self.meta, entry.index);
-        self.meta.apply_change_set(&change_set);
-        Ok(())
+        preprocess
+            .preprocess_raft_group_entry(&mut preprocess_ctx, entry)
+            .map_err(|err| kvengine::Error::ErrOpen(err.to_string()))
     }
 
     fn load_snapshot(&mut self, ctx: &ApplyContext) -> kvengine::Result<()> {
@@ -297,9 +356,10 @@ impl Applier {
             },
         )?;
         ctx.engine.ingest(snapshot, false)?;
+        self.logical_meta = None;
         self.shard = ctx.engine.get_shard_with_ver(self.meta.id, self.meta.ver)?;
         let apply_state = RaftApplyState::new(
-            self.shard.get_write_sequence(),
+            self.meta.data_sequence,
             self.shard.get_property(TERM_KEY).unwrap().get_u64_le(),
         );
         self.applier = Some(RfApplier::new_for_recover(
@@ -311,73 +371,60 @@ impl Applier {
         Ok(())
     }
 
-    fn replay_entry(
+    fn replay_tail(
         &mut self,
         ctx: &mut ApplyContext,
-        entry: &eraftpb::Entry,
+        entries: VecDeque<eraftpb::Entry>,
     ) -> kvengine::Result<()> {
-        let applier = self.applier.as_mut().unwrap();
-        ctx.exec_log_index = entry.get_index();
-        ctx.exec_log_term = entry.get_term();
-        applier.apply_state.applied_index = ctx.exec_log_index;
-        applier.apply_state.applied_index_term = ctx.exec_log_term;
-        if entry.data.is_empty() || entry.entry_type != eraftpb::EntryType::EntryNormal {
-            return Ok(());
-        }
-
-        let request = applier
-            .parse_cmd(entry)
-            .map_err(|err| kvengine::Error::EncryptionKeyUnavailable(err.to_string()))?;
-        if request.get_header().get_region_epoch().version != self.shard.ver
-            || request.has_admin_request()
-        {
-            return Ok(());
-        }
-        let Some(custom) = rlog::get_custom_log(&request) else {
-            return Ok(());
-        };
-        if custom.get_type() == rlog::CustomRaftLogType::TriggerTrimOverBound {
-            return Ok(());
-        }
-
-        let encryption_state = applier.current_encryption_state();
-        if custom.is_txn_file_ref() {
-            prepare_txn_file_ref(
-                &ctx.engine,
-                &custom.get_txn_file_ref().unwrap(),
-                encryption_state.clone(),
-            )?;
-        }
-        let change_set = if custom.get_type() == rlog::CustomRaftLogType::EngineMeta {
-            let change_set = custom.get_change_set().unwrap();
-            if !should_replay_change_set(&change_set)? {
-                return Ok(());
+        let mut batch = Vec::new();
+        for entry in entries {
+            let txn_file_ref = get_preprocess_cmd(&entry).and_then(|request| {
+                let custom = rlog::get_custom_log(&request)?;
+                custom
+                    .is_txn_file_ref()
+                    .then(|| custom.get_txn_file_ref().unwrap())
+            });
+            if let Some(txn_file_ref) = txn_file_ref {
+                // Apply preceding property changes before resolving this file's
+                // encryption state. Keep recovery's Result-based preparation.
+                self.apply_entries(ctx, std::mem::take(&mut batch))?;
+                prepare_txn_file_ref(
+                    &ctx.engine,
+                    &txn_file_ref,
+                    self.applier.as_ref().unwrap().current_encryption_state(),
+                )?;
             }
-            let encryption_key = if is_property_change_set(&change_set) {
-                None
-            } else {
-                encryption_state
-                    .resolve_ready_key()
-                    .map_err(|err| kvengine::Error::EncryptionKeyUnavailable(err.to_string()))?
-            };
-            Some(recover_change_set(
-                ctx,
-                entry,
-                &self.meta,
-                encryption_key.as_ref(),
-                &custom,
-                None,
-            )?)
-        } else {
-            None
-        };
-        if change_set
-            .as_ref()
-            .is_none_or(is_change_set_affect_mem_table)
-        {
-            applier
-                .exec_custom_log_may_pause(ctx, TraceContext::default(), &custom, change_set)
-                .map_err(map_apply_error)?;
+            batch.push(entry);
+        }
+        self.apply_entries(ctx, batch)
+    }
+
+    fn apply_entries(
+        &mut self,
+        ctx: &mut ApplyContext,
+        entries: Vec<eraftpb::Entry>,
+    ) -> kvengine::Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let applier = self.applier.as_mut().unwrap();
+        let written_bytes = applier.metrics.written_bytes;
+        let written_keys = applier.metrics.written_keys;
+        applier.handle_msg(
+            ctx,
+            ApplyMsg::Apply {
+                start: std::time::Instant::now(),
+                apply: MsgApply::new_for_replication(entries),
+            },
+        );
+        applier.metrics.written_bytes += written_bytes;
+        applier.metrics.written_keys += written_keys;
+        // Offline replay has no Peer or maintenance loop to retry an
+        // unavailable encryption key.
+        if let Some(index) = applier.encryption_paused_index() {
+            return Err(kvengine::Error::EncryptionKeyUnavailable(format!(
+                "raft-group backup replay paused at index {index}"
+            )));
         }
         Ok(())
     }
@@ -435,45 +482,9 @@ impl Progress {
         Ok(true)
     }
 
-    fn advance(&mut self) {
-        self.consumed_index += 1;
-    }
-
     fn is_complete(&self) -> bool {
         self.consumed_index >= self.exported_index
     }
-}
-
-fn map_apply_error(error: ApplyLogError) -> kvengine::Error {
-    match error {
-        ApplyLogError::EncryptionPause(pause) => {
-            kvengine::Error::EncryptionKeyUnavailable(format!("{:?}", pause))
-        }
-        ApplyLogError::Error(error) => kvengine::Error::ErrOpen(error.to_string()),
-    }
-}
-
-fn should_replay_change_set(change_set: &ChangeSet) -> kvengine::Result<bool> {
-    if is_property_change_set(change_set) || change_set.has_ingest_files() || change_set.has_flush()
-    {
-        return Ok(true);
-    }
-    // An initial_snapshot is published only after initial flush and already
-    // contains its physical layout. The corresponding Raft record can still sort
-    // after the initial_snapshot's data sequence, so treat it like other
-    // physical-only changes.
-    if change_set.has_snapshot()
-        || change_set.has_split()
-        || change_set.get_shard_delete()
-        || change_set.has_parent()
-        || change_set.has_restore_shard()
-    {
-        return Err(kvengine::Error::ErrOpen(format!(
-            "raft-group backup replay contains a topology change set: {:?}",
-            change_set
-        )));
-    }
-    Ok(false)
 }
 
 struct ReplayStats {
@@ -604,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn test_replay_preserves_unflushed_tail_and_final_term() {
+    fn test_replay_applies_tail_and_records_final_term() {
         use kvengine::test_engine::{SnapshotTestData, new_test_lock};
         use rlog::CustomRaftLogType::{Commit, OnePc, Prewrite};
 
@@ -633,16 +644,18 @@ mod tests {
         expected.lock(b"pending", &pending.to_bytes());
 
         let (engine, mut replayer, shard) = replay_fixture(6);
-        init_replay_context(engine.engine.clone());
+        let raft_dir = tempfile::tempdir().unwrap();
+        let mut config = rfengine::RfEngineConfig::default();
+        config.disable_compaction = true;
+        let raft = rfengine::RfEngine::open(raft_dir.path(), &config, None, None).unwrap();
+        init_replay_context(engine.engine.clone(), raft);
         let _ctx = ReplayContextGuard;
         replayer.replay_entries(history.into()).unwrap();
         assert_eq!(replayer.consumed_index(), 6);
         let snapshot = replayer.snapshot();
-        assert_eq!(snapshot.index, 0);
         let (_, metadata) = decode_snap_data(&snapshot.snapshot_data).unwrap();
         let meta = ShardMeta::new(engine.get_engine_id(), &metadata);
         assert_eq!(meta.get_property(TERM_KEY).unwrap().get_u64_le(), 4);
-        assert!(metadata.get_snapshot().get_l0_creates().is_empty());
         expected.verify(&engine, &[shard.id]);
     }
 }

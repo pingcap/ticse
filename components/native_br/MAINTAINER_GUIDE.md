@@ -582,12 +582,14 @@ Restore replays directly in the keyspace pipeline's temporary KVEngine
   exact, gap-free keyspace tree. It must not read segments or add per-Region
   content preflight checks unless a concrete end-to-end failure can violate the
   export-state contract. Segment content and integrity validation belong to restore.
-- Replay reconstructs SST metadata from original flushes, ingest and properties,
-  then loads it before replaying entries above its data sequence, as recovery
-  does. This boundary requires careful review: source hard-limit switches can
-  precede their flush records across batches, with intervening tail writes.
-  Compaction outputs are unavailable; backup retention keeps their inputs.
-  Unexpected topology or encryption state fails closed.
+- Replay validates source metadata through shared preprocessing while retaining
+  original flushes, ingest and properties for restoration. It loads this target
+  snapshot before passing entries above its data sequence to the normal applier.
+  This boundary requires careful review: source hard-limit switches can precede
+  their flush records across batches, with intervening tail writes. Compaction
+  outputs are unavailable; backup retention keeps their inputs. Unexpected
+  topology or encryption state fails closed. Workers finish before the session
+  releases its empty preprocess RfEngine and temporary directory.
 - [`RaftGroupBackupError`](src/error.rs) variants must describe reusable failure
   classes or a specific condition that a caller explicitly needs to identify.
   Preserve diagnostic context and decode causes within those classes. Validation

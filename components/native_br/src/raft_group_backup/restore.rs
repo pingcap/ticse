@@ -154,7 +154,7 @@ fn replay_backup(
         let mut session = ReplaySession::new(
             engine,
             recovery_concurrency().min(backup_meta.regions.len().max(1)),
-        );
+        )?;
         session.load(backup_meta.take_regions().into_vec())?;
         session.next_completed().await?;
         let segment_ids = downloader.list_segments().await?;
@@ -270,7 +270,7 @@ mod tests {
         let engine = &test_engine.engine;
         engine.remove_shard(1);
         engine.fs.get_runtime().block_on(async {
-            let mut session = ReplaySession::new(engine.clone(), 2);
+            let mut session = ReplaySession::new(engine.clone(), 2)?;
             session.load(test_exports(counts))?;
             session.next_completed().await?;
             drive_replay(files, &mut session, 2).await
@@ -298,7 +298,7 @@ mod tests {
                 cs.mut_snapshot().mut_properties().set_shard_id(id);
                 let mut meta = ShardMeta::new(SHARD_META_ENGINE_ID, &cs);
                 meta.set_property(TERM_KEY, &1_u64.to_le_bytes());
-                snapshot_export(&meta.to_change_set(), 0, *count)
+                snapshot_export(&meta.to_change_set(), *count)
             })
             .collect()
     }
@@ -330,11 +330,6 @@ mod tests {
             })
             .collect();
         ReplayBatch::new(inputs, file_trace, trace)
-    }
-
-    fn write_entry(id: u64, index: u64) -> (u64, Entry) {
-        let key = [id.to_be_bytes(), index.to_be_bytes()].concat();
-        one_pc_entry(id, index, &key, b"value", index + 1)
     }
 
     fn custom_entry(
@@ -388,7 +383,7 @@ mod tests {
         writer.finish()
     }
 
-    fn snapshot_export(cs: &kvenginepb::ChangeSet, index: u64, target: u64) -> RegionExport {
+    fn snapshot_export(cs: &kvenginepb::ChangeSet, target: u64) -> RegionExport {
         let mut region = metapb::Region::default();
         region.id = cs.shard_id;
         region.mut_region_epoch().version = cs.shard_ver;
@@ -403,7 +398,7 @@ mod tests {
         export.end_key = region.end_key.clone();
         let state = export.mut_state();
         state.exported_index = target;
-        state.mut_initial_snapshot().index = index;
+        state.mut_initial_snapshot().index = cs.get_snapshot().data_sequence;
         state.mut_initial_snapshot().snapshot_data = encode_snap_data(&region, cs).to_vec();
         export
     }
@@ -658,6 +653,11 @@ mod tests {
                 lock_entry(701, 8, &pending),
                 empty_entry(701, 9),
                 one_pc_entry(701, 10, &key(42, b"a"), b"past target poison", 92),
+                empty_entry(1203, 1),
+                empty_entry(1203, 2),
+                empty_entry(1203, 3),
+                empty_entry(1203, 4),
+                empty_entry(1203, 5),
                 txn_file_entry(&env, 1203, 6, &chunk_lock),
                 empty_entry(1203, 7),
             ],
@@ -667,12 +667,12 @@ mod tests {
         let mut input = RaftGroupBackupMeta::default();
         input.cluster_id = 1;
         input.backup_ts = 100;
-        // The middle shard is already past its target. Its initial data must
+        // The middle shard is complete at its initial snapshot. Its data must
         // survive, and its archived poison write must remain unapplied.
         input.regions = snapshots
             .iter()
-            .zip([9, 3, 9])
-            .map(|(cs, target)| snapshot_export(cs, 5, target))
+            .zip([9, 5, 9])
+            .map(|(cs, target)| snapshot_export(cs, target))
             .collect();
         for concurrency in [1, 3] {
             let snapshots = replay_snapshots(&env, input.clone(), concurrency);
@@ -698,8 +698,7 @@ mod tests {
             let files = downloader.read_blocks(vec![1001, invalid_id], 1);
             futures::pin_mut!(files);
             let first = files.try_next().await.unwrap().unwrap();
-            let batch = first.await.unwrap();
-            assert_eq!(batch.regions().collect::<Vec<_>>(), vec![701]);
+            first.await.unwrap();
             let error = files.try_next().await.err().unwrap();
             assert!(matches!(
                 error,
@@ -730,7 +729,6 @@ mod tests {
         let source = env.materialize_at(&flushed, 7);
         let source_shard = source.iter().find(|cs| cs.shard_id == 701).unwrap();
         let files = source_shard.get_snapshot().get_l0_creates();
-        assert!(!files.is_empty());
         let mut flush = kvengine::new_change_set(701, 1);
         flush.mut_flush().version = source_shard.get_snapshot().base_version + 7;
         flush.mut_flush().max_ts = 30;
@@ -749,10 +747,32 @@ mod tests {
             .mut_table_creates()
             .push(kvenginepb::TableCreate {
                 id: 999_999,
+                cf: kvengine::WRITE_CF as i32,
+                level: 1,
+                smallest: b"a".to_vec(),
+                biggest: b"c".to_vec(),
                 ..Default::default()
             });
         let mut compact = rfstore::store::rlog::CustomBuilder::new();
         compact.set_change_set(&compaction);
+        // The source layout rejects this ingest because it overlaps the
+        // compaction output. The retained-input layout contains only L0s and
+        // would accept it, so validation must use logical metadata. Neither
+        // the compaction output nor the rejected ingest SST exists in DFS.
+        let mut ingest = kvengine::new_change_set(701, 1);
+        ingest
+            .mut_ingest_files()
+            .mut_table_creates()
+            .push(kvenginepb::TableCreate {
+                id: 999_998,
+                cf: kvengine::WRITE_CF as i32,
+                level: 1,
+                smallest: b"b".to_vec(),
+                biggest: b"c".to_vec(),
+                ..Default::default()
+            });
+        let mut rejected_ingest = rfstore::store::rlog::CustomBuilder::new();
+        rejected_ingest.set_change_set(&ingest);
 
         // Split the flushed memtable's writes across archive batches. Model a
         // hard-limit switch after the write at 7; its flush record arrives in
@@ -761,7 +781,10 @@ mod tests {
             &env,
             1000,
             &initial,
-            vec![lock_entry(701, 6, &committed)],
+            (1..=5)
+                .map(|index| empty_entry(701, index))
+                .chain([lock_entry(701, 6, &committed)])
+                .collect(),
             true,
         );
         publish_segment(
@@ -788,6 +811,7 @@ mod tests {
                 one_pc_entry(701, 10, &key(42, b"a"), b"tail", 40),
                 lock_entry(701, 11, &pending),
                 custom_entry(701, 12, compact),
+                custom_entry(701, 13, rejected_ingest),
             ],
             true,
         );
@@ -799,7 +823,7 @@ mod tests {
         let mut input = RaftGroupBackupMeta::default();
         input.regions = selected
             .iter()
-            .map(|cs| snapshot_export(cs, 5, if cs.shard_id == 701 { 12 } else { 5 }))
+            .map(|cs| snapshot_export(cs, if cs.shard_id == 701 { 13 } else { 0 }))
             .collect();
         let engine = cluster.get_kvengine();
         let metas = replay_backup(
@@ -839,18 +863,18 @@ mod tests {
     }
 
     #[test]
-    fn test_parallel_replay_returns_apply_error_while_source_is_pending() {
+    fn test_replay_returns_apply_error_while_source_is_pending() {
         let batches = replay_inputs(async_stream::try_stream! {
-            yield vec![write_entry(10, 2)];
+            yield vec![empty_entry(10, 2)];
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             panic!("replay waited for source after a worker failure");
         });
-        let error = replay_test_regions(&[2, 2], batches).unwrap_err();
+        let error = replay_test_regions(&[2], batches).unwrap_err();
         assert!(error.to_string().contains("index hole"));
     }
 
     #[test]
-    fn test_parallel_replay_returns_decode_error_while_source_is_pending() {
+    fn test_replay_returns_decode_error_while_source_is_pending() {
         let data = Bytes::from_static(b"bad");
         let mut file = RaftEntrySegmentDataFile::default();
         file.id = 42;

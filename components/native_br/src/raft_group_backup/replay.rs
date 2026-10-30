@@ -83,14 +83,25 @@ pub struct ReplaySession {
     completed: VecDeque<BatchId>,
     next_batch_id: BatchId,
     failed: bool,
+    // Workers hold the empty engine's handles; the pool joins them before
+    // this directory is removed.
+    _raft_dir: tempfile::TempDir,
 }
 
 impl ReplaySession {
     /// Creates an empty session. The engine must be reserved for this session's
     /// Regions and stay open until the session is dropped.
-    pub fn new(engine: kvengine::Engine, worker_threads: usize) -> Self {
-        Self {
-            pool: Pool::new(engine.clone(), worker_threads),
+    pub fn new(engine: kvengine::Engine, worker_threads: usize) -> Result<Self> {
+        let raft_dir = tempfile::Builder::new()
+            .prefix("raft-group-replay")
+            .tempdir()
+            .map_err(|err| Error::Other(Box::new(err)))?;
+        let mut raft_config = rfengine::RfEngineConfig::default();
+        raft_config.disable_compaction = true;
+        let raft = rfengine::RfEngine::open(raft_dir.path(), &raft_config, None, None)
+            .map_err(|err| Error::Other(Box::new(err)))?;
+        Ok(Self {
+            pool: Pool::new(engine.clone(), raft, worker_threads),
             engine,
             regions: HashMap::new(),
             tasks: FuturesUnordered::new(),
@@ -98,7 +109,8 @@ impl ReplaySession {
             completed: VecDeque::new(),
             next_batch_id: 0,
             failed: false,
-        }
+            _raft_dir: raft_dir,
+        })
     }
 
     /// Submits initial snapshots for new Regions as one batch. Loading uses the
@@ -143,7 +155,6 @@ impl ReplaySession {
                 .map(|(id, (mut export, region, mut meta))| {
                     let snapshot_index = export.get_state().get_initial_snapshot().index;
                     let shard = engine.get_shard_with_ver(meta.id, meta.ver)?;
-                    shard.update_write_sequence_on_recover(snapshot_index);
                     meta.engine_id = engine.get_engine_id();
                     // Normalize self-contained snapshots even when the input
                     // already covers its target.
@@ -377,9 +388,9 @@ pub(super) fn validate_export(export: &RegionExport) -> Result<(metapb::Region, 
             }
         })?;
     let mut meta = ShardMeta::new(SHARD_META_ENGINE_ID, &change_set);
-    if meta.data_sequence > initial_snapshot.index {
+    if meta.data_sequence != initial_snapshot.index {
         return Err(RaftGroupBackupError::InvalidArchive(format!(
-            "region {region_id} snapshot index {} precedes data sequence {}",
+            "region {region_id} snapshot index {} differs from data sequence {}",
             initial_snapshot.index, meta.data_sequence,
         ))
         .into());
