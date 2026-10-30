@@ -896,7 +896,7 @@ impl TargetTransferLeaderLimiter {
         }
         state.change_rate(rate, now);
         if enabled != state.enabled {
-            state.rate_per_minute = state.initial_rate;
+            state.rate_per_minute = state.initial_rate.min(max_rate);
             state.increase_step = LEADER_TRANSFER_MAX_RATE_INCREMENT;
             state.tokens = if enabled { 1.0 } else { 0.0 };
             state.last_request = enabled.then_some(now);
@@ -1024,6 +1024,30 @@ mod tests {
         limiter.update_config(&config);
         assert!(limiter.allow());
         assert!(!limiter.allow());
+    }
+
+    #[test]
+    fn test_target_transfer_leader_enable_respects_updated_ceiling() {
+        for update_ceiling_while_disabled in [false, true] {
+            let mut config = incoming_config();
+            config.transfer_leader_enabled = false;
+            let limiter = TargetTransferLeaderLimiter::new(config.clone());
+
+            config.max_incoming_leaders_per_minute = 1;
+            if update_ceiling_while_disabled {
+                limiter.update_config(&config);
+            }
+            config.transfer_leader_enabled = true;
+            limiter.update_config(&config);
+
+            let mut state = limiter.state.lock().unwrap();
+            assert_eq!(state.rate_per_minute, 1.0);
+            let base = state.last_refill;
+            assert!(state.allow(base));
+            assert!(!state.allow(base + Duration::from_secs(10)));
+            assert!(state.allow(base + Duration::from_secs(60)));
+            assert!(!state.allow(base + Duration::from_secs(60)));
+        }
     }
 
     #[test]
