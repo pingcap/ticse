@@ -466,8 +466,8 @@ pub struct Config {
     /// Startup-only fairness policy, independent of read-pool scheduling.
     #[online_config(skip)]
     pub scheduler_keyspace_fairness: SchedulerKeyspaceFairnessConfig,
-    // TODO: next-gen's flow-control parameters (for kvengine) does not
-    // support online config currently.
+    // Only the tenant-aware mode supports online changes; capacity parameters
+    // and the burst window remain startup-only.
     #[online_config(submodule)]
     pub flow_control: FlowControlConfig,
     // TODO: Do not support online config currently.
@@ -666,6 +666,15 @@ pub struct FlowControlConfig {
     // do not support online config currently for next-gen.
     #[online_config(skip)]
     pub enable: bool,
+    /// Selects legacy throttling, observation only, or tenant-aware
+    /// enforcement.
+    pub tenant_aware_mode: String,
+    /// Maximum positive credit retained by the shared tenant-aware byte bucket.
+    #[online_config(skip)]
+    pub tenant_aware_burst_window: ReadableDuration,
+    /// Bounded metric detail only; classification always includes every tenant.
+    #[online_config(skip)]
+    pub tenant_aware_metrics_keyspaces: Vec<u32>,
     #[online_config(skip)]
     pub soft_pending_compaction_bytes_limit: ReadableSize,
     #[online_config(skip)]
@@ -706,6 +715,9 @@ impl Default for FlowControlConfig {
     fn default() -> FlowControlConfig {
         FlowControlConfig {
             enable: true,
+            tenant_aware_mode: "legacy".to_owned(),
+            tenant_aware_burst_window: ReadableDuration::millis(20),
+            tenant_aware_metrics_keyspaces: Vec::new(),
             soft_pending_compaction_bytes_limit: ReadableSize::gb(192),
             hard_pending_compaction_bytes_limit: ReadableSize::gb(1024),
             memtables_threshold: 5,
@@ -724,6 +736,30 @@ impl Default for FlowControlConfig {
 
 impl FlowControlConfig {
     pub fn validate(&mut self) -> Result<(), Box<dyn Error>> {
+        if !matches!(
+            self.tenant_aware_mode.as_str(),
+            "legacy" | "observe" | "enforce"
+        ) {
+            return Err(
+                "storage.flow-control.tenant-aware-mode must be legacy, observe, or enforce".into(),
+            );
+        }
+        if !(Duration::from_millis(1)..=Duration::from_secs(1))
+            .contains(&self.tenant_aware_burst_window.0)
+        {
+            return Err(
+                "storage.flow-control.tenant-aware-burst-window must be between 1ms and 1s".into(),
+            );
+        }
+        let mut metric_keyspaces = std::collections::HashSet::new();
+        if self.tenant_aware_metrics_keyspaces.len() > 128
+            || !self
+                .tenant_aware_metrics_keyspaces
+                .iter()
+                .all(|id| metric_keyspaces.insert(*id))
+        {
+            return Err("storage.flow-control.tenant-aware-metrics-keyspaces must contain at most 128 unique IDs".into());
+        }
         let total_mem = SysQuota::memory_limit_in_bytes() as f64;
         if self.soft_store_mem_limit.is_none() {
             let limit = (total_mem * SOFT_STORE_MEM_LIMIT_RATE) as u64;
@@ -738,6 +774,11 @@ impl FlowControlConfig {
                     "storage.flow-control.soft-store-mem-limit should be less than or equal to storage.flow-control.hard-store-mem-limit."
                         .into(),
                 );
+        }
+        if self.tenant_aware_mode != "legacy"
+            && (!self.enable || self.soft_store_mem_limit.unwrap().0 == 0)
+        {
+            return Err("tenant-aware Store limiting requires storage.flow-control.enable and a positive soft-store-mem-limit".into());
         }
 
         if self.soft_region_mem_limit.0 > self.hard_region_mem_limit.0 {
@@ -996,6 +1037,65 @@ impl MaxTsConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_tenant_store_limiter_configuration_roundtrip() {
+        let mut config = FlowControlConfig::default();
+        assert_eq!(config.tenant_aware_mode, "legacy");
+        assert_eq!(
+            config.tenant_aware_burst_window,
+            ReadableDuration::millis(20)
+        );
+        for mode in ["legacy", "observe", "enforce"] {
+            config.tenant_aware_mode = mode.to_owned();
+            config.tenant_aware_metrics_keyspaces = vec![0, 1, u32::MAX];
+            config.validate().unwrap();
+            let decoded: FlowControlConfig =
+                toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            assert_eq!(decoded, config);
+        }
+    }
+
+    #[test]
+    fn test_tenant_store_limiter_rejects_invalid_configuration() {
+        let valid = FlowControlConfig {
+            tenant_aware_mode: "enforce".to_owned(),
+            soft_store_mem_limit: Some(ReadableSize(100)),
+            hard_store_mem_limit: Some(ReadableSize(200)),
+            ..Default::default()
+        };
+        for mode in ["off", "auto", "", "ENFORCE"] {
+            let mut config = valid.clone();
+            config.tenant_aware_mode = mode.to_owned();
+            config.validate().unwrap_err();
+        }
+        for burst in [Duration::ZERO, Duration::from_millis(1001)] {
+            let mut config = valid.clone();
+            config.tenant_aware_burst_window = ReadableDuration(burst);
+            config.validate().unwrap_err();
+        }
+        for keyspaces in [vec![1, 1], (0..129).collect()] {
+            let mut config = valid.clone();
+            config.tenant_aware_metrics_keyspaces = keyspaces;
+            config.validate().unwrap_err();
+        }
+        for mode in ["observe", "enforce"] {
+            let mut config = valid.clone();
+            config.tenant_aware_mode = mode.to_owned();
+            config.enable = false;
+            config.validate().unwrap_err();
+            config.enable = true;
+            config.soft_store_mem_limit = Some(ReadableSize(0));
+            config.validate().unwrap_err();
+        }
+        let mut config = valid.clone();
+        config.hard_store_mem_limit = Some(ReadableSize(99));
+        config.validate().unwrap_err();
+        config.tenant_aware_mode = "legacy".to_owned();
+        config.enable = false;
+        config.soft_store_mem_limit = Some(ReadableSize(0));
+        config.validate().unwrap();
+    }
 
     #[test]
     fn test_scheduler_keyspace_metrics_are_opt_in_and_require_separated_yatp() {

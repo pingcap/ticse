@@ -1,0 +1,392 @@
+// Copyright 2026 PingCAP, Inc.
+
+use futures::poll;
+use kvengine::limiter::{LimiterOptions, RegionLimiter};
+
+use super::{
+    super::{FlowControlHelper, FlowController},
+    *,
+};
+
+fn new_controller(mode: &str, usage: u64) -> Arc<TenantStoreLimiter> {
+    let store = Arc::new(StoreLimiter::new(limiter_options()));
+    store.update_usage(&kvengine::ShardTag::default(), usage, || None);
+    TenantStoreLimiter::new(store, mode, Duration::from_millis(20), 1 << 20, &[])
+}
+
+fn limiter_options() -> LimiterOptions {
+    LimiterOptions {
+        enable: true,
+        soft_limit: 100,
+        hard_limit: 200,
+        min_speed_limit: 10,
+        max_speed_limit: 10,
+    }
+}
+
+fn deadline() -> TiInstant {
+    Deadline::from_now(Duration::from_secs(60)).inner()
+}
+
+fn helper(
+    controller: &Arc<TenantStoreLimiter>,
+    bytes: usize,
+    region: Option<RegionLimiter>,
+) -> FlowControlHelper {
+    FlowControlHelper::new(
+        1,
+        bytes,
+        Arc::new(FlowController::Cloud(controller.store.clone())),
+        region,
+    )
+    .with_tenant_limiter(1, Some(controller.clone()))
+}
+
+#[tokio::test]
+async fn test_disabled_scheduler_byte_limit_keeps_handoff_queue_bounded() {
+    let store = Arc::new(StoreLimiter::new(limiter_options()));
+    store.update_usage(&kvengine::ShardTag::default(), 0, || None);
+    let controller = TenantStoreLimiter::new(store, "legacy", Duration::from_millis(20), 0, &[]);
+    assert_eq!(controller.max_pending_bytes, 1 << 30);
+    let mut old = controller
+        .acquire(1, 64, Instant::now(), deadline())
+        .await
+        .unwrap();
+    controller.set_mode("enforce").unwrap();
+    let oversized = controller.max_pending_bytes + 1;
+    let result = controller
+        .acquire(2, oversized, Instant::now(), deadline())
+        .await;
+    assert!(matches!(result, Err(TenantWaitError::Full)));
+    assert_eq!(controller.state.lock().transition_count, 0);
+    assert_eq!(controller.state.lock().transition_bytes, 0);
+    old.finish(false);
+}
+
+#[test]
+fn test_store_wait_and_deadline_without_tokio_runtime() {
+    futures::executor::block_on(async {
+        let controller = new_controller("legacy", 0);
+        let started = Instant::now();
+        let permit = controller
+            .acquire(1, 32, started + Duration::from_millis(20), deadline())
+            .await
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        drop(permit);
+        assert_eq!(controller.store.total_bytes_consumed(0), 0);
+        assert_eq!(controller.state.lock().legacy_active, 0);
+
+        let result = controller
+            .acquire(
+                1,
+                32,
+                Instant::now() + Duration::from_secs(1),
+                Deadline::from_now(Duration::from_millis(20)).inner(),
+            )
+            .await;
+        assert!(matches!(result, Err(TenantWaitError::Deadline)));
+        assert_eq!(controller.store.total_bytes_consumed(0), 0);
+        assert_eq!(controller.state.lock().legacy_active, 0);
+    });
+}
+
+#[tokio::test]
+async fn test_legacy_cancel_refunds_charge_and_releases_active() {
+    let controller = new_controller("legacy", 200);
+    let mut request = Box::pin(controller.acquire(1, 1000, Instant::now(), deadline()));
+    assert!(poll!(request.as_mut()).is_pending());
+    assert_eq!(controller.store.total_bytes_consumed(0), 1000);
+    assert_eq!(controller.state.lock().legacy_active, 1);
+
+    drop(request);
+    assert_eq!(controller.store.total_bytes_consumed(0), 0);
+    assert_eq!(controller.state.lock().legacy_active, 0);
+    assert_eq!(controller.store.pending_delay(), Duration::ZERO);
+}
+
+#[tokio::test]
+async fn test_legacy_to_enforce_waits_for_old_receipt() {
+    let controller = new_controller("legacy", 0);
+    let mut old = controller
+        .acquire(1, 64, Instant::now(), deadline())
+        .await
+        .unwrap();
+    controller.set_mode("enforce").unwrap();
+    let mut request = Box::pin(controller.acquire(2, 32, Instant::now(), deadline()));
+    assert!(poll!(request.as_mut()).is_pending());
+    {
+        let state = controller.state.lock();
+        assert!(!state.managed);
+        assert_eq!(state.legacy_active, 1);
+        assert_eq!(state.transition_bytes, 32);
+        assert_eq!(state.policy.snapshot().inflight_bytes, 0);
+    }
+
+    old.mark_submitted();
+    old.finish(true);
+    controller.tick();
+    let mut new = request.await.unwrap();
+    assert!(new.did_wait());
+    assert_eq!(controller.store.total_bytes_consumed(0), 64);
+    assert_eq!(controller.state.lock().policy.snapshot().inflight_bytes, 32);
+    new.finish(true);
+    let state = controller.state.lock();
+    assert!(state.managed);
+    assert_eq!(state.transition_count, 0);
+    assert!(state.policy.drained());
+}
+
+#[tokio::test]
+async fn test_legacy_to_enforce_waits_for_debt_after_rate_decrease() {
+    let controller = new_controller("legacy", 200);
+    controller.store.consume(0, 1000);
+    controller.store.set_speed_limit(0, 1.0);
+    controller.set_mode("enforce").unwrap();
+    let mut waiting = Box::pin(controller.acquire(1, 32, Instant::now(), deadline()));
+    assert!(poll!(waiting.as_mut()).is_pending());
+    {
+        let state = controller.state.lock();
+        assert_eq!(state.legacy_active, 0);
+        assert!(!state.managed);
+        assert_eq!(state.policy.snapshot().inflight_bytes, 0);
+    }
+
+    controller.store.unconsume(0, 1000);
+    controller.tick();
+    let mut permit = waiting.await.unwrap();
+    assert!(controller.state.lock().managed);
+    assert_eq!(controller.store.total_bytes_consumed(0), 0);
+    permit.finish(false);
+}
+
+#[tokio::test]
+async fn test_enforce_to_legacy_repay_large_request_debt_before_handoff() {
+    let controller = new_controller("enforce", 200);
+    let mut large = controller
+        .acquire(1, 1000, Instant::now(), deadline())
+        .await
+        .unwrap();
+    large.mark_submitted();
+    large.finish(true);
+    controller.set_mode("legacy").unwrap();
+    let mut next = Box::pin(controller.acquire(2, 1, Instant::now(), deadline()));
+    assert!(poll!(next.as_mut()).is_pending());
+    {
+        let state = controller.state.lock();
+        assert!(state.managed);
+        assert_eq!(state.legacy_active, 0);
+        assert!(state.policy.snapshot().balance < -900.0);
+    }
+    assert_eq!(controller.store.total_bytes_consumed(0), 0);
+
+    // Advance only the deterministic policy clock to repay debt. New legacy
+    // requests must remain stopped until the runtime observes the drained ledger.
+    let future = Instant::now() + Duration::from_secs(200);
+    let pressure = controller.pressure();
+    {
+        let mut state = controller.state.lock();
+        assert!(state.policy.tick(future, pressure, false).is_empty());
+        assert!(state.policy.drained());
+        assert!(state.managed);
+    }
+    controller.store.set_speed_limit(0, f64::INFINITY);
+    controller.tick();
+    let mut permit = next.await.unwrap();
+    assert_eq!(controller.store.total_bytes_consumed(0), 1);
+    assert!(!controller.state.lock().managed);
+    permit.finish(false);
+    assert_eq!(controller.store.total_bytes_consumed(0), 0);
+}
+
+#[tokio::test]
+async fn test_mode_flip_charges_each_request_once() {
+    let controller = new_controller("legacy", 0);
+    let mut first = controller
+        .acquire(1, 64, Instant::now(), deadline())
+        .await
+        .unwrap();
+    controller.set_mode("enforce").unwrap();
+    let mut waiting = Box::pin(controller.acquire(2, 32, Instant::now(), deadline()));
+    assert!(poll!(waiting.as_mut()).is_pending());
+    controller.set_mode("observe").unwrap();
+    let mut second = waiting.await.unwrap();
+    assert_eq!(controller.store.total_bytes_consumed(0), 96);
+    assert_eq!(controller.state.lock().legacy_active, 2);
+    first.finish(true);
+    second.finish(true);
+
+    controller.set_mode("enforce").unwrap();
+    controller.tick();
+    let mut third = controller
+        .acquire(3, 16, Instant::now(), deadline())
+        .await
+        .unwrap();
+    assert_eq!(controller.store.total_bytes_consumed(0), 96);
+    assert_eq!(controller.state.lock().policy.snapshot().inflight_bytes, 16);
+    third.finish(false);
+    third.finish(false);
+    controller.set_mode("legacy").unwrap();
+    controller.tick();
+    let fourth = controller
+        .acquire(4, 8, Instant::now(), deadline())
+        .await
+        .unwrap();
+    assert_eq!(controller.store.total_bytes_consumed(0), 104);
+    drop(fourth);
+    assert_eq!(controller.store.total_bytes_consumed(0), 96);
+    let state = controller.state.lock();
+    assert_eq!(state.legacy_active, 0);
+    assert_eq!(state.transition_count, 0);
+    assert!(state.policy.drained());
+}
+
+#[tokio::test]
+async fn test_cancel_selected_request_refunds_unclaimed_receipt() {
+    let controller = new_controller("enforce", 200);
+    let mut first = controller
+        .acquire(1, 1000, Instant::now(), deadline())
+        .await
+        .unwrap();
+    first.finish(true);
+    let mut waiting = Box::pin(controller.acquire(2, 100, Instant::now(), deadline()));
+    assert!(poll!(waiting.as_mut()).is_pending());
+    controller.drive(
+        &mut controller.state.lock(),
+        Instant::now() + Duration::from_secs(200),
+    );
+    {
+        let state = controller.state.lock();
+        assert!(
+            state
+                .waiting
+                .values()
+                .all(|waiting| waiting.grant.is_some())
+        );
+        assert_eq!(state.policy.snapshot().inflight_bytes, 100);
+    }
+
+    // The oneshot is ready, but the request has not resumed to own its receipt.
+    drop(waiting);
+    let state = controller.state.lock();
+    assert!(state.waiting.is_empty());
+    assert_eq!(state.policy.snapshot().inflight_bytes, 0);
+    assert!(state.policy.snapshot().balance >= 0.0);
+    assert!(state.policy.drained());
+}
+
+#[tokio::test]
+async fn test_deadline_after_selection_refunds_unclaimed_receipt() {
+    let controller = new_controller("enforce", 200);
+    let mut first = controller
+        .acquire(1, 1000, Instant::now(), deadline())
+        .await
+        .unwrap();
+    first.finish(true);
+    let deadline = Deadline::from_now(Duration::from_millis(100)).inner();
+    let mut waiting = Box::pin(controller.acquire(2, 100, Instant::now(), deadline));
+    assert!(poll!(waiting.as_mut()).is_pending());
+    controller.drive(
+        &mut controller.state.lock(),
+        Instant::now() + Duration::from_secs(200),
+    );
+    assert_eq!(
+        controller.state.lock().policy.snapshot().inflight_bytes,
+        100
+    );
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(matches!(waiting.await, Err(TenantWaitError::Deadline)));
+    let state = controller.state.lock();
+    assert!(state.waiting.is_empty());
+    assert_eq!(state.policy.snapshot().inflight_bytes, 0);
+    assert!(state.policy.drained());
+}
+
+#[tokio::test]
+async fn test_unknown_submitted_result_retains_charge_and_blocks_handoff() {
+    for mode in ["legacy", "enforce"] {
+        let controller = new_controller(mode, 0);
+        let mut permit = controller
+            .acquire(1, 64, Instant::now(), deadline())
+            .await
+            .unwrap();
+        permit.mark_submitted();
+        drop(permit);
+        controller
+            .set_mode(if mode == "legacy" {
+                "enforce"
+            } else {
+                "legacy"
+            })
+            .unwrap();
+        controller.tick();
+        let state = controller.state.lock();
+        assert_eq!(state.managed, mode == "enforce");
+        if mode == "legacy" {
+            assert_eq!(state.legacy_active, 1);
+            assert_eq!(controller.store.total_bytes_consumed(0), 64);
+        } else {
+            assert_eq!(state.policy.snapshot().inflight_bytes, 64);
+            assert_eq!(state.policy.snapshot().inflight_requests, 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_legacy_fast_path_reports_no_throttle_wait() {
+    let controller = new_controller("legacy", 0);
+    let mut flow = helper(&controller, 64, None);
+    assert_eq!(flow.acquire(deadline()).await.unwrap(), Duration::ZERO);
+    flow.mark_submitted();
+    flow.finish(true);
+    assert_eq!(controller.store.total_bytes_consumed(0), 64);
+    assert_eq!(controller.state.lock().legacy_active, 0);
+}
+
+#[tokio::test]
+async fn test_region_wait_precedes_managed_grant_and_cancellation_refunds_region() {
+    let controller = new_controller("enforce", 0);
+    let region = RegionLimiter::new(limiter_options(), limiter_options());
+    region.update_usage(&kvengine::ShardTag::default(), 200, 200, || None);
+    let mut flow = helper(&controller, 1000, Some(region.clone()));
+    let mut waiting = Box::pin(flow.acquire(deadline()));
+    assert!(poll!(waiting.as_mut()).is_pending());
+    {
+        let state = controller.state.lock();
+        assert_eq!(state.policy.snapshot().pending_requests, 0);
+        assert_eq!(state.policy.snapshot().inflight_requests, 0);
+    }
+    drop(waiting);
+    assert!(flow.region_charged);
+    drop(flow);
+
+    // Without the Region refund this probe would inherit about 100 s of debt.
+    assert!(region.consume(1, 1) < Duration::from_secs(1));
+    region.unconsume(1, 1);
+    assert_eq!(controller.store.total_bytes_consumed(0), 0);
+}
+
+#[tokio::test]
+async fn test_engine_failure_keeps_managed_bytes_but_refunds_region() {
+    let controller = new_controller("enforce", 200);
+    let region_options = LimiterOptions {
+        min_speed_limit: 100_000,
+        max_speed_limit: 100_000,
+        ..limiter_options()
+    };
+    let region = RegionLimiter::new(region_options.clone(), region_options);
+    region.update_usage(&kvengine::ShardTag::default(), 200, 200, || None);
+    let mut flow = helper(&controller, 64, Some(region));
+    flow.acquire(deadline()).await.unwrap();
+    assert!(flow.region_charged);
+    flow.mark_submitted();
+    flow.finish(false);
+    assert!(!flow.region_charged);
+    assert_eq!(controller.state.lock().policy.snapshot().inflight_bytes, 0);
+    assert!(controller.state.lock().policy.snapshot().balance < -60.0);
+    assert_eq!(controller.store.total_bytes_consumed(0), 0);
+    assert!(flow.store_permit.as_ref().unwrap().owner.is_none());
+    flow.finish(false);
+    drop(flow);
+}

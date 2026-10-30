@@ -107,7 +107,10 @@ use crate::{
                 WriteResult, WriteResultLockInfo, txn_file,
                 txn_file::{TxnFileCommand, TxnFileCommandContext},
             },
-            flow_controller::{FlowControlHelper, FlowController},
+            flow_controller::{
+                FlowControlHelper, FlowController,
+                tenant::{TenantStoreLimiter, TenantWaitError},
+            },
             latch::Lock,
             region_latch::{GlobalLatches, WakeupTask},
             sched_pool::{SchedPool, tls_collect_query, tls_collect_scan_details},
@@ -376,6 +379,7 @@ struct SchedulerInner<L: LockManager> {
     running_write_bytes_by_keyspace: PapayaHashMap<u32, CachePadded<AtomicUsize>>,
 
     flow_controller: Arc<FlowController>,
+    tenant_store_limiter: Option<Arc<TenantStoreLimiter>>,
 
     lock_mgr: L,
 
@@ -669,6 +673,25 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let sched_pending_write_threshold = config.scheduler_pending_write_threshold.0 as usize;
         let sched_pending_write_threshold_per_keyspace =
             per_keyspace_pending_write_threshold(sched_pending_write_threshold);
+        let concrete_engine = engine.get_kvengine();
+        let tenant_store_limiter = match flow_controller.as_ref() {
+            FlowController::Cloud(store) if store.enabled() => {
+                let controller = TenantStoreLimiter::new(
+                    store.clone(),
+                    &config.flow_control.tenant_aware_mode,
+                    config.flow_control.tenant_aware_burst_window.0,
+                    sched_pending_write_threshold,
+                    &config.flow_control.tenant_aware_metrics_keyspaces,
+                );
+                if controller.needs_pressure_refresh() {
+                    if let Some(engine) = concrete_engine.as_ref() {
+                        engine.refresh_store_memtable_pressure();
+                    }
+                }
+                Some(controller)
+            }
+            _ => None,
+        };
         let async_resolve_lock_batch_interval_us = Arc::new(AtomicU64::new(duration_to_micros(
             config.scheduler_async_resolve_lock_batch_interval.0,
         )));
@@ -677,7 +700,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let inner = Arc::new(SchedulerInner {
             task_slots,
             latches: GlobalLatches::new(config.scheduler_concurrency),
-            engine: engine.get_kvengine(),
+            engine: concrete_engine,
             running_write_bytes: AtomicUsize::new(0).into(),
             running_write_bytes_by_keyspace: PapayaHashMap::new(),
             sched_pending_write_threshold,
@@ -697,6 +720,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             in_memory_peer_size_limit: dynamic_configs.in_memory_peer_size_limit,
             in_memory_instance_size_limit: dynamic_configs.in_memory_instance_size_limit,
             flow_controller,
+            tenant_store_limiter,
             resource_tag_factory,
             lock_wait_queues,
             quota_limiter,
@@ -716,7 +740,58 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             _engine: PhantomData,
         };
         scheduler.spawn_async_batch_resolve_loop(batch_resolve_worker);
+        scheduler.spawn_tenant_store_limiter_loop();
         scheduler
+    }
+
+    fn spawn_tenant_store_limiter_loop(&self) {
+        let Some(controller) = self.inner.tenant_store_limiter.as_ref() else {
+            return;
+        };
+        let controller = Arc::downgrade(controller);
+        let engine = self.inner.engine.clone();
+        self.inner.spawn_background(async move {
+            let mut next_refresh = std::time::Instant::now();
+            while let Some(controller) = controller.upgrade() {
+                if controller.needs_pressure_refresh() && std::time::Instant::now() >= next_refresh
+                {
+                    if let Some(engine) = engine.as_ref() {
+                        engine.refresh_store_memtable_pressure();
+                    }
+                    next_refresh = std::time::Instant::now() + Duration::from_secs(1);
+                }
+                controller.tick();
+                // Debt repayment needs finer wakeups than the 100 ms policy
+                // interval; the controller also wakes on newly queued work.
+                controller.wait_for_tick().await;
+            }
+        });
+    }
+
+    /// Returns the requested Store-limiter mode for this scheduler instance.
+    pub fn tenant_store_limiter_mode(&self) -> &'static str {
+        self.inner
+            .tenant_store_limiter
+            .as_ref()
+            .map_or("legacy", |controller| controller.mode())
+    }
+
+    /// Changes the tenant-aware policy without replacing the request ledger.
+    /// The controller drains existing accounting before switching enforcement.
+    pub fn set_tenant_store_limiter_mode(&self, mode: &str) -> Result<(), String> {
+        let Some(controller) = self.inner.tenant_store_limiter.as_ref() else {
+            return if mode == "legacy" {
+                Ok(())
+            } else {
+                Err("tenant-aware Store limiting requires an enabled StoreLimiter".to_owned())
+            };
+        };
+        if mode != "legacy" {
+            if let Some(engine) = self.inner.engine.as_ref() {
+                engine.refresh_store_memtable_pressure();
+            }
+        }
+        controller.set_mode(mode)
     }
 
     pub fn dump_wait_for_entries(
@@ -1715,6 +1790,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         fail_point!("txn_before_process_write");
         let snap = snapshot.get_kvengine_snap();
         let region_id = snap.as_ref().map(|snap| snap.get_id()).unwrap_or_default();
+        let snap_keyspace_id = snap.as_ref().map(|snap| snap.get_keyspace_id());
         tikv_util::set_current_region(region_id);
         let quota_limiter = self.inner.quota_limiter.clone();
         let mut quota_sample = quota_limiter
@@ -1926,52 +2002,30 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             _ => (),
         }
 
-        let flow_control = FlowControlHelper::new(
+        let mut flow_control = FlowControlHelper::new(
             region_id,
             write_size,
             self.inner.flow_controller.clone(),
             region_limiter,
+        )
+        .with_tenant_limiter(
+            snap_keyspace_id.unwrap_or_else(|| ctx.get_keyspace_id()),
+            self.inner.tenant_store_limiter.clone(),
         );
-        if flow_control.enabled() {
-            if flow_control.is_unlimited() {
-                // no need to delay if unthrottled, just call consume to record write flow
-                let _ = flow_control.consume();
-            } else {
-                let start = Instant::now_coarse();
-
-                // Note: cloud storage engine remove the `control_mutex`.
-                let consume_delay = flow_control.consume();
-
-                let deadline_delay = deadline.inner().saturating_duration_since(start);
-                let deadline_exceeded = consume_delay >= deadline_delay;
-                if deadline_exceeded {
-                    flow_control.unconsume();
+        match flow_control.acquire(deadline.inner()).await {
+            Ok(waited) => {
+                if !waited.is_zero() {
+                    SCHED_THROTTLE_TIME.observe(duration_to_sec(waited));
                 }
-
-                // Always sleep even if it must exceed deadline.
-                let delay = consume_delay.min(deadline_delay);
-                let after_delay = if delay > Duration::ZERO {
-                    GLOBAL_TIMER_HANDLE
-                        .delay(std::time::Instant::now() + delay)
-                        .compat()
-                        .await
-                        .unwrap();
-                    let after_delay = Instant::now_coarse();
-                    SCHED_THROTTLE_TIME.observe(duration_to_sec(
-                        after_delay.saturating_duration_since(start),
-                    ));
-                    after_delay
-                } else {
-                    start
-                };
-
-                if deadline_exceeded || after_delay >= deadline.inner() {
-                    scheduler.finish_with_err(cid, StorageErrorInner::DeadlineExceeded);
-                    if !deadline_exceeded {
-                        flow_control.unconsume();
-                    }
-                    return;
-                }
+            }
+            Err(TenantWaitError::Deadline) => {
+                scheduler.finish_with_err(cid, StorageErrorInner::DeadlineExceeded);
+                return;
+            }
+            Err(TenantWaitError::Full) => {
+                SCHED_TOO_BUSY_COUNTER_VEC.get(tag).inc();
+                scheduler.finish_with_err(cid, StorageErrorInner::SchedTooBusy);
+                return;
             }
         }
 
@@ -2051,6 +2105,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 }
             });
 
+            flow_control.mark_submitted();
             let new_res = unsafe {
                 with_tls_engine(|e: &mut E| {
                     tikv_util::set_current_region(region_id);
@@ -2140,14 +2195,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         .get(tag)
                         .observe(rows as f64);
 
-                    if !ok {
-                        // Only consume the quota when write succeeds, otherwise failed write
-                        // requests may exhaust the quota and other write requests would be in long
-                        // delay.
-                        if flow_control.enabled() {
-                            flow_control.unconsume();
-                        }
-                    }
+                    flow_control.finish(ok);
                     return;
                 }
             }
@@ -2603,6 +2651,12 @@ mod tests {
 
     // TODO(cosven): use this in the following test cases to reduce duplicate code.
     fn new_test_scheduler() -> (Scheduler<RocksEngine, MockLockManager>, RocksEngine) {
+        new_test_scheduler_with_flow_controller(Arc::new(FlowController::NoLimit))
+    }
+
+    fn new_test_scheduler_with_flow_controller(
+        flow_controller: Arc<FlowController>,
+    ) -> (Scheduler<RocksEngine, MockLockManager>, RocksEngine) {
         let engine = TestEngineBuilder::new().build().unwrap();
         let config = Config {
             scheduler_concurrency: 1024,
@@ -2624,7 +2678,7 @@ mod tests {
                     in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
                     in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
                 },
-                Arc::new(FlowController::NoLimit),
+                flow_controller,
                 DummyReporter,
                 ResourceTagFactory::new_for_test(),
                 None,
@@ -2688,6 +2742,86 @@ mod tests {
         let mut raw = ApiV2::get_txn_keyspace_prefix(keyspace_id);
         raw.extend(std::iter::repeat_n(fill, payload_len));
         Key::from_raw(&raw)
+    }
+
+    #[test]
+    fn test_tenant_store_limiter_online_mode_is_scheduler_local() {
+        use file_system::IoRateLimiter;
+        use kvengine::limiter::{LimiterOptions, StoreLimiter};
+
+        use crate::{
+            config::{ConfigController, Module, TikvConfig},
+            storage::{config::StorageRuntimeConfig, config_manager::StorageConfigManager},
+        };
+
+        let store = Arc::new(StoreLimiter::new(LimiterOptions {
+            enable: true,
+            soft_limit: 100,
+            hard_limit: 200,
+            min_speed_limit: 10,
+            max_speed_limit: 100,
+        }));
+        store.update_usage(&kvengine::ShardTag::default(), 0, || None);
+        let (scheduler, engine) =
+            new_test_scheduler_with_flow_controller(Arc::new(FlowController::Cloud(store)));
+        let (other_scheduler, _other_engine) = new_test_scheduler();
+        let (mut config, _directory) = TikvConfig::with_tmp().unwrap();
+        config.storage.flow_control.soft_store_mem_limit = Some(ReadableSize(100));
+        config.storage.flow_control.hard_store_mem_limit = Some(ReadableSize(200));
+        config.validate().unwrap();
+        let manager = StorageConfigManager::new(
+            engine,
+            scheduler.inner.concurrency_manager.clone(),
+            Arc::new(IoRateLimiter::new_for_test()),
+            scheduler.clone(),
+            StorageRuntimeConfig::new(&config.storage),
+            config.storage.use_separated_scheduler_pool,
+        );
+        let config_controller = ConfigController::new(config);
+        config_controller.register(Module::Storage, Box::new(manager));
+
+        for mode in ["observe", "enforce", "legacy", "enforce", "legacy"] {
+            config_controller
+                .update_config("storage.flow-control.tenant-aware-mode", mode)
+                .unwrap();
+            assert_eq!(scheduler.tenant_store_limiter_mode(), mode);
+            assert_eq!(
+                config_controller
+                    .get_current()
+                    .storage
+                    .flow_control
+                    .tenant_aware_mode,
+                mode
+            );
+            assert_eq!(other_scheduler.tenant_store_limiter_mode(), "legacy");
+        }
+        for (name, value) in [
+            ("tenant-aware-mode", "auto"),
+            ("tenant-aware-burst-window", "30ms"),
+            ("tenant-aware-metrics-keyspaces", "[1,2]"),
+        ] {
+            assert!(
+                config_controller
+                    .update_config(&format!("storage.flow-control.{name}"), value)
+                    .is_err()
+            );
+            assert_eq!(scheduler.tenant_store_limiter_mode(), "legacy");
+        }
+    }
+
+    #[test]
+    fn test_tenant_store_limiter_requires_an_enabled_store() {
+        let (scheduler, _engine) = new_test_scheduler();
+        scheduler
+            .set_tenant_store_limiter_mode("observe")
+            .unwrap_err();
+        scheduler
+            .set_tenant_store_limiter_mode("enforce")
+            .unwrap_err();
+        scheduler
+            .set_tenant_store_limiter_mode("invalid")
+            .unwrap_err();
+        scheduler.set_tenant_store_limiter_mode("legacy").unwrap();
     }
 
     #[test]
