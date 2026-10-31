@@ -35,9 +35,9 @@ controller can retry cached Full peers without consulting PD. A Get with
 `return_value=false` reports only the value size and SHA-256; preparation may
 explicitly request the raw value.
 
-This client is not yet wired into `run.py`'s fault controller. High-density
-benchmarks continue to use their frozen measurement recipe; the probe is for
-the subsequent low-density recovery scenarios.
+The client is wired into `run.py recover-log --pd-down` and
+`recover-snapshot --pd-down` for the single-Region, low-density fixture.
+High-density benchmarks continue to use their frozen measurement recipe.
 
 The independent Python lifecycle in `../native_probe.py` prepares a distinct
 valid SQL row image, restores its original payload, prewrites through cached
@@ -61,5 +61,35 @@ python3 native_probe.py smoke --directory "$RUN_DIR" \
 This smoke command changes the existing `probe` row temporarily and checks
 cleanup. It never stops processes and is not PD-unavailable recovery evidence.
 Fault-mode `prepare` retains the controller's low-density/calibration preflight;
-`commit --failed-store <id>` cannot run on a high-density profile. Automatic
-fault-controller integration remains pending.
+`commit --failed-store <id>` cannot run on a high-density profile.
+
+Install before recovery using the local source-bound build proof:
+
+```sh
+python3 run.py install-native-probe --directory "$RUN_DIR" \
+  --native-probe-binary "$PROBE_BINARY" \
+  --native-probe-build-proof "$PROBE_BUILD_PROOF"
+python3 run.py recover-log --directory "$RUN_DIR" --pd-down
+```
+
+The JSON build proof contains `source_commit`, `binary_sha256`, and `sources`
+mapping `main.go`, `go.mod` and `go.sum` to their SHA-256 digests. Installation
+checks those current source files, the Linux/amd64 ELF header and the copied
+binary digest. A missing or changed installation fails before fault injection.
+
+The recovery controller freezes replica/merge as well as leader/Region/hot
+scheduling before isolating F, retains the prewritten lock through log or
+snapshot recovery, proves typed transfer, and commits/reads while Full and PD
+are still stopped. It then restores faults, resolves the native transaction,
+and restores the exact scheduling configuration, including on failure.
+SQL checksum is taken before prewrite and checked after cleanup. Recovery
+labels have independent journals; after a controller crash, for example:
+
+```sh
+python3 native_probe.py cleanup --directory "$RUN_DIR" \
+  --label log-recovery-pd-down
+```
+
+The grouped `node-fault` native write integration is still pending. These
+commands do not establish new SQL transactions while TSO is unavailable, and
+remote PD-unavailable validation of the new wiring has not run yet.

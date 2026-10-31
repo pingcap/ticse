@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from native_probe import NativeWriteProbe, require_idle
+from native_probe import NativeWriteProbe, install_probe, require_idle
 
 
 class Fixture:
@@ -20,7 +20,7 @@ class Fixture:
         self.directory = directory
         self.database = "witness_e2e_native_fixture"
         self.identity = {"density_mode": "low"}
-        self.state = {"run_id": "native-fixture", "namespace": "witness-test", "owner_uid": "owned-uid",
+        self.state = {"run_id": "native-fixture", "namespace": "witness-test", "owner_uid": "owned-uid", "execution_id": 123,
                       "tikv_sha": "a" * 40, "pd_sha": "b" * 40, "client_pod": "client-0",
                       "pd_pods": ["pd-0"], "stores": {
                           "11": {"pod": "full-0", "capability": "full-v1", "address": "full-0.test:20160"},
@@ -46,7 +46,9 @@ class Fixture:
         self.extra_column = b""
 
     def save(self, name, value):
-        (self.directory / name).write_text(json.dumps(value))
+        path = self.directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value))
 
     def pd(self, path):
         if self.stopped:
@@ -253,6 +255,17 @@ class NativeProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "another experiment"):
             NativeWriteProbe(self.e, installation, resume=True)
 
+    def test_separate_recovery_labels_keep_independent_transaction_journals(self):
+        self.prepare()
+        other = NativeWriteProbe(self.e, self.e.installation, label="snapshot-recovery-pd-down")
+        other.plan.update(table="probe", row=2, original=self.e.original, desired=b"distinct-row".hex())
+        other.save("stage-pending")
+        first = NativeWriteProbe(self.e, self.e.installation, resume=True)
+        resumed = NativeWriteProbe(self.e, self.e.installation, resume=True, label="snapshot-recovery-pd-down")
+        self.assertEqual(first.plan["row"], 1)
+        self.assertEqual(resumed.plan["row"], 2)
+        self.assertNotEqual(first.journal_name, resumed.journal_name)
+
     def test_expiring_lock_refuses_commit_before_fault_gate(self):
         self.prepare()
         self.probe.plan["prewritten_at_unix_seconds"] -= 1790
@@ -313,6 +326,33 @@ class NativeProbeTests(unittest.TestCase):
         self.probe.cleanup()
         self.assertNotIn("prewrite", self.e.events)
         self.assertEqual(self.e.extra_column, b"changed-version-column")
+
+    def test_installation_binds_source_binary_and_remote_digest(self):
+        sources = Path(__file__).parent / "kv-probe"
+        binary = self.e.directory / "probe"
+        binary.write_bytes(b"\x7fELF\x02\x01" + b"\x00" * 12 + b"\x3e\x00" + b"fixture")
+        digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+        proof = self.e.directory / "build-proof.json"
+        proof.write_text(json.dumps({"source_commit": "d" * 40, "binary_sha256": digest,
+                                    "sources": {name: hashlib.sha256((sources / name).read_bytes()).hexdigest()
+                                                for name in ("main.go", "go.mod", "go.sum")}}))
+        def kubectl(args, **kwargs):
+            return digest + "  /tmp/probe" if "sha256sum" in args else ""
+        with mock.patch.object(self.e, "verify_owner", create=True) as owner, \
+                mock.patch.object(self.e, "kubectl", side_effect=kubectl) as kube:
+            result = install_probe(self.e, binary, proof)
+        owner.assert_called_once()
+        self.assertEqual(result["binary_sha256"], digest)
+        self.assertEqual(kube.call_args_list[0].args[0][0], "cp")
+        self.assertTrue((self.e.directory / "artifacts/cached-kv-probe-install.json").exists())
+        body = json.loads(proof.read_text())
+        body["sources"]["main.go"] = "e" * 64
+        proof.write_text(json.dumps(body))
+        with mock.patch.object(self.e, "verify_owner", create=True), \
+                mock.patch.object(self.e, "kubectl") as kube, \
+                self.assertRaisesRegex(RuntimeError, "Go source"):
+            install_probe(self.e, binary, proof)
+        kube.assert_not_called()
 
 
 if __name__ == "__main__":

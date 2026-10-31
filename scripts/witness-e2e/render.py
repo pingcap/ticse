@@ -27,6 +27,10 @@ WITNESS_TIKV_MEMORY = "16Gi"
 HARNESS_SOURCE_FILES = (
     "calibrate.py",
     "compare.py",
+    "native_probe.py",
+    "kv-probe/main.go",
+    "kv-probe/go.mod",
+    "kv-probe/go.sum",
     "render.py",
     "run.py",
     "slo_policy.py",

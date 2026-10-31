@@ -1160,6 +1160,22 @@ class GroupedProfileTests(unittest.TestCase):
                 mock.call('/pd/api/v1/config','POST',original),
                 mock.call('/pd/api/v1/config')])
 
+    def test_recovery_freeze_also_stops_replica_and_merge_checkers(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw),'low')
+            original={key:8 for key in run.RECOVERY_SCHEDULE_LIMITS}
+            frozen={key:0 for key in original}
+            replies=[{'schedule':original},'The config is updated.',{'schedule':frozen},[],
+                     'The config is updated.',{'schedule':original}]
+            with mock.patch.object(exp,'verify_owner'),mock.patch.object(exp,'record'), \
+                    mock.patch.object(exp,'pd',side_effect=replies) as pd:
+                exp.freeze_steady_scheduling('fault-log-recovery',freeze_recovery=True)
+                restored=exp.restore_steady_scheduling()
+            self.assertEqual(restored['original'],original)
+            self.assertEqual(pd.call_args_list[1],mock.call('/pd/api/v1/config','POST',frozen))
+            self.assertEqual(frozen['replica-schedule-limit'],0)
+            self.assertEqual(frozen['merge-schedule-limit'],0)
+
     def test_steady_remote_result_is_source_bound_and_fail_closed(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,_=self.grouped(Path(raw),'high')
@@ -2264,9 +2280,110 @@ class RuntimeTests(unittest.TestCase):
                     if result:return result
                 raise AssertionError(message)
             checksum=[{'n':4,'checksum':'1000'}]
-            with mock.patch.object(exp,'table_regions',return_value=[100]), mock.patch.object(exp,'region',return_value=region), mock.patch.object(exp,'compatible',return_value=True), mock.patch.object(exp,'local',side_effect=local), mock.patch.object(exp,'wait',side_effect=wait), mock.patch.object(exp,'log_cursor',return_value={}), mock.patch.object(exp,'isolate',side_effect=['f-policy','l-policy']), mock.patch.object(exp,'unisolate'), mock.patch.object(exp,'suspend'), mock.patch.object(exp,'restore_faults'), mock.patch.object(exp,'sql',side_effect=[[],checksum,checksum,[]]), mock.patch.object(exp,'record'), mock.patch.object(exp,'capture_metrics'), mock.patch.object(exp,'recovery_logs'):
+            with mock.patch.object(exp,'table_regions',return_value=[100]), mock.patch.object(exp,'region',return_value=region), mock.patch.object(exp,'compatible',return_value=True), mock.patch.object(exp,'local',side_effect=local), mock.patch.object(exp,'wait',side_effect=wait), mock.patch.object(exp,'log_cursor',return_value={}), mock.patch.object(exp,'isolate',side_effect=['f-policy','l-policy']), mock.patch.object(exp,'unisolate'), mock.patch.object(exp,'suspend'), mock.patch.object(exp,'restore_faults'), mock.patch.object(exp,'freeze_steady_scheduling'), mock.patch.object(exp,'restore_steady_scheduling'), mock.patch.object(exp,'sql',side_effect=[[],checksum,checksum,[]]), mock.patch.object(exp,'record'), mock.patch.object(exp,'capture_metrics'), mock.patch.object(exp,'recovery_logs'):
                 exp.recovery(snapshot=False,pd_down=False)
             self.assertGreaterEqual(len(f_calls),6)
+
+    def test_pd_down_recovery_commits_after_transfer_and_always_restores_fixture(self):
+        for snapshot in (False,True):
+            for fail_commit in (False,True):
+                with self.subTest(snapshot=snapshot,fail_commit=fail_commit), tempfile.TemporaryDirectory() as raw:
+                    exp=self.setup_exp(Path(raw))
+                    exp.state['stores'].update({'1':{'pod':'tc-tikv-0'},'3':{'pod':'tc-tikv-1'}})
+                    exp.state['pd_pods']=['tc-pd-0']
+                    region={'id':100,'epoch':{'version':1,'conf_ver':1},'leader':{'id':11,'store_id':1},
+                            'peers':[{'id':11,'store_id':1},{'id':22,'store_id':2,'is_witness':True},{'id':33,'store_id':3}]}
+                    flags={'pd_stopped':False,'prepared':False,'recovered':False,'flushed':False}
+                    events=[]
+                    checksum=[{'n':5,'checksum':1000}]
+                    native=mock.Mock()
+                    def prepare(**kwargs):
+                        self.assertFalse(flags['pd_stopped'])
+                        self.assertEqual(kwargs['anchor_row'],101)
+                        flags['prepared']=True;events.append('prewritten')
+                    native.prepare.side_effect=prepare
+                    def commit(**kwargs):
+                        self.assertTrue(flags['pd_stopped'])
+                        self.assertTrue(flags['recovered'])
+                        self.assertIn('transfer-proved',events)
+                        self.assertEqual(kwargs['failed_store'],1)
+                        events.append('native-commit')
+                        if fail_commit:raise RuntimeError('native commit failed')
+                        return {'region_id':100,'row':1,'pd_down':True,'value_sha256':'a'*64}
+                    native.commit_and_read.side_effect=commit
+                    def native_cleanup():
+                        self.assertFalse(flags['pd_stopped'])
+                        flags['prepared']=False;events.append('native-cleaned')
+                    native.cleanup.side_effect=native_cleanup
+                    def sql(text):
+                        self.assertFalse(flags['pd_stopped'],'no SQL/TSO during PD outage')
+                        if text.startswith('SELECT COUNT'):
+                            self.assertFalse(flags['prepared'],'SQL must not scan the prewritten row')
+                            return checksum
+                        if text.startswith('SELECT TIDB_TABLE_ID'):return [{'TIDB_TABLE_ID':7}]
+                        return []
+                    def local(store_id,region_id):
+                        if store_id==2:return state_value(control_applied_index=120,truncated_index=60 if flags['flushed'] else 10)
+                        if store_id==1:return state_value(False,store_id=1,peer_id=11,commit_index=110 if flags['prepared'] else 100)
+                        return state_value(False,store_id=3,peer_id=33,last_index=120 if flags['recovered'] else 50,
+                                           applied_index=120 if flags['recovered'] else 50,
+                                           raft_role='Leader' if flags['recovered'] else 'Follower',term=6 if flags['recovered'] else 5)
+                    def wait(callback,message,timeout=120):
+                        for _ in range(4):
+                            value=callback()
+                            if value:return value
+                        raise AssertionError(message)
+                    def suspend(pod,*args):
+                        if pod=='tc-pd-0':flags['pd_stopped']=True
+                    def restore():
+                        flags['pd_stopped']=False;events.append('faults-restored')
+                    def flush(*args,**kwargs):flags['flushed']=True
+                    with contextlib.ExitStack() as stack:
+                        patches={'table_regions':mock.Mock(return_value=[100]),'region':mock.Mock(return_value=region),
+                                 'compatible':mock.Mock(return_value=True),'local':mock.Mock(side_effect=local),
+                                 'wait':mock.Mock(side_effect=wait),'log_cursor':mock.Mock(return_value={}),
+                                 'native_write_probe':mock.Mock(return_value=native),
+                                 'freeze_steady_scheduling':mock.Mock(),
+                                 'restore_steady_scheduling':mock.Mock(side_effect=lambda:events.append('scheduling-restored')),
+                                 'isolate':mock.Mock(side_effect=['f-policy','l-policy']),
+                                 'unisolate':mock.Mock(side_effect=lambda policy:flags.__setitem__('recovered',True)),
+                                 'suspend':mock.Mock(side_effect=suspend),'restore_faults':mock.Mock(side_effect=restore),
+                                 'sql':mock.Mock(side_effect=sql),'http':mock.Mock(side_effect=flush),
+                                 'pd':mock.Mock(side_effect=RuntimeError('PD unavailable')),'record':mock.Mock(),
+                                 'capture_metrics':mock.Mock(),
+                                 'recovery_logs':mock.Mock(side_effect=lambda *args:events.append('transfer-proved'))}
+                        for name,value in patches.items():stack.enter_context(mock.patch.object(exp,name,value))
+                        if fail_commit:
+                            with self.assertRaisesRegex(RuntimeError,'native commit failed'):
+                                exp.recovery(snapshot=snapshot,pd_down=True)
+                        else:
+                            exp.recovery(snapshot=snapshot,pd_down=True)
+                            phase='snapshot-recovery' if snapshot else 'log-recovery'
+                            proof=json.loads((exp.directory/(phase+'-native-pd-down.json')).read_text())
+                            self.assertTrue(proof['pd_down'])
+                            self.assertEqual(proof['snapshot_required'],snapshot)
+                            self.assertEqual(proof['expected_commit_before_fault'],110)
+                    self.assertEqual(events[-3:],['faults-restored','native-cleaned','scheduling-restored'])
+                    patches['freeze_steady_scheduling'].assert_called_once_with(
+                        'fault-'+('snapshot-recovery' if snapshot else 'log-recovery'),freeze_recovery=True)
+                    native.cleanup.assert_called_once()
+
+    def test_pd_down_recovery_requires_installed_probe_before_any_fault(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp=self.setup_exp(Path(raw))
+            region={'leader':{'id':11,'store_id':1},'peers':[{'id':11,'store_id':1},
+                    {'id':22,'store_id':2,'is_witness':True},{'id':33,'store_id':3}]}
+            with mock.patch.object(exp,'table_regions',return_value=[100]), \
+                    mock.patch.object(exp,'region',return_value=region), \
+                    mock.patch.object(exp,'compatible',return_value=True), \
+                    mock.patch.object(exp,'capture_metrics'),mock.patch.object(exp,'log_cursor'), \
+                    mock.patch.object(exp,'local',return_value=state_value(False)), \
+                    mock.patch.object(exp,'freeze_steady_scheduling') as freeze, \
+                    mock.patch.object(exp,'isolate') as isolate,mock.patch.object(exp,'suspend') as suspend, \
+                    mock.patch.object(exp,'sql') as sql, \
+                    self.assertRaisesRegex(RuntimeError,'install-native-probe'):
+                exp.recovery(snapshot=False,pd_down=True)
+            freeze.assert_not_called();isolate.assert_not_called();suspend.assert_not_called();sql.assert_not_called()
 
 
 class PdImageSourceTests(unittest.TestCase):

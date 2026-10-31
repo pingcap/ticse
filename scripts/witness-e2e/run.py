@@ -23,6 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from native_probe import NativeWriteProbe, install_probe
 from witness_profile import (
     fault_mode, resources, shape, validate_store_pod_resources, validate_store_resources,
 )
@@ -355,6 +356,7 @@ STEADY_SCHEDULE_LIMITS = (
     "region-schedule-limit",
     "hot-region-schedule-limit",
 )
+RECOVERY_SCHEDULE_LIMITS = STEADY_SCHEDULE_LIMITS + ("replica-schedule-limit", "merge-schedule-limit")
 STEADY_SCHEDULER_JOURNAL = "steady-scheduler-journal.json"
 STORE_MOUNTS = {"data": "/var/lib/tikv", "raft": "/var/lib/raft"}
 
@@ -1691,32 +1693,32 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
                     raise RuntimeError("steady workload returned invalid latency values")
         return result
 
-    def schedule_limits(self):
+    def schedule_limits(self, keys=STEADY_SCHEDULE_LIMITS):
         """Read the exact PD limits which can move peers or leaders during a sample window."""
         config = self.pd("/pd/api/v1/config")
         schedule = config.get("schedule") if isinstance(config, dict) else None
         if not isinstance(schedule, dict):
             raise RuntimeError("PD config omitted the schedule section")
-        limits = {key: schedule.get(key) for key in STEADY_SCHEDULE_LIMITS}
+        limits = {key: schedule.get(key) for key in keys}
         if any(isinstance(value, bool) or not isinstance(value, int) or value < 0
                for value in limits.values()):
             raise RuntimeError("PD config contains invalid steady-workload schedule limits")
         return limits
 
     def update_schedule_limits(self, limits):
-        if (not isinstance(limits, dict) or set(limits) != set(STEADY_SCHEDULE_LIMITS)
+        if (not isinstance(limits, dict) or set(limits) not in (set(STEADY_SCHEDULE_LIMITS), set(RECOVERY_SCHEDULE_LIMITS))
                 or any(isinstance(value, bool) or not isinstance(value, int) or value < 0
                        for value in limits.values())):
             raise RuntimeError("invalid steady-workload schedule limit update")
         response = self.pd("/pd/api/v1/config", "POST", limits)
         if response != "The config is updated.":
             raise RuntimeError("PD did not acknowledge the schedule limit update")
-        observed = self.schedule_limits()
+        observed = self.schedule_limits(tuple(limits))
         if observed != limits:
             raise RuntimeError("PD schedule limit update did not take effect exactly")
         return observed
 
-    def freeze_steady_scheduling(self, steady_label):
+    def freeze_steady_scheduling(self, steady_label, *, freeze_recovery=False):
         """Journal and freeze background topology movement for one resource sample window."""
         self.verify_owner()
         journal_path = self.directory / STEADY_SCHEDULER_JOURNAL
@@ -1724,8 +1726,9 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
             previous = json.loads(journal_path.read_text())
             if previous.get("state") != "restored":
                 self.restore_steady_scheduling()
-        original = self.schedule_limits()
-        frozen = {key: 0 for key in STEADY_SCHEDULE_LIMITS}
+        keys = RECOVERY_SCHEDULE_LIMITS if freeze_recovery else STEADY_SCHEDULE_LIMITS
+        original = self.schedule_limits(keys)
+        frozen = {key: 0 for key in keys}
         journal = {**{key: self.state.get(key, self.identity.get(key)) for key in IDENTITY_FIELDS},
                    "schema_version": 1, "state": "freezing", "at": utc(),
                    "steady_label": steady_label, "original": original, "frozen": frozen}
@@ -1757,7 +1760,7 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
                 or journal.get("state") not in ("freezing", "frozen", "restored")):
             raise RuntimeError("steady scheduler journal identity or state is invalid")
         original = journal.get("original")
-        if (not isinstance(original, dict) or set(original) != set(STEADY_SCHEDULE_LIMITS)
+        if (not isinstance(original, dict) or set(original) not in (set(STEADY_SCHEDULE_LIMITS), set(RECOVERY_SCHEDULE_LIMITS))
                 or any(isinstance(value, bool) or not isinstance(value, int) or value < 0
                        for value in original.values())):
             raise RuntimeError("steady scheduler journal has invalid original limits")
@@ -2547,6 +2550,19 @@ echo resumed'''
         self.record("metrics-snapshot", label=label, path=str(relative))
         return {"path": str(relative), "stores": samples}
 
+    def native_write_probe(self, label):
+        """Load the installed native client before stopping any process."""
+        path = self.directory / "artifacts/cached-kv-probe-install.json"
+        if not path.exists():
+            raise RuntimeError("PD-down writes require install-native-probe before recovery")
+        installation = json.loads(path.read_text())
+        probe = NativeWriteProbe(self, installation, label=label)
+        actual = self.kubectl(["exec", self.state["client_pod"], "-c", "benchtoolset", "--",
+                               "sha256sum", installation["remote_path"]]).split()[0]
+        if actual != installation["binary_sha256"]:
+            raise RuntimeError("native probe binary changed after installation")
+        return probe
+
     def recovery(self, *, snapshot, pd_down):
         self.fault_preflight()
         if self.identity.get("shape", "legacy") != "legacy":
@@ -2566,8 +2582,12 @@ echo resumed'''
         follower = next(p for p in region["peers"] if not p.get("is_witness") and p["id"] != leader["id"])
         f0 = self.local(follower["store_id"], region_id)
         log_cursor = self.log_cursor(witness["store_id"])
-        policy = self.isolate(follower["store_id"])
+        native = self.native_write_probe(self.phase_name + "-pd-down") if pd_down else None
         try:
+            # Keep this fixed-membership recovery fixture from replacing the
+            # intentionally isolated F while SQL/TSO preparation is still live.
+            self.freeze_steady_scheduling("fault-" + self.phase_name, freeze_recovery=True)
+            policy = self.isolate(follower["store_id"])
             # Confirm isolation actually prevents advancing logs. Kubernetes
             # plugin behavior is not assumed from successful policy creation.
             self.sql(f"INSERT INTO `{self.database}`.`probe` SELECT 100 + seq, REPEAT('lagging-{write_marker}',1000) FROM (SELECT 1 seq UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) AS s ON DUPLICATE KEY UPDATE v=CONCAT(VALUES(v), 'x')")
@@ -2577,6 +2597,14 @@ echo resumed'''
             if f["last_index"] >= expected:
                 raise RuntimeError("network isolation did not hold F behind acknowledged writes")
             expected_checksum = self.sql(f"SELECT COUNT(*) n, SUM(CRC32(v)) checksum FROM `{self.database}`.`probe`")
+            if native is not None:
+                # Capture SQL checksum before locking row 1. The independent
+                # anchor exists in the acknowledged lagging-write fixture.
+                native.prepare(region=region, table="probe", row=1,
+                               anchor_table="probe", anchor_row=101)
+                expected = self.local(leader["store_id"], region_id)["commit_index"]
+                w = self.wait(lambda: (s if (s := self.local(witness["store_id"], region_id))["control_applied_index"] >= expected else None),
+                              "W did not retain the native prewrite before the Full fault")
             if snapshot:
                 rows = self.sql(f"SELECT TIDB_TABLE_ID FROM information_schema.tables WHERE table_schema='{self.database}' AND table_name='probe'")
                 table_id = int(rows[0]["TIDB_TABLE_ID"])
@@ -2622,8 +2650,23 @@ echo resumed'''
                         outage_to_full_ready_seconds=time.monotonic() - outage_started,
                         repair_after_unisolation_seconds=time.monotonic() - repair_started)
             self.recovery_logs(witness["store_id"], region_id, follower["id"], snapshot, log_cursor)
+            if native is not None:
+                result = native.commit_and_read(failed_store=leader["store_id"], timeout=120)
+                self.save(self.phase_name + "-native-pd-down.json", {
+                    **result, "outage_to_native_read_upper_bound_seconds": time.monotonic() - outage_started,
+                    "scope": "commit/read of an ordinary transaction prewritten before the PD outage; no fresh SQL TSO",
+                    "snapshot_required": snapshot, "expected_commit_before_fault": expected,
+                })
+                self.record("native-write-available-with-pd-down", **result)
         finally:
-            self.restore_faults()
+            try:
+                self.restore_faults()
+            finally:
+                try:
+                    if native is not None:
+                        native.cleanup()
+                finally:
+                    self.restore_steady_scheduling()
         self.wait(lambda: self.compatible(self.region(region_id)), "Region did not recover after fault cleanup")
         actual = self.sql(f"SELECT COUNT(*) n, SUM(CRC32(v)) checksum FROM `{self.database}`.`probe`")
         if actual != expected_checksum:
@@ -2869,7 +2912,7 @@ echo resumed'''
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("preflight", "create", "adopt", "discover", "placement", "smoke", "prepare-density", "recover-log", "recover-snapshot", "restart", "split-merge", "gc", "census", "observe", "steady", "node-fault", "collect", "cleanup"))
+    parser.add_argument("command", choices=("preflight", "create", "adopt", "discover", "placement", "smoke", "prepare-density", "install-native-probe", "recover-log", "recover-snapshot", "restart", "split-merge", "gc", "census", "observe", "steady", "node-fault", "collect", "cleanup"))
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--published-pr")
     parser.add_argument("--pd-down", action="store_true")
@@ -2885,6 +2928,8 @@ def main():
     parser.add_argument("--density-label", default="default")
     parser.add_argument("--steady-label", default="default")
     parser.add_argument("--replace-full", action="store_true", help="with live PD, keep the Full fault until every affected Region proves an on-group replacement")
+    parser.add_argument("--native-probe-binary", type=Path)
+    parser.add_argument("--native-probe-build-proof", type=Path)
     args = parser.parse_args()
     experiment = Experiment(args.directory)
     if args.command == "preflight":
@@ -2895,6 +2940,11 @@ def main():
         return
     if args.command == "adopt":
         experiment.adopt()
+        return
+    if args.command == "install-native-probe":
+        if args.native_probe_binary is None or args.native_probe_build_proof is None:
+            parser.error("install-native-probe requires --native-probe-binary and --native-probe-build-proof")
+        print(json.dumps(install_probe(experiment, args.native_probe_binary, args.native_probe_build_proof)))
         return
     if args.command == "node-fault":
         experiment.verify_owner()

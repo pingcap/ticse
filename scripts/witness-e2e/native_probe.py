@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import datetime as dt
 import hashlib
 import json
 import os
@@ -46,22 +47,26 @@ class NativeWriteProbe:
 
     JOURNAL = "native-write-journal.json"
 
-    def __init__(self, experiment, installation, *, resume=False):
+    def __init__(self, experiment, installation, *, resume=False, label="default"):
         self.e = experiment
         self.installation = installation
+        if not re.fullmatch(r"[a-z0-9-]{1,64}", label):
+            raise ValueError("invalid native probe label")
+        self.journal_name = self.JOURNAL if label == "default" else "native-write-" + label + "-journal.json"
         if (installation.get("namespace") != self.e.state["namespace"]
                 or installation.get("owner_uid") != self.e.state["owner_uid"]
                 or not re.fullmatch(r"[0-9a-f]{64}", installation.get("binary_sha256", ""))
                 or installation.get("remote_path") != "/tmp/witness-kv-probe-" + installation["binary_sha256"][:16]):
             raise RuntimeError("native probe installation identity mismatch")
         self.identity = {key: self.e.state[key] for key in ("run_id", "namespace", "owner_uid", "tikv_sha", "pd_sha")}
-        path = self.e.directory / self.JOURNAL
+        path = self.e.directory / self.journal_name
         if path.exists():
             if not resume:
                 raise RuntimeError("native write journal exists; recover it before another probe")
             self.plan = json.loads(path.read_text())
             if (self.plan.get("identity") != self.identity
-                    or self.plan.get("binary_sha256") != installation["binary_sha256"]):
+                    or self.plan.get("binary_sha256") != installation["binary_sha256"]
+                    or self.plan.get("label", "default") != label):
                 raise RuntimeError("native write journal belongs to another experiment")
             if self.plan.get("table") not in ("probe", "density_probe") or not isinstance(self.plan.get("row"), int):
                 raise RuntimeError("native write journal has invalid fixture coordinates")
@@ -72,11 +77,11 @@ class NativeWriteProbe:
             raise RuntimeError("native write journal does not exist")
         else:
             self.plan = {"schema_version": 1, "identity": self.identity,
-                         "binary_sha256": installation["binary_sha256"], "phase": "new"}
+                         "binary_sha256": installation["binary_sha256"], "label": label, "phase": "new"}
 
     def save(self, phase):
         self.plan["phase"] = phase
-        self.e.save(self.JOURNAL, self.plan)
+        self.e.save(self.journal_name, self.plan)
 
     def timestamp(self):
         """Reserve a real TSO using the separate, unlocked SQL anchor."""
@@ -277,7 +282,7 @@ case "$(awk '{print $3}' "/proc/$1/stat")" in T|t) echo stopped;; *) exit 1;; es
                 self.require_ok(value)
             except (RuntimeError, json.JSONDecodeError, subprocess.TimeoutExpired) as error:
                 self.plan["last_error"] = str(error)[:2000]
-                self.e.save(self.JOURNAL, self.plan)
+                self.e.save(self.journal_name, self.plan)
                 time.sleep(0.2)
                 continue
             if (value.get("not_found") or value.get("value_sha256") != self.plan["value_sha256"]
@@ -337,6 +342,46 @@ def require_idle(experiment):
             raise RuntimeError("native preparation refuses an active or unresolved steady window")
 
 
+def install_probe(experiment, binary, build_proof):
+    """Copy only the locally source-bound Linux/amd64 probe to the owned client Pod."""
+    experiment.verify_owner()
+    require_idle(experiment)
+    proof = json.loads(build_proof.read_text())
+    sources = Path(__file__).resolve().parent / "kv-probe"
+    for name in ("main.go", "go.mod", "go.sum"):
+        if hashlib.sha256((sources / name).read_bytes()).hexdigest() != proof.get("sources", {}).get(name):
+            raise RuntimeError("native probe build proof does not match the current Go source")
+    with binary.open("rb") as stream:
+        header = stream.read(20)
+        stream.seek(0)
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if (header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00"
+            or digest != proof.get("binary_sha256")):
+        raise RuntimeError("native probe binary has an invalid architecture or digest")
+    path = "/tmp/witness-kv-probe-" + digest[:16]
+    evidence = {"namespace": experiment.state["namespace"], "owner_uid": experiment.state["owner_uid"],
+                "binary_sha256": digest, "remote_path": path, "source_commit": proof["source_commit"]}
+    artifact = experiment.directory / "artifacts/cached-kv-probe-install.json"
+    if artifact.exists():
+        old = json.loads(artifact.read_text())
+        if any(old.get(key) != value for key, value in evidence.items()):
+            raise RuntimeError("another native probe installation is already recorded")
+    else:
+        experiment.kubectl(["cp", str(binary), experiment.state["client_pod"] + ":" + path,
+                            "-c", "benchtoolset"], timeout=120)
+        experiment.kubectl(["exec", experiment.state["client_pod"], "-c", "benchtoolset", "--", "chmod", "700", path])
+    actual = experiment.kubectl(["exec", experiment.state["client_pod"], "-c", "benchtoolset", "--",
+                                 "sha256sum", path]).split()[0]
+    if actual != digest:
+        raise RuntimeError("installed native probe digest mismatch")
+    if not artifact.exists():
+        experiment.save("artifacts/cached-kv-probe-install.json", {
+            **evidence, "at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "execution_id": experiment.state["execution_id"], "pod": experiment.state["client_pod"],
+        })
+    return evidence
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("smoke", "prepare", "commit", "cleanup"))
@@ -344,6 +389,7 @@ def main():
     parser.add_argument("--anchor-table", choices=("probe", "density_probe"), default="probe")
     parser.add_argument("--anchor-row", type=int, default=100)
     parser.add_argument("--failed-store", type=int)
+    parser.add_argument("--label", default="default")
     args = parser.parse_args()
     # Import only at the executable boundary so run.py can use this lifecycle.
     from run import Experiment
@@ -351,7 +397,7 @@ def main():
     experiment = Experiment(args.directory)
     experiment.verify_owner()
     installation = json.loads((args.directory / "artifacts/cached-kv-probe-install.json").read_text())
-    probe = NativeWriteProbe(experiment, installation, resume=args.command in ("commit", "cleanup"))
+    probe = NativeWriteProbe(experiment, installation, resume=args.command in ("commit", "cleanup"), label=args.label)
     actual = experiment.kubectl(["exec", experiment.state["client_pod"], "-c", "benchtoolset", "--",
                                  "sha256sum", installation["remote_path"]]).split()[0]
     if actual != installation["binary_sha256"]:
