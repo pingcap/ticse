@@ -3465,6 +3465,13 @@ impl Peer {
             // advance its HardState or logs. Send only its same-term heartbeat
             // ACKs before the slow physical seal, so Full retains quorum.
             // Keep the empty PersistReady below in the ordinary callback order.
+            ctx.raft_wb.iterate_peers(|peer_id, _, _| {
+                assert_ne!(
+                    peer_id,
+                    self.peer_id(),
+                    "retiring witness owner generated metadata writes"
+                );
+            });
             assert!(
                 persist_messages.iter().all(|message| {
                     let message = message.get_message();

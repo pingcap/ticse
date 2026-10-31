@@ -5169,6 +5169,7 @@ fn check_witness_owner_gc_and_seal(recovery: bool) {
     let sent_messages = transport.messages.clone();
     ctx.global.trans = Box::new(transport);
     let pending_callbacks = ctx.persist_readies.len();
+    fsm.peer.last_applying_idx = fsm.peer.get_store().raft_state.last_preprocessed_index;
     fsm.peer
         .step(&mut ctx, heartbeat.get_message().clone())
         .unwrap();
