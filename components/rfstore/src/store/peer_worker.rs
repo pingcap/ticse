@@ -2001,9 +2001,6 @@ impl RaftContext {
                 || self.remove_dependents.iter().any(|(parent, dependent)| {
                     *parent == owner_region_id || *dependent == owner_region_id
                 })
-                || self.persist_readies.iter().any(|ready| {
-                    ready.region_id == owner_region_id || ready.peer_id == owner_peer_id
-                })
                 || (!self.raft_wb.is_empty() && {
                     // The map can collapse two peer IDs for one Region; compare
                     // its size with the batch to reject that ambiguous shape.
@@ -2013,6 +2010,11 @@ impl RaftContext {
                         || peers.contains_key(&owner_region_id)
                         || peers.len() != self.raft_wb.len()
                 }));
+        // A Ready with no persistent work still needs an ordered callback
+        // (for example a follower heartbeat). Its identity alone is not owner
+        // IO: only the actual batch and ordered effects above need funding.
+        // Flushing that callback before a state publication/seal is safe even
+        // if an unrelated peer's batch precedes it in this Store loop.
         assert!(
             !has_unfunded_owner_write,
             "unfunded owner peer write precedes post-apply publication"

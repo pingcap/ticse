@@ -1673,6 +1673,16 @@ fn test_witness_owner_post_apply_prepays_and_isolates_control_cursor() {
         raft_ctx.raft_wb.clear_peer(peer_id);
     }
 
+    // A heartbeat's empty Ready callback may share the earlier unrelated
+    // batch. It allocates no owner IO and must not strand post-apply or seal.
+    raft_ctx.persist_readies.push(PersistReady {
+        region_id: region.get_id(),
+        ready_number: 1,
+        peer_id: fsm.peer.peer_id(),
+        _commit_idx: last_index,
+        raft_messages: vec![],
+    });
+    raft_ctx.raft_wb_entry_trackers.push(vec![]);
     fsm.peer.post_apply(&mut raft_ctx, &apply_result);
     assert_eq!(fsm.peer.pending_truncate, Some(pending_truncate));
     let ordinary = match io_receiver.try_recv().unwrap().unwrap() {
@@ -1690,6 +1700,8 @@ fn test_witness_owner_post_apply_prepays_and_isolates_control_cursor() {
         IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
     };
     assert!(ordinary.drain_token.is_none());
+    assert_eq!(ordinary.readies.len(), 1);
+    assert_eq!(ordinary.readies[0].peer_id, fsm.peer.peer_id());
     assert_eq!(
         ordinary.raft_wb.get_state(2, b"other-peer"),
         Some(&b"value"[..])
