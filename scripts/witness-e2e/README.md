@@ -425,9 +425,12 @@ Every metrics snapshot must cover all discovered Stores with the exact
 unlabelled process start/CPU/RSS and witness peer/applied/pressure counters.
 Pressure rejection and flush-request counters are evaluated on Full leaders;
 their names describe W-induced pressure, not the process that increments them.
-The steady result rejects a TiKV restart, counter rollback or missing sample;
+The steady result rejects any run-owned Pod/container replacement or restart,
+including MinIO, as well as counter rollback or a missing sample;
 it derives per-Store average CPU over the uninterrupted window, sampled peak
 RSS and counter deltas, then aggregates them by Full/W role.
+Both arms give the isolated MinIO service 1 CPU and 2 GiB of memory so bulk
+loading and concurrent flush/copy do not exhaust the former 512 MiB limit.
 
 To keep PD background balancing out of the resource window, `steady` journals
 the exact leader, Region and hot-Region schedule limits, sets those three limits

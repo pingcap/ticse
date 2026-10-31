@@ -546,7 +546,7 @@ def command(args, *, input_data=None, timeout=120, cwd=None):
     if result.returncode:
         # Full command lines may contain credentials. Report only executable
         # and a bounded stderr; secrets travel through stdin, never argv.
-        raise RuntimeError(f"{args[0]} exited {result.returncode}: {result.stderr[:500]}")
+        raise RuntimeError(f"{args[0]} exited {result.returncode}: {result.stderr[-2000:]}")
     return result.stdout
 
 
@@ -1753,6 +1753,7 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
         if before["membership_sha256"] != expected_membership_sha256:
             raise RuntimeError("Region layout changed since the selected density stage")
         self.capture_volumes()
+        pod_runtime_before = self.capture_pod_runtime()
         peaks = {}
         metric_samples = []
         storage_samples = []
@@ -1772,6 +1773,9 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
                     break
                 time.sleep(interval)
             workload_result = workload.result()
+        pod_runtime_after = self.capture_pod_runtime()
+        if pod_runtime_before != pod_runtime_after:
+            raise RuntimeError("a run-owned Pod restarted during the steady workload")
         after = self.census(layout_timeout=layout_timeout)
         if before["membership_sha256"] != after["membership_sha256"]:
             raise RuntimeError("Region layout changed during the steady workload")
@@ -1792,6 +1796,7 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
                 "samples": samples, "sample_interval_seconds": interval,
                 "sampled_file_peaks": peaks, "workload": workload_result,
                 "runtime_metrics": runtime_metrics,
+                "pod_runtime": {"before": pod_runtime_before, "after": pod_runtime_after},
                 "sampled_mounts": summarize_mount_observations(storage_samples, self.state["stores"]),
                 "data_after": data_after,
                 "peak_scope": "sampled upper observations only; continuous peaks require external telemetry"}
@@ -2128,6 +2133,30 @@ done"""
                 and any(value["separation_verified"] is not True for value in totals.values())):
             raise RuntimeError("data/Raft device separation is false or unknown; this run cannot support independent-disk cost conclusions")
         return {"path": str(relative), "stores": totals}
+
+    def capture_pod_runtime(self):
+        """Bind a valid window to unchanged healthy Stores and supporting services."""
+        items = json.loads(self.kubectl(["get", "pods", "-o", "json"]))["items"]
+        pods = {pod["metadata"]["name"]: pod for pod in items}
+        discovered = self.state["pods"]
+        if not discovered or len(pods) != len(items) or set(pods) != set(discovered):
+            raise RuntimeError("run-owned Pod inventory changed since discovery")
+        result = {}
+        for name, pod in pods.items():
+            if (pod["metadata"]["uid"] != discovered[name]["uid"]
+                    or pod.get("status", {}).get("phase") != "Running" or not self.ready(pod)):
+                raise RuntimeError("run-owned Pod is unhealthy or changed since discovery: " + name)
+            statuses = pod.get("status", {}).get("containerStatuses", [])
+            images = {status["name"]: status.get("imageID") for status in statuses}
+            if (not statuses or len(images) != len(statuses) or images != discovered[name]["images"]
+                    or any(not status.get("containerID") or not status.get("ready")
+                           or "running" not in status.get("state", {}) for status in statuses)):
+                raise RuntimeError("run-owned container identity is unavailable: " + name)
+            result[name] = {"uid": pod["metadata"]["uid"], "containers": {
+                status["name"]: {"id": status["containerID"],
+                                 "restarts": status["restartCount"], "image": status["imageID"]}
+                for status in statuses}}
+        return result
 
     def capture_volumes(self):
         """Keep owned PVC/PV/StorageClass evidence without inferring an enforced quota."""

@@ -388,7 +388,7 @@ def render(args) -> tuple[dict, dict]:
                        "--listen-addr=http://0.0.0.0:3379",
                        "--advertise-listen-addr=http://router-peer:3379"],
                       ports=[{"name": "grpc", "port": 3379}]))
-    items.append(node("minio", args.minio_image, "250m", "512Mi",
+    items.append(node("minio", args.minio_image, "1", "2Gi",
                       ["sh", "-ec", f"mkdir -p /data/{bucket}; exec minio server /data --console-address :9001"],
                       env={"MINIO_ROOT_USER": credentials["WITNESS_S3_KEY_ID"],
                            "MINIO_ROOT_PASSWORD": credentials["WITNESS_S3_SECRET_KEY"]},

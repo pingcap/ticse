@@ -115,18 +115,18 @@ W Raft 请求先大于 Full，是为了预留集中 peer 的日志空间；20GiB
 
 比较形状的 Full/W 主日志均显式设置 `log.file.max-size=100`（配置单位 MB）、`max-backups=3`；active 文件与轮转文件都计入 main data 使用量。该保留策略不是整个 data 盘的硬容量预算。
 
-共享请求保持一致：PD 500m/1GiB、TiDB 1core/2GiB、worker 500m/2GiB、client 与 MinIO 各 250m/512MiB、SDK 预算 500m/500MiB。三个 monitor 均零副本且四个容器的 requests/limits 显式为零。TCMS 仍逐容器向上取整 CPU，并为每个 cluster 计 500m/1GiB synthetic monitor：
+共享请求保持一致：PD 500m/1GiB、TiDB 1core/2GiB、worker 500m/2GiB、client 250m/512MiB、MinIO 1core/2GiB、SDK 预算 500m/500MiB。MinIO 需要容纳并发 flush/copy；所有服务的 Pod/container 身份在写压窗口前后保持一致，存储服务重启也会使该窗口无效。各 monitor 均零副本且四个容器的 requests/limits 显式为零。TCMS 仍逐容器向上取整 CPU，并为每个 cluster 计 500m/1GiB synthetic monitor：
 
 | shape | 实际 Pod CPU 上界含 SDK | TCMS CPU 估计 | TCMS RAM 估计 | fast-disk 单位 |
 | --- | --- | --- | --- | --- |
-| 2:2:1 | 25 | 29.5 | 95732MiB | 5 |
-| 2:2:2 | 29 | 33.5 | 112116MiB | 6 |
-| 3:3:1 | 33 | 37.5 | 128500MiB | 7 |
-| 3:3:3 | 41 | 45.5 | 161268MiB | 9 |
+| 2:2:1 | 25.75 | 29.5 | 97268MiB | 5 |
+| 2:2:2 | 29.75 | 33.5 | 113652MiB | 6 |
+| 3:3:1 | 33.75 | 37.5 | 130036MiB | 7 |
+| 3:3:3 | 41.75 | 45.5 | 162804MiB | 9 |
 
 按当前冻结 manifest，2:2:1 相对 2:2:2 的静态请求差额为：实际 Pod CPU
-`25 vs 29`（-13.8%），TCMS 调度 CPU `29.5 vs 33.5`（-11.9%），TCMS RAM
-`95732MiB vs 112116MiB`（-16384MiB，-14.6%），fast-disk 单位 `5 vs 6`
+`25.75 vs 29.75`（-13.4%），TCMS 调度 CPU `29.5 vs 33.5`（-11.9%），TCMS RAM
+`97268MiB vs 113652MiB`（-16384MiB，-14.4%），fast-disk 单位 `5 vs 6`
 （-16.7%）。TiKV main data PVC 合计 `85GiB vs 120GiB`（-35GiB，-29.2%），
 独立 Raft PVC 合计 `40GiB vs 30GiB`（+10GiB，+33.3%），两类 PVC 合计
 `125GiB vs 150GiB`（-25GiB，-16.7%）。这些只是调度/容量请求差额；没有

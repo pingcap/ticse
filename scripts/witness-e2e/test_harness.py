@@ -317,8 +317,8 @@ class GroupedProfileTests(unittest.TestCase):
         return remote
 
     def test_four_shapes_preserve_group_density_and_distinct_data_raft_volumes(self):
-        matrix={'2:2:1':(4,1,25,29.5,95732,5),'2:2:2':(6,0,29,33.5,112116,6),
-                '3:3:1':(6,1,33,37.5,128500,7),'3:3:3':(9,0,41,45.5,161268,9)}
+        matrix={'2:2:1':(4,1,25.75,29.5,97268,5),'2:2:2':(6,0,29.75,33.5,113652,6),
+                '3:3:1':(6,1,33.75,37.5,130036,7),'3:3:3':(9,0,41.75,45.5,162804,9)}
         for name,(full,witness,actual,cpu,memory,disks) in matrix.items():
             with self.subTest(shape=name),tempfile.TemporaryDirectory() as raw:
                 _,manifest,identity=self.render_profile(Path(raw),name)
@@ -327,6 +327,10 @@ class GroupedProfileTests(unittest.TestCase):
                 envelope=identity['resource_envelope']
                 self.assertEqual(envelope['actual']['cpu'],actual)
                 self.assertEqual(envelope['scheduler'],{'cpu':cpu,'memory':memory*1024**2,'fastDisk':disks})
+                minio=next(item for item in manifest['items'] if item['name']=='minio')
+                self.assertEqual(minio['spec']['container']['resources'],
+                                 {'requests':{'cpu':'1','memory':'2Gi'},
+                                  'limits':{'cpu':'1','memory':'2Gi'}})
                 full_count=log_count=0
                 for item in clusters:
                     if 'tikv' not in item['spec']:
@@ -945,6 +949,7 @@ class GroupedProfileTests(unittest.TestCase):
                     mock.patch.object(exp,'freeze_steady_scheduling') as freeze, \
                     mock.patch.object(exp,'restore_steady_scheduling',return_value=self.scheduler_journal()) as restore, \
                     mock.patch.object(exp,'capture_volumes') as volumes, \
+                    mock.patch.object(exp,'capture_pod_runtime',return_value={}), \
                     mock.patch.object(exp,'capture_metrics',return_value=metric_sample) as metrics, \
                     mock.patch.object(exp,'capture_storage',return_value=sample) as storage, \
                     mock.patch.object(exp,'run_steady_workload',return_value=workload) as runner, \
@@ -998,6 +1003,7 @@ class GroupedProfileTests(unittest.TestCase):
                     mock.patch.object(exp,'freeze_steady_scheduling'), \
                     mock.patch.object(exp,'restore_steady_scheduling',return_value=self.scheduler_journal()), \
                     mock.patch.object(exp,'capture_volumes'),mock.patch.object(exp,'capture_metrics'), \
+                    mock.patch.object(exp,'capture_pod_runtime',return_value={}), \
                     mock.patch.object(exp,'capture_storage',return_value={'stores':{}}), \
                     mock.patch.object(exp,'run_steady_workload',return_value=self.workload_result()), \
                     mock.patch.object(exp,'sql',return_value=[{'n':16,'payload_bytes':128,'versions':0}]) as sql, \
@@ -1027,6 +1033,7 @@ class GroupedProfileTests(unittest.TestCase):
                     mock.patch.object(exp,'freeze_steady_scheduling'), \
                     mock.patch.object(exp,'restore_steady_scheduling',return_value=self.scheduler_journal()), \
                     mock.patch.object(exp,'capture_volumes'), \
+                    mock.patch.object(exp,'capture_pod_runtime',return_value={}), \
                     mock.patch.object(exp,'capture_metrics',return_value=self.metric_snapshot(exp)), \
                     mock.patch.object(exp,'capture_storage',return_value=sample), \
                     mock.patch.object(exp,'run_steady_workload',return_value=workload), \
@@ -1038,6 +1045,58 @@ class GroupedProfileTests(unittest.TestCase):
             self.assertEqual(result['density_label'],'regions-4')
             self.assertEqual(result['steady_label'],'write50')
             self.assertEqual(json.loads((exp.directory/'steady-write50.json').read_text())['workload'],workload)
+
+    def test_steady_rejects_companion_restart_and_restores_scheduling(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw),'high')
+            exp.save('density.json',{'rows':16,'payload_bytes':128,'membership_sha256':'a'*64})
+            census={'membership_sha256':'a'*64}
+            with mock.patch.object(exp,'census',return_value=census), \
+                    mock.patch.object(exp,'freeze_steady_scheduling'), \
+                    mock.patch.object(exp,'restore_steady_scheduling',return_value=self.scheduler_journal()) as restore, \
+                    mock.patch.object(exp,'capture_volumes'), \
+                    mock.patch.object(exp,'capture_pod_runtime',side_effect=[{'minio':{'restarts':0}},
+                                                                           {'minio':{'restarts':1}}]), \
+                    mock.patch.object(exp,'capture_metrics'), \
+                    mock.patch.object(exp,'capture_storage',return_value={'stores':{}}), \
+                    mock.patch.object(exp,'run_steady_workload',return_value=self.workload_result()), \
+                    mock.patch.object(exp,'sql',return_value=[{'n':16,'payload_bytes':128,'versions':0}]), \
+                    mock.patch.object(exp,'record'),self.assertRaisesRegex(RuntimeError,'Pod restarted'):
+                exp.steady(1,1,2,20)
+            restore.assert_called_once()
+            self.assertFalse((exp.directory/'steady.json').exists())
+
+    def test_pod_runtime_rejects_unhealthy_or_replaced_supporting_service(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,_=self.grouped(Path(raw),'high')
+            exp.state['pods']={'minio-0':{'uid':'pod-uid','images':{'minio':'image-digest'}}}
+            pod={'metadata':{'name':'minio-0','uid':'pod-uid'},'status':{
+                'phase':'Running','conditions':[{'type':'Ready','status':'True'}],
+                'containerStatuses':[{'name':'minio','imageID':'image-digest',
+                    'containerID':'container-1','restartCount':0,'ready':True,'state':{'running':{}}}]}}
+            with mock.patch.object(exp,'kubectl',return_value=json.dumps({'items':[pod]})):
+                before=exp.capture_pod_runtime()
+            restarted=copy.deepcopy(pod)
+            restarted['status']['containerStatuses'][0].update(containerID='container-2',restartCount=1)
+            with mock.patch.object(exp,'kubectl',return_value=json.dumps({'items':[restarted]})):
+                self.assertNotEqual(before,exp.capture_pod_runtime())
+            for change in ('uid','ready','containers'):
+                broken=copy.deepcopy(pod)
+                if change=='uid':broken['metadata']['uid']='replacement-pod'
+                elif change=='ready':broken['status']['conditions'][0]['status']='False'
+                else:broken['status']['containerStatuses']=[]
+                with self.subTest(change=change), \
+                        mock.patch.object(exp,'kubectl',return_value=json.dumps({'items':[broken]})), \
+                        self.assertRaises(RuntimeError):
+                    exp.capture_pod_runtime()
+
+    def test_command_preserves_terminal_error_after_warning_prefix(self):
+        result=subprocess.CompletedProcess([],1,stdout='',stderr='warning\n'*1000+'OperationalError: storage unavailable')
+        with mock.patch.object(run.subprocess,'run',return_value=result), \
+                self.assertRaisesRegex(RuntimeError,'OperationalError: storage unavailable') as error:
+            run.command(['kubectl','private-command-argument'])
+        self.assertNotIn('private-command-argument',str(error.exception))
+        self.assertLess(len(str(error.exception)),2100)
 
     def test_steady_scheduler_window_journals_freezes_drains_and_restores(self):
         with tempfile.TemporaryDirectory() as raw:
