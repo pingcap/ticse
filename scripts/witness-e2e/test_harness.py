@@ -316,6 +316,13 @@ class GroupedProfileTests(unittest.TestCase):
                 if script is run.REGION_INVENTORY_SCRIPT else self.batch(payload)
         return remote
 
+    def balanced_density_census(self):
+        regions=[{'id':rid,'peers':[{'id':rid*10+i,'store_id':i,'is_witness':i==5}
+                  for i in ((1,3,5) if rid%2==0 else (2,4,5))]}
+                 for rid in range(100,106)]
+        return {'region_count':6,'peer_counts':{'1':3,'2':3,'3':3,'4':3,'5':6},
+                'membership_sha256':'membership','regions':regions}
+
     def test_four_shapes_preserve_group_density_and_distinct_data_raft_volumes(self):
         matrix={'2:2:1':(4,1,25.75,29.5,97268,5),'2:2:2':(6,0,29.75,33.5,113652,6),
                 '3:3:1':(6,1,33.75,37.5,130036,7),'3:3:3':(9,0,41.75,45.5,162804,9)}
@@ -493,8 +500,7 @@ class GroupedProfileTests(unittest.TestCase):
                                         {'id':rid*10+5,'store_id':5,'is_witness':True}]}
                      for rid in range(100,104)]
             data={'n':16,'payload_bytes':128,'checksum':1234,'versions':0,'min_id':0,'max_id':15}
-            census={'region_count':6,'peer_counts':{'1':3,'2':3,'3':3,'4':3,'5':6},
-                    'membership_sha256':'membership'}
+            census=self.balanced_density_census()
             with mock.patch.object(exp,'sql',return_value=[]) as sql, \
                     mock.patch.object(exp,'load_density_rows',return_value=data) as load, \
                     mock.patch.object(exp,'_density_table_regions',return_value=[100,101,102,103]), \
@@ -507,11 +513,12 @@ class GroupedProfileTests(unittest.TestCase):
             self.assertIn('DROP TABLE IF EXISTS',statements[1])
             self.assertEqual(statements[-1].split(' BY ',1)[1],'(4), (8), (12)')
             load.assert_called_once_with(16,8)
-            balance.assert_called_once_with('default')
+            balance.assert_called_once_with('default',[100,101,102,103])
             self.assertEqual(result['actual_table_regions'],4)
             self.assertEqual(result['total_region_count'],6)
             self.assertEqual(result['witness_to_mean_full_peer_multiplier'],2)
             self.assertEqual(result['group_summary']['W']['total'],6)
+            self.assertEqual(result['table_peer_counts'],{'1':2,'2':2,'3':2,'4':2,'5':4})
             self.assertEqual(json.loads((exp.directory/'density-intent.json').read_text())['seed'],
                              run.DENSITY_SEED)
             self.assertEqual(json.loads((exp.directory/'density.json').read_text())['data'],data)
@@ -561,6 +568,36 @@ class GroupedProfileTests(unittest.TestCase):
             self.assertEqual({i:sum(any(p['store_id']==i for p in r['peers']) for r in regions)
                               for i in range(1,7)},{i:3 for i in range(1,7)})
 
+    def test_full_peer_balance_separates_active_table_from_other_regions(self):
+        for size,active,other in ((2,4,4),(3,6,12),(2,3,5)):
+            with self.subTest(size=size,active=active,other=other),tempfile.TemporaryDirectory() as raw:
+                exp,_,_=self.render_profile(Path(raw),f'{size}:{size}:1','high')
+                witness=2*size+1
+                exp.state['stores']={str(i):{'capability':'log-only-v1' if i==witness else 'full-v1',
+                    'group':'W' if i==witness else 'A' if i<=size else 'B'}
+                    for i in range(1,witness+1)}
+                regions=[]
+                for offset in range(active+other):
+                    member=1 if offset>=other else 2+(offset//(2*size))%(size-1)
+                    rid=100+offset
+                    regions.append({'id':rid,'peers':[{'id':rid*10+i,'store_id':i,
+                        'is_witness':i==witness} for i in (member,member+size,witness)]})
+                table_ids={region['id'] for region in regions[other:]}
+                if active==2*size:
+                    self.assertEqual(exp._full_peer_balance_plan(regions),[])
+                self.assertTrue(exp._full_peer_density_moves(regions,table_ids))
+                for _ in range(20):
+                    moves=exp._full_peer_density_moves(regions,table_ids)
+                    if not moves:break
+                    for move in moves:
+                        region=next(r for r in regions if r['id']==move['region_id'])
+                        peer=next(p for p in region['peers'] if p['store_id']==move['from_store_id'])
+                        peer['store_id']=move['to_store_id']
+                else:self.fail('partition balancing did not converge')
+                for partition in ([r for r in regions if r['id'] in table_ids],
+                                  [r for r in regions if r['id'] not in table_ids],regions):
+                    self.assertEqual(exp._full_peer_balance_plan(partition),[])
+
     def test_full_peer_balance_replans_after_uncertain_accepted_operator(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,_=self.grouped(Path(raw),'high')
@@ -607,8 +644,8 @@ class GroupedProfileTests(unittest.TestCase):
                     mock.patch.object(exp,'census',side_effect=census), \
                     mock.patch.object(exp,'record'), mock.patch.object(run.time,'sleep'):
                 with self.assertRaisesRegex(RuntimeError,'response lost'):
-                    exp.balance_full_peer_density('balanced')
-                result=exp.balance_full_peer_density('balanced')
+                    exp.balance_full_peer_density('balanced',range(100,106))
+                result=exp.balance_full_peer_density('balanced',range(100,106))
             self.assertEqual(result['peer_counts'],{'1':3,'2':3,'3':3,'4':3,'5':6})
             self.assertEqual(len(accepted),6)
             self.assertEqual(len({(body['region_id'],body['from_store_id'])
@@ -675,8 +712,7 @@ class GroupedProfileTests(unittest.TestCase):
             data={'n':16,'payload_bytes':128,'checksum':1234,'versions':0,
                   'min_id':0,'max_id':15}
             regions=[{'id':rid,'peers':[]} for rid in range(100,104)]
-            census={'region_count':6,'peer_counts':{'1':3,'2':3,'3':3,'4':3,'5':6},
-                    'membership_sha256':'membership'}
+            census=self.balanced_density_census()
             with mock.patch.object(exp,'_density_table_regions',return_value=[100,101,102,103]) as layout, \
                     mock.patch.object(exp,'load_density_rows',return_value=data) as load, \
                     mock.patch.object(exp,'region_inventory',return_value=regions), \
@@ -728,8 +764,7 @@ class GroupedProfileTests(unittest.TestCase):
                                         {'id':rid*10+5,'store_id':5,'is_witness':True}]}
                      for rid in range(100,104)]
             data={'n':16,'payload_bytes':128,'checksum':1234,'versions':0,'min_id':0,'max_id':15}
-            census={'region_count':6,'peer_counts':{'1':3,'2':3,'3':3,'4':3,'5':6},
-                    'membership_sha256':'membership'}
+            census=self.balanced_density_census()
             exp.save('density.json',{'immutable':'default'})
             with mock.patch.object(exp,'sql',return_value=[]), \
                     mock.patch.object(exp,'load_density_rows',return_value=data), \

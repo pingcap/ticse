@@ -397,9 +397,11 @@ python3 scripts/witness-e2e/run.py collect --directory "$RUN_DIR"
 deterministic data set (seed `witness-density-v1`), and splits its integer key
 space at exact boundaries. It permits at most 10,000 table Regions and 1GiB of
 logical payload. The command waits for every table Region to reach the frozen
-group placement, then runs the all-Region census and saves `density-intent.json`
+group placement, balances table peers and other peers independently within
+each Full group, reconciles their total counts, then runs the all-Region census
+and saves `density-intent.json`
 and `density.json`. The latter contains the application and total Region counts,
-checksum, per-Store/group peer distribution, and the measured W-to-mean-Full
+checksum, per-Store/group peer distribution, active `table_peer_counts`, and the measured W-to-mean-Full
 peer multiplier. A completed density level is immutable; use a new run directory
 or a new `--density-label` for another level. High-density runs use only this
 preparation plus steady-state observation—never the fault commands below.

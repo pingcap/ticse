@@ -1487,7 +1487,13 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
 
         region_ids = self.wait(complete_table_layout,
                                "density table did not converge to its exact replica layout", timeout=600)
-        census = self.balance_full_peer_density(density_label)
+        census = self.balance_full_peer_density(density_label, region_ids)
+        table_ids = set(region_ids)
+        table_peer_counts = {store_id: 0 for store_id in self.state["stores"]}
+        for region in census["regions"]:
+            if region["id"] in table_ids:
+                for peer in region["peers"]:
+                    table_peer_counts[str(peer["store_id"])] += 1
         counts_by_group = {}
         for store_id, count in census["peer_counts"].items():
             group = self.state["stores"][store_id]["group"]
@@ -1510,6 +1516,7 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
         result = {"at": utc(), **intent, "data": data, "table_region_ids": sorted(region_ids),
                   "actual_table_regions": len(region_ids), "total_region_count": census["region_count"],
                   "peer_counts": census["peer_counts"], "group_summary": group_summary,
+                  "table_peer_counts": table_peer_counts,
                   "witness_to_mean_full_peer_multiplier": witness_multiplier,
                   "membership_sha256": census["membership_sha256"]}
         self.save(result_name, result)
@@ -1568,7 +1575,26 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
                 break
         return moves
 
-    def balance_full_peer_density(self, density_label):
+    def _full_peer_density_moves(self, regions, table_region_ids):
+        """Balance active table peers and other peers before reconciling totals.
+
+        Equal totals can hide a hot table concentrated on half the Full Stores.
+        Balancing each partition first also leaves only remainder placement to
+        the all-Region pass.
+        """
+        table_ids = set(table_region_ids)
+        if not table_ids or not table_ids <= {region["id"] for region in regions}:
+            raise RuntimeError("Full peer balancing requires the complete density table")
+        partitions = ([region for region in regions if region["id"] in table_ids],
+                      [region for region in regions if region["id"] not in table_ids], regions)
+        for partition in partitions:
+            if partition:
+                moves = self._full_peer_balance_plan(partition)
+                if moves:
+                    return moves
+        return []
+
+    def balance_full_peer_density(self, density_label, table_region_ids):
         """Balance every Region before freezing the density stage's membership.
 
         PD's ordinary balance scheduler skips Regions at or below 1 MiB. Such
@@ -1586,10 +1612,10 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
                 regions = self.wait(complete_layout,
                                     "all Regions must converge before Full peer balancing",
                                     timeout=DENSITY_BALANCE_TIMEOUT)
-                moves = self._full_peer_balance_plan(regions)
+                moves = self._full_peer_density_moves(regions, table_region_ids)
                 if not moves:
                     census = self.census(layout_timeout=DENSITY_BALANCE_TIMEOUT)
-                    if self._full_peer_balance_plan(census["regions"]):
+                    if self._full_peer_density_moves(census["regions"], table_region_ids):
                         raise RuntimeError("Full peer counts changed during balanced census")
                     return census
                 for move in moves:

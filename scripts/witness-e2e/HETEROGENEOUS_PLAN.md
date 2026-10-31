@@ -54,7 +54,7 @@ W 容量上限；当前分支已用真实 Full Append/Heartbeat response lease �
 | 3:3:3 | 3F，A/B/C 各一份 | 9 Full | R/3 | 无 |
 | 3:3:1 | 2F1W，A/B/W 各一份 | 6 Full + 1 W | R/3 | R，单 Full 的 3 倍 |
 
-`R` 包括独立 PD 集群的全部 Region，系统/引导 Region 也计入 W 压力。数据集中的应用 Region 单独记录。不同 run 的 Region ID 可以不同，但逻辑表、key range、数据/校验和与负载必须匹配。报告各 Store 的 min/mean/max 分布，不能只以 R/n 掩盖不均衡。
+`R` 包括独立 PD 集群的全部 Region，系统/引导 Region 也计入 W 压力。数据集中的应用 Region 单独记录。准备阶段分别平衡活跃表和其他 Region 的 Full peers，再校验总数；仅总数相等仍可能掩盖写压集中。`table_peer_counts` 和全部 peer 的分布都纳入报告。不同 run 的 Region ID 可以不同，但逻辑表、key range、数据/校验和与负载必须匹配。报告各 Store 的 min/mean/max 分布，不能只以 R/n 掩盖不均衡。
 
 三个 `TIDB_CLUSTER` 分别持有静态 `witness-e2e-group=A/B/C|W` 标签，后两个用 `cluster.name=tc` 共享第一个的 PD；每组一条 count=1 的 PD capability + group 规则。所有 TiKV Pod 使用 Operator 实际生成的 `app.kubernetes.io/name=tidb-cluster` 和 `app.kubernetes.io/component=tikv` 标签，在本次独立 namespace 内执行 required host anti-affinity；discovery 必须验证全部 TiKV 实际位于不同 host。Pod 请求变小不等于底层 VM SKU 变小或独占硬件，必须另留 node/实例证据。
 
