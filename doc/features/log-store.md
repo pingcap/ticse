@@ -89,6 +89,11 @@ optional prefix; it never permits truncation beyond the checkpoint. A recovered
 Full can therefore install the shared-DFS snapshot first and replay only the
 remaining W suffix. Unknown/stale disk samples retain logs and apply pressure;
 a temporary W leader, parent/dependent, merge or snapshot gate still pins them.
+Store-wide pressure may remain high after one Region's checkpoint is reclaimed.
+Its owner can hand off to another Region only after physical retirement, an
+atomically prepaid complete next window and all-copy durable clear. An unavailable
+physical sample or insufficient rollover capacity retains the original owner
+and its recovery budget while allowing local elections to resume.
 The isolated test profile requests a 5 GiB (`5Gi`) data PVC and keeps the Raft
 PVC separate. Kubernetes startup accepts a LogOnly data mount with at least
 4 GiB visible capacity so filesystem formatting does not reject that request.

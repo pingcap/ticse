@@ -1632,6 +1632,11 @@ revision: duplicate ticks cannot spend another round, later writes invalidate
 reuse, and final retirement can reuse an unchanged completed checkpoint. After
 restart only the durable Active record is trusted and the physical seal is
 re-established with the recovered finite claim.
+Once that checkpoint is sealed, continued percentage-based pressure does not
+block a handoff to another Region: the IO worker attempts the same physical
+retirement proof, complete all-device next-plan rollover and durable clear.
+If backing or capacity is not ready, it reopens the unchanged recovery window
+instead of freezing elections until the entire Store becomes healthy.
 While an owner is frozen, only same-term heartbeats from the known Full leader
 whose effective commit cannot advance local state may enter Raft. Their
 state-free heartbeat responses bypass the slow physical-seal IO queue, while

@@ -2402,7 +2402,10 @@ impl WitnessReclaimer {
                     Ok(true) => {}
                     // Retrying physical retirement or capacity must not consume
                     // another seal round or release the original owner claim.
-                    Ok(false) => self.refresh = Some(engine.refresh_owner_reclamation()),
+                    Ok(false) => {
+                        owner.reopen_checkpoint_handoff(id);
+                        self.refresh = Some(engine.refresh_owner_reclamation());
+                    }
                     Err(error)
                         if owner.phase(id) == Some(DrainPhase::Sealed)
                             && matches!(
@@ -2413,6 +2416,7 @@ impl WitnessReclaimer {
                                 ))
                             ) =>
                     {
+                        owner.reopen_checkpoint_handoff(id);
                         self.refresh = Some(engine.refresh_owner_reclamation());
                     }
                     Err(error) => return Err(error),
@@ -3163,10 +3167,22 @@ mod tests {
         check_checkpoint_seal_preserves_recovery(CheckpointSealOutcome::RestartAndRecover);
     }
 
+    #[test]
+    fn test_checkpoint_seal_hands_prepaid_window_to_another_region() {
+        check_checkpoint_seal_preserves_recovery(CheckpointSealOutcome::Handoff);
+    }
+
+    #[test]
+    fn test_checkpoint_seal_keeps_recovery_when_handoff_space_is_unknown() {
+        check_checkpoint_seal_preserves_recovery(CheckpointSealOutcome::FailedHandoffRecover);
+    }
+
     enum CheckpointSealOutcome {
         Retire,
         Recover,
         RestartAndRecover,
+        Handoff,
+        FailedHandoffRecover,
     }
 
     fn check_checkpoint_seal_preserves_recovery(outcome: CheckpointSealOutcome) {
@@ -3178,6 +3194,12 @@ mod tests {
             .unwrap();
         let used = owner.record().unwrap().io_used();
         let recovery_logs = owner.record().unwrap().remaining_recovery_log_entries();
+        let limits = owner.record().unwrap().limits();
+        assert!(
+            !owner
+                .freeze_for_checkpoint_handoff(id, test_drain_progress())
+                .unwrap()
+        );
 
         // Keep the original owner and its recovery partition while physically
         // compacting the checkpoint, even without a fresh healthy disk sample.
@@ -3229,6 +3251,46 @@ mod tests {
                 .unwrap()
         );
 
+        if matches!(outcome, CheckpointSealOutcome::FailedHandoffRecover) {
+            // Make the physical sample unknown after the completed seal. The
+            // actual IO reclaimer must reopen this same recovery window when
+            // the next complete plan cannot be funded, without clearing it.
+            sender.send(None).unwrap();
+            worker_thread.take().unwrap().join().unwrap();
+            assert!(
+                owner
+                    .freeze_for_checkpoint_handoff(id, test_drain_progress())
+                    .unwrap()
+            );
+            let (mut worker, new_sender) = new_test_drain_io_worker(&engine, &owner);
+            worker
+                .witness_reclaimer
+                .start_active_seal(id, &owner, &engine)
+                .unwrap();
+            assert_eq!(owner.phase(id), Some(DrainPhase::Sealed));
+            {
+                let unavailable = directory.path().with_extension("unavailable");
+                std::fs::rename(directory.path(), &unavailable).unwrap();
+                defer! { std::fs::rename(&unavailable, directory.path()).unwrap(); }
+                worker.witness_reclaimer.poll(&owner, &engine).unwrap();
+            }
+            assert_eq!(owner.phase(id), Some(DrainPhase::Active));
+            assert!(!owner.is_peer_frozen(1, 1));
+            assert_eq!(owner.record().unwrap().io_used(), used);
+            assert_eq!(
+                owner.record().unwrap().remaining_recovery_log_entries(),
+                recovery_logs
+            );
+            assert_eq!(
+                engine
+                    .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+                    .unwrap(),
+                marker
+            );
+            sender = new_sender;
+            worker_thread = Some(std::thread::spawn(move || worker.run()));
+        }
+
         if matches!(outcome, CheckpointSealOutcome::RestartAndRecover) {
             // Only durable ownership and usage survive restart. Reconstruct
             // the original finite claim; a RAM-only seal cannot authorize clear.
@@ -3250,7 +3312,10 @@ mod tests {
             worker_thread = Some(std::thread::spawn(move || worker.run()));
         }
 
-        if !matches!(outcome, CheckpointSealOutcome::Retire) {
+        if !matches!(
+            outcome,
+            CheckpointSealOutcome::Retire | CheckpointSealOutcome::Handoff
+        ) {
             // A later election spends the still-protected partition and
             // invalidates the old physical checkpoint. PD is not involved.
             let mut batch = WriteBatch::new();
@@ -3278,7 +3343,15 @@ mod tests {
 
         // Unchanged checkpoint reuse must not spend another physical round.
         // New/recovered write revisions must establish their own durable seal.
-        assert!(owner.freeze_for_seal(id, test_drain_progress()).unwrap());
+        if matches!(outcome, CheckpointSealOutcome::Handoff) {
+            assert!(
+                owner
+                    .freeze_for_checkpoint_handoff(id, test_drain_progress())
+                    .unwrap()
+            );
+        } else {
+            assert!(owner.freeze_for_seal(id, test_drain_progress()).unwrap());
+        }
         assert_eq!(owner.phase(id), Some(DrainPhase::Sealing));
         sender
             .send(Some(IoWorkerTask::SealWitnessOwner { owner_id: id }))
@@ -3291,6 +3364,50 @@ mod tests {
         );
         sender.send(None).unwrap();
         worker_thread.take().unwrap().join().unwrap();
+
+        if matches!(outcome, CheckpointSealOutcome::Handoff) {
+            // Reuse the backend's already prepaid next plan for a different
+            // Region. It must fund and persist a real Ready, not just clear the
+            // old owner in memory or return its reservation to generic IO.
+            let mut next_region = region.clone();
+            next_region.set_id(2);
+            next_region.mut_peers()[0].set_id(2);
+            let next = DrainOwnerRecord::candidate(
+                &next_region,
+                2,
+                6,
+                DrainStart {
+                    data_persisted_index: 0,
+                    truncated_index: 0,
+                    last_index: 0,
+                },
+                limits,
+            )
+            .unwrap();
+            let next_id = next.id();
+            assert_eq!(
+                owner.try_select(next, &engine).unwrap(),
+                DrainSelection::Selected(next_id)
+            );
+            let mut batch = WriteBatch::new();
+            let token = owner
+                .prepare_ready(
+                    next_id,
+                    DrainReady {
+                        number: 1,
+                        term: 6,
+                        epoch: next_region.get_region_epoch(),
+                        entries: &[],
+                        recovery_control: false,
+                    },
+                    &mut batch,
+                )
+                .unwrap();
+            engine.write(batch).unwrap();
+            owner.on_persisted(token);
+            assert_eq!(owner.record().unwrap().region_id(), 2);
+            assert_eq!(owner.record().unwrap().io_used().ready_batches, 1);
+        }
         tikv_util::thread_group::mark_shutdown();
     }
 

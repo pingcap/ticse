@@ -1364,11 +1364,14 @@ impl<'a> PeerMsgHandler<'a> {
     /// Retire the finite Store window after recovery hands leadership to Full,
     /// or ordinary GC has restored healthy resources while W still follows
     /// Full. Under continued pressure, first seal the checkpoint while keeping
-    /// the recovery window; physical reclamation must be able to cause resource
-    /// relief even without further traffic. The owner checkpoint is mandatory
-    /// and therefore does not wait for optional disk-pressure GC. Freezing
-    /// while holding Store metadata admission closes the last Ready race
-    /// before the joined IO worker starts physical seal and reclamation.
+    /// the recovery window, then attempt an atomically funded next window so
+    /// other Regions can reclaim their prefixes. A failed checkpoint handoff
+    /// reopens the original recovery window; percentage-based resource relief
+    /// is not a prerequisite for physical reclamation. The checkpoint is
+    /// mandatory and therefore does not wait for optional disk-pressure GC.
+    /// Freezing while holding Store metadata admission closes the last
+    /// Ready race before the joined IO worker starts physical seal and
+    /// reclamation.
     pub(crate) fn try_advance_witness_owner(&mut self) -> bool {
         let Some((owner, record)) = self
             .ctx
@@ -1471,11 +1474,18 @@ impl<'a> PeerMsgHandler<'a> {
             return true;
         }
         let frozen = if retire {
-            owner.freeze_for_seal(record.id(), progress)
+            owner
+                .freeze_for_seal(record.id(), progress)
+                .expect("freeze active witness owner")
         } else {
-            owner.freeze_for_checkpoint_seal(record.id(), progress)
+            owner
+                .freeze_for_checkpoint_handoff(record.id(), progress)
+                .expect("freeze witness checkpoint handoff")
+                || owner
+                    .freeze_for_checkpoint_seal(record.id(), progress)
+                    .expect("freeze witness checkpoint seal")
         };
-        if !frozen.expect("freeze active witness owner") {
+        if !frozen {
             return true;
         }
         self.ctx
@@ -1491,7 +1501,7 @@ impl<'a> PeerMsgHandler<'a> {
             "region_id" => region_id,
             "peer_id" => peer_id,
             "owner_id" => %record.id(),
-            "checkpoint_only" => !retire,
+            "checkpoint_only" => owner.phase(record.id()) == Some(DrainPhase::CheckpointSealing),
             "required_data_index" => required,
             "control_applied_index" => progress.control_applied_index,
             "truncated_index" => progress.truncated_index,

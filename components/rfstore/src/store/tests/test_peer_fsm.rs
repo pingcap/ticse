@@ -5261,7 +5261,7 @@ fn check_witness_owner_gc_and_seal(scenario: OwnerGcScenario) {
                     );
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                Err(error) => panic!("checkpoint seal callback failed: {error}"),
+                Err(error) => panic!("checkpoint seal callback failed: {}", error),
             }
         };
         assert!(owner.on_sealed(seal.token, result).unwrap());

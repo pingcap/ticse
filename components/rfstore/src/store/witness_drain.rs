@@ -480,6 +480,9 @@ struct CurrentOwner {
     // A completed physical checkpoint for this exact write revision can be
     // reused for retirement. Any later funded write requires another round.
     checkpoint_sealed_write: Option<u64>,
+    // A checkpoint-only handoff must reopen the existing recovery window if
+    // the backend cannot atomically fund and clear a complete next window.
+    checkpoint_handoff: bool,
     session: Option<OwnerIoSession>,
     phase: DrainPhase,
     clearing: Option<PendingReclamation>,
@@ -553,6 +556,7 @@ impl StoreDrainOwner {
                     last_ready: 0,
                     last_write: 0,
                     checkpoint_sealed_write: None,
+                    checkpoint_handoff: false,
                     session: None,
                     clearing: None,
                     operation: None,
@@ -613,6 +617,7 @@ impl StoreDrainOwner {
             last_ready: 0,
             last_write: 0,
             checkpoint_sealed_write: None,
+            checkpoint_handoff: false,
             session: None,
             phase: DrainPhase::Selecting,
             clearing: None,
@@ -1139,8 +1144,52 @@ impl StoreDrainOwner {
             return Ok(false);
         }
         assert!(current.operation.is_none());
+        current.checkpoint_handoff = false;
         current.phase = DrainPhase::Sealing;
         Ok(true)
+    }
+
+    /// Attempt a Store-owner handoff after physically sealing this exact
+    /// checkpoint, even if percentage-based pressure remains critical. The IO
+    /// worker must still prove physical retirement, atomically fund the entire
+    /// next window and durably clear every copy before releasing ownership.
+    /// If it cannot, reopen this original window with all recovery credit.
+    pub fn freeze_for_checkpoint_handoff(
+        &self,
+        id: Uuid,
+        progress: DrainReclaimProgress,
+    ) -> Result<bool> {
+        let mut guard = self.owner.lock().unwrap();
+        let current = matching_owner(&mut guard, id)?;
+        if !logical_reclaim_ready(current, progress)
+            || current.checkpoint_sealed_write != Some(current.last_write)
+        {
+            return Ok(false);
+        }
+        assert!(current.operation.is_none());
+        current.checkpoint_handoff = true;
+        current.phase = DrainPhase::Sealing;
+        Ok(true)
+    }
+
+    /// Retryable checkpoint handoff could not start a physical clear. Preserve
+    /// the same durable marker, counters and protected recovery partition, and
+    /// allow local elections again. A started clear or ordinary retirement
+    /// cannot use this path.
+    pub fn reopen_checkpoint_handoff(&self, id: Uuid) -> bool {
+        let mut guard = self.owner.lock().unwrap();
+        let Some(current) = guard.as_mut().filter(|current| {
+            current.record.id == id
+                && current.phase == DrainPhase::Sealed
+                && current.checkpoint_handoff
+                && current.operation.is_none()
+        }) else {
+            return false;
+        };
+        assert!(current.clearing.is_none());
+        current.checkpoint_handoff = false;
+        current.phase = DrainPhase::Active;
+        true
     }
 
     /// Freeze the complete Store admission frontier for physical checkpoint
