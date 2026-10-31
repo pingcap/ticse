@@ -4956,6 +4956,15 @@ fn test_witness_gc_small_disk_uses_absolute_reserve_trigger() {
 
 #[test]
 fn test_witness_owner_gc_funds_checkpoint_and_isolates_concurrent_peer_write() {
+    check_witness_owner_gc_and_seal(true);
+}
+
+#[test]
+fn test_witness_owner_reclaims_after_resource_relief_without_election() {
+    check_witness_owner_gc_and_seal(false);
+}
+
+fn check_witness_owner_gc_and_seal(recovery: bool) {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
     let (mut fsm, mut ctx, _dir) = build_witness_gc_env_with_options(true, 15);
@@ -5073,25 +5082,49 @@ fn test_witness_owner_gc_funds_checkpoint_and_isolates_concurrent_peer_write() {
     assert_eq!(load_raft_truncated_state(&raft, 1).unwrap().get_index(), 15);
     assert_eq!(owner.record().unwrap().io_used().ready_batches, 1);
 
-    // Fund and persist the protected control Ready that proves W entered a
-    // recovery election. A candidate still cannot retire its owner.
-    let mut recovery = rfengine::WriteBatch::new();
-    let recovery_token = owner
-        .prepare_ready(
-            owner_id,
-            DrainReady {
-                number: 1,
-                term: fsm.peer.term() + 1,
-                epoch: fsm.peer.region().get_region_epoch(),
-                entries: &[],
-                recovery_control: true,
+    if recovery {
+        // Fund and persist the protected Ready proving that W entered a
+        // recovery election. Ordinary Full work cannot consume this partition.
+        let mut batch = rfengine::WriteBatch::new();
+        let recovery_token = owner
+            .prepare_ready(
+                owner_id,
+                DrainReady {
+                    number: 1,
+                    term: fsm.peer.term() + 1,
+                    epoch: fsm.peer.region().get_region_epoch(),
+                    entries: &[],
+                    recovery_control: true,
+                },
+                &mut batch,
+            )
+            .unwrap();
+        raft.persist(batch).unwrap();
+        owner.on_persisted(recovery_token);
+        assert!(owner.record().unwrap().recovery_started());
+    } else {
+        // GC relief without an election must eventually retire the same
+        // owner. A healthy sample is evidence only for the liveness trigger;
+        // the durable checkpoint and physical seal gates remain mandatory.
+        let pressure = fsm.peer.witness_pressure.as_mut().unwrap();
+        let (sample_id, received) = pressure.start_sample(Duration::ZERO).unwrap();
+        pressure.complete_sample(
+            sample_id,
+            received,
+            super::super::witness_pressure::WitnessResourceSample {
+                usage: Some(rfengine::RetainedLogUsage {
+                    checkpoint_index: 15,
+                    last_index: 15,
+                    truncated_index: 15,
+                    ..Default::default()
+                }),
+                available: Some(ctx.cfg.witness_control_reserve.0 * 4),
+                used_percent: Some(10),
             },
-            &mut recovery,
-        )
-        .unwrap();
-    raft.persist(recovery).unwrap();
-    owner.on_persisted(recovery_token);
-    assert!(owner.record().unwrap().recovery_started());
+        );
+        assert!(!owner.record().unwrap().recovery_started());
+    }
+    // Even a healthy resource sample cannot retire a campaigning W.
     fsm.peer.raft_group.raft.r.state = raft::StateRole::Candidate;
     fsm.peer.raft_group.raft.leader_id = raft::INVALID_ID;
     run_witness_gc_tick(&mut fsm, &mut ctx);
@@ -5109,7 +5142,10 @@ fn test_witness_owner_gc_funds_checkpoint_and_isolates_concurrent_peer_write() {
     }
     assert_eq!(owner.phase(owner_id), Some(DrainPhase::Sealing));
     assert!(io_receiver.try_recv().is_err());
-    assert_eq!(owner.record().unwrap().io_used().ready_batches, 2);
+    assert_eq!(
+        owner.record().unwrap().io_used().ready_batches,
+        if recovery { 2 } else { 1 }
+    );
 
     // Sealing keeps current Full-leader heartbeats alive for quorum when the
     // advertised commit is beyond W's log and therefore cannot advance local

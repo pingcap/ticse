@@ -1615,6 +1615,9 @@ Any live Store drain owner independently fences Normal reports across Raft
 term/plan changes until physical clear completes. After clear, fresh known
 healthy resources let W ignore retransmitted drain plans and answer their
 original nonce with Normal instead of immediately selecting another owner.
+Ordinary GC can also retire an owner without an election once fresh resources
+are healthy and W follows a Full voter; checkpoint, durable control progress,
+dependency checks, physical seal and all-copy clear still apply.
 Duplicate ACK nonces are obsolete evidence: they neither refresh normal-report
 TTL nor create missing-report pressure. Valid leader probes drive rate-limited
 sampling even when an idle W produces no new persistent Ready.

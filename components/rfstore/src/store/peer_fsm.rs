@@ -1343,9 +1343,10 @@ impl<'a> PeerMsgHandler<'a> {
         peer.maybe_transfer_witness_leader(&self.ctx.cfg);
     }
 
-    /// Retire the finite Store recovery window once this W has handed
-    /// leadership back to a Full peer. The owner checkpoint is mandatory and
-    /// therefore does not wait for optional disk-pressure GC. Freezing while
+    /// Retire the finite Store window after recovery hands leadership to Full,
+    /// or ordinary GC has restored healthy resources while W still follows
+    /// Full. The owner checkpoint is mandatory and therefore does not wait for
+    /// optional disk-pressure GC. Freezing while
     /// holding Store metadata admission closes the last Ready race before the
     /// joined IO worker starts physical seal and reclamation.
     pub(crate) fn try_advance_witness_owner(&mut self) -> bool {
@@ -1364,8 +1365,7 @@ impl<'a> PeerMsgHandler<'a> {
             return true;
         }
         let leader_id = self.peer.leader_id();
-        let handed_to_full = record.recovery_started()
-            && self.peer.get_role() == raft::StateRole::Follower
+        let follows_full = self.peer.get_role() == raft::StateRole::Follower
             && self.peer.region().get_peers().iter().any(|peer| {
                 peer.get_id() == leader_id
                     && !peer.get_is_witness()
@@ -1417,7 +1417,13 @@ impl<'a> PeerMsgHandler<'a> {
             return true;
         }
 
-        if !handed_to_full {
+        let resources_normal = self.peer.witness_pressure.as_ref().is_some_and(|pressure| {
+            pressure.has_normal_resources(
+                self.peer.get_store().witness_gc_limit().unwrap_or_default(),
+                &self.ctx.cfg,
+            )
+        });
+        if !follows_full || (!record.recovery_started() && !resources_normal) {
             return true;
         }
 
@@ -1435,8 +1441,7 @@ impl<'a> PeerMsgHandler<'a> {
             has_parent: self.peer.get_store().parent_id().is_some(),
             has_dependents: self.ctx.global.engines.raft.has_dependents(region_id),
         };
-        if !record.recovery_started()
-            || self.peer.get_role() != raft::StateRole::Follower
+        if self.peer.get_role() != raft::StateRole::Follower
             || self.peer.leader_id() != leader_id
             || self.peer.is_applying_snapshot()
             || self.peer.has_pending_snapshot()
