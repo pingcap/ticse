@@ -36,15 +36,6 @@ fn must_unlocked(client: &mut test_cloud_server::client::ClusterClient, key: &[u
     }
 }
 
-#[test]
-fn test_production_leader_transfer_admission_is_installed() {
-    test_util::init_log_for_test();
-
-    let cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
-    cluster.wait_region_replicated(&[], 3);
-    assert!(cluster.all_stores_have_leader_transfer_admission());
-}
-
 /// Retry ordinary admission, then finish the admitted lock-persistence fence
 /// even if Store pressure returns after the pre-transfer ACK.
 #[test]

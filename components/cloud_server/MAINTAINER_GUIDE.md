@@ -577,9 +577,10 @@ Where it matters.
 ### Leader-transfer admission
 
 Incoming transfers share one target-Store budget; source Stores forward PD
-commands without a second rate limit. Periodic pressure observations adjust the
-rate independently of retry frequency. Admission precedes the pre-transfer ACK;
-an admitted lock-persistence fence finishes without another admission check.
+commands without a second rate limit. A periodic sampler owns capacity snapshots
+and publishes its limiting signal into the budget. Admission and rejection
+accounting use that budget's lock before the pre-transfer ACK; an admitted
+lock-persistence fence finishes without another admission check.
 
 Scheduler and read-pool pressure normalize task execution wall time by the
 sample interval and active worker count, using the existing exhausted-resource

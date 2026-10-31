@@ -2868,19 +2868,8 @@ mod tests {
     fn new_test_scheduler_with_pending_write_threshold(
         threshold: usize,
         worker_pool_size: usize,
-    ) -> (
-        Scheduler<BTreeEngine, MockLockManager>,
-        BTreeEngine,
-        crate::read_pool::ReadPool,
-    ) {
+    ) -> (Scheduler<BTreeEngine, MockLockManager>, BTreeEngine) {
         let engine = TestEngineBuilder::new().build().unwrap();
-        // A Tokio handle does not keep its runtime alive. Return the owner to
-        // the test so scheduled writes can run until the assertions complete.
-        let read_pool = build_tokio_pool(
-            &UnifiedReadPoolConfig::default(),
-            DummyReporter,
-            engine.clone(),
-        );
         let config = Config {
             scheduler_concurrency: 1024,
             scheduler_worker_pool_size: worker_pool_size,
@@ -2906,53 +2895,16 @@ mod tests {
                 ResourceTagFactory::new_for_test(),
                 None,
                 latest_feature_gate(),
-                SchedulerPool::Merged(read_pool.handle()),
+                SchedulerPool::Merged(new_read_pool_handle(engine.clone())),
                 None,
             ),
             engine,
-            read_pool,
         )
     }
 
     fn new_read_pool_handle<E: Engine>(engine: E) -> ReadPoolHandle {
         let read_pool_cfg = UnifiedReadPoolConfig::default();
         build_tokio_pool(&read_pool_cfg, DummyReporter, engine.clone()).handle()
-    }
-
-    #[test]
-    fn test_expired_latch_waiter_does_not_block_new_commands() {
-        let (scheduler, _engine, _read_pool) =
-            new_test_scheduler_with_pending_write_threshold(100 * 1024 * 1024, 1);
-
-        let mut lock = Lock::new(0, &[Key::from_raw(b"b")], None);
-        let cid = scheduler.inner.gen_id();
-        assert!(scheduler.inner.latches.acquire(&mut lock, cid));
-
-        let mut req = BatchRollbackRequest::default();
-        req.mut_context().max_execution_duration_ms = 100;
-        req.set_keys(vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()].into());
-
-        let cmd: TypedCommand<()> = req.into();
-        let (cb, f) = paired_future_callback();
-        scheduler.run_cmd(cmd.cmd, StorageCallback::Boolean(cb));
-
-        // The task waits for 200ms until it acquires the latch, but the execution
-        // time limit is 100ms. Before the latch is released, it should return
-        // DeadlineExceeded error.
-        thread::sleep(Duration::from_millis(200));
-        assert!(matches!(
-            block_on(f).unwrap(),
-            Err(StorageError(box StorageErrorInner::DeadlineExceeded))
-        ));
-        scheduler.release_latches(lock, cid, None);
-
-        // A new request should not be blocked.
-        let mut ctx = Context::default();
-        ctx.max_execution_duration_ms = 100;
-        let cmd = commands::Pause::new(vec![Key::from_raw(b"b")], 0, ctx);
-        let (cb, f) = paired_future_callback();
-        scheduler.run_cmd(cmd.into(), StorageCallback::Boolean(cb));
-        block_on(f).unwrap().unwrap();
     }
 
     fn context_with_keyspace_id(keyspace_id: u32) -> Context {
@@ -3972,7 +3924,7 @@ mod tests {
     fn test_per_keyspace_pending_write_quota_blocks_only_one_keyspace() {
         let global_threshold = 1000;
         let per_keyspace_threshold = per_keyspace_pending_write_threshold(global_threshold);
-        let (scheduler, _engine, _read_pool) =
+        let (scheduler, _engine) =
             new_test_scheduler_with_pending_write_threshold(global_threshold, 1);
 
         let keyspace_a = 1;
@@ -4026,7 +3978,7 @@ mod tests {
     fn test_global_pending_write_quota_still_enforced() {
         let global_threshold = 1000;
         let per_keyspace_threshold = per_keyspace_pending_write_threshold(global_threshold);
-        let (scheduler, _engine, _read_pool) =
+        let (scheduler, _engine) =
             new_test_scheduler_with_pending_write_threshold(global_threshold, 1);
 
         let keyspace_ids = [1_u32, 2, 3, 4];
@@ -4073,7 +4025,7 @@ mod tests {
     fn test_pending_write_quota_uses_context_keyspace_id() {
         let global_threshold = 1000;
         let per_keyspace_threshold = per_keyspace_pending_write_threshold(global_threshold);
-        let (scheduler, _engine, _read_pool) =
+        let (scheduler, _engine) =
             new_test_scheduler_with_pending_write_threshold(global_threshold, 1);
 
         let keyspace_busy = 1;

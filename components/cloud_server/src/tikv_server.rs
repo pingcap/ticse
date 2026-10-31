@@ -21,11 +21,7 @@ use std::{
     ops::AddAssign,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{
-        Arc, Mutex, Once,
-        atomic::{AtomicU64, Ordering},
-        mpsc::sync_channel,
-    },
+    sync::{Arc, Mutex, Once, mpsc::sync_channel},
     thread,
 };
 
@@ -68,8 +64,7 @@ use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost, store::SplitCo
 use resource_control::{
     CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceEvent,
     ResourceSubscriber, ResourceType, TARGET_TRANSFER_LEADER_ADMISSION_PRESSURE,
-    TARGET_TRANSFER_LEADER_ADMISSION_REJECTED_TOTAL, TargetTransferLeaderLimiter, TotalCpuMonitor,
-    TotalCpuSubscriber,
+    TargetTransferLeaderLimiter, TotalCpuMonitor, TotalCpuSubscriber,
 };
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 #[cfg(feature = "testexport")]
@@ -162,12 +157,14 @@ const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
 const BLACKLIST_KEYSPACE_FILE: &str = "blacklist_keyspace.json";
 const WHITELIST_KEYSPACE_FILE: &str = "whitelist_keyspace.json";
 
-const PRESSURE_SCHEDULER: u64 = 1 << 0;
-const PRESSURE_READ_POOL: u64 = 1 << 1;
-const PRESSURE_FLOW: u64 = 1 << 2;
-const PRESSURE_CPU: u64 = 1 << 3;
-const PRESSURE_CPU_KNOWN: u64 = 1 << 4;
-const PRESSURE_SAMPLED: u64 = 1 << 5;
+// The budget owns the shared decision; the sampler owns its mutable inputs.
+struct StorageLeaderTransferAdmission(TargetTransferLeaderLimiter);
+
+impl LeaderTransferAdmission for StorageLeaderTransferAdmission {
+    fn reject_reason(&self) -> Option<&'static str> {
+        (!self.0.allow()).then_some("leader transfer paced by target admission")
+    }
+}
 
 // Normalize execution by worker capacity, not by workload-dependent queue
 // latency. Discard intervals spanning a resize because their capacity is not
@@ -189,165 +186,63 @@ fn pool_is_pressured(
         && execution >= threshold * elapsed * current.1 as f64
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct LeaderTransferPressure {
-    scheduler: bool,
-    read_pool: bool,
-    flow: bool,
-    cpu: Option<bool>,
-    sampled: bool,
+fn publish_leader_transfer_pressure(signals: [bool; 4], cpu_known: bool) -> Option<&'static str> {
+    let mut reason = None;
+    for (name, pressured) in ["scheduler", "read_pool", "flow", "cpu"]
+        .iter()
+        .copied()
+        .zip(signals)
+    {
+        TARGET_TRANSFER_LEADER_ADMISSION_PRESSURE
+            .with_label_values(&[name])
+            .set(i64::from(pressured));
+        if pressured {
+            reason = Some(if reason.is_some() { "multiple" } else { name });
+        }
+    }
+    reason.or_else(|| (!cpu_known).then_some("unknown"))
 }
 
-impl LeaderTransferPressure {
-    fn overall(self) -> Option<bool> {
-        let other_pressure = self.scheduler || self.read_pool || self.flow;
-        match self.cpu {
-            Some(cpu_pressure) => Some(other_pressure || cpu_pressure),
-            None if other_pressure => Some(true),
-            None => None,
-        }
-    }
-
-    fn encode(self) -> u64 {
-        let mut bits = 0;
-        if self.scheduler {
-            bits |= PRESSURE_SCHEDULER;
-        }
-        if self.read_pool {
-            bits |= PRESSURE_READ_POOL;
-        }
-        if self.flow {
-            bits |= PRESSURE_FLOW;
-        }
-        if self.cpu.is_some() {
-            bits |= PRESSURE_CPU_KNOWN;
-            if self.cpu.unwrap() {
-                bits |= PRESSURE_CPU;
-            }
-        }
-        if self.sampled {
-            bits |= PRESSURE_SAMPLED;
-        }
-        bits
-    }
-
-    fn decode(bits: u64) -> Self {
-        Self {
-            scheduler: bits & PRESSURE_SCHEDULER != 0,
-            read_pool: bits & PRESSURE_READ_POOL != 0,
-            flow: bits & PRESSURE_FLOW != 0,
-            cpu: (bits & PRESSURE_CPU_KNOWN != 0).then_some(bits & PRESSURE_CPU != 0),
-            sampled: bits & PRESSURE_SAMPLED != 0,
-        }
-    }
-
-    fn rejection_reason(self) -> &'static str {
-        let pressured_signals = [self.scheduler, self.read_pool, self.flow]
-            .iter()
-            .filter(|pressured| **pressured)
-            .count()
-            + usize::from(self.cpu == Some(true));
-        match pressured_signals {
-            0 if self.sampled => "rate_limit",
-            0 => "unknown",
-            1 if self.scheduler => "scheduler",
-            1 if self.read_pool => "read_pool",
-            1 if self.flow => "flow",
-            1 => "cpu",
-            _ => "multiple",
-        }
-    }
-
-    fn publish_metrics(self) {
-        TARGET_TRANSFER_LEADER_ADMISSION_PRESSURE
-            .with_label_values(&["scheduler"])
-            .set(i64::from(self.scheduler));
-        TARGET_TRANSFER_LEADER_ADMISSION_PRESSURE
-            .with_label_values(&["read_pool"])
-            .set(i64::from(self.read_pool));
-        TARGET_TRANSFER_LEADER_ADMISSION_PRESSURE
-            .with_label_values(&["flow"])
-            .set(i64::from(self.flow));
-        TARGET_TRANSFER_LEADER_ADMISSION_PRESSURE
-            .with_label_values(&["cpu"])
-            .set(i64::from(self.cpu == Some(true)));
-    }
-}
-
-#[derive(Clone)]
-struct StorageLeaderTransferAdmission {
+struct LeaderTransferSampler {
     scheduler: SchedulerPool,
     scheduler_execution_stats: (Instant, f64, usize),
     read_pool: tikv::read_pool::ReadPoolHandle,
     read_pool_execution_stats: (Instant, f64, usize),
     flow_controller: Arc<FlowController>,
     total_cpu_monitor: Arc<TotalCpuMonitor>,
-    cpu_pressure_threshold_bits: Arc<AtomicU64>,
-    pressure_bits: Arc<AtomicU64>,
+    cpu_pressure_threshold: f64,
     transfer_limiter: TargetTransferLeaderLimiter,
 }
 
-impl StorageLeaderTransferAdmission {
-    fn pressure(&mut self) -> LeaderTransferPressure {
-        let cpu_pressure_threshold =
-            f64::from_bits(self.cpu_pressure_threshold_bits.load(Ordering::Acquire));
-        let now = Instant::now();
-        let scheduler = matches!(self.scheduler, SchedulerPool::Separated(_))
-            && pool_is_pressured(
-                self.scheduler.execution_stats(),
-                &mut self.scheduler_execution_stats,
-                now,
-                cpu_pressure_threshold,
-            );
-        let read_busy = pool_is_pressured(
-            self.read_pool.execution_stats(),
-            &mut self.read_pool_execution_stats,
-            now,
-            cpu_pressure_threshold,
-        );
-        LeaderTransferPressure {
-            scheduler,
-            read_pool: self.read_pool.has_store_pressure() || read_busy,
-            flow: self.flow_controller.enabled() && !self.flow_controller.is_unlimited(0),
-            cpu: self
-                .total_cpu_monitor
-                .recent_ratio()
-                .map(|cpu_ratio| cpu_ratio >= cpu_pressure_threshold),
-            sampled: false,
-        }
-    }
-}
-
-impl LeaderTransferAdmission for StorageLeaderTransferAdmission {
-    fn reject_reason(&self) -> Option<&'static str> {
-        if self.transfer_limiter.allow() {
-            return None;
-        }
-        let reason = LeaderTransferPressure::decode(self.pressure_bits.load(Ordering::Acquire))
-            .rejection_reason();
-        TARGET_TRANSFER_LEADER_ADMISSION_REJECTED_TOTAL
-            .with_label_values(&[reason])
-            .inc();
-        Some("leader transfer paced by target admission")
-    }
-}
-
-impl ResourceSubscriber for StorageLeaderTransferAdmission {
+impl ResourceSubscriber for LeaderTransferSampler {
     fn on_event(&mut self, event: &ResourceEvent) {
         match event {
             ResourceEvent::Tick => {
-                let mut pressure = self.pressure();
-                pressure.sampled = true;
-                self.pressure_bits
-                    .store(pressure.encode(), Ordering::Release);
-                pressure.publish_metrics();
-                self.transfer_limiter.observe_pressure(pressure.overall());
+                let now = Instant::now();
+                let cpu = self.total_cpu_monitor.recent_ratio();
+                let read_busy = pool_is_pressured(
+                    self.read_pool.execution_stats(),
+                    &mut self.read_pool_execution_stats,
+                    now,
+                    self.cpu_pressure_threshold,
+                );
+                let signals = [
+                    matches!(self.scheduler, SchedulerPool::Separated(_))
+                        && pool_is_pressured(
+                            self.scheduler.execution_stats(),
+                            &mut self.scheduler_execution_stats,
+                            now,
+                            self.cpu_pressure_threshold,
+                        ),
+                    self.read_pool.has_store_pressure() || read_busy,
+                    self.flow_controller.enabled() && !self.flow_controller.is_unlimited(0),
+                    cpu.is_some_and(|ratio| ratio >= self.cpu_pressure_threshold),
+                ];
+                self.transfer_limiter
+                    .observe_pressure(publish_leader_transfer_pressure(signals, cpu.is_some()));
             }
             ResourceEvent::UpdateConfig(config) => {
-                self.cpu_pressure_threshold_bits.store(
-                    config.severity_threshold_exhausted.to_bits(),
-                    Ordering::Release,
-                );
+                self.cpu_pressure_threshold = config.severity_threshold_exhausted;
                 self.transfer_limiter.update_config(config);
             }
             _ => {}
@@ -515,12 +410,6 @@ impl TikvServer {
     /// Used for testing in-memory pessimistic locks.
     pub fn get_txn_ext(&self, region_id: u64) -> Option<std::sync::Arc<TxnExt>> {
         self.raft_kv.as_ref()?.get_txn_ext(region_id)
-    }
-
-    pub fn has_leader_transfer_admission(&self) -> bool {
-        self.servers
-            .as_ref()
-            .is_some_and(|servers| servers.node.has_leader_transfer_admission())
     }
 }
 
@@ -1272,26 +1161,20 @@ impl TikvServer {
         let now = Instant::now();
         let (scheduler_seconds, scheduler_workers) = scheduler.execution_stats();
         let (read_seconds, read_workers) = read_pool.execution_stats();
-        let leader_transfer_admission = Arc::new(StorageLeaderTransferAdmission {
-            scheduler_execution_stats: (now, scheduler_seconds, scheduler_workers),
-            scheduler,
-            read_pool_execution_stats: (now, read_seconds, read_workers),
-            read_pool,
-            flow_controller: self.flow_controller.clone(),
-            total_cpu_monitor: self.resource_controller.total_cpu_monitor(),
-            cpu_pressure_threshold_bits: Arc::new(AtomicU64::new(
-                self.config
-                    .resource_control
-                    .severity_threshold_exhausted
-                    .to_bits(),
-            )),
-            pressure_bits: Arc::new(AtomicU64::new(0)),
-            transfer_limiter,
-        });
         self.resource_controller.register_subscriber(
             ResourceType::TransferLeader,
-            Box::new((*leader_transfer_admission).clone()),
+            Box::new(LeaderTransferSampler {
+                scheduler_execution_stats: (now, scheduler_seconds, scheduler_workers),
+                scheduler,
+                read_pool_execution_stats: (now, read_seconds, read_workers),
+                read_pool,
+                flow_controller: self.flow_controller.clone(),
+                total_cpu_monitor: self.resource_controller.total_cpu_monitor(),
+                cpu_pressure_threshold: self.config.resource_control.severity_threshold_exhausted,
+                transfer_limiter: transfer_limiter.clone(),
+            }),
         );
+        let leader_transfer_admission = Arc::new(StorageLeaderTransferAdmission(transfer_limiter));
 
         ReplicaReadLockChecker::new(self.concurrency_manager.clone())
             .register(self.coprocessor_host.as_mut().unwrap());
@@ -2590,34 +2473,21 @@ mod tests {
     }
 
     #[test]
-    fn test_leader_transfer_pressure_snapshot_reason() {
-        let scheduler = LeaderTransferPressure {
-            scheduler: true,
-            ..Default::default()
-        };
-        assert_eq!(scheduler.overall(), Some(true));
-        assert_eq!(scheduler.rejection_reason(), "scheduler");
-
-        let cpu_only = LeaderTransferPressure {
-            cpu: Some(true),
-            ..Default::default()
-        };
-        assert_eq!(cpu_only.rejection_reason(), "cpu");
-
-        let multiple = LeaderTransferPressure {
-            scheduler: true,
-            read_pool: true,
-            ..Default::default()
-        };
-        assert_eq!(multiple.rejection_reason(), "multiple");
-        assert_eq!(
-            multiple.encode(),
-            LeaderTransferPressure::decode(multiple.encode()).encode()
-        );
-
-        let unknown = LeaderTransferPressure::default();
-        assert_eq!(unknown.overall(), None);
-        assert_eq!(unknown.rejection_reason(), "unknown");
+    fn test_leader_transfer_pressure_reason() {
+        for (signals, cpu_known, expected) in [
+            ([false, false, false, false], true, None),
+            ([false, false, false, false], false, Some("unknown")),
+            ([true, false, false, false], false, Some("scheduler")),
+            ([false, true, false, false], true, Some("read_pool")),
+            ([false, false, true, false], true, Some("flow")),
+            ([false, false, false, true], true, Some("cpu")),
+            ([true, true, false, false], true, Some("multiple")),
+        ] {
+            assert_eq!(
+                publish_leader_transfer_pressure(signals, cpu_known),
+                expected
+            );
+        }
     }
 
     #[test]

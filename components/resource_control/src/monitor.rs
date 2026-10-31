@@ -65,16 +65,9 @@ impl TotalCpuMonitor {
 
     /// Returns the CPU ratio calculated from the latest adjacent samples.
     pub fn recent_ratio(&self) -> Option<f64> {
-        if !self.recent_available.load(Ordering::Acquire) {
-            return None;
-        }
-        if Instant::now().saturating_duration_since(self.last_update.load())
-            > self.max_staleness.load()
-        {
-            return None;
-        }
-        Some(f64::from_bits(
-            self.recent_ratio_bits.load(Ordering::Acquire),
-        ))
+        self.ratio()?; // Both CPU observations share the publication timestamp.
+        self.recent_available
+            .load(Ordering::Acquire)
+            .then(|| f64::from_bits(self.recent_ratio_bits.load(Ordering::Acquire)))
     }
 }

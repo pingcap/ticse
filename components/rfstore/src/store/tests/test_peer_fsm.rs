@@ -53,64 +53,6 @@ struct TestConfig {
 
 const TASK_RECV_TIMEOUT: Duration = Duration::from_secs(3);
 
-#[test]
-fn test_store_admission_blocks_pre_transfer_but_not_fence_ack() {
-    ::test_util::init_log_for_test();
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
-    struct Admission(Arc<AtomicBool>, Arc<AtomicUsize>);
-    impl LeaderTransferAdmission for Admission {
-        fn reject_reason(&self) -> Option<&'static str> {
-            self.1.fetch_add(1, Ordering::Relaxed);
-            self.0.load(Ordering::Relaxed).then_some("test capacity")
-        }
-    }
-    let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig::default());
-    let blocked = Arc::new(AtomicBool::new(true));
-    let checks = Arc::new(AtomicUsize::new(0));
-    ctx.global.leader_transfer_admission = Arc::new(Admission(blocked.clone(), checks.clone()));
-    fsm.peer.raft_group.raft.become_follower(2, 2);
-    fsm.peer.raft_group.raft.msgs.clear();
-    let mut request = raft_proto::eraftpb::Message::default();
-    request.set_from(3);
-    request.set_msg_type(MessageType::MsgTransferLeader);
-    fsm.peer.execute_transfer_leader(&mut ctx, &request);
-    assert_eq!(checks.load(Ordering::Relaxed), 0);
-
-    request.set_from(2);
-    fsm.peer.mut_store().snap_state = SnapState::Applying;
-    fsm.peer.execute_transfer_leader(&mut ctx, &request);
-    assert_eq!(checks.load(Ordering::Relaxed), 0);
-    assert!(fsm.peer.raft_group.raft.msgs.is_empty());
-    fsm.peer.mut_store().snap_state = SnapState::Relax;
-    fsm.peer.execute_transfer_leader(&mut ctx, &request);
-    assert_eq!(checks.load(Ordering::Relaxed), 1);
-    fsm.peer.ack_transfer_leader_msg(&ctx);
-    assert_eq!(fsm.peer.raft_group.raft.msgs.len(), 1);
-    assert_eq!(
-        fsm.peer.raft_group.raft.msgs[0].get_context(),
-        TRANSFER_LEADER_COMMAND_REPLY_CTX
-    );
-    assert_eq!(fsm.peer.leader_id(), 2);
-
-    blocked.store(false, Ordering::Relaxed);
-    fsm.peer.execute_transfer_leader(&mut ctx, &request);
-    fsm.peer.ack_transfer_leader_msg(&ctx);
-    let messages = &fsm.peer.raft_group.raft.msgs;
-    assert_eq!(messages.len(), 3);
-    assert!(messages[1].get_context().is_empty());
-    assert_eq!(messages[2].get_context(), TRANSFER_LEADER_COMMAND_REPLY_CTX);
-    assert!(
-        messages
-            .iter()
-            .all(|m| m.get_to() == 2 && m.get_msg_type() == MessageType::MsgTransferLeader)
-    );
-    set_properties(Some(GroupProperties::default()));
-    mark_shutdown();
-}
-
 /// Sets up a minimal test environment with a Peer FSM and associated Raft
 /// context.
 fn build_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {

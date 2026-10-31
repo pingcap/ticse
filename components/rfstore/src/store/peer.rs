@@ -4237,7 +4237,7 @@ impl Peer {
     /// safe to proceed with the actual leadership transfer.
     /// Store load admission was consumed by the pre-transfer ACK. Do not
     /// consume it again while completing the admitted lock-persistence fence.
-    pub(crate) fn ack_transfer_leader_msg(&mut self, _ctx: &RaftContext) {
+    pub(crate) fn ack_transfer_leader_msg(&mut self) {
         let mut msg = eraftpb::Message::new();
         msg.set_from(self.peer_id());
         msg.set_to(self.leader_id());
@@ -4246,13 +4246,6 @@ impl Peer {
         msg.set_log_term(self.term());
         msg.set_context(bytes::Bytes::from_static(TRANSFER_LEADER_COMMAND_REPLY_CTX));
         self.raft_group.raft.msgs.push(msg);
-    }
-
-    pub(crate) fn check_leader_transfer_admission(
-        &self,
-        ctx: &RaftContext,
-    ) -> Option<&'static str> {
-        ctx.global.leader_transfer_admission.reject_reason()
     }
 
     fn pre_transfer_leader(&mut self, peer: &metapb::Peer) -> bool {
@@ -4897,7 +4890,7 @@ impl Peer {
             self.get_store().is_applying_snapshot() || self.has_pending_snapshot();
         // Invalid attempts must not consume the Store's progress allowance.
         let admission_reason = if !pending_snapshot && msg.get_from() == self.leader_id() {
-            self.check_leader_transfer_admission(ctx)
+            ctx.global.leader_transfer_admission.reject_reason()
         } else {
             None
         };

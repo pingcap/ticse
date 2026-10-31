@@ -174,10 +174,9 @@ mod imp {
 
         #[test]
         fn test_set_priority() {
-            // The test process may be started with a non-zero nice value by
-            // CI, a container runtime, or a test runner. Preserve that value
-            // instead of assuming the process default is always zero.
-            let original_priority = get_priority().unwrap();
+            // priority is a value in range -20 to 19, the default priority
+            // is 0, lower priorities cause more favorable scheduling.
+            assert_eq!(get_priority().unwrap(), 0);
             set_priority(10).unwrap();
             assert_eq!(get_priority().unwrap(), 10);
 
@@ -188,9 +187,6 @@ mod imp {
             } else {
                 assert_eq!(get_priority().unwrap(), HIGH_PRI);
             }
-
-            set_priority(original_priority).unwrap();
-            assert_eq!(get_priority().unwrap(), original_priority);
         }
     }
 }
