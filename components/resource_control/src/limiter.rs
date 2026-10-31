@@ -720,19 +720,16 @@ impl KeyspaceReadLimiter {
     }
 }
 
-// Tolerate short request batches without accumulating a minute-sized burst.
-const LEADER_TRANSFER_BURST_WINDOW: Duration = Duration::from_secs(2);
 const LEADER_TRANSFER_MAX_RATE_INCREMENT: f64 = 30.0;
 const LEADER_TRANSFER_GROWTH_INTERVAL: Duration = Duration::from_secs(30);
-const LEADER_TRANSFER_DECREASE_INTERVAL: Duration = Duration::from_secs(10);
 const LEADER_TRANSFER_DEMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const LEADER_TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Store-wide incoming-leader budget. Pressure sampling adjusts the rate;
 /// requests only replenish and consume a small token bucket. With active
-/// demand, healthy periods grow the rate with a bounded, adaptive increment.
-/// Pressure reduces both the rate and the next increment; the rate retains a
-/// one-per-minute probe floor.
+/// demand, healthy periods grow the rate with a bounded increment. Pressure
+/// or unavailable samples immediately restrict admission to one-per-minute
+/// probes, with at most one allowance retained in the bucket.
 #[derive(Clone)]
 pub struct TargetTransferLeaderLimiter {
     state: Arc<Mutex<TargetTransferLeaderState>>,
@@ -743,39 +740,46 @@ struct TargetTransferLeaderState {
     initial_rate: f64,
     rate_per_minute: f64,
     max_rate_per_minute: f64,
-    increase_step: f64,
     tokens: f64,
     last_refill: Instant,
     last_request: Option<Instant>,
     last_sample: Instant,
     sample_interval: Duration,
     healthy_time: Duration,
-    pressure_time: Duration,
 }
 
 impl TargetTransferLeaderState {
+    fn capacity(&self) -> f64 {
+        if self.rate_per_minute <= 1.0 {
+            1.0
+        } else {
+            // Retain one sampling interval of credit plus a fractional allowance.
+            1.0 + self.rate_per_minute * self.sample_interval.as_secs_f64() / 60.0
+        }
+    }
+
     fn refill(&mut self, now: Instant) {
-        // One extra allowance preserves fractional refill across batched retries.
-        let capacity =
-            (self.rate_per_minute * LEADER_TRANSFER_BURST_WINDOW.as_secs_f64() / 60.0).ceil() + 1.0;
         let elapsed = now
             .saturating_duration_since(self.last_refill)
             .as_secs_f64();
-        self.tokens = (self.tokens + elapsed * self.rate_per_minute / 60.0).min(capacity);
+        self.tokens = (self.tokens + elapsed * self.rate_per_minute / 60.0).min(self.capacity());
         self.last_refill = now;
     }
 
     fn change_rate(&mut self, rate: f64, now: Instant) {
         self.refill(now);
-        if rate < self.rate_per_minute {
-            self.tokens = 0.0;
-        }
         self.rate_per_minute = rate;
+        self.tokens = self.tokens.min(self.capacity());
     }
 
     fn allow(&mut self, now: Instant) -> bool {
         if !self.enabled {
             return true;
+        }
+        if now.saturating_duration_since(self.last_sample) > self.sample_interval.saturating_mul(2)
+        {
+            self.change_rate(1.0, now);
+            self.healthy_time = Duration::ZERO;
         }
         if self
             .last_request
@@ -785,7 +789,6 @@ impl TargetTransferLeaderState {
             self.tokens = 1.0;
             self.last_refill = now;
             self.healthy_time = Duration::ZERO;
-            self.pressure_time = Duration::ZERO;
         }
         self.last_request = Some(now);
         self.refill(now);
@@ -799,40 +802,29 @@ impl TargetTransferLeaderState {
     fn observe_pressure(&mut self, pressure: Option<bool>, now: Instant) {
         let elapsed = now.saturating_duration_since(self.last_sample);
         self.last_sample = now;
+        if !self.enabled {
+            self.healthy_time = Duration::ZERO;
+            return;
+        }
+        if pressure != Some(false) || elapsed > self.sample_interval.saturating_mul(2) {
+            self.change_rate(1.0, now);
+            self.healthy_time = Duration::ZERO;
+            return;
+        }
         let active = self
             .last_request
             .is_some_and(|last| now.duration_since(last) <= LEADER_TRANSFER_DEMAND_TIMEOUT);
-        if !self.enabled
-            || !active
-            || pressure.is_none()
-            || elapsed > self.sample_interval.saturating_mul(2)
-        {
+        if !active {
             self.healthy_time = Duration::ZERO;
-            self.pressure_time = Duration::ZERO;
             return;
         }
-        if pressure.unwrap() {
-            self.pressure_time += elapsed;
-            self.healthy_time = self.healthy_time.saturating_sub(elapsed);
-        } else {
-            self.healthy_time += elapsed;
-            self.pressure_time = self.pressure_time.saturating_sub(elapsed);
-        }
-        if self.pressure_time >= LEADER_TRANSFER_DECREASE_INTERVAL {
-            let rate = (self.rate_per_minute / 2.0).max(1.0);
-            self.increase_step = (self.increase_step / 2.0).max(1.0).min(rate);
-            self.change_rate(rate, now);
-            self.healthy_time = Duration::ZERO;
-            self.pressure_time = Duration::ZERO;
-        } else if self.pressure_time.is_zero()
-            && self.healthy_time >= LEADER_TRANSFER_GROWTH_INTERVAL
-        {
+        self.healthy_time += elapsed;
+        if self.healthy_time >= LEADER_TRANSFER_GROWTH_INTERVAL {
             self.change_rate(
-                (self.rate_per_minute + self.increase_step).min(self.max_rate_per_minute),
+                (self.rate_per_minute + LEADER_TRANSFER_MAX_RATE_INCREMENT)
+                    .min(self.max_rate_per_minute),
                 now,
             );
-            self.increase_step =
-                (self.increase_step * 1.25).min(LEADER_TRANSFER_MAX_RATE_INCREMENT);
             self.healthy_time = Duration::ZERO;
         }
     }
@@ -848,14 +840,12 @@ impl TargetTransferLeaderLimiter {
                 initial_rate,
                 rate_per_minute: initial_rate,
                 max_rate_per_minute: config.max_incoming_leaders_per_minute.max(1) as f64,
-                increase_step: LEADER_TRANSFER_MAX_RATE_INCREMENT,
                 tokens: 1.0,
                 last_refill: Instant::now(),
                 last_request: None,
                 last_sample: Instant::now(),
                 sample_interval: config.stats_interval.0,
                 healthy_time: Duration::ZERO,
-                pressure_time: Duration::ZERO,
             })),
         };
         TARGET_TRANSFER_LEADER_RATE_PER_MINUTE.set(initial_rate);
@@ -890,21 +880,16 @@ impl TargetTransferLeaderLimiter {
         }
         let now = Instant::now();
         state.max_rate_per_minute = max_rate;
+        state.sample_interval = config.stats_interval.0;
         let rate = state.rate_per_minute.min(max_rate);
-        if rate < state.rate_per_minute {
-            state.increase_step = state.increase_step.min(rate);
-        }
         state.change_rate(rate, now);
         if enabled != state.enabled {
             state.rate_per_minute = state.initial_rate.min(max_rate);
-            state.increase_step = LEADER_TRANSFER_MAX_RATE_INCREMENT;
             state.tokens = if enabled { 1.0 } else { 0.0 };
             state.last_request = enabled.then_some(now);
         }
         state.enabled = enabled;
-        state.sample_interval = config.stats_interval.0;
         state.healthy_time = Duration::ZERO;
-        state.pressure_time = Duration::ZERO;
         TARGET_TRANSFER_LEADER_RATE_PER_MINUTE.set(state.rate_per_minute);
     }
 }
@@ -928,6 +913,52 @@ mod tests {
     }
 
     #[test]
+    fn test_target_transfer_leader_pressure_immediately_limits_new_allowances() {
+        let limiter = TargetTransferLeaderLimiter::new(incoming_config());
+        let mut state = limiter.state.lock().unwrap();
+        let base = Instant::now();
+        state.rate_per_minute = 306.0;
+        state.tokens = 12.0;
+        state.last_refill = base;
+        state.last_sample = base;
+
+        let pressured = base + Duration::from_secs(1);
+        state.observe_pressure(Some(true), pressured);
+        assert_eq!(state.rate_per_minute, 1.0);
+        assert!(state.allow(pressured));
+        assert!(!state.allow(pressured));
+        // Repeated samples and retries preserve fractional probe refill.
+        for second in 2..=61 {
+            let now = base + Duration::from_secs(second);
+            state.observe_pressure(Some(true), now);
+            assert_eq!(state.allow(now), second == 61);
+            assert!(!state.allow(now));
+        }
+    }
+
+    #[test]
+    fn test_target_transfer_leader_missing_or_late_samples_limit_allowances() {
+        for sample in [None, Some(None), Some(Some(false))] {
+            let limiter = TargetTransferLeaderLimiter::new(incoming_config());
+            let mut state = limiter.state.lock().unwrap();
+            let base = Instant::now();
+            state.rate_per_minute = 306.0;
+            state.tokens = 12.0;
+            state.last_refill = base;
+            state.last_sample = base;
+            state.last_request = Some(base);
+
+            let late = base + Duration::from_secs(3);
+            if let Some(pressure) = sample {
+                state.observe_pressure(pressure, late);
+            }
+            assert!(state.allow(late));
+            assert!(!state.allow(late));
+            assert_eq!(state.rate_per_minute, 1.0);
+        }
+    }
+
+    #[test]
     fn test_target_transfer_leader_budget_and_pressure_recovery() {
         let limiter = TargetTransferLeaderLimiter::new(incoming_config());
         let mut state = limiter.state.lock().unwrap();
@@ -937,41 +968,39 @@ mod tests {
         state.last_sample = base;
         assert!(state.allow(base));
         assert!(!state.allow(base));
-        // A short retry batch can consume both accumulated allowances.
+        // A retry batch retains one sampling interval plus fractional credit.
         let batch = base + Duration::from_secs(4);
-        assert!(state.allow(batch));
+        for second in 1..=4 {
+            state.observe_pressure(Some(false), base + Duration::from_secs(second));
+        }
         assert!(state.allow(batch));
         assert!(!state.allow(batch));
-        state.last_sample = batch;
-        for second in 5..=14 {
-            state.observe_pressure(Some(true), base + Duration::from_secs(second));
-        }
-        assert_eq!(state.rate_per_minute, 15.0);
-        assert_eq!(state.increase_step, 15.0);
-        // A missing sample clears both accumulators without changing the rate.
-        state.observe_pressure(None, base + Duration::from_secs(15));
-        assert_eq!(state.rate_per_minute, 15.0);
-        state.last_request = Some(base + Duration::from_secs(15));
-        for second in 16..46 {
+        let next = base + Duration::from_secs(5);
+        state.observe_pressure(Some(false), next);
+        assert!(state.allow(next));
+
+        state.observe_pressure(Some(true), base + Duration::from_secs(6));
+        assert_eq!(state.rate_per_minute, 1.0);
+        for second in 7..=36 {
             let now = base + Duration::from_secs(second);
             state.observe_pressure(Some(false), now);
             state.allow(now);
         }
-        assert_eq!(state.rate_per_minute, 30.0);
-        // Short pressure subtracts healthy time but does not immediately halve.
-        for second in 46..=50 {
-            state.observe_pressure(Some(true), base + Duration::from_secs(second));
+        assert_eq!(state.rate_per_minute, 31.0);
+        // Alternating pressure cannot leave the old high budget unchanged.
+        for second in 37..=46 {
+            let now = base + Duration::from_secs(second);
+            state.observe_pressure(Some(second % 2 == 1), now);
+            state.allow(now);
+            assert_eq!(state.rate_per_minute, 1.0);
         }
-        assert_eq!(state.rate_per_minute, 30.0);
-        for second in 51..=55 {
-            state.observe_pressure(Some(true), base + Duration::from_secs(second));
-        }
-        assert_eq!(state.rate_per_minute, 15.0);
     }
 
     #[test]
     fn test_target_transfer_leader_concurrent_admission_and_update() {
         let mut config = incoming_config();
+        // Keep the concurrency check independent of sample expiry.
+        config.stats_interval.0 = Duration::from_secs(60);
         let limiter = TargetTransferLeaderLimiter::new(config.clone());
         {
             let mut state = limiter.state.lock().unwrap();
