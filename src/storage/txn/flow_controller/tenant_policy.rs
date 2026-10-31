@@ -19,6 +19,23 @@ const MAX_KEYSPACES: usize = 4096;
 const MAX_PENDING_REQUESTS: usize = 8192;
 const MAX_TENANT_PENDING_REQUESTS: usize = 2048;
 const WINDOW_COUNT: u64 = 50;
+const MIN_PRESSURE_INTERVAL: Duration = Duration::from_millis(500);
+const GROWTH_PRESSURE_HORIZON: Duration = Duration::from_secs(10);
+const GROWTH_RATE_FACTOR: f64 = 0.85;
+const RECOVERY_RATE_FACTOR: f64 = 1.1;
+
+/// Bounded reasons why a tenant is retained or being released.
+pub const EXIT_STATES: &[&str] = &[
+    "bypass",
+    "fallback",
+    "residency",
+    "memory_growth",
+    "load",
+    "budget",
+    "eligible",
+    "draining",
+    "observing",
+];
 
 /// One observation from the existing StoreLimiter pressure curve.
 #[derive(Clone, Copy, Debug)]
@@ -28,6 +45,8 @@ pub struct Pressure {
     pub hard: u64,
     pub min_rate: f64,
     pub rate: f64,
+    /// Exact source timestamp: repeated control polls must not repeat feedback.
+    pub observed_at: Instant,
     pub age: Duration,
     pub process_pressure: bool,
 }
@@ -70,6 +89,14 @@ pub struct Snapshot {
     pub joins: u64,
     pub exits: u64,
     pub trial_failures: u64,
+    pub source_rate: f64,
+    pub growth_rate: f64,
+    pub growth_rate_limit: f64,
+    pub growth_cuts: u64,
+    pub global_fallback: bool,
+    pub emergency_active: bool,
+    pub fallback_hold_seconds: f64,
+    pub exit_trials: usize,
 }
 
 /// An on-demand view for a bounded keyspace metrics allowlist.
@@ -81,6 +108,10 @@ pub struct TenantSnapshot {
     pub offered_rate: f64,
     pub granted_rate: f64,
     pub residency_seconds: f64,
+    pub inflight_requests: usize,
+    pub inflight_bytes: usize,
+    pub last_wait_age_seconds: f64,
+    pub exit_state: &'static str,
 }
 
 #[derive(Default)]
@@ -101,6 +132,7 @@ struct Tenant {
     queue: VecDeque<Pending>,
     pending_bytes: usize,
     inflight: usize,
+    inflight_bytes: usize,
     virtual_bytes: u128,
     limited: bool,
     joined_at: Instant,
@@ -117,6 +149,7 @@ impl Tenant {
             queue: VecDeque::new(),
             pending_bytes: 0,
             inflight: 0,
+            inflight_bytes: 0,
             virtual_bytes,
             limited,
             joined_at: now,
@@ -185,10 +218,9 @@ impl Rates {
 }
 
 struct ExitTrial {
-    keyspace: u32,
-    started: Instant,
+    // None until all previously queued requests receive their old-ledger grant.
+    started: Option<Instant>,
     demand_floor: f64,
-    usage: u64,
 }
 
 /// One shared byte bucket and a bounded collection of tenant FIFO queues.
@@ -221,10 +253,20 @@ pub struct Policy {
     fallback_until: Instant,
     global_fallback: bool,
     reason: &'static str,
-    previous_usage: (Instant, u64),
+    previous_usage: Option<(Instant, u64)>,
     usage_growth: f64,
+    source_rate: f64,
+    growth_rate_limit: f64,
+    growing_samples: u64,
+    growth_cuts: u64,
+    growth_healthy_since: Option<Instant>,
+    growth_idle_since: Option<Instant>,
+    last_limited_wait: Instant,
+    emergency_active: bool,
+    // Cached once per classification, keeping allowlisted diagnostics O(1).
+    exit_average_share: f64,
     metadata_overflow_until: Instant,
-    trial: Option<ExitTrial>,
+    trials: BTreeMap<u32, ExitTrial>,
     joins: u64,
     exits: u64,
     trial_failures: u64,
@@ -264,10 +306,19 @@ impl Policy {
             fallback_until: now,
             global_fallback: false,
             reason: "normal",
-            previous_usage: (now, 0),
+            previous_usage: None,
             usage_growth: 0.0,
+            source_rate: f64::INFINITY,
+            growth_rate_limit: f64::INFINITY,
+            growing_samples: 0,
+            growth_cuts: 0,
+            growth_healthy_since: None,
+            growth_idle_since: None,
+            last_limited_wait: now,
+            emergency_active: false,
+            exit_average_share: 0.0,
             metadata_overflow_until: now,
-            trial: None,
+            trials: BTreeMap::new(),
             joins: 0,
             exits: 0,
             trial_failures: 0,
@@ -371,6 +422,7 @@ impl Policy {
             self.ready
                 .remove(&(tenant.limited, tenant.virtual_bytes, keyspace));
         }
+        self.finish_exit(keyspace, now);
         true
     }
 
@@ -403,6 +455,7 @@ impl Policy {
     fn retire(&mut self, grant: &Grant, now: Instant) {
         let tenant = self.tenants.get_mut(&grant.keyspace).unwrap();
         tenant.inflight -= 1;
+        tenant.inflight_bytes -= grant.bytes;
         tenant.last_activity = now;
         self.inflight_bytes -= grant.bytes;
         self.inflight_requests -= 1;
@@ -456,6 +509,7 @@ impl Policy {
                 let can_borrow = bytes as f64 > capacity && self.balance >= 0.0;
                 if self.limited_rate <= 0.0 || (self.balance < bytes as f64 && !can_borrow) {
                     tenant.last_wait = now;
+                    self.last_limited_wait = now;
                     break;
                 }
             }
@@ -463,10 +517,14 @@ impl Policy {
             let request = tenant.queue.pop_front().unwrap();
             if now > request.enqueued_at {
                 tenant.last_wait = now;
+                if limited {
+                    self.last_limited_wait = now;
+                }
             }
             self.requests.remove(&request.id);
             tenant.pending_bytes -= bytes;
             tenant.inflight += 1;
+            tenant.inflight_bytes += bytes;
             self.pending_bytes -= bytes;
             self.inflight_bytes += bytes;
             self.inflight_requests += 1;
@@ -487,6 +545,7 @@ impl Policy {
                 limited,
                 charge: if limited { bytes } else { 0 },
             });
+            self.finish_exit(keyspace, now);
         }
         grants
     }
@@ -511,19 +570,123 @@ impl Policy {
         }
     }
 
+    fn granted_rate(&self, tick: u64) -> f64 {
+        let (short, long) = self.tenants.values().fold((0.0, 0.0), |(short, long), t| {
+            let rates = t.rates(tick);
+            (short + rates.granted_short, long + rates.granted_long)
+        });
+        short.max(long)
+    }
+
+    fn demand_rate(&self, tick: u64) -> f64 {
+        let (short, long) = self.tenants.values().fold((0.0, 0.0), |(short, long), t| {
+            let rates = t.rates(tick);
+            (short + rates.offered_short, long + rates.offered_long)
+        });
+        short.max(long).max(self.granted_rate(tick))
+    }
+
+    fn tenant_load(&self, keyspace: u32, tick: u64) -> f64 {
+        let tenant = &self.tenants[&keyspace];
+        tenant.rates(tick).load().max(
+            (tenant.pending_bytes as f64 + tenant.inflight_bytes as f64)
+                / HEALTHY_WINDOW.as_secs_f64(),
+        )
+    }
+
+    // The legacy curve is a safety upper bound, not an observed drain capacity.
+    // Seed a growing-memory cap from actual grants, then reduce it only once per
+    // fresh observation. Bytes are an attribution proxy; no conversion from
+    // prepared bytes to allocated memtable bytes is assumed.
+    fn observe_growth(&mut self, pressure: Pressure, tick: u64) {
+        self.source_rate = pressure.rate;
+        let Some((previous_at, previous_usage)) = self.previous_usage else {
+            self.previous_usage = Some((pressure.observed_at, pressure.usage));
+            return;
+        };
+        let elapsed = pressure.observed_at.saturating_duration_since(previous_at);
+        if elapsed < MIN_PRESSURE_INTERVAL {
+            return;
+        }
+        self.previous_usage = Some((pressure.observed_at, pressure.usage));
+        if elapsed > STALE_AFTER || pressure.age > STALE_AFTER {
+            self.usage_growth = 0.0;
+            self.growing_samples = 0;
+            self.growth_healthy_since = None;
+            self.growth_idle_since = None;
+            return;
+        }
+        self.usage_growth = (pressure.usage as f64 - previous_usage as f64) / elapsed.as_secs_f64();
+        let growing = pressure.soft != 0
+            && !pressure.process_pressure
+            && pressure.rate.is_finite()
+            && pressure.usage >= pressure.soft
+            && pressure.usage < pressure.hard
+            && self.usage_growth > 0.0
+            && pressure.hard.saturating_sub(pressure.usage) as f64
+                <= self.usage_growth * GROWTH_PRESSURE_HORIZON.as_secs_f64();
+        self.growing_samples = if growing { self.growing_samples + 1 } else { 0 };
+        if self.growing_samples >= 2 {
+            let granted = self.granted_rate(tick);
+            if granted > 0.0 {
+                // Do not learn the emergency minimum as sustainable capacity,
+                // or reseed a learned cap from already throttled grants.
+                let base = if self.growth_rate_limit.is_finite() {
+                    self.growth_rate_limit
+                } else {
+                    granted
+                };
+                let next = (base.min(pressure.rate) * GROWTH_RATE_FACTOR).max(pressure.min_rate);
+                if next < self.growth_rate_limit {
+                    self.growth_rate_limit = next;
+                    self.growth_cuts += 1;
+                }
+            }
+        }
+
+        let healthy = pressure.rate.is_infinite()
+            && !pressure.process_pressure
+            && (pressure.soft == 0 || pressure.usage as f64 <= pressure.soft as f64 * 0.95);
+        if !healthy {
+            self.growth_healthy_since = None;
+            self.growth_idle_since = None;
+            return;
+        }
+        let since = *self
+            .growth_healthy_since
+            .get_or_insert(pressure.observed_at);
+        if pressure.observed_at.saturating_duration_since(since) < HEALTHY_WINDOW
+            || !self.growth_rate_limit.is_finite()
+        {
+            return;
+        }
+        let low_demand = !self.has_pending()
+            && self.balance >= 0.0
+            && self.demand_rate(tick) < self.growth_rate_limit * 0.5;
+        if low_demand {
+            let since = self.growth_idle_since.get_or_insert(pressure.observed_at);
+            if self.last_limited_wait > *since {
+                *since = pressure.observed_at;
+            }
+        } else {
+            self.growth_idle_since = None;
+        }
+        if self.growth_idle_since.is_some_and(|since| {
+            pressure.observed_at.saturating_duration_since(since) >= HEALTHY_WINDOW
+                && self.last_limited_wait <= since
+        }) {
+            self.growth_rate_limit = f64::INFINITY;
+        } else {
+            self.growth_rate_limit *= RECOVERY_RATE_FACTOR;
+        }
+    }
+
     fn control(&mut self, now: Instant, pressure: Pressure) {
         self.last_control = Some(now);
         let tick = self.window_tick(now);
-        let (previous_at, previous_usage) = self.previous_usage;
-        let elapsed = now.saturating_duration_since(previous_at);
-        if elapsed >= Duration::from_secs(1) {
-            self.usage_growth =
-                (pressure.usage as f64 - previous_usage as f64) / elapsed.as_secs_f64();
-            self.previous_usage = (now, pressure.usage);
-        } else if previous_usage == 0 {
-            self.previous_usage.1 = pressure.usage;
-        }
+        self.observe_growth(pressure, tick);
         let emergency = self.emergency_reason(pressure, now);
+        self.emergency_active = emergency.is_some();
         if let Some(reason) = emergency {
             self.fallback_until = now + HEALTHY_WINDOW;
             self.global_fallback = true;
@@ -545,8 +708,8 @@ impl Policy {
         }
         if pressure.age > STALE_AFTER || pressure.rate.is_nan() {
             self.total_rate = pressure.min_rate.max(1.0);
-        } else if pressure.rate.is_finite() {
-            self.total_rate = pressure.rate.max(0.0);
+        } else if pressure.rate.is_finite() || self.growth_rate_limit.is_finite() {
+            self.total_rate = pressure.rate.min(self.growth_rate_limit).max(0.0);
             self.last_recovery_step = now;
         } else if self.total_rate.is_finite() || self.global_fallback {
             if !self.total_rate.is_finite() {
@@ -561,7 +724,7 @@ impl Policy {
             } else if healthy
                 && now.saturating_duration_since(self.last_recovery_step) >= Duration::from_secs(1)
             {
-                self.total_rate *= 1.1;
+                self.total_rate *= RECOVERY_RATE_FACTOR;
                 self.last_recovery_step = now;
             }
         }
@@ -569,9 +732,10 @@ impl Policy {
         // Metadata is retained for outstanding receipts, queues and debt. This
         // avoids recreating a tenant with a zero virtual position after a pause.
         if self.balance >= 0.0 {
-            self.tenants.retain(|_, tenant| {
+            self.tenants.retain(|keyspace, tenant| {
                 !tenant.queue.is_empty()
                     || tenant.inflight != 0
+                    || self.trials.contains_key(keyspace)
                     || now.saturating_duration_since(tenant.last_activity) < IDLE_RETENTION
             });
         }
@@ -580,7 +744,7 @@ impl Policy {
                 self.exits += u64::from(tenant.limited);
                 tenant.limited = false;
             }
-            self.trial = None;
+            self.trials.clear();
             self.bypass_rate = 0.0;
             self.limited_rate = 0.0;
             self.balance = self.balance.min(0.0);
@@ -592,6 +756,8 @@ impl Policy {
             self.balance = self.balance.min(self.capacity());
         }
         self.rebuild_ready();
+        let count = self.tenants.values().filter(|t| t.limited).count().max(1);
+        self.exit_average_share = (self.total_rate - self.bypass_rate).max(0.0) / count as f64;
     }
 
     fn join(&mut self, keyspace: u32, now: Instant) {
@@ -605,15 +771,37 @@ impl Policy {
         }
     }
 
+    fn finish_exit(&mut self, keyspace: u32, now: Instant) {
+        let Some(trial) = self.trials.get_mut(&keyspace) else {
+            return;
+        };
+        let tenant = self.tenants.get_mut(&keyspace).unwrap();
+        if trial.started.is_none() && tenant.queue.is_empty() {
+            // All old queued bytes were charged before the identity change.
+            // Old receipts and shared debt retain their original owners.
+            tenant.limited = false;
+            trial.started = Some(now);
+            self.exits += 1;
+        }
+    }
+
+    fn abort_exit(&mut self, keyspace: u32, now: Instant) {
+        self.trials.remove(&keyspace);
+        let tenant = self.tenants.get_mut(&keyspace).unwrap();
+        tenant.cooldown = (tenant.cooldown * 2).min(Duration::from_secs(60));
+        tenant.next_exit = now + tenant.cooldown;
+        self.join(keyspace, now);
+        self.trial_failures += 1;
+    }
+
     fn classify(&mut self, now: Instant, pressure: Pressure, tick: u64) {
         if self.global_fallback {
             let keys: Vec<_> = self.tenants.keys().copied().collect();
             for keyspace in keys {
                 self.join(keyspace, now);
             }
-            if self.trial.take().is_some() {
-                self.trial_failures += 1;
-            }
+            self.trial_failures += self.trials.len() as u64;
+            self.trials.clear();
             return;
         }
         self.reason = if pressure.rate.is_infinite() {
@@ -621,23 +809,24 @@ impl Policy {
         } else {
             "selective"
         };
-        if let Some(trial) = self.trial.as_ref() {
-            let current = self.tenants.get(&trial.keyspace).unwrap();
-            let demand = current.rates(tick).offered();
-            let failed = demand > trial.demand_floor.max(1.0) * 2.0
-                || self.bypass_rate(tick) > self.total_rate * 0.9
-                || pressure.usage > trial.usage;
-            if failed {
-                let keyspace = trial.keyspace;
-                self.trial = None;
-                let tenant = self.tenants.get_mut(&keyspace).unwrap();
-                tenant.cooldown = (tenant.cooldown * 2).min(Duration::from_secs(60));
-                self.join(keyspace, now);
-                self.trial_failures += 1;
-            } else if now.saturating_duration_since(trial.started) >= HEALTHY_WINDOW {
-                self.trial = None;
-            }
+        let failed: Vec<_> = self
+            .trials
+            .iter()
+            .filter(|(keyspace, trial)| {
+                let demand = self.tenant_load(**keyspace, tick);
+                demand > trial.demand_floor.max(1.0) * 2.0
+                    && demand >= self.exit_average_share * 0.5
+            })
+            .map(|(&keyspace, _)| keyspace)
+            .collect();
+        for keyspace in failed {
+            self.abort_exit(keyspace, now);
         }
+        self.trials.retain(|_, trial| {
+            trial
+                .started
+                .is_none_or(|started| now.saturating_duration_since(started) < HEALTHY_WINDOW)
+        });
 
         // The pending term keeps an already throttled writer visible after its
         // offered/granted rate falls. It is a ranking proxy, not a capacity model.
@@ -648,13 +837,15 @@ impl Policy {
         for (&keyspace, tenant) in &self.tenants {
             let rates = tenant.rates(tick);
             total_demand += rates.offered();
+            let trial = self.trials.get(&keyspace);
+            let floor = trial.map_or(0.0, |t| t.demand_floor);
             if tenant.limited {
                 limited_count += 1;
                 blocked |= !tenant.queue.is_empty();
+                bypass_short += floor;
+                bypass_long += floor;
                 continue;
             }
-            let trial = self.trial.as_ref().filter(|t| t.keyspace == keyspace);
-            let floor = trial.map_or(0.0, |t| t.demand_floor);
             bypass_short += rates.granted_short.max(floor);
             bypass_long += rates.granted_long.max(floor);
             let load = rates.load().max(tenant.pending_bytes as f64 / 5.0);
@@ -688,34 +879,72 @@ impl Policy {
             }
         }
 
+        // First select ordinary bypass offenders above. If the trials alone
+        // still exceed U, revoke the largest contributors until U fits; a tiny
+        // tenant must not rejoin merely because another bypass writer grew.
+        if bypass_short.max(bypass_long) > self.total_rate * 0.9 {
+            let mut trials: Vec<_> = self
+                .trials
+                .iter()
+                .map(|(&keyspace, trial)| {
+                    let tenant = &self.tenants[&keyspace];
+                    let rates = tenant.rates(tick);
+                    let (short, long) = if tenant.limited {
+                        (trial.demand_floor, trial.demand_floor)
+                    } else {
+                        (
+                            rates.granted_short.max(trial.demand_floor),
+                            rates.granted_long.max(trial.demand_floor),
+                        )
+                    };
+                    (keyspace, short, long)
+                })
+                .collect();
+            trials.sort_by(|a, b| {
+                b.1.max(b.2)
+                    .total_cmp(&a.1.max(a.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            for (keyspace, short, long) in trials {
+                if bypass_short.max(bypass_long) <= self.total_rate * 0.9 {
+                    break;
+                }
+                self.abort_exit(keyspace, now);
+                bypass_short = (bypass_short - short).max(0.0);
+                bypass_long = (bypass_long - long).max(0.0);
+            }
+        }
+
         // A trial has no private budget. Reserve its recent demand in U before
         // publishing its unrestricted membership, then observe it for five seconds.
-        if self.trial.is_none() && self.balance >= 0.0 && self.usage_growth <= 0.0 {
-            let limited_count = self.tenants.values().filter(|t| t.limited).count();
-            if limited_count != 0 {
-                let bypass = self.bypass_rate(tick);
-                let average = (self.total_rate - bypass).max(0.0) / limited_count as f64;
-                let candidate = self.tenants.iter().find_map(|(&keyspace, tenant)| {
-                    let demand = tenant.rates(tick).offered();
-                    (tenant.limited
-                        && tenant.queue.is_empty()
-                        && tenant.inflight == 0
-                        && now >= tenant.next_exit
-                        && now.saturating_duration_since(tenant.joined_at) >= RESIDENCY
-                        && now.saturating_duration_since(tenant.last_wait) >= HEALTHY_WINDOW
-                        && demand < average * 0.5
-                        && bypass + demand <= self.total_rate * 0.9)
-                        .then_some((keyspace, demand))
-                });
-                if let Some((keyspace, demand)) = candidate {
-                    self.tenants.get_mut(&keyspace).unwrap().limited = false;
-                    self.trial = Some(ExitTrial {
+        if self.usage_growth <= 0.0 {
+            let mut count = self.tenants.values().filter(|t| t.limited).count();
+            let mut bypass = self.bypass_rate(tick);
+            let keys: Vec<_> = self.tenants.keys().copied().collect();
+            for keyspace in keys {
+                if count == 0 {
+                    break;
+                }
+                let tenant = &self.tenants[&keyspace];
+                let demand = self.tenant_load(keyspace, tick);
+                let average = (self.total_rate - bypass).max(0.0) / count as f64;
+                if tenant.limited
+                    && !self.trials.contains_key(&keyspace)
+                    && now >= tenant.next_exit
+                    && now.saturating_duration_since(tenant.joined_at) >= RESIDENCY
+                    && demand < average * 0.5
+                    && bypass + demand <= self.total_rate * 0.9
+                {
+                    self.trials.insert(
                         keyspace,
-                        started: now,
-                        demand_floor: demand,
-                        usage: pressure.usage,
-                    });
-                    self.exits += 1;
+                        ExitTrial {
+                            started: None,
+                            demand_floor: demand,
+                        },
+                    );
+                    bypass += demand;
+                    count -= 1;
+                    self.finish_exit(keyspace, now);
                 }
             }
         }
@@ -724,15 +953,16 @@ impl Policy {
     fn bypass_rate(&self, tick: u64) -> f64 {
         let (mut short, mut long) = (0.0, 0.0);
         for (&keyspace, tenant) in &self.tenants {
+            let floor = self
+                .trials
+                .get(&keyspace)
+                .map_or(0.0, |trial| trial.demand_floor);
             if tenant.limited {
+                short += floor;
+                long += floor;
                 continue;
             }
             let rates = tenant.rates(tick);
-            let floor = self
-                .trial
-                .as_ref()
-                .filter(|trial| trial.keyspace == keyspace)
-                .map_or(0.0, |trial| trial.demand_floor);
             short += rates.granted_short.max(floor);
             long += rates.granted_long.max(floor);
         }
@@ -808,6 +1038,17 @@ impl Policy {
             joins: self.joins,
             exits: self.exits,
             trial_failures: self.trial_failures,
+            source_rate: self.source_rate,
+            growth_rate: self.usage_growth,
+            growth_rate_limit: self.growth_rate_limit,
+            growth_cuts: self.growth_cuts,
+            global_fallback: self.global_fallback,
+            emergency_active: self.emergency_active,
+            fallback_hold_seconds: self
+                .fallback_until
+                .saturating_duration_since(self.last_control.unwrap_or(self.origin))
+                .as_secs_f64(),
+            exit_trials: self.trials.len(),
         }
     }
 
@@ -827,7 +1068,46 @@ impl Policy {
             } else {
                 0.0
             },
+            inflight_requests: tenant.inflight,
+            inflight_bytes: tenant.inflight_bytes,
+            last_wait_age_seconds: now
+                .saturating_duration_since(tenant.last_wait)
+                .as_secs_f64(),
+            exit_state: self.exit_state(keyspace, now),
         })
+    }
+
+    fn exit_state(&self, keyspace: u32, now: Instant) -> &'static str {
+        let tenant = &self.tenants[&keyspace];
+        if let Some(trial) = self.trials.get(&keyspace) {
+            return if trial.started.is_some() {
+                "observing"
+            } else {
+                "draining"
+            };
+        }
+        if !tenant.limited {
+            return "bypass";
+        }
+        if self.global_fallback {
+            return "fallback";
+        }
+        if now < tenant.next_exit || now.saturating_duration_since(tenant.joined_at) < RESIDENCY {
+            return "residency";
+        }
+        if self.usage_growth > 0.0 {
+            return "memory_growth";
+        }
+        let tick = self.window_tick(now);
+        let demand = self.tenant_load(keyspace, tick);
+        let bypass = self.bypass_rate;
+        if demand >= self.exit_average_share * 0.5 {
+            "load"
+        } else if bypass + demand > self.total_rate * 0.9 {
+            "budget"
+        } else {
+            "eligible"
+        }
     }
 }
 
@@ -840,6 +1120,10 @@ fn finite_rate(pressure: Pressure) -> f64 {
 }
 
 #[cfg(test)]
+#[path = "tenant_policy_regression_tests.rs"]
+mod regression_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -850,6 +1134,7 @@ mod tests {
             hard: 2000,
             min_rate: 100.0,
             rate,
+            observed_at: Instant::now(),
             age: Duration::ZERO,
             process_pressure: false,
         }
@@ -1067,7 +1352,7 @@ mod tests {
     }
 
     #[test]
-    fn test_unpaid_debt_prevents_trial_exit() {
+    fn test_low_demand_exit_preserves_unpaid_debt() {
         let now = Instant::now();
         let mut p = policy(now);
         p.enqueue(1, 5000, now).unwrap();
@@ -1075,8 +1360,9 @@ mod tests {
         p.complete(grant, now);
         p.tick(now + Duration::from_secs(11), pressure(100.0), true);
         assert!(p.snapshot().balance < 0.0);
-        assert_eq!(p.snapshot().limited_keyspaces, 1);
-        assert_eq!(p.snapshot().exits, 0);
+        assert_eq!(p.snapshot().limited_keyspaces, 0);
+        assert_eq!(p.snapshot().exits, 1);
+        assert!(!p.drained());
     }
 
     #[test]

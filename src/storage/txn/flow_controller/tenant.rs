@@ -26,7 +26,7 @@ use tikv_util::{
 };
 use tokio::sync::{Notify, oneshot};
 
-use super::tenant_policy::{Grant, Policy, Pressure, Snapshot};
+use super::tenant_policy::{EXIT_STATES, Grant, Policy, Pressure, Snapshot};
 
 lazy_static! {
     static ref STATE: GaugeVec = register_gauge_vec!(
@@ -58,6 +58,12 @@ lazy_static! {
         "tikv_tenant_store_limiter_keyspace_state",
         "Allowlisted tenant byte statistics; classification uses all tenants",
         &["keyspace", "field"]
+    )
+    .unwrap();
+    static ref EXIT_STATE: GaugeVec = register_gauge_vec!(
+        "tikv_tenant_store_limiter_exit_state",
+        "Current exit state for an allowlisted tracked tenant; absent tenants have all states zero",
+        &["keyspace", "state"]
     )
     .unwrap();
     static ref REASON: GaugeVec = register_gauge_vec!(
@@ -120,6 +126,9 @@ pub struct TenantStoreLimiter {
     work: Notify,
     max_pending_bytes: usize,
     metric_keyspaces: Vec<(u32, String)>,
+    // A fixed mapping preserves source sample identity and intervals across
+    // the engine and policy clocks. It is not used for request deadlines.
+    pressure_clock_origin: (TiInstant, Instant),
 }
 
 impl TenantStoreLimiter {
@@ -133,6 +142,7 @@ impl TenantStoreLimiter {
         metrics_keyspaces: &[u32],
     ) -> Arc<Self> {
         let now = Instant::now();
+        let pressure_clock_origin = (TiInstant::now(), now);
         let max_pending_bytes = if max_pending_bytes == 0 {
             1 << 30
         } else {
@@ -160,6 +170,7 @@ impl TenantStoreLimiter {
                 .iter()
                 .map(|id| (*id, id.to_string()))
                 .collect(),
+            pressure_clock_origin,
         })
     }
 
@@ -210,21 +221,32 @@ impl TenantStoreLimiter {
 
     fn pressure(&self) -> Pressure {
         match self.store.pressure_snapshot() {
-            Some(p) => Pressure {
-                usage: p.usage,
-                soft: p.soft_limit,
-                hard: p.hard_limit,
-                min_rate: p.min_speed_limit as f64,
-                rate: p.speed_limit,
-                age: p.observed_at.saturating_elapsed(),
-                process_pressure: p.process_memory_pressure,
-            },
+            Some(p) => {
+                let (source_origin, policy_origin) = self.pressure_clock_origin;
+                let observed_at = if p.observed_at >= source_origin {
+                    policy_origin.checked_add(p.observed_at.duration_since(source_origin))
+                } else {
+                    policy_origin.checked_sub(source_origin.duration_since(p.observed_at))
+                };
+                Pressure {
+                    usage: p.usage,
+                    soft: p.soft_limit,
+                    hard: p.hard_limit,
+                    min_rate: p.min_speed_limit as f64,
+                    rate: p.speed_limit,
+                    observed_at: observed_at.unwrap_or(policy_origin),
+                    // An unrepresentable timestamp cannot establish freshness.
+                    age: observed_at.map_or(Duration::MAX, |_| p.observed_at.saturating_elapsed()),
+                    process_pressure: p.process_memory_pressure,
+                }
+            }
             None => Pressure {
                 usage: 0,
                 soft: 1,
                 hard: self.store.resource_max_limit(),
                 min_rate: super::CLOUD_MIN_THROTTLE_SPEED as f64,
                 rate: f64::INFINITY,
+                observed_at: Instant::now(),
                 age: Duration::MAX,
                 process_pressure: false,
             },
@@ -317,6 +339,14 @@ impl TenantStoreLimiter {
                         tenant.as_ref().map_or(0.0, |t| t.pending_requests as f64),
                     ),
                     (
+                        "inflight_bytes",
+                        tenant.as_ref().map_or(0.0, |t| t.inflight_bytes as f64),
+                    ),
+                    (
+                        "inflight_requests",
+                        tenant.as_ref().map_or(0.0, |t| t.inflight_requests as f64),
+                    ),
+                    (
                         "offered_rate_bytes",
                         tenant.as_ref().map_or(0.0, |t| t.offered_rate),
                     ),
@@ -328,8 +358,21 @@ impl TenantStoreLimiter {
                         "residency_seconds",
                         tenant.as_ref().map_or(0.0, |t| t.residency_seconds),
                     ),
+                    (
+                        "last_wait_age_seconds",
+                        tenant.as_ref().map_or(0.0, |t| t.last_wait_age_seconds),
+                    ),
                 ] {
                     TENANTS.with_label_values(&[label, field]).set(value);
+                }
+                // Refresh every bounded label, including absent tenants, so
+                // transitions and metadata reclamation cannot leave stale ones.
+                for exit_state in EXIT_STATES {
+                    EXIT_STATE
+                        .with_label_values(&[label, exit_state])
+                        .set(f64::from(
+                            tenant.as_ref().is_some_and(|t| t.exit_state == *exit_state),
+                        ));
                 }
             }
         }
@@ -356,6 +399,14 @@ impl TenantStoreLimiter {
             ("joins", snapshot.joins as f64),
             ("exits", snapshot.exits as f64),
             ("trial_failures", snapshot.trial_failures as f64),
+            ("source_rate_bytes", snapshot.source_rate),
+            ("growth_rate_bytes_per_second", snapshot.growth_rate),
+            ("growth_rate_limit_bytes", snapshot.growth_rate_limit),
+            ("growth_cuts", snapshot.growth_cuts as f64),
+            ("global_fallback", f64::from(snapshot.global_fallback)),
+            ("emergency_active", f64::from(snapshot.emergency_active)),
+            ("fallback_hold_seconds", snapshot.fallback_hold_seconds),
+            ("exit_trials", snapshot.exit_trials as f64),
         ] {
             STATE.with_label_values(&[field]).set(value);
         }
@@ -701,3 +752,66 @@ pub async fn wait_until(ready: Instant, deadline: TiInstant) -> Result<(), Tenan
 #[cfg(test)]
 #[path = "tenant_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod pressure_clock_tests {
+    use kvengine::{ShardTag, limiter::LimiterOptions};
+
+    use super::*;
+
+    fn controller() -> Arc<TenantStoreLimiter> {
+        let store = Arc::new(StoreLimiter::new(LimiterOptions {
+            enable: true,
+            soft_limit: 100,
+            hard_limit: 200,
+            min_speed_limit: 10,
+            max_speed_limit: 100,
+        }));
+        TenantStoreLimiter::new(store, "enforce", Duration::from_millis(20), 1 << 20, &[])
+    }
+
+    #[test]
+    fn test_repeated_pressure_reads_preserve_sample_identity() {
+        let controller = controller();
+        let source_at = TiInstant::now();
+        controller
+            .store
+            .update_store_usage_at(&ShardTag::default(), 150, source_at, || None);
+        let first = controller.pressure();
+        for _ in 0..100 {
+            let repeated = controller.pressure();
+            assert_eq!(repeated.observed_at, first.observed_at);
+            assert!(repeated.age >= first.age);
+        }
+    }
+
+    #[test]
+    fn test_pressure_mapping_preserves_intervals_across_clock_origin() {
+        let controller = controller();
+        let (source_origin, policy_origin) = controller.pressure_clock_origin;
+        let early_at = source_origin - Duration::from_secs(2);
+        controller
+            .store
+            .update_store_usage_at(&ShardTag::default(), 120, early_at, || None);
+        let early = controller.pressure();
+        assert_eq!(early.observed_at, policy_origin - Duration::from_secs(2));
+        assert!(early.age >= Duration::from_secs(2));
+
+        let later_at = TiInstant::now();
+        controller
+            .store
+            .update_store_usage_at(&ShardTag::default(), 150, later_at, || None);
+        let later = controller.pressure();
+        assert_eq!(
+            later.observed_at.duration_since(early.observed_at),
+            later_at.duration_since(early_at)
+        );
+        assert_eq!(
+            controller
+                .pressure()
+                .observed_at
+                .duration_since(early.observed_at),
+            later_at.duration_since(early_at)
+        );
+    }
+}

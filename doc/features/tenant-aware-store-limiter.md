@@ -2,8 +2,9 @@
 
 This prototype changes who waits for the Store memory limiter. Under selective
 pressure it throttles high-load keyspaces first, leaving lower-load keyspaces
-outside that byte bucket. It reuses the existing Store memory pressure curve;
-it does not implement the separate admission-control cost model.
+outside that byte bucket. It combines the existing Store memory pressure curve
+with feedback from sustained memtable growth; it does not implement the separate
+admission-control cost model.
 The [Chinese design](https://pingcap.feishu.cn/wiki/UYgowKQwGiQ87Ok7Q63cWeE8nOe)
 describes the motivation and acceptance criteria. Performance claims require a
 same-version workload comparison, with scheduler and Raft IO fairness enabled.
@@ -58,18 +59,36 @@ and bounded pending bytes.
 ## Pressure source and tenant selection
 
 The engine publishes live Store memtable bytes, soft/hard limits, the resulting
-legacy rate `B`, process-memory pressure and the observation timestamp together.
+legacy rate, process-memory pressure and the observation timestamp together.
 A dedicated live-memtable scan refreshes this source every second while needed;
 the controller evaluates classification every 100 ms. Token service wakes sooner
 when queued work can run, independently of the classification interval.
 Both sampling paths retain the scan's start time. Older samples cannot overwrite
 newer ones, and the pressure snapshot and legacy bucket rate publish together.
+The policy preserves each source timestamp exactly across clock domains; repeated
+polls of one observation cannot repeat a growth adjustment. Signal age remains a
+separate freshness check. Legacy mode stops the additional scan and classification.
 
 Tenant load uses **`write_bytes_proxy`**: recent prepared bytes offered/granted,
 plus queued demand. It is not actual per-keyspace memtable allocation/reclamation,
 compressed L0 growth, Raft bytes or disk bandwidth. There is no calibrated
 conversion coefficient. Store usage is a real memory observation, while tenant
 attribution is explicitly a proxy; those two measurements must not be confused.
+
+With fresh observations, the managed rate `B` is the lower of the legacy curve
+and an internal growth cap.
+Sustained growth above the soft memory limit, with shrinking headroom, lowers this
+cap using recent local grants as its starting point. Each sufficiently spaced new
+sample can lower it once, with the existing minimum rate as a floor. This can
+reduce actual grants while the legacy curve still exceeds offered demand. A
+single allocation jump or repeated reads of one sample do not cause repeated
+cuts. The cap is a feedback target, not an estimate of memtable bytes per grant.
+
+After a fresh, healthy window below the soft limit, the learned cap rises gradually.
+Ongoing demand near the cap keeps recovery bounded; clearing it requires sustained
+low demand without queued work or debt. A flush does not immediately erase the
+learned cap. Hard-limit, process-memory and freshness protection remain independent
+of this recovery and can override selective tenant limiting.
 
 With finite `B`, the controller adds the largest contributors to the limited set,
 treating similarly loaded tenants together. It estimates bypass traffic `U` as
@@ -83,11 +102,20 @@ than this capacity can proceed only with nonnegative balance and positive `L`;
 its full size becomes debt. No second large request borrows before debt is repaid.
 Rate reductions and membership changes do not clear debt.
 
-Limited tenants remain for at least 10 s. Exit additionally requires no queued
-or outstanding work, 5 s without waiting, low recent demand, safe total bypass
-load and no growing memory pressure. One tenant exits on trial at a time; its
-recent demand remains reserved in `U` during the 5 s trial. A failed trial rejoins
-with an increased retry cooldown.
+Limited tenants remain for at least 10 s. With no global fallback or growing
+memory pressure, low-demand tenants may start concurrent exit trials if their
+combined reserved demand fits within `0.9 × B`. Demand includes recent offered
+and granted bytes, pending bytes and outstanding bytes. Shared debt, a previous
+short wait and an unfinished old receipt do not themselves prevent an exit trial.
+
+A trial first reserves its demand floor in `U`. Previously queued requests still
+receive limited grants in FIFO order; after that queue drains, new requests may
+bypass and a 5 s observation period begins. Old receipts retain their charges and
+shared debt is unchanged. Parallel trials reserve their aggregate demand before
+opening bypass, preventing each trial from spending the same spare capacity.
+Rising tenant demand or unsafe total bypass load can cancel a trial; renewed
+global pressure cancels all trials. A failed trial rejoins with a retry cooldown.
+Unrelated Store memory growth alone is not proof that one trial tenant caused it.
 
 Hard-limit pressure, process-memory pressure, a source older than 3 s, insufficient
 projected memory headroom or metadata exhaustion trigger all-tenant limiting.
@@ -101,8 +129,22 @@ not a hard memory reservation or an OOM guarantee.
 Policy metadata is capped at 4096 keyspaces. Pending request counts and bytes are
 bounded globally and per tenant; excess requests receive scheduler-busy errors.
 Idle entries are reclaimed only when they have no outstanding work or debt.
-Store metrics expose pressure age, memory limits, `B/U/L`, balance, pending and
-inflight work, membership and handoff state. Byte counters distinguish offered,
+Store metrics expose pressure age, memory limits, source rate, learned growth cap,
+observed memory growth, `B/U/L`, balance, pending and inflight work, membership and
+handoff state. `global_fallback` includes the protection hold; `emergency_active`
+separately reports a currently unsafe observation, and `fallback_hold_seconds`
+shows remaining hold time. These fields distinguish persistent pressure from
+conservative recovery. `growth_cuts` counts reductions of the learned cap.
+
+Allowlisted tenant metrics include pending and inflight bytes/requests, demand,
+membership, residency and time since the last wait. The bounded
+`tikv_tenant_store_limiter_exit_state{keyspace,state}` series identifies bypass,
+fallback, residency/cooldown, memory growth, load, budget, eligibility, old-queue
+draining or observation. Each tracked tenant has one active state; an untracked
+allowlisted tenant has all states zero. These gauges refresh every 100 ms while
+managed or observing. The last-wait age is diagnostic, not an exit prerequisite.
+
+Byte counters distinguish offered,
 granted, completed, refunded, retained and unknown work. Managed grants are
 counted when selected, before the future resumes. Legacy bucket reservations
 and their refunds use separate `legacy_reserved` / `legacy_refunded` events;
