@@ -2269,10 +2269,10 @@ class RuntimeTests(unittest.TestCase):
                 if store_id==2:return state_value(truncated_index=10)
                 if store_id==1:return state_value(False,store_id=1,peer_id=11)
                 f_calls.append(None)
-                if len(f_calls)<=2:return state_value(False,store_id=3,peer_id=33,last_index=50,applied_index=50,truncated_index=10,data_persisted_log_index=40)
-                if len(f_calls)==3:return state_value(False,store_id=3,peer_id=33,raft_role='Leader',term=6,applied_index=None,has_data_shard=False)
-                if len(f_calls)==4:return state_value(False,store_id=3,peer_id=33,raft_role='Leader',term=6,applied_index=99)
-                if len(f_calls)==5:return state_value(False,store_id=3,peer_id=33,raft_role='Leader',term=5)
+                if len(f_calls)<=3:return state_value(False,store_id=3,peer_id=33,last_index=50,applied_index=50,truncated_index=10,data_persisted_log_index=40)
+                if len(f_calls)==4:return state_value(False,store_id=3,peer_id=33,raft_role='Leader',term=6,applied_index=None,has_data_shard=False)
+                if len(f_calls)==5:return state_value(False,store_id=3,peer_id=33,raft_role='Leader',term=6,applied_index=99)
+                if len(f_calls)==6:return state_value(False,store_id=3,peer_id=33,raft_role='Leader',term=5)
                 return state_value(False,store_id=3,peer_id=33,raft_role='Leader',term=6)
             def wait(callback,message,timeout=120):
                 for _ in range(4):
@@ -2282,12 +2282,12 @@ class RuntimeTests(unittest.TestCase):
             checksum=[{'n':4,'checksum':'1000'}]
             with mock.patch.object(exp,'table_regions',return_value=[100]), mock.patch.object(exp,'region',return_value=region), mock.patch.object(exp,'compatible',return_value=True), mock.patch.object(exp,'local',side_effect=local), mock.patch.object(exp,'wait',side_effect=wait), mock.patch.object(exp,'log_cursor',return_value={}), mock.patch.object(exp,'isolate',side_effect=['f-policy','l-policy']), mock.patch.object(exp,'unisolate'), mock.patch.object(exp,'suspend'), mock.patch.object(exp,'restore_faults'), mock.patch.object(exp,'freeze_steady_scheduling'), mock.patch.object(exp,'restore_steady_scheduling'), mock.patch.object(exp,'sql',side_effect=[[],checksum,checksum,[]]), mock.patch.object(exp,'record'), mock.patch.object(exp,'capture_metrics'), mock.patch.object(exp,'recovery_logs'):
                 exp.recovery(snapshot=False,pd_down=False)
-            self.assertGreaterEqual(len(f_calls),6)
+            self.assertGreaterEqual(len(f_calls),7)
 
     def test_pd_down_recovery_commits_after_transfer_and_always_restores_fixture(self):
         for snapshot in (False,True):
-            for fail_commit in (False,True):
-                with self.subTest(snapshot=snapshot,fail_commit=fail_commit), tempfile.TemporaryDirectory() as raw:
+            for failure in ('none','commit','caught-up'):
+                with self.subTest(snapshot=snapshot,failure=failure), tempfile.TemporaryDirectory() as raw:
                     exp=self.setup_exp(Path(raw))
                     exp.state['stores'].update({'1':{'pod':'tc-tikv-0','status_address':'full-0:20180'},
                                                 '3':{'pod':'tc-tikv-1','status_address':'full-1:20180'}})
@@ -2296,6 +2296,7 @@ class RuntimeTests(unittest.TestCase):
                     region={'id':100,'epoch':{'version':1,'conf_ver':1},'leader':{'id':11,'store_id':1},
                             'peers':[{'id':11,'store_id':1},{'id':22,'store_id':2,'is_witness':True},{'id':33,'store_id':3}]}
                     flags={'pd_stopped':False,'prepared':False,'recovered':False,'flushed':False}
+                    follower_samples=[]
                     events=[]
                     checksum=[{'n':5,'checksum':1000}]
                     native=mock.Mock()
@@ -2310,7 +2311,7 @@ class RuntimeTests(unittest.TestCase):
                         self.assertIn('transfer-proved',events)
                         self.assertEqual(kwargs['failed_store'],1)
                         events.append('native-commit')
-                        if fail_commit:raise RuntimeError('native commit failed')
+                        if failure=='commit':raise RuntimeError('native commit failed')
                         return {'region_id':100,'row':1,'pd_down':True,'value_sha256':'a'*64}
                     native.commit_and_read.side_effect=commit
                     def native_cleanup():
@@ -2327,7 +2328,9 @@ class RuntimeTests(unittest.TestCase):
                     def local(store_id,region_id):
                         if store_id==2:return state_value(control_applied_index=120,truncated_index=60 if flags['flushed'] else 10)
                         if store_id==1:return state_value(False,store_id=1,peer_id=11,commit_index=110 if flags['prepared'] else 100)
-                        return state_value(False,store_id=3,peer_id=33,last_index=120 if flags['recovered'] else 50,
+                        follower_samples.append(None)
+                        last=110 if failure=='caught-up' and len(follower_samples)>=3 else 50
+                        return state_value(False,store_id=3,peer_id=33,last_index=120 if flags['recovered'] else last,
                                            applied_index=120 if flags['recovered'] else 50,
                                            raft_role='Leader' if flags['recovered'] else 'Follower',term=6 if flags['recovered'] else 5)
                     def wait(callback,message,timeout=120):
@@ -2355,8 +2358,9 @@ class RuntimeTests(unittest.TestCase):
                                  'capture_metrics':mock.Mock(),
                                  'recovery_logs':mock.Mock(side_effect=lambda *args:events.append('transfer-proved'))}
                         for name,value in patches.items():stack.enter_context(mock.patch.object(exp,name,value))
-                        if fail_commit:
-                            with self.assertRaisesRegex(RuntimeError,'native commit failed'):
+                        if failure!='none':
+                            error='native commit failed' if failure=='commit' else 'F caught up before fault'
+                            with self.assertRaisesRegex(RuntimeError,error):
                                 exp.recovery(snapshot=snapshot,pd_down=True)
                         else:
                             exp.recovery(snapshot=snapshot,pd_down=True)
@@ -2369,6 +2373,9 @@ class RuntimeTests(unittest.TestCase):
                     patches['freeze_steady_scheduling'].assert_called_once_with(
                         'fault-'+('snapshot-recovery' if snapshot else 'log-recovery'),freeze_recovery=True)
                     native.cleanup.assert_called_once()
+                    if failure=='caught-up':
+                        native.commit_and_read.assert_not_called()
+                        patches['suspend'].assert_not_called()
 
     def test_pd_down_recovery_requires_installed_probe_before_any_fault(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -2386,6 +2393,32 @@ class RuntimeTests(unittest.TestCase):
                     self.assertRaisesRegex(RuntimeError,'install-native-probe'):
                 exp.recovery(snapshot=False,pd_down=True)
             freeze.assert_not_called();isolate.assert_not_called();suspend.assert_not_called();sql.assert_not_called()
+
+    def test_snapshot_proof_requires_an_ordered_send_from_w_to_the_exact_full(self):
+        sends=[None,(2,100,33,80,60),(1,100,33,80,60),(2,999,33,80,60),
+               (2,100,44,80,60),(2,100,33,59,60),(2,100,33,80,59)]
+        cases=[(send,'between') for send in sends]+[((2,100,33,80,60),position) for position in ('before','after')]
+        for send,position in cases:
+            with self.subTest(send=send,position=position),tempfile.TemporaryDirectory() as raw:
+                exp=self.setup_exp(Path(raw));exp.phase_name='snapshot-recovery'
+                exp.record('recovery-boundary',witness_truncated_index=60,follower_last_index=50)
+                lines=[{'message':'witness becomes temporary raft leader','tag':'[2:100:1]'},
+                       {'message':'witness transfers leadership to recovered full voter','tag':'[2:100:1]','target':33}]
+                if send is not None:
+                    store,region,target,index,truncated=send
+                    lines.insert({'before':0,'between':1,'after':2}[position],
+                                 {'message':f'[{store}:{region}:1] send snapshot idx {index} to_peer {target}, truncated_idx {truncated}, truncated term 5, progress snapshot'})
+                text='\n'.join(json.dumps(line) for line in lines)
+                cursor={'inode':'7:8','offset':0}
+                with mock.patch.object(exp,'log_cursor',return_value={'inode':'7:8','offset':len(text)}), \
+                        mock.patch.object(exp,'kubectl',return_value=text), \
+                        mock.patch.object(exp,'_follower_store',return_value=3), \
+                        mock.patch.object(exp,'local',return_value={'truncated_index':80}):
+                    if send==(2,100,33,80,60) and position=='between':
+                        exp.recovery_logs(2,100,33,True,cursor)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError,'W snapshot send'):
+                            exp.recovery_logs(2,100,33,True,cursor)
 
 
 class PdImageSourceTests(unittest.TestCase):

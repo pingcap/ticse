@@ -2611,7 +2611,14 @@ echo resumed'''
                 address = self.state["stores"][str(leader["store_id"])]["status_address"]
                 self.http("http://" + address + "/flush?" + urllib.parse.urlencode({"keyspace_id": self.state["keyspace_id"], "table_id": table_id}), "POST", timeout=70, json_response=False)
                 w = self.wait(lambda: (s if (s := self.local(witness["store_id"], region_id))["truncated_index"] > f["last_index"] else None), "W did not truncate logs needed by F", timeout=180)
-            elif w["truncated_index"] > f["last_index"]:
+            # Preparation and flush can take long enough for delayed traffic
+            # to catch F up. Bind the fault premise to its current state.
+            f = self.local(follower["store_id"], region_id)
+            if f["last_index"] >= expected:
+                raise RuntimeError("F caught up before fault injection; isolation did not preserve the recovery gap")
+            if snapshot and f["last_index"] >= w["truncated_index"]:
+                raise RuntimeError("F no longer needs the W snapshot boundary")
+            if not snapshot and w["truncated_index"] > f["last_index"]:
                 raise RuntimeError("log-recovery fixture already requires a snapshot; reject wrong scenario")
             self.record("recovery-boundary", region_id=region_id, leader=leader, witness=witness,
                         follower=follower, follower_last_index=f["last_index"], expected_commit=expected,
@@ -2639,6 +2646,7 @@ echo resumed'''
                 f_state = self.local(follower["store_id"], region_id)
                 applied_index = f_state["applied_index"]
                 if (f_state["raft_role"] == "Leader"
+                        and f_state.get("initialized") and not f_state.get("applying_snapshot")
                         and f_state["has_data_shard"]
                         and applied_index is not None
                         and applied_index >= expected
@@ -2698,26 +2706,38 @@ echo resumed'''
         # Match structured event data, not a cluster-wide counter or the final
         # presence of a Full leader. A missing diagnostic is a failed test.
         events = []
-        for line in text.splitlines():
+        snapshot_sends = []
+        for line_number, line in enumerate(text.splitlines()):
             candidate = line[line.find("{"):]
             try:
                 value = json.loads(candidate)
             except ValueError:
                 continue
+            message = str(value.get("message", value.get("msg", "")))
+            sent = re.match(r"^\[(\d+):(\d+):(\d+)\] send snapshot idx (\d+) to_peer (\d+), truncated_idx (\d+),", message)
+            if sent and int(sent[1]) == store_id and int(sent[2]) == region_id and int(sent[5]) == target_peer:
+                snapshot_sends.append({"line": line_number, "index": int(sent[4]), "truncated_index": int(sent[6])})
             tag = re.fullmatch(r"\[(\d+):(\d+):(\d+)\]", str(value.get("tag", "")))
             exact_region = value.get("region_id") == region_id or (tag is not None and int(tag.group(2)) == region_id)
             if exact_region:
-                events.append(value)
-        elected = any(e.get("message", e.get("msg")) == "witness becomes temporary raft leader" for e in events)
-        transferred = any(e.get("message", e.get("msg")) == "witness transfers leadership to recovered full voter"
-                          and str(e.get("target")) == str(target_peer) for e in events)
-        if not elected or not transferred:
+                events.append((line_number, value))
+        elected = [line for line, event in events
+                   if event.get("message", event.get("msg")) == "witness becomes temporary raft leader"]
+        transferred = [line for line, event in events
+                       if event.get("message", event.get("msg")) == "witness transfers leadership to recovered full voter"
+                       and str(event.get("target")) == str(target_peer)]
+        if not any(election < transfer for election in elected for transfer in transferred):
             raise RuntimeError("missing same-Region W election / typed-transfer evidence")
         if snapshot:
             before = next(json.loads(line) for line in reversed((self.directory / "events.jsonl").read_text().splitlines())
                           if json.loads(line).get("event") == "recovery-boundary")
             if before["witness_truncated_index"] <= before["follower_last_index"]:
                 raise RuntimeError("snapshot fixture had no real retained-log gap")
+            if not any(election < sent["line"] < transfer
+                       and sent["index"] >= before["witness_truncated_index"]
+                       and sent["truncated_index"] >= before["witness_truncated_index"]
+                       for election in elected for transfer in transferred for sent in snapshot_sends):
+                raise RuntimeError("missing same-Region W snapshot send to the recovering Full")
             current = self.local(self._follower_store(target_peer, region_id), region_id)
             if current["truncated_index"] < before["witness_truncated_index"]:
                 raise RuntimeError("F did not install the snapshot boundary")
