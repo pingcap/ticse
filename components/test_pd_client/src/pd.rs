@@ -2002,7 +2002,7 @@ impl GetSecurityManager for TestPdClient {}
 impl PdClient for TestPdClient {
     fn get_log_only_protocol_version(&self) -> PdFuture<u32> {
         // This in-process controller implements the current witness protocol.
-        Box::pin(ok(2))
+        Box::pin(ok(3))
     }
 
     fn load_global_config_by_path(

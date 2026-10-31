@@ -32,6 +32,16 @@ does not replace that protocol. Use matching [PD draft #11370](https://github.co
 enabling automatic scheduling. Older PD
 witness policies attempt role conversion and witness-first Full replacement.
 
+Finite physical owner admission requires LogOnly protocol 3 on every retained
+member, data learner and participating PD/Scheduling member. Protocol 2 does not
+certify this path. Explicit Stores upgrade their durable fixed-role format
+before registration; an older binary rejects the upgraded format before loading
+peers. The hardware role label remains `full-v1`/`log-only-v1`, independently of
+the software protocol. PD preserves each Store's advertised protocol minimum
+across upgrades, label changes and a return to 3F. Upgrade all participants before
+activating new W groups; existing-group election and repair still require no PD
+version lookup.
+
 ## Placement and repair
 
 Configure placement rules for the applicable key range, replacing the old default

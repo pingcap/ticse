@@ -30,7 +30,8 @@ pub const STORE_CAPABILITY_LABEL: &str = "cse-store-capability";
 
 /// Wire and immutable-object reader protocol implemented by this binary.
 /// A positive declaration is sticky for the Store identity on the PD side.
-pub const LOG_ONLY_PROTOCOL_VERSION: u32 = 2;
+/// Version 3 additionally requires finite, physically prepaid drain owners.
+pub const LOG_ONLY_PROTOCOL_VERSION: u32 = 3;
 
 /// Peer capabilities a Store can host. Explicit modes are persistent and cannot
 /// be changed for the same Store identity, including when it has no peers.
@@ -69,7 +70,7 @@ impl StoreCapability {
 
     fn encoding(self) -> [u8; 2] {
         [
-            1,
+            2,
             match self {
                 Self::Legacy => 0,
                 Self::Full => 1,
@@ -100,7 +101,11 @@ impl StoreCapability {
     /// Blacklisting cannot hide an incompatible peer from this check.
     pub fn validate_engine(self, raft: &RfEngine) -> Result<()> {
         if let Some(value) = raft.get_state(0, STORE_CAPABILITY_KEY) {
-            if value.as_ref() != self.encoding() {
+            let encoding = self.encoding();
+            // Upgrade the original fixed-role format in place, without ever
+            // permitting a role change. Old binaries reject format 2 before
+            // loading peers whose owner admission they do not implement.
+            if value.as_ref() != encoding && value.as_ref() != [1, encoding[1]] {
                 return Err(box_err!(
                     "store capability {:?} conflicts with persistent mode {:?}",
                     self,
@@ -152,11 +157,16 @@ impl StoreCapability {
         Ok(())
     }
 
-    /// Persists an explicit mode before registration or Raft workers start.
-    /// Legacy stores remain byte-compatible until an explicit mode is enabled.
+    /// Persists or upgrades an explicit mode before registration or Raft
+    /// starts. Legacy stores remain byte-compatible until an explicit mode
+    /// is enabled.
     pub fn persist(self, raft: &RfEngine) -> Result<()> {
         self.validate_engine(raft)?;
-        if self != Self::Legacy && raft.get_state(0, STORE_CAPABILITY_KEY).is_none() {
+        if self != Self::Legacy
+            && raft
+                .get_state(0, STORE_CAPABILITY_KEY)
+                .is_none_or(|value| value.as_ref() != self.encoding())
+        {
             let mut wb = WriteBatch::new();
             wb.set_state(0, 0, 0, STORE_CAPABILITY_KEY, &self.encoding());
             raft.write(wb)?;
@@ -447,22 +457,23 @@ mod tests {
     }
 
     #[test]
-    fn test_protocol_gate_requires_reader_for_data_learner() {
+    fn test_protocol_gate_rejects_pre_owner_voters_and_learners() {
         let cache = Arc::new(StoreCapabilityCache::default());
         let worker = tikv_util::worker::LazyWorker::<PdTask>::new("protocol-test");
-        let mut learner = metapb::Peer::default();
-        learner.set_store_id(42);
-        learner.set_role(metapb::PeerRole::Learner);
-        assert!(cache.check_protocol(&learner, &worker.scheduler()).is_err());
-        for store_version in [0, 1] {
-            cache.finish_protocol_query(42, store_version);
-            assert!(cache.check_protocol(&learner, &worker.scheduler()).is_err());
+        let mut peer = metapb::Peer::default();
+        peer.set_store_id(42);
+        for role in [metapb::PeerRole::Voter, metapb::PeerRole::Learner] {
+            peer.set_role(role);
+            for store_version in 0..LOG_ONLY_PROTOCOL_VERSION {
+                cache.finish_protocol_query(42, store_version);
+                assert!(cache.check_protocol(&peer, &worker.scheduler()).is_err());
+            }
+            cache.finish_protocol_query(42, LOG_ONLY_PROTOCOL_VERSION);
+            cache.check_protocol(&peer, &worker.scheduler()).unwrap();
         }
-        cache.finish_protocol_query(42, 2);
-        cache.check_protocol(&learner, &worker.scheduler()).unwrap();
         // A failed refresh must never manufacture compatibility.
         cache.finish_protocol_query(42, 0);
-        assert!(cache.check_protocol(&learner, &worker.scheduler()).is_err());
+        assert!(cache.check_protocol(&peer, &worker.scheduler()).is_err());
         let mut store = metapb::Store::default();
         StoreCapability::Legacy.advertise(&mut store).unwrap();
         assert_eq!(
@@ -487,16 +498,30 @@ mod tests {
                 .is_err()
         );
         let first = cache.controller_probes.lock().unwrap()[&key].request_id;
-        cache.finish_controller_query(7, region.get_region_epoch(), first, 0);
-        assert!(
-            cache
-                .check_controller(&region, &worker.scheduler())
-                .is_err()
-        );
+        let mut request_id = first;
+        for version in 0..LOG_ONLY_PROTOCOL_VERSION {
+            cache.finish_controller_query(7, region.get_region_epoch(), request_id, version);
+            assert!(
+                cache
+                    .check_controller(&region, &worker.scheduler())
+                    .is_err()
+            );
+            request_id = cache.controller_probes.lock().unwrap()[&key].request_id;
+        }
         let second = cache.controller_probes.lock().unwrap()[&key].request_id;
-        cache.finish_controller_query(7, region.get_region_epoch(), first, 2);
+        cache.finish_controller_query(
+            7,
+            region.get_region_epoch(),
+            first,
+            LOG_ONLY_PROTOCOL_VERSION,
+        );
         assert!(!cache.controller_probes.lock().unwrap()[&key].ready);
-        cache.finish_controller_query(7, region.get_region_epoch(), second, 2);
+        cache.finish_controller_query(
+            7,
+            region.get_region_epoch(),
+            second,
+            LOG_ONLY_PROTOCOL_VERSION,
+        );
         let mut changed = region.clone();
         changed.mut_region_epoch().set_version(4);
         assert!(
@@ -513,7 +538,12 @@ mod tests {
                 .is_err()
         );
         let third = cache.controller_probes.lock().unwrap()[&key].request_id;
-        cache.finish_controller_query(7, region.get_region_epoch(), third, 2);
+        cache.finish_controller_query(
+            7,
+            region.get_region_epoch(),
+            third,
+            LOG_ONLY_PROTOCOL_VERSION,
+        );
         cache
             .controller_probes
             .lock()
@@ -570,7 +600,52 @@ mod tests {
                 .get_state(0, STORE_CAPABILITY_KEY)
                 .unwrap()
                 .as_ref(),
-            &[1, 1]
+            &[2, 1]
+        );
+    }
+
+    #[test]
+    fn test_store_capability_upgrades_old_format_and_rejects_future_format() {
+        let (engines, _dir) = super::super::tests::new_test_engines();
+        write_test_store_ident(&engines.raft);
+        let mut wb = WriteBatch::new();
+        wb.set_state(0, 0, 0, STORE_CAPABILITY_KEY, &[1, 1]);
+        engines.raft.write(wb).unwrap();
+        assert!(
+            StoreCapability::LogOnly
+                .validate_engine(&engines.raft)
+                .is_err()
+        );
+        assert!(
+            StoreCapability::Legacy
+                .validate_engine(&engines.raft)
+                .is_err()
+        );
+        StoreCapability::Full.persist(&engines.raft).unwrap();
+        StoreCapability::Full
+            .validate_engine(&engines.raft)
+            .unwrap();
+        assert_eq!(
+            engines
+                .raft
+                .get_state(0, STORE_CAPABILITY_KEY)
+                .unwrap()
+                .as_ref(),
+            &[2, 1]
+        );
+
+        // A future format must not be mistaken for an older upgradeable role.
+        let mut wb = WriteBatch::new();
+        wb.set_state(0, 0, 0, STORE_CAPABILITY_KEY, &[3, 1]);
+        engines.raft.write(wb).unwrap();
+        assert!(StoreCapability::Full.persist(&engines.raft).is_err());
+        assert_eq!(
+            engines
+                .raft
+                .get_state(0, STORE_CAPABILITY_KEY)
+                .unwrap()
+                .as_ref(),
+            &[3, 1]
         );
     }
 }

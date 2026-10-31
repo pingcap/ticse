@@ -1602,6 +1602,12 @@ Why some defaults differ from upstream raftstore.
 
 ## Witness pressure admission
 
+Finite owner admission advertises LogOnly protocol 3. New membership and
+topology activation require that protocol from all retained readers and the
+current PD/Scheduling control plane; existing-group recovery stays PD-free.
+Explicit Stores durably upgrade fixed-role format 1 to 2 before registration,
+preserving the role and making older binaries fail before peer recovery.
+
 W pressure is carried with ordinary Append/Heartbeat exchanges using a Full
 leader's term/epoch/session/request fence. The Full consumes it before stepping
 the ACK. Critical/unknown feedback pauses business proposals, while checkpoint,
