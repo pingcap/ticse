@@ -323,23 +323,25 @@ fn recover_lagging_full_voter_without_pd(fixed_stores: bool) {
         sleep_ms(10);
     }
     assert!(cluster.raft_state(3, 3).unwrap().get_last_index() < committed);
-    // Select and durably publish the finite Store owner before the outage.
+    // Dedicated Log Stores durably publish a finite owner before the outage.
     // The subsequent election, repair and transfer must consume its protected
     // recovery sub-budget while PD remains unavailable.
     let capacity = healthy_disk_stats.unwrap().0;
     cluster.cfg.raft_store.witness_disk_stats_for_test = Some((capacity, capacity / 10));
     restart_recovery_witness(&mut cluster, fixed_stores);
-    let started = std::time::Instant::now();
-    while cluster
-        .get_raft_engine(2)
-        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
-        .is_none()
-    {
-        assert!(
-            started.elapsed() < Duration::from_secs(15),
-            "critical W did not durably publish its Store owner"
-        );
-        sleep_ms(10);
+    if fixed_stores {
+        let started = std::time::Instant::now();
+        while cluster
+            .get_raft_engine(2)
+            .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+            .is_none()
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(15),
+                "critical W did not durably publish its Store owner"
+            );
+            sleep_ms(10);
+        }
     }
     shard_must_not_exist(&cluster.get_engine(2), region_id);
 
@@ -629,22 +631,24 @@ fn recover_full_voter_from_snapshot_without_pd(fixed_stores: bool) {
         sleep_ms(10);
     }
     // Re-enter critical pressure only after the unflushed suffix is durable on
-    // W. This selects the finite owner without moving the DFS checkpoint, so
-    // recovery must use both the snapshot and the retained suffix from the
-    // protected election/transfer IO window.
+    // W. A dedicated Store selects its finite owner without moving the DFS
+    // checkpoint, so recovery must use both the snapshot and the retained
+    // suffix from the protected election/transfer IO window.
     cluster.cfg.raft_store.witness_disk_stats_for_test = Some((capacity, capacity / 10));
     restart_recovery_witness(&mut cluster, fixed_stores);
-    let started = std::time::Instant::now();
-    while cluster
-        .get_raft_engine(2)
-        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
-        .is_none()
-    {
-        assert!(
-            started.elapsed() < Duration::from_secs(15),
-            "critical W did not publish an owner before snapshot recovery"
-        );
-        sleep_ms(10);
+    if fixed_stores {
+        let started = std::time::Instant::now();
+        while cluster
+            .get_raft_engine(2)
+            .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+            .is_none()
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(15),
+                "critical W did not publish an owner before snapshot recovery"
+            );
+            sleep_ms(10);
+        }
     }
     region = pd.get_region(b"baseline").unwrap();
     let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
