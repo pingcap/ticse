@@ -560,6 +560,21 @@ fn test_inherited_payload_budget_blocks_until_actual_prefix_commit() {
     full.recent_active = true;
     full.matched = 263;
     assert_eq!(fsm.peer.witness_uncommitted_bytes(), Some(0));
+    // Matching the prefix and raft-rs's assumed activity are insufficient:
+    // business also needs a real current-term response from the other Full.
+    assert!(fsm.peer.witness_blocks_business(&context.cfg, &request));
+    let mut response = RaftMessage::default();
+    response.set_region_id(fsm.region_id());
+    response.set_region_epoch(fsm.peer.region().get_region_epoch().clone());
+    response.set_from_peer(fsm.peer.region().get_peers()[2].clone());
+    response.set_to_peer(fsm.peer.peer.clone());
+    response
+        .mut_message()
+        .set_msg_type(MessageType::MsgHeartbeatResponse);
+    response.mut_message().set_term(current);
+    response.mut_message().set_from(3);
+    response.mut_message().set_to(fsm.peer.peer_id());
+    assert!(!fsm.peer.on_witness_pressure(&context, &response));
     assert!(!fsm.peer.witness_blocks_business(&context.cfg, &request));
     mark_shutdown();
 }
