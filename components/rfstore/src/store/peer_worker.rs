@@ -2787,6 +2787,14 @@ impl IoWorker {
             for mut ready in task.readies {
                 let raft_messages = mem::take(&mut ready.raft_messages);
                 for msg in raft_messages {
+                    // Snapshot roots must be durable before sending, but the
+                    // Peer FSM still owns snapshot ACK tracking, timeout and
+                    // synchronous transport-failure handling. Route snapshots
+                    // back in the persisted callback; follower ACKs stay here.
+                    if msg.get_message().get_msg_type() == raft::eraftpb::MessageType::MsgSnapshot {
+                        ready.raft_messages.push(msg);
+                        continue;
+                    }
                     debug!(
                         "follower send raft message";
                         "region_id" => msg.region_id,
@@ -3271,7 +3279,7 @@ mod tests {
             {
                 let unavailable = directory.path().with_extension("unavailable");
                 std::fs::rename(directory.path(), &unavailable).unwrap();
-                tikv_util::defer! { std::fs::rename(&unavailable, directory.path()).unwrap(); }
+                tikv_util::defer!(std::fs::rename(&unavailable, directory.path()).unwrap());
                 worker.witness_reclaimer.poll(&owner, &engine).unwrap();
             }
             assert_eq!(owner.phase(id), Some(DrainPhase::Active));

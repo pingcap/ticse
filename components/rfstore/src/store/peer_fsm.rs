@@ -3861,6 +3861,36 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         self.fsm.peer.on_persist_ready(self.ctx, ready.ready_number);
+        // The IO worker sends ordinary persisted messages directly. Deferred
+        // snapshots return here so the normal Peer-owned retry/ACK machinery
+        // runs only after their DFS roots are durable. A delayed callback must
+        // not send as an obsolete leader or address a removed target.
+        let snapshots = ready
+            .raft_messages
+            .into_iter()
+            .filter(|message| {
+                message.get_message().get_msg_type() == MessageType::MsgSnapshot
+                    && !self.peer.pending_remove
+                    && self.peer.is_leader()
+                    && message.get_message().get_term() == self.peer.term()
+                    && self
+                        .peer
+                        .raft_group
+                        .raft
+                        .prs()
+                        .get(message.get_to_peer().get_id())
+                        .is_some_and(|progress| {
+                            progress.state == raft::ProgressState::Snapshot
+                                && progress.pending_snapshot
+                                    == message
+                                        .get_message()
+                                        .get_snapshot()
+                                        .get_metadata()
+                                        .get_index()
+                        })
+            })
+            .collect();
+        self.fsm.peer.send_raft_messages(self.ctx, snapshots);
     }
 
     pub(crate) fn on_prepared_change_set(
