@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -250,6 +251,42 @@ class NativeProbeTests(unittest.TestCase):
         installation = {**self.e.installation, "owner_uid": "reused-namespace"}
         with self.assertRaisesRegex(RuntimeError, "another experiment"):
             NativeWriteProbe(self.e, installation, resume=True)
+
+    def test_expiring_lock_refuses_commit_before_fault_gate(self):
+        self.prepare()
+        self.probe.plan["prewritten_at_unix_seconds"] -= 1790
+        with self.assertRaisesRegex(RuntimeError, "remaining lifetime"):
+            self.probe.commit_and_read()
+        self.assertNotIn("commit", self.e.events)
+
+    def test_transport_timeout_retries_an_idempotent_commit(self):
+        self.prepare()
+        original = self.probe.rpc
+        calls = []
+        def rpc(kind, **kwargs):
+            calls.append(kind)
+            if len(calls) == 1:
+                raise subprocess.TimeoutExpired("kubectl", 10)
+            return original(kind, **kwargs)
+        with mock.patch.object(self.probe, "rpc", side_effect=rpc), mock.patch("native_probe.time.sleep"):
+            self.probe.commit_and_read()
+        self.assertEqual(calls, ["commit", "commit", "get"])
+
+    def test_cleanup_retries_until_a_full_leader_is_available(self):
+        self.prepare()
+        original = self.probe.rpc
+        calls = []
+        def rpc(kind, **kwargs):
+            calls.append(kind)
+            if len(calls) == 1:
+                return {"ok": False, "error": "no cached Full leader is ready"}
+            if kind == "get":
+                return {"ok": False, "key_errors": [{"locked": {}}]}
+            return original(kind, **kwargs)
+        with mock.patch.object(self.probe, "rpc", side_effect=rpc), mock.patch("native_probe.time.sleep"):
+            self.probe.cleanup()
+        self.assertEqual(calls, ["rollback", "get", "rollback"])
+        self.assertFalse(self.e.locked)
 
 
 if __name__ == "__main__":

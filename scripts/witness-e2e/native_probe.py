@@ -9,6 +9,7 @@ import json
 import os
 import re
 import secrets
+import subprocess
 import time
 
 from witness_profile import fault_mode
@@ -159,6 +160,7 @@ class NativeWriteProbe:
         value = self.rpc("prewrite")
         self.require_ok(value)
         self.plan["prewrite_result"] = value
+        self.plan["prewritten_at_unix_seconds"] = time.time()
         self.save("prewritten")
         commit = self.timestamp()
         read = self.timestamp()
@@ -239,6 +241,9 @@ case "$(awk '{print $3}' "/proc/$1/stat")" in T|t) echo stopped;; *) exit 1;; es
         """
         if self.plan["phase"] not in ("prepared", "commit-pending", "committed") or not 0 < timeout <= 600:
             raise RuntimeError("native transaction is not prepared or timeout is unbounded")
+        age = time.time() - self.plan["prewritten_at_unix_seconds"]
+        if age < -60 or age + timeout + 30 >= 1800:
+            raise RuntimeError("native prewrite lock has insufficient remaining lifetime")
         if failed_store is not None:
             self.verify_stopped(failed_store)
         started = time.monotonic()
@@ -252,7 +257,7 @@ case "$(awk '{print $3}' "/proc/$1/stat")" in T|t) echo stopped;; *) exit 1;; es
                     self.save("committed")
                 value = self.rpc("get", failed_store=failed_store)
                 self.require_ok(value)
-            except RuntimeError as error:
+            except (RuntimeError, json.JSONDecodeError, subprocess.TimeoutExpired) as error:
                 self.plan["last_error"] = str(error)[:2000]
                 self.e.save(self.JOURNAL, self.plan)
                 time.sleep(0.2)
@@ -271,23 +276,34 @@ case "$(awk '{print $3}' "/proc/$1/stat")" in T|t) echo stopped;; *) exit 1;; es
                     "elapsed_after_verified_gate_seconds": self.plan["elapsed_after_verified_gate_seconds"]}
         raise RuntimeError("native commit/read did not complete within the bounded recovery interval")
 
-    def cleanup(self):
+    def cleanup(self, *, timeout=60):
         """After fault restoration, resolve any uncertain prewrite and restore the row."""
         if self.e.suspended or self.e.policies:
             raise RuntimeError("restore faults before native transaction cleanup")
+        if not 0 < timeout <= 120:
+            raise ValueError("native cleanup timeout must be within 1..120 seconds")
         if self.plan["phase"] == "cleaned" or "original" not in self.plan:
             return
         if "start_ts" in self.plan and "commit_result" not in self.plan:
-            rollback = self.rpc("rollback")
-            if not rollback.get("ok"):
-                # A lost Commit reply can leave an already committed primary.
-                # Confirm the exact prepared value before restoring SQL state.
-                if "commit_ts" not in self.plan:
-                    self.require_ok(rollback)
-                value = self.rpc("get")
-                self.require_ok(value)
-                if (value.get("not_found") or value.get("value_sha256") != self.plan.get("value_sha256")
-                        or value.get("value_bytes") != self.plan.get("value_bytes")):
-                    raise RuntimeError("uncertain Commit could not be resolved during cleanup")
+            started = time.monotonic()
+            while True:
+                try:
+                    rollback = self.rpc("rollback")
+                    if rollback.get("ok"):
+                        break
+                    # A lost Commit reply can leave an already committed primary.
+                    # Confirm its exact value before restoring SQL state.
+                    if "commit_ts" not in self.plan:
+                        self.require_ok(rollback)
+                    value = self.rpc("get")
+                    self.require_ok(value)
+                    if (value.get("not_found") or value.get("value_sha256") != self.plan.get("value_sha256")
+                            or value.get("value_bytes") != self.plan.get("value_bytes")):
+                        raise RuntimeError("uncertain Commit could not be resolved during cleanup")
+                    break
+                except (RuntimeError, json.JSONDecodeError, subprocess.TimeoutExpired):
+                    if time.monotonic() - started >= timeout:
+                        raise
+                    time.sleep(0.2)
         self.replace_value(self.plan["desired"], self.plan["original"])
         self.save("cleaned")
