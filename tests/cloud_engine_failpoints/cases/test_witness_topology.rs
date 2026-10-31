@@ -226,6 +226,30 @@ fn test_log_store_merge_rollback_keeps_control_epoch_and_data() {
     wait_witness_region(&cluster, &left);
     wait_witness_region(&cluster, &right);
 
+    // W publishing the split's control state does not prove that Full has
+    // applied the children's initial flush. Establish that merge prerequisite
+    // before injecting a failure in the later merge protocol.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    for region in [&left, &right] {
+        for peer in region
+            .get_peers()
+            .iter()
+            .filter(|peer| !peer.get_is_witness())
+        {
+            while !cluster
+                .get_engine(peer.get_store_id())
+                .get_shard(region.get_id())
+                .is_some_and(|shard| shard.get_initial_flushed())
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "Full split initial flush did not complete"
+                );
+                sleep_ms(10);
+            }
+        }
+    }
+
     // All source voters request the existing merge protocol to roll back.
     let guard = FailpointGuard::new().cfg("on_schedule_merge_error", "return");
     let request = new_admin_request(
