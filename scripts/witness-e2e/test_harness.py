@@ -2289,7 +2289,8 @@ class RuntimeTests(unittest.TestCase):
             for fail_commit in (False,True):
                 with self.subTest(snapshot=snapshot,fail_commit=fail_commit), tempfile.TemporaryDirectory() as raw:
                     exp=self.setup_exp(Path(raw))
-                    exp.state['stores'].update({'1':{'pod':'tc-tikv-0'},'3':{'pod':'tc-tikv-1'}})
+                    exp.state['stores'].update({'1':{'pod':'tc-tikv-0','status_address':'full-0:20180'},
+                                                '3':{'pod':'tc-tikv-1','status_address':'full-1:20180'}})
                     exp.state['pd_pods']=['tc-pd-0']
                     region={'id':100,'epoch':{'version':1,'conf_ver':1},'leader':{'id':11,'store_id':1},
                             'peers':[{'id':11,'store_id':1},{'id':22,'store_id':2,'is_witness':True},{'id':33,'store_id':3}]}
