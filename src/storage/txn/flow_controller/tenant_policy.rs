@@ -732,10 +732,11 @@ impl Policy {
         // Metadata is retained for outstanding receipts, queues and debt. This
         // avoids recreating a tenant with a zero virtual position after a pause.
         if self.balance >= 0.0 {
+            let trials = &self.trials;
             self.tenants.retain(|keyspace, tenant| {
                 !tenant.queue.is_empty()
                     || tenant.inflight != 0
-                    || self.trials.contains_key(keyspace)
+                    || trials.contains_key(keyspace)
                     || now.saturating_duration_since(tenant.last_activity) < IDLE_RETENTION
             });
         }

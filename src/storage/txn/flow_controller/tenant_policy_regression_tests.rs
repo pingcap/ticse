@@ -85,7 +85,7 @@ fn test_single_growth_spike_and_distant_headroom_do_not_cut_rate() {
     let origin = Instant::now();
     for usage in [[1100, 1200, 1200], [1100, 1120, 1140]] {
         let mut policy = policy_at(origin);
-        for (seconds, usage) in usage.into_iter().enumerate() {
+        for (seconds, usage) in usage.iter().copied().enumerate() {
             let now = origin + Duration::from_secs(seconds as u64);
             record_grants(&mut policy, 1, 1000, now);
             record_grants(&mut policy, 2, 10, now);
