@@ -1614,7 +1614,8 @@ fn test_witness_owner_post_apply_prepays_and_isolates_control_cursor() {
                 uncompressed_bytes: 1 << 20,
                 log_entries: 64,
                 peer_images: 2,
-                ready_batches: 2,
+                // Two cursor writes plus the protected recovery Ready.
+                ready_batches: 3,
                 manifest_growth_bytes: 1 << 20,
             },
             recovery_io: OwnerIoLimits {
