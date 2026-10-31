@@ -1296,7 +1296,7 @@ class GroupedProfileTests(unittest.TestCase):
                 result=exp.capture_storage('steady')
             command=kubectl.call_args.args[0]
             self.assertEqual(command[5:7],['bash','-ec'])
-            self.assertIn('shopt -s globstar nullglob dotglob',command[7])
+            self.assertIn(run.DATA_FILE_INVENTORY_SCRIPT,command[7])
             self.assertNotIn('find ',command[7])
             total=result['stores']['5']
             self.assertEqual(total['data_file_bytes'],300)
@@ -1311,6 +1311,57 @@ class GroupedProfileTests(unittest.TestCase):
                 catalog=exp.capture_volumes()
             self.assertEqual(catalog['pvcs'][0]['requested'],'5Gi')
             self.assertIn('unverified',catalog['capacity_enforcement'])
+
+    def test_data_inventory_survives_file_gc_and_preserves_real_errors(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root=Path(raw);stable=root/'stable';victim=root/'racing.tmp'
+            stable.write_bytes(b'kept');victim.write_bytes(b'removed')
+            lstat=os.lstat;removed=[]
+
+            def stat_after_gc(path):
+                if path==str(victim):
+                    victim.unlink();removed.append(path)
+                return lstat(path)
+
+            output=io.StringIO()
+            with mock.patch.object(sys,'argv',['inventory',str(root)]), \
+                    mock.patch.object(os,'lstat',side_effect=stat_after_gc), \
+                    contextlib.redirect_stdout(output):
+                exec(run.DATA_FILE_INVENTORY_SCRIPT,{})
+            self.assertEqual(removed,[str(victim)])
+            files=[line for line in output.getvalue().splitlines() if line.startswith('FILE ')]
+            self.assertEqual(len(files),1)
+            self.assertTrue(files[0].endswith(str(stable)))
+
+            def denied(path):
+                if path==str(stable):raise PermissionError('unreadable data file')
+                return lstat(path)
+
+            with mock.patch.object(sys,'argv',['inventory',str(root)]), \
+                    mock.patch.object(os,'lstat',side_effect=denied), \
+                    self.assertRaises(PermissionError),contextlib.redirect_stdout(io.StringIO()):
+                exec(run.DATA_FILE_INVENTORY_SCRIPT,{})
+            with mock.patch.object(sys,'argv',['inventory',str(root/'missing')]), \
+                    self.assertRaises(FileNotFoundError):
+                exec(run.DATA_FILE_INVENTORY_SCRIPT,{})
+
+    def test_data_inventory_counts_hardlinks_once_without_following_symlinks(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root=Path(raw)/'data';root.mkdir()
+            original=root/'original';original.write_bytes(b'payload')
+            os.link(original,root/'alias')
+            outside=Path(raw)/'outside';outside.write_bytes(b'outside'*1024)
+            (root/'link').symlink_to(outside)
+            output=io.StringIO()
+            with mock.patch.object(sys,'argv',['inventory',str(root)]), \
+                    contextlib.redirect_stdout(output):
+                exec(run.DATA_FILE_INVENTORY_SCRIPT,{})
+            lines=output.getvalue().splitlines()
+            files=[line for line in lines if line.startswith('FILE ')]
+            self.assertEqual(len(files),1)
+            self.assertEqual(int(files[0].split(' ',4)[2]),len(b'payload'))
+            blocks=sum(os.lstat(path).st_blocks for path in (root,original,root/'link'))
+            self.assertEqual(lines[-1],f'{(blocks*512+1023)//1024} {root}')
 
     def test_node_hardware_binds_store_roles_and_degrades_without_node_rbac(self):
         with tempfile.TemporaryDirectory() as raw:

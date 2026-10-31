@@ -456,6 +456,10 @@ every run; both default to the legacy unnamed stage. A label is evidence
 selection only and never falls back to another file.
 Every high-density stage also validates and retains the per-role mounted
 data/Raft `statfs` capacity and sampled minimum available space.
+Data-file sampling uses the image's Python 3 to walk the data filesystem,
+count hard-linked inodes once, and tolerate files removed by concurrent GC.
+Missing mount roots, permission failures and other IO errors invalidate the
+sample. It does not require `find` or follow symlinks into another tree.
 It rejects any fault artifact and pass-after-fail sequence. It reports a
 `calibrated_full_region_limit` only when one stage passes and a strictly higher
 stage fails the pre-bound policy; otherwise it reports only a lower bound or an

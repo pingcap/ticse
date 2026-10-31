@@ -93,6 +93,30 @@ with c:
  with c.cursor(pymysql.cursors.DictCursor) as cur:
   cur.execute(p['sql']); print(json.dumps(cur.fetchall(),default=str))
 '''
+DATA_FILE_INVENTORY_SCRIPT = r'''
+import os,stat,sys
+root=sys.argv[1]
+device=os.lstat(root).st_dev
+pending=[root];seen=set();blocks=0
+while pending:
+ path=pending.pop()
+ try:
+  item=os.lstat(path)
+  if item.st_dev!=device:continue
+  identity=(item.st_dev,item.st_ino)
+  if identity in seen:continue
+  seen.add(identity);blocks+=item.st_blocks
+  if stat.S_ISDIR(item.st_mode):
+   with os.scandir(path) as entries:pending.extend(entry.path for entry in entries)
+  elif stat.S_ISREG(item.st_mode):
+   print('FILE {} {} {} {}'.format(item.st_dev,item.st_size,item.st_blocks,path))
+ except FileNotFoundError:
+  if path==root:raise
+  # A concurrent flush/GC may unlink or rename an entry after readdir.
+  # Permission, device and other IO errors still invalidate the sample.
+  continue
+print('{} {}'.format((blocks*512+1023)//1024,root))
+'''
 DENSITY_LOAD_SCRIPT = r'''
 import hashlib,json,re,sys,pymysql
 p=json.load(sys.stdin)
@@ -2050,15 +2074,10 @@ for path in /var/lib/tikv /var/lib/raft; do
   stat -c 'DEVICE %d %n' "$path"
   stat -f -c 'STATFS block_size=%S blocks=%b free=%f available=%a fsid=%i fs_type=%T path=%n' "$path"
 done
-du -sk /var/lib/tikv
 printf 'DATA_FILES device bytes blocks512 path\n'
-root_device=$(stat -c %d /var/lib/tikv)
-shopt -s globstar nullglob dotglob
-for file in /var/lib/tikv/**/*; do
-  test -f "$file" || continue
-  test "$(stat -c %d "$file")" = "$root_device" || continue
-  stat -c 'FILE %d %s %b %n' "$file"
-done
+python3 - /var/lib/tikv <<'PY'
+""" + DATA_FILE_INVENTORY_SCRIPT + """
+PY
 for path in /proc/diskstats /sys/fs/cgroup/io.stat /sys/fs/cgroup/cpu.stat /sys/fs/cgroup/memory.current; do
   printf 'COUNTER %s\n' "$path"
   if test -r "$path"; then cat "$path"; else echo unavailable; fi
@@ -2104,7 +2123,7 @@ done"""
             totals[store_id] = total
         self.save(str(relative / "identity.json"), {"at": utc(), "label": label, "stores": self.state["stores"],
                   "file_totals": totals,
-                  "scope": "snapshots, not continuous peak guarantees; /proc/diskstats may include other tenants"})
+                  "scope": "data-filesystem inode snapshots, hard links counted once; not continuous peaks; /proc/diskstats may include other tenants"})
         if (self.identity.get("shape", "legacy") != "legacy"
                 and any(value["separation_verified"] is not True for value in totals.values())):
             raise RuntimeError("data/Raft device separation is false or unknown; this run cannot support independent-disk cost conclusions")
