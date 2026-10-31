@@ -2292,6 +2292,7 @@ class RuntimeTests(unittest.TestCase):
                     exp.state['stores'].update({'1':{'pod':'tc-tikv-0','status_address':'full-0:20180'},
                                                 '3':{'pod':'tc-tikv-1','status_address':'full-1:20180'}})
                     exp.state['pd_pods']=['tc-pd-0']
+                    exp.state['keyspace_id']=1
                     region={'id':100,'epoch':{'version':1,'conf_ver':1},'leader':{'id':11,'store_id':1},
                             'peers':[{'id':11,'store_id':1},{'id':22,'store_id':2,'is_witness':True},{'id':33,'store_id':3}]}
                     flags={'pd_stopped':False,'prepared':False,'recovered':False,'flushed':False}
