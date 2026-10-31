@@ -198,8 +198,8 @@ class ManifestTests(unittest.TestCase):
                 else:
                     self.assertIn('resources',spec['container'])
                     total += cpu(spec['container']['resources']['requests']['cpu'])
-            self.assertEqual(total, 24.5)
-            self.assertEqual(total+identity['sdk_cpu_budget'],25)
+            self.assertEqual(total, 25.25)
+            self.assertEqual(total+identity['sdk_cpu_budget'],25.75)
             self.assertEqual({component_config(spec, 'tikv')['dfs']['s3-endpoint'] for spec in [full,logs]}, {'http://minio-peer:9000'})
             self.assertEqual(full_config['dfs']['remote-compactor-addr'],
                              'http://tikv-worker-peer:19000/compact')
@@ -329,7 +329,7 @@ class GroupedProfileTests(unittest.TestCase):
                 self.assertEqual(envelope['scheduler'],{'cpu':cpu,'memory':memory*1024**2,'fastDisk':disks})
                 minio=next(item for item in manifest['items'] if item['name']=='minio')
                 self.assertEqual(minio['spec']['container']['resources'],
-                                 {'requests':{'cpu':'1','memory':'2Gi'},
+                                 {'requests':{'cpu':'1','memory':'2Gi','storage':'10Gi'},
                                   'limits':{'cpu':'1','memory':'2Gi'}})
                 full_count=log_count=0
                 for item in clusters:
@@ -1763,8 +1763,8 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(result['cost']['status'],'unmeasured')
             self.assertEqual(result['fault_recovery']['live-pd']['status'],'not-run')
             self.assertEqual(result['matched_evidence']['total_region_count'],6)
-            self.assertEqual(result['resource_requests']['actual']['cpu']['witness'],25.0)
-            self.assertEqual(result['resource_requests']['actual']['cpu']['control'],29.0)
+            self.assertEqual(result['resource_requests']['actual']['cpu']['witness'],25.75)
+            self.assertEqual(result['resource_requests']['actual']['cpu']['control'],29.75)
             self.assertEqual(result['volume_capacity']['comparison']['data']['requested_bytes']['delta'],
                              -35*1024**3)
             self.assertEqual(result['volume_capacity']['comparison']['raft']['requested_bytes']['delta'],
