@@ -4969,10 +4969,16 @@ fn test_witness_owner_seals_checkpoint_under_persistent_pressure() {
     check_witness_owner_gc_and_seal(OwnerGcScenario::PersistentPressure);
 }
 
+#[test]
+fn test_witness_owner_retries_handoff_under_persistent_pressure() {
+    check_witness_owner_gc_and_seal(OwnerGcScenario::PersistentPressureHandoff);
+}
+
 enum OwnerGcScenario {
     Recovery,
     ResourceRelief,
     PersistentPressure,
+    PersistentPressureHandoff,
 }
 
 fn check_witness_owner_gc_and_seal(scenario: OwnerGcScenario) {
@@ -5160,17 +5166,53 @@ fn check_witness_owner_gc_and_seal(scenario: OwnerGcScenario) {
     }
     assert_eq!(
         frozen_phase,
-        Some(if matches!(scenario, OwnerGcScenario::PersistentPressure) {
-            DrainPhase::CheckpointSealing
-        } else {
-            DrainPhase::Sealing
-        })
+        Some(
+            if matches!(
+                scenario,
+                OwnerGcScenario::PersistentPressure | OwnerGcScenario::PersistentPressureHandoff
+            ) {
+                DrainPhase::CheckpointSealing
+            } else {
+                DrainPhase::Sealing
+            }
+        )
     );
     assert!(io_receiver.try_recv().is_err());
     assert_eq!(
         owner.record().unwrap().io_used().ready_batches,
         if recovery { 2 } else { 1 }
     );
+
+    if matches!(scenario, OwnerGcScenario::PersistentPressureHandoff) {
+        // Complete the physical checkpoint while the percentage-based sample
+        // remains critical. Retry the production advancement hook before the
+        // independent frozen-heartbeat simulation mutates this fixture's Raft.
+        let mut seal = owner.begin_frozen_seal(owner_id, &raft).unwrap().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let result = loop {
+            match seal.completion.try_recv() {
+                Ok(result) => break result,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "checkpoint seal did not complete"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("checkpoint seal callback failed: {}", error),
+            }
+        };
+        assert!(owner.on_sealed(seal.token, result).unwrap());
+        assert_eq!(owner.phase(owner_id), Some(DrainPhase::Active));
+        PeerMsgHandler::new(&mut fsm, &mut ctx).try_advance_witness_owner();
+        assert_eq!(
+            owner.phase(owner_id),
+            Some(DrainPhase::Sealing),
+            "a completed checkpoint must attempt physical rollover even while the Store remains critical"
+        );
+        mark_shutdown();
+        return;
+    }
 
     // Even a missing Full leader must not cause a persistent election Ready
     // while seal holds the frontier. Keep the campaign pending for reopening.
@@ -5245,34 +5287,6 @@ fn check_witness_owner_gc_and_seal(scenario: OwnerGcScenario) {
     append.mut_message().set_msg_type(MessageType::MsgAppend);
     assert!(!fsm.peer.bind_witness_drain_owner(&ctx, &append));
 
-    if matches!(scenario, OwnerGcScenario::PersistentPressure) {
-        // Complete the physical checkpoint while the percentage-based sample
-        // remains critical. The next GC tick must attempt a funded rollover,
-        // so other Regions can reclaim their own prefixes on this same Store.
-        let mut seal = owner.begin_frozen_seal(owner_id, &raft).unwrap().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let result = loop {
-            match seal.completion.try_recv() {
-                Ok(result) => break result,
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "checkpoint seal did not complete"
-                    );
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => panic!("checkpoint seal callback failed: {}", error),
-            }
-        };
-        assert!(owner.on_sealed(seal.token, result).unwrap());
-        assert_eq!(owner.phase(owner_id), Some(DrainPhase::Active));
-        run_witness_gc_tick(&mut fsm, &mut ctx);
-        assert_eq!(
-            owner.phase(owner_id),
-            Some(DrainPhase::Sealing),
-            "a completed checkpoint must attempt physical rollover even while the Store remains critical"
-        );
-    }
     mark_shutdown();
 }
 
