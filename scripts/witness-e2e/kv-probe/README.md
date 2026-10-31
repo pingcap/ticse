@@ -20,6 +20,13 @@ after the fault. Compare the committed value's digest with a distinct staged
 value, and retain the original value/version for cleanup. Never invent new
 timestamps or claim that TSO-dependent SQL works while PD is unavailable.
 
+Timestamp preparation must check that the returned TSO is nonzero. An explicit
+read transaction can read an unlocked fixture row, obtain `@@tidb_current_ts`
+in that same session, and roll back. Use an unlocked anchor when reserving
+commit/read timestamps after prewrite, so timestamp preparation cannot resolve
+or wait on the transaction being tested. A standalone metadata query returning
+zero is not a timestamp reservation.
+
 Each request supplies its exact peer, Region epoch, encoded transaction key,
 timestamp and deadline. `key` and optional `value` use JSON base64 encoding.
 The envelope supplies the physical cluster ID, numeric keyspace ID/name,
