@@ -1,0 +1,33 @@
+# Cached TiKV MVCC probe
+
+This test utility sends bounded API-v2 Get, Prewrite, Commit and Rollback RPCs
+to explicitly supplied Full peers. It contains no PD client, timestamp oracle,
+region discovery, automatic lock resolver or hidden routing fallback. Every
+endpoint must belong to the supplied testbed namespace. Credentials are not
+accepted; request data arrives on stdin as one JSON batch.
+
+The kvproto replacement matches the PD witness companion. Build a Linux probe
+with `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o /private/path/kv-probe .`.
+Record the source revision and binary SHA-256 before copying it into the owned
+benchtoolset Pod. The TiKV server image need not change to run this client.
+
+A PD-unavailable recovery test must prewrite each transaction **before**
+reserving its commit/read timestamps and stopping PD. The durable locks prevent
+resolved-ts from advancing over those commits. Commit RPCs must remain gated
+until the controller verifies that the Full process is stopped; triggering a
+probe before fault injection alone does not establish that writes occurred
+after the fault. Compare the committed value's digest with a distinct staged
+value, and retain the original value/version for cleanup. Never invent new
+timestamps or claim that TSO-dependent SQL works while PD is unavailable.
+
+Each request supplies its exact peer, Region epoch, encoded transaction key,
+timestamp and deadline. `key` and optional `value` use JSON base64 encoding.
+The envelope supplies the physical cluster ID, numeric keyspace ID/name,
+namespace and parallelism. Responses preserve Region and key errors so the
+controller can retry cached Full peers without consulting PD. A Get with
+`return_value=false` reports only the value size and SHA-256; preparation may
+explicitly request the raw value.
+
+This client is not yet wired into `run.py`'s fault controller. High-density
+benchmarks continue to use their frozen measurement recipe; the probe is for
+the subsequent low-density recovery scenarios.
