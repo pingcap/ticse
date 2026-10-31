@@ -4956,15 +4956,27 @@ fn test_witness_gc_small_disk_uses_absolute_reserve_trigger() {
 
 #[test]
 fn test_witness_owner_gc_funds_checkpoint_and_isolates_concurrent_peer_write() {
-    check_witness_owner_gc_and_seal(true);
+    check_witness_owner_gc_and_seal(OwnerGcScenario::Recovery);
 }
 
 #[test]
 fn test_witness_owner_reclaims_after_resource_relief_without_election() {
-    check_witness_owner_gc_and_seal(false);
+    check_witness_owner_gc_and_seal(OwnerGcScenario::ResourceRelief);
 }
 
-fn check_witness_owner_gc_and_seal(recovery: bool) {
+#[test]
+fn test_witness_owner_seals_checkpoint_under_persistent_pressure() {
+    check_witness_owner_gc_and_seal(OwnerGcScenario::PersistentPressure);
+}
+
+enum OwnerGcScenario {
+    Recovery,
+    ResourceRelief,
+    PersistentPressure,
+}
+
+fn check_witness_owner_gc_and_seal(scenario: OwnerGcScenario) {
+    let recovery = matches!(scenario, OwnerGcScenario::Recovery);
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
     let (mut fsm, mut ctx, _dir) = build_witness_gc_env_with_options(true, 15);
@@ -5102,7 +5114,7 @@ fn check_witness_owner_gc_and_seal(recovery: bool) {
         raft.persist(batch).unwrap();
         owner.on_persisted(recovery_token);
         assert!(owner.record().unwrap().recovery_started());
-    } else {
+    } else if matches!(scenario, OwnerGcScenario::ResourceRelief) {
         // GC relief without an election must eventually retire the same
         // owner. A healthy sample is evidence only for the liveness trigger;
         // the durable checkpoint and physical seal gates remain mandatory.
@@ -5136,11 +5148,19 @@ fn check_witness_owner_gc_and_seal(recovery: bool) {
     fsm.peer.raft_group.raft.r.state = raft::StateRole::Follower;
     fsm.peer.raft_group.raft.leader_id = 2;
     run_witness_gc_tick(&mut fsm, &mut ctx);
+    let frozen_phase = owner.phase(owner_id);
+    assert_ne!(
+        frozen_phase,
+        Some(DrainPhase::Active),
+        "checkpointed GC must start physical seal without waiting for a healthy disk sample"
+    );
     match io_receiver.try_recv().unwrap().unwrap() {
         IoWorkerTask::SealWitnessOwner { owner_id: sealed } => assert_eq!(sealed, owner_id),
         _ => panic!("expected active owner seal"),
     }
-    assert_eq!(owner.phase(owner_id), Some(DrainPhase::Sealing));
+    if !matches!(scenario, OwnerGcScenario::PersistentPressure) {
+        assert_eq!(frozen_phase, Some(DrainPhase::Sealing));
+    }
     assert!(io_receiver.try_recv().is_err());
     assert_eq!(
         owner.record().unwrap().io_used().ready_batches,
@@ -5185,7 +5205,7 @@ fn check_witness_owner_gc_and_seal(recovery: bool) {
     assert!(ctx.persist_readies.last().unwrap().raft_messages.is_empty());
     assert!(ctx.raft_wb.is_empty());
     assert!(io_receiver.try_recv().is_err());
-    assert_eq!(owner.phase(owner_id), Some(DrainPhase::Sealing));
+    assert_eq!(owner.phase(owner_id), frozen_phase);
     assert_eq!(
         owner.record().unwrap().io_used().ready_batches,
         if recovery { 2 } else { 1 }
