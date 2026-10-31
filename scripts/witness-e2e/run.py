@@ -1359,7 +1359,9 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
                    "rows": rows, "value_bytes": value_bytes}
         for attempt in range(1, DENSITY_LOAD_RETRIES + 1):
             try:
-                result = json.loads(self.remote(DENSITY_LOAD_SCRIPT, request))
+                # Loading the bounded data set spans many SQL batches; the
+                # ordinary 120-second RPC limit is shorter than one SQL timeout.
+                result = json.loads(self.remote(DENSITY_LOAD_SCRIPT, request, timeout=900))
                 break
             except (json.JSONDecodeError, RuntimeError) as error:
                 if attempt == DENSITY_LOAD_RETRIES:
