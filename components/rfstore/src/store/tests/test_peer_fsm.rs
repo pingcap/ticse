@@ -5161,6 +5161,36 @@ fn check_witness_owner_gc_and_seal(recovery: bool) {
     heartbeat.mut_message().set_term(fsm.peer.term());
     heartbeat.mut_message().set_commit(committed);
     assert!(fsm.peer.bind_witness_drain_owner(&ctx, &heartbeat));
+
+    // Do not process the queued IO seal or Ready callbacks. A safe heartbeat
+    // ACK must still reach Full immediately, preserving quorum throughout
+    // physical reclamation without consuming more owner IO.
+    let transport = MockTransport::new();
+    let sent_messages = transport.messages.clone();
+    ctx.global.trans = Box::new(transport);
+    let pending_callbacks = ctx.persist_readies.len();
+    fsm.peer
+        .step(&mut ctx, heartbeat.get_message().clone())
+        .unwrap();
+    fsm.peer.handle_raft_ready(&mut ctx, None);
+    let messages = sent_messages.lock().unwrap();
+    assert_eq!(messages.len(), 1);
+    let ack = messages[0].get_message();
+    assert_eq!(ack.get_msg_type(), MessageType::MsgHeartbeatResponse);
+    assert_eq!(ack.get_from(), fsm.peer.peer_id());
+    assert_eq!(ack.get_to(), 2);
+    assert_eq!(ack.get_term(), fsm.peer.term());
+    assert_eq!(ctx.persist_readies.len(), pending_callbacks + 1);
+    assert!(ctx.persist_readies.last().unwrap().raft_messages.is_empty());
+    assert!(ctx.raft_wb.is_empty());
+    assert!(io_receiver.try_recv().is_err());
+    assert_eq!(owner.phase(owner_id), Some(DrainPhase::Sealing));
+    assert_eq!(
+        owner.record().unwrap().io_used().ready_batches,
+        if recovery { 2 } else { 1 }
+    );
+    drop(messages);
+
     heartbeat.mut_message().set_commit(committed + 1);
     assert!(!fsm.peer.bind_witness_drain_owner(&ctx, &heartbeat));
 

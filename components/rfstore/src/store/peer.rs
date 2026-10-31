@@ -3460,6 +3460,23 @@ impl Peer {
         if !ready.snapshot().is_empty() {
             self.mut_store().on_apply_snapshot_msgs = std::mem::take(&mut persist_messages);
         }
+        if retiring_owner {
+            // The frozen owner is already durable, and this Ready cannot
+            // advance its HardState or logs. Send only its same-term heartbeat
+            // ACKs before the slow physical seal, so Full retains quorum.
+            // Keep the empty PersistReady below in the ordinary callback order.
+            assert!(
+                persist_messages.iter().all(|message| {
+                    let message = message.get_message();
+                    message.get_msg_type() == MessageType::MsgHeartbeatResponse
+                        && message.get_from() == self.peer_id()
+                        && message.get_to() == self.leader_id()
+                        && message.get_term() == self.term()
+                }),
+                "retiring witness owner generated a non-heartbeat response"
+            );
+            self.send_raft_messages(ctx, std::mem::take(&mut persist_messages));
+        }
         let funded_parts = match owner_ready_admission {
             OwnerReadyAdmission::None => None,
             OwnerReadyAdmission::Empty(projection) => {

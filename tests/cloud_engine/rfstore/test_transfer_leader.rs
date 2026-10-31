@@ -674,20 +674,8 @@ fn recover_full_voter_from_snapshot_without_pd(fixed_stores: bool) {
     block_on(pd.get_tso()).unwrap_err();
     block_on(pd.get_store_async(2)).unwrap_err();
     cluster.stop_node(1);
-    let local_leader = |store_id| {
-        let req = new_status_request(region_id, new_peer(store_id, 0), new_region_leader_cmd());
-        cluster
-            .call_command(req, Duration::from_secs(1))
-            .ok()
-            .map(|resp| {
-                resp.get_status_response()
-                    .get_region_leader()
-                    .get_leader()
-                    .get_id()
-            })
-    };
     let started = std::time::Instant::now();
-    while local_leader(2) != Some(2) {
+    while local_region_leader(&cluster, region_id, 2) != Some(2) {
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "W did not win the election"
@@ -707,7 +695,9 @@ fn recover_full_voter_from_snapshot_without_pd(fixed_stores: bool) {
     assert!(!change_set.get_snapshot().get_l0_creates().is_empty());
 
     let started = std::time::Instant::now();
-    while local_leader(3) != Some(3) || local_leader(2) != Some(3) {
+    while local_region_leader(&cluster, region_id, 3) != Some(3)
+        || local_region_leader(&cluster, region_id, 2) != Some(3)
+    {
         assert!(
             started.elapsed() < Duration::from_secs(15),
             "snapshot recovery did not finish"
@@ -732,6 +722,13 @@ fn recover_full_voter_from_snapshot_without_pd(fixed_stores: bool) {
             b"from-log",
         );
     }
+    // Let the fixed disk sample observe reclaimed capacity after transfer.
+    // Recovery must reopen admission without restarting W or consulting PD.
+    cluster
+        .mut_rfstore_config_manager(2)
+        .unwrap()
+        .set_witness_disk_stats_for_test(healthy_disk_stats)
+        .unwrap();
     let mut write = new_write_request(
         region_id,
         region.get_region_epoch().clone(),
