@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import argparse
 import base64
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import secrets
 import subprocess
@@ -307,3 +309,68 @@ case "$(awk '{print $3}' "/proc/$1/stat")" in T|t) echo stopped;; *) exit 1;; es
                     time.sleep(0.2)
         self.replace_value(self.plan["desired"], self.plan["original"])
         self.save("cleaned")
+
+
+def require_idle(experiment):
+    """Reject an active or unresolved steady write window and any active fault."""
+    if experiment.suspended or experiment.policies:
+        raise RuntimeError("native preparation refuses an active fault")
+    for intent in experiment.directory.glob("steady-intent*.json"):
+        result = intent.with_name(intent.name.replace("steady-intent", "steady", 1))
+        if not result.exists():
+            raise RuntimeError("native preparation refuses an active or unresolved steady window")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("smoke", "prepare", "commit", "cleanup"))
+    parser.add_argument("--directory", required=True, type=Path)
+    parser.add_argument("--anchor-table", choices=("probe", "density_probe"), default="probe")
+    parser.add_argument("--anchor-row", type=int, default=100)
+    parser.add_argument("--failed-store", type=int)
+    args = parser.parse_args()
+    # Import only at the executable boundary so run.py can use this lifecycle.
+    from run import Experiment
+
+    experiment = Experiment(args.directory)
+    experiment.verify_owner()
+    installation = json.loads((args.directory / "artifacts/cached-kv-probe-install.json").read_text())
+    probe = NativeWriteProbe(experiment, installation, resume=args.command in ("commit", "cleanup"))
+    actual = experiment.kubectl(["exec", experiment.state["client_pod"], "-c", "benchtoolset", "--",
+                                 "sha256sum", installation["remote_path"]]).split()[0]
+    if actual != installation["binary_sha256"]:
+        raise RuntimeError("native probe binary changed after installation")
+    if args.command in ("prepare", "smoke"):
+        require_idle(experiment)
+        if args.command == "prepare":
+            experiment.fault_preflight()
+        regions = experiment.table_regions("probe")
+        if len(regions) != 1:
+            raise RuntimeError("native probe requires the existing unsplit probe-table fixture")
+        result = None
+        try:
+            probe.prepare(region=experiment.region(regions[0]), table="probe", row=1,
+                          anchor_table=args.anchor_table, anchor_row=args.anchor_row)
+            if args.command == "smoke":
+                result = probe.commit_and_read()
+        finally:
+            if args.command == "smoke":
+                probe.cleanup()
+        if result is not None:
+            experiment.save("native-write-smoke.json", {**result, "cleanup_verified": True,
+                            "binary_sha256": installation["binary_sha256"]})
+        print(json.dumps(result or {"phase": probe.plan["phase"], "region_id": probe.plan["region_id"]}))
+    elif args.command == "commit":
+        if args.failed_store is None:
+            parser.error("commit requires --failed-store and verified stopped Full/PD processes")
+        result = probe.commit_and_read(failed_store=args.failed_store)
+        experiment.save("native-write-pd-down.json", result)
+        print(json.dumps(result))
+    else:
+        experiment.restore_faults()
+        probe.cleanup()
+        print(json.dumps({"phase": probe.plan["phase"]}))
+
+
+if __name__ == "__main__":
+    main()

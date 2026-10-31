@@ -38,3 +38,28 @@ explicitly request the raw value.
 This client is not yet wired into `run.py`'s fault controller. High-density
 benchmarks continue to use their frozen measurement recipe; the probe is for
 the subsequent low-density recovery scenarios.
+
+The independent Python lifecycle in `../native_probe.py` prepares a distinct
+valid SQL row image, restores its original payload, prewrites through cached
+Full routes, and only then reserves commit/read timestamps using a separate
+unlocked row. Its private journal survives uncertain RPCs and controller
+restart. `commit` verifies the exact stopped Full/PD process and container
+identities before and after committing and reading back the desired digest;
+the fault phase issues no SQL, TSO or PD requests. `cleanup` restores owned
+faults, resolves uncertain transactions and conditionally restores the original
+payload. Run cleanup only after the previous controller has stopped.
+
+After installing the digest-verified binary and recording
+`artifacts/cached-kv-probe-install.json`, a normal, no-fault RPC smoke test can
+run after every steady window is terminal:
+
+```sh
+python3 native_probe.py smoke --directory "$RUN_DIR" \
+  --anchor-table density_probe --anchor-row 0
+```
+
+This smoke command changes the existing `probe` row temporarily and checks
+cleanup. It never stops processes and is not PD-unavailable recovery evidence.
+Fault-mode `prepare` retains the controller's low-density/calibration preflight;
+`commit --failed-store <id>` cannot run on a high-density profile. Automatic
+fault-controller integration remains pending.

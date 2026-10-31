@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from native_probe import NativeWriteProbe
+from native_probe import NativeWriteProbe, require_idle
 
 
 class Fixture:
@@ -287,6 +287,16 @@ class NativeProbeTests(unittest.TestCase):
             self.probe.cleanup()
         self.assertEqual(calls, ["rollback", "get", "rollback"])
         self.assertFalse(self.e.locked)
+
+    def test_preparation_waits_for_a_terminal_steady_window(self):
+        (self.e.directory / "steady-intent-regions-1024.json").write_text("{}")
+        with self.assertRaisesRegex(RuntimeError, "unresolved steady window"):
+            require_idle(self.e)
+        (self.e.directory / "steady-regions-1024.json").write_text("{}")
+        require_idle(self.e)
+        self.e.stop()
+        with self.assertRaisesRegex(RuntimeError, "active fault"):
+            require_idle(self.e)
 
 
 if __name__ == "__main__":
