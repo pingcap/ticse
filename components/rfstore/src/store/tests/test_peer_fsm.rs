@@ -5244,6 +5244,35 @@ fn check_witness_owner_gc_and_seal(scenario: OwnerGcScenario) {
     let mut append = heartbeat.clone();
     append.mut_message().set_msg_type(MessageType::MsgAppend);
     assert!(!fsm.peer.bind_witness_drain_owner(&ctx, &append));
+
+    if matches!(scenario, OwnerGcScenario::PersistentPressure) {
+        // Complete the physical checkpoint while the percentage-based sample
+        // remains critical. The next GC tick must attempt a funded rollover,
+        // so other Regions can reclaim their own prefixes on this same Store.
+        let mut seal = owner.begin_frozen_seal(owner_id, &raft).unwrap().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let result = loop {
+            match seal.completion.try_recv() {
+                Ok(result) => break result,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "checkpoint seal did not complete"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("checkpoint seal callback failed: {error}"),
+            }
+        };
+        assert!(owner.on_sealed(seal.token, result).unwrap());
+        assert_eq!(owner.phase(owner_id), Some(DrainPhase::Active));
+        run_witness_gc_tick(&mut fsm, &mut ctx);
+        assert_eq!(
+            owner.phase(owner_id),
+            Some(DrainPhase::Sealing),
+            "a completed checkpoint must attempt physical rollover even while the Store remains critical"
+        );
+    }
     mark_shutdown();
 }
 
