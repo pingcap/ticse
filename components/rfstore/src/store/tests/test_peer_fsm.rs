@@ -3,7 +3,7 @@
 use std::{
     collections::{HashSet, VecDeque},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use kvengine::{
