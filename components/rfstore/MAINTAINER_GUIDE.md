@@ -1611,6 +1611,10 @@ to quoted SwitchMemTable/flush entries and recovery no-ops; topology/config
 changes wait for the recovered Full leader. A new term or a
 timeout does not clear known critical pressure; a fresh low-resource report or
 removal of that exact W does. An unreachable W does not stop two healthy Fulls.
+Any live Store drain owner independently fences Normal reports across Raft
+term/plan changes until physical clear completes. After clear, fresh known
+healthy resources let W ignore retransmitted drain plans and answer their
+original nonce with Normal instead of immediately selecting another owner.
 Duplicate ACK nonces are obsolete evidence: they neither refresh normal-report
 TTL nor create missing-report pressure. Valid leader probes drive rate-limited
 sampling even when an idle W produces no new persistent Ready.

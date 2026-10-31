@@ -1960,6 +1960,9 @@ impl Peer {
             return false;
         };
         self.witness_pressure.as_mut().is_some_and(|pressure| {
+            // A newly selected Store owner must not inherit an earlier
+            // owner's in-memory plan acknowledgement after durable clear.
+            pressure.retain_drain_owner(Some(record.id()));
             pressure.record_drain_owner(
                 message.get_message().get_term(),
                 message.get_region_epoch(),

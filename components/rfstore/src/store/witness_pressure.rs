@@ -412,8 +412,30 @@ impl WitnessPressure {
         report.set_persisted_index(persisted);
         report.set_data_persisted_index(data_persisted);
         report.set_control_applied_index(control_applied);
+        self.update_resource_report(&mut report, data_persisted.min(control_applied), cfg);
+        // A Store owner is a durable physical reservation, not merely one
+        // Full leader's plan acknowledgement. PressureFlush keeps this W out
+        // of a writable quorum without overwriting the real disk evidence;
+        // once reclamation removes the owner, the same healthy sample can
+        // immediately publish a fresh Normal report.
+        if self.store_owner_active && report.get_level() == WitnessLogPressureLevel::PressureNormal
+        {
+            report.set_level(WitnessLogPressureLevel::PressureFlush);
+        }
+        Some(report)
+    }
+
+    /// Fresh local resource relief makes an old Full drain request obsolete.
+    /// This deliberately excludes the live-owner fence: callers must first
+    /// prove the Store owner has completed physical reclamation.
+    pub fn has_normal_resources(&self, safe_max: u64, cfg: &Config) -> bool {
+        let mut report = WitnessLogPressure::default();
+        self.update_resource_report(&mut report, safe_max, cfg);
+        report.get_level() == WitnessLogPressureLevel::PressureNormal
+    }
+
+    fn update_resource_report(&self, report: &mut WitnessLogPressure, safe_max: u64, cfg: &Config) {
         let sample = self.current_sample(cfg);
-        let safe_max = data_persisted.min(control_applied);
         let usage = sample
             .and_then(|sample| sample.usage.as_ref())
             .filter(|usage| usage.checkpoint_index <= safe_max);
@@ -448,19 +470,7 @@ impl WitnessPressure {
         } else {
             WitnessLogPressureLevel::PressureNormal
         };
-        // A Store owner is a durable physical reservation, not merely one
-        // Full leader's plan acknowledgement. PressureFlush keeps this W out
-        // of a writable quorum without overwriting the real disk evidence;
-        // once reclamation removes the owner, the same healthy sample can
-        // immediately publish a fresh Normal report.
-        report.set_level(
-            if self.store_owner_active && level == WitnessLogPressureLevel::PressureNormal {
-                WitnessLogPressureLevel::PressureFlush
-            } else {
-                level
-            },
-        );
-        Some(report)
+        report.set_level(level);
     }
 
     /// Accept only a fresh reply to this Full leader's term/epoch session.
@@ -895,6 +905,14 @@ mod tests {
         );
         assert_eq!(leader.accepted_drain_owner(4, plan_id), Some(owner_id));
         assert!(!leader.has_current_normal_report(4, 9, &epoch, &cfg));
+
+        // A distinct newly selected Store owner cannot inherit this old
+        // acceptance, even if Full retransmits the same immutable plan.
+        let next_owner = Uuid::new_v4();
+        witness.retain_drain_owner(Some(next_owner));
+        assert!(witness.record_drain_owner(9, &epoch, plan_id, next_owner));
+        let rebound = witness.response(9, &epoch, 17, 17, 17, &cfg).unwrap();
+        assert_eq!(rebound.get_drain_owner_id(), next_owner.as_bytes());
 
         // The owner ID disappears only after Store-level physical reclaim.
         // A fresh owner-free normal report can then fund the writable quorum.
@@ -1362,6 +1380,8 @@ mod tests {
             WitnessLogPressureLevel::PressureNormal
         );
         assert!(!witness.should_gc_checkpointed_prefix(&cfg));
+        assert!(witness.has_normal_resources(10, &cfg));
+        assert!(!witness.has_normal_resources(9, &cfg));
 
         let (sample_id, received) = witness.start_sample(Duration::ZERO).unwrap();
         witness.complete_sample(
@@ -1385,6 +1405,7 @@ mod tests {
             WitnessLogPressureLevel::PressureCritical
         );
         assert!(witness.should_gc_checkpointed_prefix(&cfg));
+        assert!(!witness.has_normal_resources(10, &cfg));
     }
 
     #[test]

@@ -1339,9 +1339,9 @@ impl RaftWorker {
 
     /// Begin admission for the first message in an existing peer inbox. The
     /// inbox itself remains in the caller's deferred queue. Returning false
-    /// means an already-active owner for this same peer can process it through
-    /// the normal funded Ready path.
-    fn try_begin_witness_pre_step(&mut self, inbox: &PeerInbox) -> bool {
+    /// means an existing owner can process it through its funded Ready path,
+    /// or fresh local resource relief has made the drain plan obsolete.
+    fn try_begin_witness_pre_step(&mut self, inbox: &mut PeerInbox) -> bool {
         let Some(PeerMsg::RaftMessage(message)) =
             inbox.msgs.first().map(|message| message.as_ref())
         else {
@@ -1373,6 +1373,36 @@ impl RaftWorker {
             // Active owners use their prepaid Ready path. Retiring owners let
             // the peer classify each packet: current, non-advancing leader
             // heartbeats preserve quorum, while persistent work is rejected.
+            return false;
+        }
+        let safe_max = peer_fsm
+            .peer
+            .get_store()
+            .data_persisted_log_index()
+            .unwrap_or_default()
+            .min(peer_fsm.peer.get_store().applied_index());
+        if owner.is_none()
+            && peer_fsm
+                .peer
+                .witness_pressure
+                .as_ref()
+                .is_some_and(|pressure| pressure.has_normal_resources(safe_max, &self.ctx.cfg))
+        {
+            // Full can still be retransmitting the previous plan while its
+            // last report says an owner is retiring. Do not select another
+            // owner after physical clear when a fresh local sample proves
+            // relief. Preserve the nonce so the ordinary heartbeat publishes
+            // Normal and lets Full reopen business admission.
+            drop(peer_fsm);
+            for message in &mut inbox.msgs {
+                if let PeerMsg::RaftMessage(message) = message.as_mut() {
+                    if raft_message_matches_witness_pre_step(message, fence)
+                        && raft_message_requests_witness_owner(message)
+                    {
+                        message.mut_witness_log_pressure().clear_drain_plan();
+                    }
+                }
+            }
             return false;
         }
         let request = owner.is_none().then(|| {
@@ -1603,7 +1633,7 @@ impl RaftWorker {
                         inboxes.push_front(PeerInbox { peer, msgs: tail });
                         continue;
                     }
-                    if self.try_begin_witness_pre_step(&inbox) {
+                    if self.try_begin_witness_pre_step(&mut inbox) {
                         inboxes.push_front(inbox);
                         break;
                     }
@@ -3756,6 +3786,68 @@ mod tests {
         message.set_message(raft);
         message.set_witness_log_pressure(pressure);
         (message, plan_id)
+    }
+
+    #[test]
+    fn test_reclaimed_owner_ignores_retransmitted_plan_after_resource_relief() {
+        let (mut worker, peer, _directory) = new_test_worker();
+        let fence = test_pre_step_fence_for_peer(&peer);
+        let mut pressure = Box::new(witness_pressure::WitnessPressure::default());
+        let (sample_id, received) = pressure.start_sample(Duration::ZERO).unwrap();
+        let checkpoint = peer
+            .peer_fsm
+            .lock()
+            .unwrap()
+            .peer
+            .get_store()
+            .data_persisted_log_index()
+            .unwrap_or_default();
+        pressure.complete_sample(
+            sample_id,
+            received,
+            witness_pressure::WitnessResourceSample {
+                usage: Some(rfengine::RetainedLogUsage {
+                    checkpoint_index: checkpoint,
+                    ..Default::default()
+                }),
+                available: Some(worker.ctx.cfg.witness_control_reserve.0 * 4),
+                used_percent: Some(10),
+            },
+        );
+        // The last response still described the old owner, but the Store has
+        // now physically cleared it. Local resource relief ignores that old
+        // session fence rather than allocating another owner for its retry.
+        pressure.retain_drain_owner(Some(uuid::Uuid::new_v4()));
+        peer.peer_fsm.lock().unwrap().peer.witness_pressure = Some(pressure);
+
+        let mut append = test_pre_step_append(fence);
+        let mut request = kvproto::raft_serverpb::WitnessLogPressure::default();
+        request.set_session_id(uuid::Uuid::new_v4().as_bytes().to_vec());
+        request.set_request_id(7);
+        request.set_drain_plan(kvproto::raft_serverpb::WitnessDrainPlan::default());
+        append.set_witness_log_pressure(request.clone());
+        let mut heartbeat = append.clone();
+        heartbeat
+            .mut_message()
+            .set_msg_type(MessageType::MsgHeartbeat);
+        heartbeat.mut_message().clear_entries();
+        let mut inbox = PeerInbox {
+            peer,
+            msgs: vec![
+                Box::new(PeerMsg::RaftMessage(heartbeat)),
+                Box::new(PeerMsg::RaftMessage(append)),
+            ],
+        };
+        assert!(!worker.try_begin_witness_pre_step(&mut inbox));
+        assert!(!worker.witness_pre_step.is_blocked());
+        for message in inbox.msgs {
+            let PeerMsg::RaftMessage(message) = *message else {
+                panic!("expected original Raft message");
+            };
+            let mut expected = request.clone();
+            expected.clear_drain_plan();
+            assert_eq!(message.get_witness_log_pressure(), &expected);
+        }
     }
 
     #[test]
