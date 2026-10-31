@@ -3271,7 +3271,7 @@ mod tests {
             {
                 let unavailable = directory.path().with_extension("unavailable");
                 std::fs::rename(directory.path(), &unavailable).unwrap();
-                defer! { std::fs::rename(&unavailable, directory.path()).unwrap(); }
+                tikv_util::defer! { std::fs::rename(&unavailable, directory.path()).unwrap(); }
                 worker.witness_reclaimer.poll(&owner, &engine).unwrap();
             }
             assert_eq!(owner.phase(id), Some(DrainPhase::Active));
