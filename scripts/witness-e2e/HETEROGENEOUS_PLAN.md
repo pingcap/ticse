@@ -35,8 +35,9 @@ min 0/45、max 1151/1106），所以这轮也不是“每个 Full 接近上限�
 严格密度校准结果为 `no-passing-stage`：1151-peer 配对样本在 Full leader 上记录
 23 次 W pressure write rejection，另一个 254-peer 样本记录 33 次。拒绝次数随
 密度不单调，根因是直接使用 raft-rs 会周期清零的 `recent_active`，并非已证明的
-W 容量上限；当前分支已用真实 Full Append/Heartbeat response lease 修复，并已实现
-共享物理 IO ledger 和 owner 预付的基础设施，但完整的生产 owner admission 仍未接入。
+W 容量上限；当前分支已用真实 Full Append/Heartbeat response lease 修复，并已接入
+共享物理 IO ledger、有限 owner 预付及物理回收流程。新路径要求 TiKV、PD 和
+参与成员通过 protocol v3 门禁；旧镜像不能验证这些约束。
 因此必须用最终新镜像重新校准，旧样本
 不能填写 `K`，也不能据此进入低密 N−1 故障验收。
 
@@ -162,7 +163,7 @@ KCI 渠道；不能据此推断本次 KCE/benchbot/local-path 的实际 SKU、�
 
 ## 操作与证据
 
-先冻结两臂相同的全部 source SHA 和 image digest、workload 镜像/seed、SQL schema、key range、数据校验和、Region 划分和 SLO。当前 PD9640 镜像已单独验证，但 TiKV 的最终物理 admission 实现仍须以最终已测试 SHA 重新冻结；功能样本不能当最终物理预算验收。
+先冻结两臂相同的全部 source SHA 和 image digest、workload 镜像/seed、SQL schema、key range、数据校验和、Region 划分和 SLO。旧 PD 镜像不满足新路径的 protocol v3 门禁；TiKV 与 PD 都须以最终已测试 SHA 重新构建和冻结，功能样本不能当最终物理预算验收。
 
 ```bash
 python3 scripts/witness-e2e/render.py ... --shape 2:2:1 --density-mode high --slo-policy "$FROZEN_SLO_POLICY" --output "$NEW_PRIVATE_RUN"

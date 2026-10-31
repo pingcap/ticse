@@ -973,11 +973,11 @@ fn project_witness_terminal_bound(
 
 /// Encode the unordered parts of an owner Ready's metadata consistently.
 ///
-/// This is part of the future owner prepare contract: run on the prospective
+/// This is part of the owner prepare contract: run on the prospective
 /// batch BEFORE funding, and on the independent actual batch BEFORE strict
 /// `same_writes`/effect comparison. Publish the original prepaid batch only
-/// after equality. Ordinary non-owner writes are unchanged; this helper has
-/// no production caller yet. It never changes peer identity, Raft payloads,
+/// after equality. Ordinary non-owner writes are unchanged. It never changes
+/// peer identity, Raft payloads,
 /// metadata diff order, or ordered index fields. This owner capability rejects
 /// unknown protobuf fields and nonempty protobuf maps, including nested ones;
 /// it never drops them or treats them as empty metadata. Stable sorting retains
@@ -1010,7 +1010,7 @@ pub fn canonicalize_witness_ready_metadata(
     }
     // Reject unsupported schemas before modifying any original input. Ordinary
     // writers retain their existing behavior; this restriction belongs only to
-    // the not-yet-activated finite owner protocol.
+    // the finite owner protocol.
     for adoption in adoptions.iter() {
         require_known_metadata(adoption)?;
     }
