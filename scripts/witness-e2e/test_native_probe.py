@@ -43,6 +43,7 @@ class Fixture:
         self.native_value = None
         self.lose_commit_reply = False
         self.wrong_read = False
+        self.extra_column = b""
 
     def save(self, name, value):
         (self.directory / name).write_text(json.dumps(value))
@@ -126,7 +127,7 @@ class Fixture:
             if self.locked:
                 result.update(ok=False, key_errors=[{"locked": {}}])
             else:
-                raw = self.native_value if self.committed else b"encoded:" + bytes.fromhex(self.current)
+                raw = self.native_value if self.committed else b"encoded:" + bytes.fromhex(self.current) + self.extra_column
                 digest = hashlib.sha256(raw).hexdigest()
                 result.update(value_sha256="0" * 64 if self.wrong_read else digest, value_bytes=len(raw))
                 if request["return_value"]:
@@ -153,7 +154,7 @@ class NativeProbeTests(unittest.TestCase):
         self.assertEqual(self.e.current, self.e.original)
         self.assertTrue(self.e.locked)
         before, after = self.e.events[:self.e.events.index("prewrite")], self.e.events[self.e.events.index("prewrite") + 1:]
-        self.assertEqual(before.count("timestamp"), 2)
+        self.assertEqual(before.count("timestamp"), 3)
         self.assertEqual(after, ["timestamp", "timestamp"])
         self.assertLess(self.probe.plan["start_ts"], self.probe.plan["commit_ts"])
         self.assertLess(self.probe.plan["commit_ts"], self.probe.plan["read_ts"])
@@ -297,6 +298,21 @@ class NativeProbeTests(unittest.TestCase):
         self.e.stop()
         with self.assertRaisesRegex(RuntimeError, "active fault"):
             require_idle(self.e)
+
+    def test_prewrite_rejects_a_concurrent_change_to_another_column(self):
+        original = self.e.remote
+        calls = []
+        def reserve(script, value):
+            calls.append(value)
+            if len(calls) == 3:
+                self.e.extra_column = b"changed-version-column"
+            return original(script, value)
+        with mock.patch.object(self.e, "remote", side_effect=reserve):
+            with self.assertRaisesRegex(RuntimeError, "row changed before native prewrite"):
+                self.prepare()
+        self.probe.cleanup()
+        self.assertNotIn("prewrite", self.e.events)
+        self.assertEqual(self.e.extra_column, b"changed-version-column")
 
 
 if __name__ == "__main__":

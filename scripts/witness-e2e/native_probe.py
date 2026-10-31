@@ -143,6 +143,13 @@ class NativeWriteProbe:
         if desired == original:
             desired = bytes([int(original[:2], 16) ^ 1]).hex() + original[2:]
         self.plan.update(original=original, desired=desired)
+        self.plan["read_ts"] = self.timestamp()
+        value = self.rpc("get")
+        self.require_ok(value)
+        if value.get("not_found") or not value.get("value_sha256"):
+            raise RuntimeError("native fixture has no original row image")
+        self.plan.update(original_encoded_sha256=value["value_sha256"],
+                         original_encoded_bytes=value["value_bytes"])
         self.save("stage-pending")
         self.replace_value(original, desired)
         self.plan["read_ts"] = self.timestamp()
@@ -158,6 +165,15 @@ class NativeWriteProbe:
         self.plan["start_ts"] = self.timestamp()
         if self.plan["start_ts"] <= self.plan["read_ts"]:
             raise RuntimeError("native start timestamp did not advance beyond SQL restoration")
+        self.plan["read_ts"] = self.plan["start_ts"]
+        value = self.rpc("get")
+        self.require_ok(value)
+        # Bind the entire row at start_ts, including columns untouched by the
+        # temporary payload edit. A later concurrent write conflicts with the
+        # optimistic prewrite; an earlier one must fail this image check.
+        if (value.get("not_found") or value.get("value_sha256") != self.plan["original_encoded_sha256"]
+                or value.get("value_bytes") != self.plan["original_encoded_bytes"]):
+            raise RuntimeError("row changed before native prewrite")
         self.save("prewrite-pending")
         value = self.rpc("prewrite")
         self.require_ok(value)
