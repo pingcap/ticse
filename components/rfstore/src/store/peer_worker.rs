@@ -3829,7 +3829,7 @@ mod tests {
         let mut heartbeat = append.clone();
         heartbeat
             .mut_message()
-            .set_msg_type(MessageType::MsgHeartbeat);
+            .set_msg_type(raft::eraftpb::MessageType::MsgHeartbeat);
         heartbeat.mut_message().clear_entries();
         let mut inbox = PeerInbox {
             peer,
