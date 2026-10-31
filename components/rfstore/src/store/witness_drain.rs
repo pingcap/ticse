@@ -477,6 +477,9 @@ struct CurrentOwner {
     publishing: bool,
     last_ready: u64,
     last_write: u64,
+    // A completed physical checkpoint for this exact write revision can be
+    // reused for retirement. Any later funded write requires another round.
+    checkpoint_sealed_write: Option<u64>,
     session: Option<OwnerIoSession>,
     phase: DrainPhase,
     clearing: Option<PendingReclamation>,
@@ -500,6 +503,8 @@ pub enum DrainPhase {
     Restoring,
     Active,
     Tombstoned,
+    /// Reclaim a durable checkpoint while retaining the recovery window.
+    CheckpointSealing,
     Sealing,
     Sealed,
     Clearing,
@@ -547,6 +552,7 @@ impl StoreDrainOwner {
                     publishing: true,
                     last_ready: 0,
                     last_write: 0,
+                    checkpoint_sealed_write: None,
                     session: None,
                     clearing: None,
                     operation: None,
@@ -606,6 +612,7 @@ impl StoreDrainOwner {
             publishing: false,
             last_ready: 0,
             last_write: 0,
+            checkpoint_sealed_write: None,
             session: None,
             phase: DrainPhase::Selecting,
             clearing: None,
@@ -1100,7 +1107,7 @@ impl StoreDrainOwner {
         })
     }
 
-    /// Inspect whether this owner still admits IO or is quiescing for clear.
+    /// Inspect whether this owner admits IO, seals a checkpoint or retires.
     pub fn phase(&self, id: Uuid) -> Option<DrainPhase> {
         self.owner
             .lock()
@@ -1110,9 +1117,21 @@ impl StoreDrainOwner {
             .map(|current| current.phase)
     }
 
+    /// Whether this exact peer must defer local Raft mutations while its
+    /// owner is frozen. Other peers and an unowned Store are unaffected.
+    pub fn is_peer_frozen(&self, region_id: u64, peer_id: u64) -> bool {
+        self.owner.lock().unwrap().as_ref().is_some_and(|current| {
+            current.record.region_id == region_id
+                && current.record.peer_id == peer_id
+                && current.phase != DrainPhase::Active
+        })
+    }
+
     /// Freeze owner Ready IO after the caller has closed the Store metadata
     /// admission frontier. This is the handoff from the Raft worker to the IO
     /// worker: once it succeeds, no later Ready can enter the retired window.
+    /// Reuse an already completed checkpoint seal only while no later write
+    /// has invalidated its revision.
     pub fn freeze_for_seal(&self, id: Uuid, progress: DrainReclaimProgress) -> Result<bool> {
         let mut guard = self.owner.lock().unwrap();
         let current = matching_owner(&mut guard, id)?;
@@ -1124,6 +1143,28 @@ impl StoreDrainOwner {
         Ok(true)
     }
 
+    /// Freeze the complete Store admission frontier for physical checkpoint
+    /// reclamation without clearing ownership or its protected recovery IO.
+    /// This does not require resource relief: reclamation must be able to
+    /// cause that relief even when no further writes or elections occur.
+    /// Each write revision may consume at most one prepaid seal round.
+    pub fn freeze_for_checkpoint_seal(
+        &self,
+        id: Uuid,
+        progress: DrainReclaimProgress,
+    ) -> Result<bool> {
+        let mut guard = self.owner.lock().unwrap();
+        let current = matching_owner(&mut guard, id)?;
+        if !logical_reclaim_ready(current, progress)
+            || current.checkpoint_sealed_write == Some(current.last_write)
+        {
+            return Ok(false);
+        }
+        assert!(current.operation.is_none());
+        current.phase = DrainPhase::CheckpointSealing;
+        Ok(true)
+    }
+
     /// Start finite backend seal rotations for an owner whose Raft worker has
     /// already frozen Store admission. Call only on the joined IO worker and
     /// poll the returned completion asynchronously. Logical progress alone
@@ -1131,7 +1172,20 @@ impl StoreDrainOwner {
     pub fn begin_frozen_seal(&self, id: Uuid, raft: &RfEngine) -> Result<Option<DrainSeal>> {
         let mut guard = self.owner.lock().unwrap();
         let current = matching_owner(&mut guard, id)?;
-        if current.phase != DrainPhase::Sealing || current.operation.is_some() {
+        if !matches!(
+            current.phase,
+            DrainPhase::CheckpointSealing | DrainPhase::Sealing
+        ) || current.operation.is_some()
+        {
+            return Ok(None);
+        }
+        if current.phase == DrainPhase::Sealing
+            && current.checkpoint_sealed_write == Some(current.last_write)
+        {
+            // Publish retirement readiness only at the FIFO IO handoff.
+            // Earlier publication could let idle reclamation clear the owner
+            // before this task arrives, making that task refer to a lost owner.
+            current.phase = DrainPhase::Sealed;
             return Ok(None);
         }
         self.seal_owner(guard, id, raft).map(Some)
@@ -1139,7 +1193,8 @@ impl StoreDrainOwner {
 
     /// Freeze owner Ready IO and start finite backend seal rotations. This
     /// combined helper is retained for callers that already serialize their
-    /// complete admission frontier in the current thread.
+    /// complete admission frontier in the current thread. Reusing a completed
+    /// checkpoint sets `Sealed` without issuing another callback.
     pub fn begin_seal(
         &self,
         id: Uuid,
@@ -1183,7 +1238,13 @@ impl StoreDrainOwner {
             Error::Other(tikv_util::box_err!("unfunded witness owner cannot seal"))
         })?;
         let session = current.session.take().unwrap();
-        let operation = self.claim_operation(current, DrainPhase::Sealing);
+        let phase = if current.phase == DrainPhase::CheckpointSealing {
+            DrainPhase::CheckpointSealing
+        } else {
+            DrainPhase::Sealing
+        };
+        let write = current.last_write;
+        let operation = self.claim_operation(current, phase);
         drop(guard);
         #[cfg(test)]
         self.before_io();
@@ -1198,6 +1259,8 @@ impl StoreDrainOwner {
                 token: DrainSealToken {
                     generation: self.generation,
                     owner: id,
+                    write,
+                    phase,
                 },
                 completion,
             }),
@@ -1217,14 +1280,24 @@ impl StoreDrainOwner {
         let mut guard = self.owner.lock().unwrap();
         let Some(current) = guard.as_mut().filter(|current| {
             current.record.id == token.owner
-                && current.phase == DrainPhase::Sealing
+                && current.phase == token.phase
+                && current.last_write == token.write
+                && matches!(
+                    current.phase,
+                    DrainPhase::CheckpointSealing | DrainPhase::Sealing
+                )
                 && current.operation.is_none()
         }) else {
             return Ok(false);
         };
         match result {
             Ok(()) => {
-                current.phase = DrainPhase::Sealed;
+                current.checkpoint_sealed_write = Some(token.write);
+                current.phase = if token.phase == DrainPhase::CheckpointSealing {
+                    DrainPhase::Active
+                } else {
+                    DrainPhase::Sealed
+                };
                 Ok(true)
             }
             Err(error) => {
@@ -1367,6 +1440,8 @@ pub struct DrainSeal {
 pub struct DrainSealToken {
     generation: Uuid,
     owner: Uuid,
+    write: u64,
+    phase: DrainPhase,
 }
 
 /// Acknowledgement identity issued only while preparing the real owner batch.
@@ -2267,6 +2342,8 @@ mod tests {
         let old_token = DrainSealToken {
             generation: Uuid::new_v4(),
             owner: id,
+            write: 1,
+            phase: DrainPhase::Sealing,
         };
         assert!(!owner.on_sealed(old_token, Ok(())).unwrap());
         assert_eq!(owner.phase(id), Some(DrainPhase::Sealing));

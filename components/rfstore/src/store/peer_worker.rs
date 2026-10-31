@@ -1370,7 +1370,7 @@ impl RaftWorker {
         if owner.as_ref().is_some_and(|(_, record)| {
             record.region_id() == fence.region_id && record.peer_id() == fence.peer_id
         }) {
-            // Active owners use their prepaid Ready path. Retiring owners let
+            // Active owners use their prepaid Ready path. Frozen owners let
             // the peer classify each packet: current, non-advancing leader
             // heartbeats preserve quorum, while persistent work is rejected.
             return false;
@@ -2314,7 +2314,12 @@ impl WitnessReclaimer {
         owner.record().is_some_and(|record| {
             matches!(
                 owner.phase(record.id()),
-                Some(DrainPhase::Sealing | DrainPhase::Sealed | DrainPhase::Clearing)
+                Some(
+                    DrainPhase::CheckpointSealing
+                        | DrainPhase::Sealing
+                        | DrainPhase::Sealed
+                        | DrainPhase::Clearing
+                )
             ) || (record.state() == DrainOwnerState::Tombstoned
                 && owner.phase(record.id()) == Some(DrainPhase::Tombstoned))
         })
@@ -2332,7 +2337,7 @@ impl WitnessReclaimer {
             ));
         }
         self.seal = owner.begin_frozen_seal(owner_id, engine)?;
-        if self.seal.is_none() {
+        if self.seal.is_none() && owner.phase(owner_id) != Some(DrainPhase::Sealed) {
             return Err(tikv_util::box_err!(
                 "witness owner was not frozen before IO seal"
             ));
@@ -3140,6 +3145,152 @@ mod tests {
         );
         sender.send(None).unwrap();
         worker_thread.join().unwrap();
+        tikv_util::thread_group::mark_shutdown();
+    }
+
+    #[test]
+    fn test_checkpoint_seal_reuses_completed_revision_for_retirement() {
+        check_checkpoint_seal_preserves_recovery(CheckpointSealOutcome::Retire);
+    }
+
+    #[test]
+    fn test_checkpoint_seal_preserves_protected_recovery_io() {
+        check_checkpoint_seal_preserves_recovery(CheckpointSealOutcome::Recover);
+    }
+
+    #[test]
+    fn test_checkpoint_seal_restores_recovery_window_after_restart() {
+        check_checkpoint_seal_preserves_recovery(CheckpointSealOutcome::RestartAndRecover);
+    }
+
+    enum CheckpointSealOutcome {
+        Retire,
+        Recover,
+        RestartAndRecover,
+    }
+
+    fn check_checkpoint_seal_preserves_recovery(outcome: CheckpointSealOutcome) {
+        let (directory, mut engine, mut owner, region) = new_test_drain_owner();
+        persist_test_active_owner(&owner, &engine, &region);
+        let id = owner.record().unwrap().id();
+        let marker = engine
+            .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+            .unwrap();
+        let used = owner.record().unwrap().io_used();
+        let recovery_logs = owner.record().unwrap().remaining_recovery_log_entries();
+
+        // Keep the original owner and its recovery partition while physically
+        // compacting the checkpoint, even without a fresh healthy disk sample.
+        assert!(
+            owner
+                .freeze_for_checkpoint_seal(id, test_drain_progress())
+                .unwrap()
+        );
+        assert_eq!(owner.phase(id), Some(DrainPhase::CheckpointSealing));
+        assert!(owner.is_peer_frozen(1, 1));
+        assert!(!owner.is_peer_frozen(2, 2));
+        assert!(!owner.begin_reclamation(id, &engine).unwrap());
+        let mut rejected = WriteBatch::new();
+        owner
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: 2,
+                    term: 7,
+                    epoch: region.get_region_epoch(),
+                    entries: &[],
+                    recovery_control: true,
+                },
+                &mut rejected,
+            )
+            .expect_err("checkpoint seal must freeze new Ready IO");
+        assert!(rejected.is_empty());
+        let (mut worker, mut sender) = new_test_drain_io_worker(&engine, &owner);
+        let mut worker_thread = Some(std::thread::spawn(move || worker.run()));
+        sender
+            .send(Some(IoWorkerTask::SealWitnessOwner { owner_id: id }))
+            .unwrap();
+        wait_for_drain(|| owner.phase(id) == Some(DrainPhase::Active));
+        assert!(!owner.is_peer_frozen(1, 1));
+        assert_eq!(
+            engine
+                .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+                .unwrap(),
+            marker
+        );
+        assert_eq!(owner.record().unwrap().io_used(), used);
+        assert_eq!(
+            owner.record().unwrap().remaining_recovery_log_entries(),
+            recovery_logs
+        );
+        assert!(
+            !owner
+                .freeze_for_checkpoint_seal(id, test_drain_progress())
+                .unwrap()
+        );
+
+        if matches!(outcome, CheckpointSealOutcome::RestartAndRecover) {
+            // Only durable ownership and usage survive restart. Reconstruct
+            // the original finite claim; a RAM-only seal cannot authorize clear.
+            sender.send(None).unwrap();
+            worker_thread.take().unwrap().join().unwrap();
+            drop(owner);
+            drop(engine);
+            engine = open_test_drain_engine(directory.path());
+            owner = Arc::new(StoreDrainOwner::load(&engine).unwrap());
+            owner.restore_bundle(id, &engine).unwrap();
+            assert_eq!(owner.phase(id), Some(DrainPhase::Active));
+            assert_eq!(owner.record().unwrap().io_used(), used);
+            assert_eq!(
+                owner.record().unwrap().remaining_recovery_log_entries(),
+                recovery_logs
+            );
+            let (mut worker, new_sender) = new_test_drain_io_worker(&engine, &owner);
+            sender = new_sender;
+            worker_thread = Some(std::thread::spawn(move || worker.run()));
+        }
+
+        if !matches!(outcome, CheckpointSealOutcome::Retire) {
+            // A later election spends the still-protected partition and
+            // invalidates the old physical checkpoint. PD is not involved.
+            let mut batch = WriteBatch::new();
+            let token = owner
+                .prepare_ready(
+                    id,
+                    DrainReady {
+                        number: 2,
+                        term: 7,
+                        epoch: region.get_region_epoch(),
+                        entries: &[],
+                        recovery_control: true,
+                    },
+                    &mut batch,
+                )
+                .unwrap();
+            engine.write(batch).unwrap();
+            owner.on_persisted(token);
+            assert!(owner.record().unwrap().recovery_started());
+            assert_eq!(
+                owner.record().unwrap().io_used().ready_batches,
+                used.ready_batches + 1
+            );
+        }
+
+        // Unchanged checkpoint reuse must not spend another physical round.
+        // New/recovered write revisions must establish their own durable seal.
+        assert!(owner.freeze_for_seal(id, test_drain_progress()).unwrap());
+        assert_eq!(owner.phase(id), Some(DrainPhase::Sealing));
+        sender
+            .send(Some(IoWorkerTask::SealWitnessOwner { owner_id: id }))
+            .unwrap();
+        wait_for_drain(|| owner.record().is_none());
+        assert!(
+            engine
+                .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+                .is_none()
+        );
+        sender.send(None).unwrap();
+        worker_thread.take().unwrap().join().unwrap();
         tikv_util::thread_group::mark_shutdown();
     }
 

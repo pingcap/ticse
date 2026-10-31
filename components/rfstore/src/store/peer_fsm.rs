@@ -1016,6 +1016,9 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn campaign_cold_peer(&mut self, reason: ColdCampaignReason) {
+        if self.owner_freezes_peer() {
+            return;
+        }
         let Some(campaign_result) = self.fsm.peer.cold_campaign() else {
             return;
         };
@@ -1278,8 +1281,24 @@ impl<'a> PeerMsgHandler<'a> {
         self.fsm.peer.peer.get_store_id()
     }
 
+    fn owner_freezes_peer(&self) -> bool {
+        self.ctx
+            .global
+            .witness_drain_owner
+            .as_ref()
+            .is_some_and(|owner| owner.is_peer_frozen(self.region_id(), self.peer_id()))
+    }
+
     fn on_raft_base_tick(&mut self) {
         if self.peer.pending_remove {
+            self.peer.mut_store().flush_cache_metrics();
+            return;
+        }
+        self.ticker.schedule(PEER_TICK_RAFT);
+        if self.owner_freezes_peer() {
+            // A Full may fail while physical seal is slower than an election
+            // timeout. Defer ticks and pending campaigns until the original
+            // funded window reopens; network heartbeat ACKs still run.
             self.peer.mut_store().flush_cache_metrics();
             return;
         }
@@ -1292,7 +1311,6 @@ impl<'a> PeerMsgHandler<'a> {
         // out before it gets response and updates the `last_leader_committed_index`.
         self.try_to_fetch_committed_index();
 
-        self.ticker.schedule(PEER_TICK_RAFT);
         let temp_regular_leader_needs_raft_tick = self.fsm.peer.is_temp_regular()
             && self.fsm.peer.is_leader()
             && self.fsm.has_cold_progress_obligation();
@@ -1345,10 +1363,12 @@ impl<'a> PeerMsgHandler<'a> {
 
     /// Retire the finite Store window after recovery hands leadership to Full,
     /// or ordinary GC has restored healthy resources while W still follows
-    /// Full. The owner checkpoint is mandatory and therefore does not wait for
-    /// optional disk-pressure GC. Freezing while
-    /// holding Store metadata admission closes the last Ready race before the
-    /// joined IO worker starts physical seal and reclamation.
+    /// Full. Under continued pressure, first seal the checkpoint while keeping
+    /// the recovery window; physical reclamation must be able to cause resource
+    /// relief even without further traffic. The owner checkpoint is mandatory
+    /// and therefore does not wait for optional disk-pressure GC. Freezing
+    /// while holding Store metadata admission closes the last Ready race
+    /// before the joined IO worker starts physical seal and reclamation.
     pub(crate) fn try_advance_witness_owner(&mut self) -> bool {
         let Some((owner, record)) = self
             .ctx
@@ -1423,9 +1443,10 @@ impl<'a> PeerMsgHandler<'a> {
                 &self.ctx.cfg,
             )
         });
-        if !follows_full || (!record.recovery_started() && !resources_normal) {
+        if !follows_full {
             return true;
         }
+        let retire = record.recovery_started() || resources_normal;
 
         self.ctx.flush_before_owner_state(region_id, peer_id);
         let admission = self.ctx.global.witness_metadata_admission.clone();
@@ -1446,10 +1467,15 @@ impl<'a> PeerMsgHandler<'a> {
             || self.peer.is_applying_snapshot()
             || self.peer.has_pending_snapshot()
             || self.peer.pending_merge_state.is_some()
-            || !owner
-                .freeze_for_seal(record.id(), progress)
-                .expect("freeze active witness owner")
         {
+            return true;
+        }
+        let frozen = if retire {
+            owner.freeze_for_seal(record.id(), progress)
+        } else {
+            owner.freeze_for_checkpoint_seal(record.id(), progress)
+        };
+        if !frozen.expect("freeze active witness owner") {
             return true;
         }
         self.ctx
@@ -1465,6 +1491,7 @@ impl<'a> PeerMsgHandler<'a> {
             "region_id" => region_id,
             "peer_id" => peer_id,
             "owner_id" => %record.id(),
+            "checkpoint_only" => !retire,
             "required_data_index" => required,
             "control_applied_index" => progress.control_applied_index,
             "truncated_index" => progress.truncated_index,

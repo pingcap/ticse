@@ -5158,14 +5158,34 @@ fn check_witness_owner_gc_and_seal(scenario: OwnerGcScenario) {
         IoWorkerTask::SealWitnessOwner { owner_id: sealed } => assert_eq!(sealed, owner_id),
         _ => panic!("expected active owner seal"),
     }
-    if !matches!(scenario, OwnerGcScenario::PersistentPressure) {
-        assert_eq!(frozen_phase, Some(DrainPhase::Sealing));
-    }
+    assert_eq!(
+        frozen_phase,
+        Some(if matches!(scenario, OwnerGcScenario::PersistentPressure) {
+            DrainPhase::CheckpointSealing
+        } else {
+            DrainPhase::Sealing
+        })
+    );
     assert!(io_receiver.try_recv().is_err());
     assert_eq!(
         owner.record().unwrap().io_used().ready_batches,
         if recovery { 2 } else { 1 }
     );
+
+    // Even a missing Full leader must not cause a persistent election Ready
+    // while seal holds the frontier. Keep the campaign pending for reopening.
+    let frozen_term = fsm.peer.term();
+    ctx.cfg.raft_base_tick_interval = ReadableDuration::millis(1);
+    fsm.ticker.schedule(PEER_TICK_RAFT);
+    fsm.peer.need_campaign = true;
+    for _ in 0..ctx.cfg.raft_election_timeout_ticks * 2 {
+        run_witness_gc_tick(&mut fsm, &mut ctx);
+    }
+    assert_eq!(fsm.peer.term(), frozen_term);
+    assert_eq!(fsm.peer.get_role(), raft::StateRole::Follower);
+    assert!(fsm.peer.need_campaign);
+    assert!(io_receiver.try_recv().is_err());
+    fsm.peer.need_campaign = false;
 
     // Sealing keeps current Full-leader heartbeats alive for quorum when the
     // advertised commit is beyond W's log and therefore cannot advance local

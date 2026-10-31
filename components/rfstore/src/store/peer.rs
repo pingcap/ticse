@@ -1928,7 +1928,7 @@ impl Peer {
         if let Some((owner, record)) = &matching_owner {
             if owner.phase(record.id()) != Some(DrainPhase::Active) {
                 let raft = message.get_message();
-                // Physical owner retirement must not make the surviving Full
+                // Physical owner seal must not make the surviving Full
                 // leader lose quorum. Only a same-term heartbeat from the
                 // known leader that cannot advance the local commit is
                 // side-effect-free. The leader may advertise a newer commit
@@ -3259,7 +3259,7 @@ impl Peer {
             .as_ref()
             .filter(|(owner, record)| owner.phase(record.id()) == Some(DrainPhase::Active))
             .cloned();
-        let retiring_owner = matching_owner.is_some() && owner_ready.is_none();
+        let frozen_owner = matching_owner.is_some() && owner_ready.is_none();
         if matching_owner.is_some() {
             assert!(self.is_witness());
         }
@@ -3285,12 +3285,12 @@ impl Peer {
         }
         let mut ready = self.raft_group.ready();
         assert!(
-            !retiring_owner
+            !frozen_owner
                 || (ready.entries().is_empty()
                     && ready.committed_entries().is_empty()
                     && ready.snapshot().is_empty()
                     && ready.hs().is_none()),
-            "retiring witness owner generated a persistent Ready"
+            "frozen witness owner generated a persistent Ready"
         );
         let recovery_control_ready = ready.entries().iter().any(|entry| {
             entry.get_entry_type() == raft_proto::eraftpb::EntryType::EntryNormal
@@ -3460,7 +3460,7 @@ impl Peer {
         if !ready.snapshot().is_empty() {
             self.mut_store().on_apply_snapshot_msgs = std::mem::take(&mut persist_messages);
         }
-        if retiring_owner {
+        if frozen_owner {
             // The frozen owner is already durable, and this Ready cannot
             // advance its HardState or logs. Send only its same-term heartbeat
             // ACKs before the slow physical seal, so Full retains quorum.
@@ -3469,7 +3469,7 @@ impl Peer {
                 assert_ne!(
                     peer_id,
                     self.peer_id(),
-                    "retiring witness owner generated metadata writes"
+                    "frozen witness owner generated metadata writes"
                 );
             });
             assert!(
@@ -3480,7 +3480,7 @@ impl Peer {
                         && message.get_to() == self.leader_id()
                         && message.get_term() == self.term()
                 }),
-                "retiring witness owner generated a non-heartbeat response"
+                "frozen witness owner generated a non-heartbeat response"
             );
             self.send_raft_messages(ctx, std::mem::take(&mut persist_messages));
         }

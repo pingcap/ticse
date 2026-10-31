@@ -1624,12 +1624,21 @@ original nonce with Normal instead of immediately selecting another owner.
 Ordinary GC can also retire an owner without an election once fresh resources
 are healthy and W follows a Full voter; checkpoint, durable control progress,
 dependency checks, physical seal and all-copy clear still apply.
-While an owner retires, only same-term heartbeats from the known Full leader
+Before resource relief, a logically complete owner can freeze and physically
+seal its checkpoint while retaining the same owner, counters and protected
+recovery window. This lets idle GC cause relief rather than waiting for relief
+before reclaiming bytes. A completed seal is bound to the exact owner write
+revision: duplicate ticks cannot spend another round, later writes invalidate
+reuse, and final retirement can reuse an unchanged completed checkpoint. After
+restart only the durable Active record is trusted and the physical seal is
+re-established with the recovered finite claim.
+While an owner is frozen, only same-term heartbeats from the known Full leader
 whose effective commit cannot advance local state may enter Raft. Their
 state-free heartbeat responses bypass the slow physical-seal IO queue, while
 empty Ready persistence callbacks retain their original order. This keeps
 Full's quorum alive without allowing new owner writes or early persistence
-callbacks.
+callbacks. Local Raft ticks and cold/pending campaigns also defer mutations
+until the finite window reopens, including when Full fails during slow seal.
 Duplicate ACK nonces are obsolete evidence: they neither refresh normal-report
 TTL nor create missing-report pressure. Valid leader probes drive rate-limited
 sampling even when an idle W produces no new persistent Ready.
