@@ -5017,6 +5017,68 @@ fn test_witness_gc_small_disk_uses_absolute_reserve_trigger() {
 }
 
 #[test]
+fn test_local_recovery_gc_waits_for_whole_checkpoint_and_spends_one_round() {
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _dir) = build_witness_gc_env_with_options(true, 10);
+    ctx.cfg.store_capability = StoreCapability::LogOnly;
+    fsm.peer.raft_group.raft.state = Follower;
+    fsm.peer.raft_group.raft.leader_id = 2;
+    fsm.peer.mut_store().set_applied_state(RaftApplyState::new(8, 6));
+    let raft = ctx.global.engines.raft.clone();
+    let admission = witness_admission::WitnessMetadataAdmission::default();
+    let frontier = admission.capture(|_| {});
+    let candidate = witness_admission::project_witness_local_recovery(
+        &mut fsm,
+        &raft,
+        &ctx.cfg,
+        &HashSet::default(),
+        &frontier,
+        super::super::witness_suffix::WitnessSuffixEntries {
+            base_index: 8,
+            base_term: 6,
+            entries: (9..=15).map(|index| Entry { index, term: 6, ..Default::default() }).collect(),
+            encoded_bytes: 0,
+        },
+    ).unwrap();
+    let id = candidate.id();
+    let owner = Arc::new(StoreDrainOwner::load(&raft).unwrap());
+    assert_eq!(owner.try_select(candidate, &raft).unwrap(), DrainSelection::Selected(id));
+    ctx.global.witness_drain_owner = Some(owner.clone());
+    let (sender, receiver) = tikv_util::mpsc::unbounded();
+    ctx.owner_io_sender = Some(sender);
+    set_witness_raft_disk_used_percent(&mut fsm, ctx.cfg.witness_raft_disk_gc_high_watermark);
+
+    // Both cursor increments are below the same file checkpoint. Spending a
+    // separate GC batch at each increment would exhaust its one quoted round.
+    for applied in [8, 9] {
+        fsm.peer.mut_store().set_applied_state(RaftApplyState::new(applied, 6));
+        PeerMsgHandler::new(&mut fsm, &mut ctx).try_advance_witness_owner();
+        assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
+        assert_eq!(owner.record().unwrap().io_used().ready_batches, 0);
+        assert!(receiver.try_recv().is_err());
+    }
+    fsm.peer.mut_store().set_applied_state(RaftApplyState::new(10, 6));
+    PeerMsgHandler::new(&mut fsm, &mut ctx).try_advance_witness_owner();
+    let IoWorkerTask::IoTask(task) = receiver.try_recv().unwrap().unwrap() else {
+        panic!("expected owner-funded checkpoint GC");
+    };
+    assert!(task.drain_token.is_some());
+    assert_eq!(task.raft_wb.get_truncated_idx(1), Some(10));
+    raft.persist(task.raft_wb).unwrap();
+    owner.on_persisted(task.drain_token.unwrap());
+    assert_eq!(owner.record().unwrap().io_used().ready_batches, 1);
+    assert!(raft.get_term(1, 9).is_none());
+    assert_eq!(raft.get_term(1, 11), Some(6));
+    assert_eq!(load_engine_meta(&raft, 1, 1).unwrap().data_sequence, 10);
+
+    // Remaining control work does not create another GC round for that root.
+    PeerMsgHandler::new(&mut fsm, &mut ctx).try_advance_witness_owner();
+    assert!(receiver.try_recv().is_err());
+    assert_eq!(owner.record().unwrap().io_used().ready_batches, 1);
+    mark_shutdown();
+}
+
+#[test]
 fn test_witness_owner_gc_funds_checkpoint_and_isolates_concurrent_peer_write() {
     check_witness_owner_gc_and_seal(OwnerGcScenario::Recovery);
 }

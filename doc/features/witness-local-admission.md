@@ -15,6 +15,12 @@ Suffix identity includes the Raft role, term, epoch, incarnation and log tip;
 local recovery can resume a stable candidate or temporary leader as well as a
 follower. Every write remains charged to the original protected allowance.
 
+While W follows Full, fresh physical pressure may reclaim the checkpointed
+prefix through the owner's quoted GC rounds before sealing. GC waits for the
+whole ShardMeta checkpoint to be control-applied, rather than truncating at
+each cursor increment. A temporary W leader and topology dependencies retain
+their existing pins. Retirement alone never requires or discards older logs.
+
 ## Peer event consumers
 
 | Input | Persistent effects | Recovery-only admission/dispatch |
