@@ -893,8 +893,14 @@ impl StoreDrainOwner {
             record,
             batch,
             ready.recovery_control && !triggering_ready,
-            if triggering_ready { 0 } else {
-                ready.entries.iter().filter(|entry| is_witness_recovery_noop(entry)).count() as u64
+            if triggering_ready {
+                0
+            } else {
+                ready
+                    .entries
+                    .iter()
+                    .filter(|entry| is_witness_recovery_noop(entry))
+                    .count() as u64
             },
         )?;
         token.ready_number = Some(ready.number);
@@ -1086,12 +1092,17 @@ impl StoreDrainOwner {
         // would exhaust it even while its snapshot reservation remained idle.
         let mut mixed_payload = false;
         batch.iterate_peers(|peer, _, _| {
-            for key in [rfengine::KV_ENGINE_META_KEY, rfengine::KV_ENGINE_META_DIFF_KEY, rfengine::KV_ENGINE_META_SNAP_DIFF_KEY] {
+            for key in [
+                rfengine::KV_ENGINE_META_KEY,
+                rfengine::KV_ENGINE_META_DIFF_KEY,
+                rfengine::KV_ENGINE_META_SNAP_DIFF_KEY,
+            ] {
                 mixed_payload |= batch.get_state(peer, key).is_some();
             }
         });
         batch.iterate_peer_states_bytes(0, |key, _| {
-            mixed_payload |= key.first() == Some(&RECOVERY_SNAPSHOT_ROOT_KEY_PREFIX) && key.len() == 17;
+            mixed_payload |=
+                key.first() == Some(&RECOVERY_SNAPSHOT_ROOT_KEY_PREFIX) && key.len() == 17;
         });
         let recovery_control = (recovery_control && !mixed_payload) || record.is_recovery_only();
         let number = current
@@ -1132,11 +1143,17 @@ impl StoreDrainOwner {
         } else if recovery_log_entries != 0 {
             if recovery_log_entries > delta.log_entries {
                 current.phase = DrainPhase::Failed;
-                return Err(tikv_util::box_err!("recovery no-op count exceeds physical log delta"));
+                return Err(tikv_util::box_err!(
+                    "recovery no-op count exceeds physical log delta"
+                ));
             }
-            record.recovery_io_used = usage_add(record.recovery_io_used, OwnerIoUsage {
-                log_entries: recovery_log_entries, ..Default::default()
-            })?;
+            record.recovery_io_used = usage_add(
+                record.recovery_io_used,
+                OwnerIoUsage {
+                    log_entries: recovery_log_entries,
+                    ..Default::default()
+                },
+            )?;
         }
         record.io_used = io_used;
         if let Err(error) =
@@ -1959,9 +1976,19 @@ mod tests {
         owner.try_select(record, &engine).unwrap();
         let region = crate::store::initial_region(1, 1, 1);
         let mut initial = WriteBatch::new();
-        let token = owner.prepare_ready(id, DrainReady {
-            number: 1, term: 6, epoch: region.get_region_epoch(), entries: &[], recovery_control: false,
-        }, &mut initial).unwrap();
+        let token = owner
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: 1,
+                    term: 6,
+                    epoch: region.get_region_epoch(),
+                    entries: &[],
+                    recovery_control: false,
+                },
+                &mut initial,
+            )
+            .unwrap();
         engine.write(initial).unwrap();
         owner.on_persisted(token);
 
@@ -1975,46 +2002,108 @@ mod tests {
         key.extend_from_slice(&1u64.to_be_bytes());
         key.extend_from_slice(&2u64.to_be_bytes());
         let mut noop = Entry::default();
-        noop.set_index(6); noop.set_term(7);
+        noop.set_index(6);
+        noop.set_term(7);
         let mut batch = WriteBatch::new();
         batch.set_state(0, 0, 0, &key, &roots.write_to_bytes().unwrap());
         batch.append_raft_log(1, 1, 0, &noop);
-        let token = owner.prepare_ready(id, DrainReady {
-            number: 2, term: 7, epoch: region.get_region_epoch(), entries: &[noop], recovery_control: true,
-        }, &mut batch).unwrap();
-        engine.write(batch).unwrap(); owner.on_persisted(token);
+        let token = owner
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: 2,
+                    term: 7,
+                    epoch: region.get_region_epoch(),
+                    entries: &[noop],
+                    recovery_control: true,
+                },
+                &mut batch,
+            )
+            .unwrap();
+        engine.write(batch).unwrap();
+        owner.on_persisted(token);
 
         // A committed Full metadata update can share another Ready with a
         // no-op. Its large payload must use its Full component, not consume
         // the small byte allowance reserved for later election hard states.
-        let mut noop = Entry::default(); noop.set_index(7); noop.set_term(7);
-        let mut control = Entry::default(); control.set_index(8); control.set_term(7);
+        let mut noop = Entry::default();
+        noop.set_index(7);
+        noop.set_term(7);
+        let mut control = Entry::default();
+        control.set_index(8);
+        control.set_term(7);
         control.set_data(vec![1; 32].into());
         control.set_context(crate::store::ProposalContext::CONTROL.to_vec().into());
         let mut batch = WriteBatch::new();
-        batch.set_state(1, 1, 0, rfengine::KV_ENGINE_META_KEY, &metadata.write_to_bytes().unwrap());
-        for entry in [&noop, &control] { batch.append_raft_log(1, 1, 0, entry); }
-        let token = owner.prepare_ready(id, DrainReady {
-            number: 3, term: 7, epoch: region.get_region_epoch(), entries: &[noop, control.clone()], recovery_control: true,
-        }, &mut batch).unwrap();
-        engine.write(batch).unwrap(); owner.on_persisted(token);
+        batch.set_state(
+            1,
+            1,
+            0,
+            rfengine::KV_ENGINE_META_KEY,
+            &metadata.write_to_bytes().unwrap(),
+        );
+        for entry in [&noop, &control] {
+            batch.append_raft_log(1, 1, 0, entry);
+        }
+        let token = owner
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: 3,
+                    term: 7,
+                    epoch: region.get_region_epoch(),
+                    entries: &[noop, control.clone()],
+                    recovery_control: true,
+                },
+                &mut batch,
+            )
+            .unwrap();
+        engine.write(batch).unwrap();
+        owner.on_persisted(token);
         control.set_index(9);
-        let mut batch = WriteBatch::new(); batch.append_raft_log(1, 1, 0, &control);
-        let token = owner.prepare_ready(id, DrainReady {
-            number: 4, term: 7, epoch: region.get_region_epoch(), entries: &[control], recovery_control: false,
-        }, &mut batch).unwrap();
-        engine.write(batch).unwrap(); owner.on_persisted(token);
+        let mut batch = WriteBatch::new();
+        batch.append_raft_log(1, 1, 0, &control);
+        let token = owner
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: 4,
+                    term: 7,
+                    epoch: region.get_region_epoch(),
+                    entries: &[control],
+                    recovery_control: false,
+                },
+                &mut batch,
+            )
+            .unwrap();
+        engine.write(batch).unwrap();
+        owner.on_persisted(token);
         let record = owner.record().unwrap();
         assert_eq!(record.recovery_io_used.log_entries, 2);
         assert_eq!(record.recovery_io_used.uncompressed_bytes, 0);
         assert_eq!(record.recovery_io_used.ready_batches, 0);
-        assert_eq!(record.io_used.log_entries - record.recovery_io_used.log_entries, 2);
+        assert_eq!(
+            record.io_used.log_entries - record.recovery_io_used.log_entries,
+            2
+        );
         assert!(record.recovery_started());
-        let mut vote = WriteBatch::new(); vote.set_state(1, 1, 0, b"election-hard-state", &[0; 64]);
-        let token = owner.prepare_ready(id, DrainReady {
-            number: 5, term: 8, epoch: region.get_region_epoch(), entries: &[], recovery_control: true,
-        }, &mut vote).unwrap();
-        engine.write(vote).unwrap(); owner.on_persisted(token);
+        let mut vote = WriteBatch::new();
+        vote.set_state(1, 1, 0, b"election-hard-state", &[0; 64]);
+        let token = owner
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: 5,
+                    term: 8,
+                    epoch: region.get_region_epoch(),
+                    entries: &[],
+                    recovery_control: true,
+                },
+                &mut vote,
+            )
+            .unwrap();
+        engine.write(vote).unwrap();
+        owner.on_persisted(token);
         let restored = StoreDrainOwner::load(&engine).unwrap().record().unwrap();
         assert_eq!(restored.recovery_io_used.log_entries, 2);
         assert_eq!(restored.recovery_io_used.ready_batches, 1);

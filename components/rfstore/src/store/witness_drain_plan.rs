@@ -228,7 +228,8 @@ impl ValidatedWitnessDrainPlan {
             return Err(invalid_plan("empty Witness recovery snapshot quote"));
         }
         recovery_snapshot_io_limits(
-            self.flush.final_shard_meta_bytes_bound(current_shard_meta_bytes)?,
+            self.flush
+                .final_shard_meta_bytes_bound(current_shard_meta_bytes)?,
             maximum_full_snapshot_targets,
             existing_snapshot_items,
         )
@@ -246,8 +247,12 @@ impl ValidatedWitnessDrainPlan {
             return Err(invalid_plan("empty Witness GC quote"));
         }
         witness_gc_io_limits(
-            self.flush.final_shard_meta_bytes_bound(current_shard_meta_bytes)?,
-            self.flush.change_sets.checked_add(1).ok_or_else(|| invalid_plan("Witness GC round count overflow"))?,
+            self.flush
+                .final_shard_meta_bytes_bound(current_shard_meta_bytes)?,
+            self.flush
+                .change_sets
+                .checked_add(1)
+                .ok_or_else(|| invalid_plan("Witness GC round count overflow"))?,
         )
     }
 
@@ -275,7 +280,8 @@ impl ValidatedWitnessDrainPlan {
             return Err(invalid_plan("empty Witness recovery-control quote"));
         }
         recovery_control_raw_io_limits(
-            self.flush.final_shard_meta_bytes_bound(current_shard_meta_bytes)?,
+            self.flush
+                .final_shard_meta_bytes_bound(current_shard_meta_bytes)?,
         )
     }
 
@@ -352,7 +358,8 @@ pub(crate) fn recovery_snapshot_io_limits(
     }
     let generations = u64::try_from(super::file_refs::MAX_RECOVERY_SNAPSHOT_ROOTS_PER_TARGET)
         .map_err(|_| invalid_plan("Witness recovery root count overflow"))?;
-    if generations.checked_mul(maximum_full_snapshot_targets)
+    if generations
+        .checked_mul(maximum_full_snapshot_targets)
         .is_none_or(|capacity| existing_snapshot_items > capacity)
     {
         return Err(invalid_plan("invalid existing Witness recovery root count"));
@@ -380,9 +387,12 @@ pub(crate) fn recovery_snapshot_io_limits(
     let dynamic_images = generations
         .checked_mul(generations)
         .and_then(|images| images.checked_mul(maximum_full_snapshot_targets))
-        .and_then(|images| generations.checked_mul(2)
-            .and_then(|rewrites| rewrites.checked_mul(existing_snapshot_items))
-            .and_then(|existing| images.checked_add(existing)))
+        .and_then(|images| {
+            generations
+                .checked_mul(2)
+                .and_then(|rewrites| rewrites.checked_mul(existing_snapshot_items))
+                .and_then(|existing| images.checked_add(existing))
+        })
         .ok_or_else(|| invalid_plan("Witness recovery root payload count overflow"))?;
     let uncompressed_bytes = root_item_bytes
         .checked_mul(dynamic_images)
@@ -790,7 +800,9 @@ mod tests {
             root_item * generations * 2 + RECOVERY_ROOT_READY_FIXED_BYTES + ready_batches * 96
         );
         validated.recovery_snapshot_io_limits(0, 1, 0).unwrap_err();
-        validated.recovery_snapshot_io_limits(1024, 0, 0).unwrap_err();
+        validated
+            .recovery_snapshot_io_limits(1024, 0, 0)
+            .unwrap_err();
         validated
             .recovery_snapshot_io_limits(MAX_PREPAID_WAL_BATCH_SIZE, 1, 0)
             .unwrap_err();

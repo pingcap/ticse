@@ -31,13 +31,11 @@ use super::{
     peer_storage::{decode_snap_data, write_engine_meta, write_peer_state, write_raft_state},
     rlog::{CustomRaftLog, is_engine_meta_log, is_txn_file_ref},
     split_gen_new_region_metas,
-    witness_drain::{
-        DrainLimits, DrainOwnerRecord, DrainStart, include_drain_owner_marker_io,
-    },
+    witness_drain::{DrainLimits, DrainOwnerRecord, DrainStart, include_drain_owner_marker_io},
     witness_drain_plan::{
         RECOVERY_CONTROL_READY_FIXED_BYTES, WitnessOwnerFiniteBatches,
-        recovery_control_raw_io_limits, recovery_snapshot_io_limits,
-        validate_witness_drain_plan, witness_gc_io_limits,
+        recovery_control_raw_io_limits, recovery_snapshot_io_limits, validate_witness_drain_plan,
+        witness_gc_io_limits,
     },
     witness_suffix::WitnessSuffixEntries,
 };
@@ -289,10 +287,9 @@ pub(crate) fn project_witness_pre_step_message(
         .map_err(|_| crate::Error::Other(box_err!("Witness ShardMeta size overflow")))?;
     let targets = full_snapshot_targets(&projection.region);
     let maximum_full_snapshot_targets = u64::try_from(targets.len())
-    .map_err(|_| crate::Error::Other(box_err!("Witness Full target count overflow")))?;
-    let (maximum_existing_snapshot_bytes, existing_snapshot_items) = existing_snapshot_bounds(
-        raft, &projection.batch, region_id, &targets,
-    )?;
+        .map_err(|_| crate::Error::Other(box_err!("Witness Full target count overflow")))?;
+    let (maximum_existing_snapshot_bytes, existing_snapshot_items) =
+        existing_snapshot_bounds(raft, &projection.batch, region_id, &targets)?;
     let mut triggering_bound = projection.batch;
     for entry in raft_message.get_entries() {
         triggering_bound.append_raft_log(peer_id, region_id, keyspace_id, entry);
@@ -411,8 +408,16 @@ pub fn project_witness_local_recovery(
         || !peer.is_initialized()
         || peer.is_applying_snapshot()
         || peer.has_pending_snapshot()
-        || suffix.base_index != storage.raft_state.last_preprocessed_index.max(peer.preprocessed_index)
-        || suffix.entries.last().map_or(suffix.base_index, |entry| entry.index) != storage.last_index()
+        || suffix.base_index
+            != storage
+                .raft_state
+                .last_preprocessed_index
+                .max(peer.preprocessed_index)
+        || suffix
+            .entries
+            .last()
+            .map_or(suffix.base_index, |entry| entry.index)
+            != storage.last_index()
         || retained_entries > super::witness_suffix::MAX_WITNESS_SUFFIX_ENTRIES
         || encoded_bytes > super::witness_suffix::MAX_WITNESS_SUFFIX_ENCODED_BYTES
     {
@@ -429,17 +434,27 @@ pub fn project_witness_local_recovery(
     // The storage preprocessing frontier can lead the durable control cursor.
     // Those already-preprocessed entries still owe apply-result state writes,
     // even when the suffix returned by the read worker is empty.
-    let cursor_backlog = storage.last_index().checked_sub(storage.applied_index())
+    let cursor_backlog = storage
+        .last_index()
+        .checked_sub(storage.applied_index())
         .ok_or_else(|| crate::Error::Other(box_err!("local recovery cursor exceeds log tip")))?;
     let mut maximum_meta_bytes = 0;
     let mut targets = HashSet::default();
     let mut metadata_events = 0u64;
     let mut metadata_io = OwnerIoLimits {
-        uncompressed_bytes: 0, log_entries: 0, peer_images: 1,
-        ready_batches: 0, manifest_growth_bytes: 0,
+        uncompressed_bytes: 0,
+        log_entries: 0,
+        peer_images: 1,
+        ready_batches: 0,
+        manifest_growth_bytes: 0,
     };
     let projection = project_witness_metadata_observed(
-        &PreprocessRef::from_peer(peer), raft, cfg, destroying, frontier, &suffix.entries,
+        &PreprocessRef::from_peer(peer),
+        raft,
+        cfg,
+        destroying,
+        frontier,
+        &suffix.entries,
         |entry, shadow, batch| {
             // Opaque business entries cannot write preprocessing metadata.
             // Summing metadata-producing prefixes bounds any partition into
@@ -449,56 +464,83 @@ pub fn project_witness_local_recovery(
                     || ProposalContext::from_bytes(entry.get_context())
                         .contains(ProposalContext::PRE_PROCESS)
             });
-            if entry.is_some() && !metadata_event { return Ok(()); }
+            if entry.is_some() && !metadata_event {
+                return Ok(());
+            }
             let metadata = shadow.shard_meta.as_ref().unwrap();
             let bytes = u64::try_from(metadata.marshal().len())
                 .map_err(|_| crate::Error::Other(box_err!("local recovery metadata overflow")))?;
             maximum_meta_bytes = maximum_meta_bytes.max(bytes);
-            targets.extend(full_snapshot_targets(shadow.preprocessed_region.as_ref().unwrap_or(&shadow.region)));
+            targets.extend(full_snapshot_targets(
+                shadow
+                    .preprocessed_region
+                    .as_ref()
+                    .unwrap_or(&shadow.region),
+            ));
             if metadata_event {
-                metadata_events = metadata_events.checked_add(1)
-                    .ok_or_else(|| crate::Error::Other(box_err!("local recovery metadata count overflow")))?;
+                metadata_events = metadata_events.checked_add(1).ok_or_else(|| {
+                    crate::Error::Other(box_err!("local recovery metadata count overflow"))
+                })?;
                 let footprint = raft.owner_io_footprint(batch)?;
-                if footprint.uncompressed_bytes.checked_add(RECOVERY_CONTROL_READY_FIXED_BYTES)
+                if footprint
+                    .uncompressed_bytes
+                    .checked_add(RECOVERY_CONTROL_READY_FIXED_BYTES)
                     .is_none_or(|bytes| bytes > MAX_PREPAID_WAL_BATCH_SIZE)
                 {
-                    return Err(box_err!("local recovery metadata Ready exceeds RFEngine limit"));
+                    return Err(box_err!(
+                        "local recovery metadata Ready exceeds RFEngine limit"
+                    ));
                 }
-                metadata_io = metadata_io.checked_add(footprint)
+                metadata_io = metadata_io
+                    .checked_add(footprint)
                     .map_err(|error| crate::Error::Other(Box::new(error)))?;
             }
             Ok(())
         },
     )?;
-    let frames = cursor_backlog.checked_add(1).and_then(|entries| entries.checked_mul(2))
+    let frames = cursor_backlog
+        .checked_add(1)
+        .and_then(|entries| entries.checked_mul(2))
         .ok_or_else(|| crate::Error::Other(box_err!("local recovery cursor count overflow")))?;
-    metadata_io.uncompressed_bytes = frames.checked_mul(RECOVERY_CONTROL_READY_FIXED_BYTES)
+    metadata_io.uncompressed_bytes = frames
+        .checked_mul(RECOVERY_CONTROL_READY_FIXED_BYTES)
         .and_then(|bytes| bytes.checked_add(metadata_io.uncompressed_bytes))
         .ok_or_else(|| crate::Error::Other(box_err!("local recovery cursor bytes overflow")))?;
     metadata_io.ready_batches = frames;
-    metadata_io.manifest_growth_bytes = frames.checked_mul(96)
+    metadata_io.manifest_growth_bytes = frames
+        .checked_mul(96)
         .and_then(|bytes| bytes.checked_add(RECOVERY_CONTROL_READY_FIXED_BYTES))
         .and_then(|bytes| bytes.checked_add(metadata_io.manifest_growth_bytes))
         .ok_or_else(|| crate::Error::Other(box_err!("local recovery cursor metadata overflow")))?;
     // Later metadata may remove a target. Earlier committed prefixes can
     // still receive its ACKs, so do not hide initial roots with a final tombstone.
-    let (existing_snapshot_bytes, existing_snapshot_items) = existing_snapshot_bounds(
-        raft, &WriteBatch::new(), region.get_id(), &targets,
-    )?;
+    let (existing_snapshot_bytes, existing_snapshot_items) =
+        existing_snapshot_bounds(raft, &WriteBatch::new(), region.get_id(), &targets)?;
     let snapshot_targets = u64::try_from(targets.len())
         .map_err(|_| crate::Error::Other(box_err!("local recovery target count overflow")))?;
-    let snapshots = recovery_snapshot_io_limits(maximum_meta_bytes.max(existing_snapshot_bytes), snapshot_targets, existing_snapshot_items)?;
-    let gc = witness_gc_io_limits(maximum_meta_bytes, metadata_events.checked_add(1)
-        .ok_or_else(|| crate::Error::Other(box_err!("local recovery GC count overflow")))?)?;
+    let snapshots = recovery_snapshot_io_limits(
+        maximum_meta_bytes.max(existing_snapshot_bytes),
+        snapshot_targets,
+        existing_snapshot_items,
+    )?;
+    let gc = witness_gc_io_limits(
+        maximum_meta_bytes,
+        metadata_events
+            .checked_add(1)
+            .ok_or_else(|| crate::Error::Other(box_err!("local recovery GC count overflow")))?,
+    )?;
     let control = recovery_control_raw_io_limits(maximum_meta_bytes)?;
     let terminal = raft.owner_io_footprint(projection.terminal_bound())?;
-    let maximum_peer_images = metadata_io.peer_images.checked_add(1)
+    let maximum_peer_images = metadata_io
+        .peer_images
+        .checked_add(1)
         .ok_or_else(|| crate::Error::Other(box_err!("local recovery marker peers overflow")))?
         .max(snapshots.peer_images)
         .max(gc.peer_images + 1)
         .max(control.peer_images + 1)
         .max(terminal.peer_images + 1);
-    let raw = metadata_io.checked_add(snapshots)
+    let raw = metadata_io
+        .checked_add(snapshots)
         .and_then(|plan| plan.checked_add(gc))
         .and_then(|plan| plan.checked_add(control))
         .and_then(|plan| plan.checked_add(terminal))
@@ -508,9 +550,12 @@ pub fn project_witness_local_recovery(
 }
 
 fn full_snapshot_targets(region: &metapb::Region) -> HashSet<u64> {
-    region.get_peers().iter()
+    region
+        .get_peers()
+        .iter()
         .filter(|peer| !peer.get_is_witness() && peer.get_role() != PeerRole::Learner)
-        .map(|peer| peer.get_id()).collect()
+        .map(|peer| peer.get_id())
+        .collect()
 }
 
 fn existing_snapshot_bounds(
@@ -523,18 +568,23 @@ fn existing_snapshot_bounds(
     let mut items = 0u64;
     for target in targets {
         let key = super::file_refs::recovery_snapshot_key(region_id, *target);
-        let Some(bytes) = projected.get_state_bytes(0, &key).or_else(|| raft.get_state(0, &key)) else {
+        let Some(bytes) = projected
+            .get_state_bytes(0, &key)
+            .or_else(|| raft.get_state(0, &key))
+        else {
             continue;
         };
         let roots: kvenginepb::ChangeSets = protobuf::parse_from_bytes(&bytes)?;
         require_known_metadata(&roots)?;
-        if roots.get_change_sets().len() > super::file_refs::MAX_RECOVERY_SNAPSHOT_ROOTS_PER_TARGET {
+        if roots.get_change_sets().len() > super::file_refs::MAX_RECOVERY_SNAPSHOT_ROOTS_PER_TARGET
+        {
             return Err(box_err!("unsupported local recovery root count"));
         }
         for root in roots.get_change_sets() {
             maximum = maximum.max(u64::from(root.compute_size()));
-            items = items.checked_add(1)
-                .ok_or_else(|| crate::Error::Other(box_err!("existing recovery root count overflow")))?;
+            items = items.checked_add(1).ok_or_else(|| {
+                crate::Error::Other(box_err!("existing recovery root count overflow"))
+            })?;
         }
     }
     Ok((maximum, items))
@@ -614,7 +664,9 @@ pub fn project_witness_metadata(
     frontier: &WitnessMetadataFrontier<'_>,
     entries: &[Entry],
 ) -> Result<WitnessMetadataProjection> {
-    project_witness_metadata_observed(view, raft, cfg, destroying, frontier, entries, |_, _, _| Ok(()))
+    project_witness_metadata_observed(view, raft, cfg, destroying, frontier, entries, |_, _, _| {
+        Ok(())
+    })
 }
 
 fn project_witness_metadata_observed(
@@ -1514,7 +1566,10 @@ impl ShadowMetadata {
     fn validate_entry(&self, entry: &Entry) -> Result<()> {
         require_known_fields(entry)?;
         if entry.get_context().len() > 1
-            || entry.get_context().first().is_some_and(|flags| flags & !ProposalContext::all().bits() != 0)
+            || entry
+                .get_context()
+                .first()
+                .is_some_and(|flags| flags & !ProposalContext::all().bits() != 0)
         {
             return Err(box_err!("unsupported witness proposal context"));
         }
