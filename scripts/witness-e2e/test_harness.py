@@ -1541,7 +1541,12 @@ class GroupedProfileTests(unittest.TestCase):
                 reply = json.loads(self.batch(value))
                 if samples[0] > 1:
                     for item in reply:
-                        item['state'].update(applied_index=110, persisted_index=110)
+                        state = item['state']
+                        state.update(last_index=110, commit_index=110, persisted_index=110)
+                        if state['is_witness']:
+                            state['control_applied_index'] = 110
+                        else:
+                            state['applied_index'] = 110
                 return json.dumps(reply)
 
             handles['remote'].side_effect = remote
