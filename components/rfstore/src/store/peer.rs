@@ -1642,32 +1642,22 @@ impl Peer {
                     .report_snapshot(msg.get_to(), SnapshotStatus::Failure);
                 continue;
             }
-            if msg.get_msg_type() == MessageType::MsgSnapshot
-                && ctx
-                    .global
-                    .witness_drain_owner
-                    .as_ref()
-                    .and_then(|owner| owner.record())
-                    .is_some_and(|record| {
-                        (record.region_id(), record.peer_id()) != (self.region_id, self.peer_id())
-                    })
-            {
-                warn!(
-                    "delay recovery snapshot while another Region owns the Store window";
-                    "tag" => self.tag(),
-                    "to" => msg.get_to(),
-                );
-                continue;
-            }
-            let snapshot_owner = ctx
-                .global
-                .witness_drain_owner
-                .as_ref()
-                .and_then(|owner| owner.record())
-                .filter(|record| {
-                    record.region_id() == self.region_id && record.peer_id() == self.peer_id()
-                })
-                .map(|record| record.id());
+            let snapshot_owner = if msg.get_msg_type() == MessageType::MsgSnapshot {
+                let record = ctx.global.witness_drain_owner.as_ref().and_then(|owner| owner.record());
+                if record.as_ref().is_some_and(|record| {
+                    (record.region_id(), record.peer_id()) != (self.region_id, self.peer_id())
+                }) {
+                    warn!(
+                        "delay recovery snapshot while another Region owns the Store window";
+                        "tag" => self.tag(),
+                        "to" => msg.get_to(),
+                    );
+                    continue;
+                }
+                record.map(|record| record.id())
+            } else {
+                None
+            };
             if super::file_refs::plan_recovery_snapshot_message(
                 &ctx.global.engines.raft,
                 &mut ctx.raft_wb,

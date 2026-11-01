@@ -404,6 +404,13 @@ pub(crate) fn plan_recovery_snapshot_pin(
             "snapshot reference index does not match ShardMeta"
         ));
     }
+    let durable_owner = super::witness_drain::DrainOwnerRecord::durable_snapshot_owner(raft, region)?;
+    if owner.zip(durable_owner).is_some_and(|(selected, durable)| selected != durable) {
+        return Err(box_err!("stale recovery snapshot budget owner"));
+    }
+    // Omitting an in-memory UUID cannot bypass a durable owner's allowance.
+    // The explicit UUID is needed only before the selected owner first persists.
+    let owner = owner.or(durable_owner);
     let key = recovery_snapshot_key(region, to);
     let mut roots = load_recovery_snapshot_roots(raft, wb, &key)?;
     if roots.get_change_sets().iter().any(|old| old == cs) {

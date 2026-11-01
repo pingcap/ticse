@@ -1341,6 +1341,11 @@ fn test_witness_snapshot_message_with_exhausted_owner_budget_is_delayed() {
         owner.phase(id),
         Some(super::super::witness_drain::DrainPhase::Active)
     );
+    let mut bypass = WriteBatch::new();
+    assert_eq!(super::super::file_refs::plan_recovery_snapshot_pin(&engines.raft, &mut bypass, 1, 2, index, &change, None).unwrap(), super::super::file_refs::RecoverySnapshotPlan::Blocked);
+    assert!(bypass.is_empty());
+    assert!(super::super::file_refs::plan_recovery_snapshot_pin(&engines.raft, &mut bypass, 1, 2, index, &change, Some(uuid::Uuid::new_v4())).is_err());
+    assert!(bypass.is_empty());
     mark_shutdown();
 }
 
