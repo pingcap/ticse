@@ -1466,7 +1466,8 @@ impl RaftWorker {
 
     /// Keep the immutable owner quote valid before raft-rs can append or
     /// overwrite anything. Duplicate entries must match the already funded
-    /// local term. New entries are limited to recovery no-ops or the exact
+    /// local term, except a funded recovery no-op may replace an uncommitted
+    /// suffix. New entries are limited to recovery no-ops or the exact
     /// SwitchMemTable/flush command family priced by the Full drain plan.
     /// Invalid Appends and incoming snapshots are dropped individually so
     /// election and transfer messages in the same inbox can still make
@@ -1493,6 +1494,7 @@ impl RaftWorker {
         let region_id = record.region_id();
         let peer_id = record.peer_id();
         let mut accepted_through = record.accepted_through();
+        let mut committed = peer_fsm.peer.raft_group.raft.raft_log.committed;
         let mut control_remaining = record.remaining_full_control_entries();
         let mut recovery_logs_remaining = record.remaining_recovery_log_entries();
         let mut staged_terms = HashMap::<u64, u64>::new();
@@ -1507,6 +1509,7 @@ impl RaftWorker {
             if message.get_region_id() != region_id || message.get_to_peer().get_id() != peer_id {
                 return true;
             }
+            let raft_message = message.get_message();
             if admitted_trigger.is_some_and(|(fence, _)| {
                 !trigger_released
                     && raft_message_matches_witness_pre_step(message, fence)
@@ -1515,9 +1518,11 @@ impl RaftWorker {
                 // This exact packet was projected before owner selection. It
                 // may legitimately overwrite the pre-owner uncommitted tail.
                 trigger_released = true;
+                if raft_message.get_term() >= peer_fsm.peer.term() {
+                    committed = committed.max(raft_message.get_commit().min(accepted_through));
+                }
                 return true;
             }
-            let raft_message = message.get_message();
             if raft_message.get_msg_type() == raft::eraftpb::MessageType::MsgSnapshot {
                 warn!(
                     "drop snapshot after witness owner selection";
@@ -1530,6 +1535,19 @@ impl RaftWorker {
             if raft_message.get_msg_type() != raft::eraftpb::MessageType::MsgAppend
                 || raft_message.get_entries().is_empty()
             {
+                if raft_message.get_msg_type() == raft::eraftpb::MessageType::MsgHeartbeat
+                    && raft_message.get_term() >= peer_fsm.peer.term()
+                {
+                    // Later packets in this inbox must not overwrite a prefix
+                    // that an earlier heartbeat could have committed.
+                    committed = committed.max(raft_message.get_commit().min(accepted_through));
+                } else if raft_message.get_msg_type() == raft::eraftpb::MessageType::MsgAppend
+                    && raft_message.get_term() >= peer_fsm.peer.term()
+                {
+                    committed = committed.max(
+                        raft_message.get_commit().min(raft_message.get_index()).min(accepted_through),
+                    );
+                }
                 return true;
             }
 
@@ -1537,6 +1555,12 @@ impl RaftWorker {
             let mut next_control = control_remaining;
             let mut next_recovery = recovery_logs_remaining;
             let mut additions = Vec::new();
+            let mut overwritten_from = None;
+            if raft_message.get_entries().windows(2).any(|pair| {
+                pair[0].get_index().checked_add(1) != Some(pair[1].get_index())
+            }) {
+                return false;
+            }
             let allowed = raft_message.get_entries().iter().all(|entry| {
                 if entry.get_index() <= next_accepted {
                     let term = staged_terms.get(&entry.get_index()).copied().or_else(|| {
@@ -1548,14 +1572,25 @@ impl RaftWorker {
                             .term(entry.get_index())
                             .ok()
                     });
-                    return term == Some(entry.get_term());
+                    if term == Some(entry.get_term()) {
+                        return true;
+                    }
+                    if entry.get_index() <= committed
+                        || !super::witness_pressure::is_witness_recovery_noop(entry)
+                    {
+                        return false;
+                    }
+                    // Raft discards the entire conflicting tail. Its physical
+                    // debt stays charged, while the replacement consumes a new
+                    // protected log entry. Do not treat the discarded terms as
+                    // free retries in a later packet from the same inbox.
+                    next_accepted = entry.get_index() - 1;
+                    overwritten_from = Some(entry.get_index());
                 }
                 if entry.get_index() != next_accepted.saturating_add(1) {
                     return false;
                 }
-                let recovery_noop = entry.get_entry_type()
-                    == raft::eraftpb::EntryType::EntryNormal
-                    && entry.get_data().is_empty();
+                let recovery_noop = super::witness_pressure::is_witness_recovery_noop(entry);
                 if recovery_noop {
                     let Some(remaining) = next_recovery.checked_sub(1) else {
                         return false;
@@ -1589,7 +1624,7 @@ impl RaftWorker {
                     "last_index" => raft_message.get_entries().last().map(|entry| entry.get_index()),
                     "first_entry_type" => ?first.map(|entry| entry.get_entry_type()),
                     "first_entry_data_bytes" => first.map(|entry| entry.get_data().len()),
-                    "first_entry_context" => ?first.map(|entry| entry.get_context()),
+                    "first_entry_context_bytes" => first.map(|entry| entry.get_context().len()),
                     "first_entry_is_business" => first.map(super::witness_pressure::is_business_entry),
                     "first_entry_is_drain_control" => first.map(super::witness_pressure::is_witness_drain_control_entry),
                 );
@@ -1598,7 +1633,19 @@ impl RaftWorker {
             accepted_through = next_accepted;
             control_remaining = next_control;
             recovery_logs_remaining = next_recovery;
+            if let Some(from) = overwritten_from {
+                staged_terms.retain(|index, _| *index < from);
+            }
             staged_terms.extend(additions);
+            if raft_message.get_term() >= peer_fsm.peer.term() {
+                // Append commits only through the last entry it matched, not
+                // through an unrelated retained suffix beyond this packet.
+                committed = committed.max(
+                    raft_message.get_commit().min(
+                        raft_message.get_entries().last().unwrap().get_index(),
+                    ),
+                );
+            }
             true
         });
         if trigger_released {
@@ -2961,6 +3008,7 @@ mod tests {
     use std::sync::{atomic::AtomicBool, mpsc::sync_channel};
 
     use kvproto::{metapb::Region, raft_serverpb::PeerState};
+    use protobuf::Message;
     use raft_proto::eraftpb::Entry;
     use rfengine::{IoAdmissionConfig, OwnerIoLimits, RfEngine, RfEngineConfig};
     use tempfile::TempDir;
@@ -4453,6 +4501,216 @@ mod tests {
         assert_eq!(retained_indices, vec![1, 2]);
         assert!(matches!(inbox.msgs.last().unwrap().as_ref(), PeerMsg::Tick));
         assert_eq!(owner.record().unwrap().accepted_through(), 0);
+        tikv_util::thread_group::mark_shutdown();
+    }
+
+    #[test]
+    fn test_active_owner_recovers_uncommitted_tail_without_refunding_debt() {
+        let (mut worker, peer, _worker_directory) = new_test_worker();
+        let (_owner_directory, engine, owner, region) = new_test_drain_owner();
+        worker.ctx.global.witness_drain_owner = Some(owner.clone());
+        let entries: Vec<_> = (6..=8)
+            .map(|index| {
+                let mut entry = Entry::default();
+                entry.set_index(index);
+                entry.set_term(6);
+                entry.set_data(vec![1; 32].into());
+                entry
+            })
+            .collect();
+        let (batch, _, token) = prepare_test_drain_ready(&owner, &region, 1, 6, &entries);
+        engine.write(batch).unwrap();
+        owner.on_persisted(token);
+        {
+            let mut fsm = peer.peer_fsm.lock().unwrap();
+            fsm.peer.raft_group.raft.become_follower(6, 2);
+            fsm.peer.raft_group.raft.raft_log.append(&entries);
+            fsm.peer.raft_group.raft.raft_log.commit_to(6);
+        }
+
+        let mut replacement = Entry::default();
+        replacement.set_index(7);
+        replacement.set_term(7);
+        let append = |entry: Entry| {
+            let mut message = kvproto::raft_serverpb::RaftMessage::default();
+            message.set_region_id(1);
+            message.mut_to_peer().set_id(1);
+            let raft = message.mut_message();
+            raft.set_msg_type(raft::eraftpb::MessageType::MsgAppend);
+            raft.set_from(2);
+            raft.set_to(1);
+            raft.set_term(entry.get_term());
+            raft.set_index(entry.get_index() - 1);
+            raft.set_log_term(6);
+            raft.set_commit(6);
+            raft.mut_entries().push(entry);
+            Box::new(PeerMsg::RaftMessage(message))
+        };
+        let mut committed_replacement = replacement.clone();
+        committed_replacement.set_index(6);
+        let mut with_context = replacement.clone();
+        with_context.set_context(vec![0; 8192].into());
+        let mut with_unknown = replacement.clone();
+        with_unknown
+            .mut_unknown_fields()
+            .add_length_delimited(100, vec![0; 8192]);
+        let mut business_replacement = replacement.clone();
+        business_replacement.set_data(vec![2; 32].into());
+        let mut inbox = PeerInbox {
+            peer: peer.clone(),
+            msgs: vec![
+                append(committed_replacement),
+                append(with_context),
+                append(with_unknown),
+                append(business_replacement),
+                append(replacement.clone()),
+                append(replacement.clone()),
+                // The discarded business tail is no longer a free duplicate.
+                append(entries[2].clone()),
+            ],
+        };
+        worker.filter_active_witness_owner_messages(&mut inbox);
+        assert_eq!(inbox.msgs.len(), 2);
+        let PeerMsg::RaftMessage(message) = *inbox.msgs.remove(0) else {
+            panic!("expected funded recovery Append");
+        };
+        {
+            let mut fsm = peer.peer_fsm.lock().unwrap();
+            fsm.peer.raft_group.step(message.get_message().clone()).unwrap();
+            assert_eq!(fsm.peer.raft_group.raft.raft_log.last_index(), 7);
+            assert_eq!(fsm.peer.raft_group.raft.raft_log.term(7).unwrap(), 7);
+            assert_eq!(fsm.peer.raft_group.raft.raft_log.committed, 6);
+        }
+
+        // The persisted owner uses its original protected ticket for the
+        // replacement. Physical bytes spent on the discarded suffix remain
+        // charged across restart; only its required data boundary shrinks.
+        let before = owner.record().unwrap();
+        let mut batch = WriteBatch::new();
+        batch.append_raft_log(1, 1, 0, &replacement);
+        let token = owner
+            .prepare_ready(
+                before.id(),
+                DrainReady {
+                    number: 2,
+                    term: 7,
+                    epoch: region.get_region_epoch(),
+                    entries: &[replacement],
+                    recovery_control: true,
+                },
+                &mut batch,
+            )
+            .unwrap();
+        engine.write(batch).unwrap();
+        owner.on_persisted(token);
+        let recovered = StoreDrainOwner::load(&engine).unwrap().record().unwrap();
+        assert_eq!(recovered.id(), before.id());
+        assert_eq!(recovered.business_used(), before.business_used());
+        assert!(recovered.io_used().uncompressed_bytes > before.io_used().uncompressed_bytes);
+        assert_eq!(recovered.required_data_index(), 6);
+        assert_eq!(recovered.accepted_through(), 7);
+        assert_eq!(
+            recovered.remaining_recovery_log_entries() + 1,
+            before.remaining_recovery_log_entries()
+        );
+        let remaining = recovered.remaining_recovery_log_entries();
+        let mut inbox = PeerInbox {
+            peer,
+            msgs: (8..=8 + remaining)
+                .map(|term| {
+                    let mut entry = Entry::default();
+                    entry.set_index(7);
+                    entry.set_term(term);
+                    append(entry)
+                })
+                .collect(),
+        };
+        worker.filter_active_witness_owner_messages(&mut inbox);
+        assert_eq!(inbox.msgs.len() as u64, remaining);
+        tikv_util::thread_group::mark_shutdown();
+    }
+
+    #[test]
+    fn test_active_owner_inbox_does_not_overwrite_newly_committed_recovery_noop() {
+        for commit_type in [
+            None,
+            Some(raft::eraftpb::MessageType::MsgHeartbeat),
+            Some(raft::eraftpb::MessageType::MsgAppend),
+        ] {
+            check_active_owner_inbox_committed_noop(commit_type);
+        }
+    }
+
+    fn check_active_owner_inbox_committed_noop(commit_type: Option<raft::eraftpb::MessageType>) {
+        let (mut worker, peer, _worker_directory) = new_test_worker();
+        let (_owner_directory, engine, owner, region) = new_test_drain_owner();
+        worker.ctx.global.witness_drain_owner = Some(owner.clone());
+        let mut retained = Entry::default();
+        retained.set_index(6);
+        retained.set_term(6);
+        let (batch, _, token) = prepare_test_drain_ready(&owner, &region, 1, 6, &[retained.clone()]);
+        engine.write(batch).unwrap();
+        owner.on_persisted(token);
+        {
+            let mut fsm = peer.peer_fsm.lock().unwrap();
+            fsm.peer.raft_group.raft.become_follower(6, 2);
+            fsm.peer.raft_group.raft.raft_log.append(&[retained]);
+        }
+        let append = |term, commit| {
+            let mut entry = Entry::default();
+            entry.set_index(7);
+            entry.set_term(term);
+            let mut message = kvproto::raft_serverpb::RaftMessage::default();
+            message.set_region_id(1);
+            message.mut_to_peer().set_id(1);
+            message.mut_message().set_msg_type(raft::eraftpb::MessageType::MsgAppend);
+            message.mut_message().set_from(2);
+            message.mut_message().set_to(1);
+            message.mut_message().set_term(term);
+            message.mut_message().set_index(6);
+            message.mut_message().set_log_term(6);
+            message.mut_message().set_commit(commit);
+            message.mut_message().mut_entries().push(entry);
+            Box::new(PeerMsg::RaftMessage(message))
+        };
+        // Commit either in the nonempty Append itself, or in a subsequent
+        // heartbeat/empty Append before the next leader replaces the tail.
+        let mut messages = vec![append(7, 7)];
+        if let Some(commit_type) = commit_type {
+            let PeerMsg::RaftMessage(first) = messages[0].as_mut() else {
+                unreachable!();
+            };
+            first.mut_message().set_commit(6);
+            let mut commit = kvproto::raft_serverpb::RaftMessage::default();
+            commit.set_region_id(1);
+            commit.mut_to_peer().set_id(1);
+            commit.mut_message().set_msg_type(commit_type);
+            commit.mut_message().set_from(2);
+            commit.mut_message().set_to(1);
+            commit.mut_message().set_term(7);
+            commit.mut_message().set_index(7);
+            commit.mut_message().set_log_term(7);
+            commit.mut_message().set_commit(7);
+            messages.push(Box::new(PeerMsg::RaftMessage(commit)));
+        }
+        let retained_count = messages.len();
+        messages.push(append(8, 7));
+        let mut inbox = PeerInbox {
+            peer: peer.clone(),
+            msgs: messages,
+        };
+        worker.filter_active_witness_owner_messages(&mut inbox);
+        assert_eq!(inbox.msgs.len(), retained_count);
+        let mut fsm = peer.peer_fsm.lock().unwrap();
+        for message in inbox.msgs {
+            let PeerMsg::RaftMessage(message) = *message else {
+                unreachable!();
+            };
+            fsm.peer.raft_group.step(message.get_message().clone()).unwrap();
+        }
+        assert_eq!(fsm.peer.raft_group.raft.raft_log.committed, 7);
+        assert_eq!(fsm.peer.raft_group.raft.raft_log.term(7).unwrap(), 7);
+        drop(fsm);
         tikv_util::thread_group::mark_shutdown();
     }
 

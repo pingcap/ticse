@@ -3306,17 +3306,15 @@ impl Peer {
                     && ready.hs().is_none()),
             "frozen witness owner generated a persistent Ready"
         );
-        let recovery_control_ready = ready.entries().iter().any(|entry| {
-            entry.get_entry_type() == raft_proto::eraftpb::EntryType::EntryNormal
-                && entry.get_data().is_empty()
-        }) || ready
+        let recovery_control_ready = ready
+            .entries()
+            .iter()
+            .any(witness_pressure::is_witness_recovery_noop)
+            || ready
             .entries()
             .iter()
             .chain(ready.committed_entries())
-            .all(|entry| {
-                entry.get_entry_type() == raft_proto::eraftpb::EntryType::EntryNormal
-                    && entry.get_data().is_empty()
-            });
+            .all(witness_pressure::is_witness_recovery_noop);
         enum OwnerReadyAdmission {
             None,
             Empty(witness_admission::WitnessReadyProjection),

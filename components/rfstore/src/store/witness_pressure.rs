@@ -12,6 +12,7 @@ use kvproto::{
     raft_cmdpb::{CmdType, RaftCmdRequest},
     raft_serverpb::{WitnessDrainPlan, WitnessLogPressure, WitnessLogPressureLevel},
 };
+use protobuf::Message;
 use raft_proto::eraftpb::{Entry, EntryType};
 use uuid::Uuid;
 
@@ -730,6 +731,18 @@ pub fn is_business_entry(entry: &Entry) -> bool {
         && entry.entry_type == EntryType::EntryNormal
         && !super::ProposalContext::from_bytes(&entry.context)
             .contains(super::ProposalContext::CONTROL)
+}
+
+/// The protected election quote covers raft-rs's empty leader entry, including
+/// fixed protobuf framing. Context or unknown fields are arbitrary payload and
+/// must not borrow that fixed-size no-op allowance.
+pub(crate) fn is_witness_recovery_noop(entry: &Entry) -> bool {
+    entry.get_entry_type() == EntryType::EntryNormal
+        && entry.get_index() != 0
+        && entry.get_term() != 0
+        && entry.get_data().is_empty()
+        && entry.get_context().is_empty()
+        && entry.get_unknown_fields().iter().next().is_none()
 }
 
 /// Accept only the finite Full work represented by a sealed drain plan.
@@ -1491,6 +1504,28 @@ mod tests {
         assert!(!is_business_entry(&entry));
         entry.clear_context();
         assert!(is_business_entry(&entry));
+    }
+
+    #[test]
+    fn test_recovery_noop_rejects_payload_outside_empty_data() {
+        let mut entry = Entry::default();
+        entry.set_index(7);
+        entry.set_term(6);
+        assert!(is_witness_recovery_noop(&entry));
+
+        let mut with_context = entry.clone();
+        with_context.set_context(vec![0; 8192].into());
+        assert!(!is_witness_recovery_noop(&with_context));
+        let mut with_unknown_field = entry.clone();
+        with_unknown_field
+            .mut_unknown_fields()
+            .add_length_delimited(100, vec![0; 8192]);
+        assert!(!is_witness_recovery_noop(&with_unknown_field));
+        entry.set_data(vec![1].into());
+        assert!(!is_witness_recovery_noop(&entry));
+        entry.clear_data();
+        entry.set_entry_type(EntryType::EntryConfChange);
+        assert!(!is_witness_recovery_noop(&entry));
     }
 
     #[test]

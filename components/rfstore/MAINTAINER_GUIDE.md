@@ -1742,8 +1742,11 @@ identity under the Store metadata frontier, then the IO worker atomically
 selects the candidate. Only a matching successful completion releases the
 packet; `on_raft_message` binds that exact plan UUID and owner UUID before Raft
 step. While that owner is active, the main worker checks every Append before
-raft-rs: duplicates require the locally retained term, new entries must be
-bounded recovery no-ops or the quoted flush command family, and incoming
+raft-rs: duplicates require the locally retained term; a canonical empty no-op
+may overwrite only an uncommitted suffix and consumes fresh protected credit
+without refunding discarded physical debt. Earlier packets' possible commits
+also fence later packets in the same inbox. Context/unknown-field payloads are
+not recovery no-ops. New entries use this no-op or the quoted flush family; incoming
 snapshots are rejected. The check is aggregated across one peer inbox so
 several messages cannot spend the same persisted counter. Invalid packets are
 dropped individually, preserving election/transfer messages needed for
