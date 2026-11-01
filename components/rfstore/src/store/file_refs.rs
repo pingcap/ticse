@@ -501,14 +501,22 @@ pub(crate) fn plan_recovery_snapshot_message(
     {
         return Ok(RecoverySnapshotPlan::Unchanged);
     }
-    if !source_region
+    let Some(target) = source_region
         .get_peers()
         .iter()
-        .any(|peer| peer.get_id() == message.get_to())
-    {
+        .find(|peer| peer.get_id() == message.get_to())
+    else {
         // Match the online send fence before decoding an obsolete payload.
         // Delayed work for a removed target is never part of this Ready.
         return Ok(RecoverySnapshotPlan::Unchanged);
+    };
+    let owner = owner.or(super::witness_drain::DrainOwnerRecord::durable_snapshot_owner(
+        raft, source_region.get_id(),
+    )?);
+    if owner.is_some() && (target.get_is_witness() || target.get_role() != kvproto::metapb::PeerRole::Voter) {
+        // This owner's finite quote repairs only Full voters. New witnesses
+        // and data learners wait for that Full to regain leadership.
+        return Ok(RecoverySnapshotPlan::Blocked);
     }
     let snapshot = message.get_snapshot();
     let index = snapshot.get_metadata().get_index();
@@ -1094,6 +1102,44 @@ mod tests {
         change.set_sequence(sequence);
         change.mut_snapshot().set_data_sequence(10);
         change
+    }
+
+    #[test]
+    fn test_owned_snapshot_budget_cannot_pin_unquoted_witness_or_learner_targets() {
+        let (engines, _directory) = new_test_engines();
+        let mut batch = WriteBatch::new();
+        batch.set_state(0, 0, 0, IMMUTABLE_DFS_GC_REQUIRED_KEY, &[1]);
+        engines.raft.write(batch).unwrap();
+        let mut region = initial_region(1, 1, 1);
+        region.mut_peers()[0].set_is_witness(true);
+        region.mut_peers().push(tikv_util::store::new_peer(2, 2));
+        let mut learner = tikv_util::store::new_peer(3, 3);
+        learner.set_role(kvproto::metapb::PeerRole::Learner);
+        region.mut_peers().push(learner);
+        let mut witness = tikv_util::store::new_peer(4, 4);
+        witness.set_is_witness(true);
+        region.mut_peers().push(witness.clone());
+        witness.set_id(5);
+        witness.set_store_id(5);
+        witness.set_role(kvproto::metapb::PeerRole::Learner);
+        region.mut_peers().push(witness);
+        let owner = Uuid::new_v4();
+        let mut message = RaftMessage::default();
+        message.set_msg_type(MessageType::MsgSnapshot);
+        message.mut_snapshot().mut_metadata().set_index(10);
+        message.mut_snapshot().set_data(super::super::peer_storage::encode_snap_data(&region, &snapshot_generation(1)));
+        for to in [2, 3, 4, 5] {
+            message.set_to(to);
+            let mut pending = WriteBatch::new();
+            assert_eq!(plan_recovery_snapshot_message(&engines.raft, &mut pending, &region, &message, Some(owner)).unwrap(), if to == 2 { RecoverySnapshotPlan::Pinned } else { RecoverySnapshotPlan::Blocked });
+            assert_eq!(pending.is_empty(), to != 2);
+        }
+        // A Full leader with no finite W owner still uses its normal snapshot
+        // path to catch up data learners and provision new W peers.
+        region.mut_peers()[0].set_is_witness(false);
+        message.set_to(3);
+        let mut pending = WriteBatch::new();
+        assert_eq!(plan_recovery_snapshot_message(&engines.raft, &mut pending, &region, &message, None).unwrap(), RecoverySnapshotPlan::Pinned);
     }
 
     #[test]

@@ -1732,6 +1732,8 @@ rewrites. Both Ready projection and online message construction use the actual
 selected owner, including before its first marker is durable. Exhaustion delays
 the snapshot instead of publishing an uncharged root or poisoning the owner.
 Explicit Store format 3 fences older writers that could ignore these counters.
+An owned recovery snapshot can target only a Full voter. W peers and learners
+wait for the restored Full leader, because the finite quote covers Full targets.
 Upgrading an older format while its persistent owner claim remains is rejected:
 that owner's old physical quote did not fund generation records. Finish the
 ordinary all-copy retirement first; upgrading never clears or renews a claim.

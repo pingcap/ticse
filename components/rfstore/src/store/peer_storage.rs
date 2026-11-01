@@ -592,6 +592,9 @@ impl raft::Storage for PeerStorage {
                 self.get_region_id(),
             )
             .and_then(|owner| {
+                if owner.is_some() && target.is_none_or(|peer| peer.get_is_witness() || peer.get_role() != metapb::PeerRole::Voter) {
+                    return Ok(super::file_refs::RecoverySnapshotPlan::Blocked);
+                }
                 super::file_refs::plan_recovery_snapshot_pin(
                     &self.engines.raft,
                     &mut planned_root,
