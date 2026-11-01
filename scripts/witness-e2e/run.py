@@ -23,7 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from native_probe import NativeWriteProbe, install_probe
+from native_probe import NativeWriteProbe, cleanup_native_probes, install_probe, require_idle
 from witness_profile import (
     fault_mode, resources, shape, validate_store_pod_resources, validate_store_resources,
 )
@@ -2075,6 +2075,7 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
         if self.suspended or self.policies:
             raise RuntimeError("fault preflight refuses an active or unresolved fault journal")
         fault_mode(self.identity)
+        require_idle(self)
         profile = shape(self.identity.get("shape", "legacy"))
         if profile["group_size"] is None:
             return None
@@ -2260,18 +2261,21 @@ done"""
                   "peak_scope": "sampled upper observations only; continuous peaks require external telemetry"})
 
     def node_fault(self, store_id, *, pd_down, timeout, replace_full=False):
-        """Measure every affected Region and, with live PD, targeted SQL RTO."""
+        """Measure all affected Regions and verify cached MVCC writes or live-PD SQL RTO."""
         if shape(self.identity.get("shape", "legacy"))["group_size"] is None:
             raise RuntimeError("node-fault requires a grouped heterogeneous comparison profile")
         if replace_full and pd_down:
-            raise ValueError("Full replacement requires live PD; PD-down measures protocol readiness only")
+            raise ValueError("Full replacement requires live PD")
         store = self.state["stores"].get(str(store_id))
         if store is None or store["capability"] != "full-v1":
             raise RuntimeError("node-fault requires an explicit run-owned Full Store ID")
         if timeout <= 0 or timeout > 1800:
             raise ValueError("fault timeout must be within 1..1800 seconds")
+        if pd_down and timeout > 600:
+            raise ValueError("PD-down fault timeout must be within 1..600 seconds for the prepared native transactions")
         mode = "pd-down" if pd_down else "live-pd"
         result_name = "node-fault-" + mode + ".json"
+        verification_name = "node-fault-" + mode + "-post-restore.json"
         if (self.directory / result_name).exists():
             raise RuntimeError("node-fault result already frozen for " + mode + "; use a new run")
         before = self.fault_preflight()
@@ -2296,6 +2300,11 @@ done"""
         rto_handle = None
         rto_result = None
         rto_targets = None
+        native_probes = {}
+        native_results = {}
+        density_checksum = None
+        density_verification_sql = (f"SELECT COUNT(*) n, SUM(CRC32(v)) checksum, SUM(version) versions "
+                                    f"FROM `{self.database}`.`{DENSITY_TABLE}`")
         if not pd_down:
             rto_targets = self.fault_probe_rows(set(affected))
             rto_handle = self.start_sql_rto_probe(list(rto_targets.values()), timeout)
@@ -2304,10 +2313,40 @@ done"""
         witnessed = set()
         samples = 0
         started = time.monotonic()
+        fault_started = False
         failure = None
         try:
+            if pd_down:
+                # Reserve one independent transaction for every affected
+                # application Region while SQL, routing and TSO are available.
+                self.freeze_steady_scheduling("fault-node-pd-down", freeze_recovery=True)
+                rto_targets = self.fault_probe_rows(set(affected))
+                density_checksum = self.sql(density_verification_sql)
+                for region_id in rto_targets:
+                    native_probes[region_id] = self.native_write_probe("node-pd-down-r" + str(region_id))
+                self.save("node-fault-pd-down-native-plan.json", {
+                    "at": utc(), "targets": {str(region_id): {
+                        "row": rto_targets[region_id], "label": probe.plan["label"],
+                        "journal": probe.journal_name,
+                    } for region_id, probe in native_probes.items()},
+                })
+                for region_id, probe in native_probes.items():
+                    probe.prepare(region=affected[region_id], table=DENSITY_TABLE,
+                                  row=rto_targets[region_id], anchor_table="probe", anchor_row=1)
+                prepared = self.fault_preflight()
+                if prepared["membership_sha256"] != before["membership_sha256"]:
+                    raise RuntimeError("Region membership changed during native fault preparation")
+                before = prepared
+                expected = {region_id: max(value["commit_index"] for value in before["watermarks"][region_id])
+                            for region_id in affected}
+                expected_data = {region_id: max(value["data_persisted_log_index"] for value in before["watermarks"][region_id]
+                                                if not value["is_witness"]) for region_id in affected}
+                for probe in native_probes.values():
+                    probe.validate_commit_window(timeout)
+                started = time.monotonic()
             if rto_handle is not None:
                 self.trigger_sql_rto_probe(rto_handle)
+            fault_started = True
             self.isolate(store_id)
             self.suspend(store["pod"], "tikv", "tikv-server")
             if pd_down:
@@ -2359,6 +2398,22 @@ done"""
                               "elapsed_seconds": rto_evidence["elapsed_seconds"],
                               "origin": rto_evidence["origin"],
                               "probe_interval_scope": rto_evidence["probe_interval_scope"]}
+            for region_id, probe in native_probes.items():
+                remaining = timeout - (time.monotonic() - started)
+                if remaining <= 0:
+                    raise RuntimeError("node fault exhausted the shared native commit/read deadline")
+                result = probe.commit_and_read(failed_store=store_id, timeout=remaining)
+                elapsed = time.monotonic() - started
+                if elapsed > timeout:
+                    raise RuntimeError("native commit/read completed after the shared node-fault deadline")
+                native_results[region_id] = {
+                    **result, "outage_to_native_read_upper_bound_seconds": elapsed,
+                }
+                self.save("node-fault-pd-down-native-progress.json", {
+                    "at": utc(), "targets": {str(key): row for key, row in rto_targets.items()},
+                    "verified": native_results, "not_verified": sorted(set(native_probes) - set(native_results)),
+                    "scope": "completion of prewritten transactions with cached Full routes while Full and PD remain stopped; no fresh SQL TSO",
+                })
             while replace_full and len(replacements) != len(affected):
                 current = {region["id"]: region for region in self.region_inventory()}
                 if set(current) != {region["id"] for region in before["regions"]}:
@@ -2384,12 +2439,32 @@ done"""
             failure = str(error)
             raise
         finally:
+            cleanup_failure = None
             try:
-                if rto_handle is not None:
-                    self.cancel_sql_rto_probe(rto_handle)
+                try:
+                    if rto_handle is not None:
+                        self.cancel_sql_rto_probe(rto_handle)
+                finally:
+                    try:
+                        self.restore_faults()
+                    finally:
+                        try:
+                            cleanup_native_probes(native_probes.values())
+                        finally:
+                            if pd_down:
+                                self.restore_steady_scheduling()
+            except Exception as error:
+                cleanup_failure = str(error)
+                raise
+            finally:
                 self.save(result_name, {"schema_version": 1, "at": utc(),
                           "pd_down": pd_down, "fault_store": store_id,
+                          "fault_started": fault_started, "cleanup_verified": cleanup_failure is None,
+                          "cleanup_failure": cleanup_failure,
+                          "post_restore_verification_artifact": verification_name,
                           "before_membership_sha256": before.get("membership_sha256"),
+                          "expected_commit_before_fault": expected,
+                          "expected_data_persisted_before_fault": expected_data,
                           "affected_region_ids": sorted(affected), "protocol_full_ready": ready,
                           "not_recovered": sorted(set(affected) - set(ready)), "failure": failure,
                           "witness_leader_observed_region_ids": sorted(witnessed),
@@ -2397,15 +2472,19 @@ done"""
                           "replacement_requested": replace_full, "replacement_full_ready": replacements,
                           "not_replaced": sorted(set(affected) - set(replacements)) if replace_full else None,
                           "read_write_rto": rto_result,
+                          "native_read_write": {"artifact": "node-fault-pd-down-native-progress.json",
+                              "target_region_ids": sorted(native_probes), "verified": native_results,
+                              "not_verified": sorted(set(native_probes) - set(native_results)),
+                              "scope": "prewritten transaction completion, not fresh SQL TSO availability"} if pd_down else None,
                           "read_write_rto_blocker": ("PD is unavailable; SQL/TiDB requires TSO, so only protocol RTO is measured"
                                                      if pd_down else None if rto_result is not None
                                                      else "targeted SQL RTO probe did not complete"),
                           "observation_seconds": time.monotonic() - started, "local_samples": samples})
-            finally:
-                self.restore_faults()
         actual = self.sql(f"SELECT HEX(v) value FROM `{self.database}`.`probe` WHERE id={canary}")
         if actual != checksum:
             raise RuntimeError("post-PD-restore SQL canary changed across the Full node fault")
+        if pd_down and self.sql(density_verification_sql) != density_checksum:
+            raise RuntimeError("acknowledged density-table data changed across the PD-down Full node fault")
         self.record("post-restore-sql-canary", result=actual, protocol_region_count=len(affected),
                     read_write_rto=rto_result)
         self.wait(lambda: all(self.compatible(region) for region in self.region_inventory()),
@@ -2413,6 +2492,8 @@ done"""
         self.census()
         self.capture_metrics("after-node-fault")
         self.capture_storage("after-node-fault")
+        self.save(verification_name, {"at": utc(), "verified": True, "fault_store": store_id,
+                  "canary": checksum, "density_checksum": density_checksum})
 
     def smoke(self):
         self.phase_name = "smoke"

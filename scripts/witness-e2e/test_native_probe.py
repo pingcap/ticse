@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from native_probe import NativeWriteProbe, install_probe, require_idle
+from native_probe import NativeWriteProbe, install_probe, require_idle, restore_native_transactions
 
 
 class Fixture:
@@ -272,6 +272,52 @@ class NativeProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "remaining lifetime"):
             self.probe.commit_and_read()
         self.assertNotIn("commit", self.e.events)
+
+    def test_commit_window_is_validated_before_starting_a_group_fault(self):
+        self.prepare()
+        before = list(self.e.events)
+        self.probe.validate_commit_window(600)
+        self.assertEqual(self.e.events, before)
+        for timeout in [0, 601]:
+            with self.subTest(timeout=timeout), self.assertRaisesRegex(RuntimeError, 'unbounded'):
+                self.probe.validate_commit_window(timeout)
+        self.probe.plan['prewritten_at_unix_seconds'] -= 1200
+        with self.assertRaisesRegex(RuntimeError, 'remaining lifetime'):
+            self.probe.validate_commit_window(600)
+        self.assertEqual(self.e.events, before)
+
+    def test_restart_cleans_all_journals_before_restoring_pd_scheduling(self):
+        self.prepare()
+        self.e.stop()
+        restored = []
+
+        def restore_schedule():
+            self.assertFalse(self.e.stopped)
+            journal = json.loads((self.e.directory / self.probe.journal_name).read_text())
+            self.assertEqual(journal['phase'], 'cleaned')
+            restored.append(True)
+
+        with mock.patch.object(self.e, 'restore_faults', side_effect=self.e.restore, create=True), \
+                mock.patch.object(self.e, 'restore_steady_scheduling', side_effect=restore_schedule, create=True):
+            labels = restore_native_transactions(self.e, self.e.installation)
+        self.assertEqual(labels, ['default'])
+        self.assertEqual(restored, [True])
+        self.assertFalse(self.e.locked)
+
+    def test_bad_journal_does_not_skip_recovery_of_other_owned_transactions(self):
+        self.prepare()
+        bad = json.loads((self.e.directory / self.probe.journal_name).read_text())
+        bad['identity']['owner_uid'] = 'another-owner'
+        bad['label'] = 'foreign'
+        path = self.e.directory / 'native-write-foreign-journal.json'
+        path.write_text(json.dumps(bad))
+        with mock.patch.object(self.e, 'restore_faults', side_effect=self.e.restore, create=True), \
+                mock.patch.object(self.e, 'restore_steady_scheduling', create=True) as schedule, \
+                self.assertRaisesRegex(RuntimeError, 'another experiment'):
+            restore_native_transactions(self.e, self.e.installation)
+        schedule.assert_called_once()
+        self.assertEqual(json.loads((self.e.directory / self.probe.journal_name).read_text())['phase'], 'cleaned')
+        self.assertEqual(json.loads(path.read_text()), bad)
 
     def test_transport_timeout_retries_an_idempotent_commit(self):
         self.prepare()

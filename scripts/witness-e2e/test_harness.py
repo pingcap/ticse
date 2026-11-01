@@ -1307,6 +1307,15 @@ class GroupedProfileTests(unittest.TestCase):
                     exp.node_fault(1,pd_down=False,timeout=10)
                 census.assert_not_called();sql.assert_not_called();kubectl.assert_not_called();pd.assert_not_called()
 
+    def test_fault_preflight_rejects_an_unresolved_steady_workload(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp, _ = self.grouped(Path(raw))
+            exp.save('steady-intent-active.json', {'schema_version': 1})
+            with mock.patch.object(exp, 'census') as census, \
+                    self.assertRaisesRegex(RuntimeError, 'unresolved steady window'):
+                exp.fault_preflight()
+            census.assert_not_called()
+
     def test_frozen_fault_result_rejects_before_cluster_access(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,_=self.grouped(Path(raw))
@@ -1348,22 +1357,227 @@ class GroupedProfileTests(unittest.TestCase):
             self.assertEqual(sorted(proof['replacement_full_ready']),['100','101'])
             self.assertEqual(proof['not_replaced'],[])
 
-    def test_pd_down_uses_only_local_protocol_samples_until_restore(self):
-        with tempfile.TemporaryDirectory() as raw:
-            exp,regions=self.grouped(Path(raw));exp.state['pd_pods']=['tc-pd-0']
-            before={'region_count':2,'membership_sha256':'membership','regions':regions,'watermarks':{rid:[{'commit_index':100,'data_persisted_log_index':80,'is_witness':False}] for rid in [100,101]}}
-            pd_stopped=[False]
-            def suspend(pod,*args):
-                if pod=='tc-pd-0':pd_stopped[0]=True
-            def sql(text):
-                self.assertFalse(pd_stopped[0],'no fresh TSO during PD outage')
-                return [{'value':'canary'}]
-            with mock.patch.object(exp,'fault_preflight',return_value=before),mock.patch.object(exp,'sql',side_effect=sql),mock.patch.object(exp,'capture_metrics'),mock.patch.object(exp,'capture_storage'),mock.patch.object(exp,'isolate'),mock.patch.object(exp,'suspend',side_effect=suspend),mock.patch.object(exp,'restore_faults',side_effect=lambda:pd_stopped.__setitem__(0,False)),mock.patch.object(exp,'pd',side_effect=RuntimeError('PD unavailable')),mock.patch.object(exp,'record'),mock.patch.object(exp,'remote',side_effect=lambda script,value:self.batch(value)),mock.patch.object(exp,'region_inventory',return_value=regions),mock.patch.object(exp,'census'):
-                exp.node_fault(1,pd_down=True,timeout=10)
-            self.assertFalse(pd_stopped[0])
-            proof=json.loads((exp.directory/'node-fault-pd-down.json').read_text())
+    @contextlib.contextmanager
+    def native_node_fault_case(self, directory):
+        exp, regions = self.grouped(directory)
+        exp.state['pd_pods'] = ['tc-pd-0']
+        before = {'region_count': 2, 'membership_sha256': 'membership', 'regions': regions,
+                  'watermarks': {rid: [{'commit_index': 100, 'data_persisted_log_index': 80,
+                                       'is_witness': False}] for rid in [100, 101]}}
+        events = []
+        stopped = [False]
+        probes = {}
+
+        def prepare(region_id, **kwargs):
+            self.assertFalse(stopped[0])
+            self.assertEqual(kwargs['region']['id'], region_id)
+            self.assertEqual(kwargs['table'], run.DENSITY_TABLE)
+            self.assertEqual(kwargs['anchor_table'], 'probe')
+            self.assertEqual(kwargs['anchor_row'], 1)
+            events.append(('prepare', region_id))
+
+        def commit(region_id, **kwargs):
+            self.assertTrue(stopped[0], 'native writes must run before restoring Full/PD')
+            self.assertEqual(kwargs['failed_store'], 1)
+            self.assertGreater(kwargs['timeout'], 0)
+            self.assertLessEqual(kwargs['timeout'], 10)
+            events.append(('commit-read', region_id))
+            return {'region_id': region_id, 'pd_down': True, 'value_sha256': 'c' * 64}
+
+        def cleanup(region_id):
+            self.assertFalse(stopped[0], 'restore processes before touching SQL cleanup')
+            events.append(('cleanup', region_id))
+
+        for region_id in [100, 101]:
+            probe = mock.Mock(spec=run.NativeWriteProbe)
+            probe.plan = {'label': 'node-pd-down-r' + str(region_id)}
+            probe.journal_name = 'native-write-' + probe.plan['label'] + '-journal.json'
+            probe.prepare.side_effect = lambda rid=region_id, **kwargs: prepare(rid, **kwargs)
+            probe.commit_and_read.side_effect = lambda rid=region_id, **kwargs: commit(rid, **kwargs)
+            probe.cleanup.side_effect = lambda rid=region_id: cleanup(rid)
+            probes[region_id] = probe
+
+        def sql(text):
+            self.assertFalse(stopped[0], 'no SQL/TSO during PD outage')
+            events.append(('sql', text))
+            return [{'value': 'canary'}]
+
+        def suspend(pod, *args):
+            events.append(('suspend', pod))
+            if pod == 'tc-pd-0':
+                stopped[0] = True
+
+        def restore():
+            events.append(('restore', None))
+            stopped[0] = False
+
+        patches = {
+            'fault_preflight': {'return_value': before}, 'sql': {'side_effect': sql},
+            'fault_probe_rows': {'return_value': {100: 0, 101: 8}},
+            'native_write_probe': {'side_effect': lambda label: probes[int(label.removeprefix('node-pd-down-r'))]},
+            'freeze_steady_scheduling': {}, 'restore_steady_scheduling': {},
+            'capture_metrics': {}, 'capture_storage': {}, 'isolate': {},
+            'suspend': {'side_effect': suspend}, 'restore_faults': {'side_effect': restore},
+            'pd': {'side_effect': RuntimeError('PD unavailable')}, 'record': {},
+            'remote': {'side_effect': lambda script, value: self.batch(value)},
+            'region_inventory': {'return_value': regions}, 'census': {},
+        }
+        with contextlib.ExitStack() as stack:
+            handles = {name: stack.enter_context(mock.patch.object(exp, name, **kwargs))
+                       for name, kwargs in patches.items()}
+            yield exp, before, probes, events, handles
+        self.assertFalse(stopped[0])
+
+    def test_pd_down_verifies_native_write_on_every_affected_application_region(self):
+        with tempfile.TemporaryDirectory() as raw, self.native_node_fault_case(Path(raw)) as case:
+            exp, _, probes, events, handles = case
+            exp.node_fault(1, pd_down=True, timeout=10)
+            proof = json.loads((exp.directory / 'node-fault-pd-down.json').read_text())
             self.assertIsNone(proof['read_write_rto'])
-            self.assertIn('TSO',proof['read_write_rto_blocker'])
+            self.assertIn('TSO', proof['read_write_rto_blocker'])
+            self.assertTrue(proof['fault_started'])
+            self.assertTrue(proof['cleanup_verified'])
+            self.assertEqual(proof['native_read_write']['not_verified'], [])
+            self.assertEqual(sorted(proof['native_read_write']['verified']), ['100', '101'])
+            verification = json.loads((exp.directory / proof['post_restore_verification_artifact']).read_text())
+            self.assertTrue(verification['verified'])
+            handles['freeze_steady_scheduling'].assert_called_once_with('fault-node-pd-down', freeze_recovery=True)
+            handles['restore_steady_scheduling'].assert_called_once()
+            for rid, probe in probes.items():
+                probe.validate_commit_window.assert_called_once_with(10)
+                self.assertLess(events.index(('prepare', rid)), events.index(('suspend', 'pod-1')))
+                self.assertLess(events.index(('commit-read', rid)), events.index(('restore', None)))
+                self.assertLess(events.index(('restore', None)), events.index(('cleanup', rid)))
+
+    def test_native_prepare_failure_restores_every_partly_prepared_transaction(self):
+        with tempfile.TemporaryDirectory() as raw, self.native_node_fault_case(Path(raw)) as case:
+            exp, _, probes, events, handles = case
+            probes[101].prepare.side_effect = RuntimeError('uncertain second prewrite')
+            with self.assertRaisesRegex(RuntimeError, 'uncertain second prewrite'):
+                exp.node_fault(1, pd_down=True, timeout=10)
+            handles['isolate'].assert_not_called()
+            handles['suspend'].assert_not_called()
+            for probe in probes.values():
+                probe.cleanup.assert_called_once()
+            handles['restore_steady_scheduling'].assert_called_once()
+            proof = json.loads((exp.directory / 'node-fault-pd-down.json').read_text())
+            self.assertFalse(proof['fault_started'])
+            self.assertTrue(proof['cleanup_verified'])
+
+    def test_group_native_commit_failure_restores_faults_and_cleans_all_rows(self):
+        with tempfile.TemporaryDirectory() as raw, self.native_node_fault_case(Path(raw)) as case:
+            exp, _, probes, events, handles = case
+            probes[101].commit_and_read.side_effect = RuntimeError('second Region cannot commit')
+            with self.assertRaisesRegex(RuntimeError, 'cannot commit'):
+                exp.node_fault(1, pd_down=True, timeout=10)
+            for probe in probes.values():
+                probe.cleanup.assert_called_once()
+            proof = json.loads((exp.directory / 'node-fault-pd-down.json').read_text())
+            self.assertEqual(proof['native_read_write']['not_verified'], [101])
+            self.assertEqual(sorted(proof['native_read_write']['verified']), ['100'])
+            self.assertIn('cannot commit', proof['failure'])
+            self.assertTrue(proof['cleanup_verified'])
+
+    def test_native_cleanup_failure_does_not_skip_other_rows_or_schedule_restore(self):
+        with tempfile.TemporaryDirectory() as raw, self.native_node_fault_case(Path(raw)) as case:
+            exp, _, probes, events, handles = case
+            probes[100].cleanup.side_effect = RuntimeError('first row cleanup unavailable')
+            with self.assertRaisesRegex(RuntimeError, 'first row cleanup unavailable'):
+                exp.node_fault(1, pd_down=True, timeout=10)
+            probes[101].cleanup.assert_called_once()
+            handles['restore_steady_scheduling'].assert_called_once()
+            proof = json.loads((exp.directory / 'node-fault-pd-down.json').read_text())
+            self.assertFalse(proof['cleanup_verified'])
+            self.assertIn('first row cleanup unavailable', proof['cleanup_failure'])
+
+    def test_pd_down_fault_requires_the_entire_acknowledged_density_checksum_after_cleanup(self):
+        with tempfile.TemporaryDirectory() as raw, self.native_node_fault_case(Path(raw)) as case:
+            exp, _, probes, events, handles = case
+            sql = handles['sql'].side_effect
+            checksums = [0]
+
+            def changed_checksum(statement):
+                result = sql(statement)
+                if 'SUM(CRC32(v))' in statement:
+                    checksums[0] += 1
+                    return [{'checksum': checksums[0]}]
+                return result
+
+            handles['sql'].side_effect = changed_checksum
+            with self.assertRaisesRegex(RuntimeError, 'density-table data changed'):
+                exp.node_fault(1, pd_down=True, timeout=10)
+            self.assertFalse((exp.directory / 'node-fault-pd-down-post-restore.json').exists())
+            for probe in probes.values():
+                probe.cleanup.assert_called_once()
+
+    def test_native_membership_change_or_expiring_lock_rejects_before_full_fault(self):
+        for reason in ['membership', 'lock']:
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as raw, \
+                    self.native_node_fault_case(Path(raw)) as case:
+                exp, before, probes, events, handles = case
+                if reason == 'membership':
+                    changed = {**before, 'membership_sha256': 'changed'}
+                    handles['fault_preflight'].side_effect = [before, before, changed]
+                else:
+                    probes[100].validate_commit_window.side_effect = RuntimeError('insufficient lock lifetime')
+                with self.assertRaises(RuntimeError):
+                    exp.node_fault(1, pd_down=True, timeout=10)
+                handles['isolate'].assert_not_called()
+                handles['suspend'].assert_not_called()
+                for probe in probes.values():
+                    probe.cleanup.assert_called_once()
+
+    def test_native_prewrite_advances_the_required_protocol_commit_boundary(self):
+        with tempfile.TemporaryDirectory() as raw, self.native_node_fault_case(Path(raw)) as case:
+            exp, before, probes, events, handles = case
+            prepared = copy.deepcopy(before)
+            for values in prepared['watermarks'].values():
+                values[0]['commit_index'] = 110
+            handles['fault_preflight'].side_effect = [before, before, prepared]
+            samples = [0]
+
+            def remote(script, value):
+                samples[0] += 1
+                reply = json.loads(self.batch(value))
+                if samples[0] > 1:
+                    for item in reply:
+                        item['state'].update(applied_index=110, persisted_index=110)
+                return json.dumps(reply)
+
+            handles['remote'].side_effect = remote
+            with mock.patch.object(run.time, 'sleep'):
+                exp.node_fault(1, pd_down=True, timeout=10)
+            self.assertGreaterEqual(samples[0], 2)
+            proof = json.loads((exp.directory / 'node-fault-pd-down.json').read_text())
+            self.assertEqual(proof['expected_commit_before_fault'], {'100': 110, '101': 110})
+
+    def test_all_native_regions_share_one_fault_deadline(self):
+        with tempfile.TemporaryDirectory() as raw, self.native_node_fault_case(Path(raw)) as case:
+            exp, _, probes, events, handles = case
+            elapsed = [0]
+
+            def commit(region_id, **kwargs):
+                self.assertEqual(kwargs['timeout'], 10 if region_id == 100 else 4)
+                elapsed[0] += 6
+                return {'region_id': region_id, 'pd_down': True}
+
+            for rid, probe in probes.items():
+                probe.commit_and_read.side_effect = lambda region_id=rid, **kwargs: commit(region_id, **kwargs)
+            with mock.patch.object(run.time, 'monotonic', side_effect=lambda: elapsed[0]), \
+                    self.assertRaisesRegex(RuntimeError, 'shared node-fault deadline'):
+                exp.node_fault(1, pd_down=True, timeout=10)
+            proof = json.loads((exp.directory / 'node-fault-pd-down.json').read_text())
+            self.assertEqual(proof['native_read_write']['not_verified'], [101])
+            for probe in probes.values():
+                probe.cleanup.assert_called_once()
+
+    def test_pd_down_deadline_must_fit_the_prepared_transaction_window(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp, _ = self.grouped(Path(raw))
+            with mock.patch.object(exp, 'fault_preflight') as preflight, \
+                    self.assertRaisesRegex(ValueError, '1..600'):
+                exp.node_fault(1, pd_down=True, timeout=601)
+            preflight.assert_not_called()
 
     def test_fault_result_journal_failure_still_restores_exact_owned_faults(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -1840,6 +2054,38 @@ class ComparisonTests(unittest.TestCase):
                 'total_average_cpu_cores']['witness'],.45)
             self.assertAlmostEqual(result['runtime_process_usage']['comparison'][
                 'total_average_cpu_cores']['control'],.6)
+
+    def test_fault_comparison_rejects_failed_cleanup_even_after_protocol_recovery(self):
+        for mutation in [{'cleanup_verified': False}, {'cleanup_failure': 'unresolved transaction'},
+                         {'fault_started': False}]:
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as raw:
+                witness, _ = self.paired(Path(raw))
+                self.add_fault(witness, 'pd-down', [100, 101], [2.0, 3.0])
+                path = witness / 'node-fault-pd-down.json'
+                result = {**json.loads(path.read_text()), **mutation}
+                path.write_text(json.dumps(result))
+                density = json.loads((witness / 'density.json').read_text())
+                with self.assertRaisesRegex(RuntimeError, 'cleanup failed'):
+                    compare.validate_fault(witness, density, 'pd-down')
+
+    def test_fault_comparison_requires_the_referenced_post_restore_verification(self):
+        with tempfile.TemporaryDirectory() as raw:
+            witness, _ = self.paired(Path(raw))
+            self.add_fault(witness, 'pd-down', [100, 101], [2.0, 3.0])
+            path = witness / 'node-fault-pd-down.json'
+            result = json.loads(path.read_text())
+            artifact = 'node-fault-pd-down-post-restore.json'
+            result['post_restore_verification_artifact'] = artifact
+            path.write_text(json.dumps(result))
+            density = json.loads((witness / 'density.json').read_text())
+            with self.assertRaisesRegex(RuntimeError, 'cannot read valid'):
+                compare.validate_fault(witness, density, 'pd-down')
+            for verified, fault_store in [(False, 1), (True, 999)]:
+                (witness / artifact).write_text(json.dumps({'verified': verified, 'fault_store': fault_store}))
+                with self.assertRaisesRegex(RuntimeError, 'verification failed'):
+                    compare.validate_fault(witness, density, 'pd-down')
+            (witness / artifact).write_text(json.dumps({'verified': True, 'fault_store': 1}))
+            self.assertEqual(compare.validate_fault(witness, density, 'pd-down')['affected_region_count'], 2)
 
     def test_comparison_selects_matching_named_density_and_steady_stages(self):
         with tempfile.TemporaryDirectory() as raw:

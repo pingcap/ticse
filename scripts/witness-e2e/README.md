@@ -382,6 +382,9 @@ python3 scripts/witness-e2e/compare.py \
 # Low-density runs only; run the live-PD case after steady-state measurement.
 python3 scripts/witness-e2e/run.py node-fault --directory "$RUN_DIR" \
   --fault-store "$FULL_STORE_ID" --fault-timeout 180
+# Install the cached-only native client before any PD-down recovery case.
+python3 scripts/witness-e2e/run.py install-native-probe --directory "$RUN_DIR" \
+  --native-probe-binary "$PROBE_BINARY" --native-probe-build-proof "$PROBE_BUILD_PROOF"
 python3 scripts/witness-e2e/run.py node-fault --directory "$RUN_DIR" \
   --fault-store "$FULL_STORE_ID" --fault-timeout 180 --pd-down
 python3 scripts/witness-e2e/run.py recover-log --directory "$RUN_DIR" --pd-down
@@ -524,8 +527,37 @@ every target row and reports per-row failures, recovery upper bounds, and the
 maximum success gap. The bound deliberately includes injection time; a zero
 observed outage means no client operation failed and must be read together with
 the reported observation gap. Run this mutating probe after the steady workload.
-With `--pd-down`, no SQL probe runs because TiDB needs PD/TSO; `read_write_rto`
-stays null while local diagnostics still measure protocol recovery.
+With `--pd-down`, install the [cached-only MVCC probe](kv-probe/README.md)
+first. Before stopping processes the controller freezes replica/merge and
+leader/Region/hot scheduling, saves the full density-table checksum, and prepares
+one independent transaction per affected application Region. An unlocked row
+in the separate `probe` table provides real commit/read timestamps after each
+prewrite. A fresh census must keep the same membership and cover the prewrites.
+All locks must have enough lifetime for the fault window before injection.
+
+The controller verifies Commit/Get through cached Full routes while the failed
+Full and every PD process remain stopped. These transactions share one deadline
+of at most 600 seconds, including protocol recovery; each result retains the
+original outage clock. `native_read_write` and the native progress artifact
+record their exact Region coverage. No SQL probe runs during the PD outage;
+`read_write_rto` stays null because this does not prove fresh SQL/TSO availability.
+The current comparison report still scopes its PD-down RTO distribution to
+protocol recovery; native outcomes are retained separately.
+
+Cleanup resumes the exact owned processes before resolving every transaction,
+attempts all rows even when one fails, and restores the original scheduling
+configuration. Post-restore checksum and health verification has a separate
+artifact; a fault result cannot pass comparison without its referenced proof.
+After a controller crash, stop the old controller and run:
+
+```bash
+python3 scripts/witness-e2e/native_probe.py cleanup-all --directory "$RUN_DIR"
+```
+
+This resumes journals only from the same namespace/owner/binary, including a
+partly prepared transaction, then restores scheduling. The private native plan
+lists the per-Region labels and journal names. High-density profiles continue
+to reject fault injection, and unresolved steady windows block fault preflight.
 The two modes use separate immutable result/progress files, so they cannot
 overwrite one another; rerunning the same mode requires a new run directory.
 

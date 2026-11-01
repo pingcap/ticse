@@ -90,6 +90,16 @@ python3 native_probe.py cleanup --directory "$RUN_DIR" \
   --label log-recovery-pd-down
 ```
 
-The grouped `node-fault` native write integration is still pending. These
-commands do not establish new SQL transactions while TSO is unavailable, and
+Grouped low-density `node-fault --pd-down` also uses this lifecycle, with one
+independent transaction per affected density-table Region and an unlocked
+`probe` row as the timestamp anchor. It rechecks membership and commit
+watermarks after prewrite, validates every lock's lifetime before injection,
+and applies one shared fault deadline to all Commit/Get operations. It restores
+processes before cleaning every row and restoring PD scheduling. The full
+density checksum is verified after cleanup.
+
+For a stopped controller with multiple journals, `native_probe.py cleanup-all`
+restores owned faults, attempts every valid owned journal, reports invalid or
+foreign journals without modifying them, and restores the scheduling journal.
+These commands do not establish new SQL transactions while TSO is unavailable;
 remote PD-unavailable validation of the new wiring has not run yet.

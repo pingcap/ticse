@@ -37,6 +37,15 @@ finally:
 '''
 
 
+def validate_installation(experiment, installation):
+    """Bind the native executable path and digest to this namespace and owner."""
+    if (installation.get("namespace") != experiment.state["namespace"]
+            or installation.get("owner_uid") != experiment.state["owner_uid"]
+            or not re.fullmatch(r"[0-9a-f]{64}", installation.get("binary_sha256", ""))
+            or installation.get("remote_path") != "/tmp/witness-kv-probe-" + installation["binary_sha256"][:16]):
+        raise RuntimeError("native probe installation identity mismatch")
+
+
 class NativeWriteProbe:
     """Keep preparation durable before RPCs; the fault phase never calls PD/SQL.
 
@@ -53,11 +62,7 @@ class NativeWriteProbe:
         if not re.fullmatch(r"[a-z0-9-]{1,64}", label):
             raise ValueError("invalid native probe label")
         self.journal_name = self.JOURNAL if label == "default" else "native-write-" + label + "-journal.json"
-        if (installation.get("namespace") != self.e.state["namespace"]
-                or installation.get("owner_uid") != self.e.state["owner_uid"]
-                or not re.fullmatch(r"[0-9a-f]{64}", installation.get("binary_sha256", ""))
-                or installation.get("remote_path") != "/tmp/witness-kv-probe-" + installation["binary_sha256"][:16]):
-            raise RuntimeError("native probe installation identity mismatch")
+        validate_installation(self.e, installation)
         self.identity = {key: self.e.state[key] for key in ("run_id", "namespace", "owner_uid", "tikv_sha", "pd_sha")}
         path = self.e.directory / self.journal_name
         if path.exists():
@@ -256,17 +261,21 @@ case "$(awk '{print $3}' "/proc/$1/stat")" in T|t) echo stopped;; *) exit 1;; es
             if observed != "stopped":
                 raise RuntimeError("native fault gate did not observe a stopped process")
 
+    def validate_commit_window(self, timeout):
+        """Check preparation and remaining lock lifetime without starting the fault."""
+        if self.plan["phase"] not in ("prepared", "commit-pending", "committed") or not 0 < timeout <= 600:
+            raise RuntimeError("native transaction is not prepared or timeout is unbounded")
+        age = time.time() - self.plan["prewritten_at_unix_seconds"]
+        if age < -60 or age + timeout + 30 >= 1800:
+            raise RuntimeError("native prewrite lock has insufficient remaining lifetime")
+
     def commit_and_read(self, *, timeout=120, failed_store=None):
         """Prove a new committed value; the fault mode requires verified suspension.
 
         The elapsed interval starts after this call verifies the fault gate.
         The outer fault controller must also retain its original outage clock.
         """
-        if self.plan["phase"] not in ("prepared", "commit-pending", "committed") or not 0 < timeout <= 600:
-            raise RuntimeError("native transaction is not prepared or timeout is unbounded")
-        age = time.time() - self.plan["prewritten_at_unix_seconds"]
-        if age < -60 or age + timeout + 30 >= 1800:
-            raise RuntimeError("native prewrite lock has insufficient remaining lifetime")
+        self.validate_commit_window(timeout)
         if failed_store is not None:
             self.verify_stopped(failed_store)
         started = time.monotonic()
@@ -332,6 +341,44 @@ case "$(awk '{print $3}' "/proc/$1/stat")" in T|t) echo stopped;; *) exit 1;; es
         self.save("cleaned")
 
 
+def cleanup_native_probes(probes):
+    """Attempt every journaled transaction cleanup even if an earlier row fails."""
+    failures = []
+    for probe in probes:
+        try:
+            probe.cleanup()
+        except Exception as error:
+            failures.append(probe.journal_name + ": " + str(error))
+    if failures:
+        raise RuntimeError("native transaction cleanup failed: " + "; ".join(failures))
+
+
+def restore_native_transactions(experiment, installation):
+    """Resume all owned transaction journals after a stopped controller, then restore scheduling."""
+    experiment.restore_faults()
+    probes = []
+    failures = []
+    for path in sorted(experiment.directory.glob("native-write*-journal.json")):
+        try:
+            journal = json.loads(path.read_text())
+            probe = NativeWriteProbe(experiment, installation, resume=True, label=journal.get("label", "default"))
+            if probe.journal_name != path.name:
+                raise RuntimeError("native journal filename does not match its label")
+            probes.append(probe)
+        except Exception as error:
+            failures.append(path.name + ": " + str(error))
+    try:
+        try:
+            cleanup_native_probes(probes)
+        except Exception as error:
+            failures.append(str(error))
+    finally:
+        experiment.restore_steady_scheduling()
+    if failures:
+        raise RuntimeError("native journal recovery failed: " + "; ".join(failures))
+    return [probe.plan.get("label", "default") for probe in probes]
+
+
 def require_idle(experiment):
     """Reject an active or unresolved steady write window and any active fault."""
     if experiment.suspended or experiment.policies:
@@ -384,7 +431,7 @@ def install_probe(experiment, binary, build_proof):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("smoke", "prepare", "commit", "cleanup"))
+    parser.add_argument("command", choices=("smoke", "prepare", "commit", "cleanup", "cleanup-all"))
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--anchor-table", choices=("probe", "density_probe"), default="probe")
     parser.add_argument("--anchor-row", type=int, default=100)
@@ -396,12 +443,19 @@ def main():
 
     experiment = Experiment(args.directory)
     experiment.verify_owner()
+    if args.command in ("cleanup", "cleanup-all"):
+        experiment.restore_faults()
     installation = json.loads((args.directory / "artifacts/cached-kv-probe-install.json").read_text())
-    probe = NativeWriteProbe(experiment, installation, resume=args.command in ("commit", "cleanup"), label=args.label)
+    validate_installation(experiment, installation)
     actual = experiment.kubectl(["exec", experiment.state["client_pod"], "-c", "benchtoolset", "--",
                                  "sha256sum", installation["remote_path"]]).split()[0]
     if actual != installation["binary_sha256"]:
         raise RuntimeError("native probe binary changed after installation")
+    if args.command == "cleanup-all":
+        labels = restore_native_transactions(experiment, installation)
+        print(json.dumps({"cleaned_labels": labels, "schedule_restored": True}))
+        return
+    probe = NativeWriteProbe(experiment, installation, resume=args.command in ("commit", "cleanup"), label=args.label)
     if args.command in ("prepare", "smoke"):
         require_idle(experiment)
         if args.command == "prepare":
@@ -429,7 +483,6 @@ def main():
         experiment.save("native-write-pd-down.json", result)
         print(json.dumps(result))
     else:
-        experiment.restore_faults()
         probe.cleanup()
         print(json.dumps({"phase": probe.plan["phase"]}))
 

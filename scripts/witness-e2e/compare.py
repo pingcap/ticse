@@ -137,6 +137,17 @@ def validate_fault(directory, density, mode):
         raise RuntimeError("node-fault membership differs from the frozen density layout")
     if result.get("failure") is not None or result.get("not_recovered") != []:
         raise RuntimeError("node-fault did not recover every affected Region")
+    if (result.get("fault_started") is False or result.get("cleanup_verified") is False
+            or result.get("cleanup_failure") is not None):
+        raise RuntimeError("node-fault was not injected or its owned cleanup failed")
+    verification_path = result.get("post_restore_verification_artifact")
+    if verification_path is not None:
+        if verification_path != "node-fault-" + mode + "-post-restore.json":
+            raise RuntimeError("node-fault post-restore verification path is invalid")
+        verification = load(directory, verification_path)
+        if (verification.get("verified") is not True
+                or verification.get("fault_store") != result.get("fault_store")):
+            raise RuntimeError("node-fault post-restore verification failed")
     affected = result.get("affected_region_ids")
     ready = result.get("protocol_full_ready")
     if (not isinstance(affected, list) or not affected
