@@ -1415,20 +1415,20 @@ impl<'a> PeerMsgHandler<'a> {
         // before sealing; the ordinary GC tick defers to the Store owner.
         // Wait for the whole checkpoint rather than truncating at each apply
         // cursor increment, which would exceed the finite GC-round quote.
-        let gc_target = if recovery_only {
-            if self.peer.pending_merge_state.is_none()
-                && self.peer.get_store().parent_id().is_none()
-                && !self.ctx.global.engines.raft.has_dependents(region_id)
-                && self.peer.witness_pressure.as_ref().is_some_and(|pressure| {
-                    pressure.should_gc_checkpointed_prefix(&self.ctx.cfg)
-                })
-            {
-                self.peer.get_store().data_persisted_log_index().unwrap_or_default()
-            } else {
-                0
-            }
-        } else {
+        let optional_checkpoint_gc = recovery_only
+            && follows_full
+            && self.peer.pending_merge_state.is_none()
+            && self.peer.get_store().parent_id().is_none()
+            && !self.ctx.global.engines.raft.has_dependents(region_id)
+            && self.peer.witness_pressure.as_ref().is_some_and(|pressure| {
+                pressure.should_gc_checkpointed_prefix(&self.ctx.cfg)
+            });
+        let gc_target = if !recovery_only {
             required
+        } else if optional_checkpoint_gc {
+            self.peer.get_store().data_persisted_log_index().unwrap_or_default()
+        } else {
+            0
         };
         if self.peer.get_store().truncated_index() < gc_target {
             if self.peer.get_store().witness_gc_limit().unwrap_or_default() < gc_target {
