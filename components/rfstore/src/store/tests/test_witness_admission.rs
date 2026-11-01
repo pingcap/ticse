@@ -190,7 +190,8 @@ fn test_local_recovery_rejects_unpriced_store_topology_without_mutation() {
     assert!(
         error
             .to_string()
-            .contains("quoted Store topology completion")
+            .contains("quoted Store topology completion"),
+        "unexpected local admission rejection: {error}"
     );
     assert_eq!(durable_states(&engines.raft), before);
     mark_shutdown();
