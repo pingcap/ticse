@@ -811,10 +811,14 @@ class Experiment:
             raise RuntimeError("TCMS submission returned an unexpected dryrun or allocated identity")
         return plan_id, execution_id
 
-    def verify_plan_fields(self, request, response):
-        """Check the complete testbed, ready step and queue lifetime without exposing secrets."""
-        require_requested_fields({key: request[key] for key in
-                                  ("name", "type", "testbed", "steps", "is_steps", "waitTimeout")}, response)
+    def verify_plan_fields(self, request, response, *, dryrun=False):
+        """Check testbed fields and TCMS's canonical one-shot metadata without exposing secrets."""
+        expected = {key: request[key] for key in ("type", "testbed", "steps", "is_steps")}
+        expected["name"] = request["name"] + "@one_shot"
+        # TCMS dryrun builds an unsaved plan whose queue timeout is zero.
+        # The actual persisted plan must preserve the requested queue bound.
+        expected["waitTimeout"] = 0 if dryrun else request["waitTimeout"]
+        require_requested_fields(expected, response)
 
     def dryrun(self):
         """Validate and retain the normalized server plan without allocating resources."""
@@ -823,7 +827,7 @@ class Experiment:
                             "POST", "/api/v1/plans?dryrun=true", request)
         self.save("submission-dryrun.json", response)
         self.submission_ids(response, dryrun=True)
-        self.verify_plan_fields(request, response)
+        self.verify_plan_fields(request, response, dryrun=True)
         return {"verified": True, "allocated": False,
                 "creation_wait_timeout": response["testbed"]["creationWaitTimeout"],
                 "creation_retry_count": response["testbed"]["creationRetryCnt"]}

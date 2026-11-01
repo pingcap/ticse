@@ -23,6 +23,9 @@ class SubmissionTests(unittest.TestCase):
     def response(self, experiment, *, dryrun=False):
         value = copy.deepcopy(experiment.plan_request())
         value.pop("priority")  # Priority belongs to the execution, not the saved plan.
+        value["name"] += "@one_shot"
+        if dryrun:
+            value["waitTimeout"] = 0
         value["testbed"]["hooks"] = {}
         value["id"] = 0 if dryrun else 777
         value["planExecutionURL"] = "https://tcms.pingcap.net/dashboard/executions/plan/" + ("0" if dryrun else "123")
@@ -62,6 +65,7 @@ class SubmissionTests(unittest.TestCase):
             lambda value: value["testbed"].update(creationWaitTimeout="30m0s"),
             lambda value: value["testbed"]["items"].pop(),
             lambda value: value["steps"][0].update(caseName="another-case"),
+            lambda value: value.update(name="another-plan@one_shot"),
         ]
         for mutate in mutations:
             with self.subTest(mutation=mutate), tempfile.TemporaryDirectory() as raw:
@@ -183,6 +187,7 @@ class SubmissionTests(unittest.TestCase):
             lambda plan, execution: plan["testbed"].pop("creationRetryCnt"),
             lambda plan, execution: plan["testbed"].update(creationWaitTimeout="30m0s"),
             lambda plan, execution: plan.update(id=778),
+            lambda plan, execution: plan.update(waitTimeout=3600),
             lambda plan, execution: execution.update(id=124),
             lambda plan, execution: execution["plan"].update(id=778),
             lambda plan, execution: execution.update(resourcepoolID=1),

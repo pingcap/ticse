@@ -277,7 +277,7 @@ immediately before `create`; a passing sample is evidence for that point in
 time, not a reservation.
 
 `dryrun` sends `POST /api/v1/plans?dryrun=true` without allocating a testbed.
-It verifies the complete normalized testbed, ready step and queue lifetime,
+It verifies the complete normalized testbed and ready step,
 including `creationWaitTimeout=60m` and explicit `creationRetryCnt=0`. Older
 `tcctl testbed create` versions drop unknown manifest fields and override the
 timeout; do not use that command for this profile.
@@ -289,6 +289,9 @@ plan and execution and checks every requested testbed field, pool, and original
 priority before accepting an assignment. Added server defaults are permitted;
 changed or missing requested fields fail without printing credential values.
 Request, response and complete server plan remain private mode-0600 files.
+TCMS appends `@one_shot` to the submitted plan name. Its unsaved dryrun plan
+reports a zero queue timeout; the actual persisted plan must retain the
+requested queue timeout, which is checked separately during adoption.
 
 The controller then polls its unique testbed
 assignment, verifies pool ID/name plus the unique run prefix, and runs
