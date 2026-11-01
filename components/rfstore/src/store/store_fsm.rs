@@ -1997,6 +1997,9 @@ impl<'a> StoreMsgHandler<'a> {
         apply_region
     }
 
+    /// Store ticks remain runnable while a witness owner is active or frozen.
+    /// Keep RFEngine writes out of this path: persistent maintenance must use
+    /// an admitted peer event, not borrow the Store owner's physical claim.
     fn on_tick(&mut self) {
         self.store.ticker.update_store_ticker(&self.ctx.cfg);
         self.store.ticker.tick_clock();

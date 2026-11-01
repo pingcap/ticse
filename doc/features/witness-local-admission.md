@@ -21,11 +21,18 @@ whole ShardMeta checkpoint to be control-applied, rather than truncating at
 each cursor increment. A temporary W leader and topology dependencies retain
 their existing pins. Retirement alone never requires or discards older logs.
 
+After selection, both Full-drain and recovery-only owners use the same Store
+dispatch fence: only the active source peer may produce persistent work.
+Foreign or frozen callbacks wait without hiding owned IO/apply completions.
+Store ticks and unreachable notifications remain runnable: they update memory,
+report liveness or route work back to admitted peer events, and never write
+RFEngine directly. Ticks start only after the Store's Start notification.
+
 ## Peer event consumers
 
-| Input | Persistent effects | Recovery-only admission/dispatch |
+| Input | Persistent effects | Admission / Store owner dispatch |
 | --- | --- | --- |
-| Tick | Election hard state/no-op, control progress, checkpoint GC | Select before dispatch when a local window is needed. A rejected Tick is discarded and a later periodic Tick retries. |
+| Tick | Election hard state/no-op, control progress, checkpoint GC | Select before local control when needed. Only active source ticks run under an owner; foreign/frozen or rejected ticks retry periodically. |
 | Vote, PreVote, TimeoutNow and election replies | Term/vote/no-op or recovery messages | May select a fresh local bundle without an idle one or a Full plan. Selection precedes Raft step. |
 | Append/Heartbeat | Commit/preprocessing and optional new entries | Existing owner whitelist applies. Local owners admit no new business or Full flush commands; retained suffix retries and canonical no-ops remain bounded. |
 | ApplyResult | Durable control cursor and Store topology notification | Runs for the active owner. Reliable callbacks for another Region or a frozen owner remain queued. |
@@ -43,13 +50,14 @@ owner. Other Raft packets and periodic ticks are retransmittable.
 
 ## Store event consumers
 
-| Input | While a recovery-only owner is held |
+| Input | While a Full-drain or recovery-only owner is held |
 | --- | --- |
 | ApplyResult for the active owner | Runs, including the owned control-cursor publication and subsequent Ready. |
 | ApplyResult for another peer or a frozen owner | Preserved in a separate queue, allowing an owned completion behind it to run. |
 | ApplyResult after physical clear | Requests a peer control event to select the next local window if required before Store mutation. |
 | Read-only lookups, diagnostics, startup notifications, Stop | Remain runnable. |
-| Optional Tick and retransmittable Store Raft input | Regenerated or retried while the recovery-only window is held. |
+| Tick and StoreUnreachable | Run without RFEngine writes, including PD heartbeats while the owner is frozen. Any routed peer mutation must pass the peer fence. |
+| Retransmittable Store Raft input | Retried after the selected window. |
 | Other state-changing Store work | Preserved until the window retires. |
 
 ## Remaining boundaries
@@ -66,7 +74,8 @@ reapplying their metadata; older topology or unknown metadata callbacks are
 rejected before selection. Only the later, unprocessed interval is projected.
 
 Fresh-peer/snapshot admission without an initialized local checkpoint,
-standalone Store maintenance between owners, the broader Full-drain producer
-matrix, and safe cleanup of retired generation counters remain unfinished.
+optional peer maintenance between owners, owned Full-drain topology cleanup
+and the remaining producer matrix, and safe cleanup of retired generation
+counters remain unfinished.
 The peer/Store event tables above cover this local entry point; they do not
 replace a complete repository-wide `applied_index`/leader-side-effect audit.

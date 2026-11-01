@@ -1336,7 +1336,7 @@ impl RaftWorker {
                 self.deferred_store_msg = Some(msg);
                 break;
             }
-            if self.defer_store_msg_for_local_owner(&msg) {
+            if self.defer_store_msg_for_witness_owner(&msg) {
                 if !matches!(&msg, StoreMsg::Tick | StoreMsg::RaftMessage(_)) {
                     self.deferred_owner_store_msgs.push_back(msg);
                 }
@@ -1360,8 +1360,7 @@ impl RaftWorker {
         }
         self.deferred_owner_store_msgs.extend(previously_deferred);
         if !self.witness_pre_step.is_blocked()
-            && !self.has_unconfirmed_witness_owner()
-            && !self.local_recovery_owner_held()
+            && self.store_fsm.start_time.is_some()
             && self.store_fsm.last_tick.saturating_elapsed().as_millis() as u64
                 > self.store_fsm.tick_millis
         {
@@ -1383,23 +1382,16 @@ impl RaftWorker {
             })
     }
 
-    fn local_recovery_owner_held(&self) -> bool {
-        self.ctx
-            .global
-            .witness_drain_owner
-            .as_ref()
-            .and_then(|owner| owner.record())
-            .is_some_and(|record| record.is_recovery_only())
-    }
-
     /// Do not let an unrelated Store message hide the owned apply completion
     /// behind it. Reliable work goes to a separate queue; network retries and
     /// optional periodic ticks can be regenerated.
-    fn defer_store_msg_for_local_owner(&mut self, message: &StoreMsg) -> bool {
+    fn defer_store_msg_for_witness_owner(&mut self, message: &StoreMsg) -> bool {
         if self.has_unconfirmed_witness_owner() {
             return !matches!(
                 message,
-                StoreMsg::GetRegionsInRange { .. }
+                StoreMsg::Tick
+                    | StoreMsg::StoreUnreachable { .. }
+                    | StoreMsg::GetRegionsInRange { .. }
                     | StoreMsg::GetRegionById { .. }
                     | StoreMsg::LatencyInspect { .. }
                     | StoreMsg::Stop
@@ -1411,16 +1403,15 @@ impl RaftWorker {
             .witness_drain_owner
             .as_ref()
             .and_then(|owner| owner.record().map(|record| (owner, record)));
-        if let Some((owner, record)) = owner
-            .as_ref()
-            .filter(|(_, record)| record.is_recovery_only())
-        {
+        if let Some((owner, record)) = owner.as_ref() {
             return match message {
                 StoreMsg::ApplyResult { region_id, peer_id } => {
                     (*region_id, *peer_id) != (record.region_id(), record.peer_id())
                         || owner.phase(record.id()) != Some(DrainPhase::Active)
                 }
-                StoreMsg::PeerStartupActivated(_)
+                StoreMsg::Tick
+                | StoreMsg::StoreUnreachable { .. }
+                | StoreMsg::PeerStartupActivated(_)
                 | StoreMsg::PeerStartupConnected(_)
                 | StoreMsg::GetRegionsInRange { .. }
                 | StoreMsg::GetRegionById { .. }
@@ -1721,7 +1712,7 @@ impl RaftWorker {
     /// Keep reliable callbacks for other Regions without blocking this
     /// owner's independent IO/apply completions. Inspect each queued inbox at
     /// most once per round so a deferred Region cannot spin at the head.
-    fn defer_peer_input_for_local_owner(&mut self, inbox: &mut PeerInbox) -> bool {
+    fn defer_peer_input_for_witness_owner(&mut self, inbox: &mut PeerInbox) -> bool {
         let record = self
             .ctx
             .global
@@ -1730,10 +1721,7 @@ impl RaftWorker {
             .and_then(|owner| owner.record().map(|record| (owner, record)));
         let fsm = inbox.peer.peer_fsm.lock().unwrap();
         let region_id = fsm.peer.region_id;
-        let blocked = if let Some((owner, record)) = record
-            .as_ref()
-            .filter(|(_, record)| record.is_recovery_only())
-        {
+        let blocked = if let Some((owner, record)) = record.as_ref() {
             (record.region_id(), record.peer_id()) != (region_id, fsm.peer.peer_id())
                 || owner.phase(record.id()) != Some(DrainPhase::Active)
         } else {
@@ -2024,7 +2012,7 @@ impl RaftWorker {
                     inboxes.push_front(inbox);
                     break;
                 }
-                if self.defer_peer_input_for_local_owner(&mut inbox) {
+                if self.defer_peer_input_for_witness_owner(&mut inbox) {
                     if !inbox.msgs.is_empty() {
                         inboxes.push_back(inbox);
                     }
@@ -5028,7 +5016,10 @@ mod tests {
             );
             assert!(owner.record().unwrap().io_used().ready_batches > 0);
         }
-        if matches!(input, TestWitnessSelectorInput::LocalTick) {
+        if matches!(
+            input,
+            TestWitnessSelectorInput::LocalTick | TestWitnessSelectorInput::FullPlan
+        ) {
             let control_result = || MsgApplyResult {
                 peer_id: 1,
                 results: VecDeque::new(),
@@ -5037,6 +5028,57 @@ mod tests {
                 bucket_stat: None,
                 encryption_paused_index: None,
             };
+
+            // A second peer on the same engine cannot campaign or publish an
+            // apply cursor through this Store's selected physical claim.
+            let mut foreign = PeerFsm::replicate(
+                1,
+                &cfg,
+                engines.clone(),
+                2,
+                peer.peer_fsm
+                    .lock()
+                    .unwrap()
+                    .peer
+                    .region()
+                    .get_region_epoch()
+                    .clone(),
+                tikv_util::store::new_witness_peer(1, 21),
+                worker.ctx.global.read_scheduler.clone(),
+            )
+            .unwrap();
+            foreign.peer.need_campaign = true;
+            let foreign = PeerStates::new(Applier::new_from_peer(&foreign), foreign);
+            worker.ctx.insert_peer(2, foreign.clone());
+            let observed = Arc::new(AtomicBool::new(false));
+            let observer = observed.clone();
+            let mut foreign_apply = control_result();
+            foreign_apply.peer_id = 21;
+            worker.process_received_inboxes(
+                vec![PeerInbox {
+                    peer: foreign.clone(),
+                    msgs: vec![
+                        Box::new(PeerMsg::Tick),
+                        Box::new(PeerMsg::ApplyResult(foreign_apply)),
+                        Box::new(PeerMsg::CasualMessage(
+                            CasualMessage::WitnessE2eRegionState {
+                                callback: Box::new(move |_| {
+                                    observer.store(true, Ordering::SeqCst);
+                                }),
+                            },
+                        )),
+                    ],
+                }],
+                &mut [],
+            );
+            assert!(observed.load(Ordering::SeqCst));
+            assert!(foreign.peer_fsm.lock().unwrap().peer.need_campaign);
+            assert_eq!(worker.deferred_peer_inboxes.len(), 1);
+            assert!(matches!(
+                worker.deferred_peer_inboxes[0].msgs[0].as_ref(),
+                PeerMsg::ApplyResult(_)
+            ));
+
             // An unrelated Store completion must not hide the owned cursor
             // publication queued behind it, even with ordinary IO fenced.
             peer.peer_fsm
@@ -5101,12 +5143,33 @@ mod tests {
                 &mut [],
             );
             assert!(observed.load(Ordering::SeqCst));
-            assert_eq!(worker.deferred_peer_inboxes.len(), 1);
+            assert_eq!(worker.deferred_peer_inboxes.len(), 2);
+            let owned_inbox = worker
+                .deferred_peer_inboxes
+                .iter()
+                .find(|inbox| inbox.peer.peer_fsm.lock().unwrap().region_id() == 1)
+                .unwrap();
             assert!(matches!(
-                worker.deferred_peer_inboxes[0].msgs[0].as_ref(),
+                owned_inbox.msgs[0].as_ref(),
                 PeerMsg::ApplyResult(_)
             ));
             assert_eq!(owner.record().unwrap().io_used().ready_batches, before);
+
+            // Periodic Store heartbeats have no RFEngine write. A frozen
+            // window must not hide Store liveness from PD or spend owner IO.
+            let (pd_scheduler, mut pd_tasks) = tikv_util::worker::dummy_scheduler();
+            worker.ctx.global.pd_scheduler = pd_scheduler;
+            worker.ctx.cfg.pd_store_heartbeat_tick_interval =
+                worker.ctx.cfg.raft_base_tick_interval;
+            worker.store_fsm.start_time = Some(tikv_util::time::get_time());
+            worker.store_fsm.last_tick = Instant::now() - Duration::from_secs(5);
+            worker.handle_store_msg();
+            assert!(matches!(
+                pd_tasks.recv_timeout(Duration::from_secs(1)).unwrap(),
+                Some(PdTask::StoreHeartbeat { .. })
+            ));
+            assert_eq!(owner.record().unwrap().io_used().ready_batches, before);
+            assert_eq!(worker.deferred_owner_store_msgs.len(), 1);
         }
         io_sender.send(None).unwrap();
         io_thread.join().unwrap();

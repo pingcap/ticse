@@ -1803,6 +1803,10 @@ checkpoint through its quoted GC round before sealing; it must not spend a new
 round at every control-cursor increment. See
 [`witness-local-admission.md`](../../doc/features/witness-local-admission.md)
 for event consumers and the unfinished topology/Store-producer boundaries.
+Full-drain and recovery-only windows share the foreign/frozen peer and Store
+callback fence. Store ticks remain runnable for liveness: they must never write
+RFEngine directly, and any persistent maintenance must return through an
+admitted peer event. Deferred foreign work cannot hide an owned completion.
 Heartbeat admission is required because Full publishes the plan
 only after W has acknowledged the sealed source, when normal Raft replication
 has no new entry to send. A
