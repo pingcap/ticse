@@ -3235,23 +3235,46 @@ mod tests {
         engine.write(baseline).unwrap();
         engine.add_dependent(1, 99);
         let candidate = DrainOwnerRecord::recovery_candidate(
-            &region, 1, 6,
-            DrainStart { data_persisted_index: 1, truncated_index: 0, last_index: 1 },
+            &region,
+            1,
+            6,
+            DrainStart {
+                data_persisted_index: 1,
+                truncated_index: 0,
+                last_index: 1,
+            },
             previous.limits().io,
-        ).unwrap();
+        )
+        .unwrap();
         let id = candidate.id();
-        assert_eq!(owner.try_select(candidate, &engine).unwrap(), DrainSelection::Selected(id));
+        assert_eq!(
+            owner.try_select(candidate, &engine).unwrap(),
+            DrainSelection::Selected(id)
+        );
         let mut noop = Entry::default();
         noop.set_index(2);
         noop.set_term(7);
         let mut batch = WriteBatch::new();
         batch.append_raft_log(1, 1, 0, &noop);
-        let token = owner.prepare_ready(id, DrainReady {
-            number: 1, term: 7, epoch: region.get_region_epoch(), entries: &[noop.clone()], recovery_control: false,
-        }, &mut batch).unwrap();
+        let token = owner
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: 1,
+                    term: 7,
+                    epoch: region.get_region_epoch(),
+                    entries: &[noop.clone()],
+                    recovery_control: false,
+                },
+                &mut batch,
+            )
+            .unwrap();
         let progress = DrainReclaimProgress {
-            data_persisted_index: 1, control_applied_index: 2, truncated_index: 0,
-            has_parent: true, has_dependents: true,
+            data_persisted_index: 1,
+            control_applied_index: 2,
+            truncated_index: 0,
+            has_parent: true,
+            has_dependents: true,
         };
         assert!(!owner.logical_reclaim_ready(id, progress));
         engine.write(batch).unwrap();
@@ -3261,13 +3284,22 @@ mod tests {
         assert!(owner.freeze_for_seal(id, progress).unwrap());
         let (mut worker, sender) = new_test_drain_io_worker(&engine, &owner);
         let worker_thread = std::thread::spawn(move || worker.run());
-        sender.send(Some(IoWorkerTask::SealWitnessOwner { owner_id: id })).unwrap();
+        sender
+            .send(Some(IoWorkerTask::SealWitnessOwner { owner_id: id }))
+            .unwrap();
         wait_for_drain(|| owner.record().is_none());
         sender.send(None).unwrap();
         worker_thread.join().unwrap();
 
-        assert!(engine.get_state(0, rfengine::DRAIN_OWNER_STATE_KEY).is_none());
-        assert_eq!(engine.get_state(0, &root_key).unwrap().as_ref(), roots.as_slice());
+        assert!(
+            engine
+                .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+                .is_none()
+        );
+        assert_eq!(
+            engine.get_state(0, &root_key).unwrap().as_ref(),
+            roots.as_slice()
+        );
         assert_eq!(engine.get_raft_entry(1, 1).unwrap(), original);
         assert_eq!(engine.get_raft_entry(1, 2).unwrap(), noop);
         assert_eq!(engine.get_peer_stats(1).truncated_idx, 0);
@@ -4262,21 +4294,44 @@ mod tests {
         let region = fsm.peer.region().clone();
         let term = fsm.peer.term();
         let pressure = fsm.peer.witness_pressure.as_mut().unwrap();
-        pressure.receive_request(term, region.get_region_epoch(), message.get_witness_log_pressure());
-        assert!(pressure.record_drain_owner(term, region.get_region_epoch(), plan_id, previous.id()));
+        pressure.receive_request(
+            term,
+            region.get_region_epoch(),
+            message.get_witness_log_pressure(),
+        );
+        assert!(pressure.record_drain_owner(
+            term,
+            region.get_region_epoch(),
+            plan_id,
+            previous.id()
+        ));
         let candidate = DrainOwnerRecord::recovery_candidate(
-            &region, 1, term,
-            DrainStart { data_persisted_index: 0, truncated_index: 0, last_index: fsm.peer.get_store().last_index() },
+            &region,
+            1,
+            term,
+            DrainStart {
+                data_persisted_index: 0,
+                truncated_index: 0,
+                last_index: fsm.peer.get_store().last_index(),
+            },
             previous.limits().io,
-        ).unwrap();
+        )
+        .unwrap();
         owner.try_select(candidate, &engine).unwrap();
         assert!(fsm.peer.bind_witness_drain_owner(&worker.ctx, &message));
-        let response = fsm.peer.witness_pressure.as_ref().unwrap().response(
-            term, region.get_region_epoch(), 5, 0, 5, &worker.ctx.cfg,
-        ).unwrap();
+        let response = fsm
+            .peer
+            .witness_pressure
+            .as_ref()
+            .unwrap()
+            .response(term, region.get_region_epoch(), 5, 0, 5, &worker.ctx.cfg)
+            .unwrap();
         assert!(response.get_accepted_drain_plan_id().is_empty());
         assert!(response.get_drain_owner_id().is_empty());
-        assert_ne!(response.get_level(), kvproto::raft_serverpb::WitnessLogPressureLevel::Normal);
+        assert_ne!(
+            response.get_level(),
+            kvproto::raft_serverpb::WitnessLogPressureLevel::Normal
+        );
         drop(fsm);
         tikv_util::thread_group::mark_shutdown();
     }

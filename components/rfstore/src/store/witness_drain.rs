@@ -815,7 +815,10 @@ impl StoreDrainOwner {
         }
         let triggering_ready = current.record.io_used.ready_batches == 0;
         if current.record.is_recovery_only()
-            && ready.entries.iter().any(|entry| !is_witness_recovery_noop(entry))
+            && ready
+                .entries
+                .iter()
+                .any(|entry| !is_witness_recovery_noop(entry))
         {
             return Err(tikv_util::box_err!(
                 "local witness recovery cannot append business or Full control"
@@ -1931,12 +1934,18 @@ mod tests {
         let candidate = recovery_candidate(1, 6);
         let id = candidate.id();
         let recovery_limits = candidate.limits.recovery_io;
-        assert_eq!(owner.try_select(candidate, &engine).unwrap(), DrainSelection::Selected(id));
+        assert_eq!(
+            owner.try_select(candidate, &engine).unwrap(),
+            DrainSelection::Selected(id)
+        );
         assert!(owner.idle_bundle.lock().unwrap().is_none());
         let record = owner.record().unwrap();
         assert!(record.is_recovery_only());
         assert!(record.limits.io.uncompressed_bytes > recovery_limits.uncompressed_bytes);
-        assert_eq!(record.limits.recovery_io.ready_batches, recovery_limits.ready_batches);
+        assert_eq!(
+            record.limits.recovery_io.ready_batches,
+            recovery_limits.ready_batches
+        );
         let region = crate::store::initial_region(1, 1, 1);
 
         for context in [vec![], crate::store::ProposalContext::CONTROL.to_vec()] {
@@ -1948,23 +1957,48 @@ mod tests {
             let mut batch = WriteBatch::new();
             batch.append_raft_log(1, 1, 0, &entry);
             let before = batch.estimated_size();
-            owner.prepare_ready(id, DrainReady {
-                number: 1, term: 6, epoch: region.get_region_epoch(), entries: &[entry], recovery_control: false,
-            }, &mut batch).unwrap_err();
+            owner
+                .prepare_ready(
+                    id,
+                    DrainReady {
+                        number: 1,
+                        term: 6,
+                        epoch: region.get_region_epoch(),
+                        entries: &[entry],
+                        recovery_control: false,
+                    },
+                    &mut batch,
+                )
+                .unwrap_err();
             assert_eq!(batch.estimated_size(), before);
             assert_eq!(owner.record().unwrap().io_used(), OwnerIoUsage::default());
             assert_eq!(owner.phase(id), Some(DrainPhase::Active));
         }
 
         let mut batch = WriteBatch::new();
-        let token = owner.prepare_ready(id, DrainReady {
-            number: 1, term: 6, epoch: region.get_region_epoch(), entries: &[], recovery_control: false,
-        }, &mut batch).unwrap();
+        let token = owner
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: 1,
+                    term: 6,
+                    epoch: region.get_region_epoch(),
+                    entries: &[],
+                    recovery_control: false,
+                },
+                &mut batch,
+            )
+            .unwrap();
         engine.write(batch).unwrap();
         owner.on_persisted(token);
         let mut batch = WriteBatch::new();
-        batch.set_state(1, 1, 0, rfengine::WITNESS_APPLY_STATE_KEY,
-            &crate::store::RaftApplyState::new(5, 6).marshal());
+        batch.set_state(
+            1,
+            1,
+            0,
+            rfengine::WITNESS_APPLY_STATE_KEY,
+            &crate::store::RaftApplyState::new(5, 6).marshal(),
+        );
         let token = owner.prepare_state_write(id, &mut batch).unwrap();
         engine.write(batch).unwrap();
         owner.on_persisted(token);
@@ -1975,8 +2009,17 @@ mod tests {
         drop(owner);
         drop(engine);
 
-        let engine = RfEngine::open_with_io_budget(directory.path(), &RfEngineConfig::default(), None, None,
-            IoAdmissionConfig { minimum_free: 0, admission_headroom: 0 }).unwrap();
+        let engine = RfEngine::open_with_io_budget(
+            directory.path(),
+            &RfEngineConfig::default(),
+            None,
+            None,
+            IoAdmissionConfig {
+                minimum_free: 0,
+                admission_headroom: 0,
+            },
+        )
+        .unwrap();
         let owner = StoreDrainOwner::load(&engine).unwrap();
         let restored = owner.record().unwrap();
         assert_eq!(restored.id(), id);
@@ -1986,16 +2029,36 @@ mod tests {
         owner.restore_bundle(id, &engine).unwrap();
         for number in 1..=recovery_limits.ready_batches - 2 {
             let mut batch = WriteBatch::new();
-            let token = owner.prepare_ready(id, DrainReady {
-                number, term: 7, epoch: region.get_region_epoch(), entries: &[], recovery_control: false,
-            }, &mut batch).unwrap();
+            let token = owner
+                .prepare_ready(
+                    id,
+                    DrainReady {
+                        number,
+                        term: 7,
+                        epoch: region.get_region_epoch(),
+                        entries: &[],
+                        recovery_control: false,
+                    },
+                    &mut batch,
+                )
+                .unwrap();
             engine.write(batch).unwrap();
             owner.on_persisted(token);
         }
         let mut denied = WriteBatch::new();
-        owner.prepare_ready(id, DrainReady {
-            number: recovery_limits.ready_batches, term: 8, epoch: region.get_region_epoch(), entries: &[], recovery_control: false,
-        }, &mut denied).unwrap_err();
+        owner
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: recovery_limits.ready_batches,
+                    term: 8,
+                    epoch: region.get_region_epoch(),
+                    entries: &[],
+                    recovery_control: false,
+                },
+                &mut denied,
+            )
+            .unwrap_err();
         assert_eq!(owner.phase(id), Some(DrainPhase::Failed));
         mark_shutdown();
     }
