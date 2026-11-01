@@ -6,7 +6,7 @@
 //! Immutable recovery keys isolate new references from in-flight GC requests.
 //! The collector must list each candidate page before collecting references.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, convert::TryInto};
 
 use kvengine::{
     ENCRYPTION_META_KEY, TXN_FILE_REF,

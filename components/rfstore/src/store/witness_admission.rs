@@ -21,6 +21,7 @@ use kvproto::{
     raft_serverpb::{MergeState, PeerState, RaftMessage},
 };
 use protobuf::Message;
+use uuid::Uuid;
 use raft_proto::eraftpb::{self, Entry, EntryType};
 use rfengine::{MAX_PREPAID_WAL_BATCH_SIZE, OwnerIoLimits, RfEngine, WriteBatch};
 use tikv_util::box_err;
