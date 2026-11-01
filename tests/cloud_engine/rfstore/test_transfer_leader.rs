@@ -198,6 +198,218 @@ enum WitnessRecoveryAdmission {
     Local,
 }
 
+#[test]
+fn test_log_store_recovers_parent_when_child_campaigns_first_without_pd() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use futures::executor::block_on;
+    use kvproto::raft_cmdpb::{AdminCmdType, AdminRequest, SplitRequest};
+    use raft::eraftpb::MessageType;
+    use rfstore::store::{ColdRegionPolicy, load_engine_meta, load_last_peer_state};
+    use tikv_util::{HandyRwLock, config::ReadableDuration, store::new_witness_peer};
+    use txn_types::Key;
+
+    let mut cluster = new_node_cluster(0, 3);
+    cluster.cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(10);
+    cluster.cfg.raft_store.raft_election_timeout_ticks = 2000;
+    cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(100);
+    cluster.cfg.raft_store.witness_pressure_sample_interval = ReadableDuration::millis(20);
+    cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::secs(60);
+    cluster.cfg.raft_store.cold_region.policy = ColdRegionPolicy::Enabled;
+    let pd = cluster.pd_client.clone();
+    pd.disable_default_operator();
+    let parent_id = start_recovery_cluster(&mut cluster, true);
+    pd.must_add_peer(parent_id, new_peer(3, 3));
+    pd.must_add_peer(parent_id, new_witness_peer(2, 2));
+    cluster.must_put(b"a-base", b"baseline");
+    cluster.must_put(b"z-base", b"baseline");
+    must_get_equal(&cluster.get_engine(3), parent_id, b"z-base", b"baseline");
+    let parent = pd.get_region(b"z-base").unwrap();
+
+    // F3 stays before the split. Child initial-flush entries cannot reach W,
+    // so its metadata still needs the parent's retained log prefix.
+    let block_parent_logs = Arc::new(AtomicBool::new(true));
+    cluster.sim.wl().add_recv_filter(
+        3,
+        Box::new(
+            RegionPacketFilter::new(parent_id, 3)
+                .direction(Direction::Recv)
+                .msg_type(MessageType::MsgAppend)
+                .msg_type(MessageType::MsgSnapshot)
+                .when(block_parent_logs.clone()),
+        ),
+    );
+    let child_id = 100;
+    let block_child_logs = Arc::new(AtomicBool::new(true));
+    cluster.sim.wl().add_recv_filter(
+        2,
+        Box::new(
+            RegionPacketFilter::new(child_id, 2)
+                .direction(Direction::Recv)
+                .msg_type(MessageType::MsgAppend)
+                .when(block_child_logs.clone()),
+        ),
+    );
+    cluster.must_put(b"a-lag", b"acknowledged");
+    cluster.must_put(b"z-lag", b"acknowledged");
+    let mut split = SplitRequest::default();
+    split.set_split_key(Key::from_raw(b"m").into_encoded());
+    split.set_new_region_id(child_id);
+    split.set_new_peer_ids(
+        parent
+            .get_peers()
+            .iter()
+            .map(|peer| 100 + peer.get_store_id())
+            .collect(),
+    );
+    split.set_right_derive(true);
+    let mut admin = AdminRequest::default();
+    admin.set_cmd_type(AdminCmdType::BatchSplit);
+    admin.mut_splits().mut_requests().push(split);
+    let mut request = new_admin_request(parent_id, parent.get_region_epoch(), admin);
+    request.mut_header().set_peer(new_peer(1, 1));
+    let response = cluster
+        .call_command(request, Duration::from_secs(5))
+        .unwrap();
+    assert!(!response.get_header().has_error(), "{:?}", response);
+    let started = std::time::Instant::now();
+    let child = loop {
+        if let Some(state) = load_last_peer_state(&cluster.get_raft_engine(2), 102) {
+            let region = state.get_region();
+            if load_engine_meta(
+                &cluster.get_raft_engine(2),
+                102,
+                region.get_region_epoch().get_version(),
+            )
+            .is_some_and(|meta| {
+                meta.parent
+                    .as_ref()
+                    .is_some_and(|parent| parent.id == parent_id)
+            }) && local_region_leader(&cluster, child_id, 2).is_some()
+            {
+                break region.clone();
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "split child was not installed with its parent dependency"
+        );
+        sleep_ms(10);
+    };
+    assert!(cluster.get_raft_engine(2).has_dependents(parent_id));
+    let parent = pd.get_region(b"z-base").unwrap();
+
+    // No Full or PD can construct a new drain plan. Let the healthy sample
+    // expire, then explicitly campaign the dependent child before its parent.
+    pd.set_available(false);
+    block_on(pd.get_tso()).unwrap_err();
+    cluster.stop_node(1);
+    sleep_ms(200);
+    let started = std::time::Instant::now();
+    loop {
+        request_recovery_election(&mut cluster, &child, 2, 1);
+        if let Some(marker) = cluster
+            .get_raft_engine(2)
+            .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+        {
+            assert_eq!(u64::from_le_bytes(marker[..8].try_into().unwrap()), 6);
+            assert_eq!(
+                u64::from_le_bytes(marker[24..32].try_into().unwrap()),
+                child_id
+            );
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "child did not select local recovery first"
+        );
+        sleep_ms(10);
+    }
+
+    // Parent progress must bypass the dependent candidate's otherwise idle
+    // window, without converting W to Full or waiting for PD assistance.
+    block_parent_logs.store(false, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while local_region_leader(&cluster, parent_id, 3) != Some(3) {
+        request_recovery_election(&mut cluster, &parent, 2, 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "dependent child owner blocked parent recovery"
+        );
+        sleep_ms(20);
+    }
+    must_get_equal(&cluster.get_engine(3), parent_id, b"z-lag", b"acknowledged");
+    must_get_equal(&cluster.get_engine(3), child_id, b"a-lag", b"acknowledged");
+
+    // Once parent replay installs F3's child Shard, the data voter can win
+    // that Region too; all acknowledged keys and new writes remain available.
+    block_child_logs.store(false, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while cluster
+        .get_raft_engine(2)
+        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+        .is_some()
+    {
+        assert!(started.elapsed() < Duration::from_secs(15));
+        sleep_ms(10);
+    }
+    let started = std::time::Instant::now();
+    while local_region_leader(&cluster, child_id, 3) != Some(103) {
+        request_recovery_election(&mut cluster, &child, 3, 2);
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "child Full voter did not become ready"
+        );
+        sleep_ms(20);
+    }
+    let mut write = new_write_request(
+        child_id,
+        child.get_region_epoch().clone(),
+        new_put_cmd(b"a-after", b"available"),
+    );
+    write.mut_header().set_peer(new_peer(3, 103));
+    must_call_after_witness_pressure_ready(&cluster, write);
+    must_get_equal(&cluster.get_engine(3), child_id, b"a-after", b"available");
+    shard_must_not_exist(&cluster.get_engine(2), parent_id);
+    shard_must_not_exist(&cluster.get_engine(2), child_id);
+    block_on(pd.get_region_by_id(parent_id)).unwrap_err();
+    block_on(pd.get_tso()).unwrap_err();
+    pd.set_available(true);
+}
+
+fn request_recovery_election(
+    cluster: &mut Cluster<NodeCluster>,
+    region: &kvproto::metapb::Region,
+    target_store: u64,
+    source_store: u64,
+) {
+    let target = region
+        .get_peers()
+        .iter()
+        .find(|peer| peer.get_store_id() == target_store)
+        .unwrap();
+    let source = region
+        .get_peers()
+        .iter()
+        .find(|peer| peer.get_store_id() == source_store)
+        .unwrap();
+    let term = cluster
+        .raft_state(target_store, target.get_id())
+        .unwrap()
+        .get_term();
+    let mut message = kvproto::raft_serverpb::RaftMessage::default();
+    message.set_region_id(region.get_id());
+    message.set_region_epoch(region.get_region_epoch().clone());
+    message.set_from_peer(source.clone());
+    message.set_to_peer(target.clone());
+    let raft = message.mut_message();
+    raft.set_msg_type(raft::eraftpb::MessageType::MsgTimeoutNow);
+    raft.set_from(source.get_id());
+    raft.set_to(target.get_id());
+    raft.set_term(term);
+    cluster.send_raft_msg(message).unwrap();
+}
+
 /// Boots each dedicated Store with its actual immutable capability. The shared
 /// cluster configuration is restored after startup so later Full restarts keep
 /// their mode; a W restart explicitly restores LogOnly below.
