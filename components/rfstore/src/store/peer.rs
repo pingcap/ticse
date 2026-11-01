@@ -3311,10 +3311,10 @@ impl Peer {
             .iter()
             .any(witness_pressure::is_witness_recovery_noop)
             || ready
-            .entries()
-            .iter()
-            .chain(ready.committed_entries())
-            .all(witness_pressure::is_witness_recovery_noop);
+                .entries()
+                .iter()
+                .chain(ready.committed_entries())
+                .all(witness_pressure::is_witness_recovery_noop);
         enum OwnerReadyAdmission {
             None,
             Empty(witness_admission::WitnessReadyProjection),

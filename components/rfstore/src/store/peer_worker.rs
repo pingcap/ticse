@@ -4576,7 +4576,10 @@ mod tests {
         };
         {
             let mut fsm = peer.peer_fsm.lock().unwrap();
-            fsm.peer.raft_group.step(message.get_message().clone()).unwrap();
+            fsm.peer
+                .raft_group
+                .step(message.get_message().clone())
+                .unwrap();
             assert_eq!(fsm.peer.raft_group.raft.raft_log.last_index(), 7);
             assert_eq!(fsm.peer.raft_group.raft.raft_log.term(7).unwrap(), 7);
             assert_eq!(fsm.peer.raft_group.raft.raft_log.committed, 6);
@@ -4648,7 +4651,8 @@ mod tests {
         let mut retained = Entry::default();
         retained.set_index(6);
         retained.set_term(6);
-        let (batch, _, token) = prepare_test_drain_ready(&owner, &region, 1, 6, &[retained.clone()]);
+        let (batch, _, token) =
+            prepare_test_drain_ready(&owner, &region, 1, 6, &[retained.clone()]);
         engine.write(batch).unwrap();
         owner.on_persisted(token);
         {
@@ -4663,7 +4667,9 @@ mod tests {
             let mut message = kvproto::raft_serverpb::RaftMessage::default();
             message.set_region_id(1);
             message.mut_to_peer().set_id(1);
-            message.mut_message().set_msg_type(raft::eraftpb::MessageType::MsgAppend);
+            message
+                .mut_message()
+                .set_msg_type(raft::eraftpb::MessageType::MsgAppend);
             message.mut_message().set_from(2);
             message.mut_message().set_to(1);
             message.mut_message().set_term(term);
@@ -4706,7 +4712,10 @@ mod tests {
             let PeerMsg::RaftMessage(message) = *message else {
                 unreachable!();
             };
-            fsm.peer.raft_group.step(message.get_message().clone()).unwrap();
+            fsm.peer
+                .raft_group
+                .step(message.get_message().clone())
+                .unwrap();
         }
         assert_eq!(fsm.peer.raft_group.raft.raft_log.committed, 7);
         assert_eq!(fsm.peer.raft_group.raft.raft_log.term(7).unwrap(), 7);
