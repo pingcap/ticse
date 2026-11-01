@@ -297,7 +297,15 @@ fn test_log_store_recovers_parent_when_child_campaigns_first_without_pd() {
         sleep_ms(10);
     };
     assert!(cluster.get_raft_engine(2).has_dependents(parent_id));
-    let parent = pd.get_region(b"z-base").unwrap();
+    // The split response precedes PD's asynchronous parent heartbeat. Use
+    // W's installed epoch so this fault targets recovery, not stale routing.
+    let parent = load_last_peer_state(&cluster.get_raft_engine(2), 2)
+        .unwrap()
+        .take_region();
+    assert_eq!(
+        parent.get_region_epoch().get_version(),
+        child.get_region_epoch().get_version()
+    );
 
     // No Full or PD can construct a new drain plan. Let the healthy sample
     // expire, then explicitly campaign the dependent child before its parent.
