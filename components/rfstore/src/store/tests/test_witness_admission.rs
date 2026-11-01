@@ -1252,6 +1252,48 @@ fn test_witness_ready_projects_split_children_logs_and_final_hard_state() {
 }
 
 #[test]
+fn test_witness_snapshot_message_with_exhausted_owner_budget_is_delayed() {
+    let (engines, mut fsm, _directory) = fixture_with_io_budget(true);
+    let mut batch = WriteBatch::new();
+    batch.set_state(0, 0, 0, rfengine::IMMUTABLE_DFS_GC_REQUIRED_KEY, &[1]);
+    engines.raft.write(batch).unwrap();
+    let candidate = local_recovery_quote(&engines, &mut fsm).unwrap();
+    let id = candidate.id();
+    let owner = Arc::new(StoreDrainOwner::load(&engines.raft).unwrap());
+    assert_eq!(owner.try_select(candidate, &engines.raft).unwrap(), DrainSelection::Selected(id));
+    let mut context = crate::store::tests::new_test_raft_ctx(engines.clone(), None);
+    context.global.store.set_id(1);
+    context.global.witness_drain_owner = Some(owner.clone());
+    let mut change = fsm.peer.get_store().shard_meta.as_ref().unwrap().to_change_set();
+    let index = change.get_snapshot().get_data_sequence();
+    let mut message = eraftpb::Message::default();
+    message.set_msg_type(eraftpb::MessageType::MsgSnapshot);
+    message.set_from(1);
+    message.set_to(2);
+    message.set_term(fsm.peer.term());
+    message.mut_snapshot().mut_metadata().set_index(index);
+    for generation in 1..=super::super::file_refs::MAX_RECOVERY_SNAPSHOT_ROOTS_PER_TARGET {
+        change.set_sequence(generation as u64);
+        message.mut_snapshot().set_data(super::super::peer_storage::encode_snap_data(fsm.peer.region(), &change));
+        assert_eq!(fsm.peer.build_raft_messages(&mut context, vec![message.clone()]).len(), 1);
+        // Retiring every root leaves all concurrent slots empty. The finite
+        // owner nevertheless pays for each pin from the same original ticket.
+        assert!(super::super::file_refs::plan_recovery_snapshot_release(&engines.raft, &mut context.raft_wb, 1, 2, index).unwrap());
+        fsm.peer.get_store().write_witness_apply_state(&mut context.raft_wb);
+        let token = owner.prepare_state_write(id, &mut context.raft_wb).unwrap();
+        engines.raft.write(std::mem::take(&mut context.raft_wb)).unwrap();
+        owner.on_persisted(token);
+    }
+    change.set_sequence(99);
+    message.mut_snapshot().set_data(super::super::peer_storage::encode_snap_data(fsm.peer.region(), &change));
+    assert!(fsm.peer.build_raft_messages(&mut context, vec![message]).is_empty());
+    assert!(context.raft_wb.is_empty());
+    assert!(fsm.peer.get_store().snapshot_not_ready_peers.borrow().contains(&2));
+    assert_eq!(owner.phase(id), Some(super::super::witness_drain::DrainPhase::Active));
+    mark_shutdown();
+}
+
+#[test]
 fn test_witness_snapshot_projection_charges_selected_owner_before_marker_persists() {
     let (engines, mut fsm, _directory) = fixture_with_io_budget(true);
     let mut batch = WriteBatch::new();

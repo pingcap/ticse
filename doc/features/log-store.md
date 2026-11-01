@@ -37,6 +37,8 @@ member, data learner and participating PD/Scheduling member. Protocol 2 does not
 certify this path. Explicit Stores upgrade their durable fixed-role format
 before registration. Local format 3 preserves owner-lifetime snapshot-generation
 budgets across ACKs and restart; formats 1/2 upgrade without changing the role.
+Finish any older-format owner through its ordinary retirement protocol before
+upgrading; a retained owner claim blocks this format change.
 An older binary rejects the upgraded format before loading peers.
 The hardware role label remains `full-v1`/`log-only-v1`, independently of
 the software protocol. PD preserves each Store's advertised protocol minimum

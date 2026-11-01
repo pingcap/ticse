@@ -1732,6 +1732,9 @@ rewrites. Both Ready projection and online message construction use the actual
 selected owner, including before its first marker is durable. Exhaustion delays
 the snapshot instead of publishing an uncharged root or poisoning the owner.
 Explicit Store format 3 fences older writers that could ignore these counters.
+Upgrading an older format while its persistent owner claim remains is rejected:
+that owner's old physical quote did not fund generation records. Finish the
+ordinary all-copy retirement first; upgrading never clears or renews a claim.
 The typed complete-quote builder
 combines those bounds with the exact projected triggering Ready/local suffix,
 a conservative key-complete terminal tombstone bound, future flush work, and an
