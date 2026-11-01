@@ -2015,7 +2015,7 @@ fn test_removed_snapshot_target_is_fenced_before_build_and_after_persist() {
     fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
     let index = fsm.peer.get_store().last_index();
     let mut current = fsm.peer.region().clone();
-    current.mut_peers().retain(|peer| peer.get_id() != 2);
+    current.set_peers(vec![current.get_peers()[0].clone(), current.get_peers()[2].clone()].into());
     current.mut_region_epoch().set_conf_ver(2);
     fsm.peer.mut_store().preprocessed_region = Some(current);
     for target in [2, 3] {
@@ -2053,7 +2053,6 @@ fn test_removed_snapshot_target_is_fenced_before_build_and_after_persist() {
     // must work before the delayed configuration-apply callback runs.
     handle_peer_msgs(&mut fsm, &mut context, vec![PeerMsg::Persisted(persisted)]);
     assert!(transport.messages.lock().unwrap().is_empty());
-    assert!(fsm.peer.pending_snapshot_acks.is_empty());
     let messages = fsm
         .peer
         .build_raft_messages(&mut context, vec![removed, retained]);

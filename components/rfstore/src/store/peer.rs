@@ -4641,18 +4641,18 @@ impl PreprocessRef<'_> {
             self.tag(),
             !matches!(ctx.scene, PreprocessScene::Admission { .. }),
         ) {
-            if matches!(
-                ctx.scene,
-                PreprocessScene::Online { .. } | PreprocessScene::Admission { .. }
-            ) {
-                super::file_refs::plan_removed_recovery_snapshot_targets(
-                    ctx.raft,
-                    ctx.raft_wb,
-                    self.get_preprocessed_region(),
-                    &region,
-                );
-            }
             if region_has_peer(&region, self.peer_id()) {
+                if matches!(
+                    ctx.scene,
+                    PreprocessScene::Online { .. } | PreprocessScene::Admission { .. }
+                ) {
+                    super::file_refs::plan_removed_recovery_snapshot_targets(
+                        ctx.raft,
+                        ctx.raft_wb,
+                        self.get_preprocessed_region(),
+                        &region,
+                    );
+                }
                 write_peer_state(
                     ctx.raft_wb,
                     self.peer_id(),

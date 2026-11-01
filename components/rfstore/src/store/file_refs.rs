@@ -995,10 +995,12 @@ mod tests {
         cs.set_sequence(6);
         cs.mut_snapshot().set_data_sequence(6);
         for (region, target) in [(1, 2), (1, 3), (4, 2)] {
-            pin_recovery_snapshot(raft, region, target, 6, &cs).unwrap();
+            let mut root = cs.clone();
+            root.set_shard_id(region);
+            pin_recovery_snapshot(raft, region, target, 6, &root).unwrap();
         }
         let mut current = previous.clone();
-        current.mut_peers().retain(|peer| peer.get_id() != 2);
+        current.set_peers(vec![previous.get_peers()[0].clone(), previous.get_peers()[2].clone()].into());
         current.mut_region_epoch().set_conf_ver(2);
 
         // A private admission plan cannot release the durable GC root.
@@ -1058,6 +1060,7 @@ mod tests {
         wb.set_state(0, 0, 0, IMMUTABLE_DFS_GC_REQUIRED_KEY, &[1]);
         raft.write(wb).unwrap();
         let mut cs = ChangeSet::default();
+        cs.set_shard_id(1);
         cs.mut_snapshot().set_data_sequence(6);
         pin_recovery_snapshot(raft, 1, 2, 6, &cs).unwrap();
         let mut changed = previous.clone();
@@ -1105,6 +1108,7 @@ mod tests {
         write_peer_state(&mut batch, 1, &previous, PeerState::Normal, None);
         raft.write(batch).unwrap();
         let mut cs = ChangeSet::default();
+        cs.set_shard_id(1);
         cs.mut_snapshot().set_data_sequence(6);
         pin_recovery_snapshot(raft, 1, 2, 6, &cs).unwrap();
         let mut current = previous.clone();

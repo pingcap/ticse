@@ -1789,8 +1789,8 @@ identity, and ordered effects in the task token. The independent online pass
 must normalize unordered metadata on both sides and match that complete plan
 before publishing; a mismatch poisons the owner because live state may already
 have changed. The IO boundary checks the same binding again.
-Snapshot roots may also retire when committed membership preprocessing removes
-that exact target. Its root tombstone shares the Region metadata batch; source
+Snapshot roots may also retire when a retained source peer preprocesses a
+committed removal of that exact target. Its root tombstone shares the Region metadata batch; source
 removal, timeouts and voter/learner role changes do not suffice. Snapshot message
 construction and the post-persist callback both check the preprocessed member
 set, so delayed work cannot repin or send to the removed target before Raft's
