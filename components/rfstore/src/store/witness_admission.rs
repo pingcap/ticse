@@ -385,13 +385,14 @@ pub(crate) fn project_witness_pre_step_message(
 /// The caller must retain the Store frontier and enforce that finite input
 /// whitelist through publication; this candidate is not an IO permission.
 pub fn project_witness_local_recovery(
-    peer: &mut super::Peer,
+    fsm: &mut super::PeerFsm,
     raft: &RfEngine,
     cfg: &Config,
     destroying: &std::collections::HashSet<u64>,
     frontier: &WitnessMetadataFrontier<'_>,
     suffix: WitnessSuffixEntries,
 ) -> Result<DrainOwnerRecord> {
+    let peer = &mut fsm.peer;
     validate_witness_suffix(&suffix)?;
     let storage = peer.get_store();
     let retained_entries = u64::try_from(suffix.entries.len())
