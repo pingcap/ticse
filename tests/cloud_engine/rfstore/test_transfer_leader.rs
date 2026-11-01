@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::{sync::Arc, thread, time::Duration};
+use std::{convert::TryInto, sync::Arc, thread, time::Duration};
 
 use kvproto::raft_cmdpb::RaftCmdRequest;
 use pd_client::PdClient;
