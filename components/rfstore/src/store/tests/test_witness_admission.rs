@@ -232,11 +232,17 @@ fn test_local_recovery_quote_preserves_intermediate_metadata_peak() {
         let candidate = local_recovery_quote(&engines, &mut fsm).unwrap();
         let mut final_metadata = final_projection.metadata().to_change_set();
         canonicalize_metadata(&mut final_metadata).unwrap();
-        quotes.push((candidate.limits().io.uncompressed_bytes, final_metadata.write_to_bytes().unwrap()));
+        quotes.push((
+            candidate.limits().io.uncompressed_bytes,
+            final_metadata.write_to_bytes().unwrap(),
+        ));
         assert_eq!(durable_states(&engines.raft), before);
         mark_shutdown();
     }
-    assert!(quotes[0].1 == quotes[1].1, "canonical final metadata differs");
+    assert!(
+        quotes[0].1 == quotes[1].1,
+        "canonical final metadata differs"
+    );
     assert!(quotes[1].0 > quotes[0].0 + (512 * 1024 - 32) * 64);
 }
 
