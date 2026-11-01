@@ -110,6 +110,24 @@ class FunctionalLowTests(unittest.TestCase):
                 experiment.fault_preflight()
             census.assert_not_called()
 
+    def test_targeted_recovery_can_use_a_bounded_grouped_functional_run(self):
+        with tempfile.TemporaryDirectory() as raw:
+            experiment = self.experiment(Path(raw))
+            with mock.patch.object(experiment, "fault_preflight"), \
+                    mock.patch.object(experiment, "table_regions", return_value=[]) as regions, \
+                    self.assertRaisesRegex(RuntimeError, "single probe-table Region"):
+                experiment.recovery(snapshot=False, pd_down=True)
+            regions.assert_called_once_with()
+
+    def test_targeted_recovery_rejects_a_functional_three_full_topology(self):
+        with tempfile.TemporaryDirectory() as raw:
+            experiment = self.experiment(Path(raw), "2:2:2")
+            with mock.patch.object(experiment, "fault_preflight"), \
+                    mock.patch.object(experiment, "table_regions") as regions, \
+                    self.assertRaisesRegex(RuntimeError, "requires a witness topology"):
+                experiment.recovery(snapshot=True, pd_down=True)
+            regions.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

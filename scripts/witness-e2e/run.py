@@ -2776,8 +2776,11 @@ echo resumed'''
 
     def recovery(self, *, snapshot, pd_down):
         self.fault_preflight()
-        if self.identity.get("shape", "legacy") != "legacy":
+        if (self.identity.get("shape", "legacy") != "legacy"
+                and self.identity.get("density_mode") != "functional-low"):
             raise RuntimeError("single-Region log/snapshot fixture is not a grouped-profile measurement; use node-fault")
+        if not shape(self.identity.get("shape", "legacy"))["witness"]:
+            raise RuntimeError("single-Region witness recovery requires a witness topology")
         self.phase_name = "snapshot-recovery" if snapshot else "log-recovery"
         write_marker = str(time.time_ns())
         region_ids = self.table_regions()
