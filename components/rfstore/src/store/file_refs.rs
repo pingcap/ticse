@@ -1263,15 +1263,15 @@ mod tests {
             pending.set_state(0, 0, 0, &key, &value);
             let before = pending.get_state(0, &key).unwrap().to_vec();
             plan_recovery_snapshot_pin(
-                    &engines.raft,
-                    &mut pending,
-                    1,
-                    2,
-                    10,
-                    &snapshot_generation(1),
-                    Some(owner)
-                )
-                .unwrap_err();
+                &engines.raft,
+                &mut pending,
+                1,
+                2,
+                10,
+                &snapshot_generation(1),
+                Some(owner),
+            )
+            .unwrap_err();
             assert_eq!(pending.get_state(0, &key).unwrap(), before);
             assert!(pending.get_state(0, &recovery_snapshot_key(1, 2)).is_none());
             assert!(!valid_recovery_snapshot_budget(&key, &value));

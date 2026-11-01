@@ -1366,7 +1366,9 @@ fn test_witness_snapshot_message_with_exhausted_owner_budget_is_delayed() {
             &change,
             Some(uuid::Uuid::new_v4())
         )
-        .unwrap_err().to_string().contains("stale recovery snapshot budget owner")
+        .unwrap_err()
+        .to_string()
+        .contains("stale recovery snapshot budget owner")
     );
     assert!(bypass.is_empty());
     mark_shutdown();
