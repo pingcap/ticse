@@ -1796,7 +1796,11 @@ own quote and cannot borrow the Full packet's initial Append exemption or ACK.
 It reuses an idle prepaid bundle, or selects a fresh one before election/known
 physical-pressure control work; a fresh Normal sample keeps ordinary dispatch.
 Role is included in local suffix identity so a stable candidate/temporary
-leader cannot consume an earlier follower image. See
+leader cannot consume an earlier follower image. Local reads start at the
+control cursor and validate the preprocessed backlog without replaying its
+metadata. Under physical pressure, an owned follower may reclaim each complete
+checkpoint through its quoted GC round before sealing; it must not spend a new
+round at every control-cursor increment. See
 [`witness-local-admission.md`](../../doc/features/witness-local-admission.md)
 for event consumers and the unfinished topology/Store-producer boundaries.
 Heartbeat admission is required because Full publishes the plan
