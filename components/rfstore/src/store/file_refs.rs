@@ -410,6 +410,15 @@ pub(crate) fn plan_recovery_snapshot_message(
     {
         return Ok(false);
     }
+    if !source_region
+        .get_peers()
+        .iter()
+        .any(|peer| peer.get_id() == message.get_to())
+    {
+        // Match the online send fence before decoding an obsolete payload.
+        // Delayed work for a removed target is never part of this Ready.
+        return Ok(false);
+    }
     let snapshot = message.get_snapshot();
     let index = snapshot.get_metadata().get_index();
     let (region, change_set) = super::peer_storage::decode_snap_data(snapshot.get_data())?;
@@ -420,13 +429,6 @@ pub(crate) fn plan_recovery_snapshot_message(
         || change_set.get_shard_id() != source_region.get_id()
     {
         return Err(box_err!("invalid outgoing recovery snapshot identity"));
-    }
-    if !source_region
-        .get_peers()
-        .iter()
-        .any(|peer| peer.get_id() == message.get_to())
-    {
-        return Ok(false);
     }
     plan_recovery_snapshot_pin(
         raft,
@@ -1052,6 +1054,9 @@ mod tests {
             .mut_snapshot()
             .set_data(super::super::peer_storage::encode_snap_data(&previous, &cs));
         let mut delayed = WriteBatch::new();
+        assert!(!plan_recovery_snapshot_message(raft, &mut delayed, &current, &message).unwrap());
+        assert!(delayed.is_empty());
+        message.mut_snapshot().set_data(b"obsolete malformed snapshot".to_vec().into());
         assert!(!plan_recovery_snapshot_message(raft, &mut delayed, &current, &message).unwrap());
         assert!(delayed.is_empty());
     }
