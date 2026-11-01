@@ -1717,10 +1717,15 @@ frontier; an unknown ledger or W durable frontier sends no plan. W
 rejects unknown plan fields and validates the identity, but never treats the
 aggregate as physical capacity. It separately prices one Ready and apply-cursor
 batch per future SwitchMemTable/flush command and two final-size ShardMeta
-images per flush Ready. Recovery-root quoting reuses that final ShardMeta bound:
-for each Full target it charges all eight growing pin images and all eight
+images per flush Ready. Recovery-root quoting uses the larger of that final
+ShardMeta bound and existing pinned snapshot items. For each
+Full target it charges all eight growing pin images and all eight
 late-ACK shrinking images (N² full ChangeSet payloads), plus their Region/Store
-state batches and a per-Ready WAL limit check. The typed complete-quote builder
+state batches and a per-Ready WAL limit check. Initial pinned generations add
+ACK frames and rewrite allowances while the next pin window fills. A mixed
+Ready bills root/Full-metadata bytes and framing to those components while its
+actual election no-op log slots consume the protected quota.
+The typed complete-quote builder
 combines those bounds with the exact projected triggering Ready/local suffix,
 a conservative key-complete terminal tombstone bound, future flush work, and an
 initial GC round plus one checkpoint-driven GC round per future ChangeSet. It

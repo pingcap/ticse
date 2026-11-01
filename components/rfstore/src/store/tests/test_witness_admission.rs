@@ -128,6 +128,191 @@ fn metadata_entry(change: &kvenginepb::ChangeSet, index: u64) -> Entry {
     entry
 }
 
+fn stage_local_recovery_suffix(engines: &Engines, fsm: &mut PeerFsm, entries: &[Entry]) {
+    let region = fsm.peer.region().clone();
+    let metadata = fsm.peer.get_store().shard_meta.as_ref().unwrap();
+    let mut state = fsm.peer.get_store().raft_state;
+    let mut batch = WriteBatch::new();
+    for entry in entries {
+        batch.append_raft_log(1, 1, 0, entry);
+    }
+    if let Some(last) = entries.last() {
+        state.last_index = last.index;
+        state.term = last.term;
+    }
+    write_raft_state(&mut batch, 1, metadata, &state);
+    engines.raft.write(batch).unwrap();
+    *fsm = PeerFsm::create(1, &Config::default(), engines.clone(), &region,
+        tikv_util::worker::dummy_scheduler().0).unwrap();
+}
+
+fn local_recovery_quote(engines: &Engines, fsm: &mut PeerFsm) -> Result<DrainOwnerRecord> {
+    let request = super::super::witness_suffix::WitnessSuffixRequest::capture(
+        &fsm.peer,
+        super::super::witness_suffix::MAX_WITNESS_SUFFIX_ENTRIES,
+        super::super::witness_suffix::MAX_WITNESS_SUFFIX_ENCODED_BYTES,
+    ).unwrap();
+    let suffix = request.clone().fetch(&engines.raft)
+        .into_entries_if_identity_current(&request, &fsm.peer).unwrap();
+    let admission = WitnessMetadataAdmission::default();
+    let frontier = admission.capture(|_| {});
+    let config = Config { store_capability: super::super::StoreCapability::LogOnly, ..Default::default() };
+    project_witness_local_recovery(&mut fsm.peer, &engines.raft, &config,
+        &std::collections::HashSet::new(), &frontier, suffix)
+}
+
+#[test]
+fn test_local_recovery_quote_covers_empty_and_uncommitted_suffix_without_mutation() {
+    let (engines, mut fsm, _directory) = fixture_with_io_budget(true);
+    let empty = local_recovery_quote(&engines, &mut fsm).unwrap();
+    assert!(empty.is_recovery_only());
+    assert_eq!(empty.limits().business_bytes, 0);
+    assert_eq!(empty.limits().full_control_entries, 0);
+    assert_eq!(empty.limits().io.log_entries, 32);
+    assert!(empty.limits().io.ready_batches > 128);
+    let mut business = Entry::default();
+    business.set_index(6);
+    business.set_term(6);
+    business.set_data(vec![b'x'; 4096].into());
+    stage_local_recovery_suffix(&engines, &mut fsm, &[business]);
+    let before = durable_states(&engines.raft);
+    let metadata = fsm.peer.get_store().shard_meta.as_ref().unwrap().marshal();
+    let term = fsm.peer.term();
+    let candidate = local_recovery_quote(&engines, &mut fsm).unwrap();
+    assert!(candidate.limits().io.ready_batches > empty.limits().io.ready_batches);
+    // Retained business is already on disk. The quote admits only new no-ops,
+    // not another payload window or a fabricated Full flush allowance.
+    assert_eq!(candidate.limits().io.log_entries, 32);
+    assert_eq!(candidate.limits().io.ready_batches, candidate.limits().recovery_io.ready_batches);
+    assert_eq!(fsm.peer.term(), term);
+    assert_eq!(fsm.peer.get_store().shard_meta.as_ref().unwrap().marshal(), metadata);
+    assert_eq!(durable_states(&engines.raft), before);
+    mark_shutdown();
+}
+
+#[test]
+fn test_local_recovery_quote_preserves_intermediate_metadata_peak() {
+    let mut quotes = Vec::new();
+    for padding in [32, 512 * 1024] {
+        let (engines, mut fsm, _directory) = fixture_with_io_budget(true);
+        let mut grow = kvengine::new_change_set(1, 1);
+        grow.set_property_key("recovery-peak".to_owned());
+        grow.set_property_value(vec![b'x'; padding]);
+        let mut shrink = kvengine::new_change_set(1, 1);
+        shrink.set_property_key("recovery-peak".to_owned());
+        let entries = [metadata_entry(&grow, 6), metadata_entry(&shrink, 7)];
+        stage_local_recovery_suffix(&engines, &mut fsm, &entries);
+        let before = durable_states(&engines.raft);
+        let final_projection = project(&mut fsm, &engines, &entries).unwrap();
+        let candidate = local_recovery_quote(&engines, &mut fsm).unwrap();
+        quotes.push((candidate.limits().io.uncompressed_bytes, final_projection.metadata().marshal()));
+        assert_eq!(durable_states(&engines.raft), before);
+        mark_shutdown();
+    }
+    assert_eq!(quotes[0].1, quotes[1].1);
+    assert!(quotes[1].0 > quotes[0].0 + 512 * 1024);
+}
+
+#[test]
+fn test_local_and_full_quotes_cover_late_acks_of_larger_existing_roots() {
+    let (engines, mut fsm, _directory) = fixture_with_io_budget(true);
+    // Today's small checkpoint follows all eight old snapshot generations.
+    // Keep its Raft, preprocessing and control frontiers consistent with it.
+    let region = fsm.peer.region().clone();
+    let entries: Vec<_> = (6..=20).map(|index| {
+        let mut entry = Entry::default(); entry.set_index(index); entry.set_term(RAFT_INIT_LOG_TERM); entry
+    }).collect();
+    stage_local_recovery_suffix(&engines, &mut fsm, &entries);
+    let mut metadata = fsm.peer.get_store().shard_meta.as_ref().unwrap().detached_clone();
+    metadata.seq = 20;
+    metadata.data_sequence = 20;
+    let mut state = fsm.peer.get_store().raft_state;
+    state.commit = 20;
+    state.last_preprocessed_index = 20;
+    let mut checkpoint = WriteBatch::new();
+    write_engine_meta(&mut checkpoint, 1, &metadata);
+    write_raft_state(&mut checkpoint, 1, &metadata, &state);
+    checkpoint.set_state(1, 1, 0, rfengine::WITNESS_APPLY_STATE_KEY, &RaftApplyState::new(20, RAFT_INIT_LOG_TERM).marshal());
+    engines.raft.write(checkpoint).unwrap();
+    fsm = PeerFsm::create(1, &Config::default(), engines.clone(), &region, tikv_util::worker::dummy_scheduler().0).unwrap();
+    let mut noop = Entry::default();
+    noop.set_index(21);
+    noop.set_term(fsm.peer.term());
+    let (message, _) = pre_step_message(&fsm, 20, noop);
+    let full_quote = |fsm: &mut PeerFsm| {
+        let admission = WitnessMetadataAdmission::default();
+        let frontier = admission.capture(|_| {});
+        project_witness_pre_step_message(&mut fsm.peer, &engines.raft, &Config::default(),
+            &std::collections::HashSet::new(), &frontier,
+            WitnessSuffixEntries { base_index: 20, base_term: RAFT_INIT_LOG_TERM, entries: vec![], encoded_bytes: 0 },
+            &message).unwrap().into_candidate()
+    };
+    let before_roots = full_quote(&mut fsm);
+    let mut old_metadata = fsm.peer.get_store().shard_meta.as_ref().unwrap().detached_clone();
+    old_metadata.set_property("older-root-padding", &vec![b'x'; 1024 * 1024]);
+    for index in 1..=8 {
+        let mut snapshot = old_metadata.to_change_set();
+        snapshot.set_sequence(index);
+        snapshot.mut_snapshot().set_data_sequence(index);
+        super::super::file_refs::pin_recovery_snapshot(&engines.raft, 1, 2, index, &snapshot).unwrap();
+    }
+    let before = durable_states(&engines.raft);
+    let corrected_full = full_quote(&mut fsm);
+    let corrected_local = local_recovery_quote(&engines, &mut fsm).unwrap();
+    let mut actual_ack_bytes = 0;
+    for index in 1..=8 {
+        let mut batch = WriteBatch::new();
+        assert!(super::super::file_refs::plan_recovery_snapshot_release(&engines.raft, &mut batch, 1, 2, index).unwrap());
+        batch.set_state(1, 1, 0, rfengine::WITNESS_APPLY_STATE_KEY, &RaftApplyState::new(20, RAFT_INIT_LOG_TERM).marshal());
+        actual_ack_bytes += engines.raft.owner_io_footprint(&batch).unwrap().uncompressed_bytes;
+    }
+    // Pricing only today's small ShardMeta cannot even cover the old ACK
+    // rewrites, before counting elections, repair or any new snapshot pins.
+    assert!(actual_ack_bytes > before_roots.limits().io.uncompressed_bytes);
+    assert!(corrected_full.limits().io.uncompressed_bytes > actual_ack_bytes);
+    assert!(corrected_local.limits().io.uncompressed_bytes > actual_ack_bytes);
+    assert_eq!(durable_states(&engines.raft), before);
+    mark_shutdown();
+}
+
+#[test]
+fn test_local_recovery_quote_includes_already_preprocessed_cursor_backlog() {
+    let (engines, mut fsm, _directory) = fixture_with_io_budget(true);
+    let region = fsm.peer.region().clone();
+    let entries: Vec<_> = (6..=10).map(|index| {
+        let mut entry = Entry::default(); entry.set_index(index); entry.set_term(6); entry
+    }).collect();
+    stage_local_recovery_suffix(&engines, &mut fsm, &entries);
+    let mut state = fsm.peer.get_store().raft_state;
+    state.commit = 10;
+    state.last_preprocessed_index = 10;
+    let mut batch = WriteBatch::new();
+    write_raft_state(&mut batch, 1, fsm.peer.get_store().shard_meta.as_ref().unwrap(), &state);
+    engines.raft.write(batch).unwrap();
+    fsm = PeerFsm::create(1, &Config::default(), engines.clone(), &region, tikv_util::worker::dummy_scheduler().0).unwrap();
+    let lagging = local_recovery_quote(&engines, &mut fsm).unwrap();
+    let mut batch = WriteBatch::new();
+    batch.set_state(1, 1, 0, rfengine::WITNESS_APPLY_STATE_KEY, &RaftApplyState::new(10, 6).marshal());
+    engines.raft.write(batch).unwrap();
+    fsm = PeerFsm::create(1, &Config::default(), engines.clone(), &region, tikv_util::worker::dummy_scheduler().0).unwrap();
+    let caught_up = local_recovery_quote(&engines, &mut fsm).unwrap();
+    assert_eq!(lagging.limits().io.ready_batches, caught_up.limits().io.ready_batches + 10);
+    assert!(lagging.limits().io.uncompressed_bytes > caught_up.limits().io.uncompressed_bytes);
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_metadata_rejects_malformed_or_unknown_proposal_context() {
+    let (engines, mut fsm, _directory) = fixture_with_io_budget(true);
+    let before = durable_states(&engines.raft);
+    for context in [vec![0, 0], vec![0x80]] {
+        let mut entry = Entry::default(); entry.set_index(6); entry.set_term(6); entry.set_context(context.into());
+        project(&mut fsm, &engines, &[entry]).unwrap_err();
+        assert_eq!(durable_states(&engines.raft), before);
+    }
+    mark_shutdown();
+}
+
 fn pre_step_message(fsm: &PeerFsm, source_index: u64, entry: Entry) -> (RaftMessage, uuid::Uuid) {
     let plan_id = uuid::Uuid::new_v4();
     let mut plan = kvproto::raft_serverpb::WitnessDrainPlan::default();

@@ -477,7 +477,9 @@ pub(crate) fn plan_removed_recovery_snapshot_targets(
     }
 }
 
-fn recovery_snapshot_key(region: u64, to: u64) -> Vec<u8> {
+/// Exact Store key for one source Region/target snapshot-root list. Admission
+/// uses the same key to bound existing images without scanning other Regions.
+pub(crate) fn recovery_snapshot_key(region: u64, to: u64) -> Vec<u8> {
     let mut key = vec![RECOVERY_SNAPSHOT_ROOT_KEY_PREFIX];
     for value in [region, to] {
         key.extend_from_slice(&value.to_be_bytes());

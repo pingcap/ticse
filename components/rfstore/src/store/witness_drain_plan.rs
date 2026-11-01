@@ -52,7 +52,7 @@ const RECOVERY_LOG_ENTRIES_PER_ROUND: u64 = 2;
 // entries. Reserve a small bounded number of complete metadata projections;
 // pure election/transfer Readies use only the fixed state allowance.
 const MAX_RECOVERY_MIXED_READY_BATCHES: u64 = 4;
-const RECOVERY_CONTROL_READY_FIXED_BYTES: u64 = 8192;
+pub(crate) const RECOVERY_CONTROL_READY_FIXED_BYTES: u64 = 8192;
 
 /// Finite batches that the W selector can construct only after projecting the
 /// bounded local suffix and triggering Append. The trigger is exact; terminal
@@ -63,6 +63,10 @@ pub(crate) struct WitnessOwnerFiniteBatches<'a> {
     pub(crate) terminal_bound: &'a WriteBatch,
     pub(crate) region_id: u64,
     pub(crate) peer_id: u64,
+    /// Largest existing snapshot-root metadata item for the admitted targets.
+    /// A prior checkpoint can be larger than today's compacted ShardMeta.
+    pub(crate) maximum_existing_snapshot_bytes: u64,
+    pub(crate) existing_snapshot_items: u64,
 }
 
 /// The complete physical ticket and the protected part that only recovery
@@ -218,63 +222,16 @@ impl ValidatedWitnessDrainPlan {
         self,
         current_shard_meta_bytes: u64,
         maximum_full_snapshot_targets: u64,
+        existing_snapshot_items: u64,
     ) -> Result<OwnerIoLimits> {
-        if current_shard_meta_bytes == 0 || maximum_full_snapshot_targets == 0 {
+        if current_shard_meta_bytes == 0 {
             return Err(invalid_plan("empty Witness recovery snapshot quote"));
         }
-        let generations = u64::try_from(super::file_refs::MAX_RECOVERY_SNAPSHOT_ROOTS_PER_TARGET)
-            .map_err(|_| invalid_plan("Witness recovery root count overflow"))?;
-        let final_meta_bytes = self
-            .flush
-            .final_shard_meta_bytes_bound(current_shard_meta_bytes)?;
-        let root_item_bytes = final_meta_bytes
-            .checked_add(RECOVERY_ROOT_ITEM_FRAMING_BYTES)
-            .ok_or_else(|| invalid_plan("Witness recovery root image overflow"))?;
-        let maximum_root_value = root_item_bytes
-            .checked_mul(generations)
-            .ok_or_else(|| invalid_plan("Witness recovery root value overflow"))?;
-        let maximum_ready = maximum_root_value
-            .checked_add(RECOVERY_ROOT_READY_FIXED_BYTES)
-            .ok_or_else(|| invalid_plan("Witness recovery root Ready overflow"))?;
-        if maximum_ready > MAX_PREPAID_WAL_BATCH_SIZE {
-            return Err(invalid_plan(
-                "Witness recovery root Ready exceeds RFEngine limit",
-            ));
-        }
-
-        let ready_batches = generations
-            .checked_mul(2)
-            .and_then(|batches| batches.checked_mul(maximum_full_snapshot_targets))
-            .ok_or_else(|| invalid_plan("Witness recovery root Ready count overflow"))?;
-        let dynamic_images = generations
-            .checked_mul(generations)
-            .and_then(|images| images.checked_mul(maximum_full_snapshot_targets))
-            .ok_or_else(|| invalid_plan("Witness recovery root payload count overflow"))?;
-        let uncompressed_bytes = root_item_bytes
-            .checked_mul(dynamic_images)
-            .and_then(|bytes| {
-                ready_batches
-                    .checked_mul(RECOVERY_ROOT_READY_FIXED_BYTES)
-                    .and_then(|fixed| bytes.checked_add(fixed))
-            })
-            .ok_or_else(|| invalid_plan("Witness recovery root byte bound overflow"))?;
-        let manifest_growth_bytes = maximum_root_value
-            .checked_mul(maximum_full_snapshot_targets)
-            .and_then(|bytes| bytes.checked_add(RECOVERY_ROOT_READY_FIXED_BYTES))
-            .and_then(|bytes| {
-                ready_batches
-                    .checked_mul(96)
-                    .and_then(|rlog| bytes.checked_add(rlog))
-            })
-            .ok_or_else(|| invalid_plan("Witness recovery root metadata overflow"))?;
-        Ok(OwnerIoLimits {
-            uncompressed_bytes,
-            log_entries: 0,
-            // Each state batch contains the Region anchor and Store root.
-            peer_images: 2,
-            ready_batches,
-            manifest_growth_bytes,
-        })
+        recovery_snapshot_io_limits(
+            self.flush.final_shard_meta_bytes_bound(current_shard_meta_bytes)?,
+            maximum_full_snapshot_targets,
+            existing_snapshot_items,
+        )
     }
 
     /// Quote every possible checkpoint-driven LogOnly GC batch in this drain
@@ -288,38 +245,10 @@ impl ValidatedWitnessDrainPlan {
         if current_shard_meta_bytes == 0 {
             return Err(invalid_plan("empty Witness GC quote"));
         }
-        let final_meta_bytes = self
-            .flush
-            .final_shard_meta_bytes_bound(current_shard_meta_bytes)?;
-        let ready_batches = self
-            .flush
-            .change_sets
-            .checked_add(1)
-            .ok_or_else(|| invalid_plan("Witness GC round count overflow"))?;
-        let maximum_ready = final_meta_bytes
-            .checked_add(WITNESS_GC_READY_FIXED_BYTES)
-            .ok_or_else(|| invalid_plan("Witness GC Ready overflow"))?;
-        if maximum_ready > MAX_PREPAID_WAL_BATCH_SIZE {
-            return Err(invalid_plan("Witness GC Ready exceeds RFEngine limit"));
-        }
-        let uncompressed_bytes = maximum_ready
-            .checked_mul(ready_batches)
-            .ok_or_else(|| invalid_plan("Witness GC byte bound overflow"))?;
-        let manifest_growth_bytes = final_meta_bytes
-            .checked_add(WITNESS_GC_READY_FIXED_BYTES)
-            .and_then(|bytes| {
-                ready_batches
-                    .checked_mul(96)
-                    .and_then(|rlog| bytes.checked_add(rlog))
-            })
-            .ok_or_else(|| invalid_plan("Witness GC metadata overflow"))?;
-        Ok(OwnerIoLimits {
-            uncompressed_bytes,
-            log_entries: 0,
-            peer_images: 1,
-            ready_batches,
-            manifest_growth_bytes,
-        })
+        witness_gc_io_limits(
+            self.flush.final_shard_meta_bytes_bound(current_shard_meta_bytes)?,
+            self.flush.change_sets.checked_add(1).ok_or_else(|| invalid_plan("Witness GC round count overflow"))?,
+        )
     }
 
     /// Quote the bounded W-election, F-repair and typed-transfer control path.
@@ -345,49 +274,9 @@ impl ValidatedWitnessDrainPlan {
         if current_shard_meta_bytes == 0 {
             return Err(invalid_plan("empty Witness recovery-control quote"));
         }
-        let final_meta_bytes = self
-            .flush
-            .final_shard_meta_bytes_bound(current_shard_meta_bytes)?;
-        let ready_batches = MAX_RECOVERY_ELECTION_ROUNDS
-            .checked_mul(RECOVERY_READY_BATCHES_PER_ROUND)
-            .ok_or_else(|| invalid_plan("Witness recovery Ready count overflow"))?;
-        let log_entries = MAX_RECOVERY_ELECTION_ROUNDS
-            .checked_mul(RECOVERY_LOG_ENTRIES_PER_ROUND)
-            .ok_or_else(|| invalid_plan("Witness recovery log count overflow"))?;
-        let maximum_mixed_ready = final_meta_bytes
-            .checked_mul(2)
-            .and_then(|bytes| bytes.checked_add(RECOVERY_CONTROL_READY_FIXED_BYTES))
-            .ok_or_else(|| invalid_plan("Witness recovery mixed Ready overflow"))?;
-        if maximum_mixed_ready > MAX_PREPAID_WAL_BATCH_SIZE {
-            return Err(invalid_plan(
-                "Witness recovery mixed Ready exceeds RFEngine limit",
-            ));
-        }
-        let uncompressed_bytes = ready_batches
-            .checked_mul(RECOVERY_CONTROL_READY_FIXED_BYTES)
-            .and_then(|bytes| {
-                final_meta_bytes
-                    .checked_mul(2)
-                    .and_then(|image| image.checked_mul(MAX_RECOVERY_MIXED_READY_BATCHES))
-                    .and_then(|images| bytes.checked_add(images))
-            })
-            .ok_or_else(|| invalid_plan("Witness recovery-control bytes overflow"))?;
-        let manifest_growth_bytes = final_meta_bytes
-            .checked_mul(2)
-            .and_then(|bytes| bytes.checked_add(RECOVERY_CONTROL_READY_FIXED_BYTES))
-            .and_then(|bytes| {
-                ready_batches
-                    .checked_mul(96)
-                    .and_then(|rlog| bytes.checked_add(rlog))
-            })
-            .ok_or_else(|| invalid_plan("Witness recovery-control metadata overflow"))?;
-        Ok(OwnerIoLimits {
-            uncompressed_bytes,
-            log_entries,
-            peer_images: 1,
-            ready_batches,
-            manifest_growth_bytes,
-        })
+        recovery_control_raw_io_limits(
+            self.flush.final_shard_meta_bytes_bound(current_shard_meta_bytes)?,
+        )
     }
 
     /// Compose one complete finite physical owner quote without reserving it.
@@ -417,8 +306,11 @@ impl ValidatedWitnessDrainPlan {
         }
 
         let future_flush = self.future_flush_io_limits(current_shard_meta_bytes)?;
-        let snapshots = self
-            .recovery_snapshot_io_limits(current_shard_meta_bytes, maximum_full_snapshot_targets)?;
+        let snapshots = self.recovery_snapshot_io_limits(
+            current_shard_meta_bytes.max(exact.maximum_existing_snapshot_bytes),
+            maximum_full_snapshot_targets,
+            exact.existing_snapshot_items,
+        )?;
         let gc = self.witness_gc_io_limits(current_shard_meta_bytes)?;
         let recovery_raw = self.recovery_control_raw_io_limits(current_shard_meta_bytes)?;
         let recovery = include_existing_drain_owner_marker_io(raft, recovery_raw, 2)?;
@@ -445,6 +337,163 @@ impl ValidatedWitnessDrainPlan {
         let total = include_drain_owner_marker_io(raft, combined, maximum_peer_images_with_marker)?;
         Ok(WitnessOwnerIoLimits { total, recovery })
     }
+}
+
+/// Quote the finite snapshot-root lifecycle from a maximum complete metadata
+/// image, independently of Full flush evidence. Initial roots need extra ACK
+/// frames and can be rewritten while the next finite pin window fills.
+pub(crate) fn recovery_snapshot_io_limits(
+    maximum_shard_meta_bytes: u64,
+    maximum_full_snapshot_targets: u64,
+    existing_snapshot_items: u64,
+) -> Result<OwnerIoLimits> {
+    if maximum_shard_meta_bytes == 0 || maximum_full_snapshot_targets == 0 {
+        return Err(invalid_plan("empty Witness recovery snapshot quote"));
+    }
+    let generations = u64::try_from(super::file_refs::MAX_RECOVERY_SNAPSHOT_ROOTS_PER_TARGET)
+        .map_err(|_| invalid_plan("Witness recovery root count overflow"))?;
+    if generations.checked_mul(maximum_full_snapshot_targets)
+        .is_none_or(|capacity| existing_snapshot_items > capacity)
+    {
+        return Err(invalid_plan("invalid existing Witness recovery root count"));
+    }
+    let root_item_bytes = maximum_shard_meta_bytes
+        .checked_add(RECOVERY_ROOT_ITEM_FRAMING_BYTES)
+        .ok_or_else(|| invalid_plan("Witness recovery root image overflow"))?;
+    let maximum_root_value = root_item_bytes
+        .checked_mul(generations)
+        .ok_or_else(|| invalid_plan("Witness recovery root value overflow"))?;
+    let maximum_ready = maximum_root_value
+        .checked_add(RECOVERY_ROOT_READY_FIXED_BYTES)
+        .ok_or_else(|| invalid_plan("Witness recovery root Ready overflow"))?;
+    if maximum_ready > MAX_PREPAID_WAL_BATCH_SIZE {
+        return Err(invalid_plan(
+            "Witness recovery root Ready exceeds RFEngine limit",
+        ));
+    }
+
+    let ready_batches = generations
+        .checked_mul(2)
+        .and_then(|batches| batches.checked_mul(maximum_full_snapshot_targets))
+        .and_then(|batches| batches.checked_add(existing_snapshot_items))
+        .ok_or_else(|| invalid_plan("Witness recovery root Ready count overflow"))?;
+    let dynamic_images = generations
+        .checked_mul(generations)
+        .and_then(|images| images.checked_mul(maximum_full_snapshot_targets))
+        .and_then(|images| generations.checked_mul(2)
+            .and_then(|rewrites| rewrites.checked_mul(existing_snapshot_items))
+            .and_then(|existing| images.checked_add(existing)))
+        .ok_or_else(|| invalid_plan("Witness recovery root payload count overflow"))?;
+    let uncompressed_bytes = root_item_bytes
+        .checked_mul(dynamic_images)
+        .and_then(|bytes| {
+            ready_batches
+                .checked_mul(RECOVERY_ROOT_READY_FIXED_BYTES)
+                .and_then(|fixed| bytes.checked_add(fixed))
+        })
+        .ok_or_else(|| invalid_plan("Witness recovery root byte bound overflow"))?;
+    let manifest_growth_bytes = maximum_root_value
+        .checked_mul(maximum_full_snapshot_targets)
+        .and_then(|bytes| bytes.checked_add(RECOVERY_ROOT_READY_FIXED_BYTES))
+        .and_then(|bytes| {
+            ready_batches
+                .checked_mul(96)
+                .and_then(|rlog| bytes.checked_add(rlog))
+        })
+        .ok_or_else(|| invalid_plan("Witness recovery root metadata overflow"))?;
+    Ok(OwnerIoLimits {
+        uncompressed_bytes,
+        log_entries: 0,
+        // Each state batch contains the Region anchor and Store root.
+        peer_images: 2,
+        ready_batches,
+        manifest_growth_bytes,
+    })
+}
+
+/// Quote bounded checkpoint GC rounds from the largest retained metadata
+/// image. This helper does not authorize truncation or reserve IO.
+pub(crate) fn witness_gc_io_limits(
+    maximum_shard_meta_bytes: u64,
+    ready_batches: u64,
+) -> Result<OwnerIoLimits> {
+    if maximum_shard_meta_bytes == 0 || ready_batches == 0 {
+        return Err(invalid_plan("empty Witness GC quote"));
+    }
+    let maximum_ready = maximum_shard_meta_bytes
+        .checked_add(WITNESS_GC_READY_FIXED_BYTES)
+        .ok_or_else(|| invalid_plan("Witness GC Ready overflow"))?;
+    if maximum_ready > MAX_PREPAID_WAL_BATCH_SIZE {
+        return Err(invalid_plan("Witness GC Ready exceeds RFEngine limit"));
+    }
+    let uncompressed_bytes = maximum_ready
+        .checked_mul(ready_batches)
+        .ok_or_else(|| invalid_plan("Witness GC byte bound overflow"))?;
+    let manifest_growth_bytes = maximum_shard_meta_bytes
+        .checked_add(WITNESS_GC_READY_FIXED_BYTES)
+        .and_then(|bytes| {
+            ready_batches
+                .checked_mul(96)
+                .and_then(|rlog| bytes.checked_add(rlog))
+        })
+        .ok_or_else(|| invalid_plan("Witness GC metadata overflow"))?;
+    Ok(OwnerIoLimits {
+        uncompressed_bytes,
+        log_entries: 0,
+        peer_images: 1,
+        ready_batches,
+        manifest_growth_bytes,
+    })
+}
+
+/// Quote finite election/transfer frames using an already bounded metadata
+/// image, independently of any Full flush plan.
+pub(crate) fn recovery_control_raw_io_limits(
+    maximum_shard_meta_bytes: u64,
+) -> Result<OwnerIoLimits> {
+    if maximum_shard_meta_bytes == 0 {
+        return Err(invalid_plan("empty Witness recovery-control quote"));
+    }
+    let ready_batches = MAX_RECOVERY_ELECTION_ROUNDS
+        .checked_mul(RECOVERY_READY_BATCHES_PER_ROUND)
+        .ok_or_else(|| invalid_plan("Witness recovery Ready count overflow"))?;
+    let log_entries = MAX_RECOVERY_ELECTION_ROUNDS
+        .checked_mul(RECOVERY_LOG_ENTRIES_PER_ROUND)
+        .ok_or_else(|| invalid_plan("Witness recovery log count overflow"))?;
+    let maximum_mixed_ready = maximum_shard_meta_bytes
+        .checked_mul(2)
+        .and_then(|bytes| bytes.checked_add(RECOVERY_CONTROL_READY_FIXED_BYTES))
+        .ok_or_else(|| invalid_plan("Witness recovery mixed Ready overflow"))?;
+    if maximum_mixed_ready > MAX_PREPAID_WAL_BATCH_SIZE {
+        return Err(invalid_plan(
+            "Witness recovery mixed Ready exceeds RFEngine limit",
+        ));
+    }
+    let uncompressed_bytes = ready_batches
+        .checked_mul(RECOVERY_CONTROL_READY_FIXED_BYTES)
+        .and_then(|bytes| {
+            maximum_shard_meta_bytes
+                .checked_mul(2)
+                .and_then(|image| image.checked_mul(MAX_RECOVERY_MIXED_READY_BATCHES))
+                .and_then(|images| bytes.checked_add(images))
+        })
+        .ok_or_else(|| invalid_plan("Witness recovery-control bytes overflow"))?;
+    let manifest_growth_bytes = maximum_shard_meta_bytes
+        .checked_mul(2)
+        .and_then(|bytes| bytes.checked_add(RECOVERY_CONTROL_READY_FIXED_BYTES))
+        .and_then(|bytes| {
+            ready_batches
+                .checked_mul(96)
+                .and_then(|rlog| bytes.checked_add(rlog))
+        })
+        .ok_or_else(|| invalid_plan("Witness recovery-control metadata overflow"))?;
+    Ok(OwnerIoLimits {
+        uncompressed_bytes,
+        log_entries,
+        peer_images: 1,
+        ready_batches,
+        manifest_growth_bytes,
+    })
 }
 
 fn exact_ready_io_limits(raft: &RfEngine, batch: &WriteBatch) -> Result<(OwnerIoLimits, bool)> {
@@ -723,7 +772,7 @@ mod tests {
     fn test_recovery_snapshot_quote_prices_every_bounded_root_rewrite() {
         let plan = build_witness_drain_plan(Uuid::new_v4(), frontier(29), &evidence()).unwrap();
         let validated = validate_witness_drain_plan(&plan).unwrap();
-        let limits = validated.recovery_snapshot_io_limits(1024, 2).unwrap();
+        let limits = validated.recovery_snapshot_io_limits(1024, 2, 0).unwrap();
         let final_meta = 1024 + 300 + 5 * 11 + 2 * 64;
         let root_item = final_meta + RECOVERY_ROOT_ITEM_FRAMING_BYTES;
         let generations = super::super::file_refs::MAX_RECOVERY_SNAPSHOT_ROOTS_PER_TARGET as u64;
@@ -740,10 +789,10 @@ mod tests {
             limits.manifest_growth_bytes,
             root_item * generations * 2 + RECOVERY_ROOT_READY_FIXED_BYTES + ready_batches * 96
         );
-        validated.recovery_snapshot_io_limits(0, 1).unwrap_err();
-        validated.recovery_snapshot_io_limits(1024, 0).unwrap_err();
+        validated.recovery_snapshot_io_limits(0, 1, 0).unwrap_err();
+        validated.recovery_snapshot_io_limits(1024, 0, 0).unwrap_err();
         validated
-            .recovery_snapshot_io_limits(MAX_PREPAID_WAL_BATCH_SIZE, 1)
+            .recovery_snapshot_io_limits(MAX_PREPAID_WAL_BATCH_SIZE, 1, 0)
             .unwrap_err();
     }
 
@@ -827,6 +876,8 @@ mod tests {
                     terminal_bound: &terminal,
                     region_id: 1,
                     peer_id: 1,
+                    maximum_existing_snapshot_bytes: 0,
+                    existing_snapshot_items: 0,
                 },
                 1024,
                 2,
@@ -851,6 +902,8 @@ mod tests {
                     terminal_bound: &terminal,
                     region_id: 1,
                     peer_id: 1,
+                    maximum_existing_snapshot_bytes: 0,
+                    existing_snapshot_items: 0,
                 },
                 1024,
                 2,
@@ -875,6 +928,8 @@ mod tests {
                     terminal_bound: &invalid_terminal,
                     region_id: 1,
                     peer_id: 1,
+                    maximum_existing_snapshot_bytes: 0,
+                    existing_snapshot_items: 0,
                 },
                 1024,
                 2,
