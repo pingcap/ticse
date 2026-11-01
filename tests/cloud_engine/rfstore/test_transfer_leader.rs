@@ -401,8 +401,10 @@ fn request_recovery_election(
         .iter()
         .find(|peer| peer.get_store_id() == source_store)
         .unwrap();
+    // Raft envelopes carry the sender's term. A lagging Full may still be
+    // below W's term; using the recipient's term can create a tied election.
     let term = cluster
-        .raft_state(target.get_id(), target_store)
+        .raft_state(source.get_id(), source_store)
         .unwrap()
         .get_term();
     let mut message = kvproto::raft_serverpb::RaftMessage::default();
