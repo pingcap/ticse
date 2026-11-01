@@ -54,10 +54,10 @@ preprocessing. The local builder rejects a changed range/version, a projected
 related-peer write, an active merge, or an unapplied dependent topology before
 selecting an owner. Ordinary progress/resource relief may reopen that input;
 fully prepaid topology completion still needs its own typed quote and tests.
-Production selection also requires the control cursor to have reached the
-preprocessing frontier: pricing cursor bytes does not prove effects of an
-older, already-preprocessed Store callback. Reading and validating that unapplied
-control range asynchronously remains necessary to remove this restriction.
+Local suffix evidence starts at the control cursor, including the already
+preprocessed interval. Its data/no-op/flush entries are validated without
+reapplying their metadata; older topology or unknown metadata callbacks are
+rejected before selection. Only the later, unprocessed interval is projected.
 
 Fresh-peer/snapshot admission without an initialized local checkpoint,
 standalone Store maintenance between owners, the broader Full-drain producer

@@ -153,7 +153,7 @@ fn stage_local_recovery_suffix(engines: &Engines, fsm: &mut PeerFsm, entries: &[
 }
 
 fn local_recovery_quote(engines: &Engines, fsm: &mut PeerFsm) -> Result<DrainOwnerRecord> {
-    let request = super::super::witness_suffix::WitnessSuffixRequest::capture(
+    let request = super::super::witness_suffix::WitnessSuffixRequest::capture_recovery(
         &fsm.peer,
         super::super::witness_suffix::MAX_WITNESS_SUFFIX_ENTRIES,
         super::super::witness_suffix::MAX_WITNESS_SUFFIX_ENCODED_BYTES,
@@ -192,6 +192,34 @@ fn test_local_recovery_rejects_unpriced_store_topology_without_mutation() {
             .to_string()
             .contains("quoted Store topology completion")
     );
+    assert_eq!(durable_states(&engines.raft), before);
+    mark_shutdown();
+}
+
+#[test]
+fn test_local_recovery_rejects_preprocessed_topology_after_restart() {
+    let (engines, mut fsm, _directory) = fixture();
+    let region = fsm.peer.region().clone();
+    let split = split_entry(&region);
+    stage_local_recovery_suffix(&engines, &mut fsm, &[split]);
+    let mut state = fsm.peer.get_store().raft_state;
+    state.commit = 6;
+    state.last_preprocessed_index = 6;
+    let mut batch = WriteBatch::new();
+    write_raft_state(
+        &mut batch, 1, fsm.peer.get_store().shard_meta.as_ref().unwrap(), &state,
+    );
+    engines.raft.write(batch).unwrap();
+    fsm = PeerFsm::create(
+        1, &Config::default(), engines.clone(), &region,
+        tikv_util::worker::dummy_scheduler().0,
+    ).unwrap();
+
+    // An empty suffix after preprocessing must not hide the older Store
+    // callback. Recovery reads from apply and refuses unquoted topology IO.
+    let before = durable_states(&engines.raft);
+    let error = local_recovery_quote(&engines, &mut fsm).unwrap_err();
+    assert!(error.to_string().contains("local recovery control backlog"));
     assert_eq!(durable_states(&engines.raft), before);
     mark_shutdown();
 }

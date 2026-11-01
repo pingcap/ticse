@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc.
 
-//! Bounded, read-only Raft suffix evidence for a follower witness. The async
+//! Bounded, read-only Raft suffix evidence for a witness. The async
 //! read worker returns the entire captured range or Unknown. A Store owner
 //! selector must also capture every pending metadata WriteBatch, project the
 //! suffix, and fund the complete IO plan before Raft can step.
@@ -32,6 +32,7 @@ struct WitnessSuffixIdentity {
     fetch_generation: Uuid,
     term: u64,
     epoch: RegionEpoch,
+    base_index: u64,
     preprocessed_index: u64,
     truncated_index: u64,
     truncated_term: u64,
@@ -41,8 +42,8 @@ struct WitnessSuffixIdentity {
 }
 
 impl WitnessSuffixIdentity {
-    /// Capture only a stable follower W whose storage has consumed every
-    /// committed entry through its recorded preprocessing cursor. The peer's
+    /// Capture a stable W, restricted to followers for Full drain admission.
+    /// The storage preprocessing cursor cannot exceed commit. The peer's
     /// runtime cursor can trail that durable/queued Store cursor after restart
     /// or ordinary non-metadata entries; it must never be ahead of it.
     fn capture(peer: &Peer, local_recovery: bool) -> Option<Self> {
@@ -56,12 +57,15 @@ impl WitnessSuffixIdentity {
         }
         let storage = peer.get_store();
         let preprocessed_index = storage.raft_state.last_preprocessed_index;
+        let read_base = if local_recovery { storage.applied_index() } else { preprocessed_index };
         let committed_index = storage.commit_index();
         let last_index = storage.last_index();
         if peer.preprocessed_index > preprocessed_index
             || preprocessed_index > committed_index
             || committed_index > last_index
             || storage.truncated_index() > preprocessed_index
+            || read_base > preprocessed_index
+            || storage.truncated_index() > read_base
             || peer.term() != storage.raft_state.term
             || peer.raft_group.raft.raft_log.committed != committed_index
             || peer.raft_group.raft.raft_log.last_index() != last_index
@@ -77,6 +81,7 @@ impl WitnessSuffixIdentity {
             fetch_generation: storage.fetch_generation,
             term: peer.term(),
             epoch: peer.get_preprocessed_region().get_region_epoch().clone(),
+            base_index: read_base,
             preprocessed_index,
             truncated_index: storage.truncated_index(),
             truncated_term: storage.truncated_term(),
@@ -91,9 +96,9 @@ impl WitnessSuffixIdentity {
     }
 }
 
-/// One bounded read request. It reads the entire unprocessed suffix after
-/// `preprocessed_index`; no caller can request an arbitrary shorter slice and
-/// mistake it for complete owner evidence.
+/// One bounded read request. Full drain admission reads from preprocessing;
+/// local recovery includes the unapplied control backlog. Neither caller can
+/// request an arbitrary shorter slice and mistake it for complete evidence.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WitnessSuffixRequest {
     identity: WitnessSuffixIdentity,
@@ -112,6 +117,7 @@ impl WitnessSuffixRequest {
     /// Capture a stable W in any Raft role before local control dispatch. This
     /// can resume an election or temporary leader whose prior Ready persisted
     /// before resource pressure appeared. Role changes invalidate the result.
+    /// Reads from the applied cursor so older Store callbacks are also checked.
     pub(crate) fn capture_recovery(
         peer: &Peer,
         max_entries: u64,
@@ -134,7 +140,7 @@ impl WitnessSuffixRequest {
         let identity = WitnessSuffixIdentity::capture(peer, local_recovery)?;
         let count = identity
             .last_index
-            .checked_sub(identity.preprocessed_index)?;
+            .checked_sub(identity.base_index)?;
         if count > max_entries || identity.last_index.checked_add(1).is_none() {
             return None;
         }
@@ -149,17 +155,17 @@ impl WitnessSuffixRequest {
     /// Raft-rs's `FetchLogs` callback is deliberately not used: it is
     /// leader-only and may change Raft progress.
     pub(crate) fn fetch(self, raft: &RfEngine) -> WitnessSuffixFetch {
-        let base_term = if self.identity.preprocessed_index == self.identity.truncated_index {
+        let base_term = if self.identity.base_index == self.identity.truncated_index {
             Some(self.identity.truncated_term)
-        } else if self.identity.preprocessed_index == self.identity.last_index {
+        } else if self.identity.base_index == self.identity.last_index {
             Some(self.identity.last_term)
         } else {
-            raft.get_term(self.identity.peer_id, self.identity.preprocessed_index)
+            raft.get_term(self.identity.peer_id, self.identity.base_index)
         };
         let Some(base_term) = base_term.filter(|term| *term > 0) else {
             return WitnessSuffixFetch::Unknown(self);
         };
-        let Some(low) = self.identity.preprocessed_index.checked_add(1) else {
+        let Some(low) = self.identity.base_index.checked_add(1) else {
             return WitnessSuffixFetch::Unknown(self);
         };
         let Some(high) = self.identity.last_index.checked_add(1) else {
@@ -168,7 +174,7 @@ impl WitnessSuffixRequest {
         let Some(count) = self
             .identity
             .last_index
-            .checked_sub(self.identity.preprocessed_index)
+            .checked_sub(self.identity.base_index)
         else {
             return WitnessSuffixFetch::Unknown(self);
         };
@@ -238,7 +244,7 @@ impl fmt::Display for WitnessSuffixRequest {
             self.identity.region_id,
             self.identity.peer_id,
             self.identity.term,
-            self.identity.preprocessed_index.saturating_add(1),
+            self.identity.base_index.saturating_add(1),
             self.identity.last_index,
         )
     }
@@ -319,6 +325,7 @@ mod tests {
                 fetch_generation: Uuid::new_v4(),
                 term: 7,
                 epoch: RegionEpoch::default(),
+                base_index: 5,
                 preprocessed_index: 5,
                 truncated_index: 5,
                 truncated_term: if last_index == 5 { last_term } else { 6 },

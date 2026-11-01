@@ -179,12 +179,23 @@ fn test_server_pd_transfer_leader_multi_target() {
 /// routing. In particular, no leader lookup or operator can fall back to PD.
 #[test]
 fn test_witness_recovers_lagging_full_voter_without_pd() {
-    recover_lagging_full_voter_without_pd(false);
+    recover_lagging_full_voter_without_pd(false, WitnessRecoveryAdmission::LeaderPlan);
 }
 
 #[test]
 fn test_log_store_recovers_lagging_full_voter_without_pd() {
-    recover_lagging_full_voter_without_pd(true);
+    recover_lagging_full_voter_without_pd(true, WitnessRecoveryAdmission::LeaderPlan);
+}
+
+#[test]
+fn test_log_store_selects_local_recovery_after_full_and_pd_fail() {
+    recover_lagging_full_voter_without_pd(true, WitnessRecoveryAdmission::Local);
+}
+
+#[derive(Clone, Copy)]
+enum WitnessRecoveryAdmission {
+    LeaderPlan,
+    Local,
 }
 
 /// Boots each dedicated Store with its actual immutable capability. The shared
@@ -265,7 +276,10 @@ fn local_region_leader<T: Simulator>(
         })
 }
 
-fn recover_lagging_full_voter_without_pd(fixed_stores: bool) {
+fn recover_lagging_full_voter_without_pd(
+    fixed_stores: bool,
+    admission: WitnessRecoveryAdmission,
+) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use futures::executor::block_on;
@@ -323,24 +337,56 @@ fn recover_lagging_full_voter_without_pd(fixed_stores: bool) {
         sleep_ms(10);
     }
     assert!(cluster.raft_state(3, 3).unwrap().get_last_index() < committed);
-    // Dedicated Log Stores durably publish a finite owner before the outage.
-    // The subsequent election, repair and transfer must consume its protected
-    // recovery sub-budget while PD remains unavailable.
+    // A local-only case loses both PD and the Full leader before disk pressure
+    // is injected. Hold election responses until W durably selects its own
+    // recovery budget; no live Full can supply a drain plan during this step.
+    let hold_votes = Arc::new(AtomicBool::new(matches!(admission, WitnessRecoveryAdmission::Local)));
+    if matches!(admission, WitnessRecoveryAdmission::Local) {
+        cluster.sim.wl().add_recv_filter(
+            2,
+            Box::new(
+                RegionPacketFilter::new(region_id, 2)
+                    .direction(Direction::Recv)
+                    .msg_type(MessageType::MsgRequestVoteResponse)
+                    .msg_type(MessageType::MsgRequestPreVoteResponse)
+                    .when(hold_votes.clone()),
+            ),
+        );
+        pd.set_available(false);
+        cluster.stop_node(1);
+        assert!(cluster.get_raft_engine(2).get_state(0, rfengine::DRAIN_OWNER_STATE_KEY).is_none());
+    }
     let capacity = healthy_disk_stats.unwrap().0;
-    cluster.cfg.raft_store.witness_disk_stats_for_test = Some((capacity, capacity / 10));
-    restart_recovery_witness(&mut cluster, fixed_stores);
+    match admission {
+        WitnessRecoveryAdmission::LeaderPlan => {
+            cluster.cfg.raft_store.witness_disk_stats_for_test = Some((capacity, capacity / 10));
+            restart_recovery_witness(&mut cluster, fixed_stores);
+        }
+        WitnessRecoveryAdmission::Local => {
+            cluster.mut_rfstore_config_manager(2).unwrap()
+                .set_witness_disk_stats_for_test(Some((capacity, capacity / 10)))
+                .unwrap();
+        }
+    }
     if fixed_stores {
         let started = std::time::Instant::now();
-        while cluster
+        let marker = loop {
+            if let Some(marker) = cluster
             .get_raft_engine(2)
             .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
-            .is_none()
-        {
+            {
+                break marker;
+            }
             assert!(
                 started.elapsed() < Duration::from_secs(15),
                 "critical W did not durably publish its Store owner"
             );
             sleep_ms(10);
+        };
+        if matches!(admission, WitnessRecoveryAdmission::Local) {
+            assert_eq!(u64::from_le_bytes(marker[..8].try_into().unwrap()), 6,
+                "W must publish a recovery-only owner without a Full plan");
+            assert_ne!(local_region_leader(&cluster, region_id, 2), Some(2));
         }
     }
     shard_must_not_exist(&cluster.get_engine(2), region_id);
@@ -368,7 +414,10 @@ fn recover_lagging_full_voter_without_pd(fixed_stores: bool) {
     block_on(pd.get_region_by_id(region_id)).unwrap_err();
     block_on(pd.get_tso()).unwrap_err();
     block_on(pd.get_store_async(2)).unwrap_err();
-    cluster.stop_node(1);
+    if matches!(admission, WitnessRecoveryAdmission::LeaderPlan) {
+        cluster.stop_node(1);
+    }
+    hold_votes.store(false, Ordering::SeqCst);
 
     let started = std::time::Instant::now();
     while local_region_leader(&cluster, region_id, 2) != Some(2) {

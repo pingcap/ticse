@@ -907,20 +907,9 @@ impl RaftWorker {
                     .map(|plan| plan.into_candidate())
                 }
                 WitnessPreStepKind::LocalRecovery => {
-                    if peer_fsm.peer.get_store().applied_index()
-                        < peer_fsm.peer.get_store().raft_state.last_preprocessed_index {
-                        // The current read starts at preprocessing, not at
-                        // apply. Cursor-byte pricing alone cannot prove that
-                        // an older Store topology callback needs no extra IO.
-                        Err(crate::Error::Other(tikv_util::box_err!("local recovery needs complete unapplied control evidence")))
-                    } else { witness_admission::project_witness_local_recovery(
-                        &mut peer_fsm,
-                        &raft,
-                        &cfg,
-                        &destroying,
-                        &frontier,
-                        suffix,
-                    ) }
+                    witness_admission::project_witness_local_recovery(
+                        &mut peer_fsm, &raft, &cfg, &destroying, &frontier, suffix,
+                    )
                 }
             }
         };
