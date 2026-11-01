@@ -510,10 +510,15 @@ pub(crate) fn plan_recovery_snapshot_message(
         // Delayed work for a removed target is never part of this Ready.
         return Ok(RecoverySnapshotPlan::Unchanged);
     };
-    let owner = owner.or(super::witness_drain::DrainOwnerRecord::durable_snapshot_owner(
-        raft, source_region.get_id(),
-    )?);
-    if owner.is_some() && (target.get_is_witness() || target.get_role() != kvproto::metapb::PeerRole::Voter) {
+    let owner = owner.or(
+        super::witness_drain::DrainOwnerRecord::durable_snapshot_owner(
+            raft,
+            source_region.get_id(),
+        )?,
+    );
+    if owner.is_some()
+        && (target.get_is_witness() || target.get_role() != kvproto::metapb::PeerRole::Voter)
+    {
         // This owner's finite quote repairs only Full voters. New witnesses
         // and data learners wait for that Full to regain leadership.
         return Ok(RecoverySnapshotPlan::Blocked);
@@ -1127,19 +1132,48 @@ mod tests {
         let mut message = RaftMessage::default();
         message.set_msg_type(MessageType::MsgSnapshot);
         message.mut_snapshot().mut_metadata().set_index(10);
-        message.mut_snapshot().set_data(super::super::peer_storage::encode_snap_data(&region, &snapshot_generation(1)));
+        message
+            .mut_snapshot()
+            .set_data(super::super::peer_storage::encode_snap_data(
+                &region,
+                &snapshot_generation(1),
+            ));
         for to in [2, 3, 4, 5] {
             message.set_to(to);
             let mut pending = WriteBatch::new();
-            assert_eq!(plan_recovery_snapshot_message(&engines.raft, &mut pending, &region, &message, Some(owner)).unwrap(), if to == 2 { RecoverySnapshotPlan::Pinned } else { RecoverySnapshotPlan::Blocked });
+            assert_eq!(
+                plan_recovery_snapshot_message(
+                    &engines.raft,
+                    &mut pending,
+                    &region,
+                    &message,
+                    Some(owner)
+                )
+                .unwrap(),
+                if to == 2 {
+                    RecoverySnapshotPlan::Pinned
+                } else {
+                    RecoverySnapshotPlan::Blocked
+                }
+            );
             assert_eq!(pending.is_empty(), to != 2);
         }
         // A Full leader with no finite W owner still uses its normal snapshot
         // path to catch up data learners and provision new W peers.
         region.mut_peers()[0].set_is_witness(false);
         message.set_to(3);
+        message
+            .mut_snapshot()
+            .set_data(super::super::peer_storage::encode_snap_data(
+                &region,
+                &snapshot_generation(1),
+            ));
         let mut pending = WriteBatch::new();
-        assert_eq!(plan_recovery_snapshot_message(&engines.raft, &mut pending, &region, &message, None).unwrap(), RecoverySnapshotPlan::Pinned);
+        assert_eq!(
+            plan_recovery_snapshot_message(&engines.raft, &mut pending, &region, &message, None)
+                .unwrap(),
+            RecoverySnapshotPlan::Pinned
+        );
     }
 
     #[test]
