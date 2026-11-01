@@ -4291,6 +4291,12 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn gc_obsolete_state_versions(&mut self) {
+        if self.peer.is_witness() && self.ctx.global.witness_drain_owner.as_ref()
+            .is_some_and(|owner| owner.record().is_some()) {
+            // Optional version cleanup is outside the finite Ready/GC quote.
+            // Keep old versions until the complete physical owner is retired.
+            return;
+        }
         let peer = &self.fsm.peer;
         let region_id = peer.region().get_id();
         if !peer.is_initialized()

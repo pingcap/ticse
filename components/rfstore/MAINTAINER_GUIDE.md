@@ -1791,7 +1791,15 @@ only with both the matching plan UUID and the selected Store owner UUID. A
 partial, unsent, stale-session or same-ID/different-evidence acknowledgement is
 invalid; cloning a request into a response is never owner evidence.
 The Store pre-step frontier parks a fenced witness Append or Heartbeat carrying
-a drain plan. Heartbeat admission is required because Full publishes the plan
+a drain plan, or a typed local recovery control event. Local recovery uses its
+own quote and cannot borrow the Full packet's initial Append exemption or ACK.
+It reuses an idle prepaid bundle, or selects a fresh one before election/known
+physical-pressure control work; a fresh Normal sample keeps ordinary dispatch.
+Role is included in local suffix identity so a stable candidate/temporary
+leader cannot consume an earlier follower image. See
+[`witness-local-admission.md`](../../doc/features/witness-local-admission.md)
+for event consumers and the unfinished topology/Store-producer boundaries.
+Heartbeat admission is required because Full publishes the plan
 only after W has acknowledged the sealed source, when normal Raft replication
 has no new entry to send. A
 denied, timed-out or stale selection reopens the frontier only after dropping

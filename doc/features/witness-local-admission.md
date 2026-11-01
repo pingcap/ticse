@@ -1,0 +1,62 @@
+# Witness local recovery admission
+
+A Log Store can select a recovery-only owner before a local control event,
+without a Full flush plan or a PD request. The Store worker publishes earlier
+state batches, waits for its IO barrier, fetches the complete bounded suffix,
+projects a local quote, and selects the whole physical bundle on the IO worker.
+Only a matching completion releases the event to the Peer FSM. The local and
+Full-plan trigger types remain distinct across all asynchronous stages; a local
+trigger never gets the Full packet's preprojected-Append exemption or ACK.
+
+Local admission applies while an idle complete bundle is held, under a known
+physical GC boundary, or before election/term progress with no fresh Normal
+resource evidence. Healthy, normally sampled peers keep their ordinary path.
+Suffix identity includes the Raft role, term, epoch, incarnation and log tip;
+local recovery can resume a stable candidate or temporary leader as well as a
+follower. Every write remains charged to the original protected allowance.
+
+## Peer event consumers
+
+| Input | Persistent effects | Recovery-only admission/dispatch |
+| --- | --- | --- |
+| Tick | Election hard state/no-op, control progress, checkpoint GC | Select before dispatch when a local window is needed. A rejected Tick is discarded and a later periodic Tick retries. |
+| Vote, PreVote, TimeoutNow and election replies | Term/vote/no-op or recovery messages | May select a fresh local bundle without an idle one or a Full plan. Selection precedes Raft step. |
+| Append/Heartbeat | Commit/preprocessing and optional new entries | Existing owner whitelist applies. Local owners admit no new business or Full flush commands; retained suffix retries and canonical no-ops remain bounded. |
+| ApplyResult | Durable control cursor and Store topology notification | Runs for the active owner. Reliable callbacks for another Region or a frozen owner remain queued. |
+| Persisted, RaftlogFetched, prepare/snapshot completions | Raft progress and possible next Ready | Runs for the active owner; deferred during its frozen phase and for unrelated Regions. Backend owner IO completion uses its independent path. |
+| WitnessResources, witness diagnostics | Memory-only sample/status updates | Remain runnable while admission retries or another Region owns the window. |
+| Other reliable commands/callbacks | May propose or advance control state | Preserved for later dispatch rather than dropped. |
+| Optional obsolete-version GC | State-key tombstones | Waits until the Store owner is retired; it is not hidden in the election quote. |
+
+Deferred peer inboxes are inspected once per processing round. A reliable
+callback retained after a denied selection uses a bounded retry delay; resource
+samples and diagnostics can pass it without replaying the unfunded mutation.
+An unrelated current-term, non-advancing Full heartbeat may pass the fence to
+preserve quorum. Its drain-plan payload is removed, so it cannot claim a second
+owner. Other Raft packets and periodic ticks are retransmittable.
+
+## Store event consumers
+
+| Input | While a recovery-only owner is held |
+| --- | --- |
+| ApplyResult for the active owner | Runs, including the owned control-cursor publication and subsequent Ready. |
+| ApplyResult for another peer or a frozen owner | Preserved in a separate queue, allowing an owned completion behind it to run. |
+| ApplyResult after physical clear | Requests a peer control event to select the next local window if required before Store mutation. |
+| Read-only lookups, diagnostics, startup notifications, Stop | Remain runnable. |
+| Optional Tick and retransmittable Store Raft input | Regenerated or retried while the recovery-only window is held. |
+| Other state-changing Store work | Preserved until the window retires. |
+
+## Remaining boundaries
+
+This is not a claim that every Store producer has a complete prepaid contract.
+Cross-Region split/merge completion can require related-peer tombstones after
+preprocessing. The local builder rejects a changed range/version, a projected
+related-peer write, an active merge, or an unapplied dependent topology before
+selecting an owner. Ordinary progress/resource relief may reopen that input;
+fully prepaid topology completion still needs its own typed quote and tests.
+
+Fresh-peer/snapshot admission without an initialized local checkpoint,
+standalone Store maintenance between owners, the broader Full-drain producer
+matrix, and safe cleanup of retired generation counters remain unfinished.
+The peer/Store event tables above cover this local entry point; they do not
+replace a complete repository-wide `applied_index`/leader-side-effect audit.

@@ -181,6 +181,18 @@ fn local_recovery_quote(engines: &Engines, fsm: &mut PeerFsm) -> Result<DrainOwn
 }
 
 #[test]
+fn test_local_recovery_rejects_unpriced_store_topology_without_mutation() {
+    let (engines, mut fsm, _directory) = fixture();
+    let split = split_entry(fsm.peer.region());
+    stage_local_recovery_suffix(&engines, &mut fsm, &[split]);
+    let before = durable_states(&engines.raft);
+    let error = local_recovery_quote(&engines, &mut fsm).unwrap_err();
+    assert!(error.to_string().contains("quoted Store topology completion"));
+    assert_eq!(durable_states(&engines.raft), before);
+    mark_shutdown();
+}
+
+#[test]
 fn test_local_recovery_quote_covers_empty_and_uncommitted_suffix_without_mutation() {
     let (engines, mut fsm, _directory) = fixture_with_io_budget(true);
     let empty = local_recovery_quote(&engines, &mut fsm).unwrap();

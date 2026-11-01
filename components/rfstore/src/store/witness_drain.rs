@@ -597,6 +597,12 @@ pub struct StoreDrainOwner {
 }
 
 impl StoreDrainOwner {
+    /// Whether a complete, already prepaid window is waiting for its next
+    /// owner. Local control must select that window before spending it.
+    pub(crate) fn has_idle_bundle(&self) -> bool {
+        self.idle_bundle.lock().unwrap().is_some()
+    }
+
     /// Restore ownership before any Region can borrow a recovery window. The
     /// disk bundle remains unfunded until all current physical devices have
     /// reliable samples and `restore_bundle` succeeds.

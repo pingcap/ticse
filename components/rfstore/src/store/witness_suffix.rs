@@ -25,6 +25,8 @@ pub(crate) const MAX_WITNESS_SUFFIX_ENCODED_BYTES: u64 = MAX_PREPAID_WAL_BATCH_S
 /// `fetch_generation` changes on storage replacement, including snapshots.
 #[derive(Clone, Debug, PartialEq)]
 struct WitnessSuffixIdentity {
+    local_recovery: bool,
+    role: StateRole,
     region_id: u64,
     peer_id: u64,
     fetch_generation: Uuid,
@@ -43,9 +45,9 @@ impl WitnessSuffixIdentity {
     /// committed entry through its recorded preprocessing cursor. The peer's
     /// runtime cursor can trail that durable/queued Store cursor after restart
     /// or ordinary non-metadata entries; it must never be ahead of it.
-    fn capture(peer: &Peer) -> Option<Self> {
+    fn capture(peer: &Peer, local_recovery: bool) -> Option<Self> {
         if !peer.is_witness()
-            || peer.get_role() != StateRole::Follower
+            || (!local_recovery && peer.get_role() != StateRole::Follower)
             || peer.pending_remove
             || !peer.is_initialized()
             || peer.is_applying_snapshot()
@@ -68,6 +70,8 @@ impl WitnessSuffixIdentity {
             return None;
         }
         Some(Self {
+            local_recovery,
+            role: peer.get_role(),
             region_id: peer.region_id,
             peer_id: peer.peer.get_id(),
             fetch_generation: storage.fetch_generation,
@@ -83,7 +87,7 @@ impl WitnessSuffixIdentity {
     }
 
     fn matches_current(&self, peer: &Peer) -> bool {
-        Self::capture(peer).as_ref() == Some(self)
+        Self::capture(peer, self.local_recovery).as_ref() == Some(self)
     }
 }
 
@@ -102,12 +106,23 @@ impl WitnessSuffixRequest {
     /// storage preprocessing cursor is authoritative; the runtime cursor may
     /// trail after restart but must not lead it.
     pub(crate) fn capture(peer: &Peer, max_entries: u64, max_encoded_bytes: u64) -> Option<Self> {
+        Self::capture_with_role(peer, max_entries, max_encoded_bytes, false)
+    }
+
+    /// Capture a stable W in any Raft role before local control dispatch. This
+    /// can resume an election or temporary leader whose prior Ready persisted
+    /// before resource pressure appeared. Role changes invalidate the result.
+    pub(crate) fn capture_recovery(peer: &Peer, max_entries: u64, max_encoded_bytes: u64) -> Option<Self> {
+        Self::capture_with_role(peer, max_entries, max_encoded_bytes, true)
+    }
+
+    fn capture_with_role(peer: &Peer, max_entries: u64, max_encoded_bytes: u64, local_recovery: bool) -> Option<Self> {
         if !(1..=MAX_WITNESS_SUFFIX_ENTRIES).contains(&max_entries)
             || !(1..=MAX_WITNESS_SUFFIX_ENCODED_BYTES).contains(&max_encoded_bytes)
         {
             return None;
         }
-        let identity = WitnessSuffixIdentity::capture(peer)?;
+        let identity = WitnessSuffixIdentity::capture(peer, local_recovery)?;
         let count = identity
             .last_index
             .checked_sub(identity.preprocessed_index)?;
@@ -288,6 +303,8 @@ mod tests {
     fn request(last_index: u64, last_term: u64, max_encoded_bytes: u64) -> WitnessSuffixRequest {
         WitnessSuffixRequest {
             identity: WitnessSuffixIdentity {
+                local_recovery: false,
+                role: StateRole::Follower,
                 region_id: 1,
                 peer_id: 1,
                 fetch_generation: Uuid::new_v4(),
