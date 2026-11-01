@@ -118,13 +118,16 @@ impl StoreCapability {
         }
         if self != Self::Legacy
             && raft.get_state(0, rfengine::DRAIN_OWNER_STATE_KEY).is_some()
-            && raft.get_state(0, STORE_CAPABILITY_KEY)
+            && raft
+                .get_state(0, STORE_CAPABILITY_KEY)
                 .is_none_or(|value| value.as_ref() != self.encoding())
         {
             // Older quotes have neither lifetime counters nor their retained
             // state allowance. Preserve that claim instead of granting it a
             // fresh pin window during an in-place format upgrade.
-            return Err(box_err!("retire the existing witness owner before upgrading snapshot budget format"));
+            return Err(box_err!(
+                "retire the existing witness owner before upgrading snapshot budget format"
+            ));
         }
         if self == Self::Legacy {
             return Ok(());
@@ -708,11 +711,37 @@ mod tests {
         write_test_store_ident(&engines.raft);
         let mut batch = WriteBatch::new();
         batch.set_state(0, 0, 0, STORE_CAPABILITY_KEY, &[2, 1]);
-        batch.set_state(0, 0, 0, rfengine::DRAIN_OWNER_STATE_KEY, b"old persistent claim");
+        batch.set_state(
+            0,
+            0,
+            0,
+            rfengine::DRAIN_OWNER_STATE_KEY,
+            b"old persistent claim",
+        );
         engines.raft.write(batch).unwrap();
-        assert!(StoreCapability::Full.persist(&engines.raft).unwrap_err().to_string().contains("retire the existing witness owner"));
-        assert_eq!(engines.raft.get_state(0, STORE_CAPABILITY_KEY).unwrap().as_ref(), &[2, 1]);
-        assert_eq!(engines.raft.get_state(0, rfengine::DRAIN_OWNER_STATE_KEY).unwrap().as_ref(), b"old persistent claim");
+        assert!(
+            StoreCapability::Full
+                .persist(&engines.raft)
+                .unwrap_err()
+                .to_string()
+                .contains("retire the existing witness owner")
+        );
+        assert_eq!(
+            engines
+                .raft
+                .get_state(0, STORE_CAPABILITY_KEY)
+                .unwrap()
+                .as_ref(),
+            &[2, 1]
+        );
+        assert_eq!(
+            engines
+                .raft
+                .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+                .unwrap()
+                .as_ref(),
+            b"old persistent claim"
+        );
         // Only the ordinary owner retirement protocol may clear the claim;
         // upgrading the Store format itself never performs that operation.
     }
