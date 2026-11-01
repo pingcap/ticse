@@ -4330,7 +4330,7 @@ mod tests {
         assert!(response.get_drain_owner_id().is_empty());
         assert_ne!(
             response.get_level(),
-            kvproto::raft_serverpb::WitnessLogPressureLevel::Normal
+            kvproto::raft_serverpb::WitnessLogPressureLevel::PressureNormal
         );
         drop(fsm);
         tikv_util::thread_group::mark_shutdown();
