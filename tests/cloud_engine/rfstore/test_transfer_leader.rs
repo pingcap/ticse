@@ -394,7 +394,7 @@ fn request_recovery_election(
         .find(|peer| peer.get_store_id() == source_store)
         .unwrap();
     let term = cluster
-        .raft_state(target_store, target.get_id())
+        .raft_state(target.get_id(), target_store)
         .unwrap()
         .get_term();
     let mut message = kvproto::raft_serverpb::RaftMessage::default();
