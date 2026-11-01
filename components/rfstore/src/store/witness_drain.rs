@@ -140,6 +140,8 @@ pub(crate) fn valid_owner_store_state(batch: &WriteBatch, expect_marker: bool) -
                 valid &= roots.merge_from_bytes(value).is_ok()
                     && roots.get_unknown_fields().iter().next().is_none();
             }
+        } else if super::file_refs::valid_recovery_snapshot_budget(key, value) {
+            root_seen = true;
         } else {
             valid = false;
         }
@@ -199,6 +201,20 @@ pub struct DrainOwnerRecord {
 }
 
 impl DrainOwnerRecord {
+    /// Read the durable snapshot-generation owner for storage preflight.
+    /// The online Ready projector also receives the selected in-memory UUID,
+    /// so even a first, not-yet-persisted owner cannot pin without a charge.
+    pub(crate) fn durable_snapshot_owner(raft: &RfEngine, region_id: u64) -> Result<Option<Uuid>> {
+        let Some(value) = raft.get_state(0, DRAIN_OWNER_STATE_KEY) else {
+            return Ok(None);
+        };
+        let record = Self::decode(&value)?;
+        if record.region_id != region_id || record.state != DrainOwnerState::Active {
+            return Err(tikv_util::box_err!("another or terminal owner blocks recovery snapshot"));
+        }
+        Ok(Some(record.id))
+    }
+
     /// Describe a candidate; `StoreDrainOwner::try_select` is the only
     /// operation that chooses it and acquires the corresponding complete
     /// physical bundle.

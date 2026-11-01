@@ -70,7 +70,7 @@ impl StoreCapability {
 
     fn encoding(self) -> [u8; 2] {
         [
-            2,
+            3,
             match self {
                 Self::Legacy => 0,
                 Self::Full => 1,
@@ -103,9 +103,12 @@ impl StoreCapability {
         if let Some(value) = raft.get_state(0, STORE_CAPABILITY_KEY) {
             let encoding = self.encoding();
             // Upgrade the original fixed-role format in place, without ever
-            // permitting a role change. Old binaries reject format 2 before
-            // loading peers whose owner admission they do not implement.
-            if value.as_ref() != encoding && value.as_ref() != [1, encoding[1]] {
+            // permitting a role change. Format 3 additionally fences writers
+            // that do not preserve owner-lifetime snapshot generation counts.
+            if value.as_ref() != encoding
+                && value.as_ref() != [1, encoding[1]]
+                && value.as_ref() != [2, encoding[1]]
+            {
                 return Err(box_err!(
                     "store capability {:?} conflicts with persistent mode {:?}",
                     self,
@@ -600,7 +603,7 @@ mod tests {
                 .get_state(0, STORE_CAPABILITY_KEY)
                 .unwrap()
                 .as_ref(),
-            &[2, 1]
+            &[3, 1]
         );
     }
 
@@ -631,12 +634,12 @@ mod tests {
                 .get_state(0, STORE_CAPABILITY_KEY)
                 .unwrap()
                 .as_ref(),
-            &[2, 1]
+            &[3, 1]
         );
 
         // A future format must not be mistaken for an older upgradeable role.
         let mut wb = WriteBatch::new();
-        wb.set_state(0, 0, 0, STORE_CAPABILITY_KEY, &[3, 1]);
+        wb.set_state(0, 0, 0, STORE_CAPABILITY_KEY, &[4, 1]);
         engines.raft.write(wb).unwrap();
         assert!(StoreCapability::Full.persist(&engines.raft).is_err());
         assert_eq!(
@@ -645,7 +648,32 @@ mod tests {
                 .get_state(0, STORE_CAPABILITY_KEY)
                 .unwrap()
                 .as_ref(),
-            &[3, 1]
+            &[4, 1]
         );
+    }
+
+    #[test]
+    fn test_store_capability_upgrades_generation_budget_format_without_role_change() {
+        for (mode, role) in [(StoreCapability::Full, 1), (StoreCapability::LogOnly, 2)] {
+            let (engines, _directory) = super::super::tests::new_test_engines();
+            write_test_store_ident(&engines.raft);
+            // The LogOnly upgrade needs compatible Region metadata; a format
+            // transition cannot hide the fixture's existing Full peer.
+            if mode == StoreCapability::LogOnly {
+                let mut region = super::super::initial_region(1, 1, 1);
+                region.mut_peers()[0].set_is_witness(true);
+                let mut batch = WriteBatch::new();
+                super::super::write_peer_state(&mut batch, 1, &region, PeerState::Normal, None);
+                engines.raft.write(batch).unwrap();
+            }
+            let mut batch = WriteBatch::new();
+            batch.set_state(0, 0, 0, STORE_CAPABILITY_KEY, &[2, role]);
+            engines.raft.write(batch).unwrap();
+            mode.persist(&engines.raft).unwrap();
+            assert_eq!(engines.raft.get_state(0, STORE_CAPABILITY_KEY).unwrap().as_ref(), &[3, role]);
+            assert!(StoreCapability::Legacy.validate_engine(&engines.raft).is_err());
+            let other = if mode == StoreCapability::Full { StoreCapability::LogOnly } else { StoreCapability::Full };
+            assert!(other.validate_engine(&engines.raft).is_err());
+        }
     }
 }

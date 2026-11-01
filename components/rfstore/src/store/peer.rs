@@ -1659,13 +1659,22 @@ impl Peer {
                 );
                 continue;
             }
-            super::file_refs::plan_recovery_snapshot_message(
+            let snapshot_owner = ctx.global.witness_drain_owner.as_ref()
+                .and_then(|owner| owner.record())
+                .filter(|record| record.region_id() == self.region_id && record.peer_id() == self.peer_id())
+                .map(|record| record.id());
+            if super::file_refs::plan_recovery_snapshot_message(
                 &ctx.global.engines.raft,
                 &mut ctx.raft_wb,
                 self.get_preprocessed_region(),
                 &msg,
+                snapshot_owner,
             )
-            .expect("cannot pin outgoing recovery snapshot");
+            .expect("cannot pin outgoing recovery snapshot") == super::file_refs::RecoverySnapshotPlan::Blocked {
+                self.raft_group.report_snapshot(msg.get_to(), SnapshotStatus::Failure);
+                self.mut_store().snapshot_not_ready_peers.borrow_mut().insert(msg.get_to());
+                continue;
+            }
             if let Some(mut message) = self.build_raft_message(msg) {
                 self.attach_witness_pressure(ctx, &mut message);
                 raft_msgs.push(message);
@@ -3340,6 +3349,7 @@ impl Peer {
                         &ctx.global.destroying,
                         owner_frontier.as_ref().unwrap(),
                         &ready,
+                        Some(record.id()),
                     )
                     .expect("cannot project active witness owner Ready");
                     // The first Ready must publish the selected owner marker even

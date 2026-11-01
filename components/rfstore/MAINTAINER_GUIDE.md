@@ -1725,6 +1725,13 @@ state batches and a per-Ready WAL limit check. Initial pinned generations add
 ACK frames and rewrite allowances while the next pin window fills. A mixed
 Ready bills root/Full-metadata bytes and framing to those components while its
 actual election no-op log slots consume the protected quota.
+Each target also has a fixed Store0 owner-UUID/generation-count record, priced
+in the quote. Pin and count persist atomically; ACK, member removal and restart
+never refund a generation. The concurrent root cap alone cannot bound lifetime
+rewrites. Both Ready projection and online message construction use the actual
+selected owner, including before its first marker is durable. Exhaustion delays
+the snapshot instead of publishing an uncharged root or poisoning the owner.
+Explicit Store format 3 fences older writers that could ignore these counters.
 The typed complete-quote builder
 combines those bounds with the exact projected triggering Ready/local suffix,
 a conservative key-complete terminal tombstone bound, future flush work, and an

@@ -986,6 +986,7 @@ pub(crate) fn project_witness_ready(
     destroying: &std::collections::HashSet<u64>,
     frontier: &WitnessMetadataFrontier<'_>,
     ready: &raft::Ready,
+    owner: Option<Uuid>,
 ) -> Result<WitnessReadyProjection> {
     if !frontier.pending.is_empty() {
         return Err(box_err!("witness Ready requires an isolated pending batch"));
@@ -1010,6 +1011,7 @@ pub(crate) fn project_witness_ready(
                 .as_ref()
                 .unwrap_or(&shadow.region),
             message,
+            owner,
         )?;
     }
     let mut effects = WitnessReadyEffects::default();
@@ -1126,6 +1128,7 @@ pub(crate) fn project_witness_ready(
                 .as_ref()
                 .unwrap_or(&shadow.region),
             message,
+            owner,
         )?;
     }
     canonicalize_witness_ready_metadata(&mut batch, &mut effects.dfs_file_adoptions)?;

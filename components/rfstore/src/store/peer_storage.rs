@@ -587,19 +587,18 @@ impl raft::Storage for PeerStorage {
         let change_set = self.shard_meta.as_ref().unwrap().to_change_set();
         if self.engines.kv.get_dfs().immutable_gc_enabled() {
             let mut planned_root = rfengine::WriteBatch::new();
-            if let Err(error) = super::file_refs::plan_recovery_snapshot_pin(
-                &self.engines.raft,
-                &mut planned_root,
-                self.get_region_id(),
-                to,
-                snap_index,
-                &change_set,
-            ) {
+            let planned = super::witness_drain::DrainOwnerRecord::durable_snapshot_owner(
+                &self.engines.raft, self.get_region_id(),
+            ).and_then(|owner| super::file_refs::plan_recovery_snapshot_pin(
+                &self.engines.raft, &mut planned_root, self.get_region_id(), to,
+                snap_index, &change_set, owner,
+            ));
+            if matches!(planned, Ok(super::file_refs::RecoverySnapshotPlan::Blocked) | Err(_)) {
                 warn!(
                     "recovery snapshot root is not admissible";
                     "region" => self.tag(),
                     "to" => to,
-                    "error" => ?error,
+                    "plan" => ?planned,
                 );
                 self.snapshot_not_ready_peers.borrow_mut().insert(to);
                 return Err(raft::Error::Store(
