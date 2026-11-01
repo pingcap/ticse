@@ -97,7 +97,7 @@ class FunctionalLowTests(unittest.TestCase):
             experiment = self.experiment(Path(raw))
             experiment.save("steady-intent-active.json", {"schema_version": 1})
             with mock.patch.object(experiment, "census") as census, \
-                    self.assertRaisesRegex(RuntimeError, "steady workload"):
+                    self.assertRaisesRegex(RuntimeError, "steady window"):
                 experiment.fault_preflight()
             census.assert_not_called()
 
