@@ -1801,6 +1801,15 @@ impl RaftWorker {
                     })
         });
         for mut input in mem::take(&mut inbox.msgs) {
+            if witness_election_input(input.as_ref()) {
+                debug!("blocked witness ancestor election";
+                    "region_id" => region_id,
+                    "valid" => valid_parent_election(input.as_ref(), &fsm.peer),
+                    "dependent_owner" => dependent_owner.is_some(),
+                    "owner" => ?record.as_ref().map(|(owner, record)|
+                        (record.region_id(), record.peer_id(), owner.phase(record.id()))),
+                    "pending" => self.parent_recovery.is_some());
+            }
             let safe = match input.as_mut() {
                 PeerMsg::CasualMessage(
                     CasualMessage::WitnessResources { .. }
