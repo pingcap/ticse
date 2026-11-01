@@ -1260,47 +1260,107 @@ fn test_witness_snapshot_projection_charges_selected_owner_before_marker_persist
     let candidate = local_recovery_quote(&engines, &mut fsm).unwrap();
     let id = candidate.id();
     let owner = Arc::new(StoreDrainOwner::load(&engines.raft).unwrap());
-    assert_eq!(owner.try_select(candidate, &engines.raft).unwrap(), DrainSelection::Selected(id));
-    assert!(engines.raft.get_state(0, rfengine::DRAIN_OWNER_STATE_KEY).is_none());
+    assert_eq!(
+        owner.try_select(candidate, &engines.raft).unwrap(),
+        DrainSelection::Selected(id)
+    );
+    assert!(
+        engines
+            .raft
+            .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+            .is_none()
+    );
 
     // A newly selected owner is not visible to the storage preflight yet.
     // Both the private Ready and online message path must use its actual UUID.
-    let change = fsm.peer.get_store().shard_meta.as_ref().unwrap().to_change_set();
+    let change = fsm
+        .peer
+        .get_store()
+        .shard_meta
+        .as_ref()
+        .unwrap()
+        .to_change_set();
     let mut message = eraftpb::Message::default();
     message.set_msg_type(eraftpb::MessageType::MsgSnapshot);
     message.set_from(1);
     message.set_to(2);
     message.set_term(fsm.peer.term());
-    message.mut_snapshot().mut_metadata().set_index(change.get_snapshot().get_data_sequence());
-    message.mut_snapshot().set_data(super::super::peer_storage::encode_snap_data(fsm.peer.region(), &change));
+    message
+        .mut_snapshot()
+        .mut_metadata()
+        .set_index(change.get_snapshot().get_data_sequence());
+    message
+        .mut_snapshot()
+        .set_data(super::super::peer_storage::encode_snap_data(
+            fsm.peer.region(),
+            &change,
+        ));
     fsm.peer.raft_group.raft.msgs.push(message);
     let mut ready = fsm.peer.raft_group.ready();
     let admission = WitnessMetadataAdmission::default();
     let frontier = admission.capture(|_| {});
-    let projection = project_witness_ready(&mut fsm.peer, &engines.raft, &Config::default(), &Default::default(), &frontier, &ready, Some(id)).unwrap();
-    let funded = owner.prepare_projected_ready(id, DrainReady {
-        number: ready.number(), term: fsm.peer.term(), epoch: fsm.peer.region().get_region_epoch(),
-        entries: ready.entries(), recovery_control: true,
-    }, projection).unwrap();
+    let projection = project_witness_ready(
+        &mut fsm.peer,
+        &engines.raft,
+        &Config::default(),
+        &Default::default(),
+        &frontier,
+        &ready,
+        Some(id),
+    )
+    .unwrap();
+    let funded = owner
+        .prepare_projected_ready(
+            id,
+            DrainReady {
+                number: ready.number(),
+                term: fsm.peer.term(),
+                epoch: fsm.peer.region().get_region_epoch(),
+                entries: ready.entries(),
+                recovery_control: true,
+            },
+            projection,
+        )
+        .unwrap();
     let mut context = crate::store::tests::new_test_raft_ctx(engines.clone(), None);
     context.global.store.set_id(1);
     context.global.witness_drain_owner = Some(owner.clone());
-    let messages = ready.messages().iter().chain(ready.persisted_messages()).cloned().collect();
+    let messages = ready
+        .messages()
+        .iter()
+        .chain(ready.persisted_messages())
+        .cloned()
+        .collect();
     let outgoing = fsm.peer.build_raft_messages(&mut context, messages);
     assert_eq!(outgoing.len(), 1);
     let role = ready.ss().map(|state| state.raft_state);
-    fsm.peer.handle_raft_committed_entries(&mut context, ready.take_committed_entries(), role);
+    fsm.peer
+        .handle_raft_committed_entries(&mut context, ready.take_committed_entries(), role);
     let last_applying = fsm.peer.last_applying_idx;
-    fsm.peer.mut_store().handle_raft_ready(&mut context, &mut ready, last_applying);
-    canonicalize_witness_ready_metadata(&mut context.raft_wb, &mut context.dfs_file_adoptions).unwrap();
-    owner.validate_projected_ready(&funded, &mut context.raft_wb, &WitnessReadyEffects::default()).unwrap();
+    fsm.peer
+        .mut_store()
+        .handle_raft_ready(&mut context, &mut ready, last_applying);
+    canonicalize_witness_ready_metadata(&mut context.raft_wb, &mut context.dfs_file_adoptions)
+        .unwrap();
+    owner
+        .validate_projected_ready(
+            &funded,
+            &mut context.raft_wb,
+            &WitnessReadyEffects::default(),
+        )
+        .unwrap();
     let (batch, _, token) = funded.into_parts();
     engines.raft.write(batch).unwrap();
     owner.on_persisted(token);
-    assert_eq!(DrainOwnerRecord::durable_snapshot_owner(&engines.raft, 1).unwrap(), Some(id));
+    assert_eq!(
+        DrainOwnerRecord::durable_snapshot_owner(&engines.raft, 1).unwrap(),
+        Some(id)
+    );
     let mut budgets = 0;
     engines.raft.iterate_peer_states(0, false, |key, value| {
-        if super::super::file_refs::valid_recovery_snapshot_budget(key, value) { budgets += 1; }
+        if super::super::file_refs::valid_recovery_snapshot_budget(key, value) {
+            budgets += 1;
+        }
         true
     });
     assert_eq!(budgets, 1);

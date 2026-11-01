@@ -407,8 +407,11 @@ pub(crate) fn recovery_snapshot_io_limits(
         .ok_or_else(|| invalid_plan("Witness recovery root byte bound overflow"))?;
     let manifest_growth_bytes = maximum_root_value
         .checked_mul(maximum_full_snapshot_targets)
-        .and_then(|bytes| maximum_full_snapshot_targets.checked_mul(RECOVERY_ROOT_BUDGET_MANIFEST_BYTES)
-            .and_then(|budgets| bytes.checked_add(budgets)))
+        .and_then(|bytes| {
+            maximum_full_snapshot_targets
+                .checked_mul(RECOVERY_ROOT_BUDGET_MANIFEST_BYTES)
+                .and_then(|budgets| bytes.checked_add(budgets))
+        })
         .and_then(|bytes| bytes.checked_add(RECOVERY_ROOT_READY_FIXED_BYTES))
         .and_then(|bytes| {
             ready_batches
@@ -802,7 +805,9 @@ mod tests {
         );
         assert_eq!(
             limits.manifest_growth_bytes,
-            root_item * generations * 2 + RECOVERY_ROOT_READY_FIXED_BYTES + ready_batches * 96
+            root_item * generations * 2
+                + RECOVERY_ROOT_READY_FIXED_BYTES
+                + ready_batches * 96
                 + 2 * RECOVERY_ROOT_BUDGET_MANIFEST_BYTES
         );
         validated.recovery_snapshot_io_limits(0, 1, 0).unwrap_err();

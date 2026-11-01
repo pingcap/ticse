@@ -210,7 +210,9 @@ impl DrainOwnerRecord {
         };
         let record = Self::decode(&value)?;
         if record.region_id != region_id || record.state != DrainOwnerState::Active {
-            return Err(tikv_util::box_err!("another or terminal owner blocks recovery snapshot"));
+            return Err(tikv_util::box_err!(
+                "another or terminal owner blocks recovery snapshot"
+            ));
         }
         Ok(Some(record.id))
     }

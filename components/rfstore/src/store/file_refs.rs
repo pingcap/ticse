@@ -377,7 +377,9 @@ pub(crate) fn pin_recovery_snapshot(
 ) -> Result<()> {
     let mut wb = WriteBatch::new();
     match plan_recovery_snapshot_pin(raft, &mut wb, region, to, index, cs, None)? {
-        RecoverySnapshotPlan::Pinned => { raft.write(wb)?; }
+        RecoverySnapshotPlan::Pinned => {
+            raft.write(wb)?;
+        }
         RecoverySnapshotPlan::Unchanged => {}
         RecoverySnapshotPlan::Blocked => return Err(box_err!("snapshot generation limit reached")),
     }
@@ -415,7 +417,10 @@ pub(crate) fn plan_recovery_snapshot_pin(
             return Err(box_err!("invalid recovery snapshot budget owner"));
         }
         let key = recovery_snapshot_budget_key(region, to);
-        let used = match wb.get_state_bytes(0, &key).or_else(|| raft.get_state(0, &key)) {
+        let used = match wb
+            .get_state_bytes(0, &key)
+            .or_else(|| raft.get_state(0, &key))
+        {
             Some(value) => {
                 let (previous, used) = decode_recovery_snapshot_budget(&value)?;
                 if previous == owner { used } else { 0 }
@@ -993,8 +998,14 @@ mod tests {
                 ..Default::default()
             });
         let mut planned = WriteBatch::new();
-        assert_eq!(plan_recovery_snapshot_pin(raft, &mut planned, 1, 2, 10, &cs, None).unwrap(), RecoverySnapshotPlan::Pinned);
-        assert_eq!(plan_recovery_snapshot_pin(raft, &mut planned, 1, 2, 10, &cs, None).unwrap(), RecoverySnapshotPlan::Unchanged);
+        assert_eq!(
+            plan_recovery_snapshot_pin(raft, &mut planned, 1, 2, 10, &cs, None).unwrap(),
+            RecoverySnapshotPlan::Pinned
+        );
+        assert_eq!(
+            plan_recovery_snapshot_pin(raft, &mut planned, 1, 2, 10, &cs, None).unwrap(),
+            RecoverySnapshotPlan::Unchanged
+        );
         assert!(raft.get_state(0, &recovery_snapshot_key(1, 2)).is_none());
         raft.write(planned).unwrap();
         cs.set_sequence(7);
@@ -1044,13 +1055,19 @@ mod tests {
                     id: generation as u64 + 100,
                     ..Default::default()
                 });
-            assert_eq!(plan_recovery_snapshot_pin(raft, &mut planned, 1, 2, 10, &cs, None).unwrap(), RecoverySnapshotPlan::Pinned);
+            assert_eq!(
+                plan_recovery_snapshot_pin(raft, &mut planned, 1, 2, 10, &cs, None).unwrap(),
+                RecoverySnapshotPlan::Pinned
+            );
         }
         let mut overflow = ChangeSet::default();
         overflow.set_shard_id(1);
         overflow.set_sequence(MAX_RECOVERY_SNAPSHOT_ROOTS_PER_TARGET as u64 + 1);
         overflow.mut_snapshot().set_data_sequence(10);
-        assert_eq!(plan_recovery_snapshot_pin(raft, &mut planned, 1, 2, 10, &overflow, None).unwrap(), RecoverySnapshotPlan::Blocked);
+        assert_eq!(
+            plan_recovery_snapshot_pin(raft, &mut planned, 1, 2, 10, &overflow, None).unwrap(),
+            RecoverySnapshotPlan::Blocked
+        );
 
         let key = recovery_snapshot_key(1, 2);
         let roots = load_recovery_snapshot_roots(raft, &planned, &key).unwrap();
@@ -1077,28 +1094,81 @@ mod tests {
         for generation in 1..=MAX_RECOVERY_SNAPSHOT_ROOTS_PER_TARGET as u64 {
             let change = snapshot_generation(generation);
             let mut pending = WriteBatch::new();
-            assert_eq!(plan_recovery_snapshot_pin(raft, &mut pending, 1, 2, 10, &change, Some(owner)).unwrap(), RecoverySnapshotPlan::Pinned);
-            assert_eq!(decode_recovery_snapshot_budget(pending.get_state(0, &key).unwrap()).unwrap(), (owner, generation));
+            assert_eq!(
+                plan_recovery_snapshot_pin(raft, &mut pending, 1, 2, 10, &change, Some(owner))
+                    .unwrap(),
+                RecoverySnapshotPlan::Pinned
+            );
+            assert_eq!(
+                decode_recovery_snapshot_budget(pending.get_state(0, &key).unwrap()).unwrap(),
+                (owner, generation)
+            );
             // A duplicate while still pinned costs neither a second pin nor
             // another quota record, including at the lifetime limit.
-            assert_eq!(plan_recovery_snapshot_pin(raft, &mut pending, 1, 2, 10, &change, Some(owner)).unwrap(), RecoverySnapshotPlan::Unchanged);
+            assert_eq!(
+                plan_recovery_snapshot_pin(raft, &mut pending, 1, 2, 10, &change, Some(owner))
+                    .unwrap(),
+                RecoverySnapshotPlan::Unchanged
+            );
             raft.write(pending).unwrap();
             let mut acknowledged = WriteBatch::new();
             assert!(plan_recovery_snapshot_release(raft, &mut acknowledged, 1, 2, 10).unwrap());
             assert!(acknowledged.get_state(0, &key).is_none());
             raft.write(acknowledged).unwrap();
-            assert_eq!(decode_recovery_snapshot_budget(&raft.get_state(0, &key).unwrap()).unwrap(), (owner, generation));
+            assert_eq!(
+                decode_recovery_snapshot_budget(&raft.get_state(0, &key).unwrap()).unwrap(),
+                (owner, generation)
+            );
         }
         let mut rejected = WriteBatch::new();
-        assert_eq!(plan_recovery_snapshot_pin(raft, &mut rejected, 1, 2, 10, &snapshot_generation(99), Some(owner)).unwrap(), RecoverySnapshotPlan::Blocked);
+        assert_eq!(
+            plan_recovery_snapshot_pin(
+                raft,
+                &mut rejected,
+                1,
+                2,
+                10,
+                &snapshot_generation(99),
+                Some(owner)
+            )
+            .unwrap(),
+            RecoverySnapshotPlan::Blocked
+        );
         assert!(rejected.is_empty());
 
         // Targets have independent finite windows. Only a newly selected
         // owner, not an ACK or a term, can replace the previous UUID's window.
-        assert_eq!(plan_recovery_snapshot_pin(raft, &mut rejected, 1, 3, 10, &snapshot_generation(99), Some(owner)).unwrap(), RecoverySnapshotPlan::Pinned);
+        assert_eq!(
+            plan_recovery_snapshot_pin(
+                raft,
+                &mut rejected,
+                1,
+                3,
+                10,
+                &snapshot_generation(99),
+                Some(owner)
+            )
+            .unwrap(),
+            RecoverySnapshotPlan::Pinned
+        );
         let next_owner = Uuid::new_v4();
-        assert_eq!(plan_recovery_snapshot_pin(raft, &mut rejected, 1, 2, 10, &snapshot_generation(99), Some(next_owner)).unwrap(), RecoverySnapshotPlan::Pinned);
-        assert_eq!(decode_recovery_snapshot_budget(rejected.get_state(0, &key).unwrap()).unwrap(), (next_owner, 1));
+        assert_eq!(
+            plan_recovery_snapshot_pin(
+                raft,
+                &mut rejected,
+                1,
+                2,
+                10,
+                &snapshot_generation(99),
+                Some(next_owner)
+            )
+            .unwrap(),
+            RecoverySnapshotPlan::Pinned
+        );
+        assert_eq!(
+            decode_recovery_snapshot_budget(rejected.get_state(0, &key).unwrap()).unwrap(),
+            (next_owner, 1)
+        );
     }
 
     #[test]
@@ -1112,16 +1182,46 @@ mod tests {
         pending.set_state(0, 0, 0, IMMUTABLE_DFS_GC_REQUIRED_KEY, &[1]);
         raft.write(pending).unwrap();
         let mut pending = WriteBatch::new();
-        assert_eq!(plan_recovery_snapshot_pin(raft, &mut pending, 1, 2, 10, &snapshot_generation(1), Some(owner)).unwrap(), RecoverySnapshotPlan::Pinned);
+        assert_eq!(
+            plan_recovery_snapshot_pin(
+                raft,
+                &mut pending,
+                1,
+                2,
+                10,
+                &snapshot_generation(1),
+                Some(owner)
+            )
+            .unwrap(),
+            RecoverySnapshotPlan::Pinned
+        );
         let mut removed = previous.clone();
         removed.mut_peers().pop();
         removed.mut_region_epoch().set_conf_ver(2);
         plan_removed_recovery_snapshot_targets(raft, &mut pending, &previous, &removed);
         let key = recovery_snapshot_budget_key(1, 2);
-        assert_eq!(decode_recovery_snapshot_budget(pending.get_state(0, &key).unwrap()).unwrap(), (owner, 1));
+        assert_eq!(
+            decode_recovery_snapshot_budget(pending.get_state(0, &key).unwrap()).unwrap(),
+            (owner, 1)
+        );
         // Even a later pin for a reused target ID cannot reclaim that credit.
-        assert_eq!(plan_recovery_snapshot_pin(raft, &mut pending, 1, 2, 10, &snapshot_generation(2), Some(owner)).unwrap(), RecoverySnapshotPlan::Pinned);
-        assert_eq!(decode_recovery_snapshot_budget(pending.get_state(0, &key).unwrap()).unwrap(), (owner, 2));
+        assert_eq!(
+            plan_recovery_snapshot_pin(
+                raft,
+                &mut pending,
+                1,
+                2,
+                10,
+                &snapshot_generation(2),
+                Some(owner)
+            )
+            .unwrap(),
+            RecoverySnapshotPlan::Pinned
+        );
+        assert_eq!(
+            decode_recovery_snapshot_budget(pending.get_state(0, &key).unwrap()).unwrap(),
+            (owner, 2)
+        );
     }
 
     #[test]
@@ -1140,11 +1240,29 @@ mod tests {
         bad_count[17..].copy_from_slice(&9u64.to_le_bytes());
         let mut zero_count = valid.clone();
         zero_count[17..].fill(0);
-        for value in [bad_version, nil_owner, bad_count, zero_count, valid[..24].to_vec(), vec![]] {
+        for value in [
+            bad_version,
+            nil_owner,
+            bad_count,
+            zero_count,
+            valid[..24].to_vec(),
+            vec![],
+        ] {
             let mut pending = WriteBatch::new();
             pending.set_state(0, 0, 0, &key, &value);
             let before = pending.get_state(0, &key).unwrap().to_vec();
-            assert!(plan_recovery_snapshot_pin(&engines.raft, &mut pending, 1, 2, 10, &snapshot_generation(1), Some(owner)).is_err());
+            assert!(
+                plan_recovery_snapshot_pin(
+                    &engines.raft,
+                    &mut pending,
+                    1,
+                    2,
+                    10,
+                    &snapshot_generation(1),
+                    Some(owner)
+                )
+                .is_err()
+            );
             assert_eq!(pending.get_state(0, &key).unwrap(), before);
             assert!(pending.get_state(0, &recovery_snapshot_key(1, 2)).is_none());
             assert!(!valid_recovery_snapshot_budget(&key, &value));
@@ -1153,20 +1271,48 @@ mod tests {
 
     #[test]
     fn test_snapshot_budget_crash_child() {
-        let Ok(marker) = std::env::var("CSE_WITNESS_ROOT_BUDGET_CRASH_MARKER") else { return; };
+        let Ok(marker) = std::env::var("CSE_WITNESS_ROOT_BUDGET_CRASH_MARKER") else {
+            return;
+        };
         let phase = std::env::var("CSE_WITNESS_ROOT_BUDGET_CRASH_PHASE").unwrap();
         let (engines, directory) = new_test_engines();
         std::fs::write(marker, directory.path().to_str().unwrap()).unwrap();
         let owner = Uuid::from_bytes([1; 16]);
         let mut pending = WriteBatch::new();
         for generation in 1..MAX_RECOVERY_SNAPSHOT_ROOTS_PER_TARGET as u64 {
-            assert_eq!(plan_recovery_snapshot_pin(&engines.raft, &mut pending, 1, 2, 10, &snapshot_generation(generation), Some(owner)).unwrap(), RecoverySnapshotPlan::Pinned);
+            assert_eq!(
+                plan_recovery_snapshot_pin(
+                    &engines.raft,
+                    &mut pending,
+                    1,
+                    2,
+                    10,
+                    &snapshot_generation(generation),
+                    Some(owner)
+                )
+                .unwrap(),
+                RecoverySnapshotPlan::Pinned
+            );
             assert!(plan_recovery_snapshot_release(&engines.raft, &mut pending, 1, 2, 10).unwrap());
         }
         engines.raft.write(pending).unwrap();
         let mut final_pin = WriteBatch::new();
-        assert_eq!(plan_recovery_snapshot_pin(&engines.raft, &mut final_pin, 1, 2, 10, &snapshot_generation(8), Some(owner)).unwrap(), RecoverySnapshotPlan::Pinned);
-        if phase == "after-persist" { engines.raft.write(final_pin).unwrap(); }
+        assert_eq!(
+            plan_recovery_snapshot_pin(
+                &engines.raft,
+                &mut final_pin,
+                1,
+                2,
+                10,
+                &snapshot_generation(8),
+                Some(owner)
+            )
+            .unwrap(),
+            RecoverySnapshotPlan::Pinned
+        );
+        if phase == "after-persist" {
+            engines.raft.write(final_pin).unwrap();
+        }
         std::process::exit(86);
     }
 
@@ -1176,25 +1322,58 @@ mod tests {
         for phase in ["before-persist", "after-persist"] {
             let marker = markers.path().join(phase);
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "store::file_refs::tests::test_snapshot_budget_crash_child", "--nocapture"])
+                .args([
+                    "--exact",
+                    "store::file_refs::tests::test_snapshot_budget_crash_child",
+                    "--nocapture",
+                ])
                 .env("CSE_WITNESS_ROOT_BUDGET_CRASH_MARKER", &marker)
                 .env("CSE_WITNESS_ROOT_BUDGET_CRASH_PHASE", phase)
-                .output().unwrap();
-            assert_eq!(output.status.code(), Some(86), "{}", String::from_utf8_lossy(&output.stderr));
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(86),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             let directory = std::path::PathBuf::from(std::fs::read_to_string(marker).unwrap());
             let mut config = rfengine::RfEngineConfig::default();
             config.wal_sync_dir = directory.join("wal").to_str().unwrap().to_owned();
-            let raft = RfEngine::open(&directory.join("rfengine"), &config, Some(&directory), None).unwrap();
+            let raft = RfEngine::open(&directory.join("rfengine"), &config, Some(&directory), None)
+                .unwrap();
             let used = if phase == "after-persist" { 8 } else { 7 };
             let key = recovery_snapshot_budget_key(1, 2);
-            let (owner, recovered) = decode_recovery_snapshot_budget(&raft.get_state(0, &key).unwrap()).unwrap();
+            let (owner, recovered) =
+                decode_recovery_snapshot_budget(&raft.get_state(0, &key).unwrap()).unwrap();
             assert_eq!(recovered, used);
-            let roots = load_recovery_snapshot_roots(&raft, &WriteBatch::new(), &recovery_snapshot_key(1, 2)).unwrap();
+            let roots = load_recovery_snapshot_roots(
+                &raft,
+                &WriteBatch::new(),
+                &recovery_snapshot_key(1, 2),
+            )
+            .unwrap();
             assert_eq!(roots.get_change_sets().len(), usize::from(used == 8));
             // Retiring the restored root still cannot restore its last credit.
             let mut next = WriteBatch::new();
             plan_recovery_snapshot_release(&raft, &mut next, 1, 2, 10).unwrap();
-            assert_eq!(plan_recovery_snapshot_pin(&raft, &mut next, 1, 2, 10, &snapshot_generation(99), Some(owner)).unwrap(), if used == 8 { RecoverySnapshotPlan::Blocked } else { RecoverySnapshotPlan::Pinned });
+            assert_eq!(
+                plan_recovery_snapshot_pin(
+                    &raft,
+                    &mut next,
+                    1,
+                    2,
+                    10,
+                    &snapshot_generation(99),
+                    Some(owner)
+                )
+                .unwrap(),
+                if used == 8 {
+                    RecoverySnapshotPlan::Blocked
+                } else {
+                    RecoverySnapshotPlan::Pinned
+                }
+            );
             raft.stop_worker(true);
             drop(raft);
             std::fs::remove_dir_all(directory).unwrap();
@@ -1273,12 +1452,18 @@ mod tests {
             .mut_snapshot()
             .set_data(super::super::peer_storage::encode_snap_data(&previous, &cs));
         let mut delayed = WriteBatch::new();
-        assert_eq!(plan_recovery_snapshot_message(raft, &mut delayed, &current, &message, None).unwrap(), RecoverySnapshotPlan::Unchanged);
+        assert_eq!(
+            plan_recovery_snapshot_message(raft, &mut delayed, &current, &message, None).unwrap(),
+            RecoverySnapshotPlan::Unchanged
+        );
         assert!(delayed.is_empty());
         message
             .mut_snapshot()
             .set_data(b"obsolete malformed snapshot".to_vec().into());
-        assert_eq!(plan_recovery_snapshot_message(raft, &mut delayed, &current, &message, None).unwrap(), RecoverySnapshotPlan::Unchanged);
+        assert_eq!(
+            plan_recovery_snapshot_message(raft, &mut delayed, &current, &message, None).unwrap(),
+            RecoverySnapshotPlan::Unchanged
+        );
         assert!(delayed.is_empty());
     }
 

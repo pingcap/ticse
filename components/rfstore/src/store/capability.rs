@@ -670,9 +670,24 @@ mod tests {
             batch.set_state(0, 0, 0, STORE_CAPABILITY_KEY, &[2, role]);
             engines.raft.write(batch).unwrap();
             mode.persist(&engines.raft).unwrap();
-            assert_eq!(engines.raft.get_state(0, STORE_CAPABILITY_KEY).unwrap().as_ref(), &[3, role]);
-            assert!(StoreCapability::Legacy.validate_engine(&engines.raft).is_err());
-            let other = if mode == StoreCapability::Full { StoreCapability::LogOnly } else { StoreCapability::Full };
+            assert_eq!(
+                engines
+                    .raft
+                    .get_state(0, STORE_CAPABILITY_KEY)
+                    .unwrap()
+                    .as_ref(),
+                &[3, role]
+            );
+            assert!(
+                StoreCapability::Legacy
+                    .validate_engine(&engines.raft)
+                    .is_err()
+            );
+            let other = if mode == StoreCapability::Full {
+                StoreCapability::LogOnly
+            } else {
+                StoreCapability::Full
+            };
             assert!(other.validate_engine(&engines.raft).is_err());
         }
     }

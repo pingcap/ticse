@@ -1659,9 +1659,14 @@ impl Peer {
                 );
                 continue;
             }
-            let snapshot_owner = ctx.global.witness_drain_owner.as_ref()
+            let snapshot_owner = ctx
+                .global
+                .witness_drain_owner
+                .as_ref()
                 .and_then(|owner| owner.record())
-                .filter(|record| record.region_id() == self.region_id && record.peer_id() == self.peer_id())
+                .filter(|record| {
+                    record.region_id() == self.region_id && record.peer_id() == self.peer_id()
+                })
                 .map(|record| record.id());
             if super::file_refs::plan_recovery_snapshot_message(
                 &ctx.global.engines.raft,
@@ -1670,9 +1675,15 @@ impl Peer {
                 &msg,
                 snapshot_owner,
             )
-            .expect("cannot pin outgoing recovery snapshot") == super::file_refs::RecoverySnapshotPlan::Blocked {
-                self.raft_group.report_snapshot(msg.get_to(), SnapshotStatus::Failure);
-                self.mut_store().snapshot_not_ready_peers.borrow_mut().insert(msg.get_to());
+            .expect("cannot pin outgoing recovery snapshot")
+                == super::file_refs::RecoverySnapshotPlan::Blocked
+            {
+                self.raft_group
+                    .report_snapshot(msg.get_to(), SnapshotStatus::Failure);
+                self.mut_store()
+                    .snapshot_not_ready_peers
+                    .borrow_mut()
+                    .insert(msg.get_to());
                 continue;
             }
             if let Some(mut message) = self.build_raft_message(msg) {
