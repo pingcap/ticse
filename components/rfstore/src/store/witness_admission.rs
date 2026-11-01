@@ -379,7 +379,7 @@ pub(crate) fn project_witness_pre_step_message(
 }
 
 /// Whether the embedded ShardMeta lineage depends on this ancestor Region.
-pub(crate) fn witness_has_parent_region(peer: &Peer, region_id: u64) -> bool {
+pub(crate) fn witness_has_parent_region(peer: &super::Peer, region_id: u64) -> bool {
     let mut parent = peer
         .get_store()
         .shard_meta
