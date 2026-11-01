@@ -182,7 +182,7 @@ fn local_recovery_quote(engines: &Engines, fsm: &mut PeerFsm) -> Result<DrainOwn
 
 #[test]
 fn test_local_recovery_rejects_unpriced_store_topology_without_mutation() {
-    let (engines, mut fsm, _directory) = fixture();
+    let (engines, mut fsm, _directory) = fixture_with_io_budget(true);
     let split = split_entry(fsm.peer.region());
     stage_local_recovery_suffix(&engines, &mut fsm, &[split]);
     let before = durable_states(&engines.raft);
@@ -191,7 +191,7 @@ fn test_local_recovery_rejects_unpriced_store_topology_without_mutation() {
         error
             .to_string()
             .contains("quoted Store topology completion"),
-        "unexpected local admission rejection: {error}"
+        "unexpected local admission rejection: {}", error
     );
     assert_eq!(durable_states(&engines.raft), before);
     mark_shutdown();
