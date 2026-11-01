@@ -4996,6 +4996,49 @@ mod tests {
             );
             assert!(owner.record().unwrap().io_used().ready_batches > 0);
         }
+        if matches!(input, TestWitnessSelectorInput::LocalTick) {
+            let control_result = || MsgApplyResult {
+                peer_id: 1,
+                results: VecDeque::new(),
+                apply_state: RaftApplyState::new(RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM),
+                metrics: Default::default(),
+                bucket_stat: None,
+                encryption_paused_index: None,
+            };
+            // An unrelated Store completion must not hide the owned cursor
+            // publication queued behind it, even with ordinary IO fenced.
+            peer.peer_fsm.lock().unwrap().peer.pending_apply_results.push(control_result());
+            let before = owner.record().unwrap().io_used().ready_batches;
+            worker.router.send_store(StoreMsg::ApplyResult { region_id: 2, peer_id: 2 });
+            worker.router.send_store(StoreMsg::ApplyResult { region_id: 1, peer_id: 1 });
+            worker.handle_store_msg();
+            assert_eq!(worker.deferred_owner_store_msgs.len(), 1);
+            assert!(owner.record().unwrap().io_used().ready_batches > before);
+            let (done_tx, done_rx) = sync_channel(1);
+            io_sender.send(Some(IoWorkerTask::Barrier { completion: done_tx })).unwrap();
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            // Freeze the persisted revision. A reliable apply callback waits,
+            // while diagnostics behind it remain observable without new IO.
+            assert!(owner.freeze_for_checkpoint_seal(owner_record.id(), witness_drain::DrainReclaimProgress {
+                data_persisted_index: RAFT_INIT_LOG_INDEX,
+                control_applied_index: RAFT_INIT_LOG_INDEX,
+                truncated_index: RAFT_INIT_LOG_INDEX,
+                has_parent: false,
+                has_dependents: false,
+            }).unwrap());
+            let observed = Arc::new(AtomicBool::new(false));
+            let observer = observed.clone();
+            let before = owner.record().unwrap().io_used().ready_batches;
+            worker.process_received_inboxes(vec![PeerInbox { peer: peer.clone(), msgs: vec![
+                Box::new(PeerMsg::ApplyResult(control_result())),
+                Box::new(PeerMsg::CasualMessage(CasualMessage::WitnessE2eRegionState { callback: Box::new(move |_| { observer.store(true, Ordering::SeqCst); }) })),
+            ] }], &mut []);
+            assert!(observed.load(Ordering::SeqCst));
+            assert_eq!(worker.deferred_peer_inboxes.len(), 1);
+            assert!(matches!(worker.deferred_peer_inboxes[0].msgs[0].as_ref(), PeerMsg::ApplyResult(_)));
+            assert_eq!(owner.record().unwrap().io_used().ready_batches, before);
+        }
         io_sender.send(None).unwrap();
         io_thread.join().unwrap();
 
