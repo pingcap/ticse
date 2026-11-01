@@ -1056,7 +1056,9 @@ mod tests {
         let mut delayed = WriteBatch::new();
         assert!(!plan_recovery_snapshot_message(raft, &mut delayed, &current, &message).unwrap());
         assert!(delayed.is_empty());
-        message.mut_snapshot().set_data(b"obsolete malformed snapshot".to_vec().into());
+        message
+            .mut_snapshot()
+            .set_data(b"obsolete malformed snapshot".to_vec().into());
         assert!(!plan_recovery_snapshot_message(raft, &mut delayed, &current, &message).unwrap());
         assert!(delayed.is_empty());
     }
