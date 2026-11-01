@@ -36,8 +36,9 @@ smaller W host; smaller Pod requests alone can never produce `verified`.
 - RMS alias: `ksyun-ii`; RMS API: `http://10.2.12.58:30007/api/v1`.
 - Resource pool: `ksyun-benchbot`, pool ID `240005`.
 - Existing CLI configuration: `TCCTL_CONFIG`, default `~/.tcctl.yml`. Never overwrite this shared CLI configuration.
-- Allocate with `tcctl testbed create --background --rms ksyun-ii` and the
-  rendered manifest. Use only the returned namespace-scoped kubeconfig.
+- Submit the rendered manifest through the controller's TCMS JSON API path,
+  with a verified dryrun and zero automatic creation retries. Use `tcctl` only
+  to retrieve the existing execution's namespace-scoped kubeconfig.
 - The resource pool's available CPU, disks and placement change over time.
   Before allocation the controller calls `/resource-pool/status` and
   `/resource-pool/testbeds-resource`, both GET requests with JSON body
@@ -261,6 +262,9 @@ After the draft PR contains this harness and all required protocol changes:
 python3 scripts/witness-e2e/run.py preflight \
   --directory /private/tmp/witness-20261027-a
 
+python3 scripts/witness-e2e/run.py dryrun \
+  --directory /private/tmp/witness-20261027-a
+
 python3 scripts/witness-e2e/run.py create \
   --directory /private/tmp/witness-20261027-a \
   --published-pr https://github.com/tidbcloud/cloud-storage-engine/pull/6381
@@ -272,10 +276,22 @@ and `priority-before.json`, and never submits an execution. Run it again
 immediately before `create`; a passing sample is evidence for that point in
 time, not a reservation.
 
-`--background` submits a TCMS one-shot; it does not write a kubeconfig. The
-controller captures the returned execution URL (including stderr) into a
-private log, journals the execution ID immediately, polls its unique testbed
-assignment, verifies pool ID/name plus the unique run prefix, and then runs
+`dryrun` sends `POST /api/v1/plans?dryrun=true` without allocating a testbed.
+It verifies the complete normalized testbed, ready step and queue lifetime,
+including `creationWaitTimeout=60m` and explicit `creationRetryCnt=0`. Older
+`tcctl testbed create` versions drop unknown manifest fields and override the
+timeout; do not use that command for this profile.
+
+`create` repeats preflight and dryrun, journals the exact private JSON request,
+then sends one non-idempotent `POST /api/v1/plans?dryrun=false`. It records the
+returned plan and execution IDs before takeover. `adopt` reads the persisted
+plan and execution and checks every requested testbed field, pool, and original
+priority before accepting an assignment. Added server defaults are permitted;
+changed or missing requested fields fail without printing credential values.
+Request, response and complete server plan remain private mode-0600 files.
+
+The controller then polls its unique testbed
+assignment, verifies pool ID/name plus the unique run prefix, and runs
 `tcctl testbed get -p <execution-id>` inside the private run directory. Its
 `.env`, `output` and `kubeconfig.yml` never land in the source tree.
 
@@ -288,12 +304,19 @@ python3 scripts/witness-e2e/run.py adopt --directory "$RUN_DIR"
 `create` rejects an existing allocation journal; it never silently submits a
 second testbed. A known assignment is journaled before waiting for readiness,
 so a failed deployment can be reclaimed even without a kubeconfig/owner marker.
-The manifest disables automatic creation retries, so a failed attempt cannot
-allocate an additional testbed outside this journal.
+The verified persisted plan disables automatic creation retries, so a failed
+attempt cannot allocate another testbed outside this journal. A lost POST
+response keeps the submission journal and blocks another `create`. If the
+response file was saved before a controller crash, `adopt` recovers its IDs
+without repeating POST; otherwise investigate TCMS using the exact unique plan
+name before deciding whether any submission happened.
 
-`adopt` waits at most 30 minutes per invocation. Its timeout does not cancel
-TCMS's pending one-shot request; the testbed lease starts only after allocation.
-For a bounded run, retain the original submission deadline across restarts.
+New JSON submissions keep their original observation deadline across controller
+restarts, using the frozen `allocation_wait_seconds` (currently 60 minutes).
+A READY assignment can still be adopted after that observation deadline.
+An observation timeout does not cancel TCMS's pending request; the testbed
+lease starts only after allocation. Legacy CLI journals keep their existing
+URL-based adoption path.
 At that deadline, read the exact journaled execution and
 `GET /api/v1/plan-executions/<execution-id>/testbeds` (including released
 assignments). Only a valid empty inventory plus a still-PENDING execution permits

@@ -543,6 +543,27 @@ def summarize_mount_observations(samples, stores):
             "scope": "statfs capacity and per-Store sampled minimum available bytes; shared filesystems may include other users; not quota, SKU, or a simultaneous aggregate peak"}
 
 
+def require_requested_fields(expected, observed, path="plan"):
+    """Require every submitted JSON field while allowing added server defaults.
+
+    Error paths omit values because a testbed spec contains credentials.
+    """
+    if isinstance(expected, dict):
+        if not isinstance(observed, dict):
+            raise RuntimeError("submitted plan changed field " + path)
+        for key, value in expected.items():
+            if key not in observed:
+                raise RuntimeError("submitted plan omitted field " + path + "." + key)
+            require_requested_fields(value, observed[key], path + "." + key)
+    elif isinstance(expected, list):
+        if not isinstance(observed, list) or len(expected) != len(observed):
+            raise RuntimeError("submitted plan changed list " + path)
+        for index, (value, actual) in enumerate(zip(expected, observed)):
+            require_requested_fields(value, actual, path + "[" + str(index) + "]")
+    elif type(expected) is not type(observed) or expected != observed:
+        raise RuntimeError("submitted plan changed field " + path)
+
+
 def command(args, *, input_data=None, timeout=120, cwd=None):
     result = subprocess.run(args, input=input_data, capture_output=True, text=True, timeout=timeout, cwd=cwd)
     if result.returncode:
@@ -759,6 +780,82 @@ class Experiment:
     def preflight(self):
         return {"capacity": self.pool_capacity(), "priority": self.priority_preflight()}
 
+    def plan_request(self):
+        """Keep the frozen manifest intact instead of round-tripping through tcctl models."""
+        manifest = json.loads((self.directory / "testbed.json").read_text())
+        if (manifest.get("resourcePool") != self.identity["pool"]
+                or manifest.get("generateName") != "witness-e2e-" + self.identity["run_id"] + "-"
+                or type(manifest.get("creationRetryCnt")) is not int or manifest["creationRetryCnt"] != 0
+                or manifest.get("creationWaitTimeout") != "60m"
+                or self.identity.get("allocation_wait_seconds") != 3600
+                or type(self.identity.get("priority")) is not int or self.identity["priority"] != 50):
+            raise RuntimeError("invalid frozen testbed creation contract")
+        return {"name": "witness-e2e-" + self.identity["run_id"], "type": "ONE_SHOT",
+                "testbed": manifest, "priority": self.identity["priority"],
+                "steps": [{"name": "ready", "caseName": "testbed_ready", "failureRetryCnt": 0}],
+                "is_steps": True, "tags": ["request-testbed"], "waitTimeout": 604800}
+
+    def submission_ids(self, response, *, dryrun=False):
+        """Accept only the exact TCMS execution URL and a distinct plan ID."""
+        if not isinstance(response, dict):
+            raise RuntimeError("TCMS submission returned an invalid response")
+        plan_id = response.get("id")
+        base = self.identity.get("tcms_url", "https://tcms.pingcap.net").rstrip("/")
+        match = re.fullmatch(re.escape(base) + r"/dashboard/executions/plan/(0|[1-9][0-9]*)",
+                             str(response.get("planExecutionURL", "")))
+        if type(plan_id) is not int or not match:
+            raise RuntimeError("TCMS submission omitted a valid plan/execution identity")
+        execution_id = int(match.group(1))
+        if ((dryrun and (plan_id != 0 or execution_id != 0))
+                or (not dryrun and (plan_id <= 0 or execution_id <= 0))):
+            raise RuntimeError("TCMS submission returned an unexpected dryrun or allocated identity")
+        return plan_id, execution_id
+
+    def verify_plan_fields(self, request, response):
+        """Check the complete testbed, ready step and queue lifetime without exposing secrets."""
+        require_requested_fields({key: request[key] for key in
+                                  ("name", "type", "testbed", "steps", "is_steps", "waitTimeout")}, response)
+
+    def dryrun(self):
+        """Validate and retain the normalized server plan without allocating resources."""
+        request = self.plan_request()
+        response = self.api(self.identity.get("tcms_url", "https://tcms.pingcap.net"),
+                            "POST", "/api/v1/plans?dryrun=true", request)
+        self.save("submission-dryrun.json", response)
+        self.submission_ids(response, dryrun=True)
+        self.verify_plan_fields(request, response)
+        return {"verified": True, "allocated": False,
+                "creation_wait_timeout": response["testbed"]["creationWaitTimeout"],
+                "creation_retry_count": response["testbed"]["creationRetryCnt"]}
+
+    def verify_creation_contract(self, journal):
+        """Bind a resumed execution to the exact persisted plan and original priority."""
+        request = self.plan_request()
+        if json.loads((self.directory / "submission-request.json").read_text()) != request:
+            raise RuntimeError("submission request journal changed; refusing takeover")
+        plan_id, execution_id = journal.get("plan_id"), journal.get("execution_id")
+        if any(type(value) is not int or value <= 0 for value in (plan_id, execution_id)):
+            raise RuntimeError("submission journal has no exact plan/execution identity")
+        plan = self.tcms(f"/api/v1/plans/{plan_id}")
+        execution = self.tcms(f"/api/v1/plan-executions/{execution_id}")
+        self.save("submitted-plan.json", plan)
+        if (not isinstance(plan, dict) or not isinstance(execution, dict)
+                or not isinstance(execution.get("plan"), dict)
+                or type(plan.get("id")) is not int or plan["id"] != plan_id
+                or type(execution.get("id")) is not int or execution["id"] != execution_id
+                or type(execution["plan"].get("id")) is not int or execution["plan"]["id"] != plan_id
+                or type(execution.get("resourcepoolID")) is not int
+                or execution.get("resourcepoolID") != self.identity["pool_id"]
+                or type(execution.get("priority")) is not int
+                or execution["priority"] != self.identity["priority"]):
+            raise RuntimeError("persisted plan/execution identity, pool or priority changed")
+        self.verify_plan_fields(request, plan)
+        self.save("submission-contract.json", {"at": utc(), "verified": True,
+                  "plan_id": plan_id, "execution_id": execution_id,
+                  "manifest_sha256": journal["manifest_sha256"], "priority": execution["priority"],
+                  "creation_wait_timeout": plan["testbed"]["creationWaitTimeout"],
+                  "creation_retry_count": plan["testbed"]["creationRetryCnt"]})
+
     def create(self, pr_url):
         allocation = self.directory / "allocation.json"
         if self.state or self.kubeconfig.exists() or allocation.exists():
@@ -766,29 +863,23 @@ class Experiment:
         if not re.fullmatch(r"https://github.com/[^/]+/[^/]+/pull/[0-9]+", pr_url):
             raise ValueError("pass the draft PR containing this exact harness before creating resources")
         self.preflight()
+        self.dryrun()
         self.identity["harness_pr"] = pr_url
         self.save("identity.json", self.identity)
-        self.save("allocation.json", {"phase": "submission-started", "at": utc(),
+        request = self.plan_request()
+        self.save("submission-request.json", request)
+        journal = {"phase": "submission-started", "at": utc(), "submission": "tcms-json",
                    "run_id": self.identity["run_id"],
-                   "manifest_sha256": hashlib.sha256((self.directory / "testbed.json").read_bytes()).hexdigest()})
-        # --background submits a TCMS ONE_SHOT and returns its execution URL.
-        # It does not generate a kubeconfig. Preserve stderr immediately, as
-        # tcctl logs the returned URL there rather than on stdout.
-        log_path = self.directory / "create.log"
-        with log_path.open("x") as log:
-            log_path.chmod(0o600)
-            process = subprocess.Popen(["tcctl", "testbed", "create", "--background", "--rms", self.identity["rms"],
-                                        "--config", os.environ.get("TCCTL_CONFIG", str(Path.home() / ".tcctl.yml")),
-                                        "-f", str(self.directory / "testbed.json")],
-                                       cwd=self.directory, stdout=log, stderr=subprocess.STDOUT)
-            try:
-                result = process.wait(timeout=120)
-            except subprocess.TimeoutExpired:
-                process.terminate()
-                process.wait(timeout=15)
-                raise RuntimeError("submission timed out; inspect the private journal and adopt before retrying")
-        if result:
-            raise RuntimeError("submission failed; inspect private create.log; do not resubmit blindly")
+                   "manifest_sha256": hashlib.sha256((self.directory / "testbed.json").read_bytes()).hexdigest()}
+        self.save("allocation.json", journal)
+        # A lost response may follow successful creation. Never repeat this
+        # non-idempotent POST; the durable journal blocks another create.
+        response = self.api(self.identity.get("tcms_url", "https://tcms.pingcap.net"),
+                            "POST", "/api/v1/plans?dryrun=false", request)
+        self.save("submission-response.json", response)
+        plan_id, execution_id = self.submission_ids(response)
+        journal.update(phase="submitted", plan_id=plan_id, execution_id=execution_id)
+        self.save("allocation.json", journal)
         self.adopt()
 
     def adopt(self):
@@ -799,18 +890,40 @@ class Experiment:
             raise RuntimeError("allocation manifest provenance changed")
         execution_id = journal.get("execution_id")
         if execution_id is None:
-            text = (self.directory / "create.log").read_text()
-            ids = set(re.findall(r"https://tcms\.pingcap\.net/dashboard/executions/plan/(\d+)", text))
-            if len(ids) != 1:
-                raise RuntimeError("cannot identify exactly one submitted execution; no automatic resubmission")
-            execution_id = int(ids.pop())
+            if journal.get("submission") == "tcms-json":
+                response_path = self.directory / "submission-response.json"
+                if not response_path.exists():
+                    raise RuntimeError("submission outcome is unknown; inspect TCMS by the unique plan name, never resubmit")
+                plan_id, execution_id = self.submission_ids(json.loads(response_path.read_text()))
+                journal["plan_id"] = plan_id
+            else:
+                text = (self.directory / "create.log").read_text()
+                ids = set(re.findall(r"https://tcms\.pingcap\.net/dashboard/executions/plan/(\d+)", text))
+                if len(ids) != 1:
+                    raise RuntimeError("cannot identify exactly one submitted execution; no automatic resubmission")
+                execution_id = int(ids.pop())
             journal.update(phase="submitted", execution_id=execution_id)
             self.save("allocation.json", journal)
+        if journal.get("submission") == "tcms-json":
+            self.verify_creation_contract(journal)
         wait_seconds = self.identity.get("allocation_wait_seconds", 1800)
         if (isinstance(wait_seconds, bool) or not isinstance(wait_seconds, int)
                 or not 1800 <= wait_seconds <= 7200):
             raise RuntimeError("invalid allocation wait bound in frozen identity")
         deadline = time.monotonic() + wait_seconds
+        if journal.get("submission") == "tcms-json":
+            try:
+                submitted_at = dt.datetime.fromisoformat(journal["at"])
+                if submitted_at.tzinfo is None:
+                    raise ValueError("missing timezone")
+                elapsed = (dt.datetime.now(dt.timezone.utc) - submitted_at).total_seconds()
+                if elapsed < -60:
+                    raise ValueError("submission is in the future")
+            except (KeyError, TypeError, ValueError) as error:
+                raise RuntimeError("submission journal has an invalid observation start time") from error
+            # A resumed observation keeps its original deadline. An already
+            # READY assignment can still be adopted before the timeout check.
+            deadline = time.monotonic() + max(0, wait_seconds - max(0, elapsed))
         while True:
             response = self.tcms(f"/api/v1/testbeds/info?plan_exec_id={execution_id}&count=100")
             items = self.active_assignments(response)
@@ -3013,7 +3126,7 @@ echo resumed'''
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("preflight", "create", "adopt", "discover", "placement", "smoke", "prepare-density", "install-native-probe", "recover-log", "recover-snapshot", "restart", "split-merge", "gc", "census", "observe", "steady", "node-fault", "collect", "cleanup"))
+    parser.add_argument("command", choices=("preflight", "dryrun", "create", "adopt", "discover", "placement", "smoke", "prepare-density", "install-native-probe", "recover-log", "recover-snapshot", "restart", "split-merge", "gc", "census", "observe", "steady", "node-fault", "collect", "cleanup"))
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--published-pr")
     parser.add_argument("--pd-down", action="store_true")
@@ -3035,6 +3148,9 @@ def main():
     experiment = Experiment(args.directory)
     if args.command == "preflight":
         print(json.dumps(experiment.preflight(), sort_keys=True))
+        return
+    if args.command == "dryrun":
+        print(json.dumps(experiment.dryrun(), sort_keys=True))
         return
     if args.command == "create":
         experiment.create(args.published_pr or "")
