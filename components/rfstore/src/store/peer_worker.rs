@@ -907,14 +907,20 @@ impl RaftWorker {
                     .map(|plan| plan.into_candidate())
                 }
                 WitnessPreStepKind::LocalRecovery => {
-                    witness_admission::project_witness_local_recovery(
+                    if peer_fsm.peer.get_store().applied_index()
+                        < peer_fsm.peer.get_store().raft_state.last_preprocessed_index {
+                        // The current read starts at preprocessing, not at
+                        // apply. Cursor-byte pricing alone cannot prove that
+                        // an older Store topology callback needs no extra IO.
+                        Err(crate::Error::Other(tikv_util::box_err!("local recovery needs complete unapplied control evidence")))
+                    } else { witness_admission::project_witness_local_recovery(
                         &mut peer_fsm,
                         &raft,
                         &cfg,
                         &destroying,
                         &frontier,
                         suffix,
-                    )
+                    ) }
                 }
             }
         };
@@ -1372,9 +1378,15 @@ impl RaftWorker {
     }
 
     fn has_unconfirmed_witness_owner(&self) -> bool {
-        self.ctx.global.witness_drain_owner.as_ref().and_then(|owner| owner.record())
-            .is_some_and(|record| record.io_used().ready_batches == 0
-                && self.admitted_witness_owner != Some(record.id()))
+        self.ctx
+            .global
+            .witness_drain_owner
+            .as_ref()
+            .and_then(|owner| owner.record())
+            .is_some_and(|record| {
+                record.io_used().ready_batches == 0
+                    && self.admitted_witness_owner != Some(record.id())
+            })
     }
 
     fn local_recovery_owner_held(&self) -> bool {
@@ -1391,9 +1403,13 @@ impl RaftWorker {
     /// optional periodic ticks can be regenerated.
     fn defer_store_msg_for_local_owner(&mut self, message: &StoreMsg) -> bool {
         if self.has_unconfirmed_witness_owner() {
-            return !matches!(message,
-                StoreMsg::GetRegionsInRange { .. } | StoreMsg::GetRegionById { .. }
-                | StoreMsg::LatencyInspect { .. } | StoreMsg::Stop);
+            return !matches!(
+                message,
+                StoreMsg::GetRegionsInRange { .. }
+                    | StoreMsg::GetRegionById { .. }
+                    | StoreMsg::LatencyInspect { .. }
+                    | StoreMsg::Stop
+            );
         }
         let owner = self
             .ctx
@@ -5029,36 +5045,73 @@ mod tests {
             };
             // An unrelated Store completion must not hide the owned cursor
             // publication queued behind it, even with ordinary IO fenced.
-            peer.peer_fsm.lock().unwrap().peer.pending_apply_results.push(control_result());
+            peer.peer_fsm
+                .lock()
+                .unwrap()
+                .peer
+                .pending_apply_results
+                .push(control_result());
             let before = owner.record().unwrap().io_used().ready_batches;
-            worker.router.send_store(StoreMsg::ApplyResult { region_id: 2, peer_id: 2 });
-            worker.router.send_store(StoreMsg::ApplyResult { region_id: 1, peer_id: 1 });
+            worker.router.send_store(StoreMsg::ApplyResult {
+                region_id: 2,
+                peer_id: 2,
+            });
+            worker.router.send_store(StoreMsg::ApplyResult {
+                region_id: 1,
+                peer_id: 1,
+            });
             worker.handle_store_msg();
             assert_eq!(worker.deferred_owner_store_msgs.len(), 1);
             assert!(owner.record().unwrap().io_used().ready_batches > before);
             let (done_tx, done_rx) = sync_channel(1);
-            io_sender.send(Some(IoWorkerTask::Barrier { completion: done_tx })).unwrap();
+            io_sender
+                .send(Some(IoWorkerTask::Barrier {
+                    completion: done_tx,
+                }))
+                .unwrap();
             done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
             // Freeze the persisted revision. A reliable apply callback waits,
             // while diagnostics behind it remain observable without new IO.
-            assert!(owner.freeze_for_checkpoint_seal(owner_record.id(), witness_drain::DrainReclaimProgress {
-                data_persisted_index: RAFT_INIT_LOG_INDEX,
-                control_applied_index: RAFT_INIT_LOG_INDEX,
-                truncated_index: RAFT_INIT_LOG_INDEX,
-                has_parent: false,
-                has_dependents: false,
-            }).unwrap());
+            assert!(
+                owner
+                    .freeze_for_checkpoint_seal(
+                        owner_record.id(),
+                        witness_drain::DrainReclaimProgress {
+                            data_persisted_index: RAFT_INIT_LOG_INDEX,
+                            control_applied_index: RAFT_INIT_LOG_INDEX,
+                            truncated_index: RAFT_INIT_LOG_INDEX,
+                            has_parent: false,
+                            has_dependents: false,
+                        }
+                    )
+                    .unwrap()
+            );
             let observed = Arc::new(AtomicBool::new(false));
             let observer = observed.clone();
             let before = owner.record().unwrap().io_used().ready_batches;
-            worker.process_received_inboxes(vec![PeerInbox { peer: peer.clone(), msgs: vec![
-                Box::new(PeerMsg::ApplyResult(control_result())),
-                Box::new(PeerMsg::CasualMessage(CasualMessage::WitnessE2eRegionState { callback: Box::new(move |_| { observer.store(true, Ordering::SeqCst); }) })),
-            ] }], &mut []);
+            worker.process_received_inboxes(
+                vec![PeerInbox {
+                    peer: peer.clone(),
+                    msgs: vec![
+                        Box::new(PeerMsg::ApplyResult(control_result())),
+                        Box::new(PeerMsg::CasualMessage(
+                            CasualMessage::WitnessE2eRegionState {
+                                callback: Box::new(move |_| {
+                                    observer.store(true, Ordering::SeqCst);
+                                }),
+                            },
+                        )),
+                    ],
+                }],
+                &mut [],
+            );
             assert!(observed.load(Ordering::SeqCst));
             assert_eq!(worker.deferred_peer_inboxes.len(), 1);
-            assert!(matches!(worker.deferred_peer_inboxes[0].msgs[0].as_ref(), PeerMsg::ApplyResult(_)));
+            assert!(matches!(
+                worker.deferred_peer_inboxes[0].msgs[0].as_ref(),
+                PeerMsg::ApplyResult(_)
+            ));
             assert_eq!(owner.record().unwrap().io_used().ready_batches, before);
         }
         io_sender.send(None).unwrap();
@@ -5720,7 +5773,13 @@ mod tests {
         peer.peer_fsm.lock().unwrap().peer.need_campaign = true;
         assert!(worker.has_unconfirmed_witness_owner());
         let before = peer.peer_fsm.lock().unwrap().peer.term();
-        worker.process_received_inboxes(vec![PeerInbox { peer: peer.clone(), msgs: vec![Box::new(PeerMsg::Tick)] }], &mut []);
+        worker.process_received_inboxes(
+            vec![PeerInbox {
+                peer: peer.clone(),
+                msgs: vec![Box::new(PeerMsg::Tick)],
+            }],
+            &mut [],
+        );
         assert_eq!(worker.deferred_peer_inboxes.len(), 1);
         assert!(peer.peer_fsm.lock().unwrap().peer.need_campaign);
         assert_eq!(peer.peer_fsm.lock().unwrap().peer.term(), before);
