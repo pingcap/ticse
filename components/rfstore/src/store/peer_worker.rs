@@ -4779,6 +4779,128 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_ancestor_election_rejects_stale_and_unrelated_raft_envelopes() {
+        let (_worker, peer, _directory) = new_test_worker();
+        let mut fsm = peer.peer_fsm.lock().unwrap();
+        fsm.peer.peer.set_is_witness(true);
+        let mut region = fsm.peer.region().clone();
+        region.mut_peers()[0] = fsm.peer.peer.clone();
+        region.mut_peers().push(tikv_util::store::new_peer(2, 2));
+        fsm.peer.mut_store().set_region(region.clone());
+        let mut message = kvproto::raft_serverpb::RaftMessage::default();
+        message.set_region_id(region.get_id());
+        message.set_region_epoch(region.get_region_epoch().clone());
+        message.set_to_peer(fsm.peer.peer.clone());
+        message.set_from_peer(region.get_peers()[1].clone());
+        message
+            .mut_message()
+            .set_msg_type(raft::eraftpb::MessageType::MsgTimeoutNow);
+        message.mut_message().set_term(fsm.peer.term());
+        message.mut_message().set_from(2);
+        message.mut_message().set_to(fsm.peer.peer_id());
+        assert!(valid_parent_election(
+            &PeerMsg::RaftMessage(message.clone()),
+            &fsm.peer
+        ));
+        let mut stale_epoch = message.clone();
+        stale_epoch.mut_region_epoch().set_version(0);
+        let mut stale_term = message.clone();
+        stale_term.mut_message().set_term(fsm.peer.term() - 1);
+        let mut wrong_target = message.clone();
+        wrong_target.mut_to_peer().set_store_id(9);
+        let mut foreign_sender = message.clone();
+        foreign_sender.mut_from_peer().set_id(9);
+        foreign_sender.mut_message().set_from(9);
+        let mut tombstone = message.clone();
+        tombstone.set_is_tombstone(true);
+        let mut with_entry = message.clone();
+        with_entry
+            .mut_message()
+            .mut_entries()
+            .push(Entry::default());
+        let mut with_snapshot = message;
+        with_snapshot
+            .mut_message()
+            .mut_snapshot()
+            .mut_metadata()
+            .set_index(5);
+        for invalid in [
+            stale_epoch,
+            stale_term,
+            wrong_target,
+            foreign_sender,
+            tombstone,
+            with_entry,
+            with_snapshot,
+        ] {
+            assert!(!valid_parent_election(
+                &PeerMsg::RaftMessage(invalid),
+                &fsm.peer
+            ));
+        }
+        tikv_util::thread_group::mark_shutdown();
+    }
+
+    #[test]
+    fn test_retained_ancestor_election_waits_for_clear_and_checks_peer_identity() {
+        let (mut worker, peer, _directory) = new_test_worker();
+        let (_owner_directory, _engine, owner, _region) = new_test_drain_owner();
+        let id = owner.record().unwrap().id();
+        worker.ctx.global.witness_drain_owner = Some(owner.clone());
+        let fence = test_pre_step_fence_for_peer(&peer);
+        worker.parent_recovery = Some(WitnessParentRecovery {
+            fence,
+            inbox: PeerInbox {
+                peer: peer.clone(),
+                msgs: vec![Box::new(PeerMsg::Tick)],
+            },
+        });
+        assert!(worker.take_parent_recovery().is_none());
+        assert!(worker.parent_recovery.is_some());
+        assert!(owner.cancel_unpublished(id).unwrap());
+        assert!(worker.take_parent_recovery().is_some());
+        assert!(worker.take_parent_recovery().is_none());
+        for stale in [
+            WitnessPreStepFence {
+                term: fence.term + 1,
+                ..fence
+            },
+            WitnessPreStepFence {
+                version: fence.version + 1,
+                ..fence
+            },
+            WitnessPreStepFence {
+                conf_ver: fence.conf_ver + 1,
+                ..fence
+            },
+            WitnessPreStepFence {
+                peer_id: fence.peer_id + 1,
+                ..fence
+            },
+        ] {
+            worker.parent_recovery = Some(WitnessParentRecovery {
+                fence: stale,
+                inbox: PeerInbox {
+                    peer: peer.clone(),
+                    msgs: vec![Box::new(PeerMsg::Tick)],
+                },
+            });
+            assert!(worker.take_parent_recovery().is_none());
+        }
+        let (_replacement_worker, replacement, _replacement_directory) = new_test_worker();
+        worker.ctx.insert_peer(fence.region_id, replacement);
+        worker.parent_recovery = Some(WitnessParentRecovery {
+            fence,
+            inbox: PeerInbox {
+                peer,
+                msgs: vec![Box::new(PeerMsg::Tick)],
+            },
+        });
+        assert!(worker.take_parent_recovery().is_none());
+        tikv_util::thread_group::mark_shutdown();
+    }
+
     fn test_pre_step_append(fence: WitnessPreStepFence) -> kvproto::raft_serverpb::RaftMessage {
         let mut message = kvproto::raft_serverpb::RaftMessage::default();
         message.set_region_id(fence.region_id);

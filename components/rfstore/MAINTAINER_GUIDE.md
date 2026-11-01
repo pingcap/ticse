@@ -1637,6 +1637,15 @@ block a handoff to another Region: the IO worker attempts the same physical
 retirement proof, complete all-device next-plan rollover and durable clear.
 If backing or capacity is not ready, it reopens the unchanged recovery window
 instead of freezing elections until the entire Store becomes healthy.
+Recovery-only retirement preserves all logs and ShardMeta parent references,
+so it requires durable metadata rather than an initial-flushed GC checkpoint.
+A dependent candidate may also yield to one validated ancestor election once
+its control cursor covers commit; an uncommitted election tail remains retained.
+That election is held with a peer/term/epoch/incarnation fence and runs first
+after physical seal, complete next-window funding and all-copy clear. The
+request is volatile and must be reconstructed after restart; failed rollover
+retains the original quota. Full-drain retirement and snapshot/GC safety bounds
+remain stricter.
 While an owner is frozen, only same-term heartbeats from the known Full leader
 whose effective commit cannot advance local state may enter Raft. Their
 state-free heartbeat responses bypass the slow physical-seal IO queue, while

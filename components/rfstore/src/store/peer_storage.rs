@@ -741,15 +741,14 @@ impl PeerStorage {
         Some(meta.data_sequence)
     }
 
-    /// Durable dependent metadata for a recovery-only owner handoff. Unlike
+    /// Durable metadata for recovery-only owner retirement or handoff. Unlike
     /// a snapshot/GC checkpoint, this retains the entire parent lineage and
     /// every log; an initial flush is deliberately not required. Metadata
     /// still must cross the same Ready barrier before ownership can move.
-    pub(crate) fn recovery_parent_metadata_index(&self) -> Option<u64> {
+    pub(crate) fn recovery_metadata_index(&self) -> Option<u64> {
         if self.pending_metadata_ready != 0
             || self.is_applying_snapshot()
             || !self.region_match_preprocessed()
-            || self.parent_id().is_none()
         {
             return None;
         }
@@ -1940,6 +1939,47 @@ fn validate_states(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_recovery_metadata_preserves_parent_without_becoming_a_gc_checkpoint() {
+        let (engines, directory) = crate::store::tests::new_test_engines();
+        let region = crate::store::initial_region(1, 1, 1);
+        let mut fsm = crate::store::tests::new_test_peer_fsm(engines.clone(), &region).unwrap();
+        let storage = fsm.peer.mut_store();
+        let index = storage.recovery_checkpoint_index().unwrap();
+        let mut parent = storage.shard_meta.as_ref().unwrap().clone();
+        parent.id = 10;
+        storage.shard_meta.as_mut().unwrap().parent = Some(Box::new(parent));
+        assert_eq!(storage.recovery_metadata_index(), Some(index));
+        assert_eq!(storage.recovery_checkpoint_index(), None);
+        assert_eq!(storage.witness_gc_limit(), None);
+
+        // Even metadata-preserving retirement cannot use a pending Ready or
+        // a topology image that has not reached the installed peer epoch.
+        storage.pending_metadata_ready = 1;
+        assert_eq!(storage.recovery_metadata_index(), None);
+        storage.pending_metadata_ready = 0;
+        let mut newer_region = region;
+        newer_region.mut_region_epoch().set_version(2);
+        storage.preprocessed_region = Some(newer_region);
+        assert_eq!(storage.recovery_metadata_index(), None);
+        storage.preprocessed_region = None;
+        assert_eq!(storage.recovery_metadata_index(), Some(index));
+        assert_eq!(
+            storage
+                .shard_meta
+                .as_ref()
+                .unwrap()
+                .parent
+                .as_ref()
+                .unwrap()
+                .id,
+            10
+        );
+        drop(fsm);
+        drop(engines);
+        drop(directory);
+    }
 
     #[test]
     fn test_witness_recovers_last_term_when_gc_removes_entire_suffix() {

@@ -1485,8 +1485,8 @@ impl<'a> PeerMsgHandler<'a> {
         self.ctx.flush_before_owner_state(region_id, peer_id);
         let admission = self.ctx.global.witness_metadata_admission.clone();
         let _frontier = admission.capture(|_| {});
-        let data_persisted_index = if parent_recovery.is_some() {
-            self.peer.get_store().recovery_parent_metadata_index()
+        let data_persisted_index = if recovery_only {
+            self.peer.get_store().recovery_metadata_index()
         } else {
             self.peer.get_store().recovery_checkpoint_index()
         };
