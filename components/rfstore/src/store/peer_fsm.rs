@@ -1420,13 +1420,18 @@ impl<'a> PeerMsgHandler<'a> {
             && self.peer.pending_merge_state.is_none()
             && self.peer.get_store().parent_id().is_none()
             && !self.ctx.global.engines.raft.has_dependents(region_id)
-            && self.peer.witness_pressure.as_ref().is_some_and(|pressure| {
-                pressure.should_gc_checkpointed_prefix(&self.ctx.cfg)
-            });
+            && self
+                .peer
+                .witness_pressure
+                .as_ref()
+                .is_some_and(|pressure| pressure.should_gc_checkpointed_prefix(&self.ctx.cfg));
         let gc_target = if !recovery_only {
             required
         } else if optional_checkpoint_gc {
-            self.peer.get_store().data_persisted_log_index().unwrap_or_default()
+            self.peer
+                .get_store()
+                .data_persisted_log_index()
+                .unwrap_or_default()
         } else {
             0
         };
