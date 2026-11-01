@@ -504,6 +504,7 @@ pub(crate) struct RaftWorker {
     local_witness_retry_at: HashMap<u64, StdInstant>,
     deferred_owner_store_msgs: VecDeque<StoreMsg>,
     admitted_witness_trigger: Option<(WitnessPreStepFence, uuid::Uuid)>,
+    admitted_witness_owner: Option<uuid::Uuid>,
     batch_msg_count: usize,
     max_batch_msg_limit: usize,
     aux_task_senders: Vec<Sender<Vec<PeerInbox>>>,
@@ -568,6 +569,7 @@ impl RaftWorker {
             local_witness_retry_at: HashMap::new(),
             deferred_owner_store_msgs: VecDeque::new(),
             admitted_witness_trigger: None,
+            admitted_witness_owner: None,
             batch_msg_count: 0,
             max_batch_msg_limit,
             aux_task_senders: vec![],
@@ -962,6 +964,7 @@ impl RaftWorker {
                     if self.witness_pre_step_fence_is_current(fence)
                         && self.witness_pre_step_owner_is_current(fence, owner) =>
                 {
+                    self.admitted_witness_owner = Some(owner);
                     self.admitted_witness_trigger = (self.deferred_peer_trigger_kind
                         == WitnessPreStepKind::FullPlan)
                         .then_some((fence, owner));
@@ -1357,6 +1360,7 @@ impl RaftWorker {
         }
         self.deferred_owner_store_msgs.extend(previously_deferred);
         if !self.witness_pre_step.is_blocked()
+            && !self.has_unconfirmed_witness_owner()
             && !self.local_recovery_owner_held()
             && self.store_fsm.last_tick.saturating_elapsed().as_millis() as u64
                 > self.store_fsm.tick_millis
@@ -1365,6 +1369,12 @@ impl RaftWorker {
             store_handler.handle_msg(StoreMsg::Tick);
             self.store_fsm.last_tick = Instant::now();
         }
+    }
+
+    fn has_unconfirmed_witness_owner(&self) -> bool {
+        self.ctx.global.witness_drain_owner.as_ref().and_then(|owner| owner.record())
+            .is_some_and(|record| record.io_used().ready_batches == 0
+                && self.admitted_witness_owner != Some(record.id()))
     }
 
     fn local_recovery_owner_held(&self) -> bool {
@@ -1380,6 +1390,11 @@ impl RaftWorker {
     /// behind it. Reliable work goes to a separate queue; network retries and
     /// optional periodic ticks can be regenerated.
     fn defer_store_msg_for_local_owner(&mut self, message: &StoreMsg) -> bool {
+        if self.has_unconfirmed_witness_owner() {
+            return !matches!(message,
+                StoreMsg::GetRegionsInRange { .. } | StoreMsg::GetRegionById { .. }
+                | StoreMsg::LatencyInspect { .. } | StoreMsg::Stop);
+        }
         let owner = self
             .ctx
             .global
@@ -1992,6 +2007,13 @@ impl RaftWorker {
                 break;
             }
             if self.ctx.cfg.store_capability == StoreCapability::LogOnly {
+                if self.has_unconfirmed_witness_owner() {
+                    // A timed-out selector may finish IO before its late
+                    // completion is drained. Do not publish its first marker
+                    // until that exact completion is accepted or cancelled.
+                    inboxes.push_front(inbox);
+                    break;
+                }
                 if self.defer_peer_input_for_local_owner(&mut inbox) {
                     if !inbox.msgs.is_empty() {
                         inboxes.push_back(inbox);
@@ -5686,6 +5708,28 @@ mod tests {
         assert!(!heartbeat.get_witness_log_pressure().has_drain_plan());
         assert!(!raft_message_requests_witness_owner(heartbeat));
         assert!(matches!(pending.msgs[1].as_ref(), PeerMsg::Tick));
+    }
+
+    #[test]
+    fn test_unconfirmed_owner_cannot_dispatch_after_selector_timeout() {
+        let (mut worker, peer, _directory) = new_test_worker();
+        let (_owner_directory, _engine, owner, _region) = new_test_drain_owner();
+        let id = owner.record().unwrap().id();
+        worker.ctx.cfg.store_capability = StoreCapability::LogOnly;
+        worker.ctx.global.witness_drain_owner = Some(owner.clone());
+        peer.peer_fsm.lock().unwrap().peer.need_campaign = true;
+        assert!(worker.has_unconfirmed_witness_owner());
+        let before = peer.peer_fsm.lock().unwrap().peer.term();
+        worker.process_received_inboxes(vec![PeerInbox { peer: peer.clone(), msgs: vec![Box::new(PeerMsg::Tick)] }], &mut []);
+        assert_eq!(worker.deferred_peer_inboxes.len(), 1);
+        assert!(peer.peer_fsm.lock().unwrap().peer.need_campaign);
+        assert_eq!(peer.peer_fsm.lock().unwrap().peer.term(), before);
+        assert_eq!(owner.record().unwrap().io_used().ready_batches, 0);
+        worker.admitted_witness_owner = Some(uuid::Uuid::new_v4());
+        assert!(worker.has_unconfirmed_witness_owner());
+        worker.admitted_witness_owner = Some(id);
+        assert!(!worker.has_unconfirmed_witness_owner());
+        assert!(owner.cancel_unpublished(id).unwrap());
     }
 
     #[test]
