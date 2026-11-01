@@ -1262,8 +1262,7 @@ mod tests {
             let mut pending = WriteBatch::new();
             pending.set_state(0, 0, 0, &key, &value);
             let before = pending.get_state(0, &key).unwrap().to_vec();
-            assert!(
-                plan_recovery_snapshot_pin(
+            plan_recovery_snapshot_pin(
                     &engines.raft,
                     &mut pending,
                     1,
@@ -1272,8 +1271,7 @@ mod tests {
                     &snapshot_generation(1),
                     Some(owner)
                 )
-                .is_err()
-            );
+                .unwrap_err();
             assert_eq!(pending.get_state(0, &key).unwrap(), before);
             assert!(pending.get_state(0, &recovery_snapshot_key(1, 2)).is_none());
             assert!(!valid_recovery_snapshot_budget(&key, &value));
