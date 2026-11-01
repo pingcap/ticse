@@ -26,7 +26,7 @@ dispatch fence: only the active source peer may produce persistent work.
 Foreign or frozen callbacks wait without hiding owned IO/apply completions.
 Store ticks and unreachable notifications remain runnable: they update memory,
 report liveness or route work back to admitted peer events, and never write
-RFEngine directly. Ticks start only after the Store's Start notification.
+RFEngine directly. Automatic Store ticking starts after the Start notification.
 
 ## Peer event consumers
 
