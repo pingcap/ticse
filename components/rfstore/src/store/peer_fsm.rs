@@ -3875,6 +3875,12 @@ impl<'a> PeerMsgHandler<'a> {
                     && message.get_message().get_term() == self.peer.term()
                     && self
                         .peer
+                        .get_preprocessed_region()
+                        .get_peers()
+                        .iter()
+                        .any(|peer| peer.get_id() == message.get_to_peer().get_id())
+                    && self
+                        .peer
                         .raft_group
                         .raft
                         .prs()

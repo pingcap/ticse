@@ -2007,6 +2007,51 @@ fn test_split_child_inherits_witness_capability() {
 }
 
 #[test]
+fn test_removed_snapshot_target_is_fenced_before_build_and_after_persist() {
+    let (mut fsm, mut context, _directory) = build_witness_test_env(TestConfig::default());
+    let transport = MockTransport::new();
+    context.global.trans = Box::new(transport.clone());
+    fsm.peer.raft_group.raft.state = Leader;
+    fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
+    let index = fsm.peer.get_store().last_index();
+    let mut current = fsm.peer.region().clone();
+    current.mut_peers().retain(|peer| peer.get_id() != 2);
+    current.mut_region_epoch().set_conf_ver(2);
+    fsm.peer.mut_store().preprocessed_region = Some(current);
+    for target in [2, 3] {
+        fsm.peer.raft_group.raft.mut_prs().get_mut(target).unwrap().become_snapshot(index);
+    }
+    let snapshot = |target: u64| {
+        let mut message = raft::eraftpb::Message::default();
+        message.set_msg_type(MessageType::MsgSnapshot);
+        message.set_from(1);
+        message.set_to(target);
+        message.set_term(fsm.peer.term());
+        message.mut_snapshot().mut_metadata().set_index(index);
+        message
+    };
+    let removed = snapshot(2);
+    let retained = snapshot(3);
+    let mut delayed = RaftMessage::default();
+    delayed.set_region_id(1);
+    delayed.set_to_peer(new_peer(2, 2));
+    delayed.set_message(removed.clone());
+    let persisted = PersistReady {
+        region_id: 1, peer_id: 1, ready_number: 0, _commit_idx: index,
+        raft_messages: vec![delayed],
+    };
+    // Raft still has the old target in Snapshot state: membership fencing
+    // must work before the delayed configuration-apply callback runs.
+    handle_peer_msgs(&mut fsm, &mut context, vec![PeerMsg::Persisted(persisted)]);
+    assert!(transport.messages.lock().unwrap().is_empty());
+    assert!(fsm.peer.pending_snapshot_acks.is_empty());
+    let messages = fsm.peer.build_raft_messages(&mut context, vec![removed, retained]);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].get_to_peer().get_id(), 3);
+    mark_shutdown();
+}
+
+#[test]
 fn test_witness_snapshot_targets_and_metadata_persistence() {
     ::test_util::init_log_for_test();
     let mut region = initial_region(1, 1, 1);

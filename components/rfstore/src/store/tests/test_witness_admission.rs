@@ -1477,6 +1477,49 @@ fn test_witness_ready_projects_merge_source_tombstone_and_membership() {
 }
 
 #[test]
+fn test_witness_ready_retires_removed_snapshot_target_with_exact_projection() {
+    let (engines, mut fsm, _directory) = fixture();
+    let mut batch = WriteBatch::new();
+    batch.set_state(0, 0, 0, rfengine::IMMUTABLE_DFS_GC_REQUIRED_KEY, &[1]);
+    engines.raft.write(batch).unwrap();
+    let change = fsm.peer.get_store().shard_meta.as_ref().unwrap().to_change_set();
+    for target in [2, 3] {
+        super::super::file_refs::pin_recovery_snapshot(
+            &engines.raft, 1, target, change.get_snapshot().get_data_sequence(), &change,
+        ).unwrap();
+    }
+    let root_key = |target: u64| {
+        let mut key = vec![rfengine::RECOVERY_SNAPSHOT_ROOT_KEY_PREFIX];
+        key.extend_from_slice(&1u64.to_be_bytes());
+        key.extend_from_slice(&target.to_be_bytes());
+        key
+    };
+    let retained = engines.raft.get_state(0, &root_key(3)).unwrap();
+    let mut request = RaftCmdRequest::default();
+    request.mut_header().set_region_id(1);
+    request.mut_header().set_region_epoch(fsm.peer.region().get_region_epoch().clone());
+    request.mut_admin_request().set_cmd_type(AdminCmdType::ChangePeer);
+    request.mut_admin_request().mut_change_peer().set_change_type(eraftpb::ConfChangeType::RemoveNode);
+    request.mut_admin_request().mut_change_peer().set_peer(fsm.peer.region().get_peers()[1].clone());
+    let mut conf = eraftpb::ConfChange::default();
+    conf.set_change_type(eraftpb::ConfChangeType::RemoveNode);
+    conf.set_node_id(2);
+    conf.set_context(request.write_to_bytes().unwrap().into());
+    let mut entry = Entry::default();
+    entry.set_entry_type(EntryType::EntryConfChange);
+    entry.set_index(6);
+    entry.set_term(6);
+    entry.set_data(conf.write_to_bytes().unwrap().into());
+    let ready = committed_ready_with_new_tail(&engines, &mut fsm, vec![entry]);
+    let projection = compare_ready_with_online(&engines, &mut fsm, ready);
+    assert_eq!(projection.batch().get_state(0, &root_key(2)), Some(&[][..]));
+    assert!(projection.batch().get_state(0, &root_key(3)).is_none());
+    assert_eq!(engines.raft.get_state(0, &root_key(3)).unwrap(), retained);
+    assert!(engines.raft.get_state(0, &root_key(2)).is_some());
+    mark_shutdown();
+}
+
+#[test]
 fn test_witness_ready_projects_hard_state_without_log_writes() {
     let (engines, mut fsm, _directory) = fixture();
     let ready = append_ready(&mut fsm, vec![], RAFT_INIT_LOG_INDEX);

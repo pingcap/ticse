@@ -28,9 +28,13 @@ activity or witness log truncation resumes.
 
 An outgoing snapshot durably pins its complete ShardMeta before publication.
 These roots survive source removal and process failure. Roots with the same
-snapshot index but different metadata sequences coexist. Only a validated,
+snapshot index but different metadata sequences coexist. A validated,
 non-rejected target AppendResponse whose durable index covers the snapshot can
-retire the roots. Snapshot generation also waits for metadata persistence.
+retire the roots. Committed membership preprocessing can also retire an exact
+removed target, with its root tombstone in the same Region metadata batch.
+Both message construction and the post-persist callback fence removed targets,
+including while Raft's configuration-apply callback is still pending.
+Snapshot generation also waits for metadata persistence.
 
 For each GC page, the collector:
 
@@ -95,9 +99,11 @@ production rollout; this is not a claim of unchanged RTO or steady-state cost.
 The collector also recollects complete store inventories per listing page; an
 incremental inventory or a disk-backed candidate phase is not implemented.
 
-Outgoing snapshot roots whose target never durably acknowledges remain pinned,
-including after permanent source/target removal. Releasing these orphan roots
-requires a later membership/recovery proof; a timeout is insufficient. This
+Outgoing snapshot roots whose target remains a member but never durably
+acknowledges stay pinned under the finite generation bound. A committed target
+removal supplies a retirement proof; source removal alone and timeouts do not.
+Historical orphan roots without a witnessed membership transition still need
+a separate recovery proof. This
 retains individual referenced objects rather than pausing namespace GC.
 
 Single-object copy has the backend's size limit; multipart copy and production

@@ -769,11 +769,11 @@ pub(crate) fn project_witness_ready(
     let last_applying_index = peer.last_applying_idx;
     let mut shadow = ShadowMetadata::new(&PreprocessRef::from_peer(peer))?;
     let mut batch = WriteBatch::new();
-    for message in ready.messages().iter().chain(ready.persisted_messages()) {
+    for message in ready.messages() {
         super::file_refs::plan_recovery_snapshot_message(
             raft,
             &mut batch,
-            shadow.region.get_id(),
+            shadow.preprocessed_region.as_ref().unwrap_or(&shadow.region),
             message,
         )?;
     }
@@ -879,6 +879,16 @@ pub(crate) fn project_witness_ready(
             crate::Error::Other(box_err!("witness Ready changed state without metadata"))
         })?;
         write_raft_state(&mut batch, peer_id, metadata, &shadow.raft_state);
+    }
+    // Online processing builds persisted messages after committed metadata and
+    // snapshot installation. A removed target cannot recreate its retired root.
+    for message in ready.persisted_messages() {
+        super::file_refs::plan_recovery_snapshot_message(
+            raft,
+            &mut batch,
+            shadow.preprocessed_region.as_ref().unwrap_or(&shadow.region),
+            message,
+        )?;
     }
     canonicalize_witness_ready_metadata(&mut batch, &mut effects.dfs_file_adoptions)?;
     let region = shadow

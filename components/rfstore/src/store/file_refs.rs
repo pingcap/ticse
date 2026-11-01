@@ -13,7 +13,10 @@ use kvengine::{
     dfs::{Dfs, FileType},
 };
 use kvenginepb::{ChangeSet, Properties, Snapshot};
-use kvproto::raft_serverpb::{PeerState, RegionLocalState};
+use kvproto::{
+    metapb::Region,
+    raft_serverpb::{PeerState, RegionLocalState},
+};
 use protobuf::Message;
 use raft_proto::eraftpb::{Message as RaftMessage, MessageType};
 use rfengine::{
@@ -207,7 +210,7 @@ pub fn collect_gc_file_references(
 }
 
 // Root peer state keys below this prefix survive source peer removal. A
-// target's durable AppendResponse retires the corresponding in-flight roots.
+// target's durable AppendResponse or committed removal retires its roots.
 
 /// Once immutable recovery copies are used, disabling key resolution on
 /// restart would make expired canonical keys unreadable. Persist the capability
@@ -399,7 +402,7 @@ pub(crate) fn plan_recovery_snapshot_pin(
 pub(crate) fn plan_recovery_snapshot_message(
     raft: &RfEngine,
     wb: &mut WriteBatch,
-    source_region: u64,
+    source_region: &Region,
     message: &RaftMessage,
 ) -> Result<bool> {
     if message.get_msg_type() != MessageType::MsgSnapshot
@@ -410,22 +413,66 @@ pub(crate) fn plan_recovery_snapshot_message(
     let snapshot = message.get_snapshot();
     let index = snapshot.get_metadata().get_index();
     let (region, change_set) = super::peer_storage::decode_snap_data(snapshot.get_data())?;
-    if source_region == 0
+    if source_region.get_id() == 0
         || message.get_to() == 0
         || index == 0
-        || region.get_id() != source_region
-        || change_set.get_shard_id() != source_region
+        || region.get_id() != source_region.get_id()
+        || change_set.get_shard_id() != source_region.get_id()
     {
         return Err(box_err!("invalid outgoing recovery snapshot identity"));
+    }
+    if !source_region
+        .get_peers()
+        .iter()
+        .any(|peer| peer.get_id() == message.get_to())
+    {
+        return Ok(false);
     }
     plan_recovery_snapshot_pin(
         raft,
         wb,
-        source_region,
+        source_region.get_id(),
         message.get_to(),
         index,
         &change_set,
     )
+}
+
+/// Retire only targets removed by a committed membership change, in the same
+/// batch as its Region metadata. A timeout, source-peer deletion or role change
+/// is insufficient: a still-addressable target may receive an older snapshot.
+/// Inspect only the previous members' exact keys, without a Store-wide scan.
+pub(crate) fn plan_removed_recovery_snapshot_targets(
+    raft: &RfEngine,
+    wb: &mut WriteBatch,
+    previous: &Region,
+    current: &Region,
+) {
+    if previous.get_id() == 0
+        || previous.get_id() != current.get_id()
+        || previous.get_region_epoch().get_version() != current.get_region_epoch().get_version()
+        || previous.get_region_epoch().get_conf_ver() >= current.get_region_epoch().get_conf_ver()
+        || raft.get_state(0, IMMUTABLE_DFS_GC_REQUIRED_KEY).is_none()
+    {
+        return;
+    }
+    for peer in previous.get_peers() {
+        if current
+            .get_peers()
+            .iter()
+            .any(|member| member.get_id() == peer.get_id())
+        {
+            continue;
+        }
+        let key = recovery_snapshot_key(previous.get_id(), peer.get_id());
+        if wb
+            .get_state_bytes(0, &key)
+            .or_else(|| raft.get_state(0, &key))
+            .is_some_and(|value| !value.is_empty())
+        {
+            wb.set_state(0, 0, 0, &key, &[]);
+        }
+    }
 }
 
 fn recovery_snapshot_key(region: u64, to: u64) -> Vec<u8> {
@@ -931,6 +978,189 @@ mod tests {
             roots.get_change_sets().len(),
             MAX_RECOVERY_SNAPSHOT_ROOTS_PER_TARGET
         );
+    }
+
+    #[test]
+    fn test_removed_snapshot_target_roots_retire_with_committed_metadata() {
+        let (engines, _dir) = new_test_engines();
+        let raft = &engines.raft;
+        let mut previous = initial_region(1, 1, 1);
+        previous.mut_peers().push(tikv_util::store::new_peer(2, 2));
+        previous.mut_peers().push(tikv_util::store::new_peer(3, 3));
+        let mut wb = WriteBatch::new();
+        wb.set_state(0, 0, 0, IMMUTABLE_DFS_GC_REQUIRED_KEY, &[1]);
+        raft.write(wb).unwrap();
+        let mut cs = ChangeSet::default();
+        cs.set_shard_id(1);
+        cs.set_sequence(6);
+        cs.mut_snapshot().set_data_sequence(6);
+        for (region, target) in [(1, 2), (1, 3), (4, 2)] {
+            pin_recovery_snapshot(raft, region, target, 6, &cs).unwrap();
+        }
+        let mut current = previous.clone();
+        current.mut_peers().retain(|peer| peer.get_id() != 2);
+        current.mut_region_epoch().set_conf_ver(2);
+
+        // A private admission plan cannot release the durable GC root.
+        let mut planned = WriteBatch::new();
+        plan_removed_recovery_snapshot_targets(raft, &mut planned, &previous, &current);
+        assert_eq!(planned.get_state(0, &recovery_snapshot_key(1, 2)), Some(&[][..]));
+        assert_eq!(
+            load_recovery_snapshot_roots(raft, &WriteBatch::new(), &recovery_snapshot_key(1, 2))
+                .unwrap()
+                .get_change_sets()
+                .len(),
+            1
+        );
+        drop(planned);
+
+        // Persisting the membership and root tombstone retires only this
+        // removed target; another target and another Region remain pinned.
+        let mut committed = WriteBatch::new();
+        write_peer_state(&mut committed, 1, &current, PeerState::Normal, None);
+        plan_removed_recovery_snapshot_targets(raft, &mut committed, &previous, &current);
+        raft.write(committed).unwrap();
+        for (region, target, expected) in [(1, 2, 0), (1, 3, 1), (4, 2, 1)] {
+            assert_eq!(
+                load_recovery_snapshot_roots(
+                    raft,
+                    &WriteBatch::new(),
+                    &recovery_snapshot_key(region, target),
+                )
+                .unwrap()
+                .get_change_sets()
+                .len(),
+                expected
+            );
+        }
+        let mut message = RaftMessage::default();
+        message.set_msg_type(MessageType::MsgSnapshot);
+        message.set_to(2);
+        message.mut_snapshot().mut_metadata().set_index(6);
+        message
+            .mut_snapshot()
+            .set_data(super::super::peer_storage::encode_snap_data(&previous, &cs));
+        let mut delayed = WriteBatch::new();
+        assert!(!plan_recovery_snapshot_message(raft, &mut delayed, &current, &message).unwrap());
+        assert!(delayed.is_empty());
+    }
+
+    #[test]
+    fn test_snapshot_root_retirement_requires_exact_membership_removal() {
+        let (engines, _dir) = new_test_engines();
+        let raft = &engines.raft;
+        let mut previous = initial_region(1, 1, 1);
+        previous.mut_peers().push(tikv_util::store::new_peer(2, 2));
+        let mut wb = WriteBatch::new();
+        wb.set_state(0, 0, 0, IMMUTABLE_DFS_GC_REQUIRED_KEY, &[1]);
+        raft.write(wb).unwrap();
+        let mut cs = ChangeSet::default();
+        cs.mut_snapshot().set_data_sequence(6);
+        pin_recovery_snapshot(raft, 1, 2, 6, &cs).unwrap();
+        let mut changed = previous.clone();
+        changed.mut_region_epoch().set_conf_ver(2);
+        changed.mut_peers()[1].set_role(kvproto::metapb::PeerRole::Learner);
+        let mut stale = previous.clone();
+        stale.mut_peers().clear();
+        let mut foreign = stale.clone();
+        foreign.set_id(99);
+        foreign.mut_region_epoch().set_conf_ver(2);
+        for current in [&previous, &changed, &stale, &foreign] {
+            let mut planned = WriteBatch::new();
+            plan_removed_recovery_snapshot_targets(raft, &mut planned, &previous, current);
+            assert!(planned.is_empty());
+        }
+        // A root added earlier in the same Ready must also be tombstoned.
+        let mut current = previous.clone();
+        current.mut_peers().pop();
+        current.mut_region_epoch().set_conf_ver(2);
+        let mut pending = WriteBatch::new();
+        cs.set_sequence(7);
+        plan_recovery_snapshot_pin(raft, &mut pending, 1, 2, 6, &cs).unwrap();
+        plan_removed_recovery_snapshot_targets(raft, &mut pending, &previous, &current);
+        assert!(
+            load_recovery_snapshot_roots(raft, &pending, &recovery_snapshot_key(1, 2))
+                .unwrap()
+                .get_change_sets()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_recovery_snapshot_removal_crash_child() {
+        let Ok(marker) = std::env::var("CSE_WITNESS_ROOT_REMOVAL_CRASH_MARKER") else {
+            return;
+        };
+        let phase = std::env::var("CSE_WITNESS_ROOT_REMOVAL_CRASH_PHASE").unwrap();
+        let (engines, directory) = new_test_engines();
+        std::fs::write(marker, directory.path().to_str().unwrap()).unwrap();
+        let raft = &engines.raft;
+        let mut previous = initial_region(1, 1, 1);
+        previous.mut_peers().push(tikv_util::store::new_peer(2, 2));
+        let mut batch = WriteBatch::new();
+        batch.set_state(0, 0, 0, IMMUTABLE_DFS_GC_REQUIRED_KEY, &[1]);
+        write_peer_state(&mut batch, 1, &previous, PeerState::Normal, None);
+        raft.write(batch).unwrap();
+        let mut cs = ChangeSet::default();
+        cs.mut_snapshot().set_data_sequence(6);
+        pin_recovery_snapshot(raft, 1, 2, 6, &cs).unwrap();
+        let mut current = previous.clone();
+        current.mut_peers().pop();
+        current.mut_region_epoch().set_conf_ver(2);
+        let mut committed = WriteBatch::new();
+        write_peer_state(&mut committed, 1, &current, PeerState::Normal, None);
+        plan_removed_recovery_snapshot_targets(raft, &mut committed, &previous, &current);
+        if phase == "after-persist" {
+            raft.write(committed).unwrap();
+        }
+        // No orderly engine shutdown or destructor may complete pending IO.
+        std::process::exit(86);
+    }
+
+    #[test]
+    fn test_snapshot_target_removal_recovers_atomically_after_crash() {
+        let markers = test_util::temp_dir("snapshot_root_removal_crash", true);
+        for phase in ["before-persist", "after-persist"] {
+            let marker = markers.path().join(phase);
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "store::file_refs::tests::test_recovery_snapshot_removal_crash_child",
+                    "--nocapture",
+                ])
+                .env("CSE_WITNESS_ROOT_REMOVAL_CRASH_MARKER", &marker)
+                .env("CSE_WITNESS_ROOT_REMOVAL_CRASH_PHASE", phase)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(86),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let directory = std::path::PathBuf::from(std::fs::read_to_string(marker).unwrap());
+            let mut config = rfengine::RfEngineConfig::default();
+            config.wal_sync_dir = directory.join("wal").to_str().unwrap().to_owned();
+            let raft = RfEngine::open(&directory.join("rfengine"), &config, Some(&directory), None)
+                .unwrap();
+            let state = crate::store::load_last_peer_state(&raft, 1).unwrap();
+            let target_exists = state
+                .get_region()
+                .get_peers()
+                .iter()
+                .any(|peer| peer.get_id() == 2);
+            let roots = load_recovery_snapshot_roots(
+                &raft,
+                &WriteBatch::new(),
+                &recovery_snapshot_key(1, 2),
+            )
+            .unwrap();
+            assert_eq!(target_exists, phase == "before-persist");
+            assert_eq!(roots.get_change_sets().is_empty(), !target_exists);
+            raft.stop_worker(true);
+            drop(raft);
+            std::fs::remove_dir_all(directory).unwrap();
+        }
     }
 
     #[test]

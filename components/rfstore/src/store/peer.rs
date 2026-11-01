@@ -1629,6 +1629,20 @@ impl Peer {
         let mut raft_msgs = Vec::with_capacity(msgs.len());
         for msg in msgs {
             if msg.get_msg_type() == MessageType::MsgSnapshot
+                && !self
+                    .get_preprocessed_region()
+                    .get_peers()
+                    .iter()
+                    .any(|peer| peer.get_id() == msg.get_to())
+            {
+                // A committed removal may already have retired this target's
+                // DFS root, before Raft applies its configuration change.
+                self.pending_snapshot_acks.remove(&msg.get_to());
+                self.raft_group
+                    .report_snapshot(msg.get_to(), SnapshotStatus::Failure);
+                continue;
+            }
+            if msg.get_msg_type() == MessageType::MsgSnapshot
                 && ctx
                     .global
                     .witness_drain_owner
@@ -1648,7 +1662,7 @@ impl Peer {
             super::file_refs::plan_recovery_snapshot_message(
                 &ctx.global.engines.raft,
                 &mut ctx.raft_wb,
-                self.region_id,
+                self.get_preprocessed_region(),
                 &msg,
             )
             .expect("cannot pin outgoing recovery snapshot");
@@ -4627,6 +4641,17 @@ impl PreprocessRef<'_> {
             self.tag(),
             !matches!(ctx.scene, PreprocessScene::Admission { .. }),
         ) {
+            if matches!(
+                ctx.scene,
+                PreprocessScene::Online { .. } | PreprocessScene::Admission { .. }
+            ) {
+                super::file_refs::plan_removed_recovery_snapshot_targets(
+                    ctx.raft,
+                    ctx.raft_wb,
+                    self.get_preprocessed_region(),
+                    &region,
+                );
+            }
             if region_has_peer(&region, self.peer_id()) {
                 write_peer_state(
                     ctx.raft_wb,
