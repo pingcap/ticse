@@ -1644,8 +1644,9 @@ its control cursor covers commit; an uncommitted election tail remains retained.
 That election is held with a peer/term/epoch/incarnation fence and runs first
 after physical seal, complete next-window funding and all-copy clear. The
 request is volatile and must be reconstructed after restart; failed rollover
-retains the original quota. Full-drain retirement and snapshot/GC safety bounds
-remain stricter.
+retains the original quota. A validated vote arriving during seal may occupy
+that same single slot, but an ancestor demand replaces it to avoid inversion.
+Full-drain retirement and snapshot/GC safety bounds remain stricter.
 While an owner is frozen, only same-term heartbeats from the known Full leader
 whose effective commit cannot advance local state may enter Raft. Their
 state-free heartbeat responses bypass the slow physical-seal IO queue, while

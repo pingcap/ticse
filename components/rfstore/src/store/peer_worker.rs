@@ -300,7 +300,7 @@ fn witness_election_input(message: &PeerMsg) -> bool {
         | raft::eraftpb::MessageType::MsgTimeoutNow))
 }
 
-fn valid_parent_election(message: &PeerMsg, peer: &Peer) -> bool {
+fn valid_witness_election(message: &PeerMsg, peer: &Peer) -> bool {
     if !witness_election_input(message) {
         return false;
     }
@@ -327,7 +327,7 @@ fn valid_parent_election(message: &PeerMsg, peer: &Peer) -> bool {
             .any(|member| member == message.get_from_peer())
 }
 
-struct WitnessParentRecovery {
+struct WitnessDeferredElection {
     fence: WitnessPreStepFence,
     inbox: PeerInbox,
 }
@@ -535,7 +535,7 @@ pub(crate) struct RaftWorker {
     deferred_peer_trigger_kind: WitnessPreStepKind,
     local_witness_retry_at: HashMap<u64, StdInstant>,
     deferred_owner_store_msgs: VecDeque<StoreMsg>,
-    parent_recovery: Option<WitnessParentRecovery>,
+    deferred_witness_election: Option<WitnessDeferredElection>,
     admitted_witness_trigger: Option<(WitnessPreStepFence, uuid::Uuid)>,
     admitted_witness_owner: Option<uuid::Uuid>,
     batch_msg_count: usize,
@@ -601,7 +601,7 @@ impl RaftWorker {
             deferred_peer_trigger_kind: WitnessPreStepKind::FullPlan,
             local_witness_retry_at: HashMap::new(),
             deferred_owner_store_msgs: VecDeque::new(),
-            parent_recovery: None,
+            deferred_witness_election: None,
             admitted_witness_trigger: None,
             admitted_witness_owner: None,
             batch_msg_count: 0,
@@ -1832,29 +1832,40 @@ impl RaftWorker {
             };
             if safe {
                 runnable.push(input);
-            } else if self.parent_recovery.is_none()
-                && valid_parent_election(input.as_ref(), &fsm.peer)
-                && dependent_owner.is_some_and(|(owner, record)| {
-                    owner.request_parent_recovery(record.id(), region_id)
-                })
-            {
-                info!("retain ancestor election for dependent witness recovery handoff";
-                    "region_id" => region_id,
-                    "owner_region_id" => dependent_owner.unwrap().1.region_id());
-                let epoch = fsm.peer.region().get_region_epoch();
-                self.parent_recovery = Some(WitnessParentRecovery {
-                    fence: WitnessPreStepFence {
-                        region_id,
-                        peer_id: fsm.peer.peer_id(),
-                        term: fsm.peer.term(),
-                        version: epoch.get_version(),
-                        conf_ver: epoch.get_conf_ver(),
-                    },
-                    inbox: PeerInbox {
-                        peer: inbox.peer.clone(),
-                        msgs: vec![input],
-                    },
-                });
+            } else if valid_witness_election(input.as_ref(), &fsm.peer) {
+                // An ancestor demand takes priority over an unrelated vote
+                // retained during seal. Otherwise that bounded slot could
+                // prevent the dependent owner from yielding at all.
+                let ancestor = self
+                    .deferred_witness_election
+                    .as_ref()
+                    .is_none_or(|pending| pending.fence.region_id != region_id)
+                    && dependent_owner.is_some_and(|(owner, record)| {
+                        owner.request_parent_recovery(record.id(), region_id)
+                    });
+                let frozen = self.deferred_witness_election.is_none()
+                    && record.as_ref().is_some_and(|(owner, record)| {
+                        owner.phase(record.id()) != Some(DrainPhase::Active)
+                    });
+                if ancestor || frozen {
+                    info!("retain witness election until physical owner clear";
+                        "region_id" => region_id,
+                        "ancestor_handoff" => ancestor);
+                    let epoch = fsm.peer.region().get_region_epoch();
+                    self.deferred_witness_election = Some(WitnessDeferredElection {
+                        fence: WitnessPreStepFence {
+                            region_id,
+                            peer_id: fsm.peer.peer_id(),
+                            term: fsm.peer.term(),
+                            version: epoch.get_version(),
+                            conf_ver: epoch.get_conf_ver(),
+                        },
+                        inbox: PeerInbox {
+                            peer: inbox.peer.clone(),
+                            msgs: vec![input],
+                        },
+                    });
+                }
             } else if !matches!(input.as_ref(), PeerMsg::Tick | PeerMsg::RaftMessage(_)) {
                 deferred.push(input);
             }
@@ -2128,7 +2139,7 @@ impl RaftWorker {
             || !self.deferred_peer_inboxes.is_empty()
         {
             let mut pending = mem::take(&mut self.deferred_peer_inboxes);
-            if let Some(inbox) = self.take_parent_recovery() {
+            if let Some(inbox) = self.take_deferred_witness_election() {
                 pending.push_front(inbox);
             }
             pending.extend(inboxes);
@@ -2143,10 +2154,11 @@ impl RaftWorker {
         }
     }
 
-    /// The retained ancestor election gets the first input after physical
-    /// owner clear, before the dependent peer can take the idle ticket again.
+    /// The retained election gets the first input after physical owner clear,
+    /// before another peer can take the idle ticket again. Ancestor recovery
+    /// takes priority over an unrelated election retained during seal.
     /// A replaced peer or changed Raft image cannot reuse an old demand.
-    fn take_parent_recovery(&mut self) -> Option<PeerInbox> {
+    fn take_deferred_witness_election(&mut self) -> Option<PeerInbox> {
         if self
             .ctx
             .global
@@ -2156,7 +2168,7 @@ impl RaftWorker {
         {
             return None;
         }
-        let demand = self.parent_recovery.take()?;
+        let demand = self.deferred_witness_election.take()?;
         let current = self.ctx.try_get_peer(demand.fence.region_id)?;
         if !Arc::ptr_eq(&current.peer_fsm, &demand.inbox.peer.peer_fsm) {
             return None;
@@ -4799,7 +4811,7 @@ mod tests {
         message.mut_message().set_term(fsm.peer.term());
         message.mut_message().set_from(2);
         message.mut_message().set_to(fsm.peer.peer_id());
-        assert!(valid_parent_election(
+        assert!(valid_witness_election(
             &PeerMsg::RaftMessage(message.clone()),
             &fsm.peer
         ));
@@ -4834,7 +4846,7 @@ mod tests {
             with_entry,
             with_snapshot,
         ] {
-            assert!(!valid_parent_election(
+            assert!(!valid_witness_election(
                 &PeerMsg::RaftMessage(invalid),
                 &fsm.peer
             ));
@@ -4849,18 +4861,18 @@ mod tests {
         let id = owner.record().unwrap().id();
         worker.ctx.global.witness_drain_owner = Some(owner.clone());
         let fence = test_pre_step_fence_for_peer(&peer);
-        worker.parent_recovery = Some(WitnessParentRecovery {
+        worker.deferred_witness_election = Some(WitnessDeferredElection {
             fence,
             inbox: PeerInbox {
                 peer: peer.clone(),
                 msgs: vec![Box::new(PeerMsg::Tick)],
             },
         });
-        assert!(worker.take_parent_recovery().is_none());
-        assert!(worker.parent_recovery.is_some());
+        assert!(worker.take_deferred_witness_election().is_none());
+        assert!(worker.deferred_witness_election.is_some());
         assert!(owner.cancel_unpublished(id).unwrap());
-        assert!(worker.take_parent_recovery().is_some());
-        assert!(worker.take_parent_recovery().is_none());
+        assert!(worker.take_deferred_witness_election().is_some());
+        assert!(worker.take_deferred_witness_election().is_none());
         for stale in [
             WitnessPreStepFence {
                 term: fence.term + 1,
@@ -4879,25 +4891,25 @@ mod tests {
                 ..fence
             },
         ] {
-            worker.parent_recovery = Some(WitnessParentRecovery {
+            worker.deferred_witness_election = Some(WitnessDeferredElection {
                 fence: stale,
                 inbox: PeerInbox {
                     peer: peer.clone(),
                     msgs: vec![Box::new(PeerMsg::Tick)],
                 },
             });
-            assert!(worker.take_parent_recovery().is_none());
+            assert!(worker.take_deferred_witness_election().is_none());
         }
         let (_replacement_worker, replacement, _replacement_directory) = new_test_worker();
         worker.ctx.insert_peer(fence.region_id, replacement);
-        worker.parent_recovery = Some(WitnessParentRecovery {
+        worker.deferred_witness_election = Some(WitnessDeferredElection {
             fence,
             inbox: PeerInbox {
                 peer,
                 msgs: vec![Box::new(PeerMsg::Tick)],
             },
         });
-        assert!(worker.take_parent_recovery().is_none());
+        assert!(worker.take_deferred_witness_election().is_none());
         tikv_util::thread_group::mark_shutdown();
     }
 
