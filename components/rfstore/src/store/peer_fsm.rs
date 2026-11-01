@@ -1388,6 +1388,7 @@ impl<'a> PeerMsgHandler<'a> {
             return true;
         }
         let leader_id = self.peer.leader_id();
+        let recovery_only = record.is_recovery_only();
         let follows_full = self.peer.get_role() == raft::StateRole::Follower
             && self.peer.region().get_peers().iter().any(|peer| {
                 peer.get_id() == leader_id
@@ -1400,15 +1401,16 @@ impl<'a> PeerMsgHandler<'a> {
             || self.peer.is_applying_snapshot()
             || self.peer.has_pending_snapshot()
             || self.peer.get_role() != raft::StateRole::Follower
-            || self.peer.pending_merge_state.is_some()
-            || self.peer.get_store().parent_id().is_some()
-            || self.ctx.global.engines.raft.has_dependents(region_id)
+            || (!recovery_only
+                && (self.peer.pending_merge_state.is_some()
+                    || self.peer.get_store().parent_id().is_some()
+                    || self.ctx.global.engines.raft.has_dependents(region_id)))
         {
             return true;
         }
 
         let required = record.required_data_index();
-        if self.peer.get_store().truncated_index() < required {
+        if !recovery_only && self.peer.get_store().truncated_index() < required {
             if self.peer.get_store().witness_gc_limit().unwrap_or_default() < required {
                 return true;
             }
@@ -1469,7 +1471,7 @@ impl<'a> PeerMsgHandler<'a> {
             || self.peer.leader_id() != leader_id
             || self.peer.is_applying_snapshot()
             || self.peer.has_pending_snapshot()
-            || self.peer.pending_merge_state.is_some()
+            || (!recovery_only && self.peer.pending_merge_state.is_some())
         {
             return true;
         }

@@ -23,7 +23,7 @@ use uuid::Uuid;
 use super::{
     peer_storage::load_last_peer_state,
     witness_admission::{WitnessReadyEffects, WitnessReadyProjection},
-    witness_pressure::is_business_entry,
+    witness_pressure::{is_business_entry, is_witness_recovery_noop},
 };
 use crate::{Error, Result};
 
@@ -31,6 +31,10 @@ use crate::{Error, Result};
 // capability fences. Its lifecycle is separate from region tombstone cleanup.
 const ACTIVE_RECORD_VERSION: u64 = 4;
 const TOMBSTONED_RECORD_VERSION: u64 = 5;
+// Recovery-only episodes carry no Full flush or business allowance. Keep the
+// same marker size, but reject interpretation by older drain-only readers.
+const RECOVERY_ACTIVE_RECORD_VERSION: u64 = 6;
+const RECOVERY_TOMBSTONED_RECORD_VERSION: u64 = 7;
 // Version, UUID and 31 fixed-width words. Versions 2/3 deliberately fail
 // closed: their physical quote did not reserve recovery-election IO and their
 // shorter marker cannot be expanded safely after disk pressure begins.
@@ -205,11 +209,47 @@ impl DrainOwnerRecord {
         start: DrainStart,
         limits: DrainLimits,
     ) -> Result<Self> {
+        if limits.business_bytes == 0 || limits.full_control_entries == 0 {
+            return Err(tikv_util::box_err!("empty Full witness drain allowance"));
+        }
+        Self::candidate_with_limits(region, peer_id, term, start, limits)
+    }
+
+    /// Describe a local election/repair episode with no future Full flush or
+    /// business input. Its entire finite quote is protected recovery IO. This
+    /// remains unselected until `StoreDrainOwner::try_select` atomically
+    /// acquires the complete physical bundle, including an idle prepaid one.
+    pub fn recovery_candidate(
+        region: &Region,
+        peer_id: u64,
+        term: u64,
+        start: DrainStart,
+        io: OwnerIoLimits,
+    ) -> Result<Self> {
+        Self::candidate_with_limits(
+            region,
+            peer_id,
+            term,
+            start,
+            DrainLimits {
+                business_bytes: 0,
+                full_control_entries: 0,
+                io,
+                recovery_io: io,
+            },
+        )
+    }
+
+    fn candidate_with_limits(
+        region: &Region,
+        peer_id: u64,
+        term: u64,
+        start: DrainStart,
+        limits: DrainLimits,
+    ) -> Result<Self> {
         validate_partitioned_io(limits, OwnerIoUsage::default(), OwnerIoUsage::default())?;
         if term == 0
             || region.get_id() == 0
-            || limits.business_bytes == 0
-            || limits.full_control_entries == 0
             || limits.io.ready_batches == 0
             || limits.io.log_entries == 0
             || limits.io.peer_images < 2
@@ -272,6 +312,11 @@ impl DrainOwnerRecord {
     pub fn limits(&self) -> DrainLimits {
         self.limits
     }
+    /// A local recovery episode cannot admit future business or Full flush
+    /// entries. The zero allowances are persisted with a distinct format.
+    pub fn is_recovery_only(&self) -> bool {
+        self.limits.business_bytes == 0 && self.limits.full_control_entries == 0
+    }
     /// Persisted cumulative business payload, including overwritten debt.
     pub fn business_used(&self) -> u64 {
         self.business_used
@@ -325,9 +370,11 @@ impl DrainOwnerRecord {
 
     fn encode(&self) -> Vec<u8> {
         let mut value = Vec::with_capacity(RECORD_BYTES);
-        value.put_u64_le(match self.state {
-            DrainOwnerState::Active => ACTIVE_RECORD_VERSION,
-            DrainOwnerState::Tombstoned => TOMBSTONED_RECORD_VERSION,
+        value.put_u64_le(match (self.is_recovery_only(), self.state) {
+            (false, DrainOwnerState::Active) => ACTIVE_RECORD_VERSION,
+            (false, DrainOwnerState::Tombstoned) => TOMBSTONED_RECORD_VERSION,
+            (true, DrainOwnerState::Active) => RECOVERY_ACTIVE_RECORD_VERSION,
+            (true, DrainOwnerState::Tombstoned) => RECOVERY_TOMBSTONED_RECORD_VERSION,
         });
         value.extend_from_slice(self.id.as_bytes());
         for word in [
@@ -373,9 +420,11 @@ impl DrainOwnerRecord {
         if value.len() != RECORD_BYTES {
             return Err(tikv_util::box_err!("invalid witness drain record format"));
         }
-        let state = match value.get_u64_le() {
-            ACTIVE_RECORD_VERSION => DrainOwnerState::Active,
-            TOMBSTONED_RECORD_VERSION => DrainOwnerState::Tombstoned,
+        let (state, recovery_only) = match value.get_u64_le() {
+            ACTIVE_RECORD_VERSION => (DrainOwnerState::Active, false),
+            TOMBSTONED_RECORD_VERSION => (DrainOwnerState::Tombstoned, false),
+            RECOVERY_ACTIVE_RECORD_VERSION => (DrainOwnerState::Active, true),
+            RECOVERY_TOMBSTONED_RECORD_VERSION => (DrainOwnerState::Tombstoned, true),
             _ => return Err(tikv_util::box_err!("invalid witness drain record format")),
         };
         let id = Uuid::from_slice(&value[..16])
@@ -432,8 +481,8 @@ impl DrainOwnerRecord {
             || region_id == 0
             || peer_id == 0
             || term == 0
-            || business_limit == 0
-            || full_control_entries == 0
+            || (business_limit == 0) != recovery_only
+            || (full_control_entries == 0) != recovery_only
             || io.ready_batches == 0
             || io.log_entries == 0
             || io.peer_images < 2
@@ -765,6 +814,13 @@ impl StoreDrainOwner {
             return Err(tikv_util::box_err!("stale witness drain Ready"));
         }
         let triggering_ready = current.record.io_used.ready_batches == 0;
+        if current.record.is_recovery_only()
+            && ready.entries.iter().any(|entry| !is_witness_recovery_noop(entry))
+        {
+            return Err(tikv_util::box_err!(
+                "local witness recovery cannot append business or Full control"
+            ));
+        }
         let mut record = current.record.clone();
         if ready.entries.iter().any(|entry| entry.index == 0)
             || ready
@@ -1015,6 +1071,7 @@ impl StoreDrainOwner {
         batch: &mut WriteBatch,
         recovery_control: bool,
     ) -> Result<DrainWriteToken> {
+        let recovery_control = recovery_control || record.is_recovery_only();
         let number = current
             .last_write
             .checked_add(1)
@@ -1604,9 +1661,10 @@ fn logical_reclaim_ready(current: &CurrentOwner, progress: DrainReclaimProgress)
         && current.durable
         && progress.data_persisted_index >= current.record.required_data_index
         && progress.control_applied_index >= current.record.accepted_through
-        && progress.truncated_index >= current.record.required_data_index
-        && !progress.has_parent
-        && !progress.has_dependents
+        && (current.record.is_recovery_only()
+            || (progress.truncated_index >= current.record.required_data_index
+                && !progress.has_parent
+                && !progress.has_dependents))
 }
 
 fn durable_owner_tombstone(raft: &RfEngine, record: &DrainOwnerRecord) -> bool {
@@ -1644,6 +1702,10 @@ fn validate_partitioned_io(
     io_used: OwnerIoUsage,
     recovery_io_used: OwnerIoUsage,
 ) -> Result<()> {
+    let recovery_only = limits.business_bytes == 0 && limits.full_control_entries == 0;
+    if (limits.business_bytes == 0) != (limits.full_control_entries == 0) {
+        return Err(tikv_util::box_err!("partial witness drain allowance"));
+    }
     if !plan_covers(limits.io, limits.recovery_io)
         || limits.recovery_io.uncompressed_bytes == 0
         || limits.recovery_io.log_entries == 0
@@ -1669,7 +1731,12 @@ fn validate_partitioned_io(
     non_recovery_limits
         .remaining(non_recovery_used)
         .map_err(|error| Error::Other(Box::new(error)))?;
-    if non_recovery_limits.log_entries == 0 || non_recovery_limits.ready_batches == 0 {
+    if recovery_only && non_recovery_used != OwnerIoUsage::default() {
+        return Err(tikv_util::box_err!("local recovery used unprotected IO"));
+    }
+    if !recovery_only
+        && (non_recovery_limits.log_entries == 0 || non_recovery_limits.ready_batches == 0)
+    {
         return Err(tikv_util::box_err!(
             "empty witness non-recovery IO partition"
         ));
@@ -1799,6 +1866,138 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    fn recovery_candidate(region_id: u64, term: u64) -> DrainOwnerRecord {
+        let mut region = crate::store::initial_region(1, region_id, region_id);
+        region.mut_peers()[0].set_is_witness(true);
+        DrainOwnerRecord::recovery_candidate(
+            &region,
+            region_id,
+            term,
+            DrainStart {
+                data_persisted_index: 5,
+                truncated_index: 3,
+                last_index: 5,
+            },
+            candidate(region_id, term).limits.recovery_io,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_local_recovery_record_rejects_drain_format_and_unprotected_usage() {
+        let record = recovery_candidate(1, 6);
+        assert!(record.is_recovery_only());
+        assert_eq!(record.encode().len(), RECORD_BYTES);
+        let restored = DrainOwnerRecord::decode(&record.encode()).unwrap();
+        assert_eq!(restored.encode(), record.encode());
+        assert_eq!(restored.limits.business_bytes, 0);
+        assert_eq!(restored.remaining_full_control_entries(), 0);
+
+        for (mut source, wrong_version) in [
+            (record.clone(), ACTIVE_RECORD_VERSION),
+            (candidate(1, 6), RECOVERY_ACTIVE_RECORD_VERSION),
+        ] {
+            let mut encoded = source.encode();
+            encoded[..8].copy_from_slice(&wrong_version.to_le_bytes());
+            DrainOwnerRecord::decode(&encoded).unwrap_err();
+            source.state = DrainOwnerState::Tombstoned;
+            let restored = DrainOwnerRecord::decode(&source.encode()).unwrap();
+            assert_eq!(restored.state(), DrainOwnerState::Tombstoned);
+            assert_eq!(restored.is_recovery_only(), source.is_recovery_only());
+        }
+        let mut invalid = record;
+        // Even surplus inherited from a larger idle Full quote cannot turn
+        // local control into an unprotected producer after restart.
+        invalid.limits.io.ready_batches += 1;
+        invalid.io_used.ready_batches = 1;
+        DrainOwnerRecord::decode(&invalid.encode()).unwrap_err();
+        invalid.io_used = OwnerIoUsage::default();
+        invalid.limits.full_control_entries = 1;
+        DrainOwnerRecord::decode(&invalid.encode()).unwrap_err();
+    }
+
+    #[test]
+    fn test_local_recovery_borrows_idle_plan_without_full_flush_or_business() {
+        let (directory, engine) = engine();
+        let owner = StoreDrainOwner::load(&engine).unwrap();
+        let original = candidate(2, 6);
+        let original_id = original.id();
+        owner.try_select(original, &engine).unwrap();
+        assert!(owner.cancel_unpublished(original_id).unwrap());
+        assert!(owner.idle_bundle.lock().unwrap().is_some());
+
+        let candidate = recovery_candidate(1, 6);
+        let id = candidate.id();
+        let recovery_limits = candidate.limits.recovery_io;
+        assert_eq!(owner.try_select(candidate, &engine).unwrap(), DrainSelection::Selected(id));
+        assert!(owner.idle_bundle.lock().unwrap().is_none());
+        let record = owner.record().unwrap();
+        assert!(record.is_recovery_only());
+        assert!(record.limits.io.uncompressed_bytes > recovery_limits.uncompressed_bytes);
+        assert_eq!(record.limits.recovery_io.ready_batches, recovery_limits.ready_batches);
+        let region = crate::store::initial_region(1, 1, 1);
+
+        for context in [vec![], crate::store::ProposalContext::CONTROL.to_vec()] {
+            let mut entry = Entry::default();
+            entry.set_index(6);
+            entry.set_term(6);
+            entry.set_data(vec![1; 32].into());
+            entry.set_context(context.into());
+            let mut batch = WriteBatch::new();
+            batch.append_raft_log(1, 1, 0, &entry);
+            let before = batch.estimated_size();
+            owner.prepare_ready(id, DrainReady {
+                number: 1, term: 6, epoch: region.get_region_epoch(), entries: &[entry], recovery_control: false,
+            }, &mut batch).unwrap_err();
+            assert_eq!(batch.estimated_size(), before);
+            assert_eq!(owner.record().unwrap().io_used(), OwnerIoUsage::default());
+            assert_eq!(owner.phase(id), Some(DrainPhase::Active));
+        }
+
+        let mut batch = WriteBatch::new();
+        let token = owner.prepare_ready(id, DrainReady {
+            number: 1, term: 6, epoch: region.get_region_epoch(), entries: &[], recovery_control: false,
+        }, &mut batch).unwrap();
+        engine.write(batch).unwrap();
+        owner.on_persisted(token);
+        let mut batch = WriteBatch::new();
+        batch.set_state(1, 1, 0, rfengine::WITNESS_APPLY_STATE_KEY,
+            &crate::store::RaftApplyState::new(5, 6).marshal());
+        let token = owner.prepare_state_write(id, &mut batch).unwrap();
+        engine.write(batch).unwrap();
+        owner.on_persisted(token);
+        let before = owner.record().unwrap();
+        assert_eq!(before.io_used, before.recovery_io_used);
+        assert_eq!(before.io_used.ready_batches, 2);
+        assert!(before.recovery_started());
+        drop(owner);
+        drop(engine);
+
+        let engine = RfEngine::open_with_io_budget(directory.path(), &RfEngineConfig::default(), None, None,
+            IoAdmissionConfig { minimum_free: 0, admission_headroom: 0 }).unwrap();
+        let owner = StoreDrainOwner::load(&engine).unwrap();
+        let restored = owner.record().unwrap();
+        assert_eq!(restored.id(), id);
+        assert!(restored.is_recovery_only());
+        assert_eq!(restored.io_used, before.io_used);
+        assert_eq!(restored.recovery_io_used, before.recovery_io_used);
+        owner.restore_bundle(id, &engine).unwrap();
+        for number in 1..=recovery_limits.ready_batches - 2 {
+            let mut batch = WriteBatch::new();
+            let token = owner.prepare_ready(id, DrainReady {
+                number, term: 7, epoch: region.get_region_epoch(), entries: &[], recovery_control: false,
+            }, &mut batch).unwrap();
+            engine.write(batch).unwrap();
+            owner.on_persisted(token);
+        }
+        let mut denied = WriteBatch::new();
+        owner.prepare_ready(id, DrainReady {
+            number: recovery_limits.ready_batches, term: 8, epoch: region.get_region_epoch(), entries: &[], recovery_control: false,
+        }, &mut denied).unwrap_err();
+        assert_eq!(owner.phase(id), Some(DrainPhase::Failed));
+        mark_shutdown();
     }
 
     #[test]

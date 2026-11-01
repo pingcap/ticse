@@ -1968,6 +1968,15 @@ impl Peer {
         let Some((_, record)) = matching_owner else {
             return true;
         };
+        if record.is_recovery_only() {
+            // A local election has no sealed Full flush evidence. Keep the
+            // owner pressure fence, but never acknowledge this incoming plan
+            // as funded by its recovery-only physical ticket.
+            if let Some(pressure) = self.witness_pressure.as_mut() {
+                pressure.retain_drain_owner(Some(record.id()));
+            }
+            return true;
+        }
         let Ok(plan) = super::witness_drain_plan::validate_witness_drain_plan(
             message.get_witness_log_pressure().get_drain_plan(),
         ) else {

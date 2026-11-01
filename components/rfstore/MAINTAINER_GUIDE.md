@@ -1729,6 +1729,15 @@ writes/no-ops, F catch-up, typed transfer, and the replacement Full's no-op.
 That component is persisted as a protected sub-budget: Full flush/control
 Ready batches are charged only to the non-recovery partition and cannot consume
 the last IO needed to finish recovery.
+Recovery-only owner records use formats 6/7 with zero business and Full-control
+allowances. Every write, including the first marker and later state/root writes,
+consumes the protected quota; an inherited larger idle ticket does not enlarge
+that quota. Such a record never acknowledges a Full flush plan. Since it admits
+no new data debt, logical retirement preserves existing logs, ShardMeta roots
+and topology dependencies rather than requiring their truncation/removal.
+Durable control progress, physical seal, fresh complete next-window funding
+and all-copy clear remain mandatory. Older drain-only readers reject the new
+format instead of interpreting it as a Full plan.
 Constructing that quote does not reserve capacity. The production selector
 builds and revalidates both exact batches before reserving one all-copy RFEngine
 owner bundle. The pre-step projector reconciles a parked Append or Heartbeat

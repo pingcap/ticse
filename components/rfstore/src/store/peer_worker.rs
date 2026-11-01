@@ -3209,6 +3209,73 @@ mod tests {
     }
 
     #[test]
+    fn test_local_recovery_retires_control_claim_without_truncating_shared_baseline() {
+        let (_directory, engine, owner, region) = new_test_drain_owner();
+        let previous = owner.record().unwrap();
+        assert!(owner.cancel_unpublished(previous.id()).unwrap());
+
+        // Existing logs, metadata roots and topology dependencies predate the
+        // control loan. Its retirement must preserve every one of them.
+        let mut original = Entry::default();
+        original.set_index(1);
+        original.set_term(6);
+        original.set_data(vec![1; 32].into());
+        let mut roots = kvenginepb::ChangeSets::default();
+        let mut snapshot = kvenginepb::ChangeSet::default();
+        snapshot.set_shard_id(1);
+        snapshot.mut_snapshot().set_data_sequence(1);
+        roots.mut_change_sets().push(snapshot);
+        let roots = roots.write_to_bytes().unwrap();
+        let mut root_key = vec![rfengine::RECOVERY_SNAPSHOT_ROOT_KEY_PREFIX];
+        root_key.extend_from_slice(&1u64.to_be_bytes());
+        root_key.extend_from_slice(&2u64.to_be_bytes());
+        let mut baseline = WriteBatch::new();
+        baseline.append_raft_log(1, 1, 0, &original);
+        baseline.set_state(0, 0, 0, &root_key, &roots);
+        engine.write(baseline).unwrap();
+        engine.add_dependent(1, 99);
+        let candidate = DrainOwnerRecord::recovery_candidate(
+            &region, 1, 6,
+            DrainStart { data_persisted_index: 1, truncated_index: 0, last_index: 1 },
+            previous.limits().io,
+        ).unwrap();
+        let id = candidate.id();
+        assert_eq!(owner.try_select(candidate, &engine).unwrap(), DrainSelection::Selected(id));
+        let mut noop = Entry::default();
+        noop.set_index(2);
+        noop.set_term(7);
+        let mut batch = WriteBatch::new();
+        batch.append_raft_log(1, 1, 0, &noop);
+        let token = owner.prepare_ready(id, DrainReady {
+            number: 1, term: 7, epoch: region.get_region_epoch(), entries: &[noop.clone()], recovery_control: false,
+        }, &mut batch).unwrap();
+        let progress = DrainReclaimProgress {
+            data_persisted_index: 1, control_applied_index: 2, truncated_index: 0,
+            has_parent: true, has_dependents: true,
+        };
+        assert!(!owner.logical_reclaim_ready(id, progress));
+        engine.write(batch).unwrap();
+        owner.on_persisted(token);
+        assert!(owner.logical_reclaim_ready(id, progress));
+        assert!(!owner.begin_reclamation(id, &engine).unwrap());
+        assert!(owner.freeze_for_seal(id, progress).unwrap());
+        let (mut worker, sender) = new_test_drain_io_worker(&engine, &owner);
+        let worker_thread = std::thread::spawn(move || worker.run());
+        sender.send(Some(IoWorkerTask::SealWitnessOwner { owner_id: id })).unwrap();
+        wait_for_drain(|| owner.record().is_none());
+        sender.send(None).unwrap();
+        worker_thread.join().unwrap();
+
+        assert!(engine.get_state(0, rfengine::DRAIN_OWNER_STATE_KEY).is_none());
+        assert_eq!(engine.get_state(0, &root_key).unwrap().as_ref(), roots.as_slice());
+        assert_eq!(engine.get_raft_entry(1, 1).unwrap(), original);
+        assert_eq!(engine.get_raft_entry(1, 2).unwrap(), noop);
+        assert_eq!(engine.get_peer_stats(1).truncated_idx, 0);
+        assert!(engine.has_dependents(1));
+        tikv_util::thread_group::mark_shutdown();
+    }
+
+    #[test]
     fn test_checkpoint_seal_reuses_completed_revision_for_retirement() {
         check_checkpoint_seal_preserves_recovery(CheckpointSealOutcome::Retire);
     }
@@ -4172,6 +4239,46 @@ mod tests {
             expected.clear_drain_plan();
             assert_eq!(message.get_witness_log_pressure(), &expected);
         }
+    }
+
+    #[test]
+    fn test_local_recovery_owner_never_acknowledges_full_flush_plan() {
+        let (mut worker, peer, _worker_directory) = new_test_worker();
+        let (_owner_directory, engine, owner, _region) = new_test_drain_owner();
+        let previous = owner.record().unwrap();
+        assert!(owner.cancel_unpublished(previous.id()).unwrap());
+        worker.ctx.global.witness_drain_owner = Some(owner.clone());
+        {
+            let mut fsm = peer.peer_fsm.lock().unwrap();
+            let mut region = fsm.peer.region().clone();
+            region.mut_peers()[0].set_is_witness(true);
+            region.mut_peers().push(tikv_util::store::new_peer(2, 2));
+            fsm.peer.peer.set_is_witness(true);
+            fsm.peer.mut_store().set_region(region);
+            fsm.peer.witness_pressure = Some(Box::default());
+        }
+        let (message, plan_id) = test_pre_step_heartbeat_with_plan(&peer);
+        let mut fsm = peer.peer_fsm.lock().unwrap();
+        let region = fsm.peer.region().clone();
+        let term = fsm.peer.term();
+        let pressure = fsm.peer.witness_pressure.as_mut().unwrap();
+        pressure.receive_request(term, region.get_region_epoch(), message.get_witness_log_pressure());
+        assert!(pressure.record_drain_owner(term, region.get_region_epoch(), plan_id, previous.id()));
+        let candidate = DrainOwnerRecord::recovery_candidate(
+            &region, 1, term,
+            DrainStart { data_persisted_index: 0, truncated_index: 0, last_index: fsm.peer.get_store().last_index() },
+            previous.limits().io,
+        ).unwrap();
+        owner.try_select(candidate, &engine).unwrap();
+        assert!(fsm.peer.bind_witness_drain_owner(&worker.ctx, &message));
+        let response = fsm.peer.witness_pressure.as_ref().unwrap().response(
+            term, region.get_region_epoch(), 5, 0, 5, &worker.ctx.cfg,
+        ).unwrap();
+        assert!(response.get_accepted_drain_plan_id().is_empty());
+        assert!(response.get_drain_owner_id().is_empty());
+        assert_ne!(response.get_level(), kvproto::raft_serverpb::WitnessLogPressureLevel::Normal);
+        drop(fsm);
+        tikv_util::thread_group::mark_shutdown();
     }
 
     #[test]
