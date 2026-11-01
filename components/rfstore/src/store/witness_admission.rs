@@ -378,6 +378,22 @@ pub(crate) fn project_witness_pre_step_message(
     })
 }
 
+/// Whether the embedded ShardMeta lineage depends on this ancestor Region.
+pub(crate) fn witness_has_parent_region(peer: &Peer, region_id: u64) -> bool {
+    let mut parent = peer
+        .get_store()
+        .shard_meta
+        .as_ref()
+        .and_then(|meta| meta.parent.as_deref());
+    while let Some(meta) = parent {
+        if meta.id == region_id {
+            return true;
+        }
+        parent = meta.parent.as_deref();
+    }
+    false
+}
+
 /// Price local election/repair against a complete, identity-checked retained
 /// suffix without stepping Raft or reserving IO. Unlike Full drain admission,
 /// this permits no new business or flush entries. Metadata for every possible

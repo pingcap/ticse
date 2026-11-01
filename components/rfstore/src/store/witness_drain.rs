@@ -551,6 +551,9 @@ struct CurrentOwner {
     // A checkpoint-only handoff must reopen the existing recovery window if
     // the backend cannot atomically fund and clear a complete next window.
     checkpoint_handoff: bool,
+    // A blocked, validated ancestor election may need this recovery-only
+    // slot. The request is volatile; retransmission reconstructs it on restart.
+    parent_recovery: Option<u64>,
     session: Option<OwnerIoSession>,
     phase: DrainPhase,
     clearing: Option<PendingReclamation>,
@@ -631,6 +634,7 @@ impl StoreDrainOwner {
                     last_write: 0,
                     checkpoint_sealed_write: None,
                     checkpoint_handoff: false,
+                    parent_recovery: None,
                     session: None,
                     clearing: None,
                     operation: None,
@@ -692,6 +696,7 @@ impl StoreDrainOwner {
             last_write: 0,
             checkpoint_sealed_write: None,
             checkpoint_handoff: false,
+            parent_recovery: None,
             session: None,
             phase: DrainPhase::Selecting,
             clearing: None,
@@ -1238,6 +1243,69 @@ impl StoreDrainOwner {
         self.owner.lock().unwrap().as_ref().is_some_and(|current| {
             current.record.id == id && logical_reclaim_ready(current, progress)
         })
+    }
+
+    /// Request a recovery-only handoff to a distinct ancestor Region. The
+    /// caller validates both the local parent lineage and election envelope.
+    pub(crate) fn request_parent_recovery(&self, id: Uuid, parent: u64) -> bool {
+        let mut guard = self.owner.lock().unwrap();
+        let Some(current) = guard.as_mut().filter(|current| {
+            current.record.id == id
+                && current.phase == DrainPhase::Active
+                && current.record.is_recovery_only()
+                && parent != 0
+                && parent != current.record.region_id
+                && current
+                    .parent_recovery
+                    .is_none_or(|previous| previous == parent)
+        }) else {
+            return false;
+        };
+        current.parent_recovery = Some(parent);
+        true
+    }
+
+    /// Return the ancestor awaiting this exact recovery-only window.
+    pub(crate) fn parent_recovery(&self, id: Uuid) -> Option<u64> {
+        self.owner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|current| current.record.id == id)
+            .and_then(|current| current.parent_recovery)
+    }
+
+    /// Freeze a dependent recovery episode so its ancestor can repair Full
+    /// first. No new business or Full control was admitted, and retirement
+    /// preserves every log/root/dependency. Thus the durable control cursor
+    /// must cover commit, not an uncommitted election tail. `committed` must
+    /// include both Raft's current commit and the queued storage HardState.
+    /// Physical seal, fresh complete funding and all-copy clear remain
+    /// required; failed rollover reopens the original budget without
+    /// resetting credit.
+    pub(crate) fn freeze_for_parent_recovery(
+        &self,
+        id: Uuid,
+        progress: DrainReclaimProgress,
+        committed: u64,
+    ) -> Result<bool> {
+        let mut guard = self.owner.lock().unwrap();
+        let current = matching_owner(&mut guard, id)?;
+        if current.phase != DrainPhase::Active
+            || !current.durable
+            || !current.record.is_recovery_only()
+            || current.parent_recovery.is_none()
+            || !progress.has_parent
+            || progress.data_persisted_index < current.record.required_data_index
+            || progress.control_applied_index < committed
+            || committed > current.record.accepted_through
+        {
+            return Ok(false);
+        }
+        assert!(current.operation.is_none());
+        current.checkpoint_handoff = true;
+        current.phase = DrainPhase::Sealing;
+        Ok(true)
     }
 
     /// Inspect whether this owner admits IO, seals a checkpoint or retires.
@@ -1987,6 +2055,151 @@ mod tests {
         invalid.io_used = OwnerIoUsage::default();
         invalid.limits.full_control_entries = 1;
         DrainOwnerRecord::decode(&invalid.encode()).unwrap_err();
+    }
+
+    #[test]
+    fn test_parent_recovery_handoff_preserves_uncommitted_tail_and_restart_budget() {
+        let (directory, engine) = engine();
+        let owner = StoreDrainOwner::load(&engine).unwrap();
+        let full = candidate(2, 6);
+        let full_id = full.id();
+        owner.try_select(full, &engine).unwrap();
+        assert!(!owner.request_parent_recovery(full_id, 1));
+        assert!(owner.cancel_unpublished(full_id).unwrap());
+
+        let selected = recovery_candidate(2, 6);
+        let id = selected.id();
+        owner.try_select(selected, &engine).unwrap();
+        let progress = DrainReclaimProgress {
+            data_persisted_index: 5,
+            control_applied_index: 5,
+            truncated_index: 3,
+            has_parent: true,
+            has_dependents: true,
+        };
+        assert!(!owner.freeze_for_parent_recovery(id, progress, 5).unwrap());
+        assert!(!owner.request_parent_recovery(Uuid::new_v4(), 1));
+        assert!(!owner.request_parent_recovery(id, 0));
+        assert!(!owner.request_parent_recovery(id, 2));
+        assert!(owner.request_parent_recovery(id, 1));
+        assert!(!owner.request_parent_recovery(id, 3));
+
+        // An election may persist a no-op that cannot commit until the
+        // ancestor repairs Full. Keep it; handoff requires only committed apply.
+        let mut entry = Entry::default();
+        entry.set_index(6);
+        entry.set_term(7);
+        let mut batch = WriteBatch::new();
+        batch.append_raft_log(2, 2, 0, &entry);
+        batch.set_state(
+            2,
+            2,
+            0,
+            &[rfengine::RAFT_STATE_KEY_BYTE],
+            &crate::store::RaftState {
+                term: 7,
+                commit: 5,
+                last_index: 6,
+                last_preprocessed_index: 5,
+                ..Default::default()
+            }
+            .marshal(),
+        );
+        batch.set_state(
+            2,
+            2,
+            0,
+            rfengine::WITNESS_APPLY_STATE_KEY,
+            &crate::store::RaftApplyState::new(5, 6).marshal(),
+        );
+        let region = crate::store::initial_region(1, 2, 2);
+        let token = owner
+            .prepare_ready(
+                id,
+                DrainReady {
+                    number: 1,
+                    term: 7,
+                    epoch: region.get_region_epoch(),
+                    entries: &[entry],
+                    recovery_control: true,
+                },
+                &mut batch,
+            )
+            .unwrap();
+        assert!(!owner.freeze_for_parent_recovery(id, progress, 5).unwrap());
+        engine.write(batch).unwrap();
+        owner.on_persisted(token);
+        let before = owner.record().unwrap().encode();
+        assert!(!owner.logical_reclaim_ready(id, progress));
+        for unsafe_progress in [
+            DrainReclaimProgress {
+                has_parent: false,
+                ..progress
+            },
+            DrainReclaimProgress {
+                data_persisted_index: 4,
+                ..progress
+            },
+            DrainReclaimProgress {
+                control_applied_index: 4,
+                ..progress
+            },
+        ] {
+            assert!(
+                !owner
+                    .freeze_for_parent_recovery(id, unsafe_progress, 5)
+                    .unwrap()
+            );
+        }
+        assert!(!owner.freeze_for_parent_recovery(id, progress, 6).unwrap());
+        assert!(
+            !owner
+                .freeze_for_parent_recovery(
+                    id,
+                    DrainReclaimProgress {
+                        control_applied_index: 7,
+                        ..progress
+                    },
+                    7
+                )
+                .unwrap()
+        );
+        assert!(owner.freeze_for_parent_recovery(id, progress, 5).unwrap());
+        assert_eq!(owner.record().unwrap().encode(), before);
+        assert_eq!(owner.phase(id), Some(DrainPhase::Sealing));
+        assert!(!owner.reopen_checkpoint_handoff(id));
+
+        // Failed physical rollover reopens this same finite window. Logical
+        // handoff must not refund election IO or delete the retained suffix.
+        let seal = owner.begin_frozen_seal(id, &engine).unwrap().unwrap();
+        let result = futures::executor::block_on(seal.completion).unwrap();
+        assert!(owner.on_sealed(seal.token, result).unwrap());
+        assert!(owner.reopen_checkpoint_handoff(id));
+        assert_eq!(owner.record().unwrap().encode(), before);
+        drop(owner);
+        drop(engine);
+
+        let engine = RfEngine::open_with_io_budget(
+            directory.path(),
+            &RfEngineConfig::default(),
+            None,
+            None,
+            IoAdmissionConfig {
+                minimum_free: 0,
+                admission_headroom: 0,
+            },
+        )
+        .unwrap();
+        let owner = StoreDrainOwner::load(&engine).unwrap();
+        assert_eq!(owner.record().unwrap().encode(), before);
+        assert_eq!(owner.parent_recovery(id), None);
+        owner.restore_bundle(id, &engine).unwrap();
+        assert!(!owner.freeze_for_parent_recovery(id, progress, 5).unwrap());
+        assert!(owner.request_parent_recovery(id, 1));
+        assert!(owner.freeze_for_parent_recovery(id, progress, 5).unwrap());
+        assert_eq!(owner.record().unwrap().encode(), before);
+        assert_eq!(engine.get_raft_entry(2, 6).unwrap().get_term(), 7);
+        mark_shutdown();
     }
 
     #[test]

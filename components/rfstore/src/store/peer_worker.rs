@@ -300,6 +300,38 @@ fn witness_election_input(message: &PeerMsg) -> bool {
         | raft::eraftpb::MessageType::MsgTimeoutNow))
 }
 
+fn valid_parent_election(message: &PeerMsg, peer: &Peer) -> bool {
+    if !witness_election_input(message) {
+        return false;
+    }
+    let PeerMsg::RaftMessage(message) = message else {
+        return false;
+    };
+    let raft = message.get_message();
+    !message.get_is_tombstone()
+        && !message.has_merge_target()
+        && peer.is_witness()
+        && peer.is_initialized()
+        && message.get_region_id() == peer.region_id
+        && message.get_to_peer() == &peer.peer
+        && message.get_region_epoch() == peer.region().get_region_epoch()
+        && raft.get_to() == peer.peer_id()
+        && raft.get_from() == message.get_from_peer().get_id()
+        && raft.get_term() >= peer.term()
+        && raft.get_entries().is_empty()
+        && !raft.has_snapshot()
+        && peer
+            .region()
+            .get_peers()
+            .iter()
+            .any(|member| member == message.get_from_peer())
+}
+
+struct WitnessParentRecovery {
+    fence: WitnessPreStepFence,
+    inbox: PeerInbox,
+}
+
 #[derive(Debug)]
 pub(crate) struct StartupPeerState {
     state: AtomicU8,
@@ -503,6 +535,7 @@ pub(crate) struct RaftWorker {
     deferred_peer_trigger_kind: WitnessPreStepKind,
     local_witness_retry_at: HashMap<u64, StdInstant>,
     deferred_owner_store_msgs: VecDeque<StoreMsg>,
+    parent_recovery: Option<WitnessParentRecovery>,
     admitted_witness_trigger: Option<(WitnessPreStepFence, uuid::Uuid)>,
     admitted_witness_owner: Option<uuid::Uuid>,
     batch_msg_count: usize,
@@ -568,6 +601,7 @@ impl RaftWorker {
             deferred_peer_trigger_kind: WitnessPreStepKind::FullPlan,
             local_witness_retry_at: HashMap::new(),
             deferred_owner_store_msgs: VecDeque::new(),
+            parent_recovery: None,
             admitted_witness_trigger: None,
             admitted_witness_owner: None,
             batch_msg_count: 0,
@@ -1753,6 +1787,19 @@ impl RaftWorker {
         }
         let mut runnable = Vec::new();
         let mut deferred = Vec::new();
+        let dependent_owner = record.as_ref().filter(|(owner, record)| {
+            record.is_recovery_only()
+                && owner.phase(record.id()) == Some(DrainPhase::Active)
+                && record.region_id() != region_id
+                && self
+                    .ctx
+                    .try_get_peer(record.region_id())
+                    .is_some_and(|source| {
+                        let source = source.peer_fsm.lock().unwrap();
+                        source.peer.peer_id() == record.peer_id()
+                            && witness_admission::witness_has_parent_region(&source.peer, region_id)
+                    })
+        });
         for mut input in mem::take(&mut inbox.msgs) {
             let safe = match input.as_mut() {
                 PeerMsg::CasualMessage(
@@ -1785,6 +1832,26 @@ impl RaftWorker {
             };
             if safe {
                 runnable.push(input);
+            } else if self.parent_recovery.is_none()
+                && valid_parent_election(input.as_ref(), &fsm.peer)
+                && dependent_owner.is_some_and(|(owner, record)| {
+                    owner.request_parent_recovery(record.id(), region_id)
+                })
+            {
+                let epoch = fsm.peer.region().get_region_epoch();
+                self.parent_recovery = Some(WitnessParentRecovery {
+                    fence: WitnessPreStepFence {
+                        region_id,
+                        peer_id: fsm.peer.peer_id(),
+                        term: fsm.peer.term(),
+                        version: epoch.get_version(),
+                        conf_ver: epoch.get_conf_ver(),
+                    },
+                    inbox: PeerInbox {
+                        peer: inbox.peer.clone(),
+                        msgs: vec![input],
+                    },
+                });
             } else if !matches!(input.as_ref(), PeerMsg::Tick | PeerMsg::RaftMessage(_)) {
                 deferred.push(input);
             }
@@ -2058,6 +2125,9 @@ impl RaftWorker {
             || !self.deferred_peer_inboxes.is_empty()
         {
             let mut pending = mem::take(&mut self.deferred_peer_inboxes);
+            if let Some(inbox) = self.take_parent_recovery() {
+                pending.push_front(inbox);
+            }
             pending.extend(inboxes);
             self.process_inboxes(&mut pending, statistics);
             self.deferred_peer_inboxes = pending;
@@ -2068,6 +2138,37 @@ impl RaftWorker {
                 inbox.process(&mut self.ctx, &self.apply_pool, statistics);
             });
         }
+    }
+
+    /// The retained ancestor election gets the first input after physical
+    /// owner clear, before the dependent peer can take the idle ticket again.
+    /// A replaced peer or changed Raft image cannot reuse an old demand.
+    fn take_parent_recovery(&mut self) -> Option<PeerInbox> {
+        if self
+            .ctx
+            .global
+            .witness_drain_owner
+            .as_ref()
+            .is_some_and(|owner| owner.record().is_some())
+        {
+            return None;
+        }
+        let demand = self.parent_recovery.take()?;
+        let current = self.ctx.try_get_peer(demand.fence.region_id)?;
+        if !Arc::ptr_eq(&current.peer_fsm, &demand.inbox.peer.peer_fsm) {
+            return None;
+        }
+        let fsm = current.peer_fsm.lock().unwrap();
+        let epoch = fsm.peer.region().get_region_epoch();
+        if fsm.stopped
+            || fsm.peer.peer_id() != demand.fence.peer_id
+            || fsm.peer.term() != demand.fence.term
+            || epoch.get_version() != demand.fence.version
+            || epoch.get_conf_ver() != demand.fence.conf_ver
+        {
+            return None;
+        }
+        Some(demand.inbox)
     }
 
     fn append_peer_ticks_for_segment(&mut self, inboxes: &mut Inboxes, seg_idx: usize) -> usize {

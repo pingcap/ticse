@@ -1389,6 +1389,10 @@ impl<'a> PeerMsgHandler<'a> {
         }
         let leader_id = self.peer.leader_id();
         let recovery_only = record.is_recovery_only();
+        let parent_recovery = owner.parent_recovery(record.id()).filter(|parent| {
+            recovery_only
+                && super::witness_admission::witness_has_parent_region(&self.peer, *parent)
+        });
         let follows_full = self.peer.get_role() == raft::StateRole::Follower
             && self.peer.region().get_peers().iter().any(|peer| {
                 peer.get_id() == leader_id
@@ -1400,7 +1404,7 @@ impl<'a> PeerMsgHandler<'a> {
             || !self.peer.is_initialized()
             || self.peer.is_applying_snapshot()
             || self.peer.has_pending_snapshot()
-            || self.peer.get_role() != raft::StateRole::Follower
+            || (parent_recovery.is_none() && self.peer.get_role() != raft::StateRole::Follower)
             || (!recovery_only
                 && (self.peer.pending_merge_state.is_some()
                     || self.peer.get_store().parent_id().is_some()
@@ -1473,7 +1477,7 @@ impl<'a> PeerMsgHandler<'a> {
                 &self.ctx.cfg,
             )
         });
-        if !follows_full {
+        if !follows_full && parent_recovery.is_none() {
             return true;
         }
         let retire = record.recovery_started() || resources_normal;
@@ -1492,7 +1496,7 @@ impl<'a> PeerMsgHandler<'a> {
             has_parent: self.peer.get_store().parent_id().is_some(),
             has_dependents: self.ctx.global.engines.raft.has_dependents(region_id),
         };
-        if self.peer.get_role() != raft::StateRole::Follower
+        if (parent_recovery.is_none() && self.peer.get_role() != raft::StateRole::Follower)
             || self.peer.leader_id() != leader_id
             || self.peer.is_applying_snapshot()
             || self.peer.has_pending_snapshot()
@@ -1500,7 +1504,18 @@ impl<'a> PeerMsgHandler<'a> {
         {
             return true;
         }
-        let frozen = if retire {
+        let frozen = if parent_recovery.is_some() {
+            owner
+                .freeze_for_parent_recovery(
+                    record.id(),
+                    progress,
+                    self.peer
+                        .get_store()
+                        .commit_index()
+                        .max(self.peer.raft_group.raft.raft_log.committed),
+                )
+                .expect("freeze dependent witness recovery")
+        } else if retire {
             owner
                 .freeze_for_seal(record.id(), progress)
                 .expect("freeze active witness owner")
@@ -1529,6 +1544,7 @@ impl<'a> PeerMsgHandler<'a> {
             "peer_id" => peer_id,
             "owner_id" => %record.id(),
             "checkpoint_only" => owner.phase(record.id()) == Some(DrainPhase::CheckpointSealing),
+            "parent_recovery" => ?parent_recovery,
             "required_data_index" => required,
             "control_applied_index" => progress.control_applied_index,
             "truncated_index" => progress.truncated_index,
