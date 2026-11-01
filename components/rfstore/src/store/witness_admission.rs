@@ -504,15 +504,22 @@ pub fn project_witness_local_recovery(
     if current.get_region_epoch().get_version() != preprocessed.get_region_epoch().get_version()
         || current.get_start_key() != preprocessed.get_start_key()
         || current.get_end_key() != preprocessed.get_end_key()
-        || current.get_region_epoch().get_version() != projection.region.get_region_epoch().get_version()
-        || projection.batch.get_region_peer_map().iter().any(|(region, _)| *region != 0 && *region != current.get_id())
+        || current.get_region_epoch().get_version()
+            != projection.region.get_region_epoch().get_version()
+        || projection
+            .batch
+            .get_region_peer_map()
+            .iter()
+            .any(|(region, _)| *region != 0 && *region != current.get_id())
         || peer.pending_merge_state.is_some()
         || (cursor_backlog != 0 && raft.has_dependents(current.get_id()))
     {
         // Store-level cross-Region cleanup is a separate producer, not covered
         // by metadata Ready pricing. Do not publish a local owner whose apply
         // callbacks could require unquoted related-peer tombstones.
-        return Err(box_err!("local recovery requires quoted Store topology completion"));
+        return Err(box_err!(
+            "local recovery requires quoted Store topology completion"
+        ));
     }
     let frames = cursor_backlog
         .checked_add(1)

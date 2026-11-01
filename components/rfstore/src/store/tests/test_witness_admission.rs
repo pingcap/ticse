@@ -187,7 +187,11 @@ fn test_local_recovery_rejects_unpriced_store_topology_without_mutation() {
     stage_local_recovery_suffix(&engines, &mut fsm, &[split]);
     let before = durable_states(&engines.raft);
     let error = local_recovery_quote(&engines, &mut fsm).unwrap_err();
-    assert!(error.to_string().contains("quoted Store topology completion"));
+    assert!(
+        error
+            .to_string()
+            .contains("quoted Store topology completion")
+    );
     assert_eq!(durable_states(&engines.raft), before);
     mark_shutdown();
 }

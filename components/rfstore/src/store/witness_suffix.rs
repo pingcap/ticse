@@ -112,11 +112,20 @@ impl WitnessSuffixRequest {
     /// Capture a stable W in any Raft role before local control dispatch. This
     /// can resume an election or temporary leader whose prior Ready persisted
     /// before resource pressure appeared. Role changes invalidate the result.
-    pub(crate) fn capture_recovery(peer: &Peer, max_entries: u64, max_encoded_bytes: u64) -> Option<Self> {
+    pub(crate) fn capture_recovery(
+        peer: &Peer,
+        max_entries: u64,
+        max_encoded_bytes: u64,
+    ) -> Option<Self> {
         Self::capture_with_role(peer, max_entries, max_encoded_bytes, true)
     }
 
-    fn capture_with_role(peer: &Peer, max_entries: u64, max_encoded_bytes: u64, local_recovery: bool) -> Option<Self> {
+    fn capture_with_role(
+        peer: &Peer,
+        max_entries: u64,
+        max_encoded_bytes: u64,
+        local_recovery: bool,
+    ) -> Option<Self> {
         if !(1..=MAX_WITNESS_SUFFIX_ENTRIES).contains(&max_entries)
             || !(1..=MAX_WITNESS_SUFFIX_ENCODED_BYTES).contains(&max_encoded_bytes)
         {

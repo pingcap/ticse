@@ -281,14 +281,15 @@ fn raft_message_requests_witness_owner(message: &kvproto::raft_serverpb::RaftMes
 /// Inputs that may produce persistent Raft/control state. Resource samples and
 /// diagnostics must remain runnable while an unfunded input waits for a quote.
 fn witness_local_control_input(message: &PeerMsg) -> bool {
-    !matches!(message,
-        PeerMsg::CasualMessage(CasualMessage::WitnessResources { .. }
-            | CasualMessage::WitnessE2eRegionState { .. })
-        | PeerMsg::Start
-        | PeerMsg::ColdRegionTick(_)
-        | PeerMsg::ColdReadIndexTimeout
-        | PeerMsg::ColdLeaderProbeTimeout
-        | PeerMsg::SignificantMsg(SignificantMsg::LeaderCallback(_))
+    !matches!(
+        message,
+        PeerMsg::CasualMessage(
+            CasualMessage::WitnessResources { .. } | CasualMessage::WitnessE2eRegionState { .. }
+        ) | PeerMsg::Start
+            | PeerMsg::ColdRegionTick(_)
+            | PeerMsg::ColdReadIndexTimeout
+            | PeerMsg::ColdLeaderProbeTimeout
+            | PeerMsg::SignificantMsg(SignificantMsg::LeaderCallback(_))
     )
 }
 
@@ -827,14 +828,20 @@ impl RaftWorker {
             .deferred_peer_trigger
             .and_then(|trigger| self.deferred_peer_inboxes.front()?.msgs.get(trigger));
         let full_message = input.and_then(|message| match message.as_ref() {
-            PeerMsg::RaftMessage(message) if raft_message_matches_witness_pre_step(message, fence)
-                && raft_message_requests_witness_owner(message) => Some(message.clone()),
+            PeerMsg::RaftMessage(message)
+                if raft_message_matches_witness_pre_step(message, fence)
+                    && raft_message_requests_witness_owner(message) =>
+            {
+                Some(message.clone())
+            }
             _ => None,
         });
-        if self.deferred_peer_trigger_kind != kind || match kind {
-            WitnessPreStepKind::FullPlan => full_message.is_none(),
-            WitnessPreStepKind::LocalRecovery => input.is_none(),
-        } {
+        if self.deferred_peer_trigger_kind != kind
+            || match kind {
+                WitnessPreStepKind::FullPlan => full_message.is_none(),
+                WitnessPreStepKind::LocalRecovery => input.is_none(),
+            }
+        {
             warn!(
                 "deny witness owner because parked leader message changed";
                 "region_id" => fence.region_id,
@@ -885,13 +892,28 @@ impl RaftWorker {
             };
             let frontier = admission.capture(|_| {});
             match kind {
-                WitnessPreStepKind::FullPlan => witness_admission::project_witness_pre_step_message(
-                    &mut peer_fsm.peer, &raft, &cfg, &destroying, &frontier, suffix,
-                    full_message.as_ref().unwrap(),
-                ).map(|plan| plan.into_candidate()),
-                WitnessPreStepKind::LocalRecovery => witness_admission::project_witness_local_recovery(
-                    &mut peer_fsm, &raft, &cfg, &destroying, &frontier, suffix,
-                ),
+                WitnessPreStepKind::FullPlan => {
+                    witness_admission::project_witness_pre_step_message(
+                        &mut peer_fsm.peer,
+                        &raft,
+                        &cfg,
+                        &destroying,
+                        &frontier,
+                        suffix,
+                        full_message.as_ref().unwrap(),
+                    )
+                    .map(|plan| plan.into_candidate())
+                }
+                WitnessPreStepKind::LocalRecovery => {
+                    witness_admission::project_witness_local_recovery(
+                        &mut peer_fsm,
+                        &raft,
+                        &cfg,
+                        &destroying,
+                        &frontier,
+                        suffix,
+                    )
+                }
             }
         };
         let plan = match plan {
@@ -940,7 +962,8 @@ impl RaftWorker {
                     if self.witness_pre_step_fence_is_current(fence)
                         && self.witness_pre_step_owner_is_current(fence, owner) =>
                 {
-                    self.admitted_witness_trigger = (self.deferred_peer_trigger_kind == WitnessPreStepKind::FullPlan)
+                    self.admitted_witness_trigger = (self.deferred_peer_trigger_kind
+                        == WitnessPreStepKind::FullPlan)
                         .then_some((fence, owner));
                     self.deferred_peer_trigger = None;
                     self.local_witness_retry_at.remove(&fence.region_id);
@@ -1013,7 +1036,10 @@ impl RaftWorker {
     /// re-enter owner admission; the pressure request itself remains intact.
     fn reject_witness_pre_step_input(&mut self, fence: WitnessPreStepFence, reason: &'static str) {
         if self.deferred_peer_trigger_kind == WitnessPreStepKind::LocalRecovery {
-            self.local_witness_retry_at.insert(fence.region_id, StdInstant::now() + WITNESS_LOCAL_ADMISSION_RETRY);
+            self.local_witness_retry_at.insert(
+                fence.region_id,
+                StdInstant::now() + WITNESS_LOCAL_ADMISSION_RETRY,
+            );
         }
         if self.deferred_peer_trigger.is_none() && self.deferred_store_msg.take().is_some() {
             warn!(
@@ -1054,26 +1080,28 @@ impl RaftWorker {
         let mut position = 0usize;
         let local_recovery = self.deferred_peer_trigger_kind == WitnessPreStepKind::LocalRecovery;
         inbox.msgs.retain_mut(|msg| {
-            let rejected_tick = local_recovery && position == trigger && matches!(msg.as_ref(), PeerMsg::Tick);
-            let keep = !rejected_tick && (position < trigger
-                || match msg.as_mut() {
-                    PeerMsg::RaftMessage(message) => {
-                        let raft = message.get_message();
-                        let keep_heartbeat = raft.get_msg_type()
-                            == raft::eraftpb::MessageType::MsgHeartbeat
-                            && raft.get_term() == term
-                            && raft.get_from() == leader_id
-                            && min(raft.get_commit(), last_index) <= committed;
-                        if keep_heartbeat
-                            && message.has_witness_log_pressure()
-                            && message.get_witness_log_pressure().has_drain_plan()
-                        {
-                            message.mut_witness_log_pressure().clear_drain_plan();
+            let rejected_tick =
+                local_recovery && position == trigger && matches!(msg.as_ref(), PeerMsg::Tick);
+            let keep = !rejected_tick
+                && (position < trigger
+                    || match msg.as_mut() {
+                        PeerMsg::RaftMessage(message) => {
+                            let raft = message.get_message();
+                            let keep_heartbeat = raft.get_msg_type()
+                                == raft::eraftpb::MessageType::MsgHeartbeat
+                                && raft.get_term() == term
+                                && raft.get_from() == leader_id
+                                && min(raft.get_commit(), last_index) <= committed;
+                            if keep_heartbeat
+                                && message.has_witness_log_pressure()
+                                && message.get_witness_log_pressure().has_drain_plan()
+                            {
+                                message.mut_witness_log_pressure().clear_drain_plan();
+                            }
+                            keep_heartbeat
                         }
-                        keep_heartbeat
-                    }
-                    _ => true,
-                });
+                        _ => true,
+                    });
             position += 1;
             keep
         });
@@ -1294,8 +1322,8 @@ impl RaftWorker {
                 None => match previously_deferred.pop_front() {
                     Some(msg) => msg,
                     None => match self.store_fsm.receiver.try_recv() {
-                    Ok(msg) => msg,
-                    Err(_) => break,
+                        Ok(msg) => msg,
+                        Err(_) => break,
                     },
                 },
             };
@@ -1340,7 +1368,11 @@ impl RaftWorker {
     }
 
     fn local_recovery_owner_held(&self) -> bool {
-        self.ctx.global.witness_drain_owner.as_ref().and_then(|owner| owner.record())
+        self.ctx
+            .global
+            .witness_drain_owner
+            .as_ref()
+            .and_then(|owner| owner.record())
             .is_some_and(|record| record.is_recovery_only())
     }
 
@@ -1348,16 +1380,28 @@ impl RaftWorker {
     /// behind it. Reliable work goes to a separate queue; network retries and
     /// optional periodic ticks can be regenerated.
     fn defer_store_msg_for_local_owner(&mut self, message: &StoreMsg) -> bool {
-        let owner = self.ctx.global.witness_drain_owner.as_ref()
+        let owner = self
+            .ctx
+            .global
+            .witness_drain_owner
+            .as_ref()
             .and_then(|owner| owner.record().map(|record| (owner, record)));
-        if let Some((owner, record)) = owner.as_ref().filter(|(_, record)| record.is_recovery_only()) {
+        if let Some((owner, record)) = owner
+            .as_ref()
+            .filter(|(_, record)| record.is_recovery_only())
+        {
             return match message {
-                StoreMsg::ApplyResult { region_id, peer_id } =>
+                StoreMsg::ApplyResult { region_id, peer_id } => {
                     (*region_id, *peer_id) != (record.region_id(), record.peer_id())
-                        || owner.phase(record.id()) != Some(DrainPhase::Active),
-                StoreMsg::PeerStartupActivated(_) | StoreMsg::PeerStartupConnected(_)
-                | StoreMsg::GetRegionsInRange { .. } | StoreMsg::GetRegionById { .. }
-                | StoreMsg::LatencyInspect { .. } | StoreMsg::Start { .. } | StoreMsg::Stop => false,
+                        || owner.phase(record.id()) != Some(DrainPhase::Active)
+                }
+                StoreMsg::PeerStartupActivated(_)
+                | StoreMsg::PeerStartupConnected(_)
+                | StoreMsg::GetRegionsInRange { .. }
+                | StoreMsg::GetRegionById { .. }
+                | StoreMsg::LatencyInspect { .. }
+                | StoreMsg::Start { .. }
+                | StoreMsg::Stop => false,
                 #[cfg(any(test, feature = "testexport"))]
                 StoreMsg::QueryColdPeerStates { .. } | StoreMsg::PdStoreHeartbeatTick => false,
                 _ => true,
@@ -1366,8 +1410,13 @@ impl RaftWorker {
         if let StoreMsg::ApplyResult { region_id, .. } = message {
             if let Some(peer) = self.ctx.try_get_peer(*region_id) {
                 if self.needs_local_witness_admission(&peer) {
-                    if !self.deferred_peer_inboxes.iter().any(|inbox| inbox.peer.peer_fsm.lock().unwrap().peer.region_id == *region_id) {
-                        self.deferred_peer_inboxes.push_back(PeerInbox { peer, msgs: vec![Box::new(PeerMsg::Tick)] });
+                    if !self.deferred_peer_inboxes.iter().any(|inbox| {
+                        inbox.peer.peer_fsm.lock().unwrap().peer.region_id == *region_id
+                    }) {
+                        self.deferred_peer_inboxes.push_back(PeerInbox {
+                            peer,
+                            msgs: vec![Box::new(PeerMsg::Tick)],
+                        });
                     }
                     return true;
                 }
@@ -1481,17 +1530,35 @@ impl RaftWorker {
             .unwrap_or_default()
             .min(peer_fsm.peer.get_store().applied_index());
         let normal_resources = peer_fsm
-                .peer
-                .witness_pressure
-                .as_ref()
-                .is_some_and(|pressure| pressure.has_normal_resources(safe_max, &self.ctx.cfg));
-        let local_window_needed = self.ctx.global.witness_drain_owner.as_ref().is_some_and(|owner| owner.has_idle_bundle())
+            .peer
+            .witness_pressure
+            .as_ref()
+            .is_some_and(|pressure| pressure.has_normal_resources(safe_max, &self.ctx.cfg));
+        let local_window_needed = self
+            .ctx
+            .global
+            .witness_drain_owner
+            .as_ref()
+            .is_some_and(|owner| owner.has_idle_bundle())
             || witness_election_input(input)
             || peer_fsm.peer.need_campaign
             || peer_fsm.peer.get_role() != raft::StateRole::Follower
-            || peer_fsm.peer.raft_group.raft.election_elapsed.saturating_add(1) >= self.ctx.cfg.raft_election_timeout_ticks
-            || peer_fsm.peer.witness_pressure.as_ref().is_some_and(|pressure| pressure.should_gc_checkpointed_prefix(&self.ctx.cfg));
-        let local_recovery = !full_plan && owner.is_none() && !normal_resources && local_window_needed
+            || peer_fsm
+                .peer
+                .raft_group
+                .raft
+                .election_elapsed
+                .saturating_add(1)
+                >= self.ctx.cfg.raft_election_timeout_ticks
+            || peer_fsm
+                .peer
+                .witness_pressure
+                .as_ref()
+                .is_some_and(|pressure| pressure.should_gc_checkpointed_prefix(&self.ctx.cfg));
+        let local_recovery = !full_plan
+            && owner.is_none()
+            && !normal_resources
+            && local_window_needed
             && peer_fsm.peer.is_witness()
             && witness_local_control_input(input);
         if !full_plan && !local_recovery {
@@ -1515,18 +1582,28 @@ impl RaftWorker {
             }
             return false;
         }
-        let kind = if local_recovery { WitnessPreStepKind::LocalRecovery } else { WitnessPreStepKind::FullPlan };
+        let kind = if local_recovery {
+            WitnessPreStepKind::LocalRecovery
+        } else {
+            WitnessPreStepKind::FullPlan
+        };
         if local_recovery {
-            peer_fsm.peer.schedule_witness_pressure_sample(&self.ctx.raft_ctx);
+            peer_fsm
+                .peer
+                .schedule_witness_pressure_sample(&self.ctx.raft_ctx);
         }
-        let request = owner.is_none().then(|| {
-            match kind {
-                WitnessPreStepKind::FullPlan => witness_suffix::WitnessSuffixRequest::capture(
-                    &peer_fsm.peer, witness_suffix::MAX_WITNESS_SUFFIX_ENTRIES, witness_suffix::MAX_WITNESS_SUFFIX_ENCODED_BYTES,
-                ),
-                WitnessPreStepKind::LocalRecovery => witness_suffix::WitnessSuffixRequest::capture_recovery(
-                    &peer_fsm.peer, witness_suffix::MAX_WITNESS_SUFFIX_ENTRIES, witness_suffix::MAX_WITNESS_SUFFIX_ENCODED_BYTES,
-                ),
+        let request = owner.is_none().then(|| match kind {
+            WitnessPreStepKind::FullPlan => witness_suffix::WitnessSuffixRequest::capture(
+                &peer_fsm.peer,
+                witness_suffix::MAX_WITNESS_SUFFIX_ENTRIES,
+                witness_suffix::MAX_WITNESS_SUFFIX_ENCODED_BYTES,
+            ),
+            WitnessPreStepKind::LocalRecovery => {
+                witness_suffix::WitnessSuffixRequest::capture_recovery(
+                    &peer_fsm.peer,
+                    witness_suffix::MAX_WITNESS_SUFFIX_ENTRIES,
+                    witness_suffix::MAX_WITNESS_SUFFIX_ENCODED_BYTES,
+                )
             }
         });
         drop(peer_fsm);
@@ -1584,37 +1661,76 @@ impl RaftWorker {
     }
 
     fn needs_local_witness_admission(&self, peer: &PeerStates) -> bool {
-        let Some(owner) = self.ctx.global.witness_drain_owner.as_ref() else { return false; };
-        if owner.record().is_some() { return false; }
+        let Some(owner) = self.ctx.global.witness_drain_owner.as_ref() else {
+            return false;
+        };
+        if owner.record().is_some() {
+            return false;
+        }
         let fsm = peer.peer_fsm.lock().unwrap();
-        if !fsm.peer.is_witness() { return false; }
-        let safe_max = fsm.peer.get_store().data_persisted_log_index().unwrap_or_default()
+        if !fsm.peer.is_witness() {
+            return false;
+        }
+        let safe_max = fsm
+            .peer
+            .get_store()
+            .data_persisted_log_index()
+            .unwrap_or_default()
             .min(fsm.peer.get_store().applied_index());
-        !fsm.peer.witness_pressure.as_ref().is_some_and(|pressure| pressure.has_normal_resources(safe_max, &self.ctx.cfg))
-            && (owner.has_idle_bundle() || fsm.peer.need_campaign
+        !fsm.peer
+            .witness_pressure
+            .as_ref()
+            .is_some_and(|pressure| pressure.has_normal_resources(safe_max, &self.ctx.cfg))
+            && (owner.has_idle_bundle()
+                || fsm.peer.need_campaign
                 || fsm.peer.get_role() != raft::StateRole::Follower
-                || fsm.peer.raft_group.raft.election_elapsed.saturating_add(1) >= self.ctx.cfg.raft_election_timeout_ticks
-                || fsm.peer.witness_pressure.as_ref().is_some_and(|pressure| pressure.should_gc_checkpointed_prefix(&self.ctx.cfg)))
+                || fsm.peer.raft_group.raft.election_elapsed.saturating_add(1)
+                    >= self.ctx.cfg.raft_election_timeout_ticks
+                || fsm
+                    .peer
+                    .witness_pressure
+                    .as_ref()
+                    .is_some_and(|pressure| pressure.should_gc_checkpointed_prefix(&self.ctx.cfg)))
     }
 
     /// Keep reliable callbacks for other Regions without blocking this
     /// owner's independent IO/apply completions. Inspect each queued inbox at
     /// most once per round so a deferred Region cannot spin at the head.
     fn defer_peer_input_for_local_owner(&mut self, inbox: &mut PeerInbox) -> bool {
-        let record = self.ctx.global.witness_drain_owner.as_ref()
+        let record = self
+            .ctx
+            .global
+            .witness_drain_owner
+            .as_ref()
             .and_then(|owner| owner.record().map(|record| (owner, record)));
         let fsm = inbox.peer.peer_fsm.lock().unwrap();
         let region_id = fsm.peer.region_id;
-        let blocked = if let Some((owner, record)) = record.as_ref().filter(|(_, record)| record.is_recovery_only()) {
+        let blocked = if let Some((owner, record)) = record
+            .as_ref()
+            .filter(|(_, record)| record.is_recovery_only())
+        {
             (record.region_id(), record.peer_id()) != (region_id, fsm.peer.peer_id())
                 || owner.phase(record.id()) != Some(DrainPhase::Active)
         } else {
-            self.local_witness_retry_at.get(&region_id).is_some_and(|deadline| StdInstant::now() < *deadline)
-                && self.ctx.global.witness_drain_owner.as_ref().is_some_and(|owner| owner.record().is_none())
+            self.local_witness_retry_at
+                .get(&region_id)
+                .is_some_and(|deadline| StdInstant::now() < *deadline)
+                && self
+                    .ctx
+                    .global
+                    .witness_drain_owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.record().is_none())
         };
-        if !blocked { return false; }
+        if !blocked {
+            return false;
+        }
         let normal = fsm.peer.witness_pressure.as_ref().is_some_and(|pressure| {
-            let safe_max = fsm.peer.get_store().data_persisted_log_index().unwrap_or_default()
+            let safe_max = fsm
+                .peer
+                .get_store()
+                .data_persisted_log_index()
+                .unwrap_or_default()
                 .min(fsm.peer.get_store().applied_index());
             pressure.has_normal_resources(safe_max, &self.ctx.cfg)
         });
@@ -1626,11 +1742,14 @@ impl RaftWorker {
         let mut deferred = Vec::new();
         for mut input in mem::take(&mut inbox.msgs) {
             let safe = match input.as_mut() {
-                PeerMsg::CasualMessage(CasualMessage::WitnessResources { .. }
-                    | CasualMessage::WitnessE2eRegionState { .. }) => true,
+                PeerMsg::CasualMessage(
+                    CasualMessage::WitnessResources { .. }
+                    | CasualMessage::WitnessE2eRegionState { .. },
+                ) => true,
                 PeerMsg::RaftMessage(message) => {
                     let raft = message.get_message();
-                    let safe = !message.get_is_tombstone() && !message.has_merge_target()
+                    let safe = !message.get_is_tombstone()
+                        && !message.has_merge_target()
                         && fsm.peer.is_initialized()
                         && fsm.peer.get_role() == raft::StateRole::Follower
                         && raft.get_msg_type() == raft::eraftpb::MessageType::MsgHeartbeat
@@ -1640,7 +1759,10 @@ impl RaftWorker {
                         && raft.get_from() != raft::INVALID_ID
                         && message.get_to_peer().get_id() == fsm.peer.peer_id()
                         && message.get_region_epoch() == fsm.peer.region().get_region_epoch()
-                        && min(raft.get_commit(), fsm.peer.raft_group.raft.raft_log.last_index()) <= fsm.peer.raft_group.raft.raft_log.committed;
+                        && min(
+                            raft.get_commit(),
+                            fsm.peer.raft_group.raft.raft_log.last_index(),
+                        ) <= fsm.peer.raft_group.raft.raft_log.committed;
                     if safe && message.has_witness_log_pressure() {
                         message.mut_witness_log_pressure().clear_drain_plan();
                     }
@@ -1648,15 +1770,20 @@ impl RaftWorker {
                 }
                 _ => false,
             };
-            if safe { runnable.push(input); }
-            else if !matches!(input.as_ref(), PeerMsg::Tick | PeerMsg::RaftMessage(_)) {
+            if safe {
+                runnable.push(input);
+            } else if !matches!(input.as_ref(), PeerMsg::Tick | PeerMsg::RaftMessage(_)) {
                 deferred.push(input);
             }
         }
         drop(fsm);
         drop(record);
         if !runnable.is_empty() {
-            PeerInbox { peer: inbox.peer.clone(), msgs: runnable }.process(&mut self.ctx, &self.apply_pool, &mut []);
+            PeerInbox {
+                peer: inbox.peer.clone(),
+                msgs: runnable,
+            }
+            .process(&mut self.ctx, &self.apply_pool, &mut []);
         }
         inbox.msgs = deferred;
         true
@@ -1866,17 +1993,21 @@ impl RaftWorker {
             }
             if self.ctx.cfg.store_capability == StoreCapability::LogOnly {
                 if self.defer_peer_input_for_local_owner(&mut inbox) {
-                    if !inbox.msgs.is_empty() { inboxes.push_back(inbox); }
+                    if !inbox.msgs.is_empty() {
+                        inboxes.push_back(inbox);
+                    }
                     continue;
                 }
                 self.filter_active_witness_owner_messages(&mut inbox);
                 let local_admission = self.needs_local_witness_admission(&inbox.peer);
                 let trigger = inbox.msgs.iter().position(|message| {
-                    (local_admission && witness_local_control_input(message)) || witness_election_input(message) || matches!(
-                        message.as_ref(),
-                        PeerMsg::RaftMessage(message)
-                            if raft_message_requests_witness_owner(message)
-                    )
+                    (local_admission && witness_local_control_input(message))
+                        || witness_election_input(message)
+                        || matches!(
+                            message.as_ref(),
+                            PeerMsg::RaftMessage(message)
+                                if raft_message_requests_witness_owner(message)
+                        )
                 });
                 if let Some(trigger) = trigger {
                     if trigger > 0 {
@@ -4582,7 +4713,11 @@ mod tests {
     }
 
     #[derive(Clone, Copy)]
-    enum TestWitnessSelectorInput { FullPlan, LocalTick, LocalVote }
+    enum TestWitnessSelectorInput {
+        FullPlan,
+        LocalTick,
+        LocalVote,
+    }
 
     fn exercise_witness_selector(input: TestWitnessSelectorInput) {
         use crate::store::tests::{new_test_engines_with_io_budget, new_test_raft_ctx};
@@ -4645,14 +4780,33 @@ mod tests {
         let owner = Arc::new(StoreDrainOwner::load(&engines.raft).unwrap());
         if matches!(input, TestWitnessSelectorInput::LocalTick) {
             let mut fsm = peer.peer_fsm.lock().unwrap();
-            let request = witness_suffix::WitnessSuffixRequest::capture_recovery(&fsm.peer,
-                witness_suffix::MAX_WITNESS_SUFFIX_ENTRIES, witness_suffix::MAX_WITNESS_SUFFIX_ENCODED_BYTES).unwrap();
-            let suffix = request.clone().fetch(&engines.raft).into_entries_if_identity_current(&request, &fsm.peer).unwrap();
+            let request = witness_suffix::WitnessSuffixRequest::capture_recovery(
+                &fsm.peer,
+                witness_suffix::MAX_WITNESS_SUFFIX_ENTRIES,
+                witness_suffix::MAX_WITNESS_SUFFIX_ENCODED_BYTES,
+            )
+            .unwrap();
+            let suffix = request
+                .clone()
+                .fetch(&engines.raft)
+                .into_entries_if_identity_current(&request, &fsm.peer)
+                .unwrap();
             let admission = witness_admission::WitnessMetadataAdmission::default();
             let frontier = admission.capture(|_| {});
-            let candidate = witness_admission::project_witness_local_recovery(&mut fsm, &engines.raft, &cfg, &Default::default(), &frontier, suffix).unwrap();
+            let candidate = witness_admission::project_witness_local_recovery(
+                &mut fsm,
+                &engines.raft,
+                &cfg,
+                &Default::default(),
+                &frontier,
+                suffix,
+            )
+            .unwrap();
             let id = candidate.id();
-            assert_eq!(owner.try_select(candidate, &engines.raft).unwrap(), DrainSelection::Selected(id));
+            assert_eq!(
+                owner.try_select(candidate, &engines.raft).unwrap(),
+                DrainSelection::Selected(id)
+            );
             assert!(owner.cancel_unpublished(id).unwrap());
             assert!(owner.has_idle_bundle());
             fsm.peer.need_campaign = true;
@@ -4791,33 +4945,38 @@ mod tests {
         let peer_fsm = peer.peer_fsm.lock().unwrap();
         if let Some(plan_id) = plan_id {
             let response = peer_fsm
-            .peer
-            .witness_pressure
-            .as_ref()
-            .unwrap()
-            .response(
-                peer_fsm.peer.term(),
-                peer_fsm.peer.region().get_region_epoch(),
-                peer_fsm.peer.raft_group.raft.raft_log.persisted,
-                peer_fsm
-                    .peer
-                    .get_store()
-                    .data_persisted_log_index()
-                    .unwrap_or_default(),
-                peer_fsm.peer.get_store().applied_index(),
-                &cfg,
-            )
-            .unwrap();
-        assert_eq!(response.get_accepted_drain_plan_id(), plan_id.as_bytes());
-        assert_eq!(response.get_drain_owner_id(), owner_record.id().as_bytes());
+                .peer
+                .witness_pressure
+                .as_ref()
+                .unwrap()
+                .response(
+                    peer_fsm.peer.term(),
+                    peer_fsm.peer.region().get_region_epoch(),
+                    peer_fsm.peer.raft_group.raft.raft_log.persisted,
+                    peer_fsm
+                        .peer
+                        .get_store()
+                        .data_persisted_log_index()
+                        .unwrap_or_default(),
+                    peer_fsm.peer.get_store().applied_index(),
+                    &cfg,
+                )
+                .unwrap();
+            assert_eq!(response.get_accepted_drain_plan_id(), plan_id.as_bytes());
+            assert_eq!(response.get_drain_owner_id(), owner_record.id().as_bytes());
         } else {
             assert!(owner_record.is_recovery_only());
             assert_eq!(owner_record.limits().business_bytes, 0);
             assert_eq!(owner_record.limits().full_control_entries, 0);
             assert!(worker.admitted_witness_trigger.is_none());
             match input {
-                TestWitnessSelectorInput::LocalTick => assert!(matches!(peer_fsm.peer.get_role(), raft::StateRole::PreCandidate | raft::StateRole::Candidate)),
-                TestWitnessSelectorInput::LocalVote => assert_eq!(peer_fsm.peer.term(), RAFT_INIT_LOG_TERM + 1),
+                TestWitnessSelectorInput::LocalTick => assert!(matches!(
+                    peer_fsm.peer.get_role(),
+                    raft::StateRole::PreCandidate | raft::StateRole::Candidate
+                )),
+                TestWitnessSelectorInput::LocalVote => {
+                    assert_eq!(peer_fsm.peer.term(), RAFT_INIT_LOG_TERM + 1)
+                }
                 TestWitnessSelectorInput::FullPlan => unreachable!(),
             }
         }
@@ -4831,7 +4990,10 @@ mod tests {
             .unwrap();
         persisted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         if plan_id.is_none() {
-            assert_eq!(witness_drain::DrainOwnerRecord::durable_snapshot_owner(&engines.raft, 1).unwrap(), Some(owner_record.id()));
+            assert_eq!(
+                witness_drain::DrainOwnerRecord::durable_snapshot_owner(&engines.raft, 1).unwrap(),
+                Some(owner_record.id())
+            );
             assert!(owner.record().unwrap().io_used().ready_batches > 0);
         }
         io_sender.send(None).unwrap();
