@@ -1000,7 +1000,13 @@ mod tests {
             pin_recovery_snapshot(raft, region, target, 6, &root).unwrap();
         }
         let mut current = previous.clone();
-        current.set_peers(vec![previous.get_peers()[0].clone(), previous.get_peers()[2].clone()].into());
+        current.set_peers(
+            vec![
+                previous.get_peers()[0].clone(),
+                previous.get_peers()[2].clone(),
+            ]
+            .into(),
+        );
         current.mut_region_epoch().set_conf_ver(2);
 
         // A private admission plan cannot release the durable GC root.
