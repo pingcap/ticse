@@ -1004,7 +1004,10 @@ mod tests {
         // A private admission plan cannot release the durable GC root.
         let mut planned = WriteBatch::new();
         plan_removed_recovery_snapshot_targets(raft, &mut planned, &previous, &current);
-        assert_eq!(planned.get_state(0, &recovery_snapshot_key(1, 2)), Some(&[][..]));
+        assert_eq!(
+            planned.get_state(0, &recovery_snapshot_key(1, 2)),
+            Some(&[][..])
+        );
         assert_eq!(
             load_recovery_snapshot_roots(raft, &WriteBatch::new(), &recovery_snapshot_key(1, 2))
                 .unwrap()

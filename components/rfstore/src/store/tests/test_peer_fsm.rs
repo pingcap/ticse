@@ -2019,7 +2019,13 @@ fn test_removed_snapshot_target_is_fenced_before_build_and_after_persist() {
     current.mut_region_epoch().set_conf_ver(2);
     fsm.peer.mut_store().preprocessed_region = Some(current);
     for target in [2, 3] {
-        fsm.peer.raft_group.raft.mut_prs().get_mut(target).unwrap().become_snapshot(index);
+        fsm.peer
+            .raft_group
+            .raft
+            .mut_prs()
+            .get_mut(target)
+            .unwrap()
+            .become_snapshot(index);
     }
     let snapshot = |target: u64| {
         let mut message = raft::eraftpb::Message::default();
@@ -2037,7 +2043,10 @@ fn test_removed_snapshot_target_is_fenced_before_build_and_after_persist() {
     delayed.set_to_peer(new_peer(2, 2));
     delayed.set_message(removed.clone());
     let persisted = PersistReady {
-        region_id: 1, peer_id: 1, ready_number: 0, _commit_idx: index,
+        region_id: 1,
+        peer_id: 1,
+        ready_number: 0,
+        _commit_idx: index,
         raft_messages: vec![delayed],
     };
     // Raft still has the old target in Snapshot state: membership fencing
@@ -2045,7 +2054,9 @@ fn test_removed_snapshot_target_is_fenced_before_build_and_after_persist() {
     handle_peer_msgs(&mut fsm, &mut context, vec![PeerMsg::Persisted(persisted)]);
     assert!(transport.messages.lock().unwrap().is_empty());
     assert!(fsm.peer.pending_snapshot_acks.is_empty());
-    let messages = fsm.peer.build_raft_messages(&mut context, vec![removed, retained]);
+    let messages = fsm
+        .peer
+        .build_raft_messages(&mut context, vec![removed, retained]);
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].get_to_peer().get_id(), 3);
     mark_shutdown();

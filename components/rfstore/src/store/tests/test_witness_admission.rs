@@ -1482,11 +1482,22 @@ fn test_witness_ready_retires_removed_snapshot_target_with_exact_projection() {
     let mut batch = WriteBatch::new();
     batch.set_state(0, 0, 0, rfengine::IMMUTABLE_DFS_GC_REQUIRED_KEY, &[1]);
     engines.raft.write(batch).unwrap();
-    let change = fsm.peer.get_store().shard_meta.as_ref().unwrap().to_change_set();
+    let change = fsm
+        .peer
+        .get_store()
+        .shard_meta
+        .as_ref()
+        .unwrap()
+        .to_change_set();
     for target in [2, 3] {
         super::super::file_refs::pin_recovery_snapshot(
-            &engines.raft, 1, target, change.get_snapshot().get_data_sequence(), &change,
-        ).unwrap();
+            &engines.raft,
+            1,
+            target,
+            change.get_snapshot().get_data_sequence(),
+            &change,
+        )
+        .unwrap();
     }
     let root_key = |target: u64| {
         let mut key = vec![rfengine::RECOVERY_SNAPSHOT_ROOT_KEY_PREFIX];
@@ -1497,10 +1508,20 @@ fn test_witness_ready_retires_removed_snapshot_target_with_exact_projection() {
     let retained = engines.raft.get_state(0, &root_key(3)).unwrap();
     let mut request = RaftCmdRequest::default();
     request.mut_header().set_region_id(1);
-    request.mut_header().set_region_epoch(fsm.peer.region().get_region_epoch().clone());
-    request.mut_admin_request().set_cmd_type(AdminCmdType::ChangePeer);
-    request.mut_admin_request().mut_change_peer().set_change_type(eraftpb::ConfChangeType::RemoveNode);
-    request.mut_admin_request().mut_change_peer().set_peer(fsm.peer.region().get_peers()[1].clone());
+    request
+        .mut_header()
+        .set_region_epoch(fsm.peer.region().get_region_epoch().clone());
+    request
+        .mut_admin_request()
+        .set_cmd_type(AdminCmdType::ChangePeer);
+    request
+        .mut_admin_request()
+        .mut_change_peer()
+        .set_change_type(eraftpb::ConfChangeType::RemoveNode);
+    request
+        .mut_admin_request()
+        .mut_change_peer()
+        .set_peer(fsm.peer.region().get_peers()[1].clone());
     let mut conf = eraftpb::ConfChange::default();
     conf.set_change_type(eraftpb::ConfChangeType::RemoveNode);
     conf.set_node_id(2);

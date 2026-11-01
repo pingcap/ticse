@@ -773,7 +773,10 @@ pub(crate) fn project_witness_ready(
         super::file_refs::plan_recovery_snapshot_message(
             raft,
             &mut batch,
-            shadow.preprocessed_region.as_ref().unwrap_or(&shadow.region),
+            shadow
+                .preprocessed_region
+                .as_ref()
+                .unwrap_or(&shadow.region),
             message,
         )?;
     }
@@ -886,7 +889,10 @@ pub(crate) fn project_witness_ready(
         super::file_refs::plan_recovery_snapshot_message(
             raft,
             &mut batch,
-            shadow.preprocessed_region.as_ref().unwrap_or(&shadow.region),
+            shadow
+                .preprocessed_region
+                .as_ref()
+                .unwrap_or(&shadow.region),
             message,
         )?;
     }
