@@ -1807,6 +1807,9 @@ Full-drain and recovery-only windows share the foreign/frozen peer and Store
 callback fence. Store ticks remain runnable for liveness: they must never write
 RFEngine directly, and any persistent maintenance must return through an
 admitted peer event. Deferred foreign work cannot hide an owned completion.
+Optional old-version cleanup outside an owner prepays an isolated ordinary
+batch before apply; pending earlier work or denied capacity leaves it for a
+later tick instead of mixing unpaid tombstones into mandatory work.
 Heartbeat admission is required because Full publishes the plan
 only after W has acknowledged the sealed source, when normal Raft replication
 has no new entry to send. A

@@ -5017,6 +5017,51 @@ fn test_witness_gc_small_disk_uses_absolute_reserve_trigger() {
 }
 
 #[test]
+fn test_witness_obsolete_version_cleanup_waits_for_isolated_prepaid_batch() {
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _directory) = build_witness_gc_env_with_options(true, 10);
+    ctx.cfg.store_capability = StoreCapability::LogOnly;
+    ctx.cfg.peer_long_check_interval = ctx.cfg.raft_base_tick_interval;
+    let raft = ctx.global.engines.raft.clone();
+    let old_key = rfengine::raft_state_key(0);
+    let mut old = rfengine::WriteBatch::new();
+    old.set_state(1, 1, 0, &old_key, b"obsolete-version");
+    raft.write(old).unwrap();
+    let current_key = rfengine::raft_state_key(1);
+    let current = raft.get_state(1, &current_key).unwrap();
+    let (sender, receiver) = tikv_util::mpsc::unbounded();
+    ctx.owner_io_sender = Some(sender);
+
+    // Earlier mandatory work keeps its order. Optional cleanup waits without
+    // mixing tombstones into that batch or changing engine-visible metadata.
+    ctx.raft_wb.set_state(2, 2, 0, b"earlier", b"value");
+    fsm.ticker.update_peer_ticker(&ctx.cfg, fsm.region_id());
+    fsm.ticker.schedule(PEER_TICK_CHECK_LONG);
+    PeerMsgHandler::new(&mut fsm, &mut ctx).handle_msgs(&mut vec![Box::new(PeerMsg::Tick)]);
+    assert_eq!(
+        raft.get_state(1, &old_key).unwrap().as_ref(),
+        b"obsolete-version"
+    );
+    assert!(ctx.raft_wb.get_state(1, &old_key).is_none());
+    assert!(receiver.try_recv().is_err());
+    raft.write(std::mem::take(&mut ctx.raft_wb)).unwrap();
+
+    // The next ordinary maintenance tick pays the complete isolated write
+    // before apply, then sends the same funded batch to the IO worker.
+    PeerMsgHandler::new(&mut fsm, &mut ctx).handle_msgs(&mut vec![Box::new(PeerMsg::Tick)]);
+    let IoWorkerTask::IoTask(task) = receiver.try_recv().unwrap().unwrap() else {
+        panic!("expected optional metadata cleanup");
+    };
+    assert!(task.drain_token.is_none());
+    assert_eq!(task.raft_wb.get_state(1, &old_key), Some(&b""[..]));
+    raft.persist(task.raft_wb).unwrap();
+    assert!(raft.get_state(1, &old_key).is_none());
+    assert_eq!(raft.get_state(1, &current_key).unwrap(), current);
+    assert!(ctx.raft_wb.is_empty());
+    mark_shutdown();
+}
+
+#[test]
 fn test_local_recovery_gc_waits_for_whole_checkpoint_and_spends_one_round() {
     set_properties(Some(GroupProperties::default()));
     let (mut fsm, mut ctx, _dir) = build_witness_gc_env_with_options(true, 10);

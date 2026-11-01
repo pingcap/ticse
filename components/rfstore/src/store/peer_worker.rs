@@ -2414,6 +2414,52 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
 }
 
 impl RaftContext {
+    /// Publish optional state cleanup only after its exact ordinary IO quote
+    /// is funded. It neither joins an earlier Store batch nor borrows a drain
+    /// owner's allowance. Denial leaves metadata unchanged for a later retry.
+    pub(crate) fn try_publish_optional_state(&mut self, mut batch: WriteBatch) -> bool {
+        if batch.is_empty()
+            || self
+                .global
+                .witness_drain_owner
+                .as_ref()
+                .is_some_and(|owner| owner.record().is_some())
+            || !self.raft_wb.is_empty()
+            || !self.persist_readies.is_empty()
+            || self.drain_token.is_some()
+            || !self.dfs_file_adoptions.is_empty()
+            || !self.add_dependents.borrow().is_empty()
+            || !self.remove_dependents.is_empty()
+            || !self.raft_wb_entry_trackers.is_empty()
+        {
+            return false;
+        }
+        let Some(sender) = self.owner_io_sender.as_ref() else {
+            return false;
+        };
+        validate_prepaid_owner_batch(&batch, None, &[], &[], &[], &[])
+            .expect("optional cleanup must not contain owner state");
+        let raft = &self.global.engines.raft;
+        if let Err(error) = raft.prepare_io(&mut batch) {
+            debug!("defer optional Raft state cleanup"; "error" => %error);
+            return false;
+        }
+        raft.apply(&batch);
+        sender
+            .send(Some(IoWorkerTask::IoTask(IoTask {
+                dfs_file_adoptions: Vec::new(),
+                readies: Vec::new(),
+                raft_wb: batch,
+                drain_token: None,
+                add_dependents: Vec::new(),
+                remove_dependents: Vec::new(),
+                raft_wb_entry_trackers: Vec::new(),
+                send_time: Instant::now(),
+            })))
+            .expect("publish funded optional state cleanup");
+        true
+    }
+
     /// Flush earlier Store/peer writes before an owner state-only publication.
     /// A pending write for this owner without a ticket is a programming error:
     /// publishing its new applied cursor could otherwise certify old debt.
@@ -4509,6 +4555,102 @@ mod tests {
             apply_pool,
         );
         (worker, peer, tmp_dir)
+    }
+
+    #[test]
+    fn test_optional_state_cleanup_is_prepaid_and_durable() {
+        let (mut worker, _peer, directory) = new_test_worker();
+        let path = directory.path().join("optional-state");
+        let engine = open_test_drain_engine(&path);
+        worker.ctx.global.engines.raft = engine.clone();
+        let (sender, receiver) = tikv_util::mpsc::unbounded();
+        worker.ctx.owner_io_sender = Some(sender);
+        let mut batch = WriteBatch::new();
+        batch.set_state(1, 1, 0, b"optional", b"value");
+        assert!(worker.ctx.try_publish_optional_state(batch));
+        assert_eq!(engine.get_state(1, b"optional").unwrap().as_ref(), b"value");
+        assert!(worker.ctx.raft_wb.is_empty());
+        let IoWorkerTask::IoTask(task) = receiver.try_recv().unwrap().unwrap() else {
+            panic!("expected isolated optional state write");
+        };
+        assert!(task.drain_token.is_none());
+        assert!(task.readies.is_empty());
+        engine.persist(task.raft_wb).unwrap();
+        drop(worker);
+        drop(engine);
+        let reopened = open_test_drain_engine(&path);
+        assert_eq!(
+            reopened.get_state(1, b"optional").unwrap().as_ref(),
+            b"value"
+        );
+        drop(reopened);
+        tikv_util::thread_group::mark_shutdown();
+    }
+
+    #[test]
+    fn test_optional_state_cleanup_denial_leaves_metadata_unchanged() {
+        let (mut worker, _peer, directory) = new_test_worker();
+        let engine = RfEngine::open_with_io_budget(
+            &directory.path().join("optional-denied"),
+            &RfEngineConfig::default(),
+            None,
+            None,
+            IoAdmissionConfig {
+                minimum_free: 0,
+                admission_headroom: u64::MAX,
+            },
+        )
+        .unwrap();
+        worker.ctx.global.engines.raft = engine.clone();
+        let (sender, receiver) = tikv_util::mpsc::unbounded();
+        worker.ctx.owner_io_sender = Some(sender);
+        let mut batch = WriteBatch::new();
+        batch.set_state(1, 1, 0, b"optional", b"value");
+        assert!(!worker.ctx.try_publish_optional_state(batch));
+        assert!(engine.get_state(1, b"optional").is_none());
+        assert!(worker.ctx.raft_wb.is_empty());
+        assert!(receiver.try_recv().is_err());
+        drop(worker);
+        drop(engine);
+        tikv_util::thread_group::mark_shutdown();
+    }
+
+    #[test]
+    fn test_optional_state_cleanup_cannot_borrow_full_or_local_owner() {
+        let (mut worker, _peer, _directory) = new_test_worker();
+        let (_owner_directory, engine, owner, region) = new_test_drain_owner();
+        worker.ctx.global.engines.raft = engine.clone();
+        worker.ctx.global.witness_drain_owner = Some(owner.clone());
+        let (sender, receiver) = tikv_util::mpsc::unbounded();
+        worker.ctx.owner_io_sender = Some(sender);
+        let limits = owner.record().unwrap().limits().io;
+        for recovery_only in [false, true] {
+            if recovery_only {
+                let candidate = DrainOwnerRecord::recovery_candidate(
+                    &region,
+                    1,
+                    6,
+                    DrainStart {
+                        data_persisted_index: 0,
+                        truncated_index: 0,
+                        last_index: 0,
+                    },
+                    limits,
+                )
+                .unwrap();
+                owner.try_select(candidate, &engine).unwrap();
+            }
+            let record = owner.record().unwrap();
+            assert_eq!(record.is_recovery_only(), recovery_only);
+            let mut batch = WriteBatch::new();
+            batch.set_state(1, 1, 0, b"optional", b"value");
+            assert!(!worker.ctx.try_publish_optional_state(batch));
+            assert!(engine.get_state(1, b"optional").is_none());
+            assert_eq!(owner.record().unwrap().io_used(), record.io_used());
+            assert!(receiver.try_recv().is_err());
+            assert!(owner.cancel_unpublished(record.id()).unwrap());
+        }
+        tikv_util::thread_group::mark_shutdown();
     }
 
     fn test_pre_step_fence(region_id: u64, peer_id: u64) -> WitnessPreStepFence {

@@ -4361,18 +4361,21 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
 
+        let dedicated_witness =
+            peer.is_witness() && self.ctx.cfg.store_capability == super::StoreCapability::LogOnly;
+        let mut optional_batch = dedicated_witness.then(rfengine::WriteBatch::new);
+        let batch = optional_batch.as_mut().unwrap_or(&mut self.ctx.raft_wb);
         for &version in &versions {
             for key in [
                 rfengine::raft_state_key(version),
                 rfengine::region_state_key(version),
             ] {
-                self.ctx.raft_wb.set_state_bytes(
-                    peer_id,
-                    region_id,
-                    keyspace_id,
-                    key,
-                    Bytes::new(),
-                );
+                batch.set_state_bytes(peer_id, region_id, keyspace_id, key, Bytes::new());
+            }
+        }
+        if let Some(batch) = optional_batch {
+            if !self.ctx.try_publish_optional_state(batch) {
+                return;
             }
         }
         info!(

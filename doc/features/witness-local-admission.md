@@ -39,7 +39,7 @@ RFEngine directly. Ticks start only after the Store's Start notification.
 | Persisted, RaftlogFetched, prepare/snapshot completions | Raft progress and possible next Ready | Runs for the active owner; deferred during its frozen phase and for unrelated Regions. Backend owner IO completion uses its independent path. |
 | WitnessResources, witness diagnostics | Memory-only sample/status updates | Remain runnable while admission retries or another Region owns the window. |
 | Other reliable commands/callbacks | May propose or advance control state | Preserved for later dispatch rather than dropped. |
-| Optional obsolete-version GC | State-key tombstones | Waits until the Store owner is retired; it is not hidden in the election quote. |
+| Optional obsolete-version GC | State-key tombstones | Waits until the owner is retired, then prepays an isolated ordinary IO batch. Pending Store work or capacity denial defers cleanup without mutating metadata. |
 
 Deferred peer inboxes are inspected once per processing round. A reliable
 callback retained after a denied selection uses a bounded retry delay; resource
@@ -74,7 +74,7 @@ reapplying their metadata; older topology or unknown metadata callbacks are
 rejected before selection. Only the later, unprocessed interval is projected.
 
 Fresh-peer/snapshot admission without an initialized local checkpoint,
-optional peer maintenance between owners, owned Full-drain topology cleanup
+the remaining peer maintenance producers, owned Full-drain topology cleanup
 and the remaining producer matrix, and safe cleanup of retired generation
 counters remain unfinished.
 The peer/Store event tables above cover this local entry point; they do not
