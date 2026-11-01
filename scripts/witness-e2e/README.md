@@ -513,6 +513,17 @@ python3 scripts/witness-e2e/render.py ... --shape 2:2:1 --density-mode low \
   --output "$NEW_PRIVATE_LOW_DENSITY_RUN"
 ```
 
+For functional recovery checks before capacity calibration is available, render
+a separate run with `--density-mode functional-low` and no SLO/calibration input.
+This freezes a maximum of 256 peers per Full Store. Before any fault the
+controller checks the actual all-Region census, each Full's peer count and the
+N−1 group envelope; it also refuses unresolved workload/fault journals. The
+limit is a small functional-test bound, not evidence of sustainable capacity.
+Use this mode for low-density PD-down log/snapshot recovery and node faults.
+High-density runs still reject all fault commands. Functional results cannot
+enter `calibrate.py` or `compare.py` capacity/cost acceptance; the calibrated
+low-density and paired high-density requirements remain unchanged.
+
 `compare.py` accepts only the exact `2:2:1` / `2:2:2` or `3:3:1` / `3:3:3`
 pair. It fails closed unless both arms have distinct DFS namespaces, identical
 source and image pins, the same runtime TiKV digest, data checksum, application

@@ -8,6 +8,8 @@ import re
 SHAPES = {"legacy": (3, 2), "2:2:1": (4, 1), "2:2:2": (6, 0),
           "3:3:1": (6, 1), "3:3:3": (9, 0)}
 COMPONENTS = ("pd", "tikv", "tidb", "ticdc", "tiflash", "tiproxy")
+# A small, fixed functional-test envelope, not a measured capacity limit.
+FUNCTIONAL_FULL_PEER_LIMIT = 256
 
 
 def shape(value):
@@ -128,5 +130,14 @@ def resources(manifest):
 
 def fault_mode(identity):
     """Reject fault injection during high-density steady-state measurements."""
-    if identity.get("density_mode", "low") != "low":
+    mode = identity.get("density_mode", "low")
+    if mode == "functional-low":
+        limit = identity.get("functional_full_peer_limit")
+        if (type(limit) is not int or limit != FUNCTIONAL_FULL_PEER_LIMIT
+                or any(identity.get(key) is not None for key in (
+                    "full_region_limit", "slo_policy_sha256", "full_region_calibration_sha256",
+                    "full_region_calibration_policy_sha256",
+                    "full_region_calibration_runtime_tikv_image"))):
+            raise RuntimeError("functional-low identity has an invalid fixed density contract")
+    elif mode != "low":
         raise RuntimeError("high-density profiles permit steady-state measurement only")

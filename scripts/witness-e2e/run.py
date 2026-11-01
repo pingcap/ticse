@@ -2196,6 +2196,19 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
         profile = shape(self.identity.get("shape", "legacy"))
         if profile["group_size"] is None:
             return None
+        if self.identity.get("density_mode") == "functional-low":
+            limit = self.identity["functional_full_peer_limit"]
+            census = self.census()
+            if census["region_count"] > (profile["group_size"] - 1) * limit:
+                raise RuntimeError("Region count exceeds the fixed functional N-1 density bound")
+            if any(count > limit for store_id, count in census["peer_counts"].items()
+                   if self.state["stores"][store_id]["capability"] == "full-v1"):
+                raise RuntimeError("a Full Store exceeds the fixed functional density bound")
+            self.save("functional-fault-preflight.json", {
+                "at": utc(), "density_mode": "functional-low", "full_peer_limit": limit,
+                "census": census, "capacity_calibrated": False,
+                "scope": "functional recovery only; not capacity or cost acceptance"})
+            return census
         if (not re.fullmatch(r"[0-9a-f]{64}", str(
                 self.identity.get("full_region_calibration_sha256", "")))
                 or not re.fullmatch(r"[0-9a-f]{64}", str(

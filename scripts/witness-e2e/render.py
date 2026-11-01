@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 
 from slo_policy import load_calibration, load_policy
-from witness_profile import SHAPES, resources, shape, validate_store_resources
+from witness_profile import FUNCTIONAL_FULL_PEER_LIMIT, SHAPES, resources, shape, validate_store_resources
 
 
 POOL = "ksyun-benchbot"
@@ -192,11 +192,16 @@ def render(args) -> tuple[dict, dict]:
     if profile["witness"] and bool(full_node_selector) != bool(witness_node_selector):
         raise ValueError("heterogeneous witness shapes require both Full and W node selectors")
     density_mode = getattr(args, "density_mode", "low")
-    if density_mode not in ("low", "high"):
-        raise ValueError("density-mode must be low or high")
+    if density_mode not in ("low", "high", "functional-low"):
+        raise ValueError("density-mode must be low, high or functional-low")
     policy_path = getattr(args, "slo_policy", None)
     calibration_path = getattr(args, "full_region_calibration", None)
     requested_limit = getattr(args, "full_region_limit", None)
+    if density_mode == "functional-low":
+        if profile["group_size"] is None:
+            raise ValueError("functional-low requires a grouped topology")
+        if requested_limit is not None or calibration_path is not None or policy_path is not None:
+            raise ValueError("functional-low uses a fixed density bound, without capacity calibration")
     if density_mode == "high":
         if requested_limit is not None or calibration_path is not None:
             raise ValueError("high-density calibration cannot predeclare a full-region-limit")
@@ -416,6 +421,7 @@ def render(args) -> tuple[dict, dict]:
                 "reclaimPolicy": {"lease": "4h", "locked": False}, "items": items}
     reservation = resources(manifest)
     identity = {"schema_version": 1, "shape": profile["name"], "density_mode": density_mode,
+                "functional_full_peer_limit": FUNCTIONAL_FULL_PEER_LIMIT if density_mode == "functional-low" else None,
                 "full_region_limit": full_region_limit, "slo_policy_sha256": slo_policy_sha256,
                 "full_region_calibration_sha256": calibration_sha256,
                 "full_region_calibration_policy_sha256": calibration_policy_sha256,
@@ -441,7 +447,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--shape", choices=SHAPES, default="legacy")
-    parser.add_argument("--density-mode", choices=("low", "high"), default="low")
+    parser.add_argument("--density-mode", choices=("low", "high", "functional-low"), default="low",
+                        help="functional-low permits bounded fault checks without a capacity/cost claim")
     parser.add_argument("--full-region-limit", type=int,
                         help="deprecated and rejected; grouped low-density runs derive K from calibration evidence")
     parser.add_argument("--full-region-calibration", type=Path,
