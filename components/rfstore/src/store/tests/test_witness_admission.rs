@@ -237,7 +237,7 @@ fn test_local_recovery_quote_preserves_intermediate_metadata_peak() {
         mark_shutdown();
     }
     assert!(quotes[0].1 == quotes[1].1, "canonical final metadata differs");
-    assert!(quotes[1].0 > quotes[0].0 + 512 * 1024);
+    assert!(quotes[1].0 > quotes[0].0 + (512 * 1024 - 32) * 64);
 }
 
 #[test]
