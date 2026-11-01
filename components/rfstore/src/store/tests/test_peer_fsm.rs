@@ -2008,6 +2008,7 @@ fn test_split_child_inherits_witness_capability() {
 
 #[test]
 fn test_removed_snapshot_target_is_fenced_before_build_and_after_persist() {
+    set_properties(Some(GroupProperties::default()));
     let (mut fsm, mut context, _directory) = build_witness_test_env(TestConfig::default());
     let transport = MockTransport::new();
     context.global.trans = Box::new(transport.clone());
