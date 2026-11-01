@@ -1643,7 +1643,11 @@ impl Peer {
                 continue;
             }
             let snapshot_owner = if msg.get_msg_type() == MessageType::MsgSnapshot {
-                let record = ctx.global.witness_drain_owner.as_ref().and_then(|owner| owner.record());
+                let record = ctx
+                    .global
+                    .witness_drain_owner
+                    .as_ref()
+                    .and_then(|owner| owner.record());
                 if record.as_ref().is_some_and(|record| {
                     (record.region_id(), record.peer_id()) != (self.region_id, self.peer_id())
                 }) {
