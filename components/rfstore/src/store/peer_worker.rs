@@ -3232,8 +3232,13 @@ mod tests {
         let mut baseline = WriteBatch::new();
         baseline.append_raft_log(1, 1, 0, &original);
         baseline.set_state(0, 0, 0, &root_key, &roots);
-        baseline.set_state(1, 1, 0, rfengine::WITNESS_APPLY_STATE_KEY,
-            &RaftApplyState::new(1, 6).marshal());
+        baseline.set_state(
+            1,
+            1,
+            0,
+            rfengine::WITNESS_APPLY_STATE_KEY,
+            &RaftApplyState::new(1, 6).marshal(),
+        );
         engine.write(baseline).unwrap();
         engine.add_dependent(1, 99);
         let candidate = DrainOwnerRecord::recovery_candidate(
@@ -3283,13 +3288,20 @@ mod tests {
         owner.on_persisted(token);
         assert!(!owner.logical_reclaim_ready(id, progress));
         let mut cursor = WriteBatch::new();
-        cursor.set_state(1, 1, 0, rfengine::WITNESS_APPLY_STATE_KEY,
-            &RaftApplyState::new(2, 7).marshal());
+        cursor.set_state(
+            1,
+            1,
+            0,
+            rfengine::WITNESS_APPLY_STATE_KEY,
+            &RaftApplyState::new(2, 7).marshal(),
+        );
         let token = owner.prepare_state_write(id, &mut cursor).unwrap();
         engine.write(cursor).unwrap();
         owner.on_persisted(token);
         progress.control_applied_index = crate::store::load_witness_apply_state(&engine, 1)
-            .unwrap().unwrap().get_applied_index();
+            .unwrap()
+            .unwrap()
+            .get_applied_index();
         assert!(owner.logical_reclaim_ready(id, progress));
         assert!(!owner.begin_reclamation(id, &engine).unwrap());
         assert!(owner.freeze_for_seal(id, progress).unwrap());
