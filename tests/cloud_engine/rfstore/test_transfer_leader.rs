@@ -276,10 +276,7 @@ fn local_region_leader<T: Simulator>(
         })
 }
 
-fn recover_lagging_full_voter_without_pd(
-    fixed_stores: bool,
-    admission: WitnessRecoveryAdmission,
-) {
+fn recover_lagging_full_voter_without_pd(fixed_stores: bool, admission: WitnessRecoveryAdmission) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use futures::executor::block_on;
@@ -340,7 +337,10 @@ fn recover_lagging_full_voter_without_pd(
     // A local-only case loses both PD and the Full leader before disk pressure
     // is injected. Hold election responses until W durably selects its own
     // recovery budget; no live Full can supply a drain plan during this step.
-    let hold_votes = Arc::new(AtomicBool::new(matches!(admission, WitnessRecoveryAdmission::Local)));
+    let hold_votes = Arc::new(AtomicBool::new(matches!(
+        admission,
+        WitnessRecoveryAdmission::Local
+    )));
     if matches!(admission, WitnessRecoveryAdmission::Local) {
         cluster.sim.wl().add_recv_filter(
             2,
@@ -354,7 +354,12 @@ fn recover_lagging_full_voter_without_pd(
         );
         pd.set_available(false);
         cluster.stop_node(1);
-        assert!(cluster.get_raft_engine(2).get_state(0, rfengine::DRAIN_OWNER_STATE_KEY).is_none());
+        assert!(
+            cluster
+                .get_raft_engine(2)
+                .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+                .is_none()
+        );
     }
     let capacity = healthy_disk_stats.unwrap().0;
     match admission {
@@ -363,7 +368,9 @@ fn recover_lagging_full_voter_without_pd(
             restart_recovery_witness(&mut cluster, fixed_stores);
         }
         WitnessRecoveryAdmission::Local => {
-            cluster.mut_rfstore_config_manager(2).unwrap()
+            cluster
+                .mut_rfstore_config_manager(2)
+                .unwrap()
                 .set_witness_disk_stats_for_test(Some((capacity, capacity / 10)))
                 .unwrap();
         }
@@ -372,8 +379,8 @@ fn recover_lagging_full_voter_without_pd(
         let started = std::time::Instant::now();
         let marker = loop {
             if let Some(marker) = cluster
-            .get_raft_engine(2)
-            .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+                .get_raft_engine(2)
+                .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
             {
                 break marker;
             }
@@ -384,8 +391,11 @@ fn recover_lagging_full_voter_without_pd(
             sleep_ms(10);
         };
         if matches!(admission, WitnessRecoveryAdmission::Local) {
-            assert_eq!(u64::from_le_bytes(marker[..8].try_into().unwrap()), 6,
-                "W must publish a recovery-only owner without a Full plan");
+            assert_eq!(
+                u64::from_le_bytes(marker[..8].try_into().unwrap()),
+                6,
+                "W must publish a recovery-only owner without a Full plan"
+            );
             assert_ne!(local_region_leader(&cluster, region_id, 2), Some(2));
         }
     }

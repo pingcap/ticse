@@ -207,13 +207,20 @@ fn test_local_recovery_rejects_preprocessed_topology_after_restart() {
     state.last_preprocessed_index = 6;
     let mut batch = WriteBatch::new();
     write_raft_state(
-        &mut batch, 1, fsm.peer.get_store().shard_meta.as_ref().unwrap(), &state,
+        &mut batch,
+        1,
+        fsm.peer.get_store().shard_meta.as_ref().unwrap(),
+        &state,
     );
     engines.raft.write(batch).unwrap();
     fsm = PeerFsm::create(
-        1, &Config::default(), engines.clone(), &region,
+        1,
+        &Config::default(),
+        engines.clone(),
+        &region,
         tikv_util::worker::dummy_scheduler().0,
-    ).unwrap();
+    )
+    .unwrap();
 
     // An empty suffix after preprocessing must not hide the older Store
     // callback. Recovery reads from apply and refuses unquoted topology IO.

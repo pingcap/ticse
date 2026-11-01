@@ -57,7 +57,11 @@ impl WitnessSuffixIdentity {
         }
         let storage = peer.get_store();
         let preprocessed_index = storage.raft_state.last_preprocessed_index;
-        let read_base = if local_recovery { storage.applied_index() } else { preprocessed_index };
+        let read_base = if local_recovery {
+            storage.applied_index()
+        } else {
+            preprocessed_index
+        };
         let committed_index = storage.commit_index();
         let last_index = storage.last_index();
         if peer.preprocessed_index > preprocessed_index
@@ -138,9 +142,7 @@ impl WitnessSuffixRequest {
             return None;
         }
         let identity = WitnessSuffixIdentity::capture(peer, local_recovery)?;
-        let count = identity
-            .last_index
-            .checked_sub(identity.base_index)?;
+        let count = identity.last_index.checked_sub(identity.base_index)?;
         if count > max_entries || identity.last_index.checked_add(1).is_none() {
             return None;
         }

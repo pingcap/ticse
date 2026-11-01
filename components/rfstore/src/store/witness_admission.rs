@@ -420,8 +420,13 @@ pub fn project_witness_local_recovery(
     {
         return Err(box_err!("invalid local witness recovery frontier"));
     }
-    let preprocessed = storage.raft_state.last_preprocessed_index.max(peer.preprocessed_index);
-    let already_preprocessed = suffix.entries.partition_point(|entry| entry.index <= preprocessed);
+    let preprocessed = storage
+        .raft_state
+        .last_preprocessed_index
+        .max(peer.preprocessed_index);
+    let already_preprocessed = suffix
+        .entries
+        .partition_point(|entry| entry.index <= preprocessed);
     for entry in &suffix.entries[..already_preprocessed] {
         validate_local_recovery_control_backlog(entry)?;
     }
@@ -578,16 +583,24 @@ pub fn project_witness_local_recovery(
 /// prove their older Store-level side effects after a restart.
 fn validate_local_recovery_control_backlog(entry: &Entry) -> Result<()> {
     require_known_fields(entry)?;
-    if entry.get_context().len() > 1 || entry.get_context().first()
-        .is_some_and(|flags| flags & !ProposalContext::all().bits() != 0) {
+    if entry.get_context().len() > 1
+        || entry
+            .get_context()
+            .first()
+            .is_some_and(|flags| flags & !ProposalContext::all().bits() != 0)
+    {
         return Err(box_err!("unsupported witness proposal context"));
     }
     let context = ProposalContext::from_bytes(entry.get_context());
-    if entry.get_entry_type() == EntryType::EntryNormal && !context.contains(ProposalContext::PRE_PROCESS) {
+    if entry.get_entry_type() == EntryType::EntryNormal
+        && !context.contains(ProposalContext::PRE_PROCESS)
+    {
         return Ok(());
     }
     if context.contains(ProposalContext::ENCRYPTED) {
-        return Err(box_err!("unquoted Store topology in local recovery control backlog"));
+        return Err(box_err!(
+            "unquoted Store topology in local recovery control backlog"
+        ));
     }
     let request: RaftCmdRequest = match entry.get_entry_type() {
         EntryType::EntryNormal => protobuf::parse_from_bytes(entry.get_data())?,
@@ -599,30 +612,47 @@ fn validate_local_recovery_control_backlog(entry: &Entry) -> Result<()> {
         EntryType::EntryConfChangeV2 => {
             let change: eraftpb::ConfChangeV2 = protobuf::parse_from_bytes(entry.get_data())?;
             require_known_fields(&change)?;
-            for single in change.get_changes() { require_known_fields(single)?; }
+            for single in change.get_changes() {
+                require_known_fields(single)?;
+            }
             protobuf::parse_from_bytes(change.get_context())?
         }
     };
     require_known_request(&request)?;
     if request.has_admin_request() {
-        return if matches!(request.get_admin_request().get_cmd_type(),
-            AdminCmdType::ChangePeer | AdminCmdType::ChangePeerV2 | AdminCmdType::CompactLog | AdminCmdType::TransferLeader) {
+        return if matches!(
+            request.get_admin_request().get_cmd_type(),
+            AdminCmdType::ChangePeer
+                | AdminCmdType::ChangePeerV2
+                | AdminCmdType::CompactLog
+                | AdminCmdType::TransferLeader
+        ) {
             Ok(())
         } else {
-            Err(box_err!("unquoted Store topology in local recovery control backlog"))
+            Err(box_err!(
+                "unquoted Store topology in local recovery control backlog"
+            ))
         };
     }
     let data = request.get_custom_request().get_data();
     if !request.has_custom_request() || data.len() < 2 {
-        return Err(box_err!("unquoted Store topology in local recovery control backlog"));
+        return Err(box_err!(
+            "unquoted Store topology in local recovery control backlog"
+        ));
     }
-    if data[0] == super::rlog::CustomRaftLogType::SwitchMemTable as u8 { return Ok(()); }
+    if data[0] == super::rlog::CustomRaftLogType::SwitchMemTable as u8 {
+        return Ok(());
+    }
     if data[0] == super::rlog::CustomRaftLogType::EngineMeta as u8 {
         let change = CustomRaftLog::new_from_data(data).get_change_set()?;
         require_known_metadata(&change)?;
-        if change.has_flush() || change.has_initial_flush() { return Ok(()); }
+        if change.has_flush() || change.has_initial_flush() {
+            return Ok(());
+        }
     }
-    Err(box_err!("unquoted Store metadata in local recovery control backlog"))
+    Err(box_err!(
+        "unquoted Store metadata in local recovery control backlog"
+    ))
 }
 
 fn full_snapshot_targets(region: &metapb::Region) -> HashSet<u64> {

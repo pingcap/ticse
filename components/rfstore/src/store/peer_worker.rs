@@ -908,7 +908,12 @@ impl RaftWorker {
                 }
                 WitnessPreStepKind::LocalRecovery => {
                     witness_admission::project_witness_local_recovery(
-                        &mut peer_fsm, &raft, &cfg, &destroying, &frontier, suffix,
+                        &mut peer_fsm,
+                        &raft,
+                        &cfg,
+                        &destroying,
+                        &frontier,
+                        suffix,
                     )
                 }
             }
