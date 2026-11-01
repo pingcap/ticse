@@ -1485,12 +1485,16 @@ impl<'a> PeerMsgHandler<'a> {
         self.ctx.flush_before_owner_state(region_id, peer_id);
         let admission = self.ctx.global.witness_metadata_admission.clone();
         let _frontier = admission.capture(|_| {});
+        let data_persisted_index = if parent_recovery.is_some() {
+            self.peer.get_store().recovery_parent_metadata_index()
+        } else {
+            self.peer.get_store().recovery_checkpoint_index()
+        };
+        let Some(data_persisted_index) = data_persisted_index else {
+            return true;
+        };
         let progress = DrainReclaimProgress {
-            data_persisted_index: self
-                .peer
-                .get_store()
-                .recovery_checkpoint_index()
-                .unwrap_or_default(),
+            data_persisted_index,
             control_applied_index: self.peer.get_store().applied_index(),
             truncated_index: self.peer.get_store().truncated_index(),
             has_parent: self.peer.get_store().parent_id().is_some(),

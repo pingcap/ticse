@@ -741,6 +741,21 @@ impl PeerStorage {
         Some(meta.data_sequence)
     }
 
+    /// Durable dependent metadata for a recovery-only owner handoff. Unlike
+    /// a snapshot/GC checkpoint, this retains the entire parent lineage and
+    /// every log; an initial flush is deliberately not required. Metadata
+    /// still must cross the same Ready barrier before ownership can move.
+    pub(crate) fn recovery_parent_metadata_index(&self) -> Option<u64> {
+        if self.pending_metadata_ready != 0
+            || self.is_applying_snapshot()
+            || !self.region_match_preprocessed()
+            || self.parent_id().is_none()
+        {
+            return None;
+        }
+        self.data_persisted_log_index()
+    }
+
     /// Build the checkpointed LogOnly truncation without advancing the live
     /// cursor. An owner must fund this exact batch before committing the plan.
     pub(crate) fn plan_witness_raft_log_gc(
