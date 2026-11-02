@@ -1942,6 +1942,9 @@ mod tests {
 
     #[test]
     fn test_recovery_metadata_preserves_parent_without_becoming_a_gc_checkpoint() {
+        tikv_util::thread_group::set_properties(Some(
+            tikv_util::thread_group::GroupProperties::default(),
+        ));
         let (engines, directory) = crate::store::tests::new_test_engines();
         let region = crate::store::initial_region(1, 1, 1);
         let mut fsm = crate::store::tests::new_test_peer_fsm(engines.clone(), &region).unwrap();
@@ -1976,6 +1979,7 @@ mod tests {
                 .id,
             10
         );
+        tikv_util::thread_group::mark_shutdown();
         drop(fsm);
         drop(engines);
         drop(directory);

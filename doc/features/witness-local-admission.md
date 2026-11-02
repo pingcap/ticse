@@ -20,6 +20,13 @@ prefix through the owner's quoted GC rounds before sealing. GC waits for the
 whole ShardMeta checkpoint to be control-applied, rather than truncating at
 each cursor increment. A temporary W leader and topology dependencies retain
 their existing pins. Retirement alone never requires or discards older logs.
+Recovery-only retirement uses durable ShardMeta even before initial flush:
+all parent references and retained logs survive. This metadata boundary is
+not a snapshot or GC checkpoint. A dependent candidate can yield to a validated
+ancestor election once control apply covers commit, retaining any uncommitted
+tail. Both handoff and retirement still require physical seal, complete
+next-window funding and all-copy clear; failed rollover preserves the old
+budget. Restart reconstructs an ancestor demand through retransmission.
 
 After selection, both Full-drain and recovery-only owners use the same Store
 dispatch fence: only the active source peer may produce persistent work.
@@ -33,7 +40,7 @@ RFEngine directly. Automatic Store ticking starts after the Start notification.
 | Input | Persistent effects | Admission / Store owner dispatch |
 | --- | --- | --- |
 | Tick | Election hard state/no-op, control progress, checkpoint GC | Select before local control when needed. Only active source ticks run under an owner; foreign/frozen or rejected ticks retry periodically. |
-| Vote, PreVote, TimeoutNow and election replies | Term/vote/no-op or recovery messages | May select a fresh local bundle without an idle one or a Full plan. Selection precedes Raft step. |
+| Vote, PreVote, TimeoutNow and election replies | Term/vote/no-op or recovery messages | Select before Raft step if needed. Keep at most one validated election through physical seal/clear; an ancestor demand takes priority and can request a recovery-only dependent owner handoff. |
 | Append/Heartbeat | Commit/preprocessing and optional new entries | Existing owner whitelist applies. Local owners admit no new business or Full flush commands; retained suffix retries and canonical no-ops remain bounded. |
 | ApplyResult | Durable control cursor and Store topology notification | Runs for the active owner. Reliable callbacks for another Region or a frozen owner remain queued. |
 | Persisted, RaftlogFetched, prepare/snapshot completions | Raft progress and possible next Ready | Runs for the active owner; deferred during its frozen phase and for unrelated Regions. Backend owner IO completion uses its independent path. |
@@ -46,7 +53,10 @@ callback retained after a denied selection uses a bounded retry delay; resource
 samples and diagnostics can pass it without replaying the unfunded mutation.
 An unrelated current-term, non-advancing Full heartbeat may pass the fence to
 preserve quorum. Its drain-plan payload is removed, so it cannot claim a second
-owner. Other Raft packets and periodic ticks are retransmittable.
+owner. The single retained election is fenced by peer identity, incarnation,
+term and epoch, and receives first admission after all-copy clear. It cannot
+step Raft through a held owner. Other Raft packets and periodic ticks are
+retransmittable.
 
 ## Store event consumers
 
