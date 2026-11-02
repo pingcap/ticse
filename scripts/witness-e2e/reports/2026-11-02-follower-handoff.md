@@ -47,7 +47,9 @@ PD-down 两条失败的中间版本已被后续分发修复替代；最终源码
 
 已提交一次精确源码
 [镜像构建 41387675097](https://github.com/tidbcloud/cloud-storage-engine/actions/runs/41387675097)，
-关闭共享 daily tag 更新。镜像尚未部署；需在 registry 校验平台 digest 和
-源码后，复用 8240920 升级并重跑 smoke、低密故障测试。
+关闭共享 daily tag 更新。该镜像已构建成功并完成 registry 平台核验，
+仅 W 已升级，旧 Region 850 owner 已完成物理交接；随后 Region 61 暴露
+配置落后引起的交接阻塞。Full/worker 尚为旧版，后续修复及精确源码验证
+见[配置落后验证报告](2026-11-02-stale-configuration.md)。
 本机通过不代表远端恢复链路已通过，也不证明较低 W CPU/RSS、5GiB 硬
 quota 或实际成本节省。高密写压与匹配 3F 对照仍待执行。
