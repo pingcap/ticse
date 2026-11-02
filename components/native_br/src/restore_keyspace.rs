@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     borrow::Cow,
@@ -5048,6 +5060,39 @@ impl BackupCluster {
                 kvengine::util::PropertiesHelper::new_from_shard_meta(&meta);
             properties_helper.set_rewrite_range_prefix(!self.is_inplace_restore());
             for shard in &shards {
+                if !meta.blob_id_map.is_empty() || !shard.meta.blob_id_map.is_empty() {
+                    let retained_blob_files: HashSet<_> = shard
+                        .meta
+                        .all_files()
+                        .iter()
+                        .filter(|(_, fm)| {
+                            fm.file_type == FileType::Blob && meta.overlap_bound(fm.data_bound())
+                        })
+                        .map(|(&id, _)| id)
+                        .collect();
+                    let retained_map = shard
+                        .meta
+                        .blob_id_map
+                        .iter()
+                        .filter(|(_, id)| retained_blob_files.contains(id))
+                        .map(|(&reference_id, &physical_id)| (reference_id, physical_id))
+                        .collect();
+                    kvengine::table::blobtable::check_blob_id_map_merge(
+                        &meta.blob_id_map,
+                        meta.all_files()
+                            .iter()
+                            .filter(|(_, fm)| fm.file_type == FileType::Blob)
+                            .map(|(&id, _)| id),
+                        &retained_map,
+                        retained_blob_files.iter().copied(),
+                    )
+                    .map_err(|err| Error::Incompatible(err.to_string()))?;
+                    kvengine::table::blobtable::merge_blob_id_maps(
+                        &mut meta.blob_id_map,
+                        &retained_map,
+                    )
+                    .map_err(|err| Error::Incompatible(err.to_string()))?;
+                }
                 let mut all_l0_ssts: HashSet<u64> = HashSet::default();
                 for (&file_id, file_meta) in shard.meta.all_files() {
                     if file_meta.is_vector_index_file()
@@ -5124,6 +5169,14 @@ impl BackupCluster {
                 self.truncate_ts,
             );
 
+            kvengine::table::blobtable::validate_blob_id_map(
+                &meta.blob_id_map,
+                meta.all_files()
+                    .iter()
+                    .filter(|(_, fm)| fm.file_type == FileType::Blob)
+                    .map(|(&id, _)| id),
+            )
+            .map_err(|err| Error::Incompatible(err.to_string()))?;
             properties_helper.build_to_shard_meta(&mut meta);
             target_shards.push(meta);
         }
