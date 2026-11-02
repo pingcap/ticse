@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -108,6 +109,9 @@ def stage(directory: Path, policy, policy_sha, *, density_label="default",
         "steady_label": steady_label,
         "identity": identity,
         "density_intent": density_intent,
+        "density_files": {prefix + "_sha256": hashlib.sha256(
+            (directory / stage_file(prefix, density_label)).read_bytes()).hexdigest()
+                          for prefix in ("density-intent", "density")},
         "density_data": density["data"],
         "steady_intent": steady_intent,
         "target_table_regions": density["actual_table_regions"],
@@ -141,6 +145,9 @@ def validate_reused_testbed(previous, current):
     """Keep sequential stages from one unchanged testbed explicitly correlated."""
     if previous["directory"] != current["directory"] or previous["identity"] != current["identity"]:
         raise RuntimeError("reused testbed stages require the same directory and frozen identity")
+    if current["density_intent"].get("density_reuse") != {
+            "label": previous["density_label"], **previous["density_files"]}:
+        raise RuntimeError("reused testbed calibration requires linked in-place density stages")
     for value in (previous, current):
         proof = value["reuse_provenance"]
         owner = proof["testbed_identity"]

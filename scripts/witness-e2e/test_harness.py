@@ -1962,6 +1962,11 @@ class ComparisonTests(unittest.TestCase):
             for prefix in ('density-intent','density','steady-intent','steady'):
                 value=json.loads((source/(prefix+'.json')).read_text())
                 value['density_label']=label
+                if index and prefix in ('density-intent','density'):
+                    value['density_reuse']={'label':'regions-4',
+                        **{name+'_sha256':hashlib.sha256(
+                            (low/(name+'-regions-4.json')).read_bytes()).hexdigest()
+                           for name in ('density-intent','density')}}
                 if prefix.startswith('steady'):
                     value['steady_label']=label
                 if prefix=='steady':

@@ -23,6 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from compare import validate_density
 from native_probe import NativeWriteProbe, cleanup_native_probes, install_probe, require_idle
 from witness_profile import (
     fault_mode, resources, shape, validate_store_pod_resources, validate_store_resources,
@@ -1665,7 +1666,8 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
                 time.sleep(min(2**(attempt - 1), 5))
         raise AssertionError("unreachable density split retry state")
 
-    def prepare_density(self, target_regions, rows, value_bytes, *, density_label="default"):
+    def prepare_density(self, target_regions, rows, value_bytes, *, density_label="default",
+                        previous_density_label=None):
         """Create one fixed-size data set and prove its complete Region layout."""
         intent_name = stage_file("density-intent", density_label)
         result_name = stage_file("density", density_label)
@@ -1684,12 +1686,36 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
             raise ValueError("value-bytes exceeds the table column limit")
         if rows * value_bytes > DENSITY_MAX_PAYLOAD_BYTES:
             raise ValueError("density payload exceeds the bounded 1GiB experiment limit")
+        require_idle(self)
 
         intent = {"schema_version": 1, "table": DENSITY_TABLE, "seed": DENSITY_SEED,
                   "target_regions": target_regions, "rows": rows, "value_bytes": value_bytes,
                   "payload_bytes": rows * value_bytes, "key_range": [0, rows]}
         if density_label != "default":
             intent["density_label"] = density_label
+        previous = None
+        if previous_density_label is not None:
+            if previous_density_label == density_label:
+                raise ValueError("reuse requires a distinct previous density label")
+            previous_intent, previous = validate_density(self.directory, profile,
+                                                         previous_density_label)
+            fields = ("schema_version", "table", "seed", "rows", "value_bytes",
+                      "payload_bytes", "key_range")
+            if any(previous_intent.get(key) != intent[key] for key in fields):
+                raise RuntimeError("reused density stage must preserve its data set")
+            old_target = previous_intent.get("target_regions")
+            if (isinstance(old_target, bool) or not isinstance(old_target, int) or old_target <= 0
+                    or target_regions <= old_target or target_regions % old_target):
+                raise RuntimeError("reused density target must be a strictly larger multiple")
+            old_ids = previous.get("table_region_ids")
+            if (not isinstance(old_ids, list) or len(old_ids) != old_target
+                    or any(type(value) is not int or value <= 0 for value in old_ids)
+                    or len(set(old_ids)) != old_target):
+                raise RuntimeError("previous density stage omitted its exact Region identities")
+            intent["density_reuse"] = {"label": previous_density_label,
+                **{prefix + "_sha256": hashlib.sha256(
+                    (self.directory / stage_file(prefix, previous_density_label)).read_bytes()).hexdigest()
+                   for prefix in ("density-intent", "density")}}
         intent_path = self.directory / intent_name
         resume = intent_path.exists()
         if resume and json.loads(intent_path.read_text()) != intent:
@@ -1697,7 +1723,19 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
         if (self.directory / result_name).exists():
             raise RuntimeError("density stage result already frozen; use a new density label")
         self.phase_name = "prepare-density"
-        if resume:
+        if previous is not None:
+            if resume:
+                # Splits retain their original Region IDs. A partially split
+                # table may resume, but a recreated/merged table may not.
+                current_ids = self.table_regions(DENSITY_TABLE)
+                if not set(old_ids) <= set(current_ids) or len(current_ids) > target_regions:
+                    raise RuntimeError("reused density table lost its previous Region identities")
+            else:
+                actual_ids = self._density_table_regions(old_target, rows)
+                if set(actual_ids) != set(old_ids):
+                    raise RuntimeError("reused density table differs from its frozen predecessor")
+                self.save(intent_name, intent)
+        elif resume:
             # A previous attempt may have completed the expensive deterministic
             # split but failed while transferring the large PD inventory. Never
             # adopt a partial or differently split table.
@@ -1712,6 +1750,9 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
             # once split starts, the intent must exist to make retries prove
             # the exact pre-existing layout instead of mutating it again.
             self.save(intent_name, intent)
+        if not resume or previous is not None:
+            # Reissuing these exact boundaries is idempotent after a partial
+            # split. Reuse never drops the table or allocates another data set.
             boundaries = [(rows * index) // target_regions for index in range(1, target_regions)]
             if len(boundaries) != len(set(boundaries)) or any(value <= 0 or value >= rows for value in boundaries):
                 raise RuntimeError("density split boundaries are not exact and unique")
@@ -1721,6 +1762,8 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
                     f"SPLIT TABLE `{self.database}`.`{DENSITY_TABLE}` BY {values}", start)
 
         data = self.load_density_rows(rows, value_bytes)
+        if previous is not None and data != previous["data"]:
+            raise RuntimeError("reused density data differs from its frozen predecessor")
 
         def complete_table_layout():
             region_ids = self._density_table_regions(target_regions, rows, incomplete_ok=True)
@@ -3375,6 +3418,8 @@ def main():
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--write-percent", type=int, default=10)
     parser.add_argument("--density-label", default="default")
+    parser.add_argument("--reuse-density-label",
+                        help="split the selected completed density stage in place; preserve its data size")
     parser.add_argument("--steady-label", default="default")
     parser.add_argument("--replace-full", action="store_true", help="with live PD, keep the Full fault until every affected Region proves an on-group replacement")
     parser.add_argument("--native-probe-binary", type=Path)
@@ -3382,6 +3427,8 @@ def main():
     args = parser.parse_args()
     if args.follower_process_pause and args.command not in ("recover-log", "recover-snapshot"):
         parser.error("--follower-process-pause requires recover-log or recover-snapshot")
+    if args.reuse_density_label is not None and args.command != "prepare-density":
+        parser.error("--reuse-density-label requires prepare-density")
     experiment = Experiment(args.directory)
     if args.command == "preflight":
         print(json.dumps(experiment.preflight(), sort_keys=True))
@@ -3413,7 +3460,8 @@ def main():
         if args.target_regions is None:
             parser.error("prepare-density requires --target-regions")
         experiment.prepare_density(args.target_regions, args.rows, args.value_bytes,
-                                   density_label=args.density_label)
+                                   density_label=args.density_label,
+                                   previous_density_label=args.reuse_density_label)
         return
     if args.command == "steady":
         experiment.verify_owner()

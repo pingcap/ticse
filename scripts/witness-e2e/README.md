@@ -439,13 +439,14 @@ python3 scripts/witness-e2e/run.py smoke --directory "$RUN_DIR"
 # Grouped comparison runs only. Use the same rows/value size/target in both
 # 2:2:1 and 2:2:2 (or 3:3:1 and 3:3:3) run directories.
 python3 scripts/witness-e2e/run.py prepare-density --directory "$RUN_DIR" \
-  --target-regions 256 --rows 16384 --value-bytes 1024
+  --target-regions 256 --rows 65536 --value-bytes 1024
 python3 scripts/witness-e2e/run.py steady --directory "$RUN_DIR" \
-  --seconds 300 --interval 15 --concurrency 4 --write-percent 10
+  --seconds 300 --interval 15 --concurrency 4 --write-percent 50
 # Reuse the same owned testbed for an additional immutable density/workload
 # stage. Labels preserve prior evidence instead of overwriting it.
 python3 scripts/witness-e2e/run.py prepare-density --directory "$RUN_DIR" \
-  --density-label regions-1024 --target-regions 1024 --rows 65536 --value-bytes 1024
+  --density-label regions-1024 --reuse-density-label default \
+  --target-regions 1024 --rows 65536 --value-bytes 1024
 python3 scripts/witness-e2e/run.py steady --directory "$RUN_DIR" \
   --density-label regions-1024 --steady-label regions-1024-write50 \
   --seconds 300 --interval 15 --concurrency 4 --write-percent 50
@@ -486,9 +487,18 @@ preparation plus steady-state observation—never the fault commands below.
 `--density-label` and `--steady-label` allow sequential exploratory stages on
 one still-owned testbed. Each lowercase label creates a separate immutable
 intent/result file; the default labels retain the legacy `density.json` and
-`steady.json` names. A later density stage intentionally recreates
-`density_probe`, so finish every workload for the current density before
-starting the next one. Stages from one testbed are correlated capacity-curve
+`steady.json` names. For a capacity curve, `--reuse-density-label PREVIOUS`
+keeps the same table and adds nested split boundaries; the new Region target
+must be a strictly larger multiple of the old one. Rows, value size, seed and
+key range must stay fixed. The tool verifies previous Region identities before
+splitting, binds both predecessor files by SHA-256, and can resume partial
+splits without dropping the table. Active or unresolved steady windows prevent
+preparation. It resets row values/versions to the same deterministic baseline
+between stages and verifies the same checksum; prior writes still contribute
+MVCC/GC history, so this does not establish identical physical disk state.
+Finish every workload before starting the next stage. Without reuse, a named
+stage recreates the table and is exploratory; `calibrate.py` refuses it as a
+same-testbed continuation. Stages from one testbed are correlated capacity-curve
 samples, not independent repetitions. `calibrate.py --stage` can use them to
 bracket the operating limit without allocating another testbed for each density.
 
