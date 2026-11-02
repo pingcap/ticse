@@ -297,7 +297,9 @@ fn test_log_store_recovers_multiple_regions_after_full_and_pd_fail() {
             transfers: Arc::new(AtomicUsize::new(0)),
         });
     }
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    // Each selected Region's physical rollover includes serial WAL barriers;
+    // eight Regions can legitimately take longer than one Region's timeout.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while recovery
         .iter()
         .any(|item| cluster.get_raft_engine(2).has_dependents(item.region.id))
