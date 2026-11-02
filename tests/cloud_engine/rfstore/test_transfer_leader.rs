@@ -202,7 +202,8 @@ fn test_log_store_recovers_multiple_regions_after_full_and_pd_fail() {
         raft_cmdpb::{AdminCmdType, AdminRequest, SplitRequest},
     };
     use raft::eraftpb::MessageType;
-    use rfstore::store::{ColdRegionPolicy, load_engine_meta, load_witness_apply_state};
+    use rfstore::store::{Callback, ColdRegionPolicy, load_engine_meta, load_witness_apply_state};
+    use test_raftstore::new_snap_cmd;
     use tikv_util::{HandyRwLock, config::ReadableDuration, store::new_witness_peer};
     use txn_types::Key;
 
@@ -504,14 +505,32 @@ fn test_log_store_recovers_multiple_regions_after_full_and_pd_fail() {
         let mut read = new_request(
             item.region.id,
             item.region.get_region_epoch().clone(),
-            vec![new_get_cmd(&item.key)],
+            vec![new_snap_cmd()],
             false,
         );
         read.mut_header().set_peer(item.follower.clone());
-        let response = cluster.call_command(read, Duration::from_secs(5)).unwrap();
-        assert!(!response.get_header().has_error(), "{:?}", response);
+        // Use the ordinary CSE snapshot-read path with the cached routing.
+        // Legacy Get's range check expects encoded keys, whereas this fixture
+        // writes raw keys through CustomRequest, as the storage engine does.
+        let (tx, rx) = std::sync::mpsc::channel();
+        cluster.sim.wl().async_read(
+            item.follower.store_id,
+            None,
+            read,
+            Callback::read(Box::new(move |response| drop(tx.send(response)))),
+        );
+        let response = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            !response.response.get_header().has_error(),
+            "{:?}",
+            response.response,
+        );
+        let snapshot = response.snapshot.unwrap();
         assert_eq!(
-            response.get_responses()[0].get_get().get_value(),
+            snapshot
+                .snap
+                .get(kvengine::WRITE_CF, &item.key, 0)
+                .get_value(),
             b"after-recovery"
         );
         shard_must_not_exist(&cluster.get_engine(2), item.region.id);
