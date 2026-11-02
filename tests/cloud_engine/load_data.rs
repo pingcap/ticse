@@ -190,6 +190,14 @@ fn test_load_data(#[case] encryption_mode: TestEncryptionMode) {
     // Build.
     build(&scheduler, COMPRESSION_TYPE, DEFAULT_TIMEOUT).unwrap();
     let states = scheduler.states();
+    assert_eq!(states.total_kvs, DATA_COUNT);
+    let checkpoint = scheduler
+        .checkpoint_store
+        .lock()
+        .unwrap()
+        .load_checkpoint_ctx();
+    assert!(checkpoint.integrity_check_enabled());
+    checkpoint.verify_integrity(states.total_kvs).unwrap();
     assert_eq!(
         states.duplicated_entries.len(),
         DATA_COUNT / DATA_BATCH_SIZE

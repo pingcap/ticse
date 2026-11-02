@@ -104,8 +104,7 @@ impl Dispatcher {
             flushed_files += worker_ctx.l0_file_metas.len() + worker_ctx.l1_file_metas.len();
         }
 
-        for worker_id in 0..building_worker_nums {
-            let worker_ctx = checkpoint_ctx.get_building_worker_ctx(worker_id);
+        for worker_ctx in checkpoint_ctx.building_workers().values() {
             if worker_ctx.ingested {
                 for sst_meta in &worker_ctx.sst_metas {
                     total_kvs += sst_meta.keys
@@ -113,7 +112,15 @@ impl Dispatcher {
             }
             created_files += worker_ctx.sst_metas.len();
         }
-        let finished = checkpoint_ctx.get_state() == LoadDataWorkerState::IngestedSst;
+        let mut finished = !checkpoint_ctx.canceled
+            && checkpoint_ctx.get_state() == LoadDataWorkerState::IngestedSst;
+        if finished {
+            if let Err(err) = checkpoint_ctx.verify_integrity(total_kvs) {
+                checkpoint_ctx.canceled = true;
+                checkpoint_ctx.error = err.to_string();
+                finished = false;
+            }
+        }
         let duplicated_entries = checkpoint_ctx.get_duplicated_entries();
 
         let states = LoadTaskStates {
@@ -503,12 +510,15 @@ impl Dispatcher {
             dup_entries.push(dup_entry);
         }
 
+        let imported_kvs = self.scheduler.states().total_kvs;
         let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
-        if let Err(err) = checkpoint_guard.set_ingested(dup_entries.clone()) {
-            error!(
-                "{} dispatcher failed to update checkpoint state, error: {:?}",
-                self.task_ctx.task_id, err
-            );
+        if let Err(err) = checkpoint_guard.set_ingested(dup_entries.clone(), imported_kvs) {
+            drop(checkpoint_guard);
+            self.scheduler.cancel(format!(
+                "{} dispatcher failed to complete task: {err}",
+                self.task_ctx.task_id,
+            ));
+            return;
         }
         drop(checkpoint_guard);
         info!(
@@ -526,12 +536,23 @@ impl Dispatcher {
         key_comm_prefix: Vec<u8>,
         compression_type: u8,
     ) -> Vec<DuplicateEntry> {
-        if file_metas.is_empty() {
+        let ranges_groups = if file_metas.is_empty() {
+            vec![]
+        } else {
+            RangesSplitter::new(file_metas, self.building_worker_num as usize).split_ranges_groups()
+        };
+        let plan_result = self
+            .checkpoint_store
+            .lock()
+            .unwrap()
+            .set_building_worker_count(ranges_groups.len());
+        if let Err(err) = plan_result {
+            self.scheduler.cancel(format!(
+                "{} dispatcher failed to persist worker plan: {err}",
+                self.task_ctx.task_id,
+            ));
             return vec![];
         }
-
-        let ranges_splitter = RangesSplitter::new(file_metas, self.building_worker_num as usize);
-        let ranges_groups = ranges_splitter.split_ranges_groups();
         let mut futs = Vec::with_capacity(ranges_groups.len());
         for (worker_id, ranges_group) in ranges_groups.into_iter().enumerate() {
             let worker_id = worker_id as u64;
@@ -773,6 +794,107 @@ mod tests {
 
     use super::*;
     use crate::checkpoint::FileMeta;
+
+    fn test_dispatcher(dir: &std::path::Path, checkpoint: LoadDataCheckpointCtx) -> Dispatcher {
+        Dispatcher::new(
+            LoadDataConfig::default(),
+            crate::task::test_load_data_context(dir.to_owned()),
+            TaskContext::default(),
+            checkpoint,
+        )
+    }
+
+    #[test]
+    fn test_empty_task_passes_integrity_check_and_recovers_finished() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut dispatcher = test_dispatcher(
+            dir.path(),
+            LoadDataCheckpointCtx::new(TaskContext::default()),
+        );
+        dispatcher.build(0, Box::new(|()| {}));
+        assert!(dispatcher.scheduler.is_finished());
+        assert!(!dispatcher.scheduler.is_canceled());
+        assert_eq!(dispatcher.scheduler.states().total_kvs, 0);
+        let mut checkpoint = dispatcher
+            .checkpoint_store
+            .lock()
+            .unwrap()
+            .load_checkpoint_ctx();
+        checkpoint.verify_integrity(0).unwrap();
+        checkpoint.set_is_recover(true);
+        let recovered = test_dispatcher(dir.path(), checkpoint);
+        assert!(recovered.scheduler.is_finished());
+        assert!(!recovered.scheduler.is_canceled());
+    }
+
+    #[test]
+    fn test_recovery_rejects_invalid_finished_checkpoint() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = serde_json::json!({
+            "integrity_check_version": 1,
+            "building_worker_count": 1,
+            "state": "IngestedSst",
+            "is_recover": true,
+            "building_workers_ctx": { "0": {
+                "ingested": true, "expected_kvs": 5,
+                "sst_metas": [{ "keys": 5 }]
+            }}
+        });
+        let valid: LoadDataCheckpointCtx = serde_json::from_value(base.clone()).unwrap();
+        let recovered = test_dispatcher(dir.path(), valid);
+        assert!(recovered.scheduler.is_finished());
+        assert_eq!(recovered.scheduler.states().total_kvs, 5);
+
+        for (field, value) in [
+            ("expected_kvs", serde_json::Value::Null),
+            ("expected_kvs", serde_json::json!(4)),
+            ("ingested", serde_json::json!(false)),
+        ] {
+            let mut invalid = base.clone();
+            invalid["building_workers_ctx"]["0"][field] = value;
+            let recovered = test_dispatcher(dir.path(), serde_json::from_value(invalid).unwrap());
+            assert!(!recovered.scheduler.is_finished());
+            assert!(recovered.scheduler.is_canceled());
+            assert!(recovered.scheduler.error_msg().contains("integrity check"));
+        }
+        let mut legacy = base;
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("integrity_check_version");
+        legacy["building_workers_ctx"]["0"]["expected_kvs"] = serde_json::Value::Null;
+        let recovered = test_dispatcher(dir.path(), serde_json::from_value(legacy).unwrap());
+        assert!(recovered.scheduler.is_finished());
+        assert!(!recovered.scheduler.is_canceled());
+    }
+
+    #[test]
+    fn test_final_checkpoint_write_failure_never_reports_finished() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut dispatcher = test_dispatcher(
+            dir.path(),
+            LoadDataCheckpointCtx::new(TaskContext::default()),
+        );
+        {
+            let mut storage = dispatcher.checkpoint_store.lock().unwrap();
+            storage.update_build_msg(0).unwrap();
+            storage.set_building_worker_count(0).unwrap();
+        }
+        // Make only subsequent checkpoint writes fail, leaving the last durable state
+        // readable.
+        let temporary = LocalFileCheckpointStorage::get_file_name_by_taskid(String::new())
+            + crate::checkpoint::CHECKPOINT_TMP_FILE_SUFFIX;
+        fs::create_dir(dir.path().join(temporary)).unwrap();
+        dispatcher.build(0, Box::new(|()| {}));
+        assert!(dispatcher.scheduler.is_canceled());
+        assert!(!dispatcher.scheduler.is_finished());
+        let storage = dispatcher.checkpoint_store.lock().unwrap();
+        assert_eq!(storage.get_state(), LoadDataWorkerState::BuildingSst);
+        assert_eq!(
+            storage.load_checkpoint_ctx().get_state(),
+            LoadDataWorkerState::BuildingSst
+        );
+    }
 
     prop_compose! {
         fn arb_file_metas(min_file_meta_num: usize, max_file_meta_num: usize)

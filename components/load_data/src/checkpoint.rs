@@ -145,6 +145,30 @@ pub struct BuildingWorkerCtx {
     pub sst_metas: Vec<SstMeta>,
     pub duplicated_entries: Vec<DuplicateEntry>,
     pub ingested: bool,
+    // Counted from the final merge output, independently of SST metadata.
+    pub expected_kvs: Option<usize>,
+}
+
+impl BuildingWorkerCtx {
+    /// Verifies that SST generation preserved the final merge output count.
+    pub fn verify_kv_count(
+        worker_id: u64,
+        expected_kvs: Option<usize>,
+        sst_metas: &[SstMeta],
+    ) -> Result<usize> {
+        let expected = expected_kvs.ok_or_else(|| {
+            Error::CheckError(format!(
+                "integrity check: worker {worker_id} has no expected KV count"
+            ))
+        })?;
+        let actual: usize = sst_metas.iter().map(|meta| meta.keys).sum();
+        if expected != actual {
+            return Err(Error::CheckError(format!(
+                "integrity check: worker {worker_id} expected {expected} KVs, SSTs contain {actual}"
+            )));
+        }
+        Ok(expected)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
@@ -159,6 +183,11 @@ pub struct LoadDataCheckpointCtx {
     // KVPairsWorker & BuildingWorker
     kvpairs_workers_ctx: HashMap<u64 /* worker_id */, KvPairsWorkerCtx>,
     building_workers_ctx: HashMap<u64 /* worker_id */, BuildingWorkerCtx>,
+
+    // Missing version means a legacy task. Never upgrade its verification mode
+    // during recovery: its SSTs may predate independent KV counting.
+    integrity_check_version: u32,
+    building_worker_count: Option<usize>,
 
     // common
     compression: u8,
@@ -190,6 +219,8 @@ impl LoadDataCheckpointCtx {
             error: "".to_string(),
             kvpairs_workers_ctx: HashMap::default(),
             building_workers_ctx: HashMap::default(),
+            integrity_check_version: 1,
+            building_worker_count: None,
         }
     }
 
@@ -235,6 +266,61 @@ impl LoadDataCheckpointCtx {
 
     pub fn get_building_worker_ctx(&mut self, worker_id: u64) -> &BuildingWorkerCtx {
         self.building_workers_ctx.entry(worker_id).or_default()
+    }
+
+    /// Returns whether this task requires independent KV count verification.
+    pub fn integrity_check_enabled(&self) -> bool {
+        self.integrity_check_version != 0
+    }
+
+    /// Returns persisted workers without creating missing recovery records.
+    pub fn building_workers(&self) -> &HashMap<u64, BuildingWorkerCtx> {
+        &self.building_workers_ctx
+    }
+
+    /// Checks the persisted worker plan and all three counts before success,
+    /// including when recovering a checkpoint already marked as finished.
+    pub fn verify_integrity(&self, imported_kvs: usize) -> Result<()> {
+        match self.integrity_check_version {
+            0 => return Ok(()),
+            1 => {}
+            version => {
+                return Err(Error::CheckError(format!(
+                    "integrity check: unsupported version {version}"
+                )));
+            }
+        }
+        let worker_count = self.building_worker_count.ok_or_else(|| {
+            Error::CheckError("integrity check: missing building worker plan".to_string())
+        })?;
+        if self.building_workers_ctx.len() != worker_count {
+            return Err(Error::CheckError(format!(
+                "integrity check: expected {worker_count} workers, found {}",
+                self.building_workers_ctx.len()
+            )));
+        }
+        let mut expected_kvs = 0;
+        for worker_id in 0..worker_count as u64 {
+            let worker = self.building_workers_ctx.get(&worker_id).ok_or_else(|| {
+                Error::CheckError(format!("integrity check: missing worker {worker_id}"))
+            })?;
+            expected_kvs += BuildingWorkerCtx::verify_kv_count(
+                worker_id,
+                worker.expected_kvs,
+                &worker.sst_metas,
+            )?;
+            if !worker.ingested {
+                return Err(Error::CheckError(format!(
+                    "integrity check: worker {worker_id} has not finished ingesting"
+                )));
+            }
+        }
+        if expected_kvs != imported_kvs {
+            return Err(Error::CheckError(format!(
+                "integrity check: expected {expected_kvs} KVs, imported {imported_kvs}"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -424,12 +510,17 @@ impl LocalFileCheckpointStorage {
         self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::BuildingSst)
     }
 
+    /// Persists the output count and the SSTs from the same successful build.
     pub fn update_sst_metas(
         &mut self,
         worker_id: u64,
         sst_metas: Vec<SstMeta>,
         duplicated_entries: Vec<DuplicateEntry>,
+        expected_kvs: Option<usize>,
     ) -> Result<()> {
+        if self.checkpoint_ctx.integrity_check_enabled() {
+            BuildingWorkerCtx::verify_kv_count(worker_id, expected_kvs, &sst_metas)?;
+        }
         let worker_ctx = self
             .checkpoint_ctx
             .building_workers_ctx
@@ -438,22 +529,80 @@ impl LocalFileCheckpointStorage {
 
         worker_ctx.sst_metas = sst_metas;
         worker_ctx.duplicated_entries = duplicated_entries;
+        worker_ctx.expected_kvs = expected_kvs;
         self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::BuildingSst)
     }
 
+    /// Persists the required worker set before any worker starts building SSTs.
+    /// Replanning after recovery must not silently omit a previous worker.
+    pub fn set_building_worker_count(&mut self, count: usize) -> Result<()> {
+        if !self.checkpoint_ctx.integrity_check_enabled() {
+            return Ok(());
+        }
+        if let Some(previous) = self.checkpoint_ctx.building_worker_count {
+            if previous != count {
+                return Err(Error::CheckError(format!(
+                    "integrity check: building worker count changed from {previous} to {count}"
+                )));
+            }
+            return Ok(());
+        }
+        if self.checkpoint_ctx.state >= LoadDataWorkerState::IngestingSst
+            || !self.checkpoint_ctx.building_workers_ctx.is_empty()
+        {
+            return Err(Error::CheckError(
+                "integrity check: missing worker plan for an existing build".to_string(),
+            ));
+        }
+        self.checkpoint_ctx.building_worker_count = Some(count);
+        self.flush_checkpoint_ctx()
+    }
+
     pub fn set_worker_ingested(&mut self, worker_id: u64) -> Result<()> {
+        let check_integrity = self.checkpoint_ctx.integrity_check_enabled();
+        let previous_state = self.checkpoint_ctx.state;
         let worker_ctx = self
             .checkpoint_ctx
             .building_workers_ctx
             .get_mut(&worker_id)
             .unwrap();
+        if check_integrity {
+            BuildingWorkerCtx::verify_kv_count(
+                worker_id,
+                worker_ctx.expected_kvs,
+                &worker_ctx.sst_metas,
+            )?;
+        }
+        let previous = worker_ctx.ingested;
         worker_ctx.ingested = true;
-        self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::IngestingSst)
+        if let Err(err) = self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::IngestingSst) {
+            self.checkpoint_ctx.state = previous_state;
+            self.checkpoint_ctx
+                .building_workers_ctx
+                .get_mut(&worker_id)
+                .unwrap()
+                .ingested = previous;
+            return Err(err);
+        }
+        Ok(())
     }
 
-    pub fn set_ingested(&mut self, duplicated_entries: Vec<DuplicateEntry>) -> Result<()> {
+    pub fn set_ingested(
+        &mut self,
+        duplicated_entries: Vec<DuplicateEntry>,
+        imported_kvs: usize,
+    ) -> Result<()> {
+        if self.checkpoint_ctx.canceled {
+            return Err(Error::Canceled);
+        }
+        self.checkpoint_ctx.verify_integrity(imported_kvs)?;
         self.checkpoint_ctx.duplicated_entries = duplicated_entries;
-        self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::IngestedSst)
+        let previous = self.checkpoint_ctx.state;
+        if let Err(err) = self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::IngestedSst) {
+            self.checkpoint_ctx.state = previous;
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -689,6 +838,8 @@ mod tests {
         assert_eq!(l1_file_metas, worker_ctx.l1_file_metas);
         assert_eq!(dup_entries, worker_ctx.duplicated_entries);
 
+        store.set_building_worker_count(1).unwrap();
+
         // update_sst_meta
         let _ = store.checkpoint_ctx.get_building_worker_ctx(0);
         let sst_metas = vec![SstMeta {
@@ -701,7 +852,7 @@ mod tests {
             keys: 3,
         }];
         store
-            .update_sst_metas(0, sst_metas.clone(), dup_entries.clone())
+            .update_sst_metas(0, sst_metas.clone(), dup_entries.clone(), Some(3))
             .unwrap();
         let mut checkpoint_ctx = store.load_checkpoint_ctx();
         let worker_ctx = checkpoint_ctx.get_building_worker_ctx(0);
@@ -715,7 +866,7 @@ mod tests {
         assert!(worker_ctx.ingested);
 
         // set_ingested
-        store.set_ingested(dup_entries.clone()).unwrap();
+        store.set_ingested(dup_entries.clone(), 3).unwrap();
         let checkpoint_ctx = store.load_checkpoint_ctx();
         assert_eq!(LoadDataWorkerState::IngestedSst, checkpoint_ctx.get_state());
         assert_eq!(dup_entries, checkpoint_ctx.get_duplicated_entries());
@@ -748,7 +899,213 @@ mod tests {
 
     #[test]
     fn test_checkpoint_default() {
-        let _ = LocalFileCheckpointStorage::binary_to_checkpoint("{}");
+        let checkpoint = LocalFileCheckpointStorage::binary_to_checkpoint("{}");
+        assert!(!checkpoint.integrity_check_enabled());
+    }
+
+    fn count_checkpoint(counts: &[usize]) -> LoadDataCheckpointCtx {
+        let mut checkpoint = LoadDataCheckpointCtx::new(TaskContext::default());
+        checkpoint.building_worker_count = Some(counts.len());
+        for (id, count) in counts.iter().copied().enumerate() {
+            checkpoint.building_workers_ctx.insert(
+                id as u64,
+                BuildingWorkerCtx {
+                    expected_kvs: Some(count),
+                    ingested: true,
+                    sst_metas: if count == 0 {
+                        vec![]
+                    } else {
+                        vec![SstMeta {
+                            keys: count,
+                            ..Default::default()
+                        }]
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+        checkpoint
+    }
+
+    #[test]
+    fn test_integrity_check_requires_complete_workers_and_matching_counts() {
+        let checkpoint = count_checkpoint(&[3, 5]);
+        checkpoint.verify_integrity(8).unwrap();
+        checkpoint.verify_integrity(7).unwrap_err();
+        checkpoint.verify_integrity(16).unwrap_err();
+
+        let mut incomplete = checkpoint.clone();
+        incomplete.building_workers_ctx.remove(&1);
+        incomplete.verify_integrity(3).unwrap_err();
+        incomplete
+            .building_workers_ctx
+            .insert(2, checkpoint.building_workers_ctx[&1].clone());
+        incomplete.verify_integrity(8).unwrap_err();
+
+        for worker in [
+            BuildingWorkerCtx {
+                ingested: false,
+                ..checkpoint.building_workers_ctx[&1].clone()
+            },
+            BuildingWorkerCtx {
+                expected_kvs: None,
+                ..checkpoint.building_workers_ctx[&1].clone()
+            },
+            BuildingWorkerCtx {
+                expected_kvs: Some(4),
+                ..checkpoint.building_workers_ctx[&1].clone()
+            },
+            BuildingWorkerCtx {
+                sst_metas: vec![],
+                ..checkpoint.building_workers_ctx[&1].clone()
+            },
+        ] {
+            let mut invalid = checkpoint.clone();
+            invalid.building_workers_ctx.insert(1, worker);
+            invalid.verify_integrity(8).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn test_integrity_check_distinguishes_empty_from_unknown() {
+        count_checkpoint(&[]).verify_integrity(0).unwrap();
+        count_checkpoint(&[0]).verify_integrity(0).unwrap();
+        let mut checkpoint = count_checkpoint(&[0]);
+        checkpoint
+            .building_workers_ctx
+            .get_mut(&0)
+            .unwrap()
+            .expected_kvs = None;
+        checkpoint.verify_integrity(0).unwrap_err();
+        checkpoint.building_worker_count = None;
+        checkpoint.building_workers_ctx.clear();
+        checkpoint.verify_integrity(0).unwrap_err();
+        checkpoint.integrity_check_version = 2;
+        checkpoint.verify_integrity(0).unwrap_err();
+    }
+
+    #[test]
+    fn test_legacy_tasks_keep_their_mode_across_restarts() {
+        for state in [
+            LoadDataWorkerState::AddingChunks,
+            LoadDataWorkerState::IngestingSst,
+            LoadDataWorkerState::IngestedSst,
+        ] {
+            let mut json = serde_json::to_value(count_checkpoint(&[5])).unwrap();
+            let object = json.as_object_mut().unwrap();
+            object.remove("integrity_check_version");
+            object.remove("building_worker_count");
+            object["building_workers_ctx"]["0"]
+                .as_object_mut()
+                .unwrap()
+                .remove("expected_kvs");
+            object.insert("state".to_string(), serde_json::to_value(state).unwrap());
+            let mut checkpoint =
+                LocalFileCheckpointStorage::binary_to_checkpoint(&json.to_string());
+            checkpoint.set_is_recover(true);
+            assert!(!checkpoint.integrity_check_enabled());
+            checkpoint.verify_integrity(5).unwrap();
+            // New binaries explicitly persist legacy mode rather than promote the task.
+            let restored = LocalFileCheckpointStorage::binary_to_checkpoint(
+                &serde_json::to_string(&checkpoint).unwrap(),
+            );
+            assert!(!restored.integrity_check_enabled());
+            assert_eq!(restored.get_state(), state);
+        }
+    }
+
+    #[test]
+    fn test_new_task_counts_survive_partial_ingest_and_restart() {
+        let dir = TempDir::new().unwrap();
+        let mut checkpoint = count_checkpoint(&[3, 5]);
+        checkpoint.state = LoadDataWorkerState::BuildingSst;
+        checkpoint
+            .building_workers_ctx
+            .get_mut(&1)
+            .unwrap()
+            .ingested = false;
+        let mut storage =
+            LocalFileCheckpointStorage::new(checkpoint, dir.path().to_owned()).unwrap();
+        storage.flush_checkpoint_ctx().unwrap();
+        let recovered = storage.load_checkpoint_ctx();
+        assert!(recovered.integrity_check_enabled());
+        recovered.verify_integrity(3).unwrap_err();
+        storage.checkpoint_ctx = recovered;
+        storage.set_worker_ingested(1).unwrap();
+        storage.set_ingested(vec![], 8).unwrap();
+        storage.load_checkpoint_ctx().verify_integrity(8).unwrap();
+    }
+
+    #[test]
+    fn test_sst_metadata_and_expected_count_are_checkpointed_together() {
+        let dir = TempDir::new().unwrap();
+        let mut storage = LocalFileCheckpointStorage::new(
+            LoadDataCheckpointCtx::new(TaskContext::default()),
+            dir.path().to_owned(),
+        )
+        .unwrap();
+        storage.set_building_worker_count(1).unwrap();
+        storage.checkpoint_ctx.get_building_worker_ctx(0);
+        let ssts = vec![SstMeta {
+            keys: 3,
+            ..Default::default()
+        }];
+        storage
+            .update_sst_metas(0, ssts.clone(), vec![], Some(5))
+            .unwrap_err();
+        assert!(
+            storage.checkpoint_ctx.building_workers()[&0]
+                .sst_metas
+                .is_empty()
+        );
+        storage
+            .update_sst_metas(0, ssts.clone(), vec![], Some(3))
+            .unwrap();
+        storage
+            .update_sst_metas(0, vec![], vec![], Some(3))
+            .unwrap_err();
+        let recovered = storage.load_checkpoint_ctx();
+        assert_eq!(recovered.building_workers()[&0].expected_kvs, Some(3));
+        assert_eq!(recovered.building_workers()[&0].sst_metas, ssts);
+    }
+
+    #[test]
+    fn test_worker_plan_cannot_be_replaced_on_recovery() {
+        let dir = TempDir::new().unwrap();
+        let mut storage = LocalFileCheckpointStorage::new(
+            LoadDataCheckpointCtx::new(TaskContext::default()),
+            dir.path().to_owned(),
+        )
+        .unwrap();
+        storage.set_building_worker_count(2).unwrap();
+        storage.checkpoint_ctx = storage.load_checkpoint_ctx();
+        storage.set_building_worker_count(2).unwrap();
+        storage.set_building_worker_count(1).unwrap_err();
+        storage.set_building_worker_count(0).unwrap_err();
+        storage.checkpoint_ctx.building_worker_count = None;
+        storage.checkpoint_ctx.get_building_worker_ctx(0);
+        storage.set_building_worker_count(1).unwrap_err();
+        storage.checkpoint_ctx.building_workers_ctx.clear();
+        storage.checkpoint_ctx.state = LoadDataWorkerState::IngestingSst;
+        storage.set_building_worker_count(0).unwrap_err();
+    }
+
+    #[test]
+    fn test_canceled_task_cannot_be_marked_ingested() {
+        let dir = TempDir::new().unwrap();
+        for version in [0, 1] {
+            let mut checkpoint = count_checkpoint(&[]);
+            checkpoint.integrity_check_version = version;
+            checkpoint.canceled = true;
+            checkpoint.state = LoadDataWorkerState::BuildingSst;
+            let mut storage =
+                LocalFileCheckpointStorage::new(checkpoint, dir.path().to_owned()).unwrap();
+            assert!(matches!(
+                storage.set_ingested(vec![], 0),
+                Err(Error::Canceled)
+            ));
+            assert_eq!(storage.get_state(), LoadDataWorkerState::BuildingSst);
+        }
     }
 
     #[test]

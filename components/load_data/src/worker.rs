@@ -1108,6 +1108,8 @@ pub struct BuildingWorker {
     sst_metas: Vec<SstMeta>,
     dup_entries: Vec<DuplicateEntry>,
     ingested: bool,
+    expected_kvs: Option<usize>,
+    integrity_check_enabled: bool,
 }
 
 impl BuildingWorker {
@@ -1124,6 +1126,7 @@ impl BuildingWorker {
         checkpoint_store: Arc<Mutex<LocalFileCheckpointStorage>>,
     ) -> Self {
         let mut checkpoint_guard = checkpoint_store.lock().unwrap();
+        let integrity_check_enabled = checkpoint_guard.checkpoint_ctx.integrity_check_enabled();
         let worker_ctx = checkpoint_guard
             .checkpoint_ctx
             .get_building_worker_ctx(worker_id);
@@ -1131,6 +1134,7 @@ impl BuildingWorker {
         let sst_metas = worker_ctx.sst_metas.clone();
         let ingested = worker_ctx.ingested;
         let dup_entries = worker_ctx.duplicated_entries.clone();
+        let expected_kvs = worker_ctx.expected_kvs;
         drop(checkpoint_guard);
 
         Self {
@@ -1148,6 +1152,8 @@ impl BuildingWorker {
             sst_metas,
             dup_entries,
             ingested,
+            expected_kvs,
+            integrity_check_enabled,
         }
     }
 
@@ -1177,11 +1183,11 @@ impl BuildingWorker {
                             "{} worker-{} failed to build sst files, error: {:?}",
                             self.task_ctx.task_id, self.worker_id, err
                         );
-                        cb(vec![]);
                         self.scheduler.cancel(format!(
                             "{} worker-{} error: {:?}",
                             self.task_ctx.task_id, self.worker_id, err
                         ));
+                        cb(vec![]);
                     }
                 },
                 BuildingWorkerMsg::Ingest { cb } => {
@@ -1217,6 +1223,7 @@ impl BuildingWorker {
             return Err(Error::Canceled);
         }
 
+        self.verify_kv_count()?;
         if self.ingested {
             return Ok(());
         }
@@ -1228,6 +1235,7 @@ impl BuildingWorker {
             );
             let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
             checkpoint_guard.set_worker_ingested(self.worker_id)?;
+            self.ingested = true;
             return Ok(());
         }
 
@@ -1238,9 +1246,10 @@ impl BuildingWorker {
             data_size += sst_meta.uncompressed_size;
             total_kvs += sst_meta.keys;
         }
-        let sst_metas = mem::take(&mut self.sst_metas);
-        self.ingest_sst(sst_metas)?;
-        self.scheduler.add_total_kvs(total_kvs);
+        let mut sst_metas = mem::take(&mut self.sst_metas);
+        let result = self.ingest_sst(&mut sst_metas);
+        self.sst_metas = sst_metas;
+        result?;
 
         let mut wru = 0.0;
         if let (Some(ru_config), Some(keyspace_id)) =
@@ -1273,6 +1282,9 @@ impl BuildingWorker {
 
         let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
         checkpoint_guard.set_worker_ingested(self.worker_id)?;
+        drop(checkpoint_guard);
+        self.ingested = true;
+        self.scheduler.add_total_kvs(total_kvs);
         info!(
             "{} worker-{} finish ingesting, data size: {}, kvs: {}, ru consumption: {}, keyspace id: {:?}, takes {:?}",
             self.task_ctx.task_id,
@@ -1304,7 +1316,8 @@ impl BuildingWorker {
             );
             return Err(Error::Canceled);
         }
-        if !self.sst_metas.is_empty() {
+        if self.ingested || self.expected_kvs.is_some() || !self.sst_metas.is_empty() {
+            self.verify_kv_count()?;
             return Ok(mem::take(&mut self.dup_entries));
         }
         if file_metas.is_empty() {
@@ -1312,7 +1325,13 @@ impl BuildingWorker {
                 "{} worker-{} skip building empty data",
                 self.task_ctx.task_id, self.worker_id
             );
-            return Ok(vec![]);
+            self.expected_kvs = Some(0);
+            return self
+                .checkpoint_store
+                .lock()
+                .unwrap()
+                .update_sst_metas(self.worker_id, vec![], vec![], self.expected_kvs)
+                .map(|()| vec![]);
         }
 
         info!(
@@ -1332,12 +1351,14 @@ impl BuildingWorker {
         let mut sent_count = 0;
         let mut recv_count = 0;
         let mut created_file_count = 0;
+        let mut expected_kvs = 0;
         let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.outer_key_prefix)?;
         let keyspace_id = self.task_ctx.keyspace_id.unwrap_or_default();
 
         let mut errs = vec![];
         while merge_iter.valid() {
-            let batch = self.read_batch(&mut merge_iter, self.config.sst_file_size)?;
+            let (batch, count) = self.read_batch(&mut merge_iter, self.config.sst_file_size)?;
+            expected_kvs += count;
             if batch.is_empty() {
                 break;
             }
@@ -1410,11 +1431,14 @@ impl BuildingWorker {
             self.dup_entries = merge_iter.duplicated_entries;
         }
 
+        self.expected_kvs = Some(expected_kvs);
+        self.verify_kv_count()?;
         let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
         checkpoint_guard.update_sst_metas(
             self.worker_id,
             self.sst_metas.clone(),
             self.dup_entries.clone(),
+            self.expected_kvs,
         )?;
 
         info!(
@@ -1428,8 +1452,24 @@ impl BuildingWorker {
         Ok(mem::take(&mut self.dup_entries))
     }
 
-    fn read_batch(&mut self, merge_iter: &mut MergeIterator, batch_size: usize) -> Result<Vec<u8>> {
+    fn verify_kv_count(&self) -> Result<()> {
+        if self.integrity_check_enabled {
+            crate::checkpoint::BuildingWorkerCtx::verify_kv_count(
+                self.worker_id,
+                self.expected_kvs,
+                &self.sst_metas,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn read_batch(
+        &mut self,
+        merge_iter: &mut MergeIterator,
+        batch_size: usize,
+    ) -> Result<(Vec<u8>, usize)> {
         let mut buf = Vec::with_capacity(batch_size);
+        let mut count = 0;
         let mut pre_range_prefix = vec![];
         let table_prefix_offset = KEYSPACE_PREFIX_LEN - self.task_ctx.inner_key_off.unwrap();
         let split_by_table = self.config.building_worker_num == 1;
@@ -1440,11 +1480,11 @@ impl BuildingWorker {
             let val_len = val.len();
 
             if buf.len() + 2 + key_len + 4 + val_len > buf.capacity() && !buf.is_empty() {
-                return Ok(buf);
+                return Ok((buf, count));
             }
             let range_prefix = range_split_prefix(key, table_prefix_offset, split_by_table);
             if !pre_range_prefix.is_empty() && pre_range_prefix.as_slice() != range_prefix {
-                return Ok(buf);
+                return Ok((buf, count));
             }
             pre_range_prefix = range_prefix.to_vec();
 
@@ -1452,9 +1492,10 @@ impl BuildingWorker {
             buf.extend_from_slice(key);
             buf.put_u32_le(val_len as u32);
             buf.extend_from_slice(val);
+            count += 1;
             merge_iter.next()?;
         }
-        Ok(buf)
+        Ok((buf, count))
     }
 
     fn alloc_file_id(&mut self) -> Result<u64> {
@@ -1582,7 +1623,7 @@ impl BuildingWorker {
         });
     }
 
-    fn ingest_sst(&mut self, mut sst_metas: Vec<SstMeta>) -> Result<()> {
+    fn ingest_sst(&self, sst_metas: &mut [SstMeta]) -> Result<()> {
         if sst_metas.is_empty() {
             return Ok(());
         }
@@ -1596,7 +1637,7 @@ impl BuildingWorker {
         let start = Instant::now();
         let outer_key_prefix = self.task_ctx.outer_key_prefix.to_vec();
         let split_by_table = self.config.building_worker_num == 1;
-        let sst_groups = group_ssts_by_range_prefix(&sst_metas, split_by_table);
+        let sst_groups = group_ssts_by_range_prefix(sst_metas, split_by_table);
         let mut coarse_split_keys = vec![];
         for sst_group in sst_groups {
             coarse_split_keys.extend(gen_split_keys(
@@ -1622,7 +1663,7 @@ impl BuildingWorker {
             let raw_end_key = decode_bytes(&mut encoded_end_key, false).unwrap();
             let inner_start_key = InnerKey::from_outer_key(&raw_start_key);
             let inner_end_key = InnerKey::from_outer_end_key(&raw_end_key);
-            let group_ssts = get_ssts_in_range(&sst_metas, inner_start_key, inner_end_key);
+            let group_ssts = get_ssts_in_range(sst_metas, inner_start_key, inner_end_key);
             if group_ssts.is_empty() {
                 // It's possible that the range between two bound keys has no sst files.
                 continue;
@@ -2248,6 +2289,224 @@ mod tests {
     };
 
     use super::*;
+
+    fn test_building_worker(
+        dir: &std::path::Path,
+        checkpoint: Option<crate::checkpoint::LoadDataCheckpointCtx>,
+    ) -> BuildingWorker {
+        let task_ctx = TaskContext {
+            task_id: "integrity-test".to_string(),
+            start_ts: 1,
+            commit_ts: 2,
+            inner_key_off: Some(KEYSPACE_PREFIX_LEN),
+            outer_key_prefix: api_version::ApiV2::get_txn_keyspace_prefix(42),
+            ..Default::default()
+        };
+        let ctx = crate::task::test_load_data_context(dir.to_owned());
+        let config = LoadDataConfig {
+            sst_file_size: 64,
+            ..Default::default()
+        };
+        let checkpoint = checkpoint
+            .unwrap_or_else(|| crate::checkpoint::LoadDataCheckpointCtx::new(task_ctx.clone()));
+        let dispatcher = crate::dispatcher::Dispatcher::new(
+            config.clone(),
+            ctx.clone(),
+            task_ctx.clone(),
+            checkpoint,
+        );
+        let scheduler = dispatcher.get_scheduler();
+        let storage = scheduler.checkpoint_store.clone();
+        storage
+            .lock()
+            .unwrap()
+            .set_building_worker_count(1)
+            .unwrap();
+        let (_sender, receiver) = tikv_util::mpsc::unbounded();
+        let mut worker = BuildingWorker::new(
+            0,
+            config,
+            ctx,
+            task_ctx,
+            2,
+            1,
+            vec![],
+            receiver,
+            scheduler,
+            storage,
+        );
+        worker.cached_file_ids = (1..=100).rev().collect();
+        worker
+    }
+
+    fn test_input_file(worker: &BuildingWorker, path: PathBuf) -> FileMeta {
+        let pairs: Vec<_> = (0..8u64)
+            .map(|i| {
+                KvPair::new(
+                    encode_index_seek_key(1, 1, &i.to_be_bytes()).into(),
+                    Bytes::from_static(b"value"),
+                    i.to_be_bytes().to_vec().into(),
+                )
+            })
+            .collect();
+        let (first_key, last_key, _, kv_size) =
+            flush_l0_file_to_local(pairs, worker.task_ctx.clone(), path.clone(), 64).unwrap();
+        FileMeta {
+            file_path: path,
+            kv_count: 8,
+            kv_size,
+            first_key,
+            last_key,
+        }
+    }
+
+    #[test]
+    fn test_build_counts_deduplicated_output_and_reuses_it_after_restart() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut worker = test_building_worker(dir.path(), None);
+        // A repeated upload has twice as many physical records as logical KVs.
+        let inputs = vec![
+            test_input_file(&worker, dir.path().join("attempt-1")),
+            test_input_file(&worker, dir.path().join("attempt-2")),
+        ];
+        worker.build(inputs.clone(), vec![], vec![], 0).unwrap();
+        assert_eq!(worker.expected_kvs, Some(8));
+        assert_eq!(
+            worker.sst_metas.iter().map(|sst| sst.keys).sum::<usize>(),
+            8
+        );
+        assert!(worker.sst_metas.len() > 1);
+        let mut checkpoint = worker
+            .checkpoint_store
+            .lock()
+            .unwrap()
+            .load_checkpoint_ctx();
+        assert_eq!(checkpoint.building_workers()[&0].expected_kvs, Some(8));
+
+        // Recovery must reuse the persisted count with its SST list, without counting
+        // again.
+        for input in &inputs {
+            fs::remove_file(&input.file_path).unwrap();
+        }
+        checkpoint.set_is_recover(true);
+        let mut recovered = test_building_worker(dir.path(), Some(checkpoint));
+        recovered.build(inputs.clone(), vec![], vec![], 0).unwrap();
+        assert_eq!(recovered.expected_kvs, Some(8));
+        assert_eq!(recovered.scheduler.states().total_kvs, 0);
+
+        // A completed worker contributes once when the task is recovered, and
+        // repeated ingestion requests must not add its count a second time.
+        let mut storage = recovered.checkpoint_store.lock().unwrap();
+        storage.set_worker_ingested(0).unwrap();
+        let mut ingested_checkpoint = storage.load_checkpoint_ctx();
+        drop(storage);
+        ingested_checkpoint.set_is_recover(true);
+        let mut ingested = test_building_worker(dir.path(), Some(ingested_checkpoint));
+        assert_eq!(ingested.scheduler.states().total_kvs, 8);
+        ingested.ingest().unwrap();
+        ingested.ingest().unwrap();
+        assert_eq!(ingested.scheduler.states().total_kvs, 8);
+
+        recovered.sst_metas.pop();
+        recovered.build(inputs, vec![], vec![], 0).unwrap_err();
+    }
+
+    #[test]
+    fn test_ingest_requires_a_known_count_and_does_not_double_count_empty_workers() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut worker = test_building_worker(dir.path(), None);
+        worker.ingest().unwrap_err();
+        worker.expected_kvs = Some(1);
+        worker.ingest().unwrap_err();
+        worker.expected_kvs = None;
+        worker.build(vec![], vec![], vec![], 0).unwrap();
+        worker.ingest().unwrap();
+        worker.ingest().unwrap();
+        assert!(worker.ingested);
+        assert_eq!(worker.scheduler.states().total_kvs, 0);
+        worker
+            .checkpoint_store
+            .lock()
+            .unwrap()
+            .checkpoint_ctx
+            .verify_integrity(0)
+            .unwrap();
+    }
+
+    #[test]
+    fn test_legacy_worker_reuses_ssts_without_a_new_expected_count() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut worker = test_building_worker(dir.path(), None);
+        let input = test_input_file(&worker, dir.path().join("input"));
+        worker.build(vec![input], vec![], vec![], 0).unwrap();
+        let checkpoint = worker
+            .checkpoint_store
+            .lock()
+            .unwrap()
+            .load_checkpoint_ctx();
+        let mut json = serde_json::to_value(checkpoint).unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .remove("integrity_check_version");
+        json["building_workers_ctx"]["0"]
+            .as_object_mut()
+            .unwrap()
+            .remove("expected_kvs");
+        let mut recovered =
+            test_building_worker(dir.path(), Some(serde_json::from_value(json).unwrap()));
+        assert!(!recovered.integrity_check_enabled);
+        assert_eq!(recovered.expected_kvs, None);
+        recovered.build(vec![], vec![], vec![], 0).unwrap();
+        assert!(!recovered.sst_metas.is_empty());
+    }
+
+    #[test]
+    fn test_build_error_is_visible_before_completion_callback() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut worker = test_building_worker(dir.path(), None);
+        worker.expected_kvs = Some(1);
+        let scheduler = worker.scheduler.clone();
+        let (sender, receiver) = tikv_util::mpsc::unbounded();
+        worker.receiver = receiver;
+        sender
+            .send(BuildingWorkerMsg::Build {
+                start_key: vec![],
+                end_key: vec![],
+                file_metas: vec![],
+                compression_type: 0,
+                cb: Box::new(move |_| {
+                    assert!(scheduler.is_canceled());
+                    assert!(!scheduler.is_finished());
+                }),
+            })
+            .unwrap();
+        sender.send(BuildingWorkerMsg::Cleanup).unwrap();
+        worker.run();
+        assert!(worker.scheduler.is_canceled());
+    }
+
+    #[test]
+    fn test_failed_ingest_checkpoint_does_not_mark_worker_ingested() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut worker = test_building_worker(dir.path(), None);
+        worker.build(vec![], vec![], vec![], 0).unwrap();
+        let temporary =
+            LocalFileCheckpointStorage::get_file_name_by_taskid(worker.task_ctx.task_id.clone())
+                + crate::checkpoint::CHECKPOINT_TMP_FILE_SUFFIX;
+        fs::create_dir(dir.path().join(temporary)).unwrap();
+        worker.ingest().unwrap_err();
+        assert!(!worker.ingested);
+        assert!(
+            !worker
+                .checkpoint_store
+                .lock()
+                .unwrap()
+                .checkpoint_ctx
+                .building_workers()[&0]
+                .ingested
+        );
+        assert!(!worker.scheduler.is_finished());
+    }
 
     #[test]
     fn test_verify_regions_boundary() {

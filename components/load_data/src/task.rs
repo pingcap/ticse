@@ -24,7 +24,7 @@ use cloud_encryption::{EncryptionKey, MasterKey};
 use kvengine::{dfs, table::ChecksumType};
 use pd_client::PdClient;
 use serde_derive::{Deserialize, Serialize};
-use tikv_util::{AsyncSafeRuntime, mpsc::Sender, warn};
+use tikv_util::{AsyncSafeRuntime, error, mpsc::Sender, warn};
 
 use crate::{
     checkpoint::LocalFileCheckpointStorage,
@@ -180,6 +180,25 @@ pub struct TaskContext {
     pub keyspace_id: Option<u32>,
 }
 
+#[cfg(test)]
+/// Creates an isolated load-data context without a running cluster.
+pub fn test_load_data_context(dir: PathBuf) -> LoadDataContext {
+    LoadDataContext {
+        dir,
+        dfs: Arc::new(kvengine::dfs::InMemFs::new()),
+        pd: Arc::new(test_pd_client::TestPdClient::new(1, false)),
+        runtime: Arc::new(AsyncSafeRuntime::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        )),
+        master_key: MasterKey::new(&[0; 32]),
+        encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+    }
+}
+
 #[derive(Clone)]
 pub struct LoadTaskScheduler {
     pub sender: Sender<LoadTaskMsg>,
@@ -201,9 +220,11 @@ impl LoadTaskScheduler {
         drop(states);
 
         let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
-        checkpoint_guard
-            .update_cancel_and_errmsg(true, err)
-            .unwrap();
+        if let Err(err) = checkpoint_guard.update_cancel_and_errmsg(true, err) {
+            // Keep the in-memory cancellation visible even if the disk remains full.
+            error!("failed to persist load data cancellation";
+                "task_id" => &checkpoint_guard.checkpoint_ctx.task_id, "error" => ?err);
+        }
         let task_id = &checkpoint_guard.checkpoint_ctx.task_id;
 
         let ts = Utc::now().timestamp();
@@ -247,6 +268,9 @@ impl LoadTaskScheduler {
 
     pub(crate) fn set_finished(&self, dup_entries: Vec<DuplicateEntry>) {
         let mut states = self.states.write().unwrap();
+        if states.canceled {
+            return;
+        }
         states.finished = true;
         states.duplicated_entries = dup_entries;
     }
