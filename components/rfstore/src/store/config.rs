@@ -31,12 +31,14 @@ use time::Duration as TimeDuration;
 /// - Example (OSS defaults): `256 × 4096`.
 const MAX_BATCH_SIZE_PER_TICK: usize = 256 * 4096;
 const RFENGINE_WAL_BATCH_FRAMING_HEADROOM: ReadableSize = ReadableSize::mb(16);
-// An idle worker can overshoot its target by one entry or append message. The
-// main Raft worker and IO worker can each combine it with almost one more
-// target-sized batch.
 const MAX_RFENGINE_WAL_BATCH_DATA_SIZE: ReadableSize =
     ReadableSize(rfengine::WAL_BATCH_SIZE_LIMIT.0 - RFENGINE_WAL_BATCH_FRAMING_HEADROOM.0);
 
+/// Bounds WAL data after Raft-worker and IO-worker aggregation.
+///
+/// The third batch-sized allowance formerly covered idle-worker aggregation.
+/// Keep it as extra headroom so the accepted configuration range stays
+/// unchanged.
 fn max_raft_wal_batch_data_size(
     raft_entry_max_size: ReadableSize,
     raft_max_size_per_msg: ReadableSize,
@@ -762,16 +764,12 @@ pub struct Config {
     /// if no kv raft log entries exceeds this value, gc will be triggered.
     pub raft_log_gc_no_kv_count: u64,
 
-    pub peer_idle_duration: ReadableDuration,
-
     // Deprecated! This configuration no longer has any effect.
     // It is retained so old configuration files continue to be accepted.
     #[doc(hidden)]
     #[serde(skip_serializing)]
     #[online_config(skip)]
     pub ia_kv_size_discount: f64,
-
-    pub idle_worker_tick_slow: bool,
 
     // Enable kv engine meta persist by diff. Default is false.
     // NOTE: Not support change to disable once enabled.
@@ -942,9 +940,7 @@ impl Default for Config {
             startup_peer_per_batch: 10_000,
             startup_batch_region_threshold: 30_000,
             startup_batch_connected_threshold_percent: 90,
-            peer_idle_duration: ReadableDuration::secs(180),
             ia_kv_size_discount: 0.0,
-            idle_worker_tick_slow: true,
             enable_kv_engine_meta_diff: true,
             kv_engine_meta_diff_rewrite_percent: 20,
             skip_storage_size_metrics_threshold: ReadableSize::mb(50),
@@ -1405,7 +1401,6 @@ impl Config {
             self.aux_worker_max_util = 12;
 
             self.schema_worker_count = self.schema_worker_count.max(2);
-            self.peer_idle_duration = ReadableDuration::secs(5);
         }
 
         let cpu_cores_quota = SysQuota::cpu_cores_quota().ceil() as usize;
@@ -1472,6 +1467,19 @@ pub(crate) fn get_max_apply_pool_size() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_removed_idle_worker_config_keys_are_ignored() {
+        let cfg: Config =
+            toml::from_str("peer-idle-duration = '1s'\nidle-worker-tick-slow = false").unwrap();
+        assert_eq!(cfg, Config::default());
+        let typed = cfg.typed();
+        assert!(!typed.contains_key("peer_idle_duration"));
+        assert!(!typed.contains_key("idle_worker_tick_slow"));
+        let serialized = toml::to_string(&cfg).unwrap();
+        assert!(!serialized.contains("peer-idle-duration"));
+        assert!(!serialized.contains("idle-worker-tick-slow"));
+    }
 
     #[test]
     fn test_cold_region_policy_semantics() {
