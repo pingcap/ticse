@@ -79,7 +79,7 @@ use std::{
 use api_version::{ApiV1, ApiV2, KeyMode, KvFormat};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
-use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, CfName, DATA_CFS};
+use engine_traits::{CfName, DATA_CFS};
 use futures::prelude::*;
 use hex;
 use kvproto::{
@@ -102,7 +102,6 @@ use tikv_kv::{OnAppliedCb, SnapshotExt};
 use tikv_util::{
     Either,
     future::try_poll,
-    quota_limiter::QuotaLimiter,
     time::{Instant, ThreadReadId, duration_to_sec},
     txn_debug,
 };
@@ -207,10 +206,6 @@ pub struct Storage<E: Engine, L: LockManager, F: KvFormat> {
 
     api_version: ApiVersion, // TODO: remove this. Use `Api` instead.
 
-    /// The pre-fairness global quota limiter. `None` is a hard request-path
-    /// bypass used when keyspace fairness is enabled.
-    quota_limiter: Option<Arc<QuotaLimiter>>,
-
     _phantom: PhantomData<F>,
 }
 
@@ -238,7 +233,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Clone for Storage<E, L, F> {
             api_version: self.api_version,
             resource_tag_factory: self.resource_tag_factory.clone(),
             sync_read_stats_reporter: self.sync_read_stats_reporter.clone(),
-            quota_limiter: self.quota_limiter.clone(),
             _phantom: PhantomData,
         }
     }
@@ -292,39 +286,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         feature_gate: FeatureGate,
         region_info_accessor: Option<RegionInfoAccessor>,
     ) -> Result<Self> {
-        Self::from_engine_with_quota(
-            engine,
-            config,
-            read_pool,
-            scheduler_pool,
-            lock_mgr,
-            concurrency_manager,
-            dynamic_switches,
-            flow_controller,
-            reporter,
-            resource_tag_factory,
-            None,
-            feature_gate,
-            region_info_accessor,
-        )
-    }
-
-    /// Creates storage with an explicitly startup-gated legacy quota limiter.
-    pub fn from_engine_with_quota<R: FlowStatsReporter>(
-        engine: E,
-        config: &Config,
-        read_pool: ReadPoolHandle,
-        scheduler_pool: txn::SchedulerPool,
-        lock_mgr: L,
-        concurrency_manager: ConcurrencyManager,
-        dynamic_switches: DynamicConfigs,
-        flow_controller: Arc<FlowController>,
-        reporter: R,
-        resource_tag_factory: ResourceTagFactory,
-        quota_limiter: Option<Arc<QuotaLimiter>>,
-        feature_gate: FeatureGate,
-        region_info_accessor: Option<RegionInfoAccessor>,
-    ) -> Result<Self> {
         assert_eq!(config.api_version(), F::TAG, "Api version not match");
 
         let sync_read_stats_reporter: Arc<dyn Fn(ReadStats) + Send + Sync> = {
@@ -340,7 +301,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             flow_controller,
             reporter,
             resource_tag_factory.clone(),
-            quota_limiter.clone(),
             feature_gate,
             scheduler_pool,
             region_info_accessor,
@@ -359,7 +319,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             api_version: config.api_version(),
             resource_tag_factory,
             sync_read_stats_reporter,
-            quota_limiter,
             _phantom: PhantomData,
         })
     }
@@ -675,7 +634,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         );
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
-        let quota_limiter = self.quota_limiter.clone();
         let runtime_config = self.runtime_config.clone();
 
         self.maybe_report_sync_read_stats();
@@ -707,9 +665,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             },
         }
         let request_task = move |mut execution: GetExecution<E>| async move {
-            let mut quota_sample = quota_limiter
-                .as_ref()
-                .map(|limiter| limiter.new_sample(true));
             let run_in_read_pool = matches!(execution, GetExecution::ReadPool);
             let stage_scheduled_ts = Instant::now();
             let schedule_wait_time = if run_in_read_pool {
@@ -797,18 +752,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         runtime_config,
                     );
                     let res = if snap_store.is_snapshot_sync() {
-                        if let Some(sample) = quota_sample.as_mut() {
-                            let _guard = sample.observe_cpu();
-                            snap_store.get(&key, &mut statistics)
-                        } else {
-                            snap_store.get(&key, &mut statistics)
-                        }
-                    } else if let Some(sample) = quota_sample.as_mut() {
-                        let (cpu_time, result) = sample
-                            .observe_cpu_async(snap_store.get_async(&key, &mut statistics))
-                            .await;
-                        sample.add_cpu_time(cpu_time);
-                        result
+                        snap_store.get(&key, &mut statistics)
                     } else {
                         snap_store.get_async(&key, &mut statistics).await
                     };
@@ -844,15 +788,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     .as_ref()
                     .map_or(0, |v| v.len());
                 record_network_out_bytes(result_len as u64);
-                if let (Some(quota_limiter), Some(mut sample)) = (quota_limiter, quota_sample) {
-                    sample.add_read_bytes(key.len() + result_len);
-                    let quota_delay = quota_limiter.consume_sample(sample, true).await;
-                    if !quota_delay.is_zero() {
-                        TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
-                            .get(CMD)
-                            .inc_by(quota_delay.as_micros() as u64);
-                    }
-                }
                 let stage_finished_ts = Instant::now();
                 let snapshot_wait_time =
                     stage_snap_recv_ts.saturating_duration_since(stage_begin_ts);
@@ -1246,7 +1181,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .new_tag_with_key_ranges(&ctx, raw_key_ranges);
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
-        let quota_limiter = self.quota_limiter.clone();
         let task_id = thread_rng().next_u64();
         #[cfg(feature = "testexport")]
         let task_id = crate::read_pool::test_util::mock_spawn_task_id(
@@ -1257,9 +1191,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let runtime_config = self.runtime_config.clone();
         let res = self.read_pool.spawn_handle_with_options(
             async move {
-                let mut quota_sample = quota_limiter
-                    .as_ref()
-                    .map(|limiter| limiter.new_sample(true));
                 let stage_scheduled_ts = Instant::now();
                 let query_guard = if is_load_based_split_enabled() {
                     Some(ReadQueryGuard::new_batch(
@@ -1323,15 +1254,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             runtime_config,
                         );
                         let mut stats = Statistics::default();
-                        let res = if let Some(sample) = quota_sample.as_mut() {
-                            let (cpu_time, result) = sample
-                                .observe_cpu_async(snap_store.batch_get(&keys, &mut statistics))
-                                .await;
-                            sample.add_cpu_time(cpu_time);
-                            result
-                        } else {
-                            snap_store.batch_get(&keys, &mut statistics).await
-                        };
+                        let res = snap_store.batch_get(&keys, &mut statistics).await;
                         // `Drop` records the query and releases the borrow before
                         // `keys` is moved into the response.
                         drop(query_guard);
@@ -1377,21 +1300,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     SCHED_HISTOGRAM_VEC_STATIC.get(CMD).observe(duration_to_sec(
                         now.saturating_duration_since(command_duration),
                     ));
-
-                    if let (Some(quota_limiter), Some(mut sample)) =
-                        (quota_limiter, quota_sample)
-                    {
-                        let read_bytes = stats.cf_statistics(CF_DEFAULT).flow_stats.read_bytes
-                            + stats.cf_statistics(CF_LOCK).flow_stats.read_bytes
-                            + stats.cf_statistics(CF_WRITE).flow_stats.read_bytes;
-                        sample.add_read_bytes(read_bytes);
-                        let quota_delay = quota_limiter.consume_sample(sample, true).await;
-                        if !quota_delay.is_zero() {
-                            TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
-                                .get(CMD)
-                                .inc_by(quota_delay.as_micros() as u64);
-                        }
-                    }
 
                     let stage_finished_ts = Instant::now();
                     let schedule_wait_time =

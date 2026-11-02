@@ -153,6 +153,8 @@ pub struct ShardMeta {
     /// Should be updated and ONLY be updated when LSM is changed.
     pub seq: u64,
     pub(crate) files: HashMap<u64, FileMeta>,
+    /// SST blob reference IDs mapped directly to physical blob file IDs.
+    pub blob_id_map: HashMap<u64, u64>,
 
     pub(crate) properties: Properties,
     pub base_version: u64,
@@ -248,6 +250,7 @@ impl ShardMeta {
             base_version: snap.base_version,
             data_sequence: snap.data_sequence,
             max_ts: snap.max_ts,
+            blob_id_map: snap.blob_id_map.clone(),
             columnar_table_ids: snap.columnar_table_ids.clone(),
             unconverted_l0s: snap.unconverted_l0s.clone(),
             columnar_l2_snap_version: snap.columnar_l2_snap_version.into(),
@@ -1082,6 +1085,9 @@ impl ShardMeta {
         for delete in comp.get_old_blob_tables() {
             self.delete_file(*delete, 0, FileType::Blob);
         }
+        let retained_files = &self.files;
+        self.blob_id_map
+            .retain(|_, id| retained_files.contains_key(id));
         for create in comp.get_new_blob_tables() {
             self.add_file(create.get_id(), FileMeta::from_blob_table(create));
         }
@@ -1260,6 +1266,7 @@ impl ShardMeta {
             (fm.file_type == FileType::Sst) && (fm.level == 0 || fm.cf == LOCK_CF as i8)
         });
         parent.vector_indexes.clear();
+        parent.blob_id_map.clear();
 
         for i in 0..new_shards_len {
             let (start_key, end_key) = get_splitting_start_end(
@@ -1353,6 +1360,12 @@ impl ShardMeta {
                 new_vec_idx.set_files(files.into());
                 new_shard.vector_indexes.push(new_vec_idx);
             }
+            new_shard.blob_id_map = old
+                .blob_id_map
+                .iter()
+                .filter(|(_, physical_id)| new_shard.files.contains_key(physical_id))
+                .map(|(&reference_id, &physical_id)| (reference_id, physical_id))
+                .collect();
             Self::apply_fts_split_to_new_shard(new_shard, old);
         }
         new_shards
@@ -1675,6 +1688,7 @@ impl ShardMeta {
         snap.set_base_version(self.base_version);
         snap.set_data_sequence(self.data_sequence);
         snap.set_max_ts(self.max_ts);
+        snap.blob_id_map = self.blob_id_map.clone();
         snap.set_columnar_table_ids(self.columnar_table_ids.clone());
         snap.set_columnar_l2_snap_version(self.columnar_l2_snap_version.into_inner());
         self.schema.to_snapshot(&mut snap);
@@ -1919,9 +1933,11 @@ impl ShardMeta {
 
             // clear all files if exists
             parent.files.clear();
+            parent.blob_id_map.clear();
             parent.vector_indexes.clear();
             parent.clear_fts();
             self.files.clear();
+            self.blob_id_map.clear();
             self.vector_indexes.clear();
             self.clear_fts();
             // remove DEL_PREFIXES_KEY property if exists
@@ -1934,6 +1950,9 @@ impl ShardMeta {
             // include source columnar L0s that are already indexed in the source shard.
             self.merge_fts(source);
 
+            crate::table::blobtable::merge_blob_id_maps(&mut self.blob_id_map, &source.blob_id_map)
+                .expect("conflicting blob mappings must be rejected before commit merge");
+            parent.blob_id_map = self.blob_id_map.clone();
             for (&id, source_file) in &source.files {
                 parent.files.insert(id, source_file.clone());
             }
@@ -1972,11 +1991,20 @@ impl ShardMeta {
             );
         }
 
-        if self.range.outer_end == source.range.outer_start {
-            self.range.outer_end = source.range.outer_end.clone();
+        let (outer_start, outer_end) = if self.range.outer_end == source.range.outer_start {
+            (
+                self.range.outer_start.clone(),
+                source.range.outer_end.clone(),
+            )
         } else {
-            self.range.outer_start = source.range.outer_start.clone();
-        }
+            (
+                source.range.outer_start.clone(),
+                self.range.outer_end.clone(),
+            )
+        };
+        // Rebuild the range instead of updating a bound in place, so the cached
+        // `keyspace_id` follows the merged `outer_start`.
+        self.range = ShardRange::from_bytes(outer_start, outer_end);
         self.ver = max(self.ver, source.ver) + 1;
         let source_mem_tbl_version = source.base_version + source.seq;
         let target_mem_tbl_version = self.base_version + sequence;
@@ -3847,6 +3875,42 @@ mod tests {
             "L2 files belonging to other tables should be removed"
         );
         assert_eq!(target.fts_l0_snap_version, source.fts_l0_snap_version);
+    }
+
+    #[test]
+    fn test_commit_merge_updates_keyspace_id_with_merged_range() {
+        let whole_keyspace_meta = |keyspace_id: u32, shard_id: u64| {
+            let mut meta = new_shard_meta_for_range(keyspace_id, 70, 0, 100, shard_id);
+            meta.range = ShardRange::new(
+                &ApiV2::get_txn_keyspace_prefix(keyspace_id),
+                &ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+            );
+            meta
+        };
+
+        // A source on the left moves the merged start into the source keyspace.
+        let mut target = whole_keyspace_meta(43, 20);
+        target.commit_merge(&whole_keyspace_meta(42, 30), 500);
+        assert_eq!(
+            target.range,
+            ShardRange::new(
+                &ApiV2::get_txn_keyspace_prefix(42),
+                &ApiV2::get_txn_keyspace_prefix(44),
+            )
+        );
+        assert_eq!(target.range.keyspace_id, 42);
+
+        // A source on the right keeps the target keyspace.
+        let mut target = whole_keyspace_meta(42, 20);
+        target.commit_merge(&whole_keyspace_meta(43, 30), 500);
+        assert_eq!(
+            target.range,
+            ShardRange::new(
+                &ApiV2::get_txn_keyspace_prefix(42),
+                &ApiV2::get_txn_keyspace_prefix(44),
+            )
+        );
+        assert_eq!(target.range.keyspace_id, 42);
     }
 
     #[test]

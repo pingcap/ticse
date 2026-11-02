@@ -19,19 +19,14 @@ use tidb_query_datatype::{
     codec::table::{CommonHandle, IntHandle},
     expr::{EvalConfig, EvalContext, EvalWarnings},
 };
-use tikv_util::{
-    cpu_observe::CpuObserveFuture,
-    deadline::Deadline,
-    metrics::{NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC, ThrottleType},
-    quota_limiter::QuotaLimiter,
-};
+use tikv_util::{cpu_observe::CpuObserveFuture, deadline::Deadline};
 use tipb::{
     self, Chunk, DagRequest, EncodeType, ExecType, ExecutorExecutionSummary, FieldType,
     SelectResponse, StreamResponse,
 };
 
 use super::{
-    interface::{BatchExecIsDrain, BatchExecutor, CoprRuntimeBudgetRef, ExecuteStats, ScanLimiter},
+    interface::{BatchExecIsDrain, BatchExecutor, CoprRuntimeBudgetRef, ExecuteStats},
     *,
 };
 
@@ -184,10 +179,6 @@ pub struct BatchExecutorsRunner<SS> {
     /// value, the response will be returned early and the the client will
     /// send a new request with the unprocessed range.
     max_resp_size: u64,
-
-    /// The pre-fairness global quota limiter. It is absent when the caller
-    /// hard-disables legacy admission (notably for keyspace fairness).
-    quota_limiter: Option<Arc<QuotaLimiter>>,
 
     /// Optional runtime CPU budget enforced at DAG batch boundaries.
     copr_runtime_budget: Option<CoprRuntimeBudgetRef>,
@@ -386,7 +377,6 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     storage: S,
     extra_storage_accessor: Option<impl RegionStorageAccessor<Storage = S> + 'static>,
     ranges: Vec<KeyRange>,
-    scan_limiter: Option<Arc<dyn ScanLimiter>>,
     config: Arc<EvalConfig>,
     snap: Option<kvengine::SnapAccess>,
     allow_columnar_scanner: bool,
@@ -422,7 +412,6 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     table_scan,
                     ranges,
                     snap,
-                    scan_limiter.clone(),
                     allow_columnar_scanner,
                     reschedule,
                 )?
@@ -458,7 +447,6 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     descriptor.get_desc(),
                     descriptor.get_unique(),
                     fill_extra_common_handles,
-                    scan_limiter.clone(),
                     reschedule,
                 )?
                 .collect_summary(summary_slot_index),
@@ -707,7 +695,6 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     accessor: extra_storage_accessor.clone(),
                     intermediate_channel_index: channel_ids[0],
                     table_scan_child_index: summary_slot_index - 1,
-                    scan_limiter: scan_limiter.clone(),
                     reschedule,
                 };
 
@@ -760,40 +747,8 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
 
 impl<SS: 'static> BatchExecutorsRunner<SS> {
     pub fn from_request<S: Storage<Statistics = SS> + 'static, F: KvFormat>(
-        req: DagRequest,
-        ranges: Vec<KeyRange>,
-        scan_limiter: Option<Arc<dyn ScanLimiter>>,
-        storage: S,
-        extra_storage_accessor: Option<impl RegionStorageAccessor<Storage = S> + 'static>,
-        deadline: Deadline,
-        stream_row_limit: usize,
-        paging_size: Option<u64>,
-        paging_size_bytes: Option<u64>,
-        max_resp_size: u64,
-        snap: Option<kvengine::SnapAccess>,
-        reschedule: ScanRescheduleOptions,
-    ) -> Result<Self> {
-        Self::from_request_with_quota::<S, F>(
-            req,
-            ranges,
-            scan_limiter,
-            storage,
-            extra_storage_accessor,
-            deadline,
-            stream_row_limit,
-            paging_size,
-            paging_size_bytes,
-            max_resp_size,
-            None,
-            snap,
-            reschedule,
-        )
-    }
-
-    pub fn from_request_with_quota<S: Storage<Statistics = SS> + 'static, F: KvFormat>(
         mut req: DagRequest,
         ranges: Vec<KeyRange>,
-        scan_limiter: Option<Arc<dyn ScanLimiter>>,
         storage: S,
         extra_storage_accessor: Option<impl RegionStorageAccessor<Storage = S> + 'static>,
         deadline: Deadline,
@@ -801,7 +756,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         paging_size: Option<u64>,
         paging_size_bytes: Option<u64>,
         max_resp_size: u64,
-        quota_limiter: Option<Arc<QuotaLimiter>>,
         snap: Option<kvengine::SnapAccess>,
         reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
@@ -827,7 +781,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             storage,
             extra_storage_accessor,
             ranges,
-            scan_limiter,
             config.clone(),
             snap,
             paging_size_bytes.is_none(),
@@ -903,7 +856,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             paging_size,
             paging_size_bytes,
             max_resp_size,
-            quota_limiter,
             copr_runtime_budget: None,
             intermediate_channels,
             reserved_intermediate_results: None,
@@ -975,17 +927,8 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
 
         loop {
             let mut chunk = Chunk::default();
-            let quota_limiter = self.quota_limiter.clone();
-            let mut quota_sample = quota_limiter
-                .as_ref()
-                .map(|quota_limiter| quota_limiter.new_sample(true));
-            // Preserve CPU observation for the RC runtime budget even when the
-            // legacy quota path is hard-disabled.
-            let observe_cpu = quota_sample
-                .as_ref()
-                .is_some_and(|sample| sample.cpu_limit_enabled())
-                || self.copr_runtime_budget.is_some();
-            let (drained, record_len, read_bytes_len) = {
+            let observe_cpu = self.copr_runtime_budget.is_some();
+            let (drained, record_len, _read_bytes_len) = {
                 let (cpu_time, res) = CpuObserveFuture::new_with_enabled(
                     self.internal_handle_request(
                         false,
@@ -998,27 +941,12 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                     observe_cpu,
                 )
                 .await;
-                if let Some(sample) = quota_sample.as_mut() {
-                    sample.add_cpu_time(cpu_time);
-                }
                 if let Some((budget, cpu_delta_us)) = self.copr_runtime_batch(cpu_time) {
                     budget.on_batch(cpu_delta_us).await?;
                 }
                 let (drained, record_len, read_bytes_len) = res?;
                 (drained, record_len, read_bytes_len)
             };
-
-            if let (Some(quota_limiter), Some(mut sample)) = (quota_limiter, quota_sample) {
-                if read_bytes_len > 0 {
-                    sample.add_read_bytes(read_bytes_len);
-                }
-                let quota_delay = quota_limiter.consume_sample(sample, true).await;
-                if !quota_delay.is_zero() {
-                    NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
-                        .get(ThrottleType::dag)
-                        .inc_by(quota_delay.as_micros() as u64);
-                }
-            }
 
             if self.paging_size_bytes.is_some() {
                 scanned_bytes_all = self.out_most_executor.peek_scanned_bytes_sum();
@@ -1638,7 +1566,6 @@ mod tests {
         BatchExecutorsRunner::from_request::<_, ApiV1>(
             req,
             vec![],
-            None,
             MockStorage(Region::default(), vec![]),
             Some(MockRegionStorageAccessor::with_expect_mode()),
             Deadline::from_now(Duration::from_secs(300)),
@@ -1894,7 +1821,6 @@ mod tests {
                 MockStorage(Region::default(), vec![]),
                 Some(MockRegionStorageAccessor::with_expect_mode()),
                 vec![],
-                None,
                 Arc::new(cfg.clone()),
                 None,
                 true,

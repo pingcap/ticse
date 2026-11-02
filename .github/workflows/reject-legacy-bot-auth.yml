@@ -1,0 +1,29 @@
+name: Reject legacy bot authentication
+
+on:
+  pull_request:
+  push:
+    branches: [cloud-engine]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reject legacy bot credentials in workflows and actions
+        shell: bash
+        run: |
+          # Character classes keep the check from matching its own pattern.
+          if grep -rnE 'GIT_ACTION[_]BOT|curl -u tidbcloud[-]bot' .github/; then
+            echo "::error::Use a scoped GitHub App installation token or github.token."
+            exit 1
+          else
+            status=$?
+            if [ "$status" -ne 1 ]; then
+              exit "$status"
+            fi
+          fi

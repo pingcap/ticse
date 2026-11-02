@@ -400,9 +400,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         if let Some(pool) = self.stats_pool.take() {
             pool.shutdown_background();
         }
-        if let Some(read_pool) = self.read_pool.take() {
-            read_pool.shutdown();
-        }
+        drop(self.read_pool.take());
         if let Some(mut runtime) = self.scheduler_runtime.take() {
             runtime.shutdown();
         }
