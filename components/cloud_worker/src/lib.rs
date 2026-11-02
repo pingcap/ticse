@@ -10,6 +10,7 @@ pub mod local_gc;
 mod metrics;
 pub mod native_br; // pub for tests.
 mod remote_cop;
+mod remote_cop_batch;
 mod schema_manager;
 mod server;
 mod txn_chunk;
@@ -39,6 +40,7 @@ use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use cloud_server::fatal;
 use dashmap::DashMap;
 use kvengine::{
+    compaction::prefetch::SegmentFetcher,
     context::{IaCtx, new_meta_file_cache},
     dfs::{DFSConfig, Dfs},
     ia::{manager::IaManager, util::IaConfig},
@@ -408,6 +410,7 @@ fn start_server_impl(
 
     let ia_ctx = create_ia_ctx(&config, dfs.clone(), thread_pool.handle(), &memory_limiter)
         .expect("create IA context failed");
+    let segment_fetcher = SegmentFetcher::new(dfs.clone(), config.ia.dfs_concurrency);
 
     run_local_gc(&config, &ia_ctx, running_ctl.handle());
 
@@ -490,6 +493,7 @@ fn start_server_impl(
         compaction_limiter,
         txn_chunk_manager,
         ia_ctx,
+        segment_fetcher,
         read_columnar: config.read_columnar,
         meta_file_cache,
         http_client,
@@ -501,7 +505,7 @@ fn start_server_impl(
         strict_file_memory_quota_wait_timeout,
     });
     let memory_pressure_observer = spawn_memory_pressure_observer(&ctx);
-    let acceptor = security_mgr.acceptor(incoming).unwrap();
+    let acceptor = security_mgr.acceptor_with_cn_check(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
 
     if config.schema_manager.enabled {
@@ -1043,6 +1047,32 @@ async fn register_compactor_to_store(
 #[macro_use]
 extern crate serde_derive;
 
+/// `[compaction-streaming]`: remote compactions read their inputs by segment
+/// instead of downloading them whole.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+#[serde(deny_unknown_fields)]
+pub struct CompactionStreamingConfig {
+    /// Default true. `false` downloads every input whole. How far each read
+    /// stream reads ahead is set per stream in `kvengine::open_inputs`.
+    pub enabled: bool,
+    /// Requests whose streamable inputs total less than this download every
+    /// input whole. Default 128 MiB: below it, the extra GETs and read-ahead
+    /// waits slow the compaction more than streaming saves, since a streaming
+    /// request also reserves ~96 MiB of fixed output terms.
+    pub min_streamed_input_size: ReadableSize,
+}
+
+impl Default for CompactionStreamingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_streamed_input_size: ReadableSize::mb(128),
+        }
+    }
+}
+
 /// Restart-only storage backend for the IA main segment queue.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -1153,6 +1183,7 @@ pub struct Config {
     pub coprocessor_fairness: tikv::config::FairnessConfig,
     pub coprocessor_limiter: CoprocessorLimiterConfig,
     pub compaction_limiter: CompactionLimiterConfig,
+    pub compaction_streaming: CompactionStreamingConfig,
     pub write_sst_limiter: WriteSstLimiterConfig,
     pub load_data: LoadDataWorkerConfig,
     pub schema_manager: SchemaManagerConfig,
@@ -1208,6 +1239,7 @@ impl Default for Config {
             coprocessor_keyspace_metrics: false,
             coprocessor_limiter: CoprocessorLimiterConfig::default(),
             compaction_limiter: CompactionLimiterConfig::default(),
+            compaction_streaming: CompactionStreamingConfig::default(),
             write_sst_limiter: WriteSstLimiterConfig::default(),
             load_data: LoadDataWorkerConfig::default(),
             schema_manager: SchemaManagerConfig::default(),
@@ -1298,6 +1330,20 @@ impl Config {
         self.write_sst_limiter.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.resource_metering.validate()?;
+        // Zero permits means `acquire().await` never returns, so every streaming
+        // compaction would hang on its first segment.
+        if self.compaction_streaming.enabled && self.ia.dfs_concurrency == 0 {
+            return Err(
+                "ia.dfs-concurrency must be positive when compaction-streaming is enabled".into(),
+            );
+        }
+        // A non-positive size cuts zero-length segments, which only a
+        // `debug_assert` would catch.
+        if self.compaction_streaming.enabled && self.ia.segment_size <= 0 {
+            return Err(
+                "ia.segment-size must be positive when compaction-streaming is enabled".into(),
+            );
+        }
         if self.ia_segment_store == IaSegmentStore::Memory {
             if !self.is_ia_enabled() || self.ia.dynamic_capacity {
                 return Err(
@@ -1587,5 +1633,29 @@ report-wru = false
         let dumped = toml::to_string_pretty(&cfg).unwrap();
         assert!(!dumped.contains("\nreport-wru = true"));
         assert!(dumped.contains("[load-data]\nreport-wru = false"));
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_dfs_concurrency_with_streaming_on() {
+        // Streaming is on by default.
+        let mut cfg = Config::default();
+        cfg.validate().unwrap();
+        cfg.ia.dfs_concurrency = 0;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("dfs-concurrency"), "unexpected error: {}", err);
+
+        // Streaming off: nothing acquires a permit, so zero is harmless.
+        let mut cfg: Config = toml::from_str("[compaction-streaming]\nenabled = false\n").unwrap();
+        cfg.ia.dfs_concurrency = 0;
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn test_validate_rejects_non_positive_segment_size_with_streaming_on() {
+        let mut cfg = Config::default();
+        cfg.validate().unwrap();
+        cfg.ia.segment_size = 0;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("segment-size"), "unexpected error: {}", err);
     }
 }

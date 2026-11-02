@@ -1,4 +1,16 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     collections::HashMap,
@@ -16,7 +28,7 @@ use kvengine::{
     dfs::DFSConfig,
     ia::util::IaConfig,
     metrics::{
-        ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
+        ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC,
         ENGINE_STORAGE_CLASS_TRANSITION_COUNTER, ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER,
     },
     table::blobtable::builder::BlobTableBuildOptions,
@@ -1460,7 +1472,12 @@ impl WorkloadStats {
         let unique_ddl = UNIQUE_TABLE_DDL_COUNTER.load(Ordering::SeqCst);
         let async_shards = ASYNC_SHARD_COUNTER.load(Ordering::SeqCst);
         let remote_compact_exceed_memory_limit =
-            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.get();
+            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC
+                .lower_bound
+                .get()
+                + ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC
+                    .measured
+                    .get();
         let backup_count = NATIVE_BR_BACKUP_SUCCESS.get();
         let alter_tables = (
             ALTER_TABLE_NON_IA_COUNTER.load(Ordering::SeqCst),

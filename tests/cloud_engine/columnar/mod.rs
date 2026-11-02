@@ -1,4 +1,16 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 mod copr;
 mod fts;
@@ -2215,6 +2227,123 @@ fn test_columnar_scan_with_filter() {
         let str_val = gen_str_val(i);
         assert_eq!(columns[1].get_not_null_value(i), &str_val);
     }
+}
+
+#[test]
+fn test_columnar_scan_with_commit_ts_filter() {
+    let node_id = alloc_node_id();
+    let (cluster, schema, keyspace_id) = prepare_columnar_cluster(node_id);
+    let kvengine = cluster.get_kvengine(node_id);
+    let mut client = cluster.new_client();
+    let before_insert_ts = client.get_ts().into_inner();
+    let ctx = Mutex::new(EvalContext::default());
+    client.put_kv(
+        0..1000,
+        |i| gen_row_key(keyspace_id, schema.table_id, i),
+        |i| gen_row_val(&ctx, i),
+    );
+    let shard_id = wait_columnar_built(&kvengine, schema.table_id);
+    let shard = kvengine.get_shard(shard_id).unwrap();
+    let read_ts = client.get_ts().into_inner();
+
+    // Small inputs remain in L0/L1 until compaction is explicitly requested.
+    let query = format!("major_compact=true&columnar=true&region_id={}", shard_id);
+    let dfs = cluster.get_dfs().unwrap();
+    for store in cluster.get_pd_client().get_all_stores(true).unwrap() {
+        dfs.get_runtime()
+            .block_on(test_cloud_server::util::request_major_compact_on_store(
+                &store, &query, false,
+            ));
+    }
+
+    // Filter on the hidden version column while projecting regular columns.
+    let version_columns = vec![schema.version_column.clone()];
+    let expr = build_where_expr(
+        &version_columns,
+        schema.version_column.get_column_id(),
+        before_insert_ts as i64,
+    );
+    let mut table_scan = tipb::Executor::default();
+    table_scan
+        .mut_tbl_scan()
+        .set_columns(version_columns.into());
+    let scan_ctx = TableScanCtx::new(table_scan, vec![expr]);
+
+    // Wait for all written data to reach indexed L2 files, then verify that
+    // commit_ts pruning skips every pack without feeding rows into MVCC.
+    must_wait(
+        || {
+            let snap = shard.new_snap_access();
+            let mut reader = snap
+                .new_columnar_mvcc_reader_without_pack_clean_read(
+                    schema.table_id,
+                    &schema.columns,
+                    Some(&scan_ctx),
+                    read_ts,
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            block_on(reader.set_unbounded_handle_range()).unwrap();
+            let mut block = columnar::Block::new(&schema);
+            let rows = block_on(reader.read_block(&mut block, usize::MAX)).unwrap();
+            let stats = reader.runtime_stats();
+            rows == 0
+                && stats.rough_check_total_packs > 0
+                && stats.rough_check_skipped_packs == stats.rough_check_total_packs
+                && stats.mvcc_input_rows == 0
+        },
+        10,
+        || "commit_ts filter did not skip all L2 packs".to_string(),
+    );
+
+    // An unfiltered scan of the same table still sees all committed rows.
+    let snap = shard.new_snap_access();
+    let mut reader = snap
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            schema.table_id,
+            &schema.columns,
+            None,
+            read_ts,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    block_on(reader.set_unbounded_handle_range()).unwrap();
+    let mut block = columnar::Block::new(&schema);
+    assert_eq!(
+        block_on(reader.read_block(&mut block, usize::MAX)).unwrap(),
+        1000
+    );
+
+    // Signed negative bounds must not prune unsigned commit timestamps.
+    let version_columns = vec![schema.version_column.clone()];
+    let mut expr = build_where_expr(&version_columns, schema.version_column.get_column_id(), -1);
+    expr.set_sig(tipb::ScalarFuncSig::GtInt);
+    let mut table_scan = tipb::Executor::default();
+    table_scan
+        .mut_tbl_scan()
+        .set_columns(version_columns.into());
+    let scan_ctx = TableScanCtx::new(table_scan, vec![expr]);
+    let mut reader = snap
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            schema.table_id,
+            &schema.columns,
+            Some(&scan_ctx),
+            read_ts,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    block_on(reader.set_unbounded_handle_range()).unwrap();
+    block.reset();
+    assert_eq!(
+        block_on(reader.read_block(&mut block, usize::MAX)).unwrap(),
+        1000
+    );
+    let stats = reader.runtime_stats();
+    assert!(stats.rough_check_total_packs > 0);
+    assert_eq!(stats.rough_check_skipped_packs, 0);
 }
 
 fn build_where_expr(cols: &[ColumnInfo], col_id: i64, val: i64) -> tipb::Expr {

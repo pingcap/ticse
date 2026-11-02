@@ -727,6 +727,16 @@ Why:
 - Values above a threshold are stored in BlobTable.
 - Main LSM stores a BlobRef pointing to (file id, offset, length).
 - Blob data is fetched on demand during reads.
+- `Snapshot.blob_id_map` maps the IDs in SST references to physical blob file
+  IDs after packed-backup migration. Missing entries mean identity. `ShardMeta`
+  persists the map; `BlobTables` keeps it with physical table handles. Readers
+  resolve through `get_by_ref` while retaining the original reference for
+  decryption. File inventories, IA, and GC always use physical IDs.
+- Preserve mappings through snapshots, initial flush, split/merge, and ordinary
+  SST rewrites. Major compaction consumes them and drops entries with the old
+  blob files. Row and columnar major requests carry mappings under the existing
+  compactor protocol v3. Upgrade nodes and workers before enabling blob storage
+  or restoring mapped backups.
 
 ### 11.2 Blob Table Build
 
@@ -957,14 +967,25 @@ Why:
 
 ### 15.4 Safe Point Integration
 
-- Compaction uses GC safe point to drop old versions.
-- Prefer API v2 safe points; fallback to v1 when allowed.
-- Keyspace id is derived from shard range prefix.
+- Compaction resolves effective safe points through
+  [`get_gc_safe_point`](src/compaction.rs). Keyspace id comes from the shard range
+  prefix; raw scope safe points are for metrics.
+- Watch returns zero for missing scopes, including default. Known unified-GC
+  scopes use null's point when present, otherwise their own. Complete polling
+  snapshots retain the default-missing fallback to null.
+- Engine construction fixes Watch or polling mode. Watch readers may observe
+  partial cache publication. Received PD states replace earlier values in order,
+  including lower safe points. The cache is not a historical high-water mark;
+  accepting a decrease cannot restore deleted data or retract issued compactions.
 
 Why:
 
-- GC must respect transactional visibility across keyspaces;
-- Safe point is globally coordinated but applied locally during compaction.
+- Initial Watch state may span multiple responses. The default keyspace (ID 0)
+  can use independent GC and is distinct from the null scope used for unified GC.
+  Its absence does not establish its GC mode; using null's point before its own
+  state arrives could prematurely delete versions it still needs.
+- Safe partial publication relies on PD's authoritative safe points and fixed
+  keyspace GC modes. Runtime GC-mode changes are unsupported.
 
 ### 15.5 Remote Compaction
 
@@ -1046,6 +1067,44 @@ Why:
 - `trim_over_bound` removes data outside shard range.
 - Both are implemented as specialized compactions to keep metadata consistent.
 
+### 16.6 Compaction Input Streaming (`compaction/prefetch.rs`)
+
+- With `[compaction-streaming] enabled` (default true) and at least
+  `min-streamed-input-size` of streamable input, a remote L0, L1Plus or Major
+  compaction reads its L1+ SSTs and blob tables by segment, using IA's segment
+  layout but no IA cache, instead of downloading them whole; L0 tables and
+  in-place rewrites load whole.
+- `CompactionRequest::streamed_input_metas()` is the one list of streamed inputs. The
+  worker gate, `open_inputs` and `estimated_peak_memory` all use it, so what
+  the MemoryLimiter reserves and what compaction reads cannot disagree.
+- Each read stream (one level's data blocks, its old-version data blocks, or
+  one blob table) has one `PrefetchBuffer` whose cursor only moves forward.
+  Its read-ahead follows how fast it is read: the deepest level of the
+  compaction reads further ahead than the levels above it, an old-version
+  region at most 2, and a blob table by how many bottom-level SSTs its key
+  range spans (`sst_read_ahead_segments`, `blob_read_ahead_segments`).
+  A failed segment read on an SST input panics, as on the online IA read path.
+- A streaming compaction reserves `estimated_peak_memory`, sized from the inputs'
+  meta tails; any other compaction reserves `input_size * 2`. A key's
+  old-version block is bounded by the SST property `old_kv_size`, so an input
+  written before it makes the request read whole. Unless a Major without blob
+  output reads the blobs back inline, `old_blob_size` is taken out of that
+  bound and one ref per old entry is added back. A Major that reads blobs back
+  inline (blob output off, or `min_blob_size` raised above an input blob
+  table's) reserves at least `input_size * 2`. Above the MemoryLimiter
+  capacity the estimate is clamped so the request runs alone.
+- Every compaction keeps at most `max-inflight-upload-size` of uploads in
+  flight.
+
+Why:
+
+- Memory per compaction follows the read-ahead windows and the output instead
+  of the input size.
+- `old_kv_size` counts blob refs at the blob's length, which a compaction
+  that keeps the refs never holds; `old_blob_size` sizes the history without
+  the blobs, per file, so a blob ref in one input does not cut another
+  input's inline history.
+
 ## 17. Columnar Pipeline And Schema Files
 
 ### 17.1 SchemaFile Role
@@ -1068,7 +1127,13 @@ Why:
 - Columnar file properties persist `origin_fid`, the file ID used to derive
   encrypted pack IVs. Readers fall back to the current physical file ID for
   legacy files that predate this property.
-- Special columns exist for handle and MVCC version.
+- Special columns exist for handle and MVCC version. Version metadata and
+  buffers retain ID `-1024`; read projections, predicates and FFI also accept
+  TiDB's commit timestamp ID `-5`. Both IDs resolve to the dedicated version
+  slot, never a regular/default-valued column, and disable pack clean read.
+- L2 pack min-max indexes include the unsigned MVCC commit timestamp column,
+  excluding deleted rows as for regular columns. Missing indexes in older files
+  conservatively retain packs during predicate filtering.
 - Metadata section maps tables and columns to pack offsets.
 - Table metadata can carry pack-level MVCC flags for delete markers and
   repeated handles. Readers must ignore missing or malformed flags and fall
@@ -1630,9 +1695,9 @@ Why:
   release unused reservations and protection.
 - Stores a local "meta file" for quick access to table metadata.
 - IA futures polled directly by TiKV read or scheduler pools must remain
-  executor-neutral because those pools can use either Tokio or Yatp. Use the
-  global async timer helpers for sleeps and deadlines instead of ambient Tokio
-  timers.
+  executor-neutral because the read pool runs on Yatp and the scheduler pool can
+  use either Tokio or Yatp. Use the global async timer helpers for sleeps and
+  deadlines instead of ambient Tokio timers.
 - Tokio-specific IA and DFS work must cross an explicit runtime boundary. A
   scoped `enter_runtime()` may select the IA runtime for `tokio::spawn`, but it
   does not move the surrounding future off its caller's executor; any work

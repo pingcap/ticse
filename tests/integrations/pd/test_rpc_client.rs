@@ -619,3 +619,20 @@ fn test_cluster_version() {
     emit_heartbeat();
     assert!(feature_gate.can_enable(feature_c));
 }
+
+#[test]
+fn test_gc_watch_reports_unimplemented_on_receive() {
+    use pd_client::PdClient;
+
+    let runtime = setup_runtime();
+    let _guard = runtime.enter();
+    let server = MockServer::new(1);
+    let client = new_client(server.bind_addrs(), None);
+    // The generated old-PD service can create the RPC handle successfully but
+    // reports unsupported capability only when its first response is received.
+    let mut stream = block_on(client.watch_gc_states()).unwrap();
+    let response = block_on(tokio::time::timeout(Duration::from_secs(5), stream.next()))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(response, Err(PdError::Incompatible)));
+}

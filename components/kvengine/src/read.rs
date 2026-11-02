@@ -62,8 +62,8 @@ use crate::{
             ColumnarMvccReader, ColumnarPackCleanReader, ColumnarReader, ColumnarRowTableReader,
             ColumnarRuntimeStats, ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
             HybridBatch, HybridMaterializationPlan, HybridMergeReader, HybridMvccReader,
-            HybridSourceReader, RowMvccReader, VERSION_COL_ID, decode_exclusive_end_int_handle,
-            filter::TableScanCtx,
+            HybridSourceReader, RowMvccReader, decode_exclusive_end_int_handle,
+            filter::TableScanCtx, is_version_column,
         },
         fts::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache, FtsJoinReader,
@@ -616,7 +616,7 @@ impl SnapAccessCore {
         let data = shard.get_data();
         // Blob values are resolved while iterating WRITE_CF, so async (IA) blob
         // tables require the async read path too.
-        let is_sync = data.is_sync() && data.blob_tbl_map.values().all(|t| t.is_sync());
+        let is_sync = data.is_sync() && data.blob_tbl_map.files.values().all(|t| t.is_sync());
         let storage_class_spec = shard.get_storage_class_spec();
         Self {
             tag: shard.tag(),
@@ -772,7 +772,7 @@ impl SnapAccessCore {
     /// remote IO.
     fn new_blob_prefetcher(&self, reversed: bool) -> Option<BlobPrefetcher> {
         let blob_tbl_map = &self.data.blob_tbl_map;
-        if blob_tbl_map.is_empty() || blob_tbl_map.values().any(|tbl| !tbl.is_sync()) {
+        if blob_tbl_map.files.is_empty() || blob_tbl_map.files.values().any(|tbl| !tbl.is_sync()) {
             return None;
         }
         Some(BlobPrefetcher::new(
@@ -827,7 +827,7 @@ impl SnapAccessCore {
         let blob_table = self
             .data
             .blob_tbl_map
-            .get(&blob_ref.fid)
+            .get_by_ref(&blob_ref)
             .unwrap_or_else(|| {
                 panic!(
                     "[{}] blob table not found {:?}, blob table id: {}",
@@ -1416,7 +1416,8 @@ impl SnapAccessCore {
             snap.mut_l0_creates().push(v.to_l0_create());
             l0_ids.insert(v.id());
         }
-        for (k, v) in self.data.blob_tbl_map.iter() {
+        snap.blob_id_map = self.data.blob_tbl_map.id_map.clone();
+        for (k, v) in self.data.blob_tbl_map.files.iter() {
             assert_eq!(k, &v.id());
             count += 1;
             // FIXME: Overlap check
@@ -2230,7 +2231,11 @@ impl SnapAccessCore {
         }
         let columns = columns
             .iter()
-            .filter(|c| !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64)
+            .filter(|c| {
+                !c.get_pk_handle()
+                    && c.get_column_id() != HANDLE_COL_ID as i64
+                    && !is_version_column(c.get_column_id())
+            })
             .cloned()
             .collect::<Vec<_>>();
         let schema_buf = SchemaBuf::new(
@@ -2613,7 +2618,7 @@ impl SnapAccessCore {
         }
 
         let blob_tbls =
-            (!self.data.blob_tbl_map.is_empty()).then(|| self.data.blob_tbl_map.clone());
+            (!self.data.blob_tbl_map.files.is_empty()).then(|| self.data.blob_tbl_map.clone());
         let row_reader = RowMvccReader::new(
             schema.clone(),
             iters,
@@ -3094,7 +3099,7 @@ impl SnapAccessCore {
             }
         }
         let mut blob_tables = vec![];
-        for blob_table in self.data.blob_tbl_map.values() {
+        for blob_table in self.data.blob_tbl_map.files.values() {
             if !blob_table.is_sync() && blob_table.data_bound().overlap_bound(data_bound) {
                 blob_tables.push(blob_table.clone());
             }
@@ -3374,7 +3379,7 @@ impl Iterator {
         let blob_table = self
             .data
             .blob_tbl_map
-            .get(&blob_ref.fid)
+            .get_by_ref(&blob_ref)
             .unwrap_or_else(|| {
                 panic!("blob table not found, blob_ref: {:?}", blob_ref);
             });
@@ -3670,7 +3675,7 @@ fn columns_allow_pack_clean_read(columns: &[ColumnInfo]) -> bool {
     columns.iter().all(|col| {
         !col.get_pk_handle()
             && col.get_column_id() != HANDLE_COL_ID as i64
-            && col.get_column_id() != VERSION_COL_ID as i64
+            && !is_version_column(col.get_column_id())
     })
 }
 
@@ -4389,6 +4394,15 @@ impl BlockResult {
         // only enabled when the projection excludes handle/pk_handle/version.
         let handle_data = reader.ffi_read_handle();
         let version_data = reader.ffi_read_version();
+        // Only distinct projected aliases need separate ownership. Single-alias
+        // requests keep moving the existing buffer without a copy.
+        let mut version_ids = reader
+            .lm_columns
+            .iter()
+            .map(|column| column.get_column_id())
+            .filter(|&id| is_version_column(id));
+        let first_version_id = version_ids.next();
+        let second_version_id = version_ids.find(|id| Some(*id) != first_version_id);
         let mut columns = HashMap::with_capacity(schema.columns.len());
         for col_info in &schema.columns {
             let col_id = col_info.get_column_id();
@@ -4396,6 +4410,9 @@ impl BlockResult {
                 continue;
             }
             columns.insert(col_id, reader.ffi_read_column(col_id));
+        }
+        if let Some(second_version_id) = second_version_id {
+            columns.insert(second_version_id, version_data.clone());
         }
         let handle_column_id = schema.handle_column.get_column_id();
         let version_column_id = schema.version_column.get_column_id();
@@ -4418,8 +4435,11 @@ impl BlockResult {
         if col_id == self.handle_column_id {
             return std::mem::take(&mut self.handle_data);
         }
-        if col_id == self.version_column_id {
-            return std::mem::take(&mut self.version_data);
+        if col_id == self.version_column_id || is_version_column(col_id) {
+            return self
+                .columns
+                .remove(&col_id)
+                .unwrap_or_else(|| std::mem::take(&mut self.version_data));
         }
         if let Some(col_info) = self.schema.find_column_by_id(col_id) {
             if col_info.get_pk_handle() {
@@ -4623,7 +4643,11 @@ impl CloudColumnarReader {
         let table_schema = schema_file.get_table(table_id).unwrap();
         let lm_columns = columns.to_vec();
         let mut columns = columns.to_vec();
-        columns.retain(|c| !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64);
+        columns.retain(|c| {
+            !c.get_pk_handle()
+                && c.get_column_id() != HANDLE_COL_ID as i64
+                && !is_version_column(c.get_column_id())
+        });
         let schema_buf = SchemaBuf::new(
             table_id,
             table_schema.handle_column.clone(),
@@ -4942,10 +4966,10 @@ impl CloudColumnarReader {
             ));
         }
 
-        let mut early_column_ids = early_column_ids.iter().copied().collect::<HashSet<_>>();
-        if early_column_ids.remove(&(HANDLE_COL_ID as i64)) {
-            early_column_ids.insert(self.schema.handle_column.get_column_id());
-        }
+        let early_column_ids = early_column_ids
+            .iter()
+            .map(|&id| self.resolve_early_column_id(id))
+            .collect::<HashSet<_>>();
         self.validate_lm_projection(&early_column_ids)?;
         if self.ensure_hybrid_reader(&early_column_ids)? && self.init_hybrid_for_read()? {
             let hybrid = self
@@ -5055,10 +5079,10 @@ impl CloudColumnarReader {
             );
             return Ok(false);
         }
-        let mut early_column_ids = early_column_ids.iter().copied().collect::<HashSet<_>>();
-        if early_column_ids.remove(&(HANDLE_COL_ID as i64)) {
-            early_column_ids.insert(self.schema.handle_column.get_column_id());
-        }
+        let early_column_ids = early_column_ids
+            .iter()
+            .map(|&id| self.resolve_early_column_id(id))
+            .collect::<HashSet<_>>();
         self.validate_lm_projection(&early_column_ids)?;
         self.check_hybrid_lm_eligible(&early_column_ids)
     }
@@ -5089,13 +5113,7 @@ impl CloudColumnarReader {
     }
 
     pub fn ffi_read_early_column(&mut self, batch_id: u64, column_id: i64) -> Result<Vec<u8>> {
-        // TiFlash identifies an integer handle as HANDLE_COL_ID, while CSE's
-        // schema keeps the actual primary-key column ID in the pending projection.
-        let column_id = if column_id == HANDLE_COL_ID as i64 {
-            self.schema.handle_column.get_column_id()
-        } else {
-            column_id
-        };
+        let column_id = self.resolve_early_column_id(column_id);
         let pending = self.pending_lm_batch.as_ref().ok_or_else(|| {
             crate::Error::Other(
                 "no late-materialization batch is pending"
@@ -5387,6 +5405,18 @@ impl CloudColumnarReader {
         Ok(())
     }
 
+    // Pending early projections use schema IDs for both special slots. TiFlash
+    // can request the handle alias or either version alias when reading them.
+    fn resolve_early_column_id(&self, column_id: i64) -> i64 {
+        if column_id == HANDLE_COL_ID as i64 {
+            self.schema.handle_column.get_column_id()
+        } else if is_version_column(column_id) {
+            self.schema.version_column.get_column_id()
+        } else {
+            column_id
+        }
+    }
+
     fn validate_lm_projection(&self, early_column_ids: &HashSet<i64>) -> Result<()> {
         for column_id in early_column_ids {
             if *column_id != self.schema.handle_column.get_column_id()
@@ -5482,7 +5512,11 @@ impl CloudColumnarReader {
         data
     }
 
+    /// Serializes a projected column, accepting both version column IDs.
     pub fn ffi_read_column(&mut self, col_id: i64) -> Vec<u8> {
+        if is_version_column(col_id) {
+            return self.ffi_read_version();
+        }
         let start = Instant::now_coarse();
         let mut data = vec![];
         let col_info = self.schema.find_column_by_id(col_id).unwrap();
@@ -6502,7 +6536,13 @@ mod tests {
             ShardCf::new(LOCK_CF),
             ShardCf::new(EXTRA_CF),
         ]);
-        builder.set_blob_tbls(blobs.into_iter().map(|t| (t.id(), t)).collect());
+        builder.set_blob_tbls(
+            blobs
+                .into_iter()
+                .map(|t| (t.id(), t))
+                .collect::<std::collections::HashMap<_, _>>()
+                .into(),
+        );
         shard.set_data(builder.build());
 
         shard.new_snap_access()

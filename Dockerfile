@@ -113,7 +113,21 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
 # Export to a clean image
 FROM amazonlinux:2023.12.20260918.0
 
-RUN dnf update -y && dnf install -y procps-ng
+RUN dnf update -y && dnf install -y procps-ng ca-certificates p11-kit-trust
+
+# Distrust the roots of the compromised eMudhra intermediates for OpenSSL clients.
+# AL2023 pins its repository version, so dnf update still uses the old CA bundle.
+# Remove this workaround once the base image includes the fix and rejects all affected chains.
+# https://emudhra.we-have-a-problem.com/
+RUN d=/etc/pki/ca-trust/source/blocklist; \
+    [ -d "$d" ] || d=/etc/pki/ca-trust/source/blacklist; \
+    trust extract --overwrite --format=pem-bundle \
+      --filter='pkcs11:object=Comodo%20AAA%20Services%20root;type=cert' \
+      "$d/Comodo_AAA_Services_root.pem" && \
+    trust extract --overwrite --format=pem-bundle \
+      --filter='pkcs11:object=emSign%20ECC%20Root%20CA%20-%20G3;type=cert' \
+      "$d/emSign_ECC_Root_CA_-_G3.pem" && \
+    update-ca-trust
 
 # Enable profiling
 ENV MALLOC_CONF="prof:true,prof_active:false"
