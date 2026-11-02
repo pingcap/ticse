@@ -690,7 +690,15 @@ fn test_log_store_recovers_parent_when_child_campaigns_first_without_pd() {
         request_recovery_election(&mut cluster, &parent, 2, 1);
         assert!(
             started.elapsed() < Duration::from_secs(15),
-            "dependent child owner blocked parent recovery"
+            "dependent child owner blocked parent recovery: owner {:?}, parent W raft {:?}, child W raft {:?}, parent F raft {:?}, parent F apply {:?}",
+            cluster
+                .get_raft_engine(2)
+                .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+                .map(|marker| marker[..marker.len().min(40)].to_vec()),
+            cluster.raft_state(2, 2),
+            cluster.raft_state(102, 2),
+            cluster.raft_state(3, 3),
+            cluster.apply_state(parent_id, 3),
         );
         sleep_ms(20);
     }
