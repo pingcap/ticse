@@ -266,11 +266,10 @@ impl LoadTaskScheduler {
         states.ingested_regions += 1;
     }
 
+    /// Publishes a verified, successfully checkpointed completion even if
+    /// cleanup canceled the task after that checkpoint committed.
     pub(crate) fn set_finished(&self, dup_entries: Vec<DuplicateEntry>) {
         let mut states = self.states.write().unwrap();
-        if states.canceled {
-            return;
-        }
         states.finished = true;
         states.duplicated_entries = dup_entries;
     }

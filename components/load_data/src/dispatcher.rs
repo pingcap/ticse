@@ -112,8 +112,9 @@ impl Dispatcher {
             }
             created_files += worker_ctx.sst_metas.len();
         }
-        let mut finished = !checkpoint_ctx.canceled
-            && checkpoint_ctx.get_state() == LoadDataWorkerState::IngestedSst;
+        // Cleanup also cancels completed tasks. Preserve their committed completion,
+        // but verify integrity before exposing success after recovery.
+        let mut finished = checkpoint_ctx.get_state() == LoadDataWorkerState::IngestedSst;
         if finished {
             if let Err(err) = checkpoint_ctx.verify_integrity(total_kvs) {
                 checkpoint_ctx.canceled = true;
@@ -828,6 +829,63 @@ mod tests {
     }
 
     #[test]
+    fn test_completed_task_survives_cleanup_and_recovery() {
+        for legacy in [false, true] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let checkpoint = if legacy {
+                serde_json::from_str("{}").unwrap()
+            } else {
+                LoadDataCheckpointCtx::new(TaskContext::default())
+            };
+            let mut dispatcher = test_dispatcher(dir.path(), checkpoint);
+            dispatcher.build(0, Box::new(|()| {}));
+            assert!(dispatcher.scheduler.is_finished());
+
+            // DELETE uses cancellation for cleanup after a successful import.
+            dispatcher.scheduler.cancel("deleted".to_string());
+            assert!(dispatcher.scheduler.is_finished());
+            assert!(dispatcher.scheduler.is_canceled());
+            let mut checkpoint = dispatcher
+                .checkpoint_store
+                .lock()
+                .unwrap()
+                .load_checkpoint_ctx();
+            assert_eq!(checkpoint.get_state(), LoadDataWorkerState::IngestedSst);
+            assert!(checkpoint.canceled);
+            assert_eq!(checkpoint.integrity_check_enabled(), !legacy);
+            checkpoint.set_is_recover(true);
+
+            let recovered = test_dispatcher(dir.path(), checkpoint);
+            assert!(recovered.scheduler.is_finished());
+            assert!(recovered.scheduler.is_canceled());
+            assert_eq!(recovered.scheduler.error_msg(), "deleted");
+        }
+    }
+
+    #[test]
+    fn test_checkpointed_completion_wins_over_cleanup_before_publication() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dispatcher = test_dispatcher(
+            dir.path(),
+            LoadDataCheckpointCtx::new(TaskContext::default()),
+        );
+        {
+            let mut storage = dispatcher.checkpoint_store.lock().unwrap();
+            storage.update_build_msg(0).unwrap();
+            storage.set_building_worker_count(0).unwrap();
+            storage.set_ingested(vec![], 0).unwrap();
+        }
+        assert!(!dispatcher.scheduler.is_finished());
+
+        // Model cleanup arriving after the completion checkpoint commits but before
+        // the dispatcher publishes the in-memory finished state.
+        dispatcher.scheduler.cancel("deleted".to_string());
+        dispatcher.scheduler.set_finished(vec![]);
+        assert!(dispatcher.scheduler.is_finished());
+        assert!(dispatcher.scheduler.is_canceled());
+    }
+
+    #[test]
     fn test_recovery_rejects_invalid_finished_checkpoint() {
         let dir = tempfile::TempDir::new().unwrap();
         let base = serde_json::json!({
@@ -845,17 +903,21 @@ mod tests {
         assert!(recovered.scheduler.is_finished());
         assert_eq!(recovered.scheduler.states().total_kvs, 5);
 
-        for (field, value) in [
-            ("expected_kvs", serde_json::Value::Null),
-            ("expected_kvs", serde_json::json!(4)),
-            ("ingested", serde_json::json!(false)),
-        ] {
-            let mut invalid = base.clone();
-            invalid["building_workers_ctx"]["0"][field] = value;
-            let recovered = test_dispatcher(dir.path(), serde_json::from_value(invalid).unwrap());
-            assert!(!recovered.scheduler.is_finished());
-            assert!(recovered.scheduler.is_canceled());
-            assert!(recovered.scheduler.error_msg().contains("integrity check"));
+        for canceled in [false, true] {
+            for (field, value) in [
+                ("expected_kvs", serde_json::Value::Null),
+                ("expected_kvs", serde_json::json!(4)),
+                ("ingested", serde_json::json!(false)),
+            ] {
+                let mut invalid = base.clone();
+                invalid["canceled"] = serde_json::json!(canceled);
+                invalid["building_workers_ctx"]["0"][field] = value;
+                let recovered =
+                    test_dispatcher(dir.path(), serde_json::from_value(invalid).unwrap());
+                assert!(!recovered.scheduler.is_finished());
+                assert!(recovered.scheduler.is_canceled());
+                assert!(recovered.scheduler.error_msg().contains("integrity check"));
+            }
         }
         let mut legacy = base;
         legacy
