@@ -21,6 +21,7 @@ kvproto = { workspace = true }
 log = { workspace = true }
 rand = { workspace = true }
 rand_isaac = { workspace = true }
+rcgen = { workspace = true }
 security = { workspace = true }
 slog = { workspace = true }
 slog-global = { workspace = true }
