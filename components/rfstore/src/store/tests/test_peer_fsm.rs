@@ -6029,7 +6029,22 @@ fn test_witness_owner_gc_budget_failure_does_not_advance_memory() {
 }
 
 #[test]
-fn test_witness_gc_caps_data_and_control_and_pins_recovery() {
+fn test_witness_gc_watermark_update_preserves_data_control_and_recovery_pins() {
+    fn status(fsm: &mut PeerFsm, ctx: &mut RaftContext) -> WitnessLogGcStatus {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        PeerMsgHandler::new(fsm, ctx).handle_msgs(&mut vec![Box::new(PeerMsg::CasualMessage(
+            CasualMessage::WitnessE2eRegionState {
+                callback: Box::new(move |state| {
+                    sender.send(state).unwrap();
+                }),
+            },
+        ))]);
+        receiver
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .witness_gc
+            .unwrap()
+    }
     let (mut fsm, mut ctx, _dir) = build_witness_gc_env();
     let raft = ctx.global.engines.raft.clone();
     // A safe checkpoint authorizes truncation but does not force it while the
@@ -6037,8 +6052,17 @@ fn test_witness_gc_caps_data_and_control_and_pins_recovery() {
     set_witness_raft_disk_used_percent(&mut fsm, ctx.cfg.witness_raft_disk_gc_high_watermark - 1);
     run_witness_gc_tick(&mut fsm, &mut ctx);
     assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
+    let before = status(&mut fsm, &mut ctx);
+    assert_eq!(before.safe_max_index, Some(10));
+    assert!(!before.requested_by_disk_pressure);
+    assert!(!before.store_owner_active);
 
-    set_witness_raft_disk_used_percent(&mut fsm, ctx.cfg.witness_raft_disk_gc_high_watermark);
+    // A live policy update can request reclamation using the same fresh disk
+    // sample. It changes neither the checkpoint nor any recovery/topology pin.
+    ctx.cfg.witness_raft_disk_gc_high_watermark -= 1;
+    let updated = status(&mut fsm, &mut ctx);
+    assert!(updated.requested_by_disk_pressure);
+    assert_eq!(updated.safe_max_index, before.safe_max_index);
     // A W leader pins the recovery suffix, even under extreme size pressure.
     ctx.cfg.raft_log_gc_size_limit = Some(tikv_util::config::ReadableSize(1));
     fsm.peer.raft_group.raft.state = Leader;
@@ -6048,10 +6072,12 @@ fn test_witness_gc_caps_data_and_control_and_pins_recovery() {
 
     // Parent/dependent protection takes precedence over local file progress.
     raft.add_dependent(1, 99);
+    assert!(status(&mut fsm, &mut ctx).has_dependents);
     run_witness_gc_tick(&mut fsm, &mut ctx);
     assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
     raft.remove_dependent(1, 99);
     fsm.peer.mut_store().shard_meta.as_mut().unwrap().parent = Some(Box::default());
+    assert!(status(&mut fsm, &mut ctx).parent_region_id.is_some());
     run_witness_gc_tick(&mut fsm, &mut ctx);
     assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
     fsm.peer.mut_store().shard_meta.as_mut().unwrap().parent = None;

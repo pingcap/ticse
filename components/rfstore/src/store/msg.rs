@@ -772,6 +772,18 @@ pub struct WitnessE2eRegionEpoch {
     pub conf_ver: u64,
 }
 
+/// Current GC evidence, not permission to truncate. Pressure controls timing;
+/// durable metadata, topology and recovery state still bound physical GC.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct WitnessLogGcStatus {
+    pub safe_max_index: Option<u64>,
+    pub requested_by_disk_pressure: bool,
+    pub resources_normal: bool,
+    pub parent_region_id: Option<u64>,
+    pub has_dependents: bool,
+    pub store_owner_active: bool,
+}
+
 /// Read-only local evidence for witness recovery experiments. Nullable cursors
 /// distinguish unavailable data progress from the witness control state
 /// machine. Role and term must be collected on the live Peer FSM, never
@@ -805,6 +817,8 @@ pub struct WitnessE2eRegionState {
     pub pending_conf_index: u64,
     pub region_epoch: WitnessE2eRegionEpoch,
     pub preprocessed_region_epoch: WitnessE2eRegionEpoch,
+    /// Absent on Full; collected without stepping Raft or scheduling IO.
+    pub witness_gc: Option<WitnessLogGcStatus>,
 }
 
 /// Message that will be sent to a peer.

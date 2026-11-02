@@ -850,6 +850,12 @@ impl<'a> PeerMsgHandler<'a> {
                 callback(super::WitnessE2eRegionState::from_peer(
                     &self.fsm.peer,
                     has_data_shard,
+                    &self.ctx.cfg,
+                    self.ctx
+                        .global
+                        .witness_drain_owner
+                        .as_ref()
+                        .is_some_and(|owner| owner.record().is_some()),
                 ));
             }
             CasualMessage::SplitRegion {
@@ -5867,7 +5873,12 @@ mod tests {
 }
 
 impl super::WitnessE2eRegionState {
-    fn from_peer(peer: &super::Peer, has_data_shard: bool) -> Self {
+    fn from_peer(
+        peer: &super::Peer,
+        has_data_shard: bool,
+        cfg: &super::Config,
+        store_owner_active: bool,
+    ) -> Self {
         let store = peer.get_store();
         let raft = &peer.raft_group.raft;
         let epoch = peer.region().get_region_epoch();
@@ -5904,6 +5915,19 @@ impl super::WitnessE2eRegionState {
                 version: preprocessed_epoch.get_version(),
                 conf_ver: preprocessed_epoch.get_conf_ver(),
             },
+            witness_gc: is_witness.then(|| super::WitnessLogGcStatus {
+                safe_max_index: store.witness_gc_limit(),
+                requested_by_disk_pressure: peer
+                    .witness_pressure
+                    .as_ref()
+                    .is_some_and(|pressure| pressure.should_gc_checkpointed_prefix(cfg)),
+                resources_normal: peer.witness_pressure.as_ref().is_some_and(|pressure| {
+                    pressure.has_normal_resources(store.witness_pressure_progress(), cfg)
+                }),
+                parent_region_id: store.parent_id(),
+                has_dependents: store.engines.raft.has_dependents(peer.region_id),
+                store_owner_active,
+            }),
         }
     }
 }
@@ -5940,7 +5964,12 @@ mod witness_e2e_diagnostic_tests {
         fsm.peer.raft_group.raft.r.state = raft::StateRole::Leader;
         fsm.peer.raft_group.raft.term = persisted.term + 2;
         fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
-        let state = super::super::WitnessE2eRegionState::from_peer(&fsm.peer, false);
+        let state = super::super::WitnessE2eRegionState::from_peer(
+            &fsm.peer,
+            false,
+            &super::super::Config::default(),
+            false,
+        );
         assert_eq!(state.raft_role, "Leader");
         assert_eq!(state.term, persisted.term + 2);
         assert_eq!(state.applied_index, None);
@@ -5954,7 +5983,12 @@ mod witness_e2e_diagnostic_tests {
         );
         fsm.peer.raft_group.raft.r.state = raft::StateRole::Follower;
         fsm.peer.raft_group.raft.term += 1;
-        let state = super::super::WitnessE2eRegionState::from_peer(&fsm.peer, false);
+        let state = super::super::WitnessE2eRegionState::from_peer(
+            &fsm.peer,
+            false,
+            &super::super::Config::default(),
+            false,
+        );
         assert_eq!(state.raft_role, "Follower");
         assert_eq!(state.term, persisted.term + 3);
         tikv_util::thread_group::mark_shutdown();

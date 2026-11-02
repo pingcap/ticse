@@ -152,10 +152,16 @@ impl ConfigManager for RfstoreConfigManager {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, error).into());
         }
 
-        if self.config.value().store_capability != crate::store::StoreCapability::Legacy {
+        if self.config.value().store_capability != crate::store::StoreCapability::Legacy
+            || change.contains_key("witness_raft_disk_gc_high_watermark")
+        {
             let mut candidate = self.config.value().clone();
             candidate.update(change.clone())?;
-            candidate.validate_witness_wire_limits()?;
+            if candidate.store_capability != crate::store::StoreCapability::Legacy {
+                candidate.validate_witness_wire_limits()?;
+            } else {
+                candidate.validate_witness_pressure()?;
+            }
         }
 
         if let Some(v) = change.get("local_file_gc_timeout") {
@@ -258,6 +264,48 @@ mod tests {
             limiter.clone(),
         );
         (manager, limiter, apply_pool)
+    }
+
+    #[test]
+    fn test_online_witness_gc_watermark_rejects_invalid_updates_before_publish() {
+        for mode in [
+            crate::store::StoreCapability::Legacy,
+            crate::store::StoreCapability::Full,
+            crate::store::StoreCapability::LogOnly,
+        ] {
+            let (mut manager, _limiter, pool) = build_manager(1);
+            manager
+                .config
+                .update(|config| {
+                    config.store_capability = mode;
+                    Ok::<(), std::convert::Infallible>(())
+                })
+                .unwrap();
+
+            // Use the online schema/diff, not a direct Config mutation.
+            for watermark in [1, 99, 90] {
+                let before = manager.get_config();
+                let mut candidate = before.clone();
+                candidate.witness_raft_disk_gc_high_watermark = watermark;
+                let change = before.diff(&candidate);
+                assert!(change.contains_key("witness_raft_disk_gc_high_watermark"));
+                manager.dispatch(change).unwrap();
+                assert_eq!(manager.get_config(), candidate);
+            }
+
+            let before = manager.get_config();
+            let pool_size = pool.get_pool_size();
+            for invalid in [0, 100, u64::MAX] {
+                let mut candidate = before.clone();
+                candidate.witness_raft_disk_gc_high_watermark = invalid;
+                candidate.apply_batch_system.pool_size = pool_size + 1;
+                let error = manager.dispatch(before.diff(&candidate)).unwrap_err();
+                assert!(error.to_string().contains("invalid witness pressure"));
+                assert_eq!(manager.get_config(), before);
+                assert_eq!(pool.get_pool_size(), pool_size);
+            }
+            pool.shutdown();
+        }
     }
 
     #[test]

@@ -582,7 +582,8 @@ pub struct Config {
     /// truncate its optional checkpointed log prefix. Low absolute free space
     /// can trigger the same reclaim before this percentage on a small device.
     /// The safety boundary is still the persisted ShardMeta/control SafeMax.
-    #[online_config(skip)]
+    /// Online changes also update pressure-based business admission; they do
+    /// not change reserved physical IO budgets or any truncation pin.
     pub witness_raft_disk_gc_high_watermark: u64,
     /// Deterministic Raft-device `(capacity, available)` for tests that do not
     /// exercise disk pressure. This keeps unrelated witness tests independent
