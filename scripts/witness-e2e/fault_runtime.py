@@ -139,7 +139,12 @@ class FaultRuntime:
                                  output, re.MULTILINE):
                     raise RuntimeError("instrumentation changed a service binary source")
                 pid = self.e.kubectl(["exec", name, "-c", item["container"], "--",
-                                      "pidof", item["binary"]]).strip()
+                                      "sh", "-c", 'pidof "$1" || test "$?" -eq 1',
+                                      "sh", item["binary"]]).strip()
+                if not pid:
+                    # A Pod without a readiness probe can be Ready while its
+                    # original startup script still waits to launch the binary.
+                    continue
                 if not re.fullmatch(r"[1-9][0-9]*", pid) or (wrapped and pid == "1"):
                     raise RuntimeError("service is not an independently stoppable child")
                 complete.append({"pod": name, "pod_uid": pod["metadata"]["uid"], "pid": pid})

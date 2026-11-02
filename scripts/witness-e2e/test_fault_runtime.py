@@ -167,6 +167,30 @@ class FaultRuntimeTests(unittest.TestCase):
         result = subprocess.run(['/bin/sh', str(fault_runtime.ROOT / 'test-init.sh'), '/bin/sh', '-c', 'exit 7'])
         self.assertEqual(result.returncode, 7)
 
+    def test_ready_pod_waits_for_the_service_startup_script(self):
+        with tempfile.TemporaryDirectory() as raw:
+            experiment, resources, events = self.fixture(Path(raw))
+            runtime = MemoryRuntime(experiment, resources, events)
+            _, targets = runtime.inventory()
+            item = targets['tc-pd']
+            pod = {'metadata': {'uid': 'new-pod'},
+                   'spec': {'containers': [{'name': 'pd', 'image': item['image'],
+                                            'command': fault_runtime.wrapped_command(item['command'])}]},
+                   'status': {'conditions': [{'type': 'Ready', 'status': 'True'}]}}
+            pids = iter(['', '17\n'])
+            def kube(args, **kwargs):
+                if args[:2] == ['get', 'pod']:
+                    return json.dumps(pod)
+                if args[-1] == '--version':
+                    return 'Git Commit Hash: ' + item['source'] + '\n'
+                self.assertIn('pidof', str(args))
+                return next(pids)
+            with mock.patch.object(experiment, 'kubectl', side_effect=kube), \
+                    mock.patch('fault_runtime.time.sleep') as sleep:
+                actual = fault_runtime.FaultRuntime.wait_runtime(runtime, item, wrapped=True)
+            self.assertEqual(actual, [{'pod': 'tc-pd-0', 'pod_uid': 'new-pod', 'pid': '17'}])
+            sleep.assert_called_once_with(3)
+
     def test_init_forwards_termination_to_its_service(self):
         with tempfile.TemporaryDirectory() as raw:
             path = Path(raw) / 'pid'
