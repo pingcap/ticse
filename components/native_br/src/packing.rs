@@ -1,7 +1,7 @@
 // Copyright 2026 PingCAP, Inc.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Display,
     path::{Path, PathBuf},
     sync::Arc,
@@ -835,26 +835,15 @@ impl UnpackRun {
 
     pub async fn unpack_ssts(&mut self) -> Result<()> {
         let total = self.menv.packed.shards.len();
-        let mut finished = 0usize;
-        let max_conc = 128;
-        let mut futures = FuturesUnordered::new();
-        for cs in self.menv.packed.get_shards().iter() {
+        for (finished, cs) in self.menv.packed.get_shards().iter().enumerate() {
             self.reporter
                 .report_step(UnpackStep::VerifyBackup { total, finished });
-            futures.push(self.verify_changeset_recoverable(cs));
-            if futures.len() >= max_conc {
-                futures.try_next().await?;
-                finished += 1;
-            }
+            Self::verify_changeset_recoverable(cs)?;
         }
-        futures
-            .try_for_each(|()| {
-                finished += 1;
-                self.reporter
-                    .report_step(UnpackStep::VerifyBackup { total, finished });
-                futures::future::ok(())
-            })
-            .await?;
+        self.reporter.report_step(UnpackStep::VerifyBackup {
+            total,
+            finished: total,
+        });
         self.move_files().await?;
         let mut shards = self.menv.packed.take_shards();
         for shard in shards.iter_mut() {
@@ -866,7 +855,14 @@ impl UnpackRun {
 
     async fn paged_allocate_new_ids(&self) -> Result<Vec<u64>> {
         let id_alloc = PdIdAllocator::new(self.pd_client.clone());
-        let to_allocate = self.menv.packed.get_content_file_refs().len();
+        let to_allocate = self
+            .menv
+            .packed
+            .get_content_file_refs()
+            .iter()
+            .map(|file| file.file_id)
+            .collect::<HashSet<_>>()
+            .len();
         let mut new_ids = Vec::with_capacity(to_allocate);
         while new_ids.len() < to_allocate {
             // PD's default configuration allows allocate 1 << 18 tso per `tso` call.
@@ -876,10 +872,7 @@ impl UnpackRun {
             let allocate_batch = Ord::min(MAX_ID_BATCH, need_to_allocate);
             new_ids.extend(id_alloc.alloc_id_async(allocate_batch).await?);
         }
-        assert_eq!(
-            new_ids.len(),
-            self.menv.packed.get_content_file_refs().len()
-        );
+        assert_eq!(new_ids.len(), to_allocate);
         Ok(new_ids)
     }
 
@@ -888,14 +881,16 @@ impl UnpackRun {
         let mut futures = FuturesUnordered::new();
         self.reporter.report_step(UnpackStep::AllocateNewIds);
         let new_ids = self.paged_allocate_new_ids().await?;
-        let total = self.menv.packed.content_file_refs.len();
+        let total = new_ids.len();
         let mut finished = 0usize;
 
+        let mut seen_files = HashSet::with_capacity(total);
         for (file, new_id) in self
             .menv
             .packed
             .get_content_file_refs()
             .iter()
+            .filter(|file| seen_files.insert(file.file_id))
             .zip(new_ids.iter())
         {
             self.reporter
@@ -910,12 +905,8 @@ impl UnpackRun {
                 file.get_file_abs_path()
             );
             let file_size = self.menv.estimate_file_size(file);
-            let new_id = if file.file_type == FileType::Blob as u32 {
-                file.file_id
-            } else {
-                self.id_remap.insert(file.file_id, *new_id);
-                *new_id
-            };
+            self.id_remap.insert(file.file_id, *new_id);
+            let new_id = *new_id;
             let target_key = self.menv.dfs.file_key(
                 new_id,
                 FileType::from_u8(file.file_type as u8).ok_or_else(|| {
@@ -947,7 +938,7 @@ impl UnpackRun {
         Ok(())
     }
 
-    async fn verify_changeset_recoverable(&self, changeset: &ChangeSet) -> Result<()> {
+    fn verify_changeset_recoverable(changeset: &ChangeSet) -> Result<()> {
         macro_rules! zz_compatible_check {
             ($e:expr) => {
                 if !$e {
@@ -974,19 +965,14 @@ impl UnpackRun {
         zz_compatible_check!(!changeset.has_update_vector_index());
         zz_compatible_check!(!changeset.clear_columnar);
 
-        // NOTE: maybe parallelize this? this might be slow once there are many blob
-        // files.
-        for blob_file in changeset.get_snapshot().get_blob_creates() {
-            let key = self.menv.dfs.file_key(blob_file.id, FileType::Blob);
-            let conflicting_blob = self.menv.dfs.exist(key.clone(), key).await?;
-            if conflicting_blob {
-                // Note: after a failed restoration this may make the backup cannot be
-                // restored forever, perhaps we need to compare the sha256 between the files.
-                return Err(Error::Incompatible(format!(
-                    "the blob create {:?} conflicts",
-                    blob_file
-                )));
-            }
+        let snap = changeset.get_snapshot();
+        kvengine::table::blobtable::validate_blob_id_map(
+            &snap.blob_id_map,
+            snap.get_blob_creates().iter().map(|b| b.id),
+        )
+        .map_err(|err| Error::Incompatible(err.to_string()))?;
+        if changeset.has_parent() {
+            Self::verify_changeset_recoverable(changeset.get_parent())?;
         }
         Ok(())
     }
@@ -1010,7 +996,26 @@ impl UnpackRun {
             Ok(())
         };
 
-        // Blob files cannot be rewritten as they are referenced by KV pairs directly.
+        // Compose existing reference mappings directly to the new physical IDs.
+        let mapped_files: HashSet<_> = snap.blob_id_map.values().copied().collect();
+        let mut blob_id_map = std::mem::take(&mut snap.blob_id_map);
+        for physical_id in blob_id_map.values_mut() {
+            remap(physical_id, "BlobTable")?;
+        }
+        for blob in snap.mut_blob_creates().iter_mut() {
+            let old_id = blob.id;
+            remap(&mut blob.id, "BlobTable")?;
+            if !mapped_files.contains(&old_id) {
+                blob_id_map.insert(old_id, blob.id);
+            }
+        }
+        blob_id_map.retain(|reference_id, physical_id| reference_id != physical_id);
+        snap.blob_id_map = blob_id_map;
+        kvengine::table::blobtable::validate_blob_id_map(
+            &snap.blob_id_map,
+            snap.get_blob_creates().iter().map(|b| b.id),
+        )
+        .map_err(|err| Error::Incompatible(err.to_string()))?;
         for table_create in snap.mut_table_creates().iter_mut() {
             remap(&mut table_create.id, "NormalTable")?;
         }
@@ -1314,6 +1319,52 @@ pub mod offline_pd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_unpack_composes_blob_mappings_across_migrations() {
+        let pd = Arc::new(futures::executor::block_on(OfflinePd::new(1, HashMap::new())).unwrap());
+        let env = MigratePackEnv {
+            dfs: Arc::new(kvengine::dfs::InMemFs::new()),
+            packed: PackedBackup::default(),
+            exotic_path: String::new(),
+            limiter: None,
+            file_sizes: HashMap::new(),
+        };
+        let mut run = UnpackRun::new(env, pd, Arc::new(NoopReporter));
+        let mut cs = ChangeSet::new();
+        for id in [900, 901] {
+            let mut blob = kvenginepb::BlobCreate::new();
+            blob.id = id;
+            cs.mut_snapshot().mut_blob_creates().push(blob);
+        }
+        cs.mut_snapshot().blob_id_map.insert(100, 900);
+        cs.set_parent(cs.clone());
+
+        for (old_ids, new_ids) in [([900, 901], [1200, 1201]), ([1200, 1201], [1500, 1501])] {
+            run.id_remap = old_ids
+                .iter()
+                .copied()
+                .zip(new_ids.iter().copied())
+                .collect();
+            run.rewrite_changeset(&mut cs).unwrap();
+            assert_eq!(
+                cs.get_snapshot().blob_id_map,
+                HashMap::from([(100, new_ids[0]), (901, new_ids[1])])
+            );
+            assert_eq!(
+                cs.get_snapshot().blob_id_map,
+                cs.get_parent().get_snapshot().blob_id_map
+            );
+            assert_eq!(
+                cs.get_snapshot()
+                    .get_blob_creates()
+                    .iter()
+                    .map(|b| b.id)
+                    .collect::<Vec<_>>(),
+                new_ids
+            );
+        }
+    }
 
     #[test]
     fn test_pack_accepts_only_enabled_keyspaces() {
