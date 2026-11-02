@@ -2353,6 +2353,60 @@ class RuntimeTests(unittest.TestCase):
                 with self.subTest(invalid=invalid),mock.patch.object(exp,'tcms',return_value=invalid),self.assertRaises(RuntimeError):
                     exp.priority_preflight()
 
+    def test_native_scheduling_preflight_preserves_manifest_without_raw_pod_secrets(self):
+        with tempfile.TemporaryDirectory() as raw:
+            output,_,_=initial(Path(raw));exp=run.Experiment(output)
+            before=(output/'testbed.json').read_bytes()
+            app='witness-e2e-'+exp.identity['run_id']
+            pod={'name':app+'/tc-tikv-0','nodeName':'available-host',
+                 'rawPod':'private simulator credential'}
+            with mock.patch.object(exp,'api',return_value={'result':'Success','scheduledPods':{app:[pod]}}) as api:
+                evidence=exp.scheduling_preflight()
+            self.assertFalse(evidence['allocated'])
+            self.assertEqual(evidence['scheduled'],[{'name':pod['name'],'nodeName':pod['nodeName']}])
+            self.assertNotIn('private simulator credential',(output/'scheduling-before.json').read_text())
+            self.assertEqual((output/'testbed.json').read_bytes(),before)
+            base,method,path,body=api.call_args.args
+            self.assertEqual((base,method,path),('http://10.2.12.58:30017','POST',
+                '/resourcepools/ksyun-benchbot/simulate?failfast=false'))
+            self.assertEqual(body['apps'][0]['name'],app)
+            self.assertEqual(body['apps'][0]['testbed']['name'],app)
+            self.assertNotIn('generateName',body['apps'][0]['testbed'])
+            self.assertNotIn('scheduleHints',body['apps'][0]['testbed'])
+
+    def test_native_scheduling_failure_stops_create_before_allocating(self):
+        with tempfile.TemporaryDirectory() as raw:
+            output,_,_=initial(Path(raw));exp=run.Experiment(output)
+            app='witness-e2e-'+exp.identity['run_id']
+            result={'result':'HasUnscheduledPods','unscheduledPods':{app:[
+                {'name':app+'/tc-tikv-1','reason':'Insufficient cpu; Insufficient fast-disks'}]}}
+            with mock.patch.object(exp,'pool_capacity',return_value={}), \
+                    mock.patch.object(exp,'priority_preflight',return_value={}), \
+                    mock.patch.object(exp,'api',return_value=result) as api, \
+                    self.assertRaisesRegex(RuntimeError,'cannot be scheduled'):
+                exp.create('https://github.com/tidbcloud/cloud-storage-engine/pull/6381')
+            self.assertEqual(api.call_count,1)
+            self.assertIn('/simulate?',api.call_args.args[2])
+            self.assertFalse((output/'allocation.json').exists())
+            self.assertEqual(json.loads((output/'scheduling-before.json').read_text())['unscheduled'],
+                             result['unscheduledPods'][app])
+
+    def test_native_scheduling_preflight_rejects_missing_duplicate_and_foreign_pods(self):
+        with tempfile.TemporaryDirectory() as raw:
+            output,_,_=initial(Path(raw));exp=run.Experiment(output)
+            app='witness-e2e-'+exp.identity['run_id']
+            pod={'name':app+'/tc-tikv-0','nodeName':'host'}
+            for response in ({}, {'result':'Success'},
+                             {'result':'unknown','scheduledPods':{app:[pod]}},
+                             {'result':'Success','scheduledPods':{app:[pod,pod]}},
+                             {'result':'Success','scheduledPods':{'other':[pod]}},
+                             {'result':'Success','scheduledPods':{app:[{'name':'other/pod','nodeName':'host'}]}},
+                             {'result':'Success','scheduledPods':{app:[{'name':pod['name']}]}},
+                             {'result':'Success','scheduledPods':{app:None}}):
+                with self.subTest(response=response),mock.patch.object(exp,'api',return_value=response), \
+                        self.assertRaises(RuntimeError):
+                    exp.scheduling_preflight()
+
     def test_create_rejects_insufficient_or_invalid_accounting_without_submission(self):
         def resource(cpu=0,memory=0,disks=0):
             return {'cpu':{'core':cpu},'memory':{'byte':memory},'fastDisk':{'count':disks}}

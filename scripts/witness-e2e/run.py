@@ -777,8 +777,55 @@ class Experiment:
                                + "; refusing priority bypass")
         return evidence
 
+    def scheduling_preflight(self):
+        """Simulate the exact native Pods; aggregate free resources do not prove placement."""
+        manifest = self.plan_request()["testbed"]
+        app = "witness-e2e-" + self.identity["run_id"]
+        manifest["name"] = app
+        manifest.pop("generateName")
+        rms_host = urllib.parse.urlsplit(self.identity.get("rms_url", "http://10.2.12.58:30007")).hostname
+        if not rms_host:
+            raise RuntimeError("RMS has no native scheduling simulator host")
+        host = "[" + rms_host + "]" if ":" in rms_host else rms_host
+        # Match TPS's native simulator endpoint. This only evaluates its live
+        # inventory; it neither creates a namespace nor reserves host hints.
+        response = self.api("http://" + host + ":30017", "POST",
+                            "/resourcepools/" + urllib.parse.quote(self.identity["pool"], safe="")
+                            + "/simulate?failfast=false",
+                            {"apps": [{"name": app, "testbed": manifest}]})
+        if not isinstance(response, dict) or response.get("result") not in ("Success", "HasUnscheduledPods"):
+            raise RuntimeError("invalid native scheduling simulation result")
+        scheduled = response.get("scheduledPods", {})
+        unscheduled = response.get("unscheduledPods", {})
+        if (not isinstance(scheduled, dict) or not isinstance(unscheduled, dict)
+                or set(scheduled) - {app} or set(unscheduled) - {app}
+                or not isinstance(scheduled.get(app, []), list)
+                or not isinstance(unscheduled.get(app, []), list)):
+            raise RuntimeError("invalid native scheduling simulation inventory")
+        placed, blocked = [], []
+        for rows, target, field in ((scheduled.get(app, []), placed, "nodeName"),
+                                    (unscheduled.get(app, []), blocked, "reason")):
+            for pod in rows:
+                if (not isinstance(pod, dict) or not isinstance(pod.get("name"), str)
+                        or not pod["name"].startswith(app + "/")
+                        or not isinstance(pod.get(field), str) or not pod[field]):
+                    raise RuntimeError("invalid native scheduling simulation Pod")
+                target.append({"name": pod["name"], field: pod[field]})
+        names = [pod["name"] for pod in placed + blocked]
+        if not names or len(set(names)) != len(names):
+            raise RuntimeError("incomplete or duplicate native scheduling simulation Pods")
+        evidence = {"at": utc(), "pool": self.identity["pool"], "result": response["result"],
+                    "manifest_sha256": hashlib.sha256((self.directory / "testbed.json").read_bytes()).hexdigest(),
+                    "scheduled": placed, "unscheduled": blocked, "allocated": False}
+        # Raw Pod YAML can carry credentials. Retain only placement/reason fields.
+        self.save("scheduling-before.json", evidence)
+        if response["result"] != "Success" or blocked:
+            raise RuntimeError("native Pods cannot be scheduled; see scheduling-before.json; refusing allocation")
+        return evidence
+
     def preflight(self):
-        return {"capacity": self.pool_capacity(), "priority": self.priority_preflight()}
+        return {"capacity": self.pool_capacity(), "priority": self.priority_preflight(),
+                "scheduling": self.scheduling_preflight()}
 
     def plan_request(self):
         """Keep the frozen manifest intact instead of round-tripping through tcctl models."""

@@ -40,6 +40,11 @@ smaller W host; smaller Pod requests alone can never produce `verified`.
   with a verified dryrun and zero automatic creation retries. Use `tcctl` only
   to retrieve the existing execution's namespace-scoped kubeconfig.
 - The resource pool's available CPU, disks and placement change over time.
+  Preflight also invokes TPS's native Pod scheduler simulator before submission:
+  aggregate free CPU/disks do not prove that affinity and per-node requests fit.
+  `scheduling-before.json` retains names/placements or rejection reasons, without
+  raw Pod credentials. A successful simulation is a snapshot, not a reservation;
+  it never injects fixed hostname hints or bypasses the pending-priority check.
   Before allocation the controller calls `/resource-pool/status` and
   `/resource-pool/testbeds-resource`, both GET requests with JSON body
   `{"resourcePool":"ksyun-benchbot"}`. It follows TPS: total capacity minus
