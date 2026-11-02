@@ -7147,13 +7147,14 @@ impl RequestInspector for Peer {
 
 impl ReadExecutor for RaftContext {
     fn get_snapshot(&self, region_id: u64, region_ver: u64) -> Result<RegionSnapshot> {
-        if self
+        let reader = self
             .global
             .readers
             .pin()
             .get(&region_id)
-            .is_some_and(|reader| reader.is_witness())
-        {
+            .cloned()
+            .ok_or(Error::RegionNotFound(region_id, None))?;
+        if reader.is_witness() {
             return Err(Error::NotLeader(region_id, None));
         }
         if let Some(snap) = self

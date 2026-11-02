@@ -426,6 +426,8 @@ leader. Treat `Peer::is_data_leader` as the capability check for leases,
 max-ts, in-memory locks, reads, split/schema work, and data compaction. A
 witness rejects KV, replica-read, stale-read, and ordinary admin requests even
 while it temporarily leads Raft.
+Data observers receive a follower role and no leader hint for a witness leader;
+the actual Raft role remains unchanged for consensus and recovery.
 
 A witness leader autonomously probes an active full voter on Raft ticks; PD
 is not required. Versioned recovery contexts bind the target, term, epoch and
@@ -938,6 +940,8 @@ Request policy selection.
 
 Local read fast path.
 - `LocalReader` uses `ReadDelegate` to serve reads without raft.
+- Direct user snapshots require a current Full `ReadDelegate` before opening
+  a Shard; missing peers and witnesses fail even if stale user data exists.
 - It validates store id, peer id, term, and region epoch.
 - It checks the leader lease before executing local reads.
 - If validation fails, it forwards the request to raftstore.

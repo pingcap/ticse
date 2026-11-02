@@ -280,25 +280,20 @@ impl ops::Deref for LocalReader {
 
 impl ReadExecutor for LocalReader {
     fn get_snapshot(&self, region_id: u64, region_ver: u64) -> Result<RegionSnapshot> {
-        let delegate = self.get_delegate(region_id);
-        if delegate
-            .as_ref()
-            .is_some_and(|delegate| delegate.is_witness())
-        {
+        let delegate = self
+            .get_delegate(region_id)
+            .ok_or(Error::RegionNotFound(region_id, None))?;
+        if delegate.is_witness() {
             return Err(Error::NotLeader(region_id, None));
         }
         if let Some(snap) = self.kv_engine.try_get_snap_access(region_id, region_ver)? {
             // LocalReader bypasses raftstore and returns the snapshot directly.
             // Populate `term` from the cached delegate so storage can do term-based checks
             // (e.g. in-memory pessimistic lock table) deterministically.
-            let (extra_op, term) = delegate
-                .as_ref()
-                .map(|d| (d.txn_extra_op.load(), NonZeroU64::new(d.term)))
-                .unwrap_or((TxnExtraOp::Noop, None));
             let mut snapshot =
                 RegionSnapshot::from_snapshot(snap, self.kv_engine.get_value_cache(), None);
-            snapshot.txn_extra_op = extra_op;
-            snapshot.term = term;
+            snapshot.txn_extra_op = delegate.txn_extra_op.load();
+            snapshot.term = NonZeroU64::new(delegate.term);
             return Ok(snapshot);
         }
         Err(Error::StaleCommand)
@@ -543,11 +538,17 @@ mod tests {
         let mut region = (*delegate.region).clone();
         region.mut_region_epoch().set_version(region_ver);
         delegate.update(ReadProgress::region(region));
-        store_readers.pin().insert(region_id, Arc::new(delegate));
         let (peer_sender, peer_receiver) = crate::raft_router_peer_channel(0);
         let (store_sender, _store_receiver) = mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
-        let reader = LocalReader::new(test_engine.engine.clone(), store_readers, router);
+        let reader = LocalReader::new(test_engine.engine.clone(), store_readers.clone(), router);
+
+        // A leftover Shard without a current peer must not grant data access.
+        assert!(matches!(
+            reader.get_snapshot(region_id, region_ver),
+            Err(Error::RegionNotFound(1, None))
+        ));
+        store_readers.pin().insert(region_id, Arc::new(delegate));
 
         // The direct snapshot path used to open this real Shard before
         // consulting the delegate. Absence of user data is not the guard.
@@ -590,10 +591,9 @@ mod tests {
                 let error = response.response.get_header().get_error();
                 assert!(error.has_not_leader());
                 assert!(!error.get_not_leader().has_leader());
-                assert!(
-                    peer_receiver.try_recv().is_err(),
-                    "must reject before redirecting"
-                );
+                peer_receiver
+                    .try_recv()
+                    .expect_err("must reject before redirecting");
             }
         }
     }

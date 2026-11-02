@@ -111,6 +111,10 @@ fn build_test_env_with_region(
     // Build the peer FSM
     let fsm = new_test_peer_fsm(engines.clone(), &region).expect("Failed to create test PeerFsm");
     let raft_ctx = new_test_raft_ctx(engines, cfg.pd_scheduler);
+    raft_ctx.global.readers.pin().insert(
+        fsm.region_id(),
+        crate::store::read::ReadDelegate::from_peer(&fsm.peer),
+    );
     (fsm, raft_ctx, tmp_dir)
 }
 
@@ -2042,6 +2046,12 @@ fn test_witness_context_snapshot_rejects_a_leftover_user_shard() {
         .get_snap_access(region_id)
         .unwrap()
         .get_version();
+    assert!(crate::store::read::ReadExecutor::get_snapshot(&ctx, region_id, version).is_ok());
+    ctx.global.readers.pin().remove(&region_id);
+    assert!(matches!(
+        crate::store::read::ReadExecutor::get_snapshot(&ctx, region_id, version),
+        Err(Error::RegionNotFound(1, None))
+    ));
     // Model stale data independently of capability. The public snapshot
     // executor must reject before opening a Shard, even if one still exists.
     fsm.peer.peer.set_is_witness(true);
