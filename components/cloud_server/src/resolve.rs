@@ -35,6 +35,7 @@ impl Display for Task {
 
 struct StoreAddr {
     addr: String,
+    // A failed refresh also advances this timestamp to bound PD retry traffic.
     last_refresh: Instant,
     refresh_pending: bool,
 }
@@ -668,7 +669,7 @@ mod tests {
                     let Ok(mut batch) = batch else {
                         return;
                     };
-                    for msg in batch.take_msgs() {
+                    for msg in batch.take_msgs().into_iter() {
                         if messages.send(msg).is_err() {
                             return;
                         }
@@ -724,7 +725,7 @@ mod tests {
         message.mut_to_peer().set_store_id(1);
         message
             .mut_message()
-            .set_msg_type(raft::eraftpb::MessageType::MsgPreVote);
+            .set_msg_type(raft::eraftpb::MessageType::MsgRequestPreVote);
         client.send(message.clone()).unwrap();
         client.flush();
         connected.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -746,7 +747,7 @@ mod tests {
         connected.recv_timeout(Duration::from_secs(5)).unwrap();
         message
             .mut_message()
-            .set_msg_type(raft::eraftpb::MessageType::MsgPreVoteResponse);
+            .set_msg_type(raft::eraftpb::MessageType::MsgRequestPreVoteResponse);
         client.send(message.clone()).unwrap();
         client.flush();
         assert_eq!(
