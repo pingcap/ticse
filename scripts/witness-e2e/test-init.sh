@@ -23,11 +23,9 @@ if test "${1:-}" = --writable-tikv-config; then
     config_source=$1
     startup_source=$3
     runtime_dir=$(mktemp -d /tmp/witness-e2e-config.XXXXXX) || exit 1
-    if ! (
-        set -e
-        cp "$config_source" "$runtime_dir/tikv.toml"
-        chmod 600 "$runtime_dir/tikv.toml"
-        awk -v source="--config=$config_source" -v target="--config=$runtime_dir/tikv.toml" '
+    cp "$config_source" "$runtime_dir/tikv.toml" || exit 1
+    chmod 600 "$runtime_dir/tikv.toml" || exit 1
+    if ! awk -v source="--config=$config_source" -v target="--config=$runtime_dir/tikv.toml" '
             {
                 at = index($0, source)
                 if (at) {
@@ -39,12 +37,11 @@ if test "${1:-}" = --writable-tikv-config; then
                 print
             }
             END { if (count != 1) exit 1 }
-        ' "$startup_source" > "$runtime_dir/start.sh"
-        chmod 700 "$runtime_dir/start.sh"
-    ); then
+        ' "$startup_source" > "$runtime_dir/start.sh"; then
         echo 'cannot prepare one writable TiKV configuration' >&2
         exit 1
     fi
+    chmod 700 "$runtime_dir/start.sh" || exit 1
     set -- /bin/sh "$runtime_dir/start.sh"
 fi
 
