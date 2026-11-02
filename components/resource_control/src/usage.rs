@@ -8,7 +8,7 @@ use std::{
 use tikv_util::info;
 
 use crate::{
-    Config, Metric, ResourceType, ResourceValue, Scope, SeverityThreshold, Usage,
+    Config, Metric, Resource, ResourceType, ResourceValue, Scope, SeverityThreshold, Usage,
     metrics::{RESOURCE_CONTROL_GLOBAL_USAGE_SAMPLES, RESOURCE_CONTROL_KEYSPACE_USAGE_SAMPLES},
 };
 
@@ -356,17 +356,20 @@ impl ResourceUsage {
     }
 
     pub(crate) fn on_metric(&mut self, metric: &Metric) {
-        let now = Instant::now();
+        let sampled_at = match metric.resource {
+            Resource::CpuCounter { sampled_at, .. } => sampled_at,
+            _ => Instant::now(),
+        };
         match metric.scope {
-            Scope::Global => self.on_global_metric(metric, now),
+            Scope::Global => self.on_global_metric(metric, sampled_at),
             Scope::Keyspace { keyspace_id } => {
-                self.on_keyspace_metric(keyspace_id, metric, now);
+                self.on_keyspace_metric(keyspace_id, metric, sampled_at);
             }
             Scope::Region {
                 keyspace_id,
                 region_id,
             } => {
-                self.on_region_metric(keyspace_id, region_id, metric, now);
+                self.on_region_metric(keyspace_id, region_id, metric, sampled_at);
             }
         };
     }

@@ -1,6 +1,6 @@
 // Copyright 2025 PingCAP, Inc.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Instant};
 
 use tikv_util::{
     error,
@@ -123,20 +123,27 @@ impl ResourceCollector {
             return None;
         }
         let mut cpu_events = Vec::with_capacity(self.cpu.len() + 1);
+        let sampled_at = Instant::now();
         if let Some(cpu_time) = self.process.collect_cpu_time() {
             cpu_events.push(ResourceEvent::CollectMetric(Metric {
-                resource: Resource::Cpu {
+                resource: Resource::CpuCounter {
                     cpu_type: CpuType::Total,
                     cpu_time,
+                    sampled_at,
                 },
                 scope: Scope::Global,
                 severity: Severity::Normal,
             }));
         }
         for (&cpu_type, thread_collector) in &self.cpu {
+            let sampled_at = Instant::now();
             let cpu_time = thread_collector.collect_cpu_time();
             cpu_events.push(ResourceEvent::CollectMetric(Metric {
-                resource: Resource::Cpu { cpu_type, cpu_time },
+                resource: Resource::CpuCounter {
+                    cpu_type,
+                    cpu_time,
+                    sampled_at,
+                },
                 scope: Scope::Global,
                 severity: Severity::Normal,
             }))

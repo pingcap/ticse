@@ -1,6 +1,6 @@
 // Copyright 2025 PingCAP, Inc.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tikv_util::error;
 
@@ -242,17 +242,47 @@ impl ResourceType {
 #[derive(Debug, Clone, Copy)]
 pub enum Resource {
     // Physical
-    Cpu { cpu_type: CpuType, cpu_time: f64 },
-    Memory { used_bytes: u64 },
-    Disk { used_bytes: u64 },
-    Network { used_bytes: u64 },
+    /// CPU seconds spent by a single request.
+    Cpu {
+        cpu_type: CpuType,
+        cpu_time: f64,
+    },
+    /// Cumulative system CPU seconds with its collection timestamp. Preserve
+    /// this timestamp through the event queue for interval and freshness
+    /// checks.
+    CpuCounter {
+        cpu_type: CpuType,
+        cpu_time: f64,
+        sampled_at: Instant,
+    },
+    Memory {
+        used_bytes: u64,
+    },
+    Disk {
+        used_bytes: u64,
+    },
+    Network {
+        used_bytes: u64,
+    },
     // Logical
-    Read { bytes: u64 },
-    Write { bytes: u64 },
-    PendingCompactionWal { count: u64 },
-    MemTable { bytes: u64 },
-    L0Table { bytes: u64 },
-    TransferLeader { dur: Duration },
+    Read {
+        bytes: u64,
+    },
+    Write {
+        bytes: u64,
+    },
+    PendingCompactionWal {
+        count: u64,
+    },
+    MemTable {
+        bytes: u64,
+    },
+    L0Table {
+        bytes: u64,
+    },
+    TransferLeader {
+        dur: Duration,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -277,7 +307,10 @@ impl Resource {
 
     pub(crate) fn resource_usage(&self) -> Usage {
         match self {
-            Resource::Cpu { cpu_type, cpu_time } => Usage {
+            Resource::Cpu { cpu_type, cpu_time }
+            | Resource::CpuCounter {
+                cpu_type, cpu_time, ..
+            } => Usage {
                 resource_type: ResourceType::Cpu {
                     cpu_type: *cpu_type,
                 },

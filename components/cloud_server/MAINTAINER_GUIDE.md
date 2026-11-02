@@ -590,8 +590,9 @@ once; invalid intervals, including worker-count changes, stay unknown. CPU
 freshness follows the underlying sample time. Unknown or expired observations
 suspend adaptation and use the configured incoming ceiling as a fixed rate;
 valid pressure signals take priority and restrict new transfers to probes.
-Valid samples resume the retained adaptive rate. Fair pools retain their enforced
-global CPU gate. Execution time is published after polling; no extra timers run.
+Healthy samples scale the ceiling by the tightest CPU or worker-capacity headroom,
+without a timed startup or recovery ramp. Fair pools retain their enforced global
+CPU gate. Execution time is published after polling; no extra timers run.
 
 ### Coprocessor concurrency compatibility
 `server.end-point-max-concurrency` retains the pre-fairness concurrency bound

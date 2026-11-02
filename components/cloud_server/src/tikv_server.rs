@@ -169,24 +169,35 @@ impl LeaderTransferAdmission for StorageLeaderTransferAdmission {
 // Normalize execution by worker capacity, not by workload-dependent queue
 // latency. Discard intervals spanning a resize because their capacity is not
 // constant.
-fn pool_is_pressured(
+fn pool_utilization(
     current: (f64, usize),
     previous: &mut (Instant, f64, usize),
     now: Instant,
-    threshold: f64,
-) -> Option<bool> {
+) -> Option<f64> {
     let elapsed = now.saturating_duration_since(previous.0).as_secs_f64();
     let execution = current.0 - previous.1;
     let same_size = current.1 == previous.2;
     *previous = (now, current.0, current.1);
     (same_size && current.1 != 0 && elapsed > 0.0 && execution.is_finite() && execution >= 0.0)
-        .then_some(execution >= threshold * elapsed * current.1 as f64)
+        .then_some(execution / (elapsed * current.1 as f64))
 }
 
+// Return the tightest resource headroom alongside the limiting signal. Valid
+// pressure takes priority over missing observations from other resources.
 fn publish_leader_transfer_pressure(
-    signals: [bool; 4],
-    samples_known: bool,
-) -> Option<&'static str> {
+    utilization: [Option<f64>; 3],
+    read_limited: bool,
+    flow_limited: bool,
+    threshold: f64,
+) -> (Option<&'static str>, f64) {
+    let utilization = utilization.map(|ratio| ratio.filter(|v| v.is_finite() && *v >= 0.0));
+    let [scheduler, read_pool, cpu] = utilization;
+    let signals = [
+        scheduler.is_some_and(|v| v >= threshold),
+        read_limited || read_pool.is_some_and(|v| v >= threshold),
+        flow_limited,
+        cpu.is_some_and(|v| v >= threshold),
+    ];
     let mut reason = None;
     for (name, pressured) in ["scheduler", "read_pool", "flow", "cpu"]
         .iter()
@@ -200,7 +211,12 @@ fn publish_leader_transfer_pressure(
             reason = Some(if reason.is_some() { "multiple" } else { name });
         }
     }
-    reason.or_else(|| (!samples_known).then_some("unknown"))
+    let samples_known = utilization.iter().all(Option::is_some);
+    let busiest = utilization.iter().flatten().copied().fold(0.0, f64::max);
+    (
+        reason.or_else(|| (!samples_known).then_some("unknown")),
+        (1.0 - busiest / threshold).clamp(0.0, 1.0),
+    )
 }
 
 struct LeaderTransferSampler {
@@ -219,32 +235,30 @@ impl ResourceSubscriber for LeaderTransferSampler {
         match event {
             ResourceEvent::Tick => {
                 let now = Instant::now();
-                let cpu = self.total_cpu_monitor.recent_ratio();
-                let read_busy = pool_is_pressured(
+                let read_usage = pool_utilization(
                     self.read_pool.execution_stats(),
                     &mut self.read_pool_execution_stats,
                     now,
-                    self.cpu_pressure_threshold,
                 );
-                let scheduler_busy = match self.scheduler {
-                    SchedulerPool::Separated(_) => pool_is_pressured(
+                let scheduler_usage = match self.scheduler {
+                    SchedulerPool::Separated(_) => pool_utilization(
                         self.scheduler.execution_stats(),
                         &mut self.scheduler_execution_stats,
                         now,
-                        self.cpu_pressure_threshold,
                     ),
-                    SchedulerPool::Merged(_) => Some(false),
+                    SchedulerPool::Merged(_) => Some(0.0),
                 };
-                let signals = [
-                    scheduler_busy.unwrap_or(false),
-                    self.read_pool.has_store_pressure() || read_busy.unwrap_or(false),
+                let (reason, headroom) = publish_leader_transfer_pressure(
+                    [
+                        scheduler_usage,
+                        read_usage,
+                        self.total_cpu_monitor.recent_ratio(),
+                    ],
+                    self.read_pool.has_store_pressure(),
                     self.flow_controller.enabled() && !self.flow_controller.is_unlimited(0),
-                    cpu.is_some_and(|ratio| ratio >= self.cpu_pressure_threshold),
-                ];
-                let samples_known =
-                    cpu.is_some() && scheduler_busy.is_some() && read_busy.is_some();
-                self.transfer_limiter
-                    .observe_pressure(publish_leader_transfer_pressure(signals, samples_known));
+                    self.cpu_pressure_threshold,
+                );
+                self.transfer_limiter.observe_pressure(reason, headroom);
             }
             ResourceEvent::UpdateConfig(config) => {
                 self.cpu_pressure_threshold = config.severity_threshold_exhausted;
@@ -2445,46 +2459,35 @@ mod tests {
         let mut previous = (start, 1000.0, 4);
         let mut now = start;
         // Use the same capacity ratio across different sampling intervals.
-        for (seconds, busy_seconds, expected) in [
-            (1, 2.0, Some(false)),
-            (2, 7.6, Some(true)),
-            (1, 0.0, Some(false)),
-        ] {
+        for (seconds, busy_seconds, expected) in [(1, 2.0, 0.5), (2, 7.6, 0.95), (1, 0.0, 0.0)] {
             now += Duration::from_secs(seconds);
             let current = (previous.1 + busy_seconds, 4);
-            assert_eq!(
-                pool_is_pressured(current, &mut previous, now, 0.9),
-                expected
-            );
+            let utilization = pool_utilization(current, &mut previous, now).unwrap();
+            assert!((utilization - expected).abs() < 1e-9);
         }
         // A resize discards the mixed-capacity interval, then uses the new size.
         now += Duration::from_secs(1);
         let current = (previous.1 + 4.0, 2);
-        let pressure = pool_is_pressured(current, &mut previous, now, 0.9);
-        assert_eq!(pressure, None);
+        let utilization = pool_utilization(current, &mut previous, now);
+        assert_eq!(utilization, None);
         assert_eq!(
             publish_leader_transfer_pressure(
-                [pressure.unwrap_or(false), false, false, false],
-                pressure.is_some(),
-            ),
+                [utilization, Some(0.0), Some(0.0)],
+                false,
+                false,
+                0.9,
+            )
+            .0,
             Some("unknown")
         );
         now += Duration::from_secs(1);
         let current = (previous.1 + 1.9, 2);
-        assert_eq!(
-            pool_is_pressured(current, &mut previous, now, 0.9),
-            Some(true)
-        );
+        assert!((pool_utilization(current, &mut previous, now).unwrap() - 0.95).abs() < 1e-9);
         // Invalid intervals stay unknown instead of reporting a healthy pool.
-        assert_eq!(pool_is_pressured(current, &mut previous, now, 0.9), None);
+        assert_eq!(pool_utilization(current, &mut previous, now), None);
         for (seconds, current) in [(1, (0.0, 2)), (2, (1.0, 0)), (3, (f64::NAN, 2))] {
             assert_eq!(
-                pool_is_pressured(
-                    current,
-                    &mut previous,
-                    now + Duration::from_secs(seconds),
-                    0.9
-                ),
+                pool_utilization(current, &mut previous, now + Duration::from_secs(seconds)),
                 None
             );
         }
@@ -2492,18 +2495,45 @@ mod tests {
 
     #[test]
     fn test_leader_transfer_pressure_reason() {
-        for (signals, samples_known, expected) in [
-            ([false, false, false, false], true, None),
-            ([false, false, false, false], false, Some("unknown")),
-            ([true, false, false, false], false, Some("scheduler")),
-            ([false, true, false, false], true, Some("read_pool")),
-            ([false, false, true, false], true, Some("flow")),
-            ([false, false, false, true], true, Some("cpu")),
-            ([false, false, false, true], false, Some("cpu")),
-            ([true, true, false, false], true, Some("multiple")),
+        for (utilization, busiest) in [
+            ([Some(0.6), Some(0.2), Some(0.1)], 0.6),
+            ([Some(0.2), Some(0.4), Some(0.3)], 0.4),
+            ([Some(0.1), Some(0.2), Some(0.8)], 0.8),
+        ] {
+            let (reason, headroom) =
+                publish_leader_transfer_pressure(utilization, false, false, 0.9);
+            assert_eq!(reason, None);
+            assert!((headroom - (1.0 - busiest / 0.9)).abs() < 1e-9);
+        }
+        for (utilization, read_limited, flow_limited, expected) in [
+            ([Some(0.0); 3], false, false, None),
+            ([None; 3], false, false, Some("unknown")),
+            ([Some(0.95), None, None], false, false, Some("scheduler")),
+            ([None, Some(0.95), None], false, false, Some("read_pool")),
+            ([None; 3], true, false, Some("read_pool")),
+            ([None; 3], false, true, Some("flow")),
+            ([None, None, Some(0.95)], false, false, Some("cpu")),
+            (
+                [Some(0.95), Some(0.95), None],
+                false,
+                false,
+                Some("multiple"),
+            ),
+            (
+                [Some(f64::NAN), Some(0.0), Some(0.0)],
+                false,
+                false,
+                Some("unknown"),
+            ),
+            (
+                [Some(-1.0), Some(0.0), Some(0.0)],
+                false,
+                false,
+                Some("unknown"),
+            ),
         ] {
             assert_eq!(
-                publish_leader_transfer_pressure(signals, samples_known),
+                publish_leader_transfer_pressure(utilization, read_limited, flow_limited, 0.9).0,
                 expected
             );
         }

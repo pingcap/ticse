@@ -145,7 +145,7 @@ pub struct Config {
     /// control is enabled.
     pub transfer_leader_enabled: bool,
     /// Target Store's incoming-transfer ceiling in operations per minute.
-    /// Online increases preserve slow-start progress; decreases clamp it.
+    /// Online decreases clamp the rate and retained token credit.
     pub max_incoming_leaders_per_minute: u64,
     /// Enables adaptive QPS/bytes limit calculation after `read_enabled`
     /// activates the legacy scan-limiter path.

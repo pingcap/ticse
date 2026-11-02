@@ -721,14 +721,10 @@ impl KeyspaceReadLimiter {
     }
 }
 
-const LEADER_TRANSFER_MAX_RATE_INCREMENT: f64 = 30.0;
-const LEADER_TRANSFER_GROWTH_INTERVAL: Duration = Duration::from_secs(30);
-
-/// Store-wide incoming-leader budget. Pressure sampling adjusts the rate;
-/// requests only replenish and consume a small token bucket. Healthy windows
-/// with demand grow the rate; idle windows restore the startup rate. Pressure
-/// restricts admission to one-per-minute probes. Unavailable samples suspend
-/// adaptation and use the configured ceiling as a fixed rate.
+/// Store-wide incoming-leader budget. Healthy samples scale the configured
+/// ceiling by resource headroom; pressure restricts admission to one-per-minute
+/// probes. Unavailable samples use the ceiling as a fixed rate. Requests only
+/// replenish and consume a small token bucket.
 #[derive(Clone)]
 pub struct TargetTransferLeaderLimiter {
     state: Arc<Mutex<TargetTransferLeaderState>>,
@@ -736,16 +732,13 @@ pub struct TargetTransferLeaderLimiter {
 
 struct TargetTransferLeaderState {
     enabled: bool,
-    initial_rate: f64,
     rate_per_minute: f64,
     max_rate_per_minute: f64,
     tokens: f64,
     last_refill: Instant,
-    requested_in_window: bool,
     pressure_reason: Option<&'static str>,
     last_sample: Instant,
     sample_interval: Duration,
-    healthy_time: Duration,
 }
 
 impl TargetTransferLeaderState {
@@ -781,12 +774,6 @@ impl TargetTransferLeaderState {
         self.last_refill = now;
     }
 
-    fn change_rate(&mut self, rate: f64, now: Instant) {
-        self.refill(now);
-        self.rate_per_minute = rate;
-        self.tokens = self.tokens.min(self.capacity());
-    }
-
     fn allow(&mut self, now: Instant) -> bool {
         if !self.enabled {
             return true;
@@ -795,9 +782,7 @@ impl TargetTransferLeaderState {
         {
             self.refill(now);
             self.pressure_reason = Some("unknown");
-            self.healthy_time = Duration::ZERO;
         }
-        self.requested_in_window = true;
         self.refill(now);
         if self.tokens < 1.0 {
             return false;
@@ -806,62 +791,41 @@ impl TargetTransferLeaderState {
         true
     }
 
-    fn observe_pressure(&mut self, reason: Option<&'static str>, now: Instant) {
+    fn observe_pressure(&mut self, reason: Option<&'static str>, headroom: f64, now: Instant) {
         let elapsed = now.saturating_duration_since(self.last_sample);
         // Account for elapsed time at the previous rate before changing modes.
         self.refill(now);
         self.last_sample = now;
-        self.pressure_reason = reason
-            .or_else(|| (elapsed > self.sample_interval.saturating_mul(2)).then_some("unknown"));
+        self.pressure_reason = reason.or_else(|| {
+            (elapsed > self.sample_interval.saturating_mul(2) || !headroom.is_finite())
+                .then_some("unknown")
+        });
+        match self.pressure_reason {
+            Some("unknown") => {}
+            Some(_) => self.rate_per_minute = 1.0,
+            None => {
+                self.rate_per_minute =
+                    (self.max_rate_per_minute * headroom.clamp(0.0, 1.0)).max(1.0);
+            }
+        }
         self.tokens = self.tokens.min(self.capacity());
-        if !self.enabled {
-            self.healthy_time = Duration::ZERO;
-            self.requested_in_window = false;
-            return;
-        }
-        if let Some(reason) = self.pressure_reason {
-            if reason != "unknown" {
-                self.change_rate(1.0, now);
-            }
-            self.healthy_time = Duration::ZERO;
-            self.requested_in_window = false;
-            return;
-        }
-        self.healthy_time += elapsed;
-        if self.healthy_time >= LEADER_TRANSFER_GROWTH_INTERVAL {
-            let rate = if self.requested_in_window {
-                (self.rate_per_minute + LEADER_TRANSFER_MAX_RATE_INCREMENT)
-                    .min(self.max_rate_per_minute)
-            } else {
-                self.rate_per_minute.min(self.initial_rate)
-            };
-            self.change_rate(rate, now);
-            if !self.requested_in_window {
-                self.tokens = self.tokens.min(1.0);
-            }
-            self.healthy_time = Duration::ZERO;
-            self.requested_in_window = false;
-        }
     }
 }
 
 impl TargetTransferLeaderLimiter {
-    /// Starts healthy adaptation at six per minute with one initial allowance.
+    /// Starts with one allowance and fixed-rate fallback until samples arrive.
     pub fn new(config: Config) -> Self {
-        let initial_rate = 6.0_f64.min(config.max_incoming_leaders_per_minute.max(1) as f64);
+        let max_rate = config.max_incoming_leaders_per_minute.max(1) as f64;
         let limiter = Self {
             state: Arc::new(Mutex::new(TargetTransferLeaderState {
                 enabled: config.get_transfer_leader_enabled(),
-                initial_rate,
-                rate_per_minute: initial_rate,
-                max_rate_per_minute: config.max_incoming_leaders_per_minute.max(1) as f64,
+                rate_per_minute: max_rate,
+                max_rate_per_minute: max_rate,
                 tokens: 1.0,
                 last_refill: Instant::now(),
-                requested_in_window: false,
                 pressure_reason: Some("unknown"),
                 last_sample: Instant::now(),
                 sample_interval: config.stats_interval.0,
-                healthy_time: Duration::ZERO,
             })),
         };
         limiter.state.lock().unwrap().publish_metrics();
@@ -882,10 +846,12 @@ impl TargetTransferLeaderLimiter {
     }
 
     /// Records the current limiting signal on each resource-controller tick.
-    /// `None` denotes health; `"unknown"` selects fixed-rate fallback.
-    pub fn observe_pressure(&self, reason: Option<&'static str>) {
+    /// `None` scales the ceiling by `headroom` in [0, 1]; a non-finite value
+    /// selects fixed-rate fallback. A limiting reason takes priority over
+    /// headroom, with `"unknown"` also selecting fixed-rate fallback.
+    pub fn observe_pressure(&self, reason: Option<&'static str>, headroom: f64) {
         let mut state = self.state.lock().unwrap();
-        state.observe_pressure(reason, Instant::now());
+        state.observe_pressure(reason, headroom, Instant::now());
         state.publish_metrics();
     }
 
@@ -904,15 +870,12 @@ impl TargetTransferLeaderLimiter {
         state.refill(now);
         state.max_rate_per_minute = max_rate;
         state.sample_interval = config.stats_interval.0;
-        let rate = state.rate_per_minute.min(max_rate);
-        state.change_rate(rate, now);
+        state.rate_per_minute = state.rate_per_minute.min(max_rate);
+        state.tokens = state.tokens.min(state.capacity());
         if enabled != state.enabled {
-            state.rate_per_minute = state.initial_rate.min(max_rate);
             state.tokens = if enabled { 1.0 } else { 0.0 };
         }
         state.enabled = enabled;
-        state.healthy_time = Duration::ZERO;
-        state.requested_in_window = false;
         state.publish_metrics();
     }
 }
@@ -938,11 +901,12 @@ mod tests {
     #[test]
     fn test_target_transfer_leader_pressure_and_missing_samples_use_distinct_rates() {
         for (delay, sample, expected) in [
-            (1, Some(Some("scheduler")), "scheduler"),
-            (3, Some(Some("cpu")), "cpu"),
-            (1, Some(Some("unknown")), "unknown"),
+            (1, Some((Some("scheduler"), 0.0)), "scheduler"),
+            (3, Some((Some("cpu"), f64::NAN)), "cpu"),
+            (1, Some((Some("unknown"), 0.5)), "unknown"),
             (3, None, "unknown"),
-            (3, Some(None), "unknown"),
+            (3, Some((None, 0.5)), "unknown"),
+            (1, Some((None, f64::NAN)), "unknown"),
         ] {
             let limiter = TargetTransferLeaderLimiter::new(incoming_config());
             let mut state = limiter.state.lock().unwrap();
@@ -952,10 +916,9 @@ mod tests {
             state.last_refill = base;
             state.last_sample = base;
             state.pressure_reason = None;
-            state.healthy_time = Duration::from_secs(29);
             let pressured = base + Duration::from_secs(delay);
-            if let Some(reason) = sample {
-                state.observe_pressure(reason, pressured);
+            if let Some((reason, headroom)) = sample {
+                state.observe_pressure(reason, headroom, pressured);
             }
             let unknown = expected == "unknown";
             let allowed = (0..65).filter(|_| state.allow(pressured)).count();
@@ -968,7 +931,7 @@ mod tests {
             for second in 1..=60 {
                 let now = pressured + Duration::from_secs(second);
                 if sample.is_some() {
-                    state.observe_pressure(Some(expected), now);
+                    state.observe_pressure(Some(expected), 0.5, now);
                 }
                 let allowed = (0..65).filter(|_| state.allow(now)).count();
                 assert_eq!(
@@ -980,60 +943,65 @@ mod tests {
                     }
                 );
                 assert!(!state.allow(now));
-                assert_eq!(state.healthy_time, Duration::ZERO);
             }
             if unknown {
                 if sample.is_none() {
-                    state.observe_pressure(None, pressured + Duration::from_secs(60));
+                    state.observe_pressure(None, 0.25, pressured + Duration::from_secs(60));
                     assert_eq!(state.pressure_reason, Some("unknown"));
                 }
-                state.observe_pressure(None, pressured + Duration::from_secs(61));
+                state.observe_pressure(None, 0.25, pressured + Duration::from_secs(61));
                 assert_eq!(state.pressure_reason, None);
-                assert_eq!(state.effective_rate(), 306.0);
-                assert_eq!(state.healthy_time, Duration::from_secs(1));
-                assert!(state.tokens <= state.capacity());
+                assert_eq!(state.effective_rate(), 960.0);
+                assert_eq!(state.tokens, state.capacity());
+                assert_eq!(
+                    (0..65)
+                        .filter(|_| state.allow(pressured + Duration::from_secs(61)))
+                        .count(),
+                    17
+                );
             }
         }
     }
 
     #[test]
-    fn test_target_transfer_leader_recovers_with_batched_demand_and_resets_when_idle() {
+    fn test_target_transfer_leader_tracks_headroom_and_recovers_without_warmup() {
         let limiter = TargetTransferLeaderLimiter::new(incoming_config());
         let mut state = limiter.state.lock().unwrap();
         let base = Instant::now();
-        state.rate_per_minute = 30.0;
-        state.initial_rate = 30.0;
         state.last_refill = base;
         state.last_sample = base;
+        state.observe_pressure(None, 0.5, base);
+        assert_eq!(state.rate_per_minute, 1920.0);
         assert!(state.allow(base));
         assert!(!state.allow(base));
-        for second in 1..=5 {
+        // Sparse retries and idle intervals retain the rate but bound stored credit.
+        for second in 1..=20 {
             let now = base + Duration::from_secs(second);
-            state.observe_pressure(None, now);
-            if second >= 4 {
-                assert!(state.allow(now));
-                assert!(!state.allow(now));
+            state.observe_pressure(None, 0.5, now);
+            assert_eq!(state.rate_per_minute, 1920.0);
+            if second % 5 == 0 {
+                assert_eq!((0..65).filter(|_| state.allow(now)).count(), 33);
             }
         }
-        state.observe_pressure(Some("scheduler"), base + Duration::from_secs(6));
-        for second in 7..=66 {
+        // Pressure retains one probe; a healthy sample restores capacity immediately.
+        let pressured = base + Duration::from_secs(21);
+        state.observe_pressure(Some("scheduler"), 0.0, pressured);
+        assert_eq!(state.rate_per_minute, 1.0);
+        assert!(state.allow(pressured));
+        assert!(!state.allow(pressured));
+        // Account for elapsed time at the old rate, without minting recovery tokens.
+        for (second, headroom, rate, allowances) in [
+            (22, 0.25, 960.0, 0),
+            (23, 0.25, 960.0, 16),
+            (24, 0.75, 2880.0, 16),
+            (25, 0.0, 1.0, 1),
+            (26, 1.0, 3840.0, 0),
+            (27, 1.0, 3840.0, 64),
+        ] {
             let now = base + Duration::from_secs(second);
-            state.observe_pressure(None, now);
-            if second <= 35 && second % 5 == 0 {
-                state.allow(now);
-            }
-            if second == 36 {
-                assert_eq!(state.rate_per_minute, 31.0);
-            }
-        }
-        assert_eq!(state.rate_per_minute, 30.0);
-        assert!(state.allow(base + Duration::from_secs(66)));
-        assert!(!state.allow(base + Duration::from_secs(66)));
-        for second in 67..=76 {
-            let now = base + Duration::from_secs(second);
-            state.observe_pressure((second % 2 == 1).then_some("scheduler"), now);
-            state.allow(now);
-            assert_eq!(state.rate_per_minute, 1.0);
+            state.observe_pressure(None, headroom, now);
+            assert_eq!(state.rate_per_minute, rate);
+            assert_eq!((0..65).filter(|_| state.allow(now)).count(), allowances);
         }
     }
 
@@ -1046,9 +1014,8 @@ mod tests {
         {
             let mut state = limiter.state.lock().unwrap();
             state.rate_per_minute = 30.0;
-            state.initial_rate = 30.0;
             state.tokens = 2.0;
-            state.requested_in_window = true;
+            state.pressure_reason = None;
         }
         let barrier = Arc::new(Barrier::new(9));
         thread::scope(|scope| {
@@ -1076,16 +1043,10 @@ mod tests {
             assert_eq!(allowed, 2);
             updater.join().unwrap();
         });
-        let mut state = limiter.state.lock().unwrap();
+        let state = limiter.state.lock().unwrap();
         assert!(state.tokens < 1.0);
         assert_eq!(state.rate_per_minute, 30.0);
-        state.last_sample = Instant::now() - LEADER_TRANSFER_GROWTH_INTERVAL;
-        state.last_refill = state.last_sample;
-        state.requested_in_window = false;
-        state.observe_pressure(None, Instant::now());
         drop(state);
-        assert!(limiter.allow());
-        assert!(!limiter.allow());
         config.max_incoming_leaders_per_minute = 1;
         limiter.update_config(&config);
         assert_eq!(limiter.state.lock().unwrap().rate_per_minute, 1.0);
@@ -1097,6 +1058,18 @@ mod tests {
         limiter.update_config(&config);
         assert!(limiter.allow());
         assert!(!limiter.allow());
+
+        // A higher ceiling takes effect on the next sample without granting credit.
+        config.max_incoming_leaders_per_minute = 60;
+        limiter.update_config(&config);
+        limiter.observe_pressure(None, 0.5);
+        assert_eq!(limiter.state.lock().unwrap().rate_per_minute, 30.0);
+        assert!(!limiter.allow());
+        // Updating the ceiling must not lift confirmed pressure.
+        limiter.observe_pressure(Some("cpu"), 0.5);
+        config.max_incoming_leaders_per_minute = 120;
+        limiter.update_config(&config);
+        assert_eq!(limiter.state.lock().unwrap().effective_rate(), 1.0);
     }
 
     #[test]
