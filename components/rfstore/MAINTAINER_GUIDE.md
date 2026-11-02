@@ -1664,8 +1664,10 @@ request is volatile and must be reconstructed after restart; failed rollover
 retains the original quota. A validated vote arriving during seal may occupy
 that same single slot, but an ancestor demand replaces it to avoid inversion.
 Temporary leaders and campaigning peers with parent/dependent obligations
-consume held idle credit even after resource relief, so topology is funded
-before a new leader no-op and a dependent cannot block ancestor transfer.
+consume held idle credit even after resource relief. Incoming election messages
+also reserve before stepping a topology-dependent follower: TimeoutNow can
+start the campaign before a later role check. This funds topology before a
+leader no-op and prevents a dependent from blocking ancestor transfer.
 Candidates without topology dependencies use ordinary prepaid IO with fresh
 Normal evidence; idle credit alone must not serialize every healthy election.
 Unknown or pressured resources still require the finite recovery window.

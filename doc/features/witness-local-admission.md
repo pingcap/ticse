@@ -91,7 +91,9 @@ fenced by peer identity, incarnation,
 term and epoch, and receives first admission after all-copy clear. It cannot
 step Raft through a held owner. Temporary leaders and campaigns with
 parent/dependent obligations consume the held window even after resource
-relief. This funds topology before a leader no-op creates a control backlog
+relief. Election messages also reserve before stepping a topology-dependent
+follower, including TimeoutNow before it becomes a candidate. This funds
+topology before a leader no-op creates a control backlog
 and prevents dependent reselection while ancestor transfer replies wait.
 Candidates without topology dependencies and Full-following W can use ordinary
 prepaid IO with fresh Normal evidence; idle credit alone cannot force every

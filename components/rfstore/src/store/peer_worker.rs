@@ -335,7 +335,11 @@ struct WitnessDeferredControl {
 /// Keep topology recovery and temporary leadership in the held window even
 /// after disk relief. A candidate without parent/dependent obligations can
 /// instead use ordinary prepaid IO with fresh Normal resource evidence.
-fn needs_held_witness_recovery_window(peer: &Peer, owner: &StoreDrainOwner) -> bool {
+fn needs_held_witness_recovery_window(
+    peer: &Peer,
+    owner: &StoreDrainOwner,
+    election_input: bool,
+) -> bool {
     if !owner.has_idle_bundle() {
         return false;
     }
@@ -352,7 +356,7 @@ fn needs_held_witness_recovery_window(peer: &Peer, owner: &StoreDrainOwner) -> b
     // needs to apply the split before transfer. Reserving before either can
     // become leader also avoids creating an unpriced topology/control backlog.
     has_topology_dependency
-        && (peer.need_campaign || peer.get_role() != raft::StateRole::Follower)
+        && (election_input || peer.need_campaign || peer.get_role() != raft::StateRole::Follower)
 }
 
 #[derive(Debug)]
@@ -1634,7 +1638,11 @@ impl RaftWorker {
                     .witness_drain_owner
                     .as_ref()
                     .is_some_and(|owner| {
-                        needs_held_witness_recovery_window(&peer_fsm.peer, owner)
+                        needs_held_witness_recovery_window(
+                            &peer_fsm.peer,
+                            owner,
+                            witness_election_input(input),
+                        )
                     }))
             && local_window_needed
             && peer_fsm.peer.is_witness()
@@ -1752,7 +1760,7 @@ impl RaftWorker {
         let pressure_progress = fsm.peer.get_store().witness_pressure_progress();
         (!fsm.peer.witness_pressure.as_ref().is_some_and(|pressure| {
             pressure.has_normal_resources(pressure_progress, &self.ctx.cfg)
-        }) || needs_held_witness_recovery_window(&fsm.peer, owner))
+        }) || needs_held_witness_recovery_window(&fsm.peer, owner, false))
             && (owner.has_idle_bundle()
                 || fsm.peer.need_campaign
                 || fsm.peer.get_role() != raft::StateRole::Follower
@@ -5438,6 +5446,11 @@ mod tests {
     }
 
     #[test]
+    fn test_witness_topology_timeout_now_selects_idle_budget_before_campaign() {
+        exercise_witness_selector(TestWitnessSelectorInput::HealthyTopologyTimeoutNow);
+    }
+
+    #[test]
     fn test_witness_vote_selects_recovery_budget_before_term_change_without_pd() {
         exercise_witness_selector(TestWitnessSelectorInput::LocalVote);
     }
@@ -5449,6 +5462,7 @@ mod tests {
         HealthyLocalTick,
         HealthyLocalVote,
         HealthyLeaderTick,
+        HealthyTopologyTimeoutNow,
         LocalVote,
     }
 
@@ -5517,6 +5531,7 @@ mod tests {
                 | TestWitnessSelectorInput::HealthyLocalTick
                 | TestWitnessSelectorInput::HealthyLocalVote
                 | TestWitnessSelectorInput::HealthyLeaderTick
+                | TestWitnessSelectorInput::HealthyTopologyTimeoutNow
         ) {
             let mut fsm = peer.peer_fsm.lock().unwrap();
             let request = witness_suffix::WitnessSuffixRequest::capture_recovery(
@@ -5552,6 +5567,7 @@ mod tests {
                 input,
                 TestWitnessSelectorInput::HealthyLocalVote
                     | TestWitnessSelectorInput::HealthyLeaderTick
+                    | TestWitnessSelectorInput::HealthyTopologyTimeoutNow
             );
             if matches!(input, TestWitnessSelectorInput::HealthyLeaderTick) {
                 // Preserve the stable durable frontier while exercising a
@@ -5559,12 +5575,16 @@ mod tests {
                 fsm.peer.raft_group.raft.state = raft::StateRole::Leader;
                 fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
             }
+            if matches!(input, TestWitnessSelectorInput::HealthyTopologyTimeoutNow) {
+                engines.raft.add_dependent(1, 100);
+            }
             fsm.ticker.schedule(crate::store::ticker::PEER_TICK_RAFT);
             if matches!(
                 input,
                 TestWitnessSelectorInput::HealthyLocalTick
                     | TestWitnessSelectorInput::HealthyLocalVote
                     | TestWitnessSelectorInput::HealthyLeaderTick
+                    | TestWitnessSelectorInput::HealthyTopologyTimeoutNow
             ) {
                 let mut pressure = witness_pressure::WitnessPressure::default();
                 let (sample_id, received) = pressure.start_sample(Duration::ZERO).unwrap();
@@ -5675,7 +5695,9 @@ mod tests {
             TestWitnessSelectorInput::LocalTick
             | TestWitnessSelectorInput::HealthyLocalTick
             | TestWitnessSelectorInput::HealthyLeaderTick => (PeerMsg::Tick, None),
-            TestWitnessSelectorInput::LocalVote | TestWitnessSelectorInput::HealthyLocalVote => {
+            TestWitnessSelectorInput::LocalVote
+            | TestWitnessSelectorInput::HealthyLocalVote
+            | TestWitnessSelectorInput::HealthyTopologyTimeoutNow => {
                 let fsm = peer.peer_fsm.lock().unwrap();
                 let mut message = kvproto::raft_serverpb::RaftMessage::default();
                 message.set_region_id(1);
@@ -5683,10 +5705,18 @@ mod tests {
                 message.set_to_peer(fsm.peer.peer.clone());
                 message.set_from_peer(fsm.peer.region().get_peers()[1].clone());
                 let raft = message.mut_message();
-                raft.set_msg_type(raft::eraftpb::MessageType::MsgRequestVote);
+                if matches!(input, TestWitnessSelectorInput::HealthyTopologyTimeoutNow) {
+                    assert_eq!(fsm.peer.get_role(), raft::StateRole::Follower);
+                    assert!(!fsm.peer.need_campaign);
+                    assert!(engines.raft.has_dependents(1));
+                    raft.set_msg_type(raft::eraftpb::MessageType::MsgTimeoutNow);
+                    raft.set_term(fsm.peer.term());
+                } else {
+                    raft.set_msg_type(raft::eraftpb::MessageType::MsgRequestVote);
+                    raft.set_term(fsm.peer.term() + 1);
+                }
                 raft.set_from(2);
                 raft.set_to(1);
-                raft.set_term(fsm.peer.term() + 1);
                 raft.set_index(fsm.peer.get_store().last_index());
                 raft.set_log_term(fsm.peer.get_store().last_term());
                 (PeerMsg::RaftMessage(message), None)
@@ -5797,7 +5827,8 @@ mod tests {
             assert_eq!(owner_record.limits().full_control_entries, 0);
             assert!(worker.admitted_witness_trigger.is_none());
             match input {
-                TestWitnessSelectorInput::LocalTick => assert!(matches!(
+                TestWitnessSelectorInput::LocalTick
+                | TestWitnessSelectorInput::HealthyTopologyTimeoutNow => assert!(matches!(
                     peer_fsm.peer.get_role(),
                     raft::StateRole::PreCandidate | raft::StateRole::Candidate
                 )),
