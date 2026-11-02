@@ -209,7 +209,6 @@ fn test_log_store_recovers_multiple_regions_after_full_and_pd_fail() {
     struct RecoveryRegion {
         region: Region,
         key: Vec<u8>,
-        leader: Peer,
         witness: Peer,
         follower: Peer,
         committed: u64,
@@ -295,7 +294,6 @@ fn test_log_store_recovers_multiple_regions_after_full_and_pd_fail() {
         recovery.push(RecoveryRegion {
             region,
             key,
-            leader,
             witness,
             follower,
             committed: 0,
@@ -386,7 +384,17 @@ fn test_log_store_recovers_multiple_regions_after_full_and_pd_fail() {
     }
     for item in &mut recovery {
         cluster.must_put(&item.key, b"acknowledged");
-        item.committed = cluster.raft_state(item.leader.id, 1).unwrap().get_commit();
+        must_get_equal(
+            &cluster.get_engine(1),
+            item.region.id,
+            &item.key,
+            b"acknowledged",
+        );
+        // The persisted RaftState may still describe the previous Ready when
+        // the write callback returns. Use the data that actually applied on
+        // Full, so an old commit index cannot masquerade as the acknowledged
+        // entry or let an already-caught-up follower pass this setup.
+        item.committed = cluster.apply_state(item.region.id, 1).get_applied_index();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while load_witness_apply_state(&cluster.get_raft_engine(2), item.witness.id)
             .unwrap()
@@ -400,7 +408,11 @@ fn test_log_store_recovers_multiple_regions_after_full_and_pd_fail() {
                 .raft_state(item.follower.id, 3)
                 .unwrap()
                 .get_last_index()
-                < item.committed
+                < item.committed,
+            "Region {} did not create a real lag: F last {:?}, acknowledged index {}",
+            item.region.id,
+            cluster.raft_state(item.follower.id, 3),
+            item.committed,
         );
     }
 
