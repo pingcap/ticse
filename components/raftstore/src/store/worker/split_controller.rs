@@ -58,18 +58,22 @@ impl RegionInfo {
         &mut self.key_ranges
     }
 
-    fn add_key_ranges(&mut self, key_ranges: Vec<KeyRange>) {
+    fn add_key_ranges(&mut self, key_ranges: impl IntoIterator<Item = KeyRange>) {
         self.add_key_ranges_with_rng(key_ranges, &mut rand::thread_rng());
     }
 
-    fn add_key_ranges_with_rng<R: Rng + ?Sized>(&mut self, key_ranges: Vec<KeyRange>, rng: &mut R) {
-        if !key_ranges.is_empty() && self.key_ranges.capacity() == 0 {
-            // Most Regions only see flow or query-count updates. Allocate the
-            // reservoir only when range sampling is actually enabled.
-            self.key_ranges
-                .reserve(self.sample_num.min(DEFAULT_SAMPLE_NUM));
-        }
+    fn add_key_ranges_with_rng<R: Rng + ?Sized>(
+        &mut self,
+        key_ranges: impl IntoIterator<Item = KeyRange>,
+        rng: &mut R,
+    ) {
         for (i, key_range) in key_ranges.into_iter().enumerate() {
+            if self.key_ranges.capacity() == 0 {
+                // Allocate only when a sample arrives. Single-point reads can
+                // pass an iterator without allocating a temporary Vec.
+                self.key_ranges
+                    .reserve(self.sample_num.min(DEFAULT_SAMPLE_NUM));
+            }
             // Reservoir weights are based on the raw number of observations.
             // Rate normalization is only for load-threshold evaluation.
             let n = usize::try_from(self.query_stats.get_read_query_num())
@@ -96,12 +100,7 @@ impl RegionInfo {
 #[derive(Clone, Debug)]
 pub struct ReadStats {
     // RegionID -> RegionInfo
-    // There are four methods that can insert a `RegionInfo` into the map:
-    //   1. add_query_num
-    //   2. add_query_num_batch
-    //   3. add_query_count
-    //   4. add_flow
-    // The count-only and flow methods do not update `key_ranges`, so callers
+    // Query counts and flow can be recorded without range sampling, so callers
     // must handle a `RegionInfo` without sampled ranges.
     pub region_infos: HashMap<u64, RegionInfo>,
     pub sample_num: usize,
@@ -147,6 +146,32 @@ impl ReadStats {
             .entry(region_id)
             .or_insert_with(|| RegionInfo::new(sample_num));
         region_info.add_query_num(kind, query_num);
+    }
+
+    /// Records one Get and its flow with a single Region lookup.
+    ///
+    /// A missing range disables sampling; missing flow counts a read attempt
+    /// that failed before reading data. Bucket statistics are not collected.
+    #[inline]
+    pub fn add_get(
+        &mut self,
+        region_id: u64,
+        key_range: Option<KeyRange>,
+        flow: Option<(&FlowStatistics, &FlowStatistics)>,
+    ) {
+        let sample_num = self.sample_num;
+        let region_info = self
+            .region_infos
+            .entry(region_id)
+            .or_insert_with(|| RegionInfo::new(sample_num));
+        if let Some(key_range) = key_range {
+            region_info.add_key_ranges(std::iter::once(key_range));
+        }
+        region_info.add_query_num(QueryKind::Get, 1);
+        if let Some((write, data)) = flow {
+            region_info.flow.add(write);
+            region_info.flow.add(data);
+        }
     }
 
     pub fn add_flow(
@@ -290,6 +315,64 @@ mod tests {
         assert_eq!(region_info.query_stats.get_read_query_num(), 3);
         assert!(region_info.key_ranges.is_empty());
         assert_eq!(region_info.key_ranges.capacity(), 0);
+    }
+
+    #[test]
+    fn test_get_keeps_query_counts_flow_and_optional_samples() {
+        let mut read_stats = ReadStats::with_sample_num(2);
+        let write = FlowStatistics {
+            read_keys: 1,
+            read_bytes: 128,
+        };
+        let data = FlowStatistics {
+            read_keys: 2,
+            read_bytes: 256,
+        };
+        for _ in 0..32 {
+            read_stats.add_get(1, Some(KeyRange::default()), Some((&write, &data)));
+            read_stats.add_get(2, None, Some((&write, &data)));
+        }
+        // A snapshot failure counts as an attempt without adding read flow.
+        read_stats.add_get(1, None, None);
+        read_stats.add_get(3, None, None);
+        read_stats.set_report_interval(Duration::from_secs(2));
+
+        assert_eq!(read_stats.region_infos.len(), 3);
+        for region_id in [1, 2] {
+            let region = &read_stats.region_infos[&region_id];
+            assert_eq!(
+                region.query_stats.get_read_query_num(),
+                32 + u64::from(region_id == 1)
+            );
+            assert_eq!(region.flow.read_keys, 96);
+            assert_eq!(region.flow.read_bytes, 12_288);
+            assert_eq!(region.get_read_bytes_per_sec(), 6_144);
+        }
+        assert_eq!(read_stats.region_infos[&1].key_ranges.len(), 2);
+        for region_id in [2, 3] {
+            assert_eq!(read_stats.region_infos[&region_id].key_ranges.capacity(), 0);
+        }
+        let failed = &read_stats.region_infos[&3];
+        assert_eq!(failed.query_stats.get_read_query_num(), 1);
+        assert_eq!(failed.flow.read_keys, 0);
+        assert_eq!(failed.flow.read_bytes, 0);
+        assert!(read_stats.region_buckets.is_empty());
+    }
+
+    #[test]
+    fn test_get_without_reservoir_keeps_query_counts_and_flow() {
+        let mut read_stats = ReadStats::with_sample_num(0);
+        let flow = FlowStatistics {
+            read_keys: 1,
+            read_bytes: 64,
+        };
+        read_stats.add_get(1, Some(KeyRange::default()), Some((&flow, &flow)));
+
+        let region = &read_stats.region_infos[&1];
+        assert_eq!(region.query_stats.get_read_query_num(), 1);
+        assert_eq!(region.flow.read_keys, 2);
+        assert_eq!(region.flow.read_bytes, 128);
+        assert_eq!(region.key_ranges.capacity(), 0);
     }
 
     #[test]

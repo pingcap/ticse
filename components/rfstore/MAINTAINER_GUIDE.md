@@ -1182,11 +1182,14 @@ Flow stats reporting.
 - Read statistics carry the wall-clock interval covered by each TLS reporting
   window. Load-based split normalizes query counts and read bytes to per-second
   rates, while PD heartbeat accounting keeps the original cumulative counters.
-- Synchronous point gets collect query and flow data on the same execution TLS
-  and report directly through `FlowStatsReporter`; they must not be merged into
-  a read-pool TLS observation with a different reporting window.
-- When load-based split is enabled, cloud reads defer query samples until their
-  final async read, next to flow accounting and without another yield, so both
+- Synchronous point gets commit query and flow together into a shared buffer
+  for the current execution thread and reporter. A Storage-owned timer drains
+  these buffers every second, including after callers become idle, and hands
+  them to `FlowStatsReporter` outside the producer lock. Normal reporter shutdown
+  flushes the remainder. These observations must not also enter read-pool TLS;
+  caller-thread bucket statistics remain unreported.
+- When load-based split is enabled, read-pool cloud reads defer query samples
+  until their final async read, next to flow accounting and without another yield, so both
   parts enter the same read-pool TLS window. When it is disabled, producers use
   direct count-only accounting: they do not construct the deferred guard or a
   sampled key range, and `RegionInfo` does not retain telemetry `Peer` state.
