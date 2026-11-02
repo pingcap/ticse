@@ -551,7 +551,13 @@ mod tests {
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
         assert_eq!(suite.pd.state.lock().unwrap().queries, vec![1, 2, 1]);
         suite.unblock_pd();
-        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().is_err());
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("PD unavailable")
+        );
 
         // Failure keeps the confirmed addresses and throttles retries. Only one
         // refresh per known Store and the unknown lookup reached PD.
@@ -606,7 +612,13 @@ mod tests {
         );
         assert!(!suite.resolver.store_addrs.lock().unwrap().contains_key(&1));
         suite.pd.state.lock().unwrap().unavailable = true;
-        assert!(suite.lookup(1).is_err());
+        assert!(
+            suite
+                .lookup(1)
+                .unwrap_err()
+                .to_string()
+                .contains("PD unavailable")
+        );
     }
 
     #[test]
@@ -633,7 +645,13 @@ mod tests {
         );
         assert!(!suite.resolver.store_addrs.lock().unwrap().contains_key(&1));
         suite.pd.state.lock().unwrap().unavailable = true;
-        assert!(suite.lookup(1).is_err());
+        assert!(
+            suite
+                .lookup(1)
+                .unwrap_err()
+                .to_string()
+                .contains("PD unavailable")
+        );
     }
 
     #[test]
