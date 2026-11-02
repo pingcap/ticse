@@ -59,12 +59,14 @@ tick 选取本地 owner。随后令 PD 不可用并关闭另一 Full，检查新
 开发中暴露的测试过滤器重启丢失、未触发本地 owner、配置追赶饥饿和
 snapshot 选举饥饿均已处理；最终源码上完整恢复回归通过。
 
-已仅提交一次
-[镜像构建 41395475640](https://github.com/tidbcloud/cloud-storage-engine/actions/runs/41395475640)，
-关闭共享 daily tag 更新。该镜像仍待完成 registry 校验和部署；当前远端
-是 W=`59be9d14df`、Full/worker=`8bfc99dd89`，不能视作本轮修复已远端通过。
-下一步复用同一 testbed 更新 W，等待全部 Region 收敛后再滚动更新 Full
-和 worker，保留原始与升级后的独立证据。
+[镜像构建 41395475640](https://github.com/tidbcloud/cloud-storage-engine/actions/runs/41395475640)
+已完成双架构与 combined manifest 构建，关闭共享 daily tag 更新，独立
+核对两个 runtime leaf。W 已更新为 `4b5d5e4447` 并验证实际二进制/digest；
+Region 61 已追平配置。随后 61/126 个 Region 满足放置规则，剩余 65 个
+未初始化 W 暴露首次 snapshot 的空日志采样边界。等待超时后流程退出，
+Full/worker 仍为 `8bfc99dd89`，原 owner provenance 未改变。
+该边界的后续修复与验证见
+[新 W bootstrap 报告](2026-11-02-empty-witness-bootstrap.md)。
 
 高密写压、低密故障的远端 RTO、匹配 3F 的 CPU/RSS/成本对照仍待执行。
 当前两块挂载对应不同 NVMe 设备，但 `df` 显示实际文件系统均约 3.6TiB，
