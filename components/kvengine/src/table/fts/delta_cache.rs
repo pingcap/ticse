@@ -26,7 +26,7 @@ use tikv_util::{
 use super::util::build_fts_value_fn;
 use crate::table::{
     ChecksumType, SnapVersion,
-    blobtable::blobtable::BlobTable,
+    blobtable::BlobTables,
     columnar::{Block, ColumnarReader, ColumnarRowTableReader, ColumnarTableReader},
     file::InMemFile,
     fts::{
@@ -285,7 +285,7 @@ impl FtsDeltaCache {
         spec: FtsDeltaBuildSpec,
         schema: Schema,
         tracked_index_layout: &crate::table::fts::TrackedIndexLayout,
-        blob_tables: Arc<HashMap<u64, BlobTable>>,
+        blob_tables: Arc<BlobTables>,
         encryption_key: Option<cloud_encryption::EncryptionKey>,
     ) -> Result<Option<Arc<FtsDeltaCacheEntry>>> {
         let Some(cache) = self.inner.as_ref() else {
@@ -325,7 +325,7 @@ async fn build_delta_index(
     key: CacheKey,
     schema: Schema,
     tracked_index_layout: &crate::table::fts::TrackedIndexLayout,
-    blob_tables: Arc<HashMap<u64, BlobTable>>,
+    blob_tables: Arc<BlobTables>,
     encryption_key: Option<cloud_encryption::EncryptionKey>,
 ) -> Result<Option<FtsDeltaCacheEntry>> {
     let mut buffer = Vec::new();
@@ -570,7 +570,7 @@ mod tests {
                 spec.clone(),
                 schema.clone(),
                 &tracked_layout,
-                Arc::new(HashMap::new()),
+                Arc::new(crate::table::blobtable::BlobTables::default()),
                 None,
             )
             .await?
@@ -584,7 +584,7 @@ mod tests {
                 spec,
                 schema,
                 &tracked_layout,
-                Arc::new(HashMap::new()),
+                Arc::new(crate::table::blobtable::BlobTables::default()),
                 None,
             )
             .await?
@@ -678,7 +678,7 @@ mod tests {
                 spec,
                 schema,
                 &tracked_layout,
-                Arc::new(HashMap::new()),
+                Arc::new(crate::table::blobtable::BlobTables::default()),
                 None,
             )
             .await?
@@ -755,7 +755,7 @@ mod tests {
                 spec,
                 schema,
                 &tracked_layout,
-                Arc::new(HashMap::new()),
+                Arc::new(crate::table::blobtable::BlobTables::default()),
                 None,
             )
             .await?

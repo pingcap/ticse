@@ -15,9 +15,150 @@
 pub mod blobtable;
 pub mod builder;
 
-use std::mem::size_of;
+use std::{
+    collections::{HashMap, HashSet},
+    mem::size_of,
+};
 
 use byteorder::{ByteOrder, LittleEndian};
+
+use self::blobtable::BlobTable;
+use super::{Error, Result};
+
+/// Physical blob tables and the reference IDs encoded in their SSTs.
+#[derive(Clone, Default)]
+pub struct BlobTables {
+    /// Tables indexed by physical file ID, as used by DFS, caches, and GC.
+    pub files: HashMap<u64, BlobTable>,
+    /// Non-identity mappings from SST reference IDs to physical file IDs.
+    pub id_map: HashMap<u64, u64>,
+}
+
+impl BlobTables {
+    /// Finds a physical table without changing the reference used for
+    /// decryption.
+    pub fn get_by_ref(&self, blob_ref: &BlobRef) -> Option<&BlobTable> {
+        let file_id = self.id_map.get(&blob_ref.fid).unwrap_or(&blob_ref.fid);
+        self.files.get(file_id)
+    }
+
+    /// Removes mappings whose physical files are no longer retained.
+    pub fn retain_id_map(&mut self) {
+        let files = &self.files;
+        self.id_map.retain(|_, id| files.contains_key(id));
+    }
+}
+
+impl From<HashMap<u64, BlobTable>> for BlobTables {
+    fn from(files: HashMap<u64, BlobTable>) -> Self {
+        Self {
+            files,
+            id_map: HashMap::new(),
+        }
+    }
+}
+
+/// Checks that every reference has one physical target, including identity IDs.
+pub fn validate_blob_id_map(
+    id_map: &HashMap<u64, u64>,
+    file_ids: impl IntoIterator<Item = u64>,
+) -> Result<()> {
+    if id_map.is_empty() {
+        return Ok(());
+    }
+    let file_ids: HashSet<_> = file_ids.into_iter().collect();
+    let mapped_ids: HashSet<_> = id_map.values().copied().collect();
+    for (&reference_id, &physical_id) in id_map {
+        if !file_ids.contains(&physical_id) {
+            return Err(Error::Other(format!(
+                "blob reference {reference_id} maps to missing file {physical_id}"
+            )));
+        }
+        if reference_id != physical_id
+            && file_ids.contains(&reference_id)
+            && !mapped_ids.contains(&reference_id)
+        {
+            return Err(Error::Other(format!(
+                "blob reference {reference_id} conflicts with an identity-mapped file"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Combines mappings, rejecting different physical targets for one reference
+/// ID.
+pub fn merge_blob_id_maps(
+    target: &mut HashMap<u64, u64>,
+    source: &HashMap<u64, u64>,
+) -> Result<()> {
+    for (&reference_id, &physical_id) in source {
+        if let Some(&existing) = target.get(&reference_id) {
+            if existing != physical_id {
+                return Err(Error::Other(format!(
+                    "blob reference {reference_id} maps to both {existing} and {physical_id}"
+                )));
+            }
+        } else {
+            target.insert(reference_id, physical_id);
+        }
+    }
+    Ok(())
+}
+
+/// Checks explicit and identity references before combining two shard views.
+pub fn check_blob_id_map_merge(
+    target_map: &HashMap<u64, u64>,
+    target_files: impl IntoIterator<Item = u64>,
+    source_map: &HashMap<u64, u64>,
+    source_files: impl IntoIterator<Item = u64>,
+) -> Result<()> {
+    if target_map.is_empty() && source_map.is_empty() {
+        return Ok(());
+    }
+    let mut references = HashMap::new();
+    merge_blob_references(&mut references, target_map, target_files)?;
+    merge_blob_references(&mut references, source_map, source_files)
+}
+
+fn merge_blob_references(
+    references: &mut HashMap<u64, u64>,
+    id_map: &HashMap<u64, u64>,
+    files: impl IntoIterator<Item = u64>,
+) -> Result<()> {
+    merge_blob_id_maps(references, id_map)?;
+    let mapped_files: HashSet<_> = id_map.values().copied().collect();
+    for id in files {
+        if mapped_files.contains(&id) {
+            continue;
+        }
+        if let Some(&physical_id) = references.get(&id) {
+            if physical_id != id {
+                return Err(Error::Other(format!(
+                    "blob reference {id} conflicts with an identity-mapped file"
+                )));
+            }
+        } else {
+            references.insert(id, id);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_blob_id_map_rejects_missing_and_ambiguous_files() {
+    let id_map = HashMap::from([(100, 900)]);
+    validate_blob_id_map(&id_map, [900]).unwrap();
+    validate_blob_id_map(&id_map, [100]).unwrap_err();
+    validate_blob_id_map(&id_map, [100, 900]).unwrap_err();
+
+    // Physical file 100 is safe when its references use a different ID.
+    let id_map = HashMap::from([(100, 900), (200, 100)]);
+    validate_blob_id_map(&id_map, [100, 900]).unwrap();
+    let mut merged = id_map;
+    merge_blob_id_maps(&mut merged, &HashMap::from([(100, 901)])).unwrap_err();
+    check_blob_id_map_merge(&merged, [100, 900], &HashMap::new(), [100]).unwrap_err();
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub struct BlobRef {

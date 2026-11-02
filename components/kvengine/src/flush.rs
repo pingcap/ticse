@@ -291,7 +291,8 @@ impl Engine {
             }
         }
 
-        for blob in flush.shard_data.blob_tbl_map.values() {
+        initial_flush.blob_id_map = flush.shard_data.blob_tbl_map.id_map.clone();
+        for blob in flush.shard_data.blob_tbl_map.files.values() {
             initial_flush.mut_blob_creates().push(blob.to_blob_create());
         }
         if let Some(schema_file) = &flush.shard_data.schema_file {

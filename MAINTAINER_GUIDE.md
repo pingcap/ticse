@@ -775,6 +775,9 @@ Row store and columnar store:
   reads and writes; point reads have no legacy-encoding fallback.
 - Columnar data relies on schema files stored in DFS.
 - Columnar and row paths share ChangeSet semantics for determinism.
+- Packed-backup migration preserves SST blob references with a durable
+  `Snapshot.blob_id_map`; file management uses physical IDs, while reads and
+  decryption retain reference IDs.
 
 Vector index and FTS:
 - Vector and FTS features are built as pipeline stages in kvengine.

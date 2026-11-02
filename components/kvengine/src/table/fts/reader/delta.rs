@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use cloud_encryption::EncryptionKey;
 
 use super::FtsIndexColumnarReader;
 use crate::table::{
-    blobtable::blobtable::BlobTable,
+    blobtable::BlobTables,
     columnar::{ColumnarReader, ColumnarRowTableReader, ColumnarTableReader},
     fts::{FtsDeltaBuildSpec, FtsDeltaCache, FtsDeltaKind, FtsDeltaSource, level::FtsLevels},
     memtable::CfTable,
@@ -43,7 +43,7 @@ pub fn build_fts_delta_readers(
     mem_tbls: &[CfTable],
     unconverted_l0s: &[L0Table],
     columnar_l0_files: &[crate::table::columnar::ColumnarFile],
-    blob_tables: Arc<HashMap<u64, BlobTable>>,
+    blob_tables: Arc<BlobTables>,
     encryption_key: Option<EncryptionKey>,
     start_handle: Option<Bytes>,
     end_handle: Option<Bytes>,
