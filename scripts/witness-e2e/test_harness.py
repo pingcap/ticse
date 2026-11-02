@@ -2699,6 +2699,33 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(exp.suspended,[])
                 self.assertEqual(record.call_args.kwargs['outcome'],'container-replaced' if replaced_container else 'pid-replaced')
 
+    def test_fault_injection_rejects_pid_one_before_recording_or_signaling(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp,pod,_=self.process_fixture(Path(raw))
+            def kube(args,**kwargs):
+                return json.dumps(pod) if args[:2]==['get','pod'] else '1\n12345\n'
+            with mock.patch.object(exp,'kubectl',side_effect=kube) as request, \
+                    self.assertRaisesRegex(RuntimeError,'PID 1'):
+                exp.suspend('tc-tikv-0','tikv','tikv-server')
+            self.assertEqual(exp.suspended,[])
+            self.assertFalse(any('kill -STOP' in str(call) for call in request.call_args_list))
+
+    def test_fault_injection_requires_observed_kernel_stop_state(self):
+        for response in ('stopped\n','running\n'):
+            with self.subTest(response=response),tempfile.TemporaryDirectory() as raw:
+                exp,pod,entry=self.process_fixture(Path(raw))
+                def kube(args,**kwargs):
+                    if args[:2]==['get','pod']:return json.dumps(pod)
+                    if 'pidof' in args[7]:return '17\n12345\n'
+                    self.assertIn('T|t)',args[7])
+                    return response
+                with mock.patch.object(exp,'kubectl',side_effect=kube),mock.patch.object(exp,'record'):
+                    if response=='stopped\n':exp.suspend('tc-tikv-0','tikv','tikv-server')
+                    else:
+                        with self.assertRaisesRegex(RuntimeError,'stopped process'):
+                            exp.suspend('tc-tikv-0','tikv','tikv-server')
+                self.assertEqual(exp.suspended,[entry])
+
     def test_fault_injection_rejects_multiple_pids_and_unpinned_journals(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,pod,entry=self.process_fixture(Path(raw))

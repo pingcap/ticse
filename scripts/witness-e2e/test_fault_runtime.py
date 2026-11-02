@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+# Copyright 2026 PingCAP, Inc.
+"""Check process-fault instrumentation lifecycle without allocating a testbed."""
+
+import copy
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+import fault_runtime
+from test_harness import initial, run
+
+
+class MemoryRuntime(fault_runtime.FaultRuntime):
+    def __init__(self, experiment, resources, events):
+        self.resources = resources
+        self.events = events
+        super().__init__(experiment)
+
+    def get(self, kind, name):
+        return copy.deepcopy(self.resources[kind, name])
+
+    def patch(self, kind, name, current, operations):
+        self.e.verify_owner()
+        value = self.resources[kind, name]
+        if value['metadata']['uid'] != current['metadata']['uid']:
+            raise RuntimeError('replaced resource')
+        for operation in operations:
+            path = operation['path'].strip('/').split('/')
+            parent = value
+            for key in path[:-1]:
+                parent = parent[int(key)] if isinstance(parent, list) else parent[key]
+            key = int(path[-1]) if isinstance(parent, list) else path[-1]
+            if operation['op'] == 'test':
+                if parent[key] != operation['value']:
+                    raise RuntimeError('changed resource')
+            elif operation['op'] == 'remove':
+                del parent[key]
+            else:
+                parent[key] = copy.deepcopy(operation['value'])
+        self.events.append(('patch', kind, name))
+
+    def wait_runtime(self, item, *, wrapped):
+        self.events.append(('ready', item['cluster'], wrapped))
+        return [{'pod': pod, 'pid': '17' if wrapped else '1'} for pod in item['pods']]
+
+
+class FaultRuntimeTests(unittest.TestCase):
+    def fixture(self, directory):
+        output, _, _ = initial(directory)
+        experiment = run.Experiment(output)
+        experiment.state.update(run_id=experiment.identity['run_id'], namespace='owned-ns',
+                                owner_uid='owner', tikv_sha='a' * 40, pd_sha='b' * 40,
+                                stores={'1': {'pod': 'tc-tikv-0'}}, pd_pods=['tc-pd-0'])
+        experiment.verify_owner = mock.Mock()
+        resources = {('tidbcluster', 'tc'): {'metadata': {'uid': 'tc-uid'}, 'spec': {}}}
+        for component in ('pd', 'tikv'):
+            name = 'tc-' + component
+            script = '/usr/local/bin/' + component + '_start_script.sh'
+            resources['statefulset', name] = {
+                'metadata': {'uid': name + '-uid', 'ownerReferences': [
+                    {'kind': 'TidbCluster', 'name': 'tc', 'uid': 'tc-uid'}]},
+                'spec': {'template': {'metadata': {'annotations': {'keep': 'original'}},
+                                     'spec': {'containers': [{'name': component, 'command': ['/bin/sh', script],
+                                                             'image': 'source@sha256:unchanged',
+                                                             'resources': {'requests': {'cpu': '4'}}}]}},
+                         'updateStrategy': {'type': 'RollingUpdate', 'rollingUpdate': {'partition': 1}}}}
+            resources['pod', name + '-0'] = {
+                'metadata': {'ownerReferences': [{'kind': 'StatefulSet', 'name': name, 'uid': name + '-uid'}]}}
+        return experiment, resources, []
+
+    def test_prepare_restore_preserves_commands_resources_and_operator_state(self):
+        with tempfile.TemporaryDirectory() as raw:
+            experiment, resources, events = self.fixture(Path(raw))
+            original = copy.deepcopy(resources)
+            runtime = MemoryRuntime(experiment, resources, events)
+            self.assertEqual(runtime.prepare()['phase'], 'prepared')
+            self.assertTrue(resources['tidbcluster', 'tc']['spec']['paused'])
+            for component in ('pd', 'tikv'):
+                stateful = resources['statefulset', 'tc-' + component]
+                container = stateful['spec']['template']['spec']['containers'][0]
+                self.assertEqual(container['command'][-2:], original['statefulset', 'tc-' + component]['spec']['template']['spec']['containers'][0]['command'])
+                self.assertEqual(stateful['spec']['updateStrategy']['rollingUpdate']['partition'], 0)
+            self.assertEqual(runtime.restore()['phase'], 'restored')
+            self.assertEqual(resources, original)
+            self.assertEqual(events[-1], ('patch', 'tidbcluster', 'tc'))
+
+    def test_prepare_is_resumable_without_patching_a_second_command(self):
+        with tempfile.TemporaryDirectory() as raw:
+            experiment, resources, events = self.fixture(Path(raw))
+            runtime = MemoryRuntime(experiment, resources, events)
+            runtime.prepare()
+            patches = len([event for event in events if event[0] == 'patch'])
+            resumed = MemoryRuntime(experiment, resources, events)
+            resumed.prepare()
+            self.assertEqual(len([event for event in events if event[0] == 'patch']), patches)
+
+    def test_partial_preparation_can_restore_and_never_unpauses_early(self):
+        with tempfile.TemporaryDirectory() as raw:
+            experiment, resources, events = self.fixture(Path(raw))
+            original = copy.deepcopy(resources)
+            runtime = MemoryRuntime(experiment, resources, events)
+            with mock.patch.object(runtime, 'wait_runtime', side_effect=RuntimeError('rollout interrupted')):
+                with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                    runtime.prepare()
+            self.assertTrue(resources['tidbcluster', 'tc']['spec']['paused'])
+            MemoryRuntime(experiment, resources, events).restore()
+            self.assertEqual(resources, original)
+
+    def test_restore_leaves_a_never_paused_cluster_untouched(self):
+        with tempfile.TemporaryDirectory() as raw:
+            experiment, resources, events = self.fixture(Path(raw))
+            runtime = MemoryRuntime(experiment, resources, events)
+            clusters, statefulsets = runtime.inventory()
+            runtime.journal = {'identity': runtime.identity, 'wrapper_sha256': runtime.wrapper_sha,
+                               'phase': 'preparing', 'clusters': clusters, 'statefulsets': statefulsets}
+            runtime.save()
+            runtime.restore()
+            self.assertEqual(events, [])
+
+    def test_high_density_refuses_cluster_mutation(self):
+        with tempfile.TemporaryDirectory() as raw:
+            experiment, resources, events = self.fixture(Path(raw))
+            experiment.identity['density_mode'] = 'high'
+            with self.assertRaises(RuntimeError):
+                MemoryRuntime(experiment, resources, events)
+            self.assertEqual(events, [])
+
+    def test_changed_owner_cannot_adopt_an_instrumentation_journal(self):
+        with tempfile.TemporaryDirectory() as raw:
+            experiment, resources, events = self.fixture(Path(raw))
+            MemoryRuntime(experiment, resources, events).prepare()
+            experiment.state['owner_uid'] = 'another-owner'
+            count = len(events)
+            with self.assertRaisesRegex(RuntimeError, 'identity differs'):
+                MemoryRuntime(experiment, resources, events)
+            self.assertEqual(len(events), count)
+
+    def test_restore_preserves_an_external_strategy_change(self):
+        with tempfile.TemporaryDirectory() as raw:
+            experiment, resources, events = self.fixture(Path(raw))
+            runtime = MemoryRuntime(experiment, resources, events)
+            runtime.prepare()
+            resources['statefulset', 'tc-pd']['spec']['updateStrategy']['rollingUpdate']['partition'] = 7
+            with self.assertRaisesRegex(RuntimeError, 'strategy changed'):
+                runtime.restore()
+            self.assertEqual(resources['statefulset', 'tc-pd']['spec']['updateStrategy']['rollingUpdate']['partition'], 7)
+            self.assertTrue(resources['tidbcluster', 'tc']['spec']['paused'])
+
+    def test_changed_statefulset_uid_refuses_roll_and_retains_journal(self):
+        with tempfile.TemporaryDirectory() as raw:
+            experiment, resources, events = self.fixture(Path(raw))
+            runtime = MemoryRuntime(experiment, resources, events)
+            runtime.prepare()
+            resources['statefulset', 'tc-tikv']['metadata']['uid'] = 'replacement'
+            with self.assertRaisesRegex(RuntimeError, 'replaced'):
+                runtime.restore()
+            self.assertTrue(resources['tidbcluster', 'tc']['spec']['paused'])
+
+    def test_init_preserves_exit_code(self):
+        result = subprocess.run(['/bin/sh', str(fault_runtime.ROOT / 'test-init.sh'), '/bin/sh', '-c', 'exit 7'])
+        self.assertEqual(result.returncode, 7)
+
+    def test_init_forwards_termination_to_its_service(self):
+        with tempfile.TemporaryDirectory() as raw:
+            path = Path(raw) / 'pid'
+            process = subprocess.Popen(['/bin/sh', str(fault_runtime.ROOT / 'test-init.sh'), '/bin/sh', '-c',
+                                        'echo $$ > "$1"; exec sleep 30', 'sh', str(path)],
+                                       start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                deadline = time.monotonic() + 3
+                while not path.exists():
+                    if time.monotonic() >= deadline:
+                        self.fail('service did not start')
+                    time.sleep(.01)
+                process.terminate()
+                process.communicate(timeout=3)
+                self.assertEqual(process.returncode, 143)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(path.read_text()), 0)
+            finally:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.communicate(timeout=3)
+
+
+if __name__ == '__main__':
+    unittest.main()

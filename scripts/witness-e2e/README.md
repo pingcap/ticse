@@ -74,6 +74,30 @@ smaller W host; smaller Pod requests alone can never produce `verified`.
 
 ## Freeze and publish the binaries
 
+### Process-fault runtime
+
+Namespace-local `kill -STOP 1` cannot stop a service running as the PID-namespace
+init. The controller rejects PID 1 and requires `/proc` to show `T`/`t` after
+sending SIGSTOP. Successful `kill` alone is not outage evidence.
+
+For low-density runs, `fault_runtime.py prepare --directory "$OWNED_RUN"`
+temporarily sets `spec.paused=true` only on the owned service TiDBClusters and
+rolls their existing StatefulSets onto a signal-forwarding shell. PD scheduling
+continues; only those TiDBClusters' Operator reconciliation is paused. The shell
+runs the unchanged original startup script as a child. The operation verifies
+the actual binary source and child PID and preserves images, requests, PVCs and
+Store identity. It journals original commands, rolling strategies, cluster UIDs
+and reconciliation settings before mutation. It does not allocate resources.
+
+Use `fault_runtime.py restore --directory "$OWNED_RUN"` after restoring active
+faults. Original commands roll back before Operator reconciliation resumes.
+Unknown commands, changed UIDs/strategies, unresolved faults and high-density
+mode fail closed. Keep the exact frozen helper and its journal for retries;
+an observation timeout is not permission to start another testbed. Rediscover
+the resulting Pod identities before another measured window. When upgrading a
+previously frozen harness, create a derived evidence directory with explicit
+parent directory/hash provenance; do not relabel earlier measurements.
+
 TiKV's existing `.github/workflows/cd.yml` accepts `workflow_dispatch` on the
 feature branch and publishes
 `hub.pingcap.net/sunxiaoguang/serverless/tikv:<full-source-SHA>-amd64`.

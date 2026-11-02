@@ -2798,6 +2798,8 @@ test "$(cat "/proc/$p/comm")" = "$1"'''
         process = self.kubectl(["exec", pod, "-c", container, "--", "sh", "-ec", script, "sh", binary]).splitlines()
         if len(process) != 2 or any(not re.fullmatch(r"[1-9][0-9]*", value) for value in process):
             raise RuntimeError("cannot identify one exact run-owned process")
+        if process[0] == "1":
+            raise RuntimeError("namespace-local SIGSTOP cannot stop PID 1; prepare fault_runtime.py first")
         entry = {"pod": pod, "container": container, "binary": binary,
                  "pid": process[0], "start_ticks": process[1], **identity}
         if self.container_identity(pod, container) != identity:
@@ -2806,9 +2808,19 @@ test "$(cat "/proc/$p/comm")" = "$1"'''
         self.save_faults()
         script = '''test "$(awk '{print $22}' "/proc/$1/stat")" = "$2"
 test "$(cat "/proc/$1/comm")" = "$3"
-kill -STOP "$1"'''
-        self.kubectl(["exec", pod, "-c", container, "--", "sh", "-ec", script, "sh",
-                      entry["pid"], entry["start_ticks"], binary])
+kill -STOP "$1"
+i=0
+while test "$i" -lt 20; do
+    test "$(awk '{print $22}' "/proc/$1/stat")" = "$2"
+    case "$(awk '{print $3}' "/proc/$1/stat")" in T|t) echo stopped; exit 0;; esac
+    i=$((i + 1))
+    sleep 0.05
+done
+exit 1'''
+        observed = self.kubectl(["exec", pod, "-c", container, "--", "sh", "-ec", script, "sh",
+                                entry["pid"], entry["start_ticks"], binary]).strip()
+        if observed != "stopped":
+            raise RuntimeError("fault injection did not observe a stopped process")
         self.record("suspend", **entry)
 
     def container_identity(self, pod, container):
