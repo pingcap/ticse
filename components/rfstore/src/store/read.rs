@@ -158,6 +158,9 @@ pub struct ReadDelegate {
     pub applied_index_term: u64,
     pub leader_lease: Option<RemoteLease>,
     pub last_valid_ts: Timespec,
+    // Peer capability is fixed for this identity. A temporary empty Region
+    // or later routing update must not turn a LogOnly delegate into Full.
+    is_witness: bool,
 
     pub txn_ext: Arc<TxnExt>,
     pub bucket_meta: Option<Arc<BucketMeta>>,
@@ -177,6 +180,7 @@ impl ReadDelegate {
             applied_index_term: peer.get_store().applied_index_term(),
             leader_lease: None,
             last_valid_ts: Timespec::new(0, 0),
+            is_witness: peer.is_witness(),
             txn_ext: peer.txn_ext.clone(),
             bucket_meta: peer.buckets.as_ref().map(|b| b.meta.clone()),
             txn_extra_op: peer.txn_extra_op.clone(),
@@ -185,6 +189,11 @@ impl ReadDelegate {
 
     pub(crate) fn clone_for_update(&self) -> ReadDelegate {
         self.clone()
+    }
+
+    /// Whether this exact peer identity is forbidden from serving user data.
+    pub(crate) fn is_witness(&self) -> bool {
+        self.is_witness
     }
 
     fn fresh_valid_ts(&mut self) {
@@ -241,6 +250,7 @@ impl ReadDelegate {
             applied_index_term: 1,
             leader_lease: None,
             last_valid_ts: Timespec::new(0, 0),
+            is_witness: false,
             txn_extra_op: Default::default(),
             txn_ext: Default::default(),
             bucket_meta: None,
@@ -270,12 +280,18 @@ impl ops::Deref for LocalReader {
 
 impl ReadExecutor for LocalReader {
     fn get_snapshot(&self, region_id: u64, region_ver: u64) -> Result<RegionSnapshot> {
+        let delegate = self.get_delegate(region_id);
+        if delegate
+            .as_ref()
+            .is_some_and(|delegate| delegate.is_witness())
+        {
+            return Err(Error::NotLeader(region_id, None));
+        }
         if let Some(snap) = self.kv_engine.try_get_snap_access(region_id, region_ver)? {
             // LocalReader bypasses raftstore and returns the snapshot directly.
             // Populate `term` from the cached delegate so storage can do term-based checks
             // (e.g. in-memory pessimistic lock table) deterministically.
-            let (extra_op, term) = self
-                .get_delegate(region_id)
+            let (extra_op, term) = delegate
                 .as_ref()
                 .map(|d| (d.txn_extra_op.load(), NonZeroU64::new(d.term)))
                 .unwrap_or((TxnExtraOp::Noop, None));
@@ -323,6 +339,7 @@ impl LocalReader {
 
     pub fn get_txn_ext(&self, region_id: u64) -> Option<Arc<TxnExt>> {
         self.get_delegate(region_id)
+            .filter(|delegate| !delegate.is_witness())
             .map(|delegate| delegate.txn_ext.clone())
     }
 
@@ -353,6 +370,10 @@ impl LocalReader {
         if let Err(e) = util::check_peer_id(req, delegate.peer_id) {
             TLS_LOCAL_READ_METRICS.with(|m| m.borrow_mut().reject_reason.peer_id_mismatch.inc());
             return Err(e);
+        }
+
+        if delegate.is_witness() {
+            return Err(Error::NotLeader(region_id, None));
         }
 
         // Check term.
@@ -498,6 +519,83 @@ mod tests {
             .get_snapshot(region_id, region_ver)
             .expect("snapshot should be available");
         assert_eq!(snap.term, NonZeroU64::new(7));
+    }
+
+    #[test]
+    fn test_localreader_rejects_witness_even_with_a_readable_user_shard() {
+        use kvproto::raft_cmdpb::{CmdType, RaftCmdRequest, Request};
+
+        use super::ReadProgress;
+        use crate::{Error, store::Callback};
+
+        let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();
+        let region_id = 1;
+        let region_ver = test_engine
+            .engine
+            .get_snap_access(region_id)
+            .unwrap()
+            .get_version();
+        let store_readers = Arc::new(papaya::HashMap::new());
+        let mut delegate = ReadDelegate::mock(region_id);
+        delegate.is_witness = true;
+        // Routing metadata may be empty during initialization, and updating
+        // it later must not grant a fixed-role LogOnly peer data access.
+        let mut region = (*delegate.region).clone();
+        region.mut_region_epoch().set_version(region_ver);
+        delegate.update(ReadProgress::region(region));
+        store_readers.pin().insert(region_id, Arc::new(delegate));
+        let (peer_sender, peer_receiver) = crate::raft_router_peer_channel(0);
+        let (store_sender, _store_receiver) = mpsc::unbounded();
+        let router = RaftRouter::new(peer_sender, store_sender);
+        let reader = LocalReader::new(test_engine.engine.clone(), store_readers, router);
+
+        // The direct snapshot path used to open this real Shard before
+        // consulting the delegate. Absence of user data is not the guard.
+        assert!(matches!(
+            reader.get_snapshot(region_id, region_ver),
+            Err(Error::NotLeader(1, None))
+        ));
+        assert!(reader.get_txn_ext(region_id).is_none());
+        for command in [CmdType::Get, CmdType::Snap, CmdType::ReadIndex] {
+            for (replica_read, flags) in [
+                (false, 0),
+                (true, 0),
+                (false, txn_types::WriteBatchFlags::STALE_READ.bits()),
+            ] {
+                let mut request = RaftCmdRequest::default();
+                request.mut_header().set_region_id(region_id);
+                request.mut_header().mut_peer().set_id(1);
+                request.mut_header().mut_peer().set_store_id(1);
+                request.mut_header().set_replica_read(replica_read);
+                request.mut_header().set_flags(flags);
+                request
+                    .mut_header()
+                    .mut_region_epoch()
+                    .set_version(region_ver);
+                let mut read = Request::default();
+                read.set_cmd_type(command);
+                request.mut_requests().push(read);
+                let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+                reader.read(
+                    None,
+                    request,
+                    Callback::read(Box::new(move |response| {
+                        sender.send(response).unwrap();
+                    })),
+                );
+                let response = receiver
+                    .recv_timeout(std::time::Duration::from_secs(1))
+                    .unwrap();
+                assert!(response.snapshot.is_none());
+                let error = response.response.get_header().get_error();
+                assert!(error.has_not_leader());
+                assert!(!error.get_not_leader().has_leader());
+                assert!(
+                    peer_receiver.try_recv().is_err(),
+                    "must reject before redirecting"
+                );
+            }
+        }
     }
 }
 

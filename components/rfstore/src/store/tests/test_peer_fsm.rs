@@ -2031,6 +2031,32 @@ fn test_witness_never_requests_data_timestamp_initialization() {
 }
 
 #[test]
+fn test_witness_context_snapshot_rejects_a_leftover_user_shard() {
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, ctx, _directory) = build_test_env(TestConfig::default());
+    let region_id = fsm.region_id();
+    let version = ctx
+        .global
+        .engines
+        .kv
+        .get_snap_access(region_id)
+        .unwrap()
+        .get_version();
+    // Model stale data independently of capability. The public snapshot
+    // executor must reject before opening a Shard, even if one still exists.
+    fsm.peer.peer.set_is_witness(true);
+    ctx.global.readers.pin().insert(
+        region_id,
+        crate::store::read::ReadDelegate::from_peer(&fsm.peer),
+    );
+    assert!(matches!(
+        crate::store::read::ReadExecutor::get_snapshot(&ctx, region_id, version),
+        Err(Error::NotLeader(1, None))
+    ));
+    mark_shutdown();
+}
+
+#[test]
 fn test_witness_leadership_is_not_republished_by_region_observers() {
     use raftstore::coprocessor::{
         BoxRegionChangeObserver, Coprocessor, ObserverContext, RegionChangeEvent,
@@ -2096,6 +2122,10 @@ fn test_witness_leadership_is_not_republished_by_region_observers() {
         );
         assert_eq!(events.lock().unwrap().as_slice(), &[(data_role, None)]);
         events.lock().unwrap().clear();
+        ctx.global
+            .readers
+            .pin()
+            .insert(fsm.region_id(), Arc::new(reader));
 
         // The continuous Ready notification carries a leader ID separately
         // from its role; a Full follower must also mask a W leader hint.
