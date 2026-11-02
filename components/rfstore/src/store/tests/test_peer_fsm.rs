@@ -1988,6 +1988,131 @@ fn test_witness_region_disables_cold_for_full_voters() {
 }
 
 #[test]
+fn test_witness_never_requests_data_timestamp_initialization() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let mut pd_worker = LazyWorker::new("test-logonly-max-ts");
+    let scheduler = pd_worker.scheduler();
+    let (mut witness, _ctx, _directory) = build_witness_test_env(TestConfig {
+        pd_scheduler: Some(scheduler.clone()),
+    });
+    let (sender, receiver) = tikv_util::mpsc::unbounded();
+    assert!(pd_worker.start(CapturePdTaskRunner { sender }));
+    let status = &witness.peer.txn_ext.max_ts_sync_status;
+    status.store(47, std::sync::atomic::Ordering::SeqCst);
+    for role in [Follower, Leader] {
+        witness.peer.raft_group.raft.state = role;
+        witness.peer.require_updating_max_ts(&scheduler);
+        assert_eq!(
+            witness
+                .peer
+                .txn_ext
+                .max_ts_sync_status
+                .load(std::sync::atomic::Ordering::SeqCst),
+            47
+        );
+    }
+    wait_for_task_completion(&scheduler);
+    assert!(receiver.try_recv().is_err());
+
+    // A Full follower still requests max_ts after merge. Guarding this by
+    // is_data_leader instead of capability would break that existing fence.
+    let (mut full, _full_ctx, _full_directory) = build_test_env(TestConfig {
+        pd_scheduler: Some(scheduler.clone()),
+    });
+    for role in [Follower, Leader] {
+        full.peer.raft_group.raft.state = role;
+        full.peer.require_updating_max_ts(&scheduler);
+        let task = receiver.recv_timeout(TASK_RECV_TIMEOUT).unwrap();
+        assert!(matches!(task, PdTask::UpdateMaxTimestamp { region_id, .. }
+            if region_id == full.peer.region_id));
+    }
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_leadership_is_not_republished_by_region_observers() {
+    use raftstore::coprocessor::{
+        BoxRegionChangeObserver, Coprocessor, ObserverContext, RegionChangeEvent,
+        RegionChangeObserver,
+    };
+
+    #[derive(Clone)]
+    struct CaptureObserver(Arc<std::sync::Mutex<Vec<(raft::StateRole, Option<u64>)>>>);
+
+    impl Coprocessor for CaptureObserver {}
+
+    impl RegionChangeObserver for CaptureObserver {
+        fn on_region_changed(
+            &self,
+            _: &mut ObserverContext<'_>,
+            event: RegionChangeEvent,
+            role: raft::StateRole,
+        ) {
+            let leader = match event {
+                RegionChangeEvent::UpdateLeader(leader) => Some(leader),
+                _ => None,
+            };
+            self.0.lock().unwrap().push((role, leader));
+        }
+    }
+
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    for (local_witness, role, leader, remote_witness, data_role, data_leader) in [
+        (true, Leader, 1, false, Follower, raft::INVALID_ID),
+        (false, Leader, 1, false, Leader, 1),
+        (false, Follower, 2, true, Follower, raft::INVALID_ID),
+        (false, Follower, 2, false, Follower, 2),
+    ] {
+        let mut region = initial_region(1, 1, 1);
+        region.mut_peers()[0].set_is_witness(local_witness);
+        append_peer(&mut region, 2, 2);
+        region.mut_peers()[1].set_is_witness(remote_witness);
+        append_peer(&mut region, 3, 3);
+        let (mut fsm, mut ctx, _directory) =
+            build_test_env_with_region(TestConfig::default(), region.clone());
+        fsm.peer.raft_group.raft.state = role;
+        fsm.peer.raft_group.raft.leader_id = leader;
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        ctx.global
+            .coprocessor_host
+            .registry
+            .register_region_change_observer(
+                1,
+                BoxRegionChangeObserver::new(CaptureObserver(events.clone())),
+            );
+
+        // Metadata updates run after the initial role notification. They
+        // must not reintroduce temporary W leadership into data observers.
+        let mut reader = crate::store::read::ReadDelegate::from_peer(&fsm.peer)
+            .as_ref()
+            .clone_for_update();
+        fsm.peer.set_region(
+            &ctx.global.coprocessor_host,
+            &mut reader,
+            region,
+            RegionChangeReason::ChangePeer,
+        );
+        assert_eq!(events.lock().unwrap().as_slice(), &[(data_role, None)]);
+        events.lock().unwrap().clear();
+
+        // The continuous Ready notification carries a leader ID separately
+        // from its role; a Full follower must also mask a W leader hint.
+        fsm.peer.handle_raft_ready(&mut ctx, None);
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .contains(&(data_role, Some(data_leader)))
+        );
+        assert_eq!(fsm.peer.get_role(), role);
+        assert_eq!(fsm.peer.leader_id(), leader);
+    }
+    mark_shutdown();
+}
+
+#[test]
 fn test_split_child_inherits_witness_capability() {
     let mut region = initial_region(1, 1, 1);
     append_peer(&mut region, 2, 2);

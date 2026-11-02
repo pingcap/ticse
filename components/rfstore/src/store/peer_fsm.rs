@@ -535,7 +535,7 @@ impl PeerFsm {
             ctx.global.coprocessor_host.on_region_changed(
                 self.peer.region(),
                 RegionChangeEvent::UpdateColdState(state == ColdPeerState::Cold),
-                self.peer.get_role(),
+                self.peer.data_observer_role(),
             );
         }
         if state != ColdPeerState::Cold {
@@ -3734,6 +3734,9 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn maybe_clear_empty_keyspace_columnar(&mut self) {
+        if !self.peer.is_data_leader() {
+            return;
+        }
         // Include unpersisted proposals: a locally empty shard may have queued writes.
         if self.peer.pending_merge_state.is_some()
             || self.peer.get_store().is_applying_snapshot()

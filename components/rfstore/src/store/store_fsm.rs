@@ -3101,7 +3101,7 @@ impl<'a> StoreMsgHandler<'a> {
             self.ctx.global.coprocessor_host.on_region_changed(
                 &new_region,
                 RegionChangeEvent::Create,
-                new_peer.peer.get_role(),
+                new_peer.peer.data_observer_role(),
             );
             {
                 let mut store_meta = self.ctx.store_meta.lock().unwrap();
@@ -3398,7 +3398,7 @@ impl<'a> StoreMsgHandler<'a> {
         self.ctx.global.coprocessor_host.on_region_changed(
             peer_fsm.peer.region(),
             RegionChangeEvent::Destroy,
-            peer_fsm.peer.get_role(),
+            peer_fsm.peer.data_observer_role(),
         );
         let startup_batch_updated = self.ctx.startup_batch_state.remove_peer(region_id);
         // Clear the busy apply status for this peer.

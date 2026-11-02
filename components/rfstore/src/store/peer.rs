@@ -1116,7 +1116,7 @@ impl Peer {
             host.on_region_changed(
                 self.region(),
                 coprocessor::RegionChangeEvent::Update(reason),
-                self.get_role(),
+                self.data_observer_role(),
             );
         }
     }
@@ -1158,6 +1158,26 @@ impl Peer {
     #[inline]
     pub(crate) fn is_data_leader(&self) -> bool {
         self.is_leader() && !self.is_witness()
+    }
+
+    /// Role exposed to data observers. Recovery leadership belongs to Raft
+    /// only and must not reactivate a witness through metadata notifications.
+    pub(crate) fn data_observer_role(&self) -> StateRole {
+        if self.is_witness() && self.is_leader() {
+            StateRole::Follower
+        } else {
+            self.get_role()
+        }
+    }
+
+    /// Data observers must never advertise a LogOnly Raft leader as a
+    /// destination for user-data work, including on its Full followers.
+    fn data_observer_leader_id(&self) -> u64 {
+        self.region()
+            .get_peers()
+            .iter()
+            .find(|peer| peer.get_id() == self.leader_id() && !peer.get_is_witness())
+            .map_or(INVALID_ID, |peer| peer.get_id())
     }
 
     fn set_encryption_paused_index(&mut self, paused_index: Option<u64>) {
@@ -2781,7 +2801,12 @@ impl Peer {
         self.send_extra_message(extra_msg, &mut ctx.global.trans, &to_peer);
     }
 
+    /// Request data timestamp initialization after leadership or merge. Full
+    /// followers still need the merge fence; LogOnly peers never use it.
     pub fn require_updating_max_ts(&self, pd_scheduler: &Scheduler<PdTask>) {
+        if self.is_witness() {
+            return;
+        }
         let epoch = self.region().get_region_epoch();
         let term_low_bits = self.term() & ((1 << 32) - 1); // 32 bits
         let version_lot_bits = epoch.get_version() & ((1 << 31) - 1); // 31 bits
@@ -2904,14 +2929,8 @@ impl Peer {
             self.on_leader_changed(ss.leader_id, self.term());
             // TODO: it may possible that only the `leader_id` change and the role
             // didn't change
-            let (data_role, data_leader_id) =
-                if self.is_witness() && ss.raft_state == StateRole::Leader {
-                    // Coprocessors consume data leadership (CDC/resolved-ts), not the
-                    // temporary Raft leadership used for witness recovery.
-                    (StateRole::Follower, INVALID_ID)
-                } else {
-                    (ss.raft_state, ss.leader_id)
-                };
+            let data_role = self.data_observer_role();
+            let data_leader_id = self.data_observer_leader_id();
             ctx.global.coprocessor_host.on_role_change(
                 self.region(),
                 RoleChange {
@@ -3061,7 +3080,7 @@ impl Peer {
             ctx.global.coprocessor_host.on_region_changed(
                 self.region(),
                 RegionChangeEvent::UpdateBuckets(bucket_meta),
-                self.get_role(),
+                self.data_observer_role(),
             );
             return true;
         }
@@ -3316,8 +3335,8 @@ impl Peer {
             self.reported_leader_id = self.raft_group.raft.leader_id;
             ctx.global.coprocessor_host.on_region_changed(
                 self.region(),
-                RegionChangeEvent::UpdateLeader(self.reported_leader_id),
-                self.get_role(),
+                RegionChangeEvent::UpdateLeader(self.data_observer_leader_id()),
+                self.data_observer_role(),
             );
         }
         let mut ready = self.raft_group.ready();
