@@ -1291,15 +1291,33 @@ impl StoreDrainOwner {
     ) -> Result<bool> {
         let mut guard = self.owner.lock().unwrap();
         let current = matching_owner(&mut guard, id)?;
-        if current.phase != DrainPhase::Active
-            || !current.durable
-            || !current.record.is_recovery_only()
+        if !recovery_handoff_ready(current, progress, committed)
             || current.parent_recovery.is_none()
             || !progress.has_parent
-            || progress.data_persisted_index < current.record.required_data_index
-            || progress.control_applied_index < committed
-            || committed > current.record.accepted_through
         {
+            return Ok(false);
+        }
+        assert!(current.operation.is_none());
+        current.checkpoint_handoff = true;
+        current.phase = DrainPhase::Sealing;
+        Ok(true)
+    }
+
+    /// Yield a recovery-only window while following Full, retaining every log
+    /// and reference. An uncommitted election tail cannot require control
+    /// apply: Full may need to overwrite it before it can commit. The
+    /// caller fences leadership and supplies the maximum live/queued commit
+    /// before freezing. Physical seal, complete rollover and all-copy clear
+    /// are still mandatory.
+    pub(crate) fn freeze_for_recovery_handoff(
+        &self,
+        id: Uuid,
+        progress: DrainReclaimProgress,
+        committed: u64,
+    ) -> Result<bool> {
+        let mut guard = self.owner.lock().unwrap();
+        let current = matching_owner(&mut guard, id)?;
+        if !recovery_handoff_ready(current, progress, committed) {
             return Ok(false);
         }
         assert!(current.operation.is_none());
@@ -1806,6 +1824,21 @@ fn logical_reclaim_ready(current: &CurrentOwner, progress: DrainReclaimProgress)
                 && !progress.has_dependents))
 }
 
+// Recovery handoff retains the complete suffix, including uncommitted debt.
+// Full drain still uses logical_reclaim_ready's stronger accepted-prefix fence.
+fn recovery_handoff_ready(
+    current: &CurrentOwner,
+    progress: DrainReclaimProgress,
+    committed: u64,
+) -> bool {
+    current.phase == DrainPhase::Active
+        && current.durable
+        && current.record.is_recovery_only()
+        && progress.data_persisted_index >= current.record.required_data_index
+        && progress.control_applied_index >= committed
+        && committed <= current.record.accepted_through
+}
+
 fn durable_owner_tombstone(raft: &RfEngine, record: &DrainOwnerRecord) -> bool {
     let stats = raft.get_peer_stats(record.peer_id);
     stats.region_id == record.region_id
@@ -2055,6 +2088,98 @@ mod tests {
         invalid.io_used = OwnerIoUsage::default();
         invalid.limits.full_control_entries = 1;
         DrainOwnerRecord::decode(&invalid.encode()).unwrap_err();
+    }
+
+    #[test]
+    fn test_recovery_handoff_keeps_uncommitted_tail_without_relaxing_full_drain() {
+        for recovery_only in [false, true] {
+            let (_directory, engine) = engine();
+            let owner = StoreDrainOwner::load(&engine).unwrap();
+            let record = if recovery_only {
+                recovery_candidate(2, 6)
+            } else {
+                candidate(2, 6)
+            };
+            let id = record.id();
+            owner.try_select(record, &engine).unwrap();
+            let region = crate::store::initial_region(1, 2, 2);
+            let entry = Entry {
+                index: 6,
+                term: 7,
+                ..Default::default()
+            };
+            let mut batch = WriteBatch::new();
+            batch.append_raft_log(2, 2, 0, &entry);
+            let token = owner
+                .prepare_ready(
+                    id,
+                    DrainReady {
+                        number: 1,
+                        term: 7,
+                        epoch: region.get_region_epoch(),
+                        entries: &[entry],
+                        recovery_control: true,
+                    },
+                    &mut batch,
+                )
+                .unwrap();
+            let progress = DrainReclaimProgress {
+                data_persisted_index: 5,
+                control_applied_index: 5,
+                truncated_index: 3,
+                has_parent: false,
+                has_dependents: false,
+            };
+            assert!(!owner.freeze_for_recovery_handoff(id, progress, 5).unwrap());
+            engine.write(batch).unwrap();
+            owner.on_persisted(token);
+            let before = owner.record().unwrap().encode();
+            for (unsafe_progress, committed) in [
+                (
+                    DrainReclaimProgress {
+                        data_persisted_index: 4,
+                        ..progress
+                    },
+                    5,
+                ),
+                (
+                    DrainReclaimProgress {
+                        control_applied_index: 4,
+                        ..progress
+                    },
+                    5,
+                ),
+                (progress, 6),
+                (
+                    DrainReclaimProgress {
+                        control_applied_index: 7,
+                        ..progress
+                    },
+                    7,
+                ),
+            ] {
+                assert!(
+                    !owner
+                        .freeze_for_recovery_handoff(id, unsafe_progress, committed)
+                        .unwrap()
+                );
+            }
+            assert_eq!(
+                owner.freeze_for_recovery_handoff(id, progress, 5).unwrap(),
+                recovery_only
+            );
+            assert_eq!(owner.record().unwrap().encode(), before);
+            assert_eq!(engine.get_raft_entry(2, 6).unwrap().get_term(), 7);
+            assert_eq!(
+                owner.phase(id),
+                Some(if recovery_only {
+                    DrainPhase::Sealing
+                } else {
+                    DrainPhase::Active
+                })
+            );
+            mark_shutdown();
+        }
     }
 
     #[test]

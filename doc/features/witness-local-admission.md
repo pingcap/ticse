@@ -22,7 +22,9 @@ each cursor increment. A temporary W leader and topology dependencies retain
 their existing pins. Retirement alone never requires or discards older logs.
 Recovery-only retirement uses durable ShardMeta even before initial flush:
 all parent references and retained logs survive. This metadata boundary is
-not a snapshot or GC checkpoint. A dependent candidate can yield to a validated
+not a snapshot or GC checkpoint. A follower yields to Full after control apply
+covers live/queued commit, retaining any uncommitted tail for Raft to repair.
+A dependent candidate can yield to a validated
 ancestor election once control apply covers commit, retaining any uncommitted
 tail. Both handoff and retirement still require physical seal, complete
 next-window funding and all-copy clear; failed rollover preserves the old

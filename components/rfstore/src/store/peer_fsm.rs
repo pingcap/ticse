@@ -1519,6 +1519,17 @@ impl<'a> PeerMsgHandler<'a> {
                         .max(self.peer.raft_group.raft.raft_log.committed),
                 )
                 .expect("freeze dependent witness recovery")
+        } else if recovery_only {
+            owner
+                .freeze_for_recovery_handoff(
+                    record.id(),
+                    progress,
+                    self.peer
+                        .get_store()
+                        .commit_index()
+                        .max(self.peer.raft_group.raft.raft_log.committed),
+                )
+                .expect("freeze follower witness recovery handoff")
         } else if retire {
             owner
                 .freeze_for_seal(record.id(), progress)

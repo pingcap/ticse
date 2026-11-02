@@ -5349,6 +5349,113 @@ fn test_witness_obsolete_version_cleanup_waits_for_isolated_prepaid_batch() {
 }
 
 #[test]
+fn test_follower_recovery_owner_hands_off_without_applying_uncommitted_tail() {
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _directory) = build_witness_gc_env_with_options(true, 10);
+    ctx.cfg.store_capability = StoreCapability::LogOnly;
+    fsm.peer.raft_group.raft.state = Follower;
+    fsm.peer.raft_group.raft.leader_id = 2;
+    fsm.peer.raft_group.raft.term = 6;
+    fsm.peer.raft_group.raft.raft_log.committed = 14;
+    fsm.peer.witness_pressure = None;
+    let raft = ctx.global.engines.raft.clone();
+    let store = fsm.peer.mut_store();
+    store.raft_state.commit = 14;
+    store.raft_state.last_preprocessed_index = 14;
+    store.set_applied_state(RaftApplyState::new(14, 6));
+    let mut state = rfengine::WriteBatch::new();
+    state.set_state(
+        1,
+        1,
+        0,
+        &rfengine::raft_state_key(1),
+        &store.raft_state.marshal(),
+    );
+    store.write_witness_apply_state(&mut state);
+    raft.write(state).unwrap();
+
+    // The complete quote includes the retained no-op at 15, but only the
+    // committed prefix through 14 can be applied while following Full.
+    let admission = witness_admission::WitnessMetadataAdmission::default();
+    let frontier = admission.capture(|_| {});
+    let candidate = witness_admission::project_witness_local_recovery(
+        &mut fsm,
+        &raft,
+        &ctx.cfg,
+        &HashSet::default(),
+        &frontier,
+        super::super::witness_suffix::WitnessSuffixEntries {
+            base_index: 14,
+            base_term: 6,
+            entries: vec![Entry {
+                index: 15,
+                term: 6,
+                ..Default::default()
+            }],
+            encoded_bytes: 0,
+        },
+    )
+    .unwrap();
+    let id = candidate.id();
+    let owner = Arc::new(StoreDrainOwner::load(&raft).unwrap());
+    assert_eq!(
+        owner.try_select(candidate, &raft).unwrap(),
+        DrainSelection::Selected(id)
+    );
+    let mut state = rfengine::WriteBatch::new();
+    fsm.peer.get_store().write_witness_apply_state(&mut state);
+    let token = owner
+        .prepare_ready(
+            id,
+            DrainReady {
+                number: 1,
+                term: 6,
+                epoch: fsm.peer.region().get_region_epoch(),
+                entries: &[],
+                recovery_control: true,
+            },
+            &mut state,
+        )
+        .unwrap();
+    raft.write(state).unwrap();
+    owner.on_persisted(token);
+    ctx.global.witness_drain_owner = Some(owner.clone());
+    let (sender, receiver) = tikv_util::mpsc::unbounded();
+    ctx.owner_io_sender = Some(sender);
+    let before = owner.record().unwrap().encode();
+
+    // Election/repair leadership keeps its recovery allowance. Neither a live
+    // nor a queued newer commit can be hidden by the other progress source.
+    for role in [Candidate, Leader] {
+        fsm.peer.raft_group.raft.state = role;
+        PeerMsgHandler::new(&mut fsm, &mut ctx).try_advance_witness_owner();
+        assert_eq!(owner.phase(id), Some(DrainPhase::Active));
+        assert!(receiver.try_recv().is_err());
+    }
+    fsm.peer.raft_group.raft.state = Follower;
+    for (queued, live) in [(14, 15), (15, 14)] {
+        fsm.peer.mut_store().raft_state.commit = queued;
+        fsm.peer.raft_group.raft.raft_log.committed = live;
+        PeerMsgHandler::new(&mut fsm, &mut ctx).try_advance_witness_owner();
+        assert_eq!(owner.phase(id), Some(DrainPhase::Active));
+        assert!(receiver.try_recv().is_err());
+    }
+    fsm.peer.mut_store().raft_state.commit = 14;
+    fsm.peer.raft_group.raft.raft_log.committed = 14;
+    PeerMsgHandler::new(&mut fsm, &mut ctx).try_advance_witness_owner();
+
+    assert_eq!(owner.phase(id), Some(DrainPhase::Sealing));
+    assert_eq!(owner.record().unwrap().encode(), before);
+    assert_eq!(fsm.peer.get_store().applied_index(), 14);
+    assert_eq!(raft.get_raft_entry(1, 15).unwrap().get_term(), 6);
+    assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
+    assert!(matches!(receiver.try_recv().unwrap(),
+        Some(IoWorkerTask::SealWitnessOwner { owner_id }) if owner_id == id));
+    assert!(receiver.try_recv().is_err());
+    mark_shutdown();
+}
+
+#[test]
 fn test_local_recovery_gc_waits_for_whole_checkpoint_and_spends_one_round() {
     set_properties(Some(GroupProperties::default()));
     let (mut fsm, mut ctx, _dir) = build_witness_gc_env_with_options(true, 10);

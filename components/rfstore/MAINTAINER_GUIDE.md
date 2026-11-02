@@ -1645,8 +1645,10 @@ If backing or capacity is not ready, it reopens the unchanged recovery window
 instead of freezing elections until the entire Store becomes healthy.
 Recovery-only retirement preserves all logs and ShardMeta parent references,
 so it requires durable metadata rather than an initial-flushed GC checkpoint.
-A dependent candidate may also yield to one validated ancestor election once
-its control cursor covers commit; an uncommitted election tail remains retained.
+A follower may yield back to Full once its control cursor covers the maximum
+live/queued commit; waiting for an uncommitted tail would prevent Full from
+repairing it. A dependent candidate may likewise yield to a validated ancestor
+election. Both paths retain the uncommitted tail and require physical rollover.
 That election is held with a peer/term/epoch/incarnation fence and runs first
 after physical seal, complete next-window funding and all-copy clear. The
 request is volatile and must be reconstructed after restart; failed rollover

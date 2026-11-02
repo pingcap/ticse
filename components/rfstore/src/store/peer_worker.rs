@@ -3838,7 +3838,7 @@ mod tests {
                 &mut batch,
             )
             .unwrap();
-        let mut progress = DrainReclaimProgress {
+        let progress = DrainReclaimProgress {
             data_persisted_index: 1,
             control_applied_index: 1,
             truncated_index: 0,
@@ -3848,25 +3848,11 @@ mod tests {
         assert!(!owner.logical_reclaim_ready(id, progress));
         engine.write(batch).unwrap();
         owner.on_persisted(token);
+        // The election no-op remains uncommitted. Waiting for its control
+        // apply would prevent Full from overwriting this retained suffix.
         assert!(!owner.logical_reclaim_ready(id, progress));
-        let mut cursor = WriteBatch::new();
-        cursor.set_state(
-            1,
-            1,
-            0,
-            rfengine::WITNESS_APPLY_STATE_KEY,
-            &RaftApplyState::new(2, 7).marshal(),
-        );
-        let token = owner.prepare_state_write(id, &mut cursor).unwrap();
-        engine.write(cursor).unwrap();
-        owner.on_persisted(token);
-        progress.control_applied_index = crate::store::load_witness_apply_state(&engine, 1)
-            .unwrap()
-            .unwrap()
-            .get_applied_index();
-        assert!(owner.logical_reclaim_ready(id, progress));
         assert!(!owner.begin_reclamation(id, &engine).unwrap());
-        assert!(owner.freeze_for_seal(id, progress).unwrap());
+        assert!(owner.freeze_for_recovery_handoff(id, progress, 1).unwrap());
         let (mut worker, sender) = new_test_drain_io_worker(&engine, &owner);
         let worker_thread = std::thread::spawn(move || worker.run());
         sender
@@ -3887,6 +3873,13 @@ mod tests {
         );
         assert_eq!(engine.get_raft_entry(1, 1).unwrap(), original);
         assert_eq!(engine.get_raft_entry(1, 2).unwrap(), noop);
+        assert_eq!(
+            crate::store::load_witness_apply_state(&engine, 1)
+                .unwrap()
+                .unwrap()
+                .get_applied_index(),
+            1
+        );
         assert_eq!(engine.get_peer_stats(1).truncated_idx, 0);
         assert!(engine.has_dependents(1));
         tikv_util::thread_group::mark_shutdown();
