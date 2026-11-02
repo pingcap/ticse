@@ -1979,6 +1979,46 @@ mod tests {
     }
 
     #[test]
+    fn test_peer_state_range_respects_peer_and_page_boundaries() {
+        let peers = RaftPeers::new(PathBuf::new(), Default::default());
+        let mut batch = WriteBatch::new();
+        for peer in [0, 1] {
+            for key in 1..=6 {
+                batch.set_state(peer, peer, 0, &[15, key], &[peer as u8, key]);
+            }
+            batch.set_state(peer, peer, 0, &[14], b"root");
+            batch.set_state(peer, peer, 0, &[16], b"other");
+        }
+        peers.apply(&batch, 0);
+        let page = peers.get_peer_states_in_range(0, &[15, 2], &[15, 5], 2);
+        assert_eq!(
+            page.iter()
+                .map(|(key, value)| (key.as_ref(), value.as_ref()))
+                .collect::<Vec<_>>(),
+            vec![(&[15, 2][..], &[0, 2][..]), (&[15, 3][..], &[0, 3][..])]
+        );
+        assert_eq!(
+            peers
+                .get_peer_states_in_range(0, &[15, 2], &[15, 5], 99)
+                .len(),
+            3
+        );
+        assert_eq!(peers.get_peer_states_in_range(1, &[15], &[16], 99).len(), 6);
+        for (peer, start, end, limit) in [
+            (2, &[15][..], &[16][..], 99),
+            (0, &[15][..], &[16][..], 0),
+            (0, &[15][..], &[15][..], 99),
+            (0, &[16][..], &[15][..], 99),
+        ] {
+            assert!(
+                peers
+                    .get_peer_states_in_range(peer, start, end, limit)
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
     fn test_rfengine_basic() {
         init_logger();
         const STATE_PREFIX: u8 = b'p';

@@ -46,6 +46,7 @@ pub(crate) const MAX_RECOVERY_SNAPSHOT_ROOTS_PER_TARGET: usize = 8;
 // Region and target; only a different prepaid owner starts a new window.
 const RECOVERY_SNAPSHOT_BUDGET_KEY_PREFIX: u8 = 15;
 const RECOVERY_SNAPSHOT_BUDGET_BYTES: usize = 1 + 16 + 8;
+const RECOVERY_SNAPSHOT_BUDGET_GC_LIMIT: usize = 64;
 
 /// Whether a snapshot can be released after the caller's batch persists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -478,6 +479,28 @@ pub(crate) fn valid_recovery_snapshot_budget(key: &[u8], value: &[u8]) -> bool {
     key.first() == Some(&RECOVERY_SNAPSHOT_BUDGET_KEY_PREFIX)
         && key.len() == 17
         && decode_recovery_snapshot_budget(value).is_ok()
+}
+
+/// Plan a bounded cleanup after the Store owner has physically retired. The
+/// caller must also fence in-memory owner selection and prepay an isolated
+/// ordinary IO batch. Roots remain pinned independently of these counters.
+pub(crate) fn plan_retired_recovery_snapshot_budget_cleanup(raft: &RfEngine) -> Result<WriteBatch> {
+    let mut batch = WriteBatch::new();
+    if raft.get_state(0, rfengine::DRAIN_OWNER_STATE_KEY).is_some() {
+        return Ok(batch);
+    }
+    for (key, value) in raft.get_peer_states_in_range(
+        0,
+        &[RECOVERY_SNAPSHOT_BUDGET_KEY_PREFIX],
+        &[RECOVERY_SNAPSHOT_BUDGET_KEY_PREFIX + 1],
+        RECOVERY_SNAPSHOT_BUDGET_GC_LIMIT,
+    ) {
+        if !valid_recovery_snapshot_budget(&key, &value) {
+            return Err(box_err!("invalid retired recovery snapshot budget"));
+        }
+        batch.set_state(0, 0, 0, &key, &[]);
+    }
+    Ok(batch)
 }
 
 fn recovery_snapshot_budget_key(region: u64, to: u64) -> Vec<u8> {
@@ -1355,6 +1378,201 @@ mod tests {
             assert_eq!(pending.get_state(0, &key).unwrap(), before);
             assert!(pending.get_state(0, &recovery_snapshot_key(1, 2)).is_none());
             assert!(!valid_recovery_snapshot_budget(&key, &value));
+        }
+    }
+
+    #[test]
+    fn test_retired_snapshot_budget_cleanup_is_bounded_and_preserves_roots() {
+        let (engines, _directory) = new_test_engines();
+        let raft = &engines.raft;
+        let owner = Uuid::new_v4();
+        let targets = RECOVERY_SNAPSHOT_BUDGET_GC_LIMIT as u64 + 2;
+        let mut pending = WriteBatch::new();
+        for target in 1..=targets {
+            plan_recovery_snapshot_pin(
+                raft,
+                &mut pending,
+                1,
+                target,
+                10,
+                &snapshot_generation(1),
+                Some(owner),
+            )
+            .unwrap();
+        }
+        raft.write(pending).unwrap();
+        let roots = raft.get_peer_states_in_range(
+            0,
+            &[RECOVERY_SNAPSHOT_ROOT_KEY_PREFIX],
+            &[RECOVERY_SNAPSHOT_ROOT_KEY_PREFIX + 1],
+            targets as usize,
+        );
+        assert_eq!(roots.len(), targets as usize);
+        for expected in [RECOVERY_SNAPSHOT_BUDGET_GC_LIMIT, 2, 0] {
+            let cleanup = plan_retired_recovery_snapshot_budget_cleanup(raft).unwrap();
+            let mut count = 0;
+            cleanup.iterate_peer_states_bytes(0, |key, value| {
+                assert_eq!(key[0], RECOVERY_SNAPSHOT_BUDGET_KEY_PREFIX);
+                assert!(value.is_empty());
+                count += 1;
+            });
+            assert_eq!(count, expected);
+            raft.write(cleanup).unwrap();
+            for (key, value) in &roots {
+                assert_eq!(raft.get_state(0, key).as_ref(), Some(value));
+            }
+        }
+    }
+
+    #[test]
+    fn test_retired_snapshot_budget_cleanup_waits_for_durable_owner_clear() {
+        let (engines, _directory) = new_test_engines();
+        let mut pending = WriteBatch::new();
+        plan_recovery_snapshot_pin(
+            &engines.raft,
+            &mut pending,
+            1,
+            2,
+            10,
+            &snapshot_generation(1),
+            Some(Uuid::new_v4()),
+        )
+        .unwrap();
+        // Even an unreadable retained marker is not proof of retirement.
+        pending.set_state(0, 0, 0, rfengine::DRAIN_OWNER_STATE_KEY, &[255]);
+        engines.raft.write(pending).unwrap();
+        assert!(
+            plan_retired_recovery_snapshot_budget_cleanup(&engines.raft)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            engines
+                .raft
+                .get_state(0, &recovery_snapshot_budget_key(1, 2))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn test_retired_snapshot_budget_cleanup_rejects_corruption_without_partial_writes() {
+        let (engines, _directory) = new_test_engines();
+        let mut pending = WriteBatch::new();
+        plan_recovery_snapshot_pin(
+            &engines.raft,
+            &mut pending,
+            1,
+            2,
+            10,
+            &snapshot_generation(1),
+            Some(Uuid::new_v4()),
+        )
+        .unwrap();
+        let valid = pending
+            .get_state(0, &recovery_snapshot_budget_key(1, 2))
+            .unwrap()
+            .to_vec();
+        pending.set_state(0, 0, 0, &[RECOVERY_SNAPSHOT_BUDGET_KEY_PREFIX, 255], &valid);
+        engines.raft.write(pending).unwrap();
+        assert!(plan_retired_recovery_snapshot_budget_cleanup(&engines.raft).is_err());
+        assert_eq!(
+            engines
+                .raft
+                .get_state(0, &recovery_snapshot_budget_key(1, 2))
+                .unwrap()
+                .as_ref(),
+            valid.as_slice()
+        );
+        assert!(
+            engines
+                .raft
+                .get_state(0, &recovery_snapshot_key(1, 2))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn test_retired_snapshot_budget_cleanup_crash_child() {
+        let Ok(marker) = std::env::var("CSE_WITNESS_BUDGET_GC_CRASH_MARKER") else {
+            return;
+        };
+        let phase = std::env::var("CSE_WITNESS_BUDGET_GC_CRASH_PHASE").unwrap();
+        let (engines, directory) = new_test_engines();
+        std::fs::write(marker, directory.path().to_str().unwrap()).unwrap();
+        let mut pending = WriteBatch::new();
+        plan_recovery_snapshot_pin(
+            &engines.raft,
+            &mut pending,
+            1,
+            2,
+            10,
+            &snapshot_generation(1),
+            Some(Uuid::from_bytes([1; 16])),
+        )
+        .unwrap();
+        engines.raft.write(pending).unwrap();
+        let cleanup = plan_retired_recovery_snapshot_budget_cleanup(&engines.raft).unwrap();
+        match phase.as_str() {
+            "after-apply" => {
+                engines.raft.apply(&cleanup);
+            }
+            "after-persist" => {
+                engines.raft.write(cleanup).unwrap();
+            }
+            "before-apply" => {}
+            _ => panic!("unknown budget GC crash phase"),
+        }
+        std::process::exit(86);
+    }
+
+    #[test]
+    fn test_retired_snapshot_budget_cleanup_recovers_after_crash_without_losing_roots() {
+        let markers = test_util::temp_dir("snapshot_budget_gc_crash", true);
+        for phase in ["before-apply", "after-apply", "after-persist"] {
+            let marker = markers.path().join(phase);
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "store::file_refs::tests::test_retired_snapshot_budget_cleanup_crash_child",
+                    "--nocapture",
+                ])
+                .env("CSE_WITNESS_BUDGET_GC_CRASH_MARKER", &marker)
+                .env("CSE_WITNESS_BUDGET_GC_CRASH_PHASE", phase)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(86),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let directory = std::path::PathBuf::from(std::fs::read_to_string(marker).unwrap());
+            let mut config = rfengine::RfEngineConfig::default();
+            config.wal_sync_dir = directory.join("wal").to_str().unwrap().to_owned();
+            let raft = RfEngine::open(&directory.join("rfengine"), &config, Some(&directory), None)
+                .unwrap();
+            assert_eq!(
+                raft.get_state(0, &recovery_snapshot_budget_key(1, 2))
+                    .is_none(),
+                phase == "after-persist"
+            );
+            let roots = load_recovery_snapshot_roots(
+                &raft,
+                &WriteBatch::new(),
+                &recovery_snapshot_key(1, 2),
+            )
+            .unwrap();
+            assert_eq!(roots.get_change_sets(), &[snapshot_generation(1)]);
+            raft.write(plan_retired_recovery_snapshot_budget_cleanup(&raft).unwrap())
+                .unwrap();
+            assert!(
+                raft.get_state(0, &recovery_snapshot_budget_key(1, 2))
+                    .is_none()
+            );
+            assert!(raft.get_state(0, &recovery_snapshot_key(1, 2)).is_some());
+            raft.stop_worker(true);
+            drop(raft);
+            std::fs::remove_dir_all(directory).unwrap();
         }
     }
 

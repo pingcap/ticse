@@ -237,6 +237,32 @@ impl RaftPeers {
         states
     }
 
+    /// Collect at most `limit` states in ascending key order from the half-open
+    /// range `[start, end)`, without scanning or copying other peer state.
+    pub fn get_peer_states_in_range(
+        &self,
+        peer_id: u64,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+    ) -> Vec<(Bytes, Bytes)> {
+        if limit == 0 || start >= end {
+            return Vec::new();
+        }
+        let peers = self.peers.pin();
+        let Some(peer_data) = peers.get(&peer_id) else {
+            return Vec::new();
+        };
+        let peer_data = peer_data.read().unwrap();
+        peer_data
+            .meta
+            .states
+            .range(Bytes::copy_from_slice(start)..Bytes::copy_from_slice(end))
+            .take(limit)
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    }
+
     /// Collects at most `limit` distinct raft/region state versions older than
     /// `current_version` for a peer.
     pub fn collect_obsolete_state_versions(

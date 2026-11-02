@@ -4835,6 +4835,131 @@ mod tests {
     }
 
     #[test]
+    fn test_retired_snapshot_budget_cleanup_waits_for_owner_retirement_and_prepaid_io() {
+        use crate::store::file_refs::{
+            MAX_RECOVERY_SNAPSHOT_ROOTS_PER_TARGET, RecoverySnapshotPlan,
+            plan_recovery_snapshot_pin, recovery_snapshot_key, valid_recovery_snapshot_budget,
+        };
+
+        let (mut worker, _peer, _directory) = new_test_worker();
+        let (directory, engine, owner, region) = new_test_drain_owner();
+        let path = directory.path().to_path_buf();
+        let record = owner.record().unwrap();
+        let id = record.id();
+        worker.ctx.cfg.store_capability = StoreCapability::LogOnly;
+        worker.ctx.global.engines.raft = engine.clone();
+        worker.ctx.global.witness_drain_owner = Some(owner.clone());
+        let (sender, receiver) = tikv_util::mpsc::unbounded();
+        worker.ctx.owner_io_sender = Some(sender);
+
+        // Exhaust a real owner's snapshot allowance in a funded state batch.
+        let mut pinned = WriteBatch::new();
+        for sequence in 1..=MAX_RECOVERY_SNAPSHOT_ROOTS_PER_TARGET as u64 {
+            let mut snapshot = kvenginepb::ChangeSet::default();
+            snapshot.set_shard_id(1);
+            snapshot.set_sequence(sequence);
+            snapshot.mut_snapshot().set_data_sequence(10);
+            assert_eq!(
+                plan_recovery_snapshot_pin(&engine, &mut pinned, 1, 2, 10, &snapshot, Some(id))
+                    .unwrap(),
+                RecoverySnapshotPlan::Pinned
+            );
+        }
+        let mut counter_key = None;
+        pinned.iterate_peer_states_bytes(0, |key, value| {
+            if valid_recovery_snapshot_budget(key, value) {
+                counter_key = Some(key.clone());
+            }
+        });
+        let counter_key = counter_key.unwrap();
+        write_peer_state(&mut pinned, 1, &region, PeerState::Normal, None);
+        let token = owner.prepare_state_write(id, &mut pinned).unwrap();
+        engine.write(pinned).unwrap();
+        owner.on_persisted(token);
+        let counter = engine.get_state(0, &counter_key).unwrap();
+        let root_key = recovery_snapshot_key(1, 2);
+        let roots = engine.get_state(0, &root_key).unwrap();
+
+        // A queued cleanup cannot refund an active or frozen owner, even if
+        // its handler is called without the worker's normal message fence.
+        for frozen in [false, true] {
+            if frozen {
+                assert!(owner.freeze_for_seal(id, test_drain_progress()).unwrap());
+            }
+            assert!(worker.defer_store_msg_for_witness_owner(&StoreMsg::GcRetiredSnapshotBudgets));
+            StoreMsgHandler::new(&mut worker.store_fsm, &mut worker.ctx)
+                .handle_msg(StoreMsg::GcRetiredSnapshotBudgets);
+            assert_eq!(engine.get_state(0, &counter_key), Some(counter.clone()));
+            assert!(receiver.try_recv().is_err());
+        }
+        let (mut io_worker, io_sender) = new_test_drain_io_worker(&engine, &owner);
+        let io_thread = std::thread::spawn(move || io_worker.run());
+        io_sender
+            .send(Some(IoWorkerTask::SealWitnessOwner { owner_id: id }))
+            .unwrap();
+        wait_for_drain(|| owner.record().is_none());
+        io_sender.send(None).unwrap();
+        io_thread.join().unwrap();
+        assert!(
+            engine
+                .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+                .is_none()
+        );
+
+        // Selection that wins before the queued maintenance keeps it deferred.
+        let next = DrainOwnerRecord::candidate(
+            &region,
+            1,
+            6,
+            DrainStart {
+                data_persisted_index: 0,
+                truncated_index: 0,
+                last_index: 0,
+            },
+            record.limits(),
+        )
+        .unwrap();
+        let next_id = next.id();
+        assert_ne!(next_id, id);
+        assert_eq!(
+            owner.try_select(next, &engine).unwrap(),
+            DrainSelection::Selected(next_id)
+        );
+        StoreMsgHandler::new(&mut worker.store_fsm, &mut worker.ctx)
+            .handle_msg(StoreMsg::GcRetiredSnapshotBudgets);
+        assert_eq!(engine.get_state(0, &counter_key), Some(counter.clone()));
+        assert!(receiver.try_recv().is_err());
+        assert!(owner.cancel_unpublished(next_id).unwrap());
+
+        // Ordinary work already in the frontier cannot share this cleanup's
+        // prepayment; retry only after that work has left the context.
+        worker.ctx.raft_wb.set_state(1, 1, 0, b"pending", b"value");
+        StoreMsgHandler::new(&mut worker.store_fsm, &mut worker.ctx)
+            .handle_msg(StoreMsg::GcRetiredSnapshotBudgets);
+        assert_eq!(engine.get_state(0, &counter_key), Some(counter));
+        assert!(receiver.try_recv().is_err());
+        let _pending = mem::take(&mut worker.ctx.raft_wb);
+        worker.router.send_store(StoreMsg::GcRetiredSnapshotBudgets);
+        worker.handle_store_msg();
+        let Some(IoWorkerTask::IoTask(task)) = receiver.try_recv().unwrap() else {
+            panic!("expected isolated prepaid snapshot budget cleanup");
+        };
+        assert!(task.drain_token.is_none());
+        assert!(task.readies.is_empty());
+        assert!(engine.get_state(0, &counter_key).is_none());
+        assert_eq!(engine.get_state(0, &root_key), Some(roots.clone()));
+        engine.persist(task.raft_wb).unwrap();
+        drop(worker);
+        drop(owner);
+        drop(engine);
+        let reopened = open_test_drain_engine(&path);
+        assert!(reopened.get_state(0, &counter_key).is_none());
+        assert_eq!(reopened.get_state(0, &root_key), Some(roots));
+        drop(reopened);
+        tikv_util::thread_group::mark_shutdown();
+    }
+
+    #[test]
     fn test_optional_state_cleanup_is_prepaid_and_durable() {
         let (mut worker, _peer, directory) = new_test_worker();
         let path = directory.path().join("optional-state");

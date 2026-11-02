@@ -1821,11 +1821,14 @@ round at every control-cursor increment. See
 for event consumers and the unfinished topology/Store-producer boundaries.
 Full-drain and recovery-only windows share the foreign/frozen peer and Store
 callback fence. Store ticks remain runnable for liveness: they must never write
-RFEngine directly, and any persistent maintenance must return through an
-admitted peer event. Deferred foreign work cannot hide an owned completion.
-Optional old-version cleanup outside an owner prepays an isolated ordinary
-batch before apply; pending earlier work or denied capacity leaves it for a
-later tick instead of mixing unpaid tombstones into mandatory work.
+RFEngine directly; persistent maintenance returns through an admitted event.
+Deferred foreign work cannot hide an owned completion. Optional old-version
+and snapshot-budget cleanup prepay isolated ordinary batches before apply;
+pending earlier work or denied capacity leaves them for a later tick.
+Generation counters may be reclaimed in bounded Store0 pages only after the
+in-memory owner is absent and its durable marker has been cleared on every
+copy. Active, frozen and newly selected owners defer that work. Counter
+cleanup never retires DFS roots or refunds an active owner's lifetime quota.
 Heartbeat admission is required because Full publishes the plan
 only after W has acknowledged the sealed source, when normal Raft replication
 has no new entry to send. A

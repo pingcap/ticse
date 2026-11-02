@@ -244,6 +244,8 @@ impl ApplyMsg {
 
 pub enum StoreMsg {
     Tick,
+    /// Optional prepaid maintenance, deferred while a witness owner is held.
+    GcRetiredSnapshotBudgets,
     Start {
         store: metapb::Store,
     },

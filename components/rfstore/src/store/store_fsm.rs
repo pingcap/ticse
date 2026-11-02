@@ -1810,6 +1810,7 @@ pub(crate) struct StoreFsm {
     pub(crate) last_tick: Instant,
     pub(crate) tick_millis: u64,
     last_unreachable_report: HashMap<u64, Instant>,
+    snapshot_budget_gc_pending: bool,
     pub(crate) stopped: bool,
 }
 
@@ -1822,6 +1823,7 @@ impl StoreFsm {
             last_tick: Instant::now(),
             tick_millis: cfg.raft_base_tick_interval.as_millis(),
             last_unreachable_report: HashMap::new(),
+            snapshot_budget_gc_pending: false,
             stopped: false,
         }
     }
@@ -1854,6 +1856,7 @@ impl<'a> StoreMsgHandler<'a> {
         let mut apply_region = None;
         match msg {
             StoreMsg::Tick => self.on_tick(),
+            StoreMsg::GcRetiredSnapshotBudgets => self.on_gc_retired_snapshot_budgets(),
             StoreMsg::Start { store } => self.start(store),
             StoreMsg::StoreUnreachable { store_id } => self.on_store_unreachable(store_id),
             StoreMsg::GenerateEngineChangeSet(cs, cb) => {
@@ -1999,7 +2002,7 @@ impl<'a> StoreMsgHandler<'a> {
 
     /// Store ticks remain runnable while a witness owner is active or frozen.
     /// Keep RFEngine writes out of this path: persistent maintenance must use
-    /// an admitted peer event, not borrow the Store owner's physical claim.
+    /// an admitted event, not borrow the Store owner's physical claim.
     fn on_tick(&mut self) {
         self.store.ticker.update_store_ticker(&self.ctx.cfg);
         self.store.ticker.tick_clock();
@@ -2452,7 +2455,40 @@ impl<'a> StoreMsgHandler<'a> {
                 "err" => ?e
             );
         }
+        if self.ctx.cfg.store_capability == StoreCapability::LogOnly
+            && !self.store.snapshot_budget_gc_pending
+        {
+            self.store.snapshot_budget_gc_pending = true;
+            self.ctx
+                .global
+                .router
+                .send_store(StoreMsg::GcRetiredSnapshotBudgets);
+        }
         self.store.ticker.schedule_store(STORE_TICK_LOCAL_FILE_GC);
+    }
+
+    fn on_gc_retired_snapshot_budgets(&mut self) {
+        self.store.snapshot_budget_gc_pending = false;
+        if self.ctx.cfg.store_capability != StoreCapability::LogOnly
+            || self
+                .ctx
+                .global
+                .witness_drain_owner
+                .as_ref()
+                .is_none_or(|owner| owner.record().is_some())
+        {
+            return;
+        }
+        match file_refs::plan_retired_recovery_snapshot_budget_cleanup(
+            &self.ctx.global.engines.raft,
+        ) {
+            Ok(batch) => {
+                self.ctx.try_publish_optional_state(batch);
+            }
+            Err(error) => {
+                warn!("defer retired recovery snapshot budget cleanup"; "error" => %error);
+            }
+        }
     }
 
     fn start(&mut self, store: metapb::Store) {
