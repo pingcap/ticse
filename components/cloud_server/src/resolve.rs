@@ -637,11 +637,11 @@ mod tests {
     }
 
     #[test]
-    fn test_stopped_refresh_worker_does_not_strand_known_address() {
+    fn test_closed_refresh_queue_does_not_strand_known_address() {
         let suite = ResolverSuite::new(STORE_ADDR);
         suite.lookup(1).unwrap();
         suite.expire(1);
-        suite.worker.stop();
+        suite.resolver.sched.stop();
         assert_eq!(suite.lookup(1).unwrap(), STORE_ADDR);
         assert!(!suite.resolver.store_addrs.lock().unwrap()[&1].refresh_pending);
         assert_eq!(suite.lookup(1).unwrap(), STORE_ADDR);
