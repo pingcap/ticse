@@ -4,6 +4,108 @@ use kvproto::raft_serverpb::{WitnessLogPressure, WitnessLogPressureLevel};
 
 use super::*;
 
+fn empty_witness_env() -> (PeerFsm, RaftContext, TempDir) {
+    let (_initialized, context, directory) = build_witness_test_env(TestConfig::default());
+    let fsm = PeerFsm::replicate(
+        1,
+        &context.cfg,
+        context.global.engines.clone(),
+        2,
+        initial_region(2, 1, 4).take_region_epoch(),
+        tikv_util::store::new_witness_peer(1, 4),
+        context.global.read_scheduler.clone(),
+    )
+    .unwrap();
+    (fsm, context, directory)
+}
+
+#[test]
+fn test_uninitialized_witness_requests_an_empty_frontier_disk_sample() {
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut context, _directory) = empty_witness_env();
+    let (scheduler, mut tasks) = tikv_util::worker::dummy_scheduler();
+    context.global.read_scheduler = scheduler;
+    assert!(fsm.peer.has_empty_uninitialized_witness_log());
+    assert!(context.global.engines.raft.get_truncated_index(4).is_none());
+    fsm.peer.schedule_witness_pressure_sample(&context);
+    assert!(matches!(
+        tasks.recv_timeout(TASK_RECV_TIMEOUT).unwrap(),
+        Some(crate::store::worker::ReadTask::WitnessResources {
+            peer_id: 4,
+            checkpoint_index: 0,
+            empty_uninitialized_peer: true,
+            ..
+        })
+    ));
+    assert!(
+        !fsm.peer
+            .witness_pressure
+            .as_ref()
+            .unwrap()
+            .has_normal_resources(0, &context.cfg)
+    );
+    mark_shutdown();
+}
+
+#[test]
+fn test_empty_peer_sample_revalidates_storage_generation_and_log_frontier() {
+    enum Completion {
+        Current,
+        ReplacedStorage,
+        PendingEntry,
+        Removing,
+    }
+    for completion in [
+        Completion::Current,
+        Completion::ReplacedStorage,
+        Completion::PendingEntry,
+        Completion::Removing,
+    ] {
+        set_properties(Some(GroupProperties::default()));
+        let (mut fsm, mut context, _directory) = empty_witness_env();
+        let generation = fsm.peer.get_store().fetch_generation;
+        let pressure = fsm
+            .peer
+            .witness_pressure
+            .get_or_insert_with(Default::default);
+        let (sample_id, received_bytes) = pressure.start_sample(Duration::ZERO).unwrap();
+        let expected = matches!(completion, Completion::Current);
+        match completion {
+            Completion::Current => {}
+            Completion::ReplacedStorage => fsm.peer.mut_store().fetch_generation = Uuid::new_v4(),
+            Completion::PendingEntry => {
+                let mut entry = Entry::default();
+                entry.set_index(1);
+                entry.set_term(1);
+                fsm.peer.raft_group.raft.raft_log.append(&[entry]);
+            }
+            Completion::Removing => fsm.peer.pending_remove = true,
+        }
+        let sample = CasualMessage::WitnessResources {
+            peer_id: 4,
+            generation,
+            empty_uninitialized_peer: true,
+            sample_id,
+            received_bytes,
+            sample: crate::store::witness_pressure::WitnessResourceSample {
+                usage: Some(rfengine::RetainedLogUsage::default()),
+                available: Some(16 << 30),
+                used_percent: Some(1),
+            },
+        };
+        handle_peer_msgs(&mut fsm, &mut context, vec![PeerMsg::CasualMessage(sample)]);
+        assert_eq!(
+            fsm.peer
+                .witness_pressure
+                .as_ref()
+                .unwrap()
+                .has_normal_resources(0, &context.cfg),
+            expected
+        );
+        mark_shutdown();
+    }
+}
+
 #[test]
 fn test_stale_configuration_probe_samples_local_disk_without_accepting_pressure_request() {
     set_properties(Some(GroupProperties::default()));

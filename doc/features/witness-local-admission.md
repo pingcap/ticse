@@ -104,7 +104,16 @@ preprocessed interval. Its data/no-op/flush entries are validated without
 reapplying their metadata; older topology or unknown metadata callbacks are
 rejected before selection. Only the later, unprocessed interval is projected.
 
-Fresh-peer/snapshot admission without an initialized local checkpoint,
+Before its first snapshot, a zero-frontier W may have no RFEngine peer row.
+The async sampler recognizes that absence as an empty retained suffix only
+with a captured empty/uninitialized-peer proof and a zero checkpoint. Existing
+peer/file-read failures stay Unknown, and real rlog/sync-WAL disk observations
+are still mandatory. Completion revalidates the storage generation and empty
+frontier, so a replaced snapshot or new log cannot reuse this proof. Healthy
+space then opens the ordinary prepaid snapshot path without manufacturing a
+recovery owner from a nonexistent checkpoint.
+
+Fresh-peer/snapshot admission under physical pressure without a checkpoint,
 the remaining peer maintenance producers, owned Full-drain topology cleanup
 and the remaining producer matrix, and historical orphan-root cleanup remain
 unfinished. Retired generation counters now have a bounded cleanup path;

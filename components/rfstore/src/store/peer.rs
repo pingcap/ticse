@@ -2157,6 +2157,24 @@ impl Peer {
         true
     }
 
+    /// A never-initialized W may have no RFEngine row before its first
+    /// snapshot. This local proof only allows the read worker to recognize an
+    /// absent durable peer as an empty suffix; disk space must still be read.
+    pub(crate) fn has_empty_uninitialized_witness_log(&self) -> bool {
+        let storage = self.get_store();
+        self.is_witness()
+            && !self.pending_remove
+            && !self.is_initialized()
+            && !self.is_applying_snapshot()
+            && storage.last_index() == 0
+            && storage.commit_index() == 0
+            && storage.applied_index() == 0
+            && storage.truncated_index() == 0
+            && storage.data_persisted_log_index().is_none()
+            && self.raft_group.raft.raft_log.committed == 0
+            && self.raft_group.raft.raft_log.last_index() == 0
+    }
+
     pub(crate) fn schedule_witness_pressure_sample(&mut self, ctx: &RaftContext) {
         let state = self.witness_pressure.get_or_insert_with(Default::default);
         let Some((sample_id, received_bytes)) =
@@ -2166,6 +2184,8 @@ impl Peer {
         };
         let region_id = self.region_id;
         let peer_id = self.peer_id();
+        let generation = self.get_store().fetch_generation;
+        let empty_uninitialized_peer = self.has_empty_uninitialized_witness_log();
         let checkpoint_index = self
             .get_store()
             .witness_gc_limit()
@@ -2174,6 +2194,7 @@ impl Peer {
         let task = super::worker::ReadTask::WitnessResources {
             peer_id,
             checkpoint_index,
+            empty_uninitialized_peer,
             #[cfg(any(test, feature = "testexport"))]
             disk_stats_for_test: ctx.cfg.witness_disk_stats_for_test,
             callback: Box::new(move |usage, available, used_percent| {
@@ -2181,6 +2202,8 @@ impl Peer {
                     region_id,
                     CasualMessage::WitnessResources {
                         peer_id,
+                        generation,
+                        empty_uninitialized_peer,
                         sample_id,
                         received_bytes,
                         sample: super::witness_pressure::WitnessResourceSample {

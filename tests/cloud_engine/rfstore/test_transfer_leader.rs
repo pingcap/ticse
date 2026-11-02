@@ -500,6 +500,124 @@ fn local_region_leader<T: Simulator>(
 }
 
 #[test]
+fn test_log_store_bootstraps_new_witness_after_recovery_owner_retirement() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use raft::eraftpb::MessageType;
+    use rfstore::store::load_witness_apply_state;
+    use tikv_util::{HandyRwLock, config::ReadableDuration, store::new_witness_peer};
+
+    let mut cluster = new_node_cluster(0, 3);
+    cluster.cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(20);
+    cluster.cfg.raft_store.raft_heartbeat_ticks = 2;
+    cluster.cfg.raft_store.raft_election_timeout_ticks = 10;
+    cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(100);
+    cluster.cfg.raft_store.witness_pressure_sample_interval = ReadableDuration::millis(10);
+    let healthy = cluster.cfg.raft_store.witness_disk_stats_for_test;
+    let pd = cluster.pd_client.clone();
+    pd.disable_default_operator();
+    let region_id = start_recovery_cluster(&mut cluster, true);
+    pd.must_add_peer(region_id, new_peer(3, 3));
+    pd.must_add_peer(region_id, new_witness_peer(2, 2));
+    cluster.must_put(b"baseline", b"before-new-witness");
+    let committed = cluster.raft_state(1, 1).unwrap().get_commit();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while load_witness_apply_state(&cluster.get_raft_engine(2), 2)
+        .unwrap()
+        .is_none_or(|state| state.get_applied_index() < committed)
+    {
+        assert!(std::time::Instant::now() < deadline);
+        sleep_ms(10);
+    }
+
+    // Select and physically retire a real recovery owner. Its next-window
+    // reservation remains in the Store when the current W is later removed.
+    let hold_leader = Arc::new(AtomicBool::new(true));
+    for sender in [1, 3] {
+        cluster.sim.wl().add_send_filter(
+            sender,
+            Box::new(
+                RegionPacketFilter::new(region_id, 2)
+                    .direction(Direction::Recv)
+                    .msg_type(MessageType::MsgAppend)
+                    .msg_type(MessageType::MsgHeartbeat)
+                    .when(hold_leader.clone()),
+            ),
+        );
+    }
+    let capacity = healthy.unwrap().0;
+    cluster
+        .mut_rfstore_config_manager(2)
+        .unwrap()
+        .set_witness_disk_stats_for_test(Some((capacity, capacity / 10)))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while cluster
+        .get_raft_engine(2)
+        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+        .is_none()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "W did not select a recovery owner"
+        );
+        sleep_ms(10);
+    }
+    hold_leader.store(false, Ordering::SeqCst);
+    cluster
+        .mut_rfstore_config_manager(2)
+        .unwrap()
+        .set_witness_disk_stats_for_test(healthy)
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while cluster
+        .get_raft_engine(2)
+        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+        .is_some()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "W did not physically retire its owner"
+        );
+        sleep_ms(10);
+    }
+    cluster.must_transfer_leader(region_id, new_peer(1, 1));
+
+    // A new peer incarnation has no local checkpoint or RFEngine row. It must
+    // sample real healthy space and accept its first snapshot without trying
+    // to construct a recovery-only owner from a nonexistent checkpoint.
+    pd.must_remove_peer(region_id, new_witness_peer(2, 2));
+    assert!(cluster.get_raft_engine(2).get_truncated_index(22).is_none());
+    pd.must_add_peer(region_id, new_witness_peer(2, 22));
+    cluster.must_put(b"after-new-witness", b"available");
+    let committed = cluster.raft_state(1, 1).unwrap().get_commit();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while load_witness_apply_state(&cluster.get_raft_engine(2), 22)
+        .unwrap()
+        .is_none_or(|state| state.get_applied_index() < committed)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fresh W did not bootstrap after owner retirement"
+        );
+        sleep_ms(10);
+    }
+    must_get_equal(
+        &cluster.get_engine(3),
+        region_id,
+        b"baseline",
+        b"before-new-witness",
+    );
+    must_get_equal(
+        &cluster.get_engine(3),
+        region_id,
+        b"after-new-witness",
+        b"available",
+    );
+    shard_must_not_exist(&cluster.get_engine(2), region_id);
+}
+
+#[test]
 fn test_log_store_hands_off_to_new_full_leader_with_stale_configuration_without_pd() {
     use std::sync::atomic::{AtomicBool, Ordering};
 

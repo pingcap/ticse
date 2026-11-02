@@ -1921,8 +1921,10 @@ async read worker across rlog and all sync WAL disks. It reports the most
 occupied device and distinguishes total physical retained history from the
 suffix newer than the sampled SafeMax. Received bytes are only subtracted from
 incremental pressure after their Ready persistence boundary. A sample taken at
-a newer boundary than current durable data/control progress is unknown rather
-than permission to undercharge. These Region budgets do not constitute
+a newer boundary than current durable data/control progress is unknown. A
+zero-frontier, uninitialized W may sample an absent RFEngine row as empty;
+completion rechecks storage generation/frontier and still needs real disk
+space. Existing peer/file IO errors stay Unknown. These Region budgets are not
 a Store-wide physical disk reservation; concurrent Region IO requires separate
 Store pending-byte credits. Explicit LogOnly servers therefore open RFEngine's
 shared physical-IO ledger: the configured Raft reserve is the mandatory device

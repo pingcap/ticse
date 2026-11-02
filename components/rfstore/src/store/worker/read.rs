@@ -19,6 +19,9 @@ pub enum ReadTask {
     WitnessResources {
         peer_id: u64,
         checkpoint_index: u64,
+        /// The caller proves an uninitialized, zero-frontier W. An absent
+        /// RFEngine row then means no retained log, not a failed file read.
+        empty_uninitialized_peer: bool,
         #[cfg(any(test, feature = "testexport"))]
         disk_stats_for_test: Option<(u64, u64)>,
         callback:
@@ -104,13 +107,22 @@ where
         &self,
         peer_id: u64,
         checkpoint_index: u64,
+        empty_uninitialized_peer: bool,
         #[cfg(any(test, feature = "testexport"))] disk_stats_for_test: Option<(u64, u64)>,
     ) -> (Option<rfengine::RetainedLogUsage>, Option<u64>, Option<u64>) {
         fail_point!("witness_resource_sample_unknown", |_| (None, None, None));
-        let usage = self
-            .raft_engine
-            .retained_log_usage_after(peer_id, checkpoint_index)
-            .ok();
+        let usage = if empty_uninitialized_peer
+            && checkpoint_index == 0
+            && self.raft_engine.get_truncated_index(peer_id).is_none()
+        {
+            // The peer has never published any durable state. Existing peers
+            // and all filesystem failures retain the ordinary Unknown result.
+            Some(rfengine::RetainedLogUsage::default())
+        } else {
+            self.raft_engine
+                .retained_log_usage_after(peer_id, checkpoint_index)
+                .ok()
+        };
         // Both the rlog/WAL data directory and an independent sync WAL
         // mount must have recovery headroom. Never use KV disk stats.
         let directories = self
@@ -166,6 +178,7 @@ where
             ReadTask::WitnessResources {
                 peer_id,
                 checkpoint_index,
+                empty_uninitialized_peer,
                 #[cfg(any(test, feature = "testexport"))]
                 disk_stats_for_test,
                 callback,
@@ -173,6 +186,7 @@ where
                 let (usage, available, used_percent) = self.witness_resources(
                     peer_id,
                     checkpoint_index,
+                    empty_uninitialized_peer,
                     #[cfg(any(test, feature = "testexport"))]
                     disk_stats_for_test,
                 );
@@ -229,5 +243,81 @@ where
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use raft::eraftpb::Entry;
+    use rfengine::{RfEngineConfig, WriteBatch};
+
+    use super::*;
+
+    struct NoopNotifier;
+
+    impl AsyncReadNotifier for NoopNotifier {
+        fn notify_logs_fetched(&self, _: u64, _: FetchedLogs) {
+            panic!("resource sampling must not request Raft log delivery");
+        }
+    }
+
+    #[test]
+    fn test_missing_peer_usage_requires_an_empty_zero_frontier_proof() {
+        let directory = tempfile::tempdir().unwrap();
+        let engine =
+            RfEngine::open(directory.path(), &RfEngineConfig::default(), None, None).unwrap();
+        let runner = ReadRunner::new(engine, NoopNotifier);
+        for (empty_peer, checkpoint) in [(false, 0), (true, 1)] {
+            let (usage, available, used) =
+                runner.witness_resources(1, checkpoint, empty_peer, Some((100, 90)));
+            assert!(usage.is_none());
+            assert_eq!(available, Some(90));
+            assert_eq!(used, Some(10));
+        }
+        let (usage, available, used) = runner.witness_resources(1, 0, true, Some((100, 90)));
+        let usage = usage.unwrap();
+        assert_eq!(usage.bytes, 0);
+        assert_eq!(usage.bytes_after_checkpoint, 0);
+        assert_eq!(usage.last_index, 0);
+        assert_eq!(available, Some(90));
+        assert_eq!(used, Some(10));
+    }
+
+    #[test]
+    fn test_empty_peer_usage_does_not_hide_critical_or_unknown_disk_space() {
+        let directory = tempfile::tempdir().unwrap();
+        let engine =
+            RfEngine::open(directory.path(), &RfEngineConfig::default(), None, None).unwrap();
+        let runner = ReadRunner::new(engine, NoopNotifier);
+        let (usage, available, used) = runner.witness_resources(1, 0, true, Some((100, 5)));
+        assert!(usage.is_some());
+        assert_eq!(available, Some(5));
+        assert_eq!(used, Some(95));
+        for invalid in [(0, 0), (100, 101)] {
+            let (usage, available, used) = runner.witness_resources(1, 0, true, Some(invalid));
+            assert!(usage.is_some());
+            assert!(available.is_none());
+            assert!(used.is_none());
+        }
+    }
+
+    #[test]
+    fn test_empty_peer_hint_cannot_conceal_existing_retained_logs() {
+        let directory = tempfile::tempdir().unwrap();
+        let engine =
+            RfEngine::open(directory.path(), &RfEngineConfig::default(), None, None).unwrap();
+        let mut entry = Entry::default();
+        entry.set_index(1);
+        entry.set_term(1);
+        entry.set_data(vec![7; 256].into());
+        let mut batch = WriteBatch::new();
+        batch.append_raft_log(1, 1, 0, &entry);
+        engine.write(batch).unwrap();
+        let runner = ReadRunner::new(engine, NoopNotifier);
+        let (usage, ..) = runner.witness_resources(1, 0, true, Some((100, 90)));
+        let usage = usage.unwrap();
+        assert_eq!(usage.last_index, 1);
+        assert!(usage.bytes >= 256);
+        assert!(usage.bytes_after_checkpoint >= 256);
     }
 }

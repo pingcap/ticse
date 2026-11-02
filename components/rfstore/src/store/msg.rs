@@ -813,6 +813,8 @@ pub struct WitnessE2eRegionState {
 pub enum CasualMessage {
     WitnessResources {
         peer_id: u64,
+        generation: uuid::Uuid,
+        empty_uninitialized_peer: bool,
         sample_id: u64,
         received_bytes: u64,
         sample: super::witness_pressure::WitnessResourceSample,

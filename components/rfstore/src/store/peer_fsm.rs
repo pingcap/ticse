@@ -904,11 +904,18 @@ impl<'a> PeerMsgHandler<'a> {
             CasualMessage::TriggerRefreshShardStates => self.on_trigger_refresh_shard_states(),
             CasualMessage::WitnessResources {
                 peer_id,
+                generation,
+                empty_uninitialized_peer,
                 sample_id,
                 received_bytes,
                 sample,
             } => {
-                if self.peer.is_witness() && self.peer.peer_id() == peer_id {
+                if self.peer.is_witness()
+                    && self.peer.peer_id() == peer_id
+                    && self.peer.get_store().fetch_generation == generation
+                    && (!empty_uninitialized_peer
+                        || self.peer.has_empty_uninitialized_witness_log())
+                {
                     if let Some(usage) = sample.usage.as_ref() {
                         super::metrics::WITNESS_PHYSICAL_RETAINED_LOG_BYTES
                             .observe(usage.bytes as f64);
