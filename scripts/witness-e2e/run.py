@@ -2811,7 +2811,7 @@ done"""
             for peer in self.region(region_id)["peers"]:
                 self.local(peer["store_id"], region_id)
 
-    def isolate(self, store_id):
+    def isolate(self, store_id, *, allow_bootstrap=False):
         fault_mode(self.identity)
         store = self.state["stores"][str(store_id)]
         name = "witness-e2e-" + self.identity["run_id"] + "-" + str(store_id)
@@ -2824,11 +2824,77 @@ done"""
                            "policyTypes": ["Ingress", "Egress"],
                            "ingress": [{"ports": [{"protocol": "TCP", "port": 20180}]}],
                            "egress": [{"ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}]}}
+        if allow_bootstrap:
+            # A restarted follower needs this namespace's PD and MinIO to open
+            # its existing engines. Raft/KV port 20160 stays blocked both ways.
+            policy["spec"]["egress"].append({
+                "to": [{"podSelector": {}}],
+                "ports": [{"protocol": "TCP", "port": 2379},
+                          {"protocol": "TCP", "port": 9000}],
+            })
         self.policies.append(name)
         self.save_faults()
         self.kubectl(["create", "-f", "-"], input_data=json.dumps(policy))
         self.record("isolate", store_id=store_id, policy=name)
         return name
+
+    def restart_isolated_follower(self, peer, region_id):
+        """Discard buffered Raft traffic and prove fresh connections are denied."""
+        fault_mode(self.identity)
+        store = self.state["stores"][str(peer["store_id"])]
+        if peer.get("is_witness") or store["capability"] != "full-v1":
+            raise RuntimeError("isolated follower restart requires a Full peer")
+        policy = "witness-e2e-" + self.identity["run_id"] + "-" + str(peer["store_id"])
+        if policy not in self.policies:
+            raise RuntimeError("Raft isolation must be journaled before restarting F")
+        self.verify_owner()
+        pod = store["pod"]
+        previous = self.container_identity(pod, "tikv")
+        self.kubectl(["delete", "pod", pod, "--wait=true"], timeout=120)
+
+        def restarted():
+            encoded = self.kubectl(["get", "pod", pod, "--ignore-not-found=true", "-o", "json"])
+            if not encoded.strip():
+                return None
+            current = json.loads(encoded)
+            if current["metadata"]["uid"] == previous["pod_uid"] or not self.ready(current):
+                return None
+            try:
+                state = self.local(peer["store_id"], region_id)
+            except RuntimeError:
+                return None
+            if state["peer_id"] != peer["id"] or state["is_witness"]:
+                raise RuntimeError("restarted follower identity or capability changed")
+            return state if state["initialized"] and not state["applying_snapshot"] and state["has_data_shard"] else None
+
+        state = self.wait(restarted, "isolated Full follower did not reopen", timeout=180)
+        version = self.kubectl(["exec", pod, "-c", "tikv", "--", "/tikv-server", "--version"])
+        if not re.search(r"^Git Commit Hash:\s*" + re.escape(self.identity["tikv_sha"]) + r"\s*$", version, re.MULTILINE):
+            raise RuntimeError("restarted follower binary source changed")
+        # A responding local status endpoint means startup has already bound
+        # the gRPC server. Check from a different Pod: loopback bypasses CNI.
+        denied = json.loads(self.remote('''import json,socket,sys,urllib.parse
+p=json.load(sys.stdin)
+address=urllib.parse.urlsplit('//'+p['address'])
+try:
+    connection=socket.create_connection((address.hostname,address.port),timeout=3)
+except socket.gaierror:
+    raise RuntimeError('cannot resolve restarted follower; isolation unverified')
+except OSError:
+    print(json.dumps({'connected':False}))
+else:
+    connection.close()
+    print(json.dumps({'connected':True}))
+''', {"address": store["address"]}, timeout=10))
+        if denied != {"connected": False}:
+            raise RuntimeError("new Raft connection reached the isolated follower")
+        current = self.container_identity(pod, "tikv")
+        if current["pod_uid"] == previous["pod_uid"]:
+            raise RuntimeError("follower Pod was not replaced; buffered traffic remains possible")
+        self.record("follower-restarted-with-raft-isolation", store_id=peer["store_id"],
+                    region_id=region_id, before=previous, after=current,
+                    last_index=state["last_index"], new_raft_connection_denied=True)
+        return state
 
     def unisolate(self, name):
         self.kubectl(["delete", "networkpolicy", name, "--wait=true", "--ignore-not-found=true"])
@@ -2984,7 +3050,11 @@ echo resumed'''
             raise RuntimeError("native probe binary changed after installation")
         return probe
 
-    def recovery(self, *, snapshot, pd_down, follower_process_pause=False):
+    def recovery(self, *, snapshot, pd_down, follower_process_pause=False,
+                 follower_restart_isolated=False):
+        if follower_process_pause and (snapshot or follower_restart_isolated):
+            raise ValueError("process pause is a log-only fixture; snapshot requires discarded buffered traffic")
+        follower_restart_isolated = follower_restart_isolated or snapshot
         self.fault_preflight()
         if (self.identity.get("shape", "legacy") != "legacy"
                 and self.identity.get("density_mode") != "functional-low"):
@@ -3020,7 +3090,11 @@ echo resumed'''
                 before_writes = self.local(leader["store_id"], region_id)
                 frozen_upper_bound = max(f0["last_index"], before_writes["last_index"])
             else:
-                policy = self.isolate(follower["store_id"])
+                if follower_restart_isolated:
+                    policy = self.isolate(follower["store_id"], allow_bootstrap=True)
+                    f0 = self.restart_isolated_follower(follower, region_id)
+                else:
+                    policy = self.isolate(follower["store_id"])
             # Create acknowledged entries only after the lagging-F fault is
             # effective; the process variant keeps its gRPC transports intact.
             self.sql(f"INSERT INTO `{self.database}`.`probe` SELECT 100 + seq, REPEAT('lagging-{write_marker}',1000) FROM (SELECT 1 seq UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) AS s ON DUPLICATE KEY UPDATE v=CONCAT(VALUES(v), 'x')")
@@ -3060,8 +3134,11 @@ echo resumed'''
                 raise RuntimeError("log-recovery fixture already requires a snapshot; reject wrong scenario")
             self.record("recovery-boundary", region_id=region_id, leader=leader, witness=witness,
                         follower=follower, follower_last_index=f["last_index"], expected_commit=expected,
-                        follower_last_index_upper_bound=upper_bound,
-                        follower_pause_scope="kernel-stopped process" if frozen_follower else "network isolation",
+                        follower_last_index_upper_bound=None if frozen_follower else upper_bound,
+                        follower_pre_pause_log_index_bound=upper_bound if frozen_follower else None,
+                        follower_pause_scope=("kernel-stopped process; buffered entries may remain" if frozen_follower
+                                              else "restarted under Raft isolation" if follower_restart_isolated
+                                              else "network isolation"),
                         witness_truncated_index=w["truncated_index"], expect_snapshot=snapshot)
             outage_started = time.monotonic()
             self.isolate(leader["store_id"])
@@ -3406,8 +3483,11 @@ def main():
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--published-pr")
     parser.add_argument("--pd-down", action="store_true")
-    parser.add_argument("--follower-process-pause", action="store_true",
-                        help="hold lagging F with a verified kernel stop instead of disconnecting Raft transport")
+    follower_fault = parser.add_mutually_exclusive_group()
+    follower_fault.add_argument("--follower-process-pause", action="store_true",
+                                help="for recover-log, hold lagging F with a verified kernel stop")
+    follower_fault.add_argument("--follower-restart-isolated", action="store_true",
+                                help="restart lagging F behind Raft isolation while allowing PD/DFS startup")
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--interval", type=int, default=15)
     parser.add_argument("--fault-store", type=int)
@@ -3425,8 +3505,10 @@ def main():
     parser.add_argument("--native-probe-binary", type=Path)
     parser.add_argument("--native-probe-build-proof", type=Path)
     args = parser.parse_args()
-    if args.follower_process_pause and args.command not in ("recover-log", "recover-snapshot"):
-        parser.error("--follower-process-pause requires recover-log or recover-snapshot")
+    if args.follower_process_pause and args.command != "recover-log":
+        parser.error("--follower-process-pause requires recover-log")
+    if args.follower_restart_isolated and args.command not in ("recover-log", "recover-snapshot"):
+        parser.error("--follower-restart-isolated requires recover-log or recover-snapshot")
     if args.reuse_density_label is not None and args.command != "prepare-density":
         parser.error("--reuse-density-label requires prepare-density")
     experiment = Experiment(args.directory)
@@ -3475,7 +3557,8 @@ def main():
                "gc": experiment.gc, "census": experiment.census, "collect": experiment.collect, "cleanup": experiment.cleanup}
     if args.command.startswith("recover-"):
         experiment.recovery(snapshot=args.command == "recover-snapshot", pd_down=args.pd_down,
-                            follower_process_pause=args.follower_process_pause)
+                            follower_process_pause=args.follower_process_pause,
+                            follower_restart_isolated=args.follower_restart_isolated)
     else:
         actions[args.command]()
 

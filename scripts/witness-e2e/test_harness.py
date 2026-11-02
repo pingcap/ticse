@@ -2787,7 +2787,7 @@ class RuntimeTests(unittest.TestCase):
 
     def test_pd_down_recovery_commits_after_transfer_and_always_restores_fixture(self):
         for snapshot in (False,True):
-            for failure in ('none','commit','caught-up'):
+            for failure in ('none','commit','caught-up','restart'):
                 with self.subTest(snapshot=snapshot,failure=failure), tempfile.TemporaryDirectory() as raw:
                     exp=self.setup_exp(Path(raw))
                     exp.state['stores'].update({'1':{'pod':'tc-tikv-0','status_address':'full-0:20180'},
@@ -2830,7 +2830,7 @@ class RuntimeTests(unittest.TestCase):
                         if store_id==2:return state_value(control_applied_index=120,truncated_index=60 if flags['flushed'] else 10)
                         if store_id==1:return state_value(False,store_id=1,peer_id=11,commit_index=110 if flags['prepared'] else 100)
                         follower_samples.append(None)
-                        last=110 if failure=='caught-up' and len(follower_samples)>=3 else 50
+                        last=110 if failure=='caught-up' and len(follower_samples)>=(4 if snapshot else 3) else 50
                         return state_value(False,store_id=3,peer_id=33,last_index=120 if flags['recovered'] else last,
                                            applied_index=120 if flags['recovered'] else 50,
                                            raft_role='Leader' if flags['recovered'] else 'Follower',term=6 if flags['recovered'] else 5)
@@ -2852,6 +2852,8 @@ class RuntimeTests(unittest.TestCase):
                                  'freeze_steady_scheduling':mock.Mock(),
                                  'restore_steady_scheduling':mock.Mock(side_effect=lambda:events.append('scheduling-restored')),
                                  'isolate':mock.Mock(side_effect=['f-policy','l-policy']),
+                                 'restart_isolated_follower':mock.Mock(side_effect=(RuntimeError('restart failed') if failure=='restart'
+                                     else lambda peer,rid:local(peer['store_id'],rid))),
                                  'unisolate':mock.Mock(side_effect=lambda policy:flags.__setitem__('recovered',True)),
                                  'suspend':mock.Mock(side_effect=suspend),'restore_faults':mock.Mock(side_effect=restore),
                                  'sql':mock.Mock(side_effect=sql),'http':mock.Mock(side_effect=flush),
@@ -2861,9 +2863,11 @@ class RuntimeTests(unittest.TestCase):
                                  'capture_recovery_failure':mock.Mock()}
                         for name,value in patches.items():stack.enter_context(mock.patch.object(exp,name,value))
                         if failure!='none':
-                            error='native commit failed' if failure=='commit' else 'F caught up before fault'
+                            error={'commit':'native commit failed','caught-up':'F caught up before fault',
+                                   'restart':'restart failed'}[failure]
                             with self.assertRaisesRegex(RuntimeError,error):
-                                exp.recovery(snapshot=snapshot,pd_down=True)
+                                exp.recovery(snapshot=snapshot,pd_down=True,
+                                             follower_restart_isolated=failure=='restart')
                         else:
                             exp.recovery(snapshot=snapshot,pd_down=True)
                             phase='snapshot-recovery' if snapshot else 'log-recovery'
@@ -2878,6 +2882,64 @@ class RuntimeTests(unittest.TestCase):
                     if failure=='caught-up':
                         native.commit_and_read.assert_not_called()
                         patches['suspend'].assert_not_called()
+
+    def test_snapshot_recovery_rejects_process_pause_before_any_fault(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp=self.setup_exp(Path(raw))
+            with mock.patch.object(exp,'fault_preflight') as preflight, \
+                    mock.patch.object(exp,'isolate') as isolate, \
+                    self.assertRaisesRegex(ValueError,'discarded buffered traffic'):
+                exp.recovery(snapshot=True,pd_down=True,follower_process_pause=True)
+            preflight.assert_not_called();isolate.assert_not_called()
+
+    def test_restarted_follower_policy_allows_only_namespace_bootstrap_besides_dns(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp=self.setup_exp(Path(raw))
+            exp.state['stores']['1']={'capability':'full-v1','pod':'tc-tikv-0'}
+            with mock.patch.object(exp,'kubectl') as kubectl, mock.patch.object(exp,'record'):
+                exp.isolate(1,allow_bootstrap=True)
+            policy=json.loads(kubectl.call_args.kwargs['input_data'])['spec']
+            self.assertEqual(policy['podSelector']['matchLabels'],{'statefulset.kubernetes.io/pod-name':'tc-tikv-0'})
+            self.assertEqual(policy['ingress'],[{'ports':[{'protocol':'TCP','port':20180}]}])
+            self.assertEqual(policy['egress'][1],{'to':[{'podSelector':{}}],
+                'ports':[{'protocol':'TCP','port':2379},{'protocol':'TCP','port':9000}]})
+            self.assertNotIn(20160,[port['port'] for rule in policy['egress'] for port in rule['ports']])
+            self.assertEqual(len(exp.policies),1)
+
+    def test_isolated_follower_restart_requires_new_identity_source_and_denied_connection(self):
+        for case in ('ready','same-pod','wrong-peer','wrong-source','reachable','unrecorded-policy'):
+            with self.subTest(case=case),tempfile.TemporaryDirectory() as raw:
+                exp=self.setup_exp(Path(raw))
+                exp.state['stores']['1']={'capability':'full-v1','pod':'tc-tikv-0','address':'full-0:20160'}
+                policy='witness-e2e-'+exp.identity['run_id']+'-1'
+                exp.policies=[] if case=='unrecorded-policy' else [policy]
+                previous={'pod_uid':'old','container_id':'old-container'}
+                current={'pod_uid':'new','container_id':'new-container'}
+                pod={'metadata':{'uid':'old' if case=='same-pod' else 'new'},
+                     'status':{'conditions':[{'type':'Ready','status':'True'}]}}
+                state=state_value(False,store_id=1,peer_id=99 if case=='wrong-peer' else 11,last_index=50)
+                actions=[]
+                def kubectl(args,**kwargs):
+                    actions.append(args)
+                    if args[0]=='delete':return 'deleted'
+                    if args[0]=='get':return json.dumps(pod)
+                    return 'Git Commit Hash: '+('c'*40 if case=='wrong-source' else SHA)+'\n'
+                def wait(callback,message,**kwargs):
+                    result=callback()
+                    if not result:raise RuntimeError(message)
+                    return result
+                with mock.patch.object(exp,'verify_owner'),mock.patch.object(exp,'container_identity',side_effect=[previous,current]), \
+                        mock.patch.object(exp,'kubectl',side_effect=kubectl),mock.patch.object(exp,'local',return_value=state), \
+                        mock.patch.object(exp,'wait',side_effect=wait),mock.patch.object(exp,'record'), \
+                        mock.patch.object(exp,'remote',return_value=json.dumps({'connected':case=='reachable'})) as remote:
+                    if case=='ready':
+                        self.assertEqual(exp.restart_isolated_follower({'store_id':1,'id':11},100),state)
+                        self.assertIn('socket.create_connection',remote.call_args.args[0])
+                        self.assertEqual(remote.call_args.args[1],{'address':'full-0:20160'})
+                    else:
+                        with self.assertRaises(RuntimeError):exp.restart_isolated_follower({'store_id':1,'id':11},100)
+                if case=='unrecorded-policy':self.assertFalse(actions)
+                else:self.assertEqual(actions[0],['delete','pod','tc-tikv-0','--wait=true'])
 
     def test_pd_down_recovery_requires_installed_probe_before_any_fault(self):
         with tempfile.TemporaryDirectory() as raw:

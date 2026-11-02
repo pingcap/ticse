@@ -98,14 +98,22 @@ the resulting Pod identities before another measured window. When upgrading a
 previously frozen harness, create a derived evidence directory with explicit
 parent directory/hash provenance; do not relabel earlier measurements.
 
-The targeted recovery fixture accepts `--follower-process-pause`. It freezes
+The targeted log-recovery fixture accepts `--follower-process-pause`. It freezes
 the lagging F before creating acknowledged writes and releases it only after
 the original leader/PD outage is effective. This keeps its Raft connections
-intact while proving lag by kernel stop state. Its saved boundary distinguishes
-the last measured persisted index from a conservative upper bound covering
-every pre-existing leader entry; snapshot preparation must truncate beyond the
-upper bound. No HTTP request is sent to the stopped F. This alternative helps
-separate Raft election behavior from network-policy/reconnect delays.
+intact while proving lag by kernel stop state. No HTTP request is sent to the
+stopped F. Its pre-pause index bound covers pre-existing entries, but later
+Appends may remain in TCP buffers, so this mode cannot prove a snapshot is needed.
+
+Snapshot recovery always uses the restarted-follower path; the optional
+`--follower-restart-isolated` also enables it for log recovery. It installs Raft
+isolation, permits namespace-local PD/MinIO bootstrap, and restarts F before
+creating the acknowledged gap. A changed Pod UID discards old socket buffers;
+the reopened Full identity/source and denial of a fresh port-20160 connection
+are verified before writes. F's live last index must stay below W's truncation
+boundary. Only then are the original Full and PD stopped and F unisolated.
+The existing exact-Region snapshot-send/install-boundary and typed-transfer
+proofs, cached transaction commit/read and restoration checks still apply.
 
 Only empty successful JSON GET transport replies have bounded observation
 retries; mutations are never automatically replayed. A failed recovery captures
