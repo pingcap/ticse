@@ -62,7 +62,6 @@ pub mod txn;
 pub mod txn_protocol;
 
 mod read_pool;
-mod sync_read_stats;
 mod types;
 
 use std::{
@@ -125,9 +124,7 @@ pub use self::{
         StorageCallback, TxnStatus,
     },
 };
-use self::{
-    kv::SnapContext, sync_read_stats::SyncReadStatsReporter, test_util::latest_feature_gate,
-};
+use self::{kv::SnapContext, metrics::SyncReadStatsReporter, test_util::latest_feature_gate};
 use crate::{
     read_pool::{
         FairCpuTaskType, ReadPool, ReadPoolHandle, ReadPoolTaskOptions,
