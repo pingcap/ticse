@@ -3,9 +3,10 @@
 Runtime 源码：`da3bb93bd0ad7570aa382fcb276a853ed78d653f`。实现与测试先推送至
 draft PR 6381，再运行验证。
 
-资源池仍只使用 [8240920](https://tcms.pingcap.net/dashboard/executions/plan/8240920)：
+本次升级使用 [8240920](https://tcms.pingcap.net/dashboard/executions/plan/8240920)：
 ksyun-benchbot，2:2:1，Full/W 均 4C/16GiB，W data 请求 5GiB。
-没有创建第二个 testbed。截图中的 8250122、8214217 已释放，RMS 返回 404。
+升级期间没有创建第二个 testbed。该环境已于 2026-11-02 09:33 UTC 释放，
+RMS 返回 404；截图中的 8250122、8214217 也已释放。
 
 前一版 `4b5d5e4447` 已完成双架构镜像构建及 registry 校验，并仅部署到 W。
 实际 Pod 的 digest、二进制 Git hash、Store ID 与 capability 均已核对。
@@ -52,14 +53,20 @@ W 不创建用户 Shard。它没有使用测试侧强制清空 owner 或重置�
 源码未变化，在允许本机监听的上下文重跑完整 6 用例恢复组后全部通过。
 原失败日志与最终通过记录分别保留。
 
-已仅提交一次
+仅提交一次的
 [镜像构建 41400352609](https://github.com/tidbcloud/cloud-storage-engine/actions/runs/41400352609)，
-关闭共享 daily tag 更新。该源码尚待远端部署验证：当前 W=`4b5d5e4447`、
-Full/worker=`8bfc99dd89`，旧 owner ConfigMap 的源码记录仍为 `8bfc99dd89`。
-前一轮等待在 61/126 时超时退出，没有继续更新 Full/worker，也没有重标
-旧测试结果。新流程复用同一 namespace/PVC/Store ID，先等新 W 收敛，再
-滚动更新 Full/worker，核对数据后生成带升级来源的新证据目录。
+关闭共享 daily tag 更新，双架构与 combined manifest 均已成功。独立 registry
+校验的 AMD64 runtime leaf 为
+`sha256:c90dd6c3d6f954fe8974faa54fb4ae26ad4505f314d073db8cd4a715597d19f7`。
+2026-11-02 07:09 UTC 已完成 W、所有 Full 和 worker 的同环境滚动升级。
+实际二进制 source、digest、Store ID、capability 均核验；126/126 Region
+满足放置规则，pending W 为 0，基线数据 checksum 保持不变，smoke 通过。
+owner ConfigMap 在全量核验后才更新源码；此前 61/126 的失败等待记录保留。
+
+该结果证明健康空间下的远端首次 bootstrap，不代表 PD 不可用时恢复已通过。
+后续真实故障测试的失败、清理及重测边界见
+[进程故障与远端恢复记录](2026-11-02-remote-process-recovery.md)。
 
 低密日志/snapshot 故障、写入压力下的高密 CPU/RSS、匹配 3F 对照及成本
 数字仍待远端验证。当前 5GiB 是 PVC 请求，底层约 3.6TiB 文件系统没有
-证明硬 quota；等 4C 回退也没有证明更小的 W 计算规格或账单节省。
+证明硬 quota；同为 4C 的回退也没有证明更小的 W 计算规格或账单节省。
