@@ -116,7 +116,11 @@ F 当选且 data apply 追平，并核对 acknowledged 数据。
 
 精确源码的 [镜像构建 41498665159](https://github.com/tidbcloud/cloud-storage-engine/actions/runs/41498665159)
 已认领并确认 head SHA 为本轮 runtime，仅提交一次，禁用共享 daily tag 更新。
-当前构建进行中，双架构结果和 registry runtime leaf 仍须验证，尚未部署。
+双架构及合并 manifest 后续均成功，registry runtime leaf 也独立校验通过。
+该版本已部署到唯一保留的 8215291；实际进程版本、digest、放置和基础
+读写检查通过，但暂停落后 F 后的 SQL 准备超时，未进入原 leader/PD
+同时故障阶段。后续修复与验证见
+[Normal 选举报告](2026-11-03-normal-election.md)。
 
 真实集群 PD-down 恢复、高密无故障写入、W 比 Full 更多 peer、更小计算
 规格、5GiB data 的实际使用量和匹配 3F 的资源 / 成本比较仍待验证。
