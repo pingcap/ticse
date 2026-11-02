@@ -1477,10 +1477,9 @@ impl<'a> PeerMsgHandler<'a> {
                 &self.ctx.cfg,
             )
         });
-        if !follows_full
-            && !(recovery_only && self.peer.follows_known_full_voter())
-            && parent_recovery.is_none()
-        {
+        let follows_full_leader =
+            follows_full || (recovery_only && self.peer.follows_known_full_voter());
+        if !follows_full_leader && parent_recovery.is_none() {
             return true;
         }
         if recovery_only
