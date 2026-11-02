@@ -100,9 +100,33 @@ Full flush后，W的持久化基线到131、control到132，但物理truncated�
 因此**尚未完成真实W→F snapshot恢复验收**。
 
 代码把可回收安全位点与回收触发条件分开：flush推进基线不等于强制删除可选
-历史。当前Raft盘回收水位默认90且为启动参数；后续须显式触发安全GC，并核对
-相关拓扑/恢复pin，再用实际截断位点及snapshot安装证据完成验证。不得将仍能
-从保留日志恢复的场景计入snapshot通过，也不放宽SafeMax或暂停namespace GC。
+历史。runtime548的Raft盘回收水位默认90且为启动参数；该次失败说明测试必须
+显式触发安全GC，并核对相关拓扑/恢复pin，再用实际截断位点及snapshot安装
+证据完成验证。不得将仍能从保留日志恢复的场景计入snapshot通过，也不放宽
+SafeMax或暂停namespace GC。
+
+## 在线GC策略与新一轮验证准备
+
+runtime源码`310e3861420cdfec96457f0966a8e8d7c710f3b6`已先推送draft PR，
+随后通过178个独立单元测试、7个本机恢复E2E、完整clippy零warning和格式检查。
+`witness-raft-disk-gc-high-watermark`现允许在线调整，默认仍为90、范围1..99。
+Legacy、Full和LogOnly均在发布配置、调整线程池前拒绝非法值；已有数据/控制
+边界及恢复、拓扑pin不随策略更新变化。只读诊断增加SafeMax、压力触发、资源
+状态、parent/dependent和Store recovery owner证据。
+
+测试控制器源码`5b0e4c4ec2e001a251b0f57f6ba0ae9d285ff962`也已先推送，
+完整207项离线测试通过。snapshot fixture在SQL、native prewrite及Full flush
+完成后，等待未被pin的checkpoint，再将水位暂时降为1以回收真实安全前缀。
+原值在POST前写入journal；响应丢失或控制器重启仍可恢复。发生恢复失败时，
+后续fault preflight拒绝继续，须用`restore-gc-policy`恢复原配置。测试在停止
+原主/PD前恢复原水位，并等待资源恢复正常且Store owner清空；不把GC触发水位
+同时降低业务准入的影响带入故障窗口。
+
+[构建41534499788](https://github.com/tidbcloud/cloud-storage-engine/actions/runs/41534499788)
+用于该确切runtime源码，未更新共享daily标签。原环境已恢复测试包装器及
+Operator reconciliation，恢复前后6行基线checksum均为4239927；随后原地滚动
+升级仍须校验registry leaf及每个TiKV/worker的实际binary source。
+截至本节记录时，新镜像仍在构建；上述本机与离线结果不计入真实snapshot通过。
 
 ## 环境与剩余验收
 
