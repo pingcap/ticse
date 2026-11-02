@@ -57,7 +57,7 @@ fn test_stale_configuration_probe_samples_local_disk_without_accepting_pressure_
             InvalidProbe::Learner => invalid.mut_from_peer().set_role(metapb::PeerRole::Learner),
         }
         assert!(!fsm.peer.on_witness_pressure(&context, &invalid));
-        assert!(tasks.try_recv().is_err());
+        assert!(tasks.recv_timeout(Duration::ZERO).is_err());
     }
 
     assert!(!fsm.peer.on_witness_pressure(&context, &request));
@@ -74,7 +74,7 @@ fn test_stale_configuration_probe_samples_local_disk_without_accepting_pressure_
     );
     assert!(!fsm.peer.on_witness_pressure(&context, &request));
     assert!(
-        tasks.try_recv().is_err(),
+        tasks.recv_timeout(Duration::ZERO).is_err(),
         "sampling must remain rate limited"
     );
     mark_shutdown();
