@@ -54,16 +54,61 @@ transfer 的安全条件。
 上述本机 Raft 恢复 E2E 使用 MockTransport；新增 gRPC 测试独立覆盖真实传输，
 二者均不能代替测试集群的整条恢复验收。
 
-## 测试环境与后续验收
+## 真实集群日志恢复结果
 
-截图中的8250122、8214217经 TCMS/RMS 实时确认均已释放，RMS 返回404。
-当前只有8215291且无额外待分配申请。上一轮故障及调度已恢复；本轮也已移除
-进程测试包装并恢复 Operator 调谐。恢复前后5行数据的
-`BIT_XOR(CRC32(v)) = 2140363820` 保持一致。
+[构建41520352750](https://github.com/tidbcloud/cloud-storage-engine/actions/runs/41520352750)
+的双架构及合并 manifest 均成功。8215291已原地升级到 runtime54892931c6，
+实际五个 TiKV 和 worker 的 binary source/digest、原 Store ID、固定 capability
+及5行基线 checksum均核对一致。AMD64 leaf为
+`sha256:29b259676008e28ca60fc32a6995dbcb5b26ef35b0764ee184b046e16161c576`。
 
-后续在同一环境原地升级，分别保留旧失败和新源码、digest、owner UID、
-Store ID、capability 及数据校验的部署记录，再执行现有低密测试。
-已为精确源码提交一次[构建41520352750](https://github.com/tidbcloud/cloud-storage-engine/actions/runs/41520352750)，禁用共享 daily tag 更新。真实 PD-down 日志和截断后 snapshot 恢复尚待本轮镜像验证。
+2026-11-02 21:01:21 UTC，真实 retained-log PD-down 用例通过：Region8829
+原主为Full4088，落后Full为1，W为116。故障前已确认commit110，停止原主和
+PD后释放落后F；结构化日志证明W当选并对同一目标Full8830发起typed transfer，
+不是仅根据最终角色或集群级计数推测。采样观察到W在term23当选，Full1在term24
+恢复为leader、apply112，随后完成预写事务的commit/read并推进至113。
+
+| 观测范围 | 秒数 |
+| --- | ---: |
+| 原主隔离开始至Full就绪 | 32.15 |
+| 释放落后F至Full就绪 | 18.47 |
+| 原主隔离开始至预写事务commit/read完成的上界 | 37.06 |
+
+这些是本次fixture的单次观测，包含主动停止/检查PD的准备耗时，不是延迟分位数。
+PD停止期间验证的是已预写普通事务的完成及缓存路由读取，没有将其表述成新SQL
+能够取得TSO。PD恢复后的SQL checksum与预期一致，故障、调度和事务均已清理。
+
+原driver随后在snapshot用例的全Region前置收敛检查处停止；该失败保留。
+后续只读复查确认126/126 Region收敛，不把整个被中断driver改写成通过。
+
+## Snapshot测试前提与当前结果
+
+检查发现，SIGSTOP无法清除TCP中缓冲的Append；暂停前读取的leader位点只能
+约束预先存在的日志，不能充当全部在途消息的上界。snapshot用例现默认先安装
+Raft隔离，保留同namespace的PD/MinIO启动访问，重启F清除旧连接，核对新的
+Pod身份、Full身份/源码和来自另一Pod的新20160连接被拒绝，再制造日志缺口。
+纯process-pause模式只用于日志恢复，其暂停前位点不再导出为snapshot上界。
+
+上述测试修改和防误判用例先推送draft PR。脚本源码
+`861e8d38713b3735856b4b901e01353c5b0a3ec1`的完整**205项离线测试通过**。
+新脚本以明确的harness来源复用同一testbed和runtime54892931c6；旧部署、
+日志恢复通过及前置检查失败的目录均保留。没有重新创建或adopt资源。
+
+新snapshot尝试已验证Full4088重启后保持last117，且新Raft连接被拒绝。
+Full flush后，W的持久化基线到131、control到132，但物理truncated仍为5。
+等待180秒未形成日志缺口，用例在原主和PD仍运行时失败；隔离和预写事务均清理。
+因此**尚未完成真实W→F snapshot恢复验收**。
+
+代码把可回收安全位点与回收触发条件分开：flush推进基线不等于强制删除可选
+历史。当前Raft盘回收水位默认90且为启动参数；后续须显式触发安全GC，并核对
+相关拓扑/恢复pin，再用实际截断位点及snapshot安装证据完成验证。不得将仍能
+从保留日志恢复的场景计入snapshot通过，也不放宽SafeMax或暂停namespace GC。
+
+## 环境与剩余验收
+
+截图中的8250122、8214217经TCMS/RMS确认均已释放，RMS返回404。
+只保留8215291，无额外待分配请求。全部Region进程故障、PD在线补Full、
+高密无故障写压、Full容量及匹配3F的资源/成本比较尚未执行本轮验收。
 
 完整方案仍需完成首次联系地址发现、压力下 fresh-peer/snapshot 准入、
 Full-drain 跨 Region 清理报价、历史 orphan roots、外围组件/mixed-version 验收，
