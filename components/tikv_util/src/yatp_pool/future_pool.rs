@@ -101,6 +101,16 @@ impl FuturePool {
         self.inner.spawn_untracked(future)
     }
 
+    /// Spawns a future with the same admission gating and task metrics as
+    /// [`FuturePool::spawn`], but without capturing the current request
+    /// tracker.
+    pub fn spawn_gated_untracked<F>(&self, future: F) -> Result<(), Full>
+    where
+        F: Future + Send + 'static,
+    {
+        self.inner.spawn(future, None)
+    }
+
     /// Spawns a future in the pool and returns a handle to the result of the
     /// future.
     ///

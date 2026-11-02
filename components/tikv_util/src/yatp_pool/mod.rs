@@ -30,7 +30,9 @@ use crossbeam::queue::SegQueue;
 use fail::fail_point;
 pub use future_pool::{Full, FuturePool};
 use lazy_static::lazy_static;
-pub use metrics::{YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS, create_keyspace_metrics};
+pub use metrics::{
+    RpcTaskMetricType, YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS, create_keyspace_metrics,
+};
 use parking_lot::{Mutex, RwLock};
 pub use poll_fairness::{KeyspaceFairnessLedger, KeyspaceFairnessRecorder, PollCharge};
 use prometheus::{Counter, Histogram, IntGauge, local::LocalHistogram};
@@ -1168,6 +1170,8 @@ pub struct KeyspaceInnerMetrics {
     keyspace_task_wall_time_counter: Counter,
     /// Total time inside all polls of a completed task.
     keyspace_task_active_wall_duration: Histogram,
+    /// Per-type CPU time of one RPC worker task poll, indexed by task type.
+    keyspace_rpc_poll_cpu_duration: [Histogram; RpcTaskMetricType::COUNT],
 }
 
 impl KeyspaceInnerMetrics {
@@ -1181,6 +1185,7 @@ impl KeyspaceInnerMetrics {
         keyspace_task_slice_cpu_duration: Histogram,
         keyspace_task_wall_time_counter: Counter,
         keyspace_task_active_wall_duration: Histogram,
+        keyspace_rpc_poll_cpu_duration: [Histogram; RpcTaskMetricType::COUNT],
     ) -> Self {
         Self {
             fair_queue_keyspace_queue_len,
@@ -1190,6 +1195,7 @@ impl KeyspaceInnerMetrics {
             keyspace_task_slice_cpu_duration,
             keyspace_task_wall_time_counter,
             keyspace_task_active_wall_duration,
+            keyspace_rpc_poll_cpu_duration,
         }
     }
 }
@@ -1245,6 +1251,17 @@ impl KeyspaceInnerMetricsHandle {
         self.renew_active();
         self.metrics
             .keyspace_task_slice_cpu_duration
+            .observe(cpu_duration.as_secs_f64());
+    }
+
+    #[inline]
+    pub fn observe_rpc_poll_cpu_duration(
+        &self,
+        task_type: RpcTaskMetricType,
+        cpu_duration: Duration,
+    ) {
+        self.renew_active();
+        self.metrics.keyspace_rpc_poll_cpu_duration[task_type as usize]
             .observe(cpu_duration.as_secs_f64());
     }
 
@@ -1904,6 +1921,15 @@ mod tests {
             &["name", "keyspace_id"],
         )
         .unwrap();
+        let rpc_poll_cpu_duration = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "test_keyspace_rpc_poll_cpu_duration_seconds",
+                "CPU time consumed by each RPC worker task poll",
+            ),
+            &["name", "keyspace_id", "type"],
+        )
+        .unwrap();
+        let remove_rpc_poll_cpu_duration = rpc_poll_cpu_duration.clone();
         let remove_task_active_wall_duration = task_active_wall_duration.clone();
         let remove_queue_length = queue_length.clone();
         let remove_queue_task_slice_waits = queue_task_slice_waits.clone();
@@ -1925,6 +1951,13 @@ mod tests {
                     task_slice_cpu_duration.with_label_values(&[pool_name, keyspace_id]),
                     task_wall_time.with_label_values(&[pool_name, keyspace_id]),
                     task_active_wall_duration.with_label_values(&[pool_name, keyspace_id]),
+                    RpcTaskMetricType::ALL.map(|task_type| {
+                        rpc_poll_cpu_duration.with_label_values(&[
+                            pool_name,
+                            keyspace_id,
+                            task_type.label(),
+                        ])
+                    }),
                 )
             },
             move |keyspace_id: &str| {
@@ -1939,6 +1972,13 @@ mod tests {
                 let _ = remove_task_slice_cpu_duration.remove_label_values(&labels);
                 let _ = remove_task_wall_time.remove_label_values(&labels);
                 let _ = remove_task_active_wall_duration.remove_label_values(&labels);
+                for task_type in RpcTaskMetricType::ALL {
+                    let _ = remove_rpc_poll_cpu_duration.remove_label_values(&[
+                        pool_name,
+                        keyspace_id,
+                        task_type.label(),
+                    ]);
+                }
             },
         )
     }
@@ -2128,7 +2168,7 @@ mod tests {
             burn_thread_cpu(Duration::from_millis(1));
             let mut now = crate::time::LazyInstant::default();
             assert!(
-                crate::task_reschedule::reschedule_if_time_slice_exhausted(&mut now).await,
+                crate::task_reschedule::reschedule_if_time_slice_exhausted_with_now(&mut now).await,
                 "the synthetic poll start should request wall rescheduling"
             );
             target_resumed.store(true, Ordering::SeqCst);
@@ -3428,5 +3468,16 @@ mod tests {
         drop(pool);
         let histogram = metrics::YATP_POOL_SCHEDULE_WAIT_DURATION_VEC.with_label_values(&[name]);
         assert_eq!(histogram.get_sample_count() as u32, 6, "{:?}", histogram);
+    }
+
+    #[test]
+    fn test_rpc_task_metric_type_labels_and_enumeration() {
+        assert_eq!(RpcTaskMetricType::COUNT, 2);
+        assert_eq!(
+            RpcTaskMetricType::ALL,
+            [RpcTaskMetricType::StreamRecv, RpcTaskMetricType::StreamSend]
+        );
+        assert_eq!(RpcTaskMetricType::StreamRecv.label(), "stream_recv");
+        assert_eq!(RpcTaskMetricType::StreamSend.label(), "stream_send");
     }
 }

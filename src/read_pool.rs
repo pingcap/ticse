@@ -283,7 +283,7 @@ pub trait ReadPoolTaskPollCpuRecorder: fmt::Debug + Send + Sync {
     fn finish(&self) {}
 }
 
-/// Read request types that can participate in fair global CPU admission.
+/// Task types that can participate in fair global CPU admission.
 ///
 /// The numeric values are stored in YATP task metadata and must remain stable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,14 +296,28 @@ pub enum FairCpuTaskType {
     KvBatchGetCommand = 5,
     KvScan = 6,
     KvScanLock = 7,
+    RpcBatchCommandsStream = 8,
 }
 
 /// Optional scheduling behavior attached to one read-pool task.
-#[derive(Default)]
 pub struct ReadPoolTaskOptions {
     poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
     fair_cpu_admission: Option<yatp_pool::FairCpuAdmissionMetadata>,
     poll_tracker_observer: Option<Box<dyn YatpPollEventTracker + Send>>,
+    tracked: bool,
+    fixed_level: bool,
+}
+
+impl Default for ReadPoolTaskOptions {
+    fn default() -> Self {
+        Self {
+            poll_cpu_recorder: None,
+            fair_cpu_admission: None,
+            poll_tracker_observer: None,
+            tracked: true,
+            fixed_level: false,
+        }
+    }
 }
 
 impl ReadPoolTaskOptions {
@@ -335,6 +349,23 @@ impl ReadPoolTaskOptions {
         poll_tracker_observer: Box<dyn YatpPollEventTracker + Send>,
     ) -> Self {
         self.poll_tracker_observer = Some(poll_tracker_observer);
+        self
+    }
+
+    /// Disables request-tracker wrapping and per-poll tracker metrics for
+    /// tasks that are not tied to a single request, such as long-lived RPC
+    /// stream tasks.
+    pub fn without_tracker(mut self) -> Self {
+        self.tracked = false;
+        self
+    }
+
+    /// Pins the task at the queue level implied by its priority instead of
+    /// letting the multilevel queue demote it as its running time accumulates.
+    /// Only affects `Normal` priority; `High` and `Low` are always fixed.
+    /// Used by the unified YATP pool.
+    pub fn with_fixed_level(mut self) -> Self {
+        self.fixed_level = true;
         self
     }
 }
@@ -1159,6 +1190,8 @@ impl ReadPoolHandle {
             poll_cpu_recorder,
             fair_cpu_admission,
             poll_tracker_observer,
+            tracked,
+            fixed_level,
         } = options;
         let mut f = ObserveReadPoolTaskFuture::new(f, keyspace_id);
         #[cfg(feature = "testexport")]
@@ -1178,7 +1211,11 @@ impl ReadPoolHandle {
                     CommandPri::Low => read_pool_low,
                 };
 
-                pool.spawn(f)?;
+                if tracked {
+                    pool.spawn(f)?;
+                } else {
+                    pool.spawn_gated_untracked(f)?;
+                }
             }
             ReadPoolHandle::Yatp {
                 pool_name,
@@ -1256,14 +1293,16 @@ impl ReadPoolHandle {
                 // `High` does not bypass virtual-time ordering across keyspaces.
                 let fixed_level = match priority {
                     CommandPri::High => Some(0),
-                    CommandPri::Normal => None,
+                    CommandPri::Normal => fixed_level.then_some(1),
                     CommandPri::Low => Some(2),
                 };
                 let mut extras = Extras::new_multilevel(task_id, fixed_level);
                 let fair_cpu_admission = if let Some(queue) = keyspace_fair_queue {
                     // only to enable request tracker metrics only if the yatp fairness enabled to
                     // reduce the regression for old path
-                    f.set_enable_req_tracker_metrics(true);
+                    if tracked {
+                        f.set_enable_req_tracker_metrics(true);
+                    }
                     f.set_fairness_recorder(
                         Some(queue.get_fairness_ledger()),
                         fairness_use_wall_time.load(Ordering::Relaxed),
@@ -1284,14 +1323,16 @@ impl ReadPoolHandle {
                     keyspace_id,
                     fair_cpu_admission,
                 );
-                let task_cell = TaskCell::new(
-                    TrackedFuture::new(async move {
-                        let _keyspace_task_permit = keyspace_task_permit;
-                        tikv_util::init_task_local(f).await;
-                        running_tasks.dec();
-                    }),
-                    extras,
-                );
+                let task_body = async move {
+                    let _keyspace_task_permit = keyspace_task_permit;
+                    tikv_util::init_task_local(f).await;
+                    running_tasks.dec();
+                };
+                let task_cell = if tracked {
+                    TaskCell::new(TrackedFuture::new(task_body), extras)
+                } else {
+                    TaskCell::new(task_body, extras)
+                };
                 remote.spawn(task_cell);
             }
         }
@@ -1394,6 +1435,29 @@ impl ReadPoolHandle {
                 ..
             }
         )
+    }
+
+    /// Returns the per-keyspace metrics registry installed on the unified
+    /// YATP pool, if any.
+    pub fn keyspace_metrics(&self) -> Option<&Arc<KeyspaceMetrics>> {
+        match self {
+            ReadPoolHandle::Yatp {
+                keyspace_metrics, ..
+            } => keyspace_metrics.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Returns the metrics target of `keyspace_id`: the keyspace itself unless
+    /// the active set routes it into a shared lane.
+    pub fn keyspace_metrics_key(&self, keyspace_id: u32) -> KeyspaceMetricsKey {
+        match self {
+            ReadPoolHandle::Yatp {
+                keyspace_fair_queue: Some(queue),
+                ..
+            } => queue.metrics_key(keyspace_id),
+            _ => KeyspaceMetricsKey::Keyspace(keyspace_id),
+        }
     }
 
     pub fn scale_pool_size(&mut self, max_thread_count: usize) {
@@ -3173,7 +3237,7 @@ mod tests {
         thread::spawn(|| {
             use tikv_util::{
                 task_reschedule::{
-                    is_reschedule_context_active, reschedule_if_time_slice_exhausted,
+                    is_reschedule_context_active, reschedule_if_time_slice_exhausted_with_now,
                 },
                 time::LazyInstant,
             };
@@ -3183,19 +3247,19 @@ mod tests {
             let delegate = async {
                 assert!(is_reschedule_context_active());
                 let mut now = LazyInstant::default();
-                reschedule_if_time_slice_exhausted(&mut now).await;
+                reschedule_if_time_slice_exhausted_with_now(&mut now).await;
 
                 // The reschedule above returned Pending. Reaching this point
                 // requires a new outer poll with a fresh context.
                 assert!(is_reschedule_context_active());
                 let mut now = LazyInstant::default();
-                reschedule_if_time_slice_exhausted(&mut now).await;
+                reschedule_if_time_slice_exhausted_with_now(&mut now).await;
                 WakeOnce::default().await;
 
                 // An unrelated Pending boundary also gets a fresh context.
                 assert!(is_reschedule_context_active());
                 let mut now = LazyInstant::default();
-                reschedule_if_time_slice_exhausted(&mut now).await;
+                reschedule_if_time_slice_exhausted_with_now(&mut now).await;
             };
             let mut delegate = Box::pin(delegate);
             let wrapper_poll_count = poll_count.clone();
@@ -3273,7 +3337,9 @@ mod tests {
 
     #[test]
     fn test_configured_max_time_slice_reaches_the_polled_task() {
-        use tikv_util::{task_reschedule::reschedule_if_time_slice_exhausted, time::LazyInstant};
+        use tikv_util::{
+            task_reschedule::reschedule_if_time_slice_exhausted_with_now, time::LazyInstant,
+        };
 
         // A zero slice is exhausted as soon as the poll starts, and a slice
         // longer than this test's runtime never is. Asserting both directions
@@ -3284,7 +3350,7 @@ mod tests {
                 async move {
                     let mut now = LazyInstant::default();
                     assert_eq!(
-                        reschedule_if_time_slice_exhausted(&mut now).await,
+                        reschedule_if_time_slice_exhausted_with_now(&mut now).await,
                         expect_exhausted,
                     );
                 },
@@ -4245,6 +4311,7 @@ mod tests {
         assert_eq!(FairCpuTaskType::KvBatchGetCommand as u8, 5);
         assert_eq!(FairCpuTaskType::KvScan as u8, 6);
         assert_eq!(FairCpuTaskType::KvScanLock as u8, 7);
+        assert_eq!(FairCpuTaskType::RpcBatchCommandsStream as u8, 8);
     }
 
     #[test]

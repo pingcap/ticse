@@ -98,17 +98,17 @@ mod tests {
         drop(KeyspaceTaskObserver::new(
             registry.get_keyspace_metrics(KeyspaceMetricsKey::Keyspace(2)),
         ));
-        assert_eq!(exported_keyspace_series(NAME, "1"), 7);
-        assert_eq!(exported_keyspace_series(NAME, "2"), 7);
+        assert_eq!(exported_keyspace_series(NAME, "1"), 9);
+        assert_eq!(exported_keyspace_series(NAME, "2"), 9);
         let now = crate::yatp_pool::now_coarse_secs() + 700;
         assert_eq!(registry.clear_inactive_keyspace_metrics(now, 600), 1);
-        assert_eq!(exported_keyspace_series(NAME, "1"), 7);
+        assert_eq!(exported_keyspace_series(NAME, "1"), 9);
         assert_eq!(exported_keyspace_series(NAME, "2"), 0);
         drop(pending);
         assert_eq!(registry.clear_inactive_keyspace_metrics(now, 600), 1);
         assert_eq!(exported_keyspace_series(NAME, "1"), 0);
         let recreated = registry.get_keyspace_metrics(KeyspaceMetricsKey::Keyspace(1));
-        assert_eq!(exported_keyspace_series(NAME, "1"), 7);
+        assert_eq!(exported_keyspace_series(NAME, "1"), 9);
         assert_eq!(
             YATP_POOL_KEYSPACE_TASK_WALL_TIME_COUNTER_VEC
                 .with_label_values(&[NAME, "1"])
