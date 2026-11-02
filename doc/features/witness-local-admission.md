@@ -32,7 +32,7 @@ After selection, both Full-drain and recovery-only owners use the same Store
 dispatch fence: only the active source peer may produce persistent work.
 Foreign or frozen callbacks wait without hiding owned IO/apply completions.
 Store ticks and unreachable notifications remain runnable: they update memory,
-report liveness or route work back to admitted peer events, and never write
+report liveness or route work back to admitted events, and never write
 RFEngine directly. Automatic Store ticking starts after the Start notification.
 
 ## Peer event consumers
@@ -67,6 +67,7 @@ retransmittable.
 | ApplyResult after physical clear | Requests a peer control event to select the next local window if required before Store mutation. |
 | Read-only lookups, diagnostics, startup notifications, Stop | Remain runnable. |
 | Tick and StoreUnreachable | Run without RFEngine writes, including PD heartbeats while the owner is frozen. Any routed peer mutation must pass the peer fence. |
+| GcRetiredSnapshotBudgets | Deferred until no in-memory owner or durable owner marker remains. Removes at most 64 counter rows through an isolated prepaid ordinary batch; never removes snapshot roots. Ticks coalesce outstanding requests. |
 | Retransmittable Store Raft input | Retried after the selected window. |
 | Other state-changing Store work | Preserved until the window retires. |
 
@@ -85,8 +86,9 @@ rejected before selection. Only the later, unprocessed interval is projected.
 
 Fresh-peer/snapshot admission without an initialized local checkpoint,
 the remaining peer maintenance producers, owned Full-drain topology cleanup
-and the remaining producer matrix, and safe cleanup of retired generation
-counters remain unfinished.
+and the remaining producer matrix, and historical orphan-root cleanup remain
+unfinished. Retired generation counters now have a bounded cleanup path;
+active-owner ACKs/removals still never refund their lifetime allowance.
 The peer/Store event tables above cover this local entry point. The separate
 [progress and leadership consumer matrices](witness-consumers.md) describe
 data/control semantics, continuous side effects and open producer contracts.

@@ -66,7 +66,8 @@ Python 和文档。冻结的可执行工具 SHA-256 为
 截图中的 8250122、8214217 已 RELEASED，旧请求 8240909 已 CANCELLED。
 
 仍需完成 owned Full-drain 的跨 Region topology cleanup 完整报价、fresh-peer/snapshot
-压力准入、历史 orphan roots/counter 清理及外围 rollout 验收。
+压力准入、历史 orphan roots 清理及外围 rollout 验收。后续的
+[counter 回收实现与验证](2026-11-02-retired-budget.md)已单独记录。
 资源池上仍需验证当前镜像的低密故障恢复、高密写压、2:2:1/3:3:1 和匹配 3F
 对照，并测量 CPU、RSS、peer density、data/Raft 使用量与成本差额。
 5GiB PVC request 不代表已验证硬 quota；同宿主机上的较小 Pod request 也不能直接

@@ -105,8 +105,11 @@ deferred events, but the following producer work remains open:
   lifting that refusal without funding all writes would be unsafe.
 - A fresh peer/incoming snapshot without an initialized local checkpoint still
   needs a complete admission path under physical pressure.
-- Retired snapshot-generation counters and historical orphan roots are retained
-  conservatively. Safe cleanup and its crash/concurrency tests remain required.
+- Historical orphan roots remain conservatively retained. Safe cleanup still
+  needs proof that their snapshots can no longer arrive or require the files.
+  Retired generation counters are independent: bounded optional maintenance
+  reclaims them only after physical owner retirement and durable marker clear,
+  with ordinary IO prepayment and crash/owner-selection coverage.
 
 Read-only status commands are dispatched separately before selector/owner waits.
 They use the normal status validation/response path without executing Raft step
