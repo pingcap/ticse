@@ -222,7 +222,12 @@ fn test_log_store_recovers_multiple_regions_after_full_and_pd_fail() {
     cluster.cfg.raft_store.raft_election_timeout_ticks = 10;
     cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(100);
     cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::secs(60);
-    cluster.cfg.raft_store.witness_pressure_sample_interval = ReadableDuration::millis(10);
+    // Keep the production sampling interval: short single-Region test values
+    // would expire while this Store serializes physical seals for eight peers.
+    assert_eq!(
+        cluster.cfg.raft_store.witness_pressure_sample_interval,
+        ReadableDuration::secs(1),
+    );
     cluster.cfg.raft_store.cold_region.policy = ColdRegionPolicy::Enabled;
     let healthy = cluster.cfg.raft_store.witness_disk_stats_for_test;
     let pd = cluster.pd_client.clone();
