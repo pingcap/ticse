@@ -586,10 +586,12 @@ Scheduler and read-pool pressure normalize task execution wall time by the
 sample interval and active worker count, using the existing exhausted-resource
 ratio. Queue latency, waiting for latches and suspended asynchronous I/O do not
 consume worker execution capacity. Merged scheduling uses the read-pool signal
-once; intervals spanning a worker-count change are discarded. Fair read pools
-also retain their enforced global CPU gate. Execution observations are published
-after polling, independently of the task-cap, flow and total-CPU safeguards.
-No additional probe tasks or timers are started.
+once; invalid intervals, including worker-count changes, stay unknown. CPU
+freshness follows the underlying sample time. Unknown or expired observations
+suspend adaptation and use the configured incoming ceiling as a fixed rate;
+valid pressure signals take priority and restrict new transfers to probes.
+Valid samples resume the retained adaptive rate. Fair pools retain their enforced
+global CPU gate. Execution time is published after polling; no extra timers run.
 
 ### Coprocessor concurrency compatibility
 `server.end-point-max-concurrency` retains the pre-fairness concurrency bound

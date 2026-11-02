@@ -14,8 +14,9 @@ use tikv_util::{deadline::DeadlineError, error, info};
 
 use crate::{
     ACTIVE_KEYSPACE_READ_BYTES, AtomicDuration, AtomicTime, Config, CpuThrottleConfig,
-    CpuThrottleManager, ServiceLimitFetcher, TARGET_TRANSFER_LEADER_ADMISSION_REJECTED_TOTAL,
-    TARGET_TRANSFER_LEADER_RATE_PER_MINUTE, ThrottleError, TimeUnit, metrics::keyspace_label,
+    CpuThrottleManager, ServiceLimitFetcher, TARGET_TRANSFER_LEADER_ADMISSION_PRESSURE,
+    TARGET_TRANSFER_LEADER_ADMISSION_REJECTED_TOTAL, TARGET_TRANSFER_LEADER_RATE_PER_MINUTE,
+    ThrottleError, TimeUnit, metrics::keyspace_label,
 };
 
 const MIN_WAIT_TIME_INTERVAL: Duration = Duration::from_millis(1);
@@ -726,8 +727,8 @@ const LEADER_TRANSFER_GROWTH_INTERVAL: Duration = Duration::from_secs(30);
 /// Store-wide incoming-leader budget. Pressure sampling adjusts the rate;
 /// requests only replenish and consume a small token bucket. Healthy windows
 /// with demand grow the rate; idle windows restore the startup rate. Pressure
-/// or unavailable samples immediately restrict admission to one-per-minute
-/// probes, with at most one allowance retained in the bucket.
+/// restricts admission to one-per-minute probes. Unavailable samples suspend
+/// adaptation and use the configured ceiling as a fixed rate.
 #[derive(Clone)]
 pub struct TargetTransferLeaderLimiter {
     state: Arc<Mutex<TargetTransferLeaderState>>,
@@ -748,12 +749,27 @@ struct TargetTransferLeaderState {
 }
 
 impl TargetTransferLeaderState {
+    fn effective_rate(&self) -> f64 {
+        if self.pressure_reason == Some("unknown") {
+            self.max_rate_per_minute
+        } else {
+            self.rate_per_minute
+        }
+    }
+
+    fn publish_metrics(&self) {
+        TARGET_TRANSFER_LEADER_RATE_PER_MINUTE.set(self.effective_rate());
+        TARGET_TRANSFER_LEADER_ADMISSION_PRESSURE
+            .with_label_values(&["unknown"])
+            .set(i64::from(self.pressure_reason == Some("unknown")));
+    }
+
     fn capacity(&self) -> f64 {
-        if self.rate_per_minute <= 1.0 {
+        if self.effective_rate() <= 1.0 {
             1.0
         } else {
             // Retain one sampling interval of credit plus a fractional allowance.
-            1.0 + self.rate_per_minute * self.sample_interval.as_secs_f64() / 60.0
+            1.0 + self.effective_rate() * self.sample_interval.as_secs_f64() / 60.0
         }
     }
 
@@ -761,7 +777,7 @@ impl TargetTransferLeaderState {
         let elapsed = now
             .saturating_duration_since(self.last_refill)
             .as_secs_f64();
-        self.tokens = (self.tokens + elapsed * self.rate_per_minute / 60.0).min(self.capacity());
+        self.tokens = (self.tokens + elapsed * self.effective_rate() / 60.0).min(self.capacity());
         self.last_refill = now;
     }
 
@@ -777,8 +793,8 @@ impl TargetTransferLeaderState {
         }
         if now.saturating_duration_since(self.last_sample) > self.sample_interval.saturating_mul(2)
         {
+            self.refill(now);
             self.pressure_reason = Some("unknown");
-            self.change_rate(1.0, now);
             self.healthy_time = Duration::ZERO;
         }
         self.requested_in_window = true;
@@ -792,19 +808,21 @@ impl TargetTransferLeaderState {
 
     fn observe_pressure(&mut self, reason: Option<&'static str>, now: Instant) {
         let elapsed = now.saturating_duration_since(self.last_sample);
+        // Account for elapsed time at the previous rate before changing modes.
+        self.refill(now);
         self.last_sample = now;
-        self.pressure_reason = if elapsed > self.sample_interval.saturating_mul(2) {
-            Some("unknown")
-        } else {
-            reason
-        };
+        self.pressure_reason = reason
+            .or_else(|| (elapsed > self.sample_interval.saturating_mul(2)).then_some("unknown"));
+        self.tokens = self.tokens.min(self.capacity());
         if !self.enabled {
             self.healthy_time = Duration::ZERO;
             self.requested_in_window = false;
             return;
         }
-        if self.pressure_reason.is_some() {
-            self.change_rate(1.0, now);
+        if let Some(reason) = self.pressure_reason {
+            if reason != "unknown" {
+                self.change_rate(1.0, now);
+            }
             self.healthy_time = Duration::ZERO;
             self.requested_in_window = false;
             return;
@@ -828,7 +846,7 @@ impl TargetTransferLeaderState {
 }
 
 impl TargetTransferLeaderLimiter {
-    /// Starts with one probe and a conservative six-per-minute rate.
+    /// Starts healthy adaptation at six per minute with one initial allowance.
     pub fn new(config: Config) -> Self {
         let initial_rate = 6.0_f64.min(config.max_incoming_leaders_per_minute.max(1) as f64);
         let limiter = Self {
@@ -846,7 +864,7 @@ impl TargetTransferLeaderLimiter {
                 healthy_time: Duration::ZERO,
             })),
         };
-        TARGET_TRANSFER_LEADER_RATE_PER_MINUTE.set(initial_rate);
+        limiter.state.lock().unwrap().publish_metrics();
         limiter
     }
 
@@ -854,7 +872,7 @@ impl TargetTransferLeaderLimiter {
     pub fn allow(&self) -> bool {
         let mut state = self.state.lock().unwrap();
         let allowed = state.allow(Instant::now());
-        TARGET_TRANSFER_LEADER_RATE_PER_MINUTE.set(state.rate_per_minute);
+        state.publish_metrics();
         if !allowed {
             TARGET_TRANSFER_LEADER_ADMISSION_REJECTED_TOTAL
                 .with_label_values(&[state.pressure_reason.unwrap_or("rate_limit")])
@@ -864,11 +882,11 @@ impl TargetTransferLeaderLimiter {
     }
 
     /// Records the current limiting signal on each resource-controller tick.
-    /// `None` denotes a healthy sample; unavailable samples use `"unknown"`.
+    /// `None` denotes health; `"unknown"` selects fixed-rate fallback.
     pub fn observe_pressure(&self, reason: Option<&'static str>) {
         let mut state = self.state.lock().unwrap();
         state.observe_pressure(reason, Instant::now());
-        TARGET_TRANSFER_LEADER_RATE_PER_MINUTE.set(state.rate_per_minute);
+        state.publish_metrics();
     }
 
     /// Applies online settings without granting extra transfer allowances.
@@ -883,6 +901,7 @@ impl TargetTransferLeaderLimiter {
             return;
         }
         let now = Instant::now();
+        state.refill(now);
         state.max_rate_per_minute = max_rate;
         state.sample_interval = config.stats_interval.0;
         let rate = state.rate_per_minute.min(max_rate);
@@ -894,7 +913,7 @@ impl TargetTransferLeaderLimiter {
         state.enabled = enabled;
         state.healthy_time = Duration::ZERO;
         state.requested_in_window = false;
-        TARGET_TRANSFER_LEADER_RATE_PER_MINUTE.set(state.rate_per_minute);
+        state.publish_metrics();
     }
 }
 
@@ -917,9 +936,10 @@ mod tests {
     }
 
     #[test]
-    fn test_target_transfer_leader_pressure_and_missing_samples_preserve_probes() {
+    fn test_target_transfer_leader_pressure_and_missing_samples_use_distinct_rates() {
         for (delay, sample, expected) in [
             (1, Some(Some("scheduler")), "scheduler"),
+            (3, Some(Some("cpu")), "cpu"),
             (1, Some(Some("unknown")), "unknown"),
             (3, None, "unknown"),
             (3, Some(None), "unknown"),
@@ -931,20 +951,47 @@ mod tests {
             state.tokens = 12.0;
             state.last_refill = base;
             state.last_sample = base;
+            state.pressure_reason = None;
+            state.healthy_time = Duration::from_secs(29);
             let pressured = base + Duration::from_secs(delay);
             if let Some(reason) = sample {
                 state.observe_pressure(reason, pressured);
             }
-            assert!(state.allow(pressured));
-            assert_eq!(state.rate_per_minute, 1.0);
+            let unknown = expected == "unknown";
+            let allowed = (0..65).filter(|_| state.allow(pressured)).count();
+            assert_eq!(allowed, if unknown { 6 } else { 1 });
+            assert_eq!(state.effective_rate(), if unknown { 3840.0 } else { 1.0 });
             assert_eq!(state.pressure_reason, Some(expected));
             assert!(!state.allow(pressured));
-            // Neither repeated samples nor retries mint another probe token.
+            // Unknown data keeps bounded progress; real pressure keeps only probes.
+            // Neither repeated samples nor retries mint tokens.
             for second in 1..=60 {
                 let now = pressured + Duration::from_secs(second);
-                state.observe_pressure(Some("scheduler"), now);
-                assert_eq!(state.allow(now), second == 60);
+                if sample.is_some() {
+                    state.observe_pressure(Some(expected), now);
+                }
+                let allowed = (0..65).filter(|_| state.allow(now)).count();
+                assert_eq!(
+                    allowed,
+                    if unknown {
+                        64
+                    } else {
+                        usize::from(second == 60)
+                    }
+                );
                 assert!(!state.allow(now));
+                assert_eq!(state.healthy_time, Duration::ZERO);
+            }
+            if unknown {
+                if sample.is_none() {
+                    state.observe_pressure(None, pressured + Duration::from_secs(60));
+                    assert_eq!(state.pressure_reason, Some("unknown"));
+                }
+                state.observe_pressure(None, pressured + Duration::from_secs(61));
+                assert_eq!(state.pressure_reason, None);
+                assert_eq!(state.effective_rate(), 306.0);
+                assert_eq!(state.healthy_time, Duration::from_secs(1));
+                assert!(state.tokens <= state.capacity());
             }
         }
     }

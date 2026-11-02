@@ -555,7 +555,8 @@ impl TotalCpuSubscriberData {
         }
         self.monitor
             .set_recent_ratio(recent / (self.cpu_cores * recent_interval));
-        self.monitor.set_ratio(total_cpu_ratio);
+        self.monitor
+            .set_ratio(total_cpu_ratio, samples[samples.len() - 1].instant);
     }
 }
 
@@ -640,9 +641,9 @@ mod tests {
     fn test_total_cpu_subscriber_updates_monitor_ratio() {
         let monitor = Arc::new(TotalCpuMonitor::default());
         let mut subscriber = TotalCpuSubscriber::new(monitor.clone(), Config::default());
-        let start = Instant::now();
-        let middle = start + Duration::from_secs(1);
-        let end = middle + Duration::from_secs(1);
+        let end = Instant::now();
+        let middle = end - Duration::from_secs(1);
+        let start = middle - Duration::from_secs(1);
         let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
         let expected_ratio = 0.5;
         let expected_recent_ratio = 0.8;
@@ -667,13 +668,31 @@ mod tests {
     }
 
     #[test]
-    fn test_total_cpu_monitor_returns_none_when_ratio_is_stale() {
-        let monitor = TotalCpuMonitor::default();
-        monitor.set_max_staleness(Duration::ZERO);
-        monitor.set_ratio(0.42);
-        std::thread::sleep(Duration::from_millis(1));
+    fn test_total_cpu_subscriber_replayed_samples_stay_expired() {
+        let monitor = Arc::new(TotalCpuMonitor::default());
+        let mut subscriber = TotalCpuSubscriber::new(monitor.clone(), Config::default());
+        let sampled_at = Instant::now();
+        let usages = build_global_cpu_usages(
+            CpuType::Total,
+            &[
+                (sampled_at - Duration::from_secs(1), 1.0),
+                (sampled_at, 1.5),
+            ],
+        );
+        subscriber.on_event(&ResourceEvent::DispatchUsages(usages.clone()));
+        assert!(monitor.recent_ratio().is_some());
+        monitor.set_max_staleness(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(50));
+        subscriber.on_event(&ResourceEvent::DispatchUsages(usages));
         assert!(monitor.ratio().is_none());
         assert!(monitor.recent_ratio().is_none());
+        monitor.set_max_staleness(Duration::from_secs(2));
+        subscriber.on_event(&ResourceEvent::DispatchUsages(build_global_cpu_usages(
+            CpuType::Total,
+            &[(sampled_at, 1.5), (Instant::now(), 1.6)],
+        )));
+        assert!(monitor.ratio().is_some());
+        assert!(monitor.recent_ratio().is_some());
     }
 
     #[test]

@@ -6342,7 +6342,7 @@ mod tests {
         }));
         let total_cpu_monitor = controller.total_cpu_monitor();
         copr.configure_remote_coprocessor(kvengine_config, controller);
-        total_cpu_monitor.set_ratio(0.20);
+        total_cpu_monitor.set_ratio(0.20, std::time::Instant::now());
 
         let mut dag = Db9DagRequest::default();
         dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);

@@ -282,7 +282,7 @@ lazy_static! {
     pub static ref TARGET_TRANSFER_LEADER_ADMISSION_PRESSURE: IntGaugeVec =
         register_int_gauge_vec!(
             "tikv_target_transfer_leader_admission_pressure",
-            "Latest target admission pressure signal (1 means pressured)",
+            "Latest target admission pressure or unknown-data fallback (1 means active)",
             &["signal"]
         )
         .unwrap();
