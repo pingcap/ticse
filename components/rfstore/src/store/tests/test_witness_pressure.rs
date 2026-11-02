@@ -4,6 +4,82 @@ use kvproto::raft_serverpb::{WitnessLogPressure, WitnessLogPressureLevel};
 
 use super::*;
 
+#[test]
+fn test_stale_configuration_probe_samples_local_disk_without_accepting_pressure_request() {
+    set_properties(Some(GroupProperties::default()));
+    let mut region = initial_region(1, 1, 1);
+    region.mut_peers()[0].set_is_witness(true);
+    region.mut_peers().push(new_peer(2, 2));
+    region.mut_peers().push(new_peer(3, 3));
+    let (mut fsm, mut context, _directory) =
+        build_test_env_with_region(TestConfig::default(), region);
+    fsm.peer.raft_group.raft.state = Follower;
+    fsm.peer.raft_group.raft.leader_id = 4;
+    fsm.peer.insert_peer_cache(new_peer(4, 4));
+    let (scheduler, mut tasks) = tikv_util::worker::dummy_scheduler();
+    context.global.read_scheduler = scheduler;
+    let mut epoch = fsm.peer.region().get_region_epoch().clone();
+    epoch.set_conf_ver(epoch.get_conf_ver() + 1);
+    let mut request = RaftMessage::default();
+    request.set_region_id(fsm.region_id());
+    request.set_region_epoch(epoch.clone());
+    request.set_from_peer(new_peer(4, 4));
+    request.set_to_peer(fsm.peer.peer.clone());
+    request
+        .mut_message()
+        .set_msg_type(MessageType::MsgHeartbeat);
+    request.mut_message().set_from(4);
+    request.mut_message().set_to(fsm.peer.peer_id());
+    request.mut_message().set_term(fsm.peer.term());
+    let mut full = crate::store::witness_pressure::WitnessPressure::default();
+    request.set_witness_log_pressure(full.request(fsm.peer.term(), &epoch));
+
+    // Wrong term/range, W and learner hints cannot trigger the local fallback.
+    enum InvalidProbe {
+        Term,
+        Range,
+        Witness,
+        Learner,
+    }
+    for kind in [
+        InvalidProbe::Term,
+        InvalidProbe::Range,
+        InvalidProbe::Witness,
+        InvalidProbe::Learner,
+    ] {
+        let mut invalid = request.clone();
+        match kind {
+            InvalidProbe::Term => invalid.mut_message().set_term(fsm.peer.term() + 1),
+            InvalidProbe::Range => invalid
+                .mut_region_epoch()
+                .set_version(epoch.get_version() + 1),
+            InvalidProbe::Witness => invalid.mut_from_peer().set_is_witness(true),
+            InvalidProbe::Learner => invalid.mut_from_peer().set_role(metapb::PeerRole::Learner),
+        }
+        assert!(!fsm.peer.on_witness_pressure(&context, &invalid));
+        assert!(tasks.try_recv().is_err());
+    }
+
+    assert!(!fsm.peer.on_witness_pressure(&context, &request));
+    assert!(matches!(
+        tasks.recv_timeout(TASK_RECV_TIMEOUT).unwrap(),
+        Some(crate::store::worker::ReadTask::WitnessResources { peer_id: 1, .. })
+    ));
+    let state = fsm.peer.witness_pressure.as_ref().unwrap();
+    assert!(!state.has_normal_resources(5, &context.cfg));
+    assert!(
+        state
+            .response(fsm.peer.term(), &epoch, 5, 5, 5, &context.cfg)
+            .is_none()
+    );
+    assert!(!fsm.peer.on_witness_pressure(&context, &request));
+    assert!(
+        tasks.try_recv().is_err(),
+        "sampling must remain rate limited"
+    );
+    mark_shutdown();
+}
+
 fn pressure_full_env() -> (PeerFsm, RaftContext, TempDir) {
     let mut region = initial_region(1, 1, 1);
     region

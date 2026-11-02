@@ -38,6 +38,10 @@ keep quorum alive. Their commit is capped at W's frozen local commit before
 Raft step; the ACK cannot certify log persistence or advance control apply.
 The Region range version must match; a newer configuration version is allowed
 so missing ConfChanges cannot suppress these state-free ACKs.
+Those current-term probes also drive rate-limited local resource sampling even
+when the pressure protocol's exact membership/epoch fence rejects the request.
+Sampling grants no plan/session acknowledgement; it lets actual resource relief
+stop owner reselection so ordinary replication can apply the missing config.
 Append, snapshot, election and term changes still wait for the funded window.
 
 After selection, both Full-drain and recovery-only owners use the same Store

@@ -1864,6 +1864,26 @@ impl Peer {
                 .iter()
                 .any(|peer| peer == message.get_from_peer())
         {
+            // Local disk evidence must not wait for a missing ConfChange.
+            // Otherwise a recovery owner can clear, immediately reselect on
+            // unknown pressure, and block the very configuration catch-up
+            // needed to accept this Full's pressure request. This read grants
+            // no plan/session acknowledgement under the stale epoch.
+            if self.is_witness()
+                && self.follows_known_full_voter()
+                && message.get_message().get_msg_type() == MessageType::MsgHeartbeat
+                && message.get_message().get_term() == self.term()
+                && message.get_message().get_from() == self.leader_id()
+                && message.get_from_peer().get_id() == self.leader_id()
+                && !message.get_from_peer().get_is_witness()
+                && message.get_from_peer().get_role() == PeerRole::Voter
+                && message.get_region_epoch().get_version()
+                    == self.region().get_region_epoch().get_version()
+                && message.get_region_epoch().get_conf_ver()
+                    >= self.region().get_region_epoch().get_conf_ver()
+            {
+                self.schedule_witness_pressure_sample(ctx);
+            }
             return false;
         }
         let term = message.get_message().get_term();

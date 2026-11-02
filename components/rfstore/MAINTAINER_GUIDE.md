@@ -1659,6 +1659,10 @@ request is volatile and must be reconstructed after restart; failed rollover
 retains the original quota. A validated vote arriving during seal may occupy
 that same single slot, but an ancestor demand replaces it to avoid inversion.
 Full-drain retirement and snapshot/GC safety bounds remain stricter.
+If that Full's membership/epoch is ahead, its current-term heartbeat can still
+schedule a rate-limited local disk sample. It cannot acknowledge the mismatched
+pressure request. Fresh local evidence prevents immediate owner reselection
+from starving the missing configuration after physical clear.
 While an owner is frozen, only same-term heartbeats from the known Full voter
 leader may enter the follower's Raft. Keep the same Region version, accepting a
 newer configuration version from that leader's cached peer hint. Cap commit at
