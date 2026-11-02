@@ -148,7 +148,21 @@ rollback。原有critical解除规则要求真实资源改善，恢复策略值�
 不能晚于压力水位；不放宽原critical解除规则或物理预算。测试包装器使用私有
 mode-600可写配置副本，仅替换原启动脚本中唯一的配置路径。原ConfigMap、
 其他启动参数和服务源码保持原值；HTTP配置更新仍必须完整成功。
-这些修复的验证及真实snapshot复测尚待执行。
+修复源码`4cf335e6497687ca06c05cb11fd1ab9234926b14`已先推送draft PR。
+相关179个独立Rust单元测试和7个本地恢复E2E通过：配置管理12项在82e9db64dc
+验证，其后产品配置代码未变；其余167项及7个E2E在c6fccfb417验证。一个GC用例
+新增Normal断言后发现原helper刻意缺少usage，现改为读取rfengine实际保留量；
+Unknown判断未放宽，失败记录仍保留。
+
+完整209项离线测试在a676d0749f通过。负向测试曾抓到条件子shell中的set -e
+未传播awk失败，已改为显式返回值检查；缺失/重复配置路径必须拒绝启动。
+4cf335e649相对该源码仅为Rust格式化，harness可执行文件相同。最终源码的完整
+clippy零warning、make format及clean worktree检查通过。
+
+[构建41544444887](https://github.com/tidbcloud/cloud-storage-engine/actions/runs/41544444887)
+已提交，用于该确切修复源码的同环境升级。新一轮升级同时校验按id排序的
+逐行SHA256基线。真实snapshot复测尚未计入通过，也尚未进入全部Region故障、
+高密容量或成本验收。
 
 ## 环境与剩余验收
 
