@@ -5422,7 +5422,8 @@ fn test_follower_recovery_owner_hands_off_without_applying_uncommitted_tail() {
     ctx.global.witness_drain_owner = Some(owner.clone());
     let (sender, receiver) = tikv_util::mpsc::unbounded();
     ctx.owner_io_sender = Some(sender);
-    let before = owner.record().unwrap().encode();
+    let before = raft.get_state(0, rfengine::DRAIN_OWNER_STATE_KEY).unwrap();
+    let io_used = owner.record().unwrap().io_used();
 
     // Election/repair leadership keeps its recovery allowance. Neither a live
     // nor a queued newer commit can be hidden by the other progress source.
@@ -5445,7 +5446,11 @@ fn test_follower_recovery_owner_hands_off_without_applying_uncommitted_tail() {
     PeerMsgHandler::new(&mut fsm, &mut ctx).try_advance_witness_owner();
 
     assert_eq!(owner.phase(id), Some(DrainPhase::Sealing));
-    assert_eq!(owner.record().unwrap().encode(), before);
+    assert_eq!(
+        raft.get_state(0, rfengine::DRAIN_OWNER_STATE_KEY),
+        Some(before)
+    );
+    assert_eq!(owner.record().unwrap().io_used(), io_used);
     assert_eq!(fsm.peer.get_store().applied_index(), 14);
     assert_eq!(raft.get_raft_entry(1, 15).unwrap().get_term(), 6);
     assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
