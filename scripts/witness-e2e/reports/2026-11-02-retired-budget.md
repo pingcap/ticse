@@ -41,8 +41,11 @@ Counter 不承载 DFS 引用，清理不会删除 snapshot roots。活跃或冻�
 旧 runtime `9c4144b5` 的 8C Full 申请 8240913 因逐节点 CPU/fast-disk 不足已取消，
 没有分配 testbed。按用户授权回退为 Full/W 均 4C/16GiB，最新 runtime 的
 [8240920](https://tcms.pingcap.net/dashboard/executions/plan/8240920) 已通过完整
-模拟与 TCMS dryrun，并分配一套 2:2:1 testbed，目前正在创建。截图中的旧
-testbed 均已释放；始终只保留这一套。尚未取得该环境上的故障或资源测量结果。
+模拟与 TCMS dryrun，并分配一套 2:2:1 testbed。截图中的旧
+testbed 均已释放；始终只保留这一套。该环境现已 READY，完成 discovery
+与放置配置，但 smoke 暴露 recovery-only owner 未提交尾部阻塞交接的问题。
+修复及后续验证见[交接验证报告](2026-11-02-follower-handoff.md)。尚未取得
+该环境上的故障或资源测量结果。
 
 历史 orphan roots 的安全退休、跨 Region topology 的完整物理报价、fresh-peer
 压力准入、外围 rollout，以及资源池高密写压和匹配 3F 成本对照仍未完成。
