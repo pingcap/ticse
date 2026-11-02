@@ -120,8 +120,11 @@ impl RemoteCopServer {
             .register_service(create_resource_metering_pub_sub(
                 cop_service.ctx.rsmeter_pubsub_service.clone(),
             ));
-        let sb = security_mgr.bind(sb, &addr.ip().to_string(), addr.port());
-        let grpc_server = sb.build().unwrap();
+        let sb = security_mgr.configure_server(sb);
+        let mut grpc_server = sb.build().unwrap();
+        security_mgr
+            .bind(&mut grpc_server, &addr.ip().to_string(), addr.port())
+            .unwrap();
         Self { grpc_server }
     }
 
