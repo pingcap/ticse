@@ -543,6 +543,7 @@ fn test_log_store_hands_off_to_new_full_leader_with_stale_configuration_without_
     // Replace a Full while W misses the configuration entries. Heartbeats
     // still reveal the new leader, whose ID is absent from W's local members.
     let block_logs = Arc::new(AtomicBool::new(true));
+    let block_heartbeats = Arc::new(AtomicBool::new(false));
     // Filter on the Full senders so restarting W cannot reset the blockade.
     for sender in [1, 3, 4] {
         cluster.sim.wl().add_send_filter(
@@ -553,6 +554,15 @@ fn test_log_store_hands_off_to_new_full_leader_with_stale_configuration_without_
                     .msg_type(MessageType::MsgAppend)
                     .msg_type(MessageType::MsgSnapshot)
                     .when(block_logs.clone()),
+            ),
+        );
+        cluster.sim.wl().add_send_filter(
+            sender,
+            Box::new(
+                RegionPacketFilter::new(region_id, 2)
+                    .direction(Direction::Recv)
+                    .msg_type(MessageType::MsgHeartbeat)
+                    .when(block_heartbeats.clone()),
             ),
         );
     }
@@ -578,17 +588,27 @@ fn test_log_store_hands_off_to_new_full_leader_with_stale_configuration_without_
     // can make this follower recognize Full through committed apply yet.
     let capacity = healthy_disk_stats.unwrap().0;
     cluster.cfg.raft_store.witness_disk_stats_for_test = Some((capacity, capacity / 10));
+    // An initial heartbeat delay makes the local election Tick select its
+    // finite recovery window before the replacement leader is discovered.
+    block_heartbeats.store(true, Ordering::SeqCst);
     restart_recovery_witness(&mut cluster, true);
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while cluster
         .get_raft_engine(2)
         .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
         .is_none()
-        || local_region_leader(&cluster, region_id, 2) != Some(4)
     {
         assert!(
             std::time::Instant::now() < deadline,
             "W did not follow replacement Full under its owner"
+        );
+        sleep_ms(10);
+    }
+    block_heartbeats.store(false, Ordering::SeqCst);
+    while local_region_leader(&cluster, region_id, 2) != Some(4) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "W did not discover replacement Full"
         );
         sleep_ms(10);
     }
