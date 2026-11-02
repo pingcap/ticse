@@ -209,6 +209,7 @@ fn test_log_store_recovers_multiple_regions_after_full_and_pd_fail() {
     struct RecoveryRegion {
         region: Region,
         key: Vec<u8>,
+        leader: Peer,
         witness: Peer,
         follower: Peer,
         committed: u64,
@@ -294,6 +295,7 @@ fn test_log_store_recovers_multiple_regions_after_full_and_pd_fail() {
         recovery.push(RecoveryRegion {
             region,
             key,
+            leader,
             witness,
             follower,
             committed: 0,
@@ -383,7 +385,16 @@ fn test_log_store_recovers_multiple_regions_after_full_and_pd_fail() {
         )
     }
     for item in &mut recovery {
-        cluster.must_put(&item.key, b"acknowledged");
+        // The fixture stores raw keys, while PD's Region lookup expects
+        // encoded keys. Route by the cached split response so long common
+        // prefixes cannot put another Region's key into the first child.
+        let mut write = new_write_request(
+            item.region.id,
+            item.region.get_region_epoch().clone(),
+            new_put_cmd(&item.key, b"acknowledged"),
+        );
+        write.mut_header().set_peer(item.leader.clone());
+        must_call_after_witness_pressure_ready(&cluster, write);
         must_get_equal(
             &cluster.get_engine(1),
             item.region.id,
