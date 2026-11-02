@@ -5834,7 +5834,8 @@ fn check_witness_owner_gc_and_seal(scenario: OwnerGcScenario) {
     let pending_callbacks = ctx.persist_readies.len();
     fsm.peer.last_applying_idx = fsm.peer.get_store().raft_state.last_preprocessed_index;
     for (round, advertised) in [committed, committed + 1, last_index + 1]
-        .into_iter()
+        .iter()
+        .copied()
         .enumerate()
     {
         heartbeat.mut_message().set_commit(advertised);
