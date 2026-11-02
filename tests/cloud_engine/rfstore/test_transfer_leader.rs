@@ -192,6 +192,271 @@ fn test_log_store_selects_local_recovery_after_full_and_pd_fail() {
     recover_lagging_full_voter_without_pd(true, WitnessRecoveryAdmission::Local);
 }
 
+#[test]
+fn test_log_store_recovers_multiple_regions_after_full_and_pd_fail() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use futures::executor::block_on;
+    use kvproto::{
+        metapb::{Peer, Region},
+        raft_cmdpb::{AdminCmdType, AdminRequest, SplitRequest},
+    };
+    use raft::eraftpb::MessageType;
+    use rfstore::store::{ColdRegionPolicy, load_witness_apply_state};
+    use tikv_util::{HandyRwLock, config::ReadableDuration, store::new_witness_peer};
+    use txn_types::Key;
+
+    struct RecoveryRegion {
+        region: Region,
+        key: Vec<u8>,
+        leader: Peer,
+        witness: Peer,
+        follower: Peer,
+        committed: u64,
+        transfers: Arc<AtomicUsize>,
+    }
+
+    let mut cluster = new_node_cluster(0, 3);
+    cluster.cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(20);
+    cluster.cfg.raft_store.raft_heartbeat_ticks = 2;
+    cluster.cfg.raft_store.raft_election_timeout_ticks = 10;
+    cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(100);
+    cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::secs(60);
+    cluster.cfg.raft_store.witness_pressure_sample_interval = ReadableDuration::millis(10);
+    cluster.cfg.raft_store.cold_region.policy = ColdRegionPolicy::Enabled;
+    let healthy = cluster.cfg.raft_store.witness_disk_stats_for_test;
+    let pd = cluster.pd_client.clone();
+    pd.disable_default_operator();
+    let parent_id = start_recovery_cluster(&mut cluster, true);
+    pd.must_add_peer(parent_id, new_peer(3, 3));
+    pd.must_add_peer(parent_id, new_witness_peer(2, 2));
+
+    // Populate independent Regions before the fault, and drain their split
+    // dependencies so this exercises Store owner fairness rather than replay
+    // of an unfinished parent/child topology.
+    let keys: Vec<_> = (0..8)
+        .map(|index| format!("region-{index:02}").into_bytes())
+        .collect();
+    for key in &keys {
+        cluster.must_put(key, b"baseline");
+    }
+    let parent = pd.get_region(&keys[0]).unwrap();
+    let mut admin = AdminRequest::default();
+    admin.set_cmd_type(AdminCmdType::BatchSplit);
+    for (index, key) in keys.iter().enumerate().skip(1) {
+        let child_id = index as u64 * 100;
+        let mut split = SplitRequest::default();
+        split.set_split_key(Key::from_raw(key).into_encoded());
+        split.set_new_region_id(child_id);
+        split.set_new_peer_ids(
+            parent
+                .get_peers()
+                .iter()
+                .map(|peer| child_id + peer.store_id)
+                .collect(),
+        );
+        split.set_right_derive(true);
+        admin.mut_splits().mut_requests().push(split);
+    }
+    let mut request = new_admin_request(parent_id, parent.get_region_epoch(), admin);
+    request.mut_header().set_peer(new_peer(1, 1));
+    let response = cluster
+        .call_command(request, Duration::from_secs(5))
+        .unwrap();
+    assert!(!response.get_header().has_error(), "{:?}", response);
+    let mut regions = response
+        .get_admin_response()
+        .get_splits()
+        .get_regions()
+        .to_vec();
+    regions.sort_by(|a, b| a.get_start_key().cmp(b.get_start_key()));
+    assert_eq!(regions.len(), keys.len());
+    let mut recovery = Vec::new();
+    for (region, key) in regions.into_iter().zip(keys) {
+        let peer = |store| {
+            region
+                .get_peers()
+                .iter()
+                .find(|peer| peer.store_id == store)
+                .unwrap()
+                .clone()
+        };
+        let leader = peer(1);
+        let witness = peer(2);
+        let follower = peer(3);
+        assert!(witness.get_is_witness());
+        cluster.must_transfer_leader(region.id, leader.clone());
+        must_get_equal(&cluster.get_engine(3), region.id, &key, b"baseline");
+        recovery.push(RecoveryRegion {
+            region,
+            key,
+            leader,
+            witness,
+            follower,
+            committed: 0,
+            transfers: Arc::new(AtomicUsize::new(0)),
+        });
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while recovery
+        .iter()
+        .any(|item| cluster.get_raft_engine(2).has_dependents(item.region.id))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "split dependencies did not drain"
+        );
+        sleep_ms(10);
+    }
+
+    // Every F misses acknowledged entries, while heartbeats and election
+    // traffic remain connected. Observe each real W-origin TimeoutNow without
+    // dropping it or issuing any recovery campaign/transfer ourselves.
+    let block_logs = Arc::new(AtomicBool::new(true));
+    let hold_votes = Arc::new(AtomicBool::new(true));
+    for item in &recovery {
+        cluster.sim.wl().add_recv_filter(
+            3,
+            Box::new(
+                RegionPacketFilter::new(item.region.id, 3)
+                    .direction(Direction::Recv)
+                    .msg_type(MessageType::MsgAppend)
+                    .msg_type(MessageType::MsgSnapshot)
+                    .when(block_logs.clone()),
+            ),
+        );
+        cluster.sim.wl().add_recv_filter(
+            2,
+            Box::new(
+                RegionPacketFilter::new(item.region.id, 2)
+                    .direction(Direction::Recv)
+                    .msg_type(MessageType::MsgRequestVoteResponse)
+                    .msg_type(MessageType::MsgRequestPreVoteResponse)
+                    .when(hold_votes.clone()),
+            ),
+        );
+        let transfers = item.transfers.clone();
+        let transfer_target = item.follower.id;
+        cluster.sim.wl().add_send_filter(
+            2,
+            Box::new(
+                RegionPacketFilter::new(item.region.id, 2)
+                    .direction(Direction::Send)
+                    .msg_type(MessageType::MsgTimeoutNow)
+                    .when(Arc::new(AtomicBool::new(false)))
+                    .set_msg_callback(Arc::new(move |message| {
+                        if message.get_to_peer().get_id() == transfer_target {
+                            transfers.fetch_add(1, Ordering::SeqCst);
+                        }
+                    })),
+            ),
+        )
+    }
+    for item in &mut recovery {
+        cluster.must_put(&item.key, b"acknowledged");
+        item.committed = cluster.raft_state(item.leader.id, 1).unwrap().get_commit();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while load_witness_apply_state(&cluster.get_raft_engine(2), item.witness.id)
+            .unwrap()
+            .is_none_or(|state| state.get_applied_index() < item.committed)
+        {
+            assert!(std::time::Instant::now() < deadline);
+            sleep_ms(10);
+        }
+        assert!(
+            cluster
+                .raft_state(item.follower.id, 3)
+                .unwrap()
+                .get_last_index()
+                < item.committed
+        );
+    }
+
+    // Pressure appears only after Full and PD fail, so no surviving Full can
+    // supply the recovery owner. One Store window must serve all Regions.
+    pd.set_available(false);
+    block_on(pd.get_tso()).unwrap_err();
+    cluster.stop_node(1);
+    let capacity = healthy.unwrap().0;
+    cluster
+        .mut_rfstore_config_manager(2)
+        .unwrap()
+        .set_witness_disk_stats_for_test(Some((capacity, capacity / 10)))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(marker) = cluster
+            .get_raft_engine(2)
+            .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+        {
+            assert_eq!(u64::from_le_bytes(marker[..8].try_into().unwrap()), 6);
+            let owner_region = u64::from_le_bytes(marker[24..32].try_into().unwrap());
+            assert!(recovery.iter().any(|item| item.region.id == owner_region));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no local recovery owner selected"
+        );
+        sleep_ms(10);
+    }
+    hold_votes.store(false, Ordering::SeqCst);
+    block_logs.store(false, Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + Duration::from_secs(45);
+    for item in &recovery {
+        while local_region_leader(&cluster, item.region.id, 3) != Some(item.follower.id)
+            || item.transfers.load(Ordering::SeqCst) == 0
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Region {} did not recover through W",
+                item.region.id
+            );
+            sleep_ms(10);
+        }
+        must_get_equal(
+            &cluster.get_engine(3),
+            item.region.id,
+            &item.key,
+            b"acknowledged",
+        );
+    }
+
+    // Return physical space to healthy only after every protected repair and
+    // transfer. Cached direct reads/writes must work while PD remains down.
+    cluster
+        .mut_rfstore_config_manager(2)
+        .unwrap()
+        .set_witness_disk_stats_for_test(healthy)
+        .unwrap();
+    for item in &recovery {
+        let mut write = new_write_request(
+            item.region.id,
+            item.region.get_region_epoch().clone(),
+            new_put_cmd(&item.key, b"after-recovery"),
+        );
+        write.mut_header().set_peer(item.follower.clone());
+        must_call_after_witness_pressure_ready(&cluster, write);
+        let mut read = new_request(
+            item.region.id,
+            item.region.get_region_epoch().clone(),
+            vec![new_get_cmd(&item.key)],
+            false,
+        );
+        read.mut_header().set_peer(item.follower.clone());
+        let response = cluster.call_command(read, Duration::from_secs(5)).unwrap();
+        assert!(!response.get_header().has_error(), "{:?}", response);
+        assert_eq!(
+            response.get_responses()[0].get_get().get_value(),
+            b"after-recovery"
+        );
+        shard_must_not_exist(&cluster.get_engine(2), item.region.id);
+        block_on(pd.get_region_by_id(item.region.id)).unwrap_err();
+    }
+    block_on(pd.get_tso()).unwrap_err();
+    pd.set_available(true);
+}
+
 #[derive(Clone, Copy)]
 enum WitnessRecoveryAdmission {
     LeaderPlan,
