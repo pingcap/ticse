@@ -28,9 +28,21 @@ Counter 不承载 DFS 引用，清理不会删除 snapshot roots。活跃或冻�
 并检查普通 IO task 和重开后的结果。
 
 对应 [镜像构建 41377619686](https://github.com/tidbcloud/cloud-storage-engine/actions/runs/41377619686)
-已发起，关闭共享 daily tag 更新；完成后还需独立验证 runtime leaf digest。
-旧 runtime `9c4144b5` 的远端申请 8240913 仍在排队，不作为此提交的部署证据。
-截图中的旧 testbed 已释放，目前只保留该申请。
+的 AMD64、ARM64 和 combined manifest 均成功，关闭共享 daily tag 更新。
+独立 registry 核验得到 Linux/amd64 runtime leaf
+`sha256:5bce86934860c5a418f3b5a470a994d75dabf5ced74af25a577405620aa93c12`。
+
+测试工具 `ffd282d1ce` 的 179 项离线测试通过。提交前先检查汇总资源与队列
+优先级，再用官方模拟器生成 Pod；native builder 会丢弃组件 affinity，因此
+第二轮通过原始 Pod 接口恢复冻结的 TiKV affinity、node selector 和 Operator
+标签，并清除第一轮的 nodeName。所有预期 Store 必须位于不同 host，才允许
+创建 execution。保留的证据不包含 raw Pod 凭据，不给 plan 注入固定 hostname。
+
+旧 runtime `9c4144b5` 的 8C Full 申请 8240913 因逐节点 CPU/fast-disk 不足已取消，
+没有分配 testbed。按用户授权回退为 Full/W 均 4C/16GiB，最新 runtime 的
+[8240920](https://tcms.pingcap.net/dashboard/executions/plan/8240920) 已通过完整
+模拟与 TCMS dryrun，并分配一套 2:2:1 testbed，目前正在创建。截图中的旧
+testbed 均已释放；始终只保留这一套。尚未取得该环境上的故障或资源测量结果。
 
 历史 orphan roots 的安全退休、跨 Region topology 的完整物理报价、fresh-peer
 压力准入、外围 rollout，以及资源池高密写压和匹配 3F 成本对照仍未完成。
