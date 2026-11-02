@@ -75,7 +75,7 @@ workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
 kvengine = { workspace = true, features = ["testexport"] }
-rand = "0.8.3"
+rand = "0.9.0"
 tempfile = { workspace = true }
 test_util = { workspace = true }
 yatp = { workspace = true }
