@@ -4739,6 +4739,7 @@ mod tests {
             fsm.peer.raft_group.raft.state = raft::StateRole::Leader;
             fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
             fsm.peer.need_campaign = true;
+            let store_id = fsm.peer.peer.get_store_id();
             let term = fsm.peer.term();
             let last_index = fsm.peer.get_store().last_index();
             let epoch = fsm.peer.region().get_region_epoch();
@@ -4781,7 +4782,7 @@ mod tests {
                 request
                     .mut_header()
                     .mut_peer()
-                    .set_store_id(worker.ctx.store_id() + u64::from(wrong_store));
+                    .set_store_id(store_id + u64::from(wrong_store));
                 request.mut_status_request().set_cmd_type(status);
                 let (sender, receiver) = sync_channel(1);
                 messages.push(Box::new(PeerMsg::RaftCommand(RaftCommand::new(
@@ -4806,7 +4807,9 @@ mod tests {
                 let response = response.response;
                 assert_eq!(
                     response.get_header().has_error(),
-                    wrong_store || status == StatusCmdType::InvalidStatus
+                    wrong_store || status == StatusCmdType::InvalidStatus,
+                    "{:?}",
+                    response
                 );
                 if !wrong_store && status == StatusCmdType::RegionLeader {
                     assert!(
