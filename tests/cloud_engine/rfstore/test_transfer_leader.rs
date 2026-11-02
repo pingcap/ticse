@@ -202,7 +202,7 @@ fn test_log_store_recovers_multiple_regions_after_full_and_pd_fail() {
         raft_cmdpb::{AdminCmdType, AdminRequest, SplitRequest},
     };
     use raft::eraftpb::MessageType;
-    use rfstore::store::{ColdRegionPolicy, load_witness_apply_state};
+    use rfstore::store::{ColdRegionPolicy, load_engine_meta, load_witness_apply_state};
     use tikv_util::{HandyRwLock, config::ReadableDuration, store::new_witness_peer};
     use txn_types::Key;
 
@@ -306,7 +306,36 @@ fn test_log_store_recovers_multiple_regions_after_full_and_pd_fail() {
     {
         assert!(
             std::time::Instant::now() < deadline,
-            "split dependencies did not drain"
+            "split dependencies did not drain: {:?}",
+            recovery
+                .iter()
+                .map(|item| {
+                    let engine = cluster.get_raft_engine(2);
+                    let mut dependents = Vec::new();
+                    engine.with_dependents(item.region.id, |values| {
+                        dependents.extend(values.iter().copied());
+                    });
+                    dependents.sort_unstable();
+                    let meta = load_engine_meta(
+                        &engine,
+                        item.witness.id,
+                        item.region.get_region_epoch().get_version(),
+                    );
+                    (
+                        item.region.id,
+                        dependents,
+                        meta.map(|meta| {
+                            (
+                                meta.seq,
+                                meta.data_sequence,
+                                meta.parent.as_ref().map(|p| p.id),
+                            )
+                        }),
+                        load_witness_apply_state(&engine, item.witness.id).unwrap(),
+                        cluster.raft_state(item.witness.id, 2),
+                    )
+                })
+                .collect::<Vec<_>>()
         );
         sleep_ms(10);
     }
