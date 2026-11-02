@@ -2538,6 +2538,25 @@ mod tests {
     }
 
     #[test]
+    fn test_remote_analyze_batch_envelope_charges_its_length() {
+        let children = [(7, Bytes::from_static(b"child"))];
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let envelope =
+            try_encode_remote_analyze_batch(false, b"top", &children, Arc::clone(&quota)).unwrap();
+        assert_eq!(quota.in_use(), envelope.len());
+
+        assert!(matches!(
+            try_encode_remote_analyze_batch(
+                false,
+                b"top",
+                &children,
+                Arc::new(MemoryQuota::new(envelope.len() - 1)),
+            ),
+            Err(Error::MemoryQuotaExceeded)
+        ));
+    }
+
+    #[test]
     fn test_remote_analyze_batch_decode_rejects_malformed_inputs() {
         let mut trailing = valid_remote_analyze_batch();
         trailing.push(0);

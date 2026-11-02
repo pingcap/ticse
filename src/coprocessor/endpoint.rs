@@ -3046,6 +3046,7 @@ mod tests {
     use raft::StateRole;
     use raftstore::RegionInfo;
     use resource_control::CpuThrottleManager;
+    use resource_metering::{Collector, RawRecord, RawRecords, init_recorder};
     use test_coprocessor::ProductTable;
     use tidb_query_common::util::convert_to_prefix_next;
     use tidb_query_datatype::{
@@ -3057,7 +3058,13 @@ mod tests {
     use tipb::{AnalyzeColumnsReq, AnalyzeColumnsResp, AnalyzeReq, AnalyzeType, Executor, Expr};
     use txn_types::{Key, LockType};
 
-    use super::*;
+    use super::{
+        super::{
+            remote_dispatcher::{decode_remote_analyze_batch, decode_remote_cop_request},
+            test_util::ScriptedWorker,
+        },
+        *,
+    };
     use crate::{
         config::CoprReadPoolConfig,
         coprocessor::readpool_impl::build_read_pool_for_test,
@@ -9089,5 +9096,327 @@ mod tests {
             Endpoint::<BTreeEngine>::make_store_batch_request(&req, &mut task);
         assert_eq!(task_id, 42);
         assert_eq!(child_req.get_context().get_buckets_version(), 7);
+    }
+
+    #[derive(Clone, Default)]
+    struct TestResourceCollector {
+        records: Arc<Mutex<HashMap<resource_metering::TagInfos, RawRecord>>>,
+    }
+
+    impl Collector for TestResourceCollector {
+        fn collect(&self, records: Arc<RawRecords>) {
+            let mut collected = self.records.lock().unwrap();
+            for (tag, record) in &records.records {
+                collected
+                    .entry(tag.as_ref().clone())
+                    .or_default()
+                    .merge(record);
+            }
+        }
+    }
+
+    impl TestResourceCollector {
+        fn records(&self, attachment: &[u8]) -> Vec<(resource_metering::TagInfos, RawRecord)> {
+            self.records
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(tag, _)| tag.extra_attachment().as_slice() == attachment)
+                .map(|(tag, record)| (tag.clone(), *record))
+                .collect()
+        }
+
+        fn record(&self, attachment: &[u8]) -> RawRecord {
+            let mut total = RawRecord::default();
+            for (_, record) in self.records(attachment) {
+                total.merge(&record);
+            }
+            total
+        }
+    }
+
+    fn remote_analyze_batch_test_endpoint(worker_addr: String) -> Endpoint<TestKvEngine> {
+        let engine = TestKvEngine::new().unwrap();
+        let mut endpoint = build_db9_test_endpoint(engine);
+        endpoint.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
+            remote_worker_addr: worker_addr,
+            ..KvEngineConfig::default()
+        })));
+        endpoint
+    }
+
+    fn remote_analyze_batch_test_request() -> coppb::Request {
+        let mut analyze = AnalyzeReq::default();
+        analyze.set_tp(AnalyzeType::TypeFullSampling);
+        let mut request = coppb::Request::default();
+        request.set_tp(REQ_TYPE_ANALYZE);
+        request.set_data(analyze.write_to_bytes().unwrap());
+        request.set_allow_batch_task_data_merge(true);
+        request.set_execute_batch_tasks_serially(true);
+        let mut task = coppb::StoreBatchTask::default();
+        task.set_task_id(7);
+        request.mut_tasks().push(task);
+        request
+    }
+
+    #[test]
+    fn test_remote_analyze_batch_endpoint_sends_v2_and_forwards_response() {
+        let (_, registration, resource_tag_factory, meter_worker) = init_recorder(10, true, true);
+        let _meter_cleanup = tikv_util::DeferContext::new(move || {
+            meter_worker.stop_worker();
+        });
+        let records = TestResourceCollector::default();
+        let _collector = registration.register(Box::new(records.clone()), false);
+        const RESOURCE_TAG: &[u8] = b"remote-analyze-v2";
+        const FALLBACK_RESOURCE_TAG: &[u8] = b"remote-analyze-v1-fallback";
+        const WARMUP_TAG: &[u8] = b"remote-analyze-v2-warmup";
+        // Observe one harvested warm-up record instead of sleeping, so the
+        // recorder is known to be live before the request under test. The
+        // guard stays attached until then: a thread's summary switch is only
+        // turned on by the recorder's first harvest, a guard dropped before
+        // that discards its record, and an attached record is harvested
+        // regardless of the switch.
+        let mut warmup = kvrpcpb::Context::default();
+        warmup.set_resource_group_tag(WARMUP_TAG.to_vec());
+        let warmup_guard = resource_tag_factory.new_tag(&warmup).attach();
+        record_network_out_bytes(1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while records.record(WARMUP_TAG).network_out_bytes != 1 {
+            assert!(std::time::Instant::now() < deadline, "recorder warm-up");
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(warmup_guard);
+
+        let mut expected = coppb::Response::default();
+        expected.set_data(vec![1, 2, 3]);
+        let mut child = coppb::StoreBatchTaskResponse::default();
+        child.set_task_id(7);
+        child.set_data_merged_into_response(true);
+        expected.mut_batch_responses().push(child);
+        let mut unary_response = coppb::Response::default();
+        unary_response.set_data(vec![9]);
+        let worker = ScriptedWorker::start(
+            vec![
+                (http::StatusCode::OK, expected.write_to_bytes().unwrap()),
+                (http::StatusCode::NOT_FOUND, b"unsupported".to_vec()),
+            ],
+            vec![(
+                http::StatusCode::OK,
+                unary_response.write_to_bytes().unwrap(),
+            )],
+        );
+        let mut endpoint = remote_analyze_batch_test_endpoint(worker.url.clone());
+        endpoint.resource_tag_factory = resource_tag_factory;
+        // The batch records its network bytes on the remote runtime, so run
+        // that runtime on this thread, which the warm-up switched on.
+        let remote_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let remote_ctx = endpoint.remote_ctx.take().unwrap();
+        endpoint.remote_ctx = Some(RemoteContext::new(
+            remote_ctx.kvengine_config.clone(),
+            Arc::clone(&endpoint.security_mgr),
+            remote_runtime.handle().clone(),
+            None,
+            endpoint.status_addr.clone(),
+        ));
+        let mut request = remote_analyze_batch_test_request();
+        request
+            .mut_context()
+            .set_resource_group_tag(RESOURCE_TAG.to_vec());
+        let expected_network_in_bytes = {
+            let mut top_request = request.clone();
+            top_request.take_tasks();
+            top_request.compute_size() as u64
+        };
+
+        let response =
+            remote_runtime.block_on(endpoint.parse_and_handle_unary_request(request.clone(), None));
+        assert_eq!(response.get_data(), expected.get_data());
+        assert!(response.get_batch_responses()[0].get_data_merged_into_response());
+        let bodies = worker.bodies("/coprocessor/batch");
+        let decoded = decode_remote_analyze_batch(&bodies[0]).unwrap();
+        assert!(decoded.execute_serially);
+        assert_eq!(
+            decoded
+                .children
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![7]
+        );
+        for body in
+            std::iter::once(decoded.top).chain(decoded.children.iter().map(|(_, body)| *body))
+        {
+            let (request, ..) = decode_remote_cop_request(body).unwrap();
+            let mut request_pb = coppb::Request::default();
+            request_pb.merge_from_bytes(request).unwrap();
+            assert!(request_pb.get_tasks().is_empty());
+        }
+
+        // The decoded outbound bytes are recorded in the outer V2 scope under
+        // the top request's tag; the recorder harvests on its own schedule.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let record = records.record(RESOURCE_TAG);
+            if record.network_out_bytes == 3 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{:?}", record);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            records.record(RESOURCE_TAG).network_in_bytes,
+            expected_network_in_bytes
+        );
+
+        // With no budget left, every task fails before the batch is sent, and
+        // the request returns the error.
+        let mut exhausted = remote_analyze_batch_test_endpoint(worker.url.clone());
+        exhausted.max_handle_duration = Duration::ZERO;
+        let response = block_on(exhausted.parse_and_handle_unary_request(request, None));
+        assert!(!response.get_other_error().is_empty() || response.has_region_error());
+
+        // V1 fallback must not account again for ingress owned by V2 routing.
+        let mut fallback_request = remote_analyze_batch_test_request();
+        fallback_request
+            .mut_context()
+            .set_resource_group_tag(FALLBACK_RESOURCE_TAG.to_vec());
+        let expected_fallback_network_in_bytes = {
+            let mut top_request = fallback_request.clone();
+            top_request.take_tasks();
+            top_request.compute_size() as u64
+        };
+        drop(
+            remote_runtime
+                .block_on(endpoint.parse_and_handle_unary_request(fallback_request, None)),
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let record = records.record(FALLBACK_RESOURCE_TAG);
+            if record.network_out_bytes == 2 {
+                assert_eq!(record.network_in_bytes, expected_fallback_network_in_bytes);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{:?}", record);
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn test_remote_analyze_batch_completes_when_polled_by_its_waker() {
+        let mut merged = coppb::Response::default();
+        merged.set_data(vec![1]);
+        let mut child = coppb::StoreBatchTaskResponse::default();
+        child.set_task_id(7);
+        child.set_data_merged_into_response(true);
+        merged.mut_batch_responses().push(child);
+        let worker = ScriptedWorker::start(
+            vec![(http::StatusCode::OK, merged.write_to_bytes().unwrap())],
+            vec![],
+        );
+        let endpoint = remote_analyze_batch_test_endpoint(worker.url.clone());
+        let response =
+            endpoint.parse_and_handle_unary_request(remote_analyze_batch_test_request(), None);
+
+        // Like gRPC batch commands, poll on the waking thread, which can be a
+        // read-pool thread with a task's tag attached.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tikv_util::future::poll_future_notify(async move {
+            tx.send(response.await).unwrap();
+        });
+        let response = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(response.get_data(), &[1]);
+    }
+
+    #[test]
+    fn test_remote_analyze_batch_downgrade_falls_back_to_v1() {
+        for status in [
+            http::StatusCode::NOT_FOUND,
+            http::StatusCode::UNPROCESSABLE_ENTITY,
+        ] {
+            let mut unary_response = coppb::Response::default();
+            unary_response.set_data(vec![9]);
+            let worker = ScriptedWorker::start(
+                vec![(status, b"unsupported".to_vec())],
+                vec![(
+                    http::StatusCode::OK,
+                    unary_response.write_to_bytes().unwrap(),
+                )],
+            );
+            let endpoint = remote_analyze_batch_test_endpoint(worker.url.clone());
+            let request = remote_analyze_batch_test_request();
+
+            let response = block_on(endpoint.parse_and_handle_unary_request(request, None));
+            assert_eq!(response.get_data(), &[9], "{status}");
+            assert_eq!(
+                response.get_batch_responses()[0].get_data(),
+                &[9],
+                "{status}"
+            );
+            assert_eq!(worker.bodies("/coprocessor/batch").len(), 1, "{status}");
+            assert_eq!(worker.bodies("/coprocessor").len(), 2, "{status}");
+        }
+    }
+
+    #[test]
+    fn test_remote_analyze_batch_service_failure_does_not_fallback() {
+        let worker = ScriptedWorker::start(
+            vec![(
+                http::StatusCode::SERVICE_UNAVAILABLE,
+                b"worker failed".to_vec(),
+            )],
+            vec![],
+        );
+        let endpoint = remote_analyze_batch_test_endpoint(worker.url.clone());
+        let mut request = remote_analyze_batch_test_request();
+        request.mut_context().set_max_execution_duration_ms(50);
+
+        let response = block_on(endpoint.parse_and_handle_unary_request(request, None));
+        assert!(!response.get_other_error().is_empty() || response.has_region_error());
+        assert_eq!(worker.bodies("/coprocessor").len(), 0);
+    }
+
+    #[test]
+    fn test_remote_analyze_without_batch_tasks_sends_v1() {
+        let mut unary_response = coppb::Response::default();
+        unary_response.set_data(vec![9]);
+        let worker = ScriptedWorker::start(
+            vec![],
+            vec![(
+                http::StatusCode::OK,
+                unary_response.write_to_bytes().unwrap(),
+            )],
+        );
+        let endpoint = remote_analyze_batch_test_endpoint(worker.url.clone());
+        let mut request = remote_analyze_batch_test_request();
+        request.take_tasks();
+
+        let response = block_on(endpoint.parse_and_handle_unary_request(request, None));
+        assert_eq!(response.get_data(), &[9]);
+    }
+
+    #[test]
+    fn test_remote_analyze_v1_not_found_is_an_error() {
+        // A decodable body shows that the status, not the body, makes this an
+        // error.
+        let mut decodable = coppb::Response::default();
+        decodable.set_data(vec![9]);
+        let worker = ScriptedWorker::start(
+            vec![],
+            vec![(
+                http::StatusCode::NOT_FOUND,
+                decodable.write_to_bytes().unwrap(),
+            )],
+        );
+        let endpoint = remote_analyze_batch_test_endpoint(worker.url.clone());
+        let mut request = remote_analyze_batch_test_request();
+        request.take_tasks();
+
+        let response = block_on(endpoint.parse_and_handle_unary_request(request, None));
+        assert!(!response.get_other_error().is_empty());
+        assert_eq!(worker.bodies("/coprocessor").len(), 1);
     }
 }

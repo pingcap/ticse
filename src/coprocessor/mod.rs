@@ -39,6 +39,8 @@ pub mod readpool_impl;
 pub mod remote_dispatcher;
 mod runtime_budget;
 mod statistics;
+#[cfg(test)]
+mod test_util;
 mod tracker;
 
 use std::{any::Any, ops::Deref, sync::Arc};
