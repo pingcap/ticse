@@ -1112,6 +1112,16 @@ fn test_ia_blob_usage_counts_only_overlapping_files() {
         assert_eq!(stats.ia.data_size, expected);
         assert_eq!(stats.ia.kv_size, 0);
         assert_eq!(child.get_estimated_size(), 0);
+        let cached = child.store_usage_stats.read().unwrap();
+        assert_eq!(
+            cached.engine_metrics.blob_tables_count,
+            stats.blob_table_count
+        );
+        assert_eq!(cached.engine_metrics.total_blob_size, stats.total_blob_size);
+        assert_eq!(
+            cached.engine_metrics.partial_blob_count,
+            stats.shared_blob_tables
+        );
     }
 }
 
