@@ -6055,7 +6055,10 @@ fn test_witness_gc_watermark_update_preserves_data_control_and_recovery_pins() {
         sample_id,
         received,
         super::super::witness_pressure::WitnessResourceSample {
-            usage: Some(raft.retained_log_usage_after(fsm.peer.peer_id(), 10).unwrap()),
+            usage: Some(
+                raft.retained_log_usage_after(fsm.peer.peer_id(), 10)
+                    .unwrap(),
+            ),
             available: Some(u64::MAX),
             used_percent: Some(ctx.cfg.witness_raft_disk_gc_high_watermark - 10),
         },
