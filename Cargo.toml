@@ -719,7 +719,7 @@ tikv-jemallocator = { version = "0.6.0", features = [
     "unprefixed_malloc_on_supported_platforms",
 ], default-features = true }
 time = { version = "0.1", default-features = true }
-tokio = { version = "=1.29.1", features = [
+tokio = { version = "=1.43.1", features = [
     "fs",
     "full",
     "macros",
@@ -731,7 +731,7 @@ tokio = { version = "=1.29.1", features = [
     "time",
 ], default-features = true }
 tokio-executor = { version = "0.1", default-features = true }
-tokio-metrics = { version = "0.2", default-features = true }
+tokio-metrics = { version = "0.3.1", default-features = true }
 tokio-openssl = { version = "0.6", default-features = true }
 tokio-stream = { version = "0.1", default-features = true }
 tokio-util = { version = "0.7.8", features = [
