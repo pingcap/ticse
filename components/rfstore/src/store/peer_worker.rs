@@ -2129,6 +2129,45 @@ impl RaftWorker {
         }
     }
 
+    /// Answer status commands without stepping Raft or polling Ready. They
+    /// must remain observable while a selector or physical owner parks all
+    /// persistent input, including an earlier command in the same inbox.
+    fn process_witness_status_commands(&mut self, inboxes: &mut VecDeque<PeerInbox>) {
+        for inbox in inboxes.iter_mut() {
+            if !inbox.msgs.iter().any(|input| {
+                matches!(input.as_ref(), PeerMsg::RaftCommand(cmd) if cmd.request.has_status_request())
+            }) {
+                continue;
+            }
+            let mut fsm = inbox.peer.peer_fsm.lock().unwrap();
+            let mut remaining = Vec::with_capacity(inbox.msgs.len());
+            for input in inbox.msgs.drain(..) {
+                if !matches!(input.as_ref(), PeerMsg::RaftCommand(cmd) if cmd.request.has_status_request())
+                {
+                    remaining.push(input);
+                    continue;
+                }
+                let PeerMsg::RaftCommand(command) = *input else {
+                    unreachable!();
+                };
+                if fsm.stopped || fsm.peer.pending_remove {
+                    notify_req_region_removed(fsm.region_id(), command.callback);
+                    continue;
+                }
+                let result = PeerMsgHandler::new(&mut fsm, &mut self.ctx)
+                    .pre_propose_raft_command(&command.request);
+                let response = match result {
+                    Ok(Some(response)) => response,
+                    Err(error) => cmd_resp::new_error(error),
+                    Ok(None) => unreachable!("status commands never enter Raft"),
+                };
+                command.callback.invoke_with_response(response);
+            }
+            inbox.msgs = remaining;
+        }
+        inboxes.retain(|inbox| !inbox.msgs.is_empty());
+    }
+
     fn process_received_inboxes(
         &mut self,
         inboxes: Vec<PeerInbox>,
@@ -2143,6 +2182,9 @@ impl RaftWorker {
                 pending.push_front(inbox);
             }
             pending.extend(inboxes);
+            if self.ctx.cfg.store_capability == StoreCapability::LogOnly {
+                self.process_witness_status_commands(&mut pending);
+            }
             self.process_inboxes(&mut pending, statistics);
             self.deferred_peer_inboxes = pending;
         } else {
@@ -4671,6 +4713,121 @@ mod tests {
             apply_pool,
         );
         (worker, peer, tmp_dir)
+    }
+
+    #[test]
+    fn test_witness_status_bypasses_selector_and_frozen_owner_without_ready_io() {
+        use kvproto::raft_cmdpb::{RaftCmdRequest, StatusCmdType};
+        use trace_event::types::TraceContext;
+
+        enum Wait {
+            Selector,
+            UnconfirmedOwner,
+            FrozenOwner,
+        }
+
+        for wait in [Wait::Selector, Wait::UnconfirmedOwner, Wait::FrozenOwner] {
+            let (mut worker, peer, _directory) = new_test_worker();
+            worker.ctx.cfg.store_capability = StoreCapability::LogOnly;
+            let (_owner_directory, _owner_engine, owner, _region) = new_test_drain_owner();
+            let id = owner.record().unwrap().id();
+            let owner_used = owner.record().unwrap().io_used();
+            let mut fsm = peer.peer_fsm.lock().unwrap();
+            fsm.peer.peer.set_is_witness(true);
+            let witness = fsm.peer.peer.clone();
+            fsm.peer.insert_peer_cache(witness);
+            fsm.peer.raft_group.raft.state = raft::StateRole::Leader;
+            fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
+            fsm.peer.need_campaign = true;
+            let term = fsm.peer.term();
+            let last_index = fsm.peer.get_store().last_index();
+            let epoch = fsm.peer.region().get_region_epoch();
+            if matches!(wait, Wait::Selector) {
+                worker.witness_pre_step.state = WitnessPreStepState::Pending {
+                    generation: 41,
+                    fence: WitnessPreStepFence {
+                        region_id: fsm.region_id(),
+                        peer_id: fsm.peer.peer_id(),
+                        term,
+                        version: epoch.get_version(),
+                        conf_ver: epoch.get_conf_ver(),
+                    },
+                    started_at: StdInstant::now(),
+                };
+            } else {
+                worker.ctx.global.witness_drain_owner = Some(owner.clone());
+                if matches!(wait, Wait::FrozenOwner) {
+                    worker.admitted_witness_owner = Some(id);
+                    assert!(
+                        owner
+                            .freeze_for_checkpoint_seal(id, test_drain_progress())
+                            .unwrap()
+                    );
+                }
+            }
+            drop(fsm);
+            // Status behind an unfunded Tick remains observable. Neither
+            // valid queries nor invalid requests can release that Tick.
+            let mut messages = vec![Box::new(PeerMsg::Tick)];
+            let mut responses = Vec::new();
+            for (status, wrong_store) in [
+                (StatusCmdType::RegionLeader, false),
+                (StatusCmdType::RegionDetail, false),
+                (StatusCmdType::InvalidStatus, false),
+                (StatusCmdType::RegionLeader, true),
+            ] {
+                let mut request = RaftCmdRequest::default();
+                request.mut_header().set_region_id(1);
+                request
+                    .mut_header()
+                    .mut_peer()
+                    .set_store_id(worker.ctx.store_id() + u64::from(wrong_store));
+                request.mut_status_request().set_cmd_type(status);
+                let (sender, receiver) = sync_channel(1);
+                messages.push(Box::new(PeerMsg::RaftCommand(RaftCommand::new(
+                    request,
+                    TraceContext::default(),
+                    Callback::read(Box::new(move |response| {
+                        sender.send(response).unwrap();
+                    })),
+                ))));
+                responses.push((status, wrong_store, receiver));
+            }
+            worker.process_received_inboxes(
+                vec![PeerInbox {
+                    peer: peer.clone(),
+                    msgs: messages,
+                }],
+                &mut [],
+            );
+            for (status, wrong_store, receiver) in responses {
+                let response = receiver.recv_timeout(Duration::from_secs(1)).unwrap();
+                assert!(response.snapshot.is_none());
+                let response = response.response;
+                assert_eq!(
+                    response.get_header().has_error(),
+                    wrong_store || status == StatusCmdType::InvalidStatus
+                );
+                if !wrong_store && status == StatusCmdType::RegionLeader {
+                    assert!(
+                        response
+                            .get_status_response()
+                            .get_region_leader()
+                            .get_leader()
+                            .get_is_witness()
+                    );
+                }
+            }
+            let fsm = peer.peer_fsm.lock().unwrap();
+            assert!(fsm.peer.need_campaign);
+            assert_eq!(fsm.peer.get_role(), raft::StateRole::Leader);
+            assert_eq!(fsm.peer.term(), term);
+            assert_eq!(fsm.peer.get_store().last_index(), last_index);
+            assert!(worker.ctx.raft_wb.is_empty());
+            assert!(worker.ctx.apply_msgs.msgs.is_empty());
+            assert_eq!(owner.record().unwrap().io_used(), owner_used);
+            tikv_util::thread_group::mark_shutdown();
+        }
     }
 
     #[test]

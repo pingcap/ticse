@@ -428,6 +428,8 @@ witness rejects KV, replica-read, stale-read, and ordinary admin requests even
 while it temporarily leads Raft.
 Data observers receive a follower role and no leader hint for a witness leader;
 the actual Raft role remains unchanged for consensus and recovery.
+See the [progress and leadership consumer matrices](../../doc/features/witness-consumers.md)
+when adding an apply-index consumer or leader-only side effect.
 
 A witness leader autonomously probes an active full voter on Raft ticks; PD
 is not required. Versioned recovery contexts bind the target, term, epoch and

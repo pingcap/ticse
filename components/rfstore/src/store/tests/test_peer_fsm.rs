@@ -2046,7 +2046,8 @@ fn test_witness_context_snapshot_rejects_a_leftover_user_shard() {
         .get_snap_access(region_id)
         .unwrap()
         .get_version();
-    assert!(crate::store::read::ReadExecutor::get_snapshot(&ctx, region_id, version).is_ok());
+    crate::store::read::ReadExecutor::get_snapshot(&ctx, region_id, version)
+        .expect("a current Full delegate can open its user Shard");
     ctx.global.readers.pin().remove(&region_id);
     assert!(matches!(
         crate::store::read::ReadExecutor::get_snapshot(&ctx, region_id, version),
@@ -3695,7 +3696,7 @@ fn test_data_errors_never_redirect_to_witness() {
             Err(Error::NotLeader(1, hint)) => {
                 assert_eq!(hint.map(|peer| peer.get_id()), expected);
             }
-            other => panic!("expected a data-routing rejection: {other:?}"),
+            other => panic!("expected a data-routing rejection: {:?}", other),
         }
         for ingest in [false, true] {
             let (sender, receiver) = std::sync::mpsc::channel();

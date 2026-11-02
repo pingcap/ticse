@@ -87,5 +87,6 @@ Fresh-peer/snapshot admission without an initialized local checkpoint,
 the remaining peer maintenance producers, owned Full-drain topology cleanup
 and the remaining producer matrix, and safe cleanup of retired generation
 counters remain unfinished.
-The peer/Store event tables above cover this local entry point; they do not
-replace a complete repository-wide `applied_index`/leader-side-effect audit.
+The peer/Store event tables above cover this local entry point. The separate
+[progress and leadership consumer matrices](witness-consumers.md) describe
+data/control semantics, continuous side effects and open producer contracts.
