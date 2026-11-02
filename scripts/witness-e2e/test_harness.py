@@ -2423,7 +2423,11 @@ class RuntimeTests(unittest.TestCase):
                 for index in range(2):
                     pods.append({'name':app+'/'+cluster+'-tikv-'+str(index),
                                  'nodeName':'host-'+str(len(pods))})
+            for pod in pods:
+                pod['rawPod']=json.dumps({'metadata':{'name':pod['name'].split('/')[1],'namespace':app},
+                                          'spec':{'nodeName':pod['nodeName']}})
             for condition in ('distinct','colocated','missing'):
+                (output/'scheduling-before.json').unlink(missing_ok=True)
                 observed=copy.deepcopy(pods)
                 if condition=='colocated':observed[-1]['nodeName']=observed[0]['nodeName']
                 if condition=='missing':observed.pop()
@@ -2432,9 +2436,42 @@ class RuntimeTests(unittest.TestCase):
                     if condition=='distinct':
                         self.assertTrue(exp.scheduling_preflight()['distinct_tikv_hosts'])
                     else:
-                        with self.assertRaisesRegex(RuntimeError,'distinct TiKV hosts'):
+                        with self.assertRaisesRegex(RuntimeError,'distinct TiKV hosts|omitted frozen TiKV Pods'):
                             exp.scheduling_preflight()
-                        self.assertFalse(json.loads((output/'scheduling-before.json').read_text())['distinct_tikv_hosts'])
+                        if (output/'scheduling-before.json').exists():
+                            self.assertFalse(json.loads((output/'scheduling-before.json').read_text())['distinct_tikv_hosts'])
+
+    def test_raw_pod_projection_restores_constraints_without_hostname_hints_or_secret_evidence(self):
+        with tempfile.TemporaryDirectory() as raw:
+            output,manifest,_=initial(Path(raw));exp=run.Experiment(output)
+            exp.identity['shape']='2:2:2'
+            full=manifest['items'][0];full['spec']['tikv']['replicas']=2
+            full['spec']['tikv']['nodeSelector']={'pool-class':'full'}
+            manifest['items']=[dict(copy.deepcopy(full),name=name) for name in ('tc','full-b','full-c')]
+            (output/'testbed.json').write_text(json.dumps(manifest))
+            original=(output/'testbed.json').read_bytes()
+            app='witness-e2e-'+exp.identity['run_id'];pods=[]
+            for cluster in ('tc','full-b','full-c'):
+                for index in range(2):
+                    name=cluster+'-tikv-'+str(index)
+                    pod={'metadata':{'name':name,'namespace':app},
+                         'spec':{'nodeName':'first-simulation-host','private':'private simulator credential'}}
+                    pods.append({'name':app+'/'+name,'nodeName':'host-'+str(len(pods)),
+                                 'rawPod':json.dumps(pod)})
+            response={'result':'Success','scheduledPods':{app:pods}}
+            with mock.patch.object(exp,'api',return_value=response) as api:
+                self.assertTrue(exp.scheduling_preflight()['distinct_tikv_hosts'])
+            self.assertEqual(api.call_count,2)
+            documents=api.call_args_list[1].args[3]['apps'][0]['yaml'].split('\n---\n')
+            self.assertEqual(len(documents),6)
+            for document in documents:
+                pod=json.loads(document)
+                self.assertNotIn('nodeName',pod['spec'])
+                self.assertEqual(pod['spec']['nodeSelector'],{'pool-class':'full'})
+                self.assertEqual(pod['spec']['affinity'],full['spec']['tikv']['affinity'])
+                self.assertEqual(pod['metadata']['labels']['app.kubernetes.io/component'],'tikv')
+            self.assertNotIn('private simulator credential',(output/'scheduling-before.json').read_text())
+            self.assertEqual((output/'testbed.json').read_bytes(),original)
 
     def test_create_rejects_insufficient_or_invalid_accounting_without_submission(self):
         def resource(cpu=0,memory=0,disks=0):

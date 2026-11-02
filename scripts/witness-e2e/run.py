@@ -610,6 +610,53 @@ def worker_startup_config(logs):
     return records[0]
 
 
+def constrained_simulation_yaml(manifest, app, scheduled):
+    """Restore grouped TiKV placement constraints omitted by the native builder."""
+    expected = {item["name"] + "-tikv-" + str(index): item["spec"]["tikv"]
+                for item in manifest["items"] if item["type"] == "TIDB_CLUSTER"
+                for index in range(item["spec"].get("tikv", {}).get("replicas", 0))}
+    if not isinstance(scheduled, list) or not scheduled:
+        raise RuntimeError("native simulation omitted frozen TiKV Pods")
+    documents, names = [], set()
+    for row in scheduled:
+        if not isinstance(row, dict):
+            raise RuntimeError("invalid native Pod projection")
+        try:
+            pod = json.loads(row["rawPod"])
+            metadata, spec = pod["metadata"], pod["spec"]
+            name = metadata["name"]
+        except (KeyError, TypeError, ValueError) as error:
+            raise RuntimeError("native simulation omitted a valid raw Pod") from error
+        if (not isinstance(metadata, dict) or not isinstance(spec, dict)
+                or not isinstance(name, str) or name in names
+                or metadata.get("namespace") != app or row.get("name") != app + "/" + name
+                or pod.get("kind", "Pod") != "Pod" or pod.get("apiVersion", "v1") != "v1"):
+            raise RuntimeError("native simulation returned an invalid or foreign raw Pod")
+        names.add(name)
+        pod.update(apiVersion="v1", kind="Pod")
+        # Native results contain the first simulation's assigned node. It is
+        # not an input constraint or a hostname hint for the second simulation.
+        spec.pop("nodeName", None)
+        if name in expected:
+            frozen = expected[name]
+            labels = metadata.setdefault("labels", {})
+            if not isinstance(labels, dict):
+                raise RuntimeError("native TiKV Pod has invalid labels")
+            labels.update({"app.kubernetes.io/name": "tidb-cluster",
+                           "app.kubernetes.io/component": "tikv"})
+            for field in ("affinity", "nodeSelector"):
+                if field in frozen:
+                    spec[field] = frozen[field]
+                else:
+                    spec.pop(field, None)
+        documents.append(json.dumps(pod))
+    if not set(expected).issubset(names):
+        raise RuntimeError("native simulation omitted frozen TiKV Pods")
+    # JSON is valid YAML; individual documents avoid any YAML dependency or
+    # decoder-specific List expansion. This private payload is never persisted.
+    return "\n---\n".join(documents)
+
+
 class Experiment:
     def __init__(self, directory: Path):
         self.directory = directory.resolve()
@@ -793,6 +840,18 @@ class Experiment:
                             "/resourcepools/" + urllib.parse.quote(self.identity["pool"], safe="")
                             + "/simulate?failfast=false",
                             {"apps": [{"name": app, "testbed": manifest}]})
+        profile = shape(self.identity.get("shape", "legacy"))
+        if profile["group_size"] and isinstance(response, dict) and response.get("result") == "Success":
+            scheduled = response.get("scheduledPods")
+            unscheduled = response.get("unscheduledPods", {})
+            if (not isinstance(scheduled, dict) or set(scheduled) != {app}
+                    or not isinstance(unscheduled, dict) or set(unscheduled) - {app}
+                    or any(not isinstance(rows, list) or rows for rows in unscheduled.values())):
+                raise RuntimeError("invalid native scheduling simulation inventory")
+            payload = constrained_simulation_yaml(manifest, app, scheduled[app])
+            response = self.api("http://" + host + ":30017", "POST",
+                                "/resourcepools/" + urllib.parse.quote(self.identity["pool"], safe="")
+                                + "/simulate?failfast=false", {"apps": [{"name": app, "yaml": payload}]})
         if not isinstance(response, dict) or response.get("result") not in ("Success", "HasUnscheduledPods"):
             raise RuntimeError("invalid native scheduling simulation result")
         scheduled = response.get("scheduledPods", {})
@@ -817,10 +876,8 @@ class Experiment:
         evidence = {"at": utc(), "pool": self.identity["pool"], "result": response["result"],
                     "manifest_sha256": hashlib.sha256((self.directory / "testbed.json").read_bytes()).hexdigest(),
                     "scheduled": placed, "unscheduled": blocked, "allocated": False}
-        profile = shape(self.identity.get("shape", "legacy"))
         if profile["group_size"]:
-            # The native builder can omit component affinity in its synthetic
-            # Pods. Success alone is not proof of our distinct-host contract.
+            # Success still needs every frozen Store and its distinct host.
             expected = {app + "/" + item["name"] + "-tikv-" + str(index)
                         for item in manifest["items"] if item["type"] == "TIDB_CLUSTER"
                         for index in range(item["spec"].get("tikv", {}).get("replicas", 0))}
