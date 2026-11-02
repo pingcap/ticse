@@ -1807,22 +1807,15 @@ impl RaftWorker {
                     | CasualMessage::WitnessE2eRegionState { .. },
                 ) => true,
                 PeerMsg::RaftMessage(message) => {
-                    let raft = message.get_message();
                     let safe = !message.get_is_tombstone()
                         && !message.has_merge_target()
+                        && !message.has_extra_msg()
                         && fsm.peer.is_initialized()
-                        && fsm.peer.get_role() == raft::StateRole::Follower
-                        && raft.get_msg_type() == raft::eraftpb::MessageType::MsgHeartbeat
-                        && raft.get_entries().is_empty()
-                        && raft.get_term() == fsm.peer.term()
-                        && raft.get_from() == fsm.peer.leader_id()
-                        && raft.get_from() != raft::INVALID_ID
                         && message.get_to_peer().get_id() == fsm.peer.peer_id()
                         && message.get_region_epoch() == fsm.peer.region().get_region_epoch()
-                        && min(
-                            raft.get_commit(),
-                            fsm.peer.raft_group.raft.raft_log.last_index(),
-                        ) <= fsm.peer.raft_group.raft.raft_log.committed;
+                        && fsm
+                            .peer
+                            .prepare_frozen_witness_heartbeat(message.mut_message());
                     if safe && message.has_witness_log_pressure() {
                         message.mut_witness_log_pressure().clear_drain_plan();
                     }

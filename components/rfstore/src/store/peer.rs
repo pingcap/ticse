@@ -1962,6 +1962,32 @@ impl Peer {
         }
     }
 
+    /// Prepare a heartbeat while Store admission is frozen. A same-term ACK
+    /// to the known Full voter leader proves activity, not log persistence.
+    /// Postpone commit advancement until the funded IO window reopens. The
+    /// caller must still validate the outer peer/epoch/incarnation fence.
+    pub(crate) fn prepare_frozen_witness_heartbeat(&self, message: &mut eraftpb::Message) -> bool {
+        if self.get_role() != raft::StateRole::Follower
+            || message.get_msg_type() != MessageType::MsgHeartbeat
+            || !message.get_entries().is_empty()
+            || message.has_snapshot()
+            || message.get_from() != self.leader_id()
+            || message.get_term() != self.term()
+            || !self.region().get_peers().iter().any(|peer| {
+                peer.get_id() == message.get_from()
+                    && !peer.get_is_witness()
+                    && peer.get_role() == PeerRole::Voter
+            })
+        {
+            return false;
+        }
+        message.set_commit(cmp::min(
+            message.get_commit(),
+            self.raft_group.raft.raft_log.committed,
+        ));
+        true
+    }
+
     /// Bind the exact parked drain plan to the Store owner before Raft sees the
     /// leader packet. Messages without a plan remain ordinary heartbeats. Once
     /// bound, a retry cannot replace the plan or owner identity for this drain
@@ -1983,28 +2009,7 @@ impl Peer {
             });
         if let Some((owner, record)) = &matching_owner {
             if owner.phase(record.id()) != Some(DrainPhase::Active) {
-                let raft = message.get_message();
-                // Physical owner seal must not make the surviving Full
-                // leader lose quorum, including when the leader has committed
-                // an election no-op that W has not applied yet. A heartbeat
-                // response proves activity, not log persistence. Postpone its
-                // commit update until the original IO window reopens.
-                // Entries, snapshots, votes and term changes still wait.
-                let heartbeat = self.get_role() == raft::StateRole::Follower
-                    && raft.get_msg_type() == MessageType::MsgHeartbeat
-                    && raft.get_from() == self.leader_id()
-                    && raft.get_term() == self.term()
-                    && self.region().get_peers().iter().any(|peer| {
-                        peer.get_id() == raft.get_from()
-                            && !peer.get_is_witness()
-                            && peer.get_role() == PeerRole::Voter
-                    });
-                if heartbeat {
-                    let commit =
-                        cmp::min(raft.get_commit(), self.raft_group.raft.raft_log.committed);
-                    message.mut_message().set_commit(commit);
-                }
-                return heartbeat;
+                return self.prepare_frozen_witness_heartbeat(message.mut_message());
             }
         }
         if !message.has_witness_log_pressure()
