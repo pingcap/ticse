@@ -5360,6 +5360,7 @@ fn test_follower_recovery_owner_hands_off_to_full_missing_from_stale_configurati
 
 #[test]
 fn test_current_member_role_overrides_cached_full_leader_hint() {
+    set_properties(Some(GroupProperties::default()));
     let (mut fsm, _ctx, _directory) = build_witness_gc_env();
     fsm.peer.raft_group.raft.state = Follower;
     fsm.peer.raft_group.raft.leader_id = 2;
