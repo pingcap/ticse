@@ -543,16 +543,19 @@ fn test_log_store_hands_off_to_new_full_leader_with_stale_configuration_without_
     // Replace a Full while W misses the configuration entries. Heartbeats
     // still reveal the new leader, whose ID is absent from W's local members.
     let block_logs = Arc::new(AtomicBool::new(true));
-    cluster.sim.wl().add_recv_filter(
-        2,
-        Box::new(
-            RegionPacketFilter::new(region_id, 2)
-                .direction(Direction::Recv)
-                .msg_type(MessageType::MsgAppend)
-                .msg_type(MessageType::MsgSnapshot)
-                .when(block_logs.clone()),
-        ),
-    );
+    // Filter on the Full senders so restarting W cannot reset the blockade.
+    for sender in [1, 3, 4] {
+        cluster.sim.wl().add_send_filter(
+            sender,
+            Box::new(
+                RegionPacketFilter::new(region_id, 2)
+                    .direction(Direction::Recv)
+                    .msg_type(MessageType::MsgAppend)
+                    .msg_type(MessageType::MsgSnapshot)
+                    .when(block_logs.clone()),
+            ),
+        );
+    }
     pd.must_add_peer(region_id, new_peer(4, 4));
     cluster.must_transfer_leader(region_id, new_peer(4, 4));
     pd.must_remove_peer(region_id, new_peer(1, 1));
