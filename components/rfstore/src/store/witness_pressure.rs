@@ -506,14 +506,17 @@ impl WitnessPressure {
         let level = if !report.get_raft_disk_space_known()
             || retained.is_some_and(|bytes| bytes >= cfg.witness_log_retention_hard_limit.0)
             || available.is_some_and(|bytes| bytes <= cfg.witness_control_reserve.0)
-            || used_percent.is_some_and(|used| used >= cfg.witness_raft_disk_gc_high_watermark)
+            || used_percent
+                .is_some_and(|used| used >= cfg.witness_raft_disk_pressure_high_watermark)
         {
             WitnessLogPressureLevel::PressureCritical
         } else if retained.is_some_and(|bytes| bytes >= cfg.witness_log_retention_soft_limit.0)
             || available
                 .is_some_and(|bytes| bytes <= cfg.witness_control_reserve.0.saturating_mul(2))
             || used_percent.is_some_and(|used| {
-                used >= cfg.witness_raft_disk_gc_high_watermark.saturating_sub(5)
+                used >= cfg
+                    .witness_raft_disk_pressure_high_watermark
+                    .saturating_sub(5)
             })
         {
             WitnessLogPressureLevel::PressureFlush
@@ -1498,6 +1501,79 @@ mod tests {
     }
 
     #[test]
+    fn test_online_gc_watermark_keeps_business_pressure_and_critical_relief_unchanged() {
+        let mut cfg = Config::default();
+        let epoch = epoch();
+        let mut leader = WitnessPressure::default();
+        let mut witness = WitnessPressure::default();
+        let (sample, received) = witness.start_sample(Duration::ZERO).unwrap();
+        witness.complete_sample(
+            sample,
+            received,
+            WitnessResourceSample {
+                usage: Some(rfengine::RetainedLogUsage {
+                    checkpoint_index: 10,
+                    last_index: 11,
+                    truncated_index: 5,
+                    bytes_after_checkpoint: 1,
+                    ..Default::default()
+                }),
+                available: Some(cfg.witness_control_reserve.0 * 4),
+                used_percent: Some(50),
+            },
+        );
+
+        // A lower GC trigger reclaims optional history without fabricating a
+        // critical resource episode. Full receives fresh nonces throughout.
+        for watermark in [90, 1, 90] {
+            cfg.witness_raft_disk_gc_high_watermark = watermark;
+            cfg.validate_witness_pressure().unwrap();
+            assert_eq!(witness.should_gc_checkpointed_prefix(&cfg), watermark == 1);
+            let request = leader.request(9, &epoch);
+            witness.receive_request(9, &epoch, &request);
+            let response = witness
+                .response(9, &epoch, 11, progress(10, 10, 0), &cfg)
+                .unwrap();
+            assert_eq!(
+                response.get_level(),
+                WitnessLogPressureLevel::PressureNormal
+            );
+            assert_eq!(
+                leader.receive_report(4, 9, &epoch, &response, &cfg),
+                ReportStatus::Accepted
+            );
+            assert!(!leader.blocks_business());
+        }
+
+        // Real known-space pressure still latches. Changing retention policy
+        // cannot clear it, even if a purported Normal reply uses a fresh nonce.
+        let request = leader.request(9, &epoch);
+        let critical = report(
+            &request,
+            WitnessLogPressureLevel::PressureCritical,
+            1,
+            Some(cfg.witness_control_reserve.0 * 4),
+        );
+        assert_eq!(
+            leader.receive_report(4, 9, &epoch, &critical, &cfg),
+            ReportStatus::Accepted
+        );
+        cfg.witness_raft_disk_gc_high_watermark = 1;
+        let request = leader.request(9, &epoch);
+        let unchanged = report(
+            &request,
+            WitnessLogPressureLevel::PressureNormal,
+            1,
+            Some(cfg.witness_control_reserve.0 * 4),
+        );
+        assert_eq!(
+            leader.receive_report(4, 9, &epoch, &unchanged, &cfg),
+            ReportStatus::Accepted
+        );
+        assert!(leader.blocks_business());
+    }
+
+    #[test]
     fn test_checkpointed_history_waits_for_disk_high_watermark() {
         let cfg = Config::default();
         let epoch = epoch();
@@ -1578,6 +1654,16 @@ mod tests {
         assert!(invalid.validate_witness_pressure().is_err());
         invalid.witness_raft_disk_gc_high_watermark = 100;
         assert!(invalid.validate_witness_pressure().is_err());
+        let mut invalid = cfg.clone();
+        invalid.witness_raft_disk_pressure_high_watermark = 0;
+        assert!(invalid.validate_witness_pressure().is_err());
+        invalid.witness_raft_disk_pressure_high_watermark = 100;
+        assert!(invalid.validate_witness_pressure().is_err());
+        invalid.witness_raft_disk_pressure_high_watermark = 89;
+        assert!(invalid.validate_witness_pressure().is_err());
+        invalid.witness_raft_disk_gc_high_watermark = 99;
+        invalid.witness_raft_disk_pressure_high_watermark = 99;
+        invalid.validate_witness_pressure().unwrap();
         let mut invalid = cfg.clone();
         invalid.witness_control_reserve = ReadableSize(
             invalid.witness_uncommitted_size_limit.0

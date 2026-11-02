@@ -283,7 +283,7 @@ mod tests {
                 .unwrap();
 
             // Use the online schema/diff, not a direct Config mutation.
-            for watermark in [1, 99, 90] {
+            for watermark in [1, 89, 90] {
                 let before = manager.get_config();
                 let mut candidate = before.clone();
                 candidate.witness_raft_disk_gc_high_watermark = watermark;
@@ -295,7 +295,7 @@ mod tests {
 
             let before = manager.get_config();
             let pool_size = pool.get_pool_size();
-            for invalid in [0, 100, u64::MAX] {
+            for invalid in [0, 91, 99, 100, u64::MAX] {
                 let mut candidate = before.clone();
                 candidate.witness_raft_disk_gc_high_watermark = invalid;
                 candidate.apply_batch_system.pool_size = pool_size + 1;

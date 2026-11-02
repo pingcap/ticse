@@ -84,7 +84,11 @@ For low-density runs, `fault_runtime.py prepare --directory "$OWNED_RUN"`
 temporarily sets `spec.paused=true` only on the owned service TiDBClusters and
 rolls their existing StatefulSets onto a signal-forwarding shell. PD scheduling
 continues; only those TiDBClusters' Operator reconciliation is paused. The shell
-runs the unchanged original startup script as a child. The operation verifies
+runs the service as a child. TiKV uses a private mode-600 copy of the Operator
+configuration and a startup-script copy changing only that config path; online
+updates must succeed completely, including writing the file. The wrapper
+requires exactly one config reference and removes its copies on exit. PD keeps
+its original startup command. The operation verifies
 the actual binary source and child PID and preserves images, requests, PVCs and
 Store identity. It journals original commands, rolling strategies, cluster UIDs
 and reconciliation settings before mutation. It does not allocate resources.
@@ -122,6 +126,10 @@ waits for an unpinned durable checkpoint and temporarily sets the online
 restores the exact original watermark, and requires normal resource admission
 and no active Store recovery owner before stopping the original Full/PD.
 SafeMax, topology pins and physical IO budgets stay active throughout.
+The restart-only `witness-raft-disk-pressure-high-watermark` independently
+governs admission; GC timing must not exceed it. Lowering retention timing
+must not create a critical business-pressure latch. Older images without this
+separation fail preparation before any policy change.
 The original policy is journaled before the POST; cleanup restores it even
 after a lost reply. Following a controller crash, run
 `python3 scripts/witness-e2e/run.py restore-gc-policy --directory "$RUN_DIR"`

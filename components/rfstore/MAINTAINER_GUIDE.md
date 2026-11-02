@@ -1593,8 +1593,10 @@ Log GC.
 - `witness_raft_disk_gc_high_watermark` defaults to 90 percent. A fresh async
   Raft-device sample at or above it, or with free bytes no greater than twice
   `witness_control_reserve`, lets a follower W reclaim only its checkpointed
-  prefix. Watermark values must be in `[1, 99]` and may change online. They also
-  govern pressure-based business admission, so lower values can stop new writes.
+  prefix. Values are in `[1, 99]`, may change online, and must not exceed the
+  restart-only `witness_raft_disk_pressure_high_watermark` (default 90), which
+  separately governs business admission. Lowering GC timing must not fabricate
+  a critical episode; Full still requires real relief to clear a critical latch.
   Updates preserve SafeMax, all pins and the physical owner quote. The read-only
   witness status reports the current trigger, resource health and GC blockers;
   it never schedules a sample or authorizes truncation.

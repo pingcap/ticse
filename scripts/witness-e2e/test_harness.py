@@ -2912,7 +2912,8 @@ class RuntimeTests(unittest.TestCase):
                         if value==1 and failure=='lost-reply':raise RuntimeError('lost update reply')
                         return ''
                     return {'raftstore':{'store-capability':'log-only',
-                            'witness-raft-disk-gc-high-watermark':flags['watermark']}}
+                            'witness-raft-disk-gc-high-watermark':flags['watermark'],
+                            'witness-raft-disk-pressure-high-watermark':90}}
                 def local(*args):
                     normal=flags['watermark']==90
                     if normal and flags['lowered']:

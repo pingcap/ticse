@@ -6049,7 +6049,7 @@ fn test_witness_gc_watermark_update_preserves_data_control_and_recovery_pins() {
     let raft = ctx.global.engines.raft.clone();
     // A safe checkpoint authorizes truncation but does not force it while the
     // Raft device remains below the configured high watermark.
-    set_witness_raft_disk_used_percent(&mut fsm, ctx.cfg.witness_raft_disk_gc_high_watermark - 1);
+    set_witness_raft_disk_used_percent(&mut fsm, ctx.cfg.witness_raft_disk_gc_high_watermark - 10);
     run_witness_gc_tick(&mut fsm, &mut ctx);
     assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
     let before = status(&mut fsm, &mut ctx);
@@ -6059,9 +6059,10 @@ fn test_witness_gc_watermark_update_preserves_data_control_and_recovery_pins() {
 
     // A live policy update can request reclamation using the same fresh disk
     // sample. It changes neither the checkpoint nor any recovery/topology pin.
-    ctx.cfg.witness_raft_disk_gc_high_watermark -= 1;
+    ctx.cfg.witness_raft_disk_gc_high_watermark -= 10;
     let updated = status(&mut fsm, &mut ctx);
     assert!(updated.requested_by_disk_pressure);
+    assert!(updated.resources_normal);
     assert_eq!(updated.safe_max_index, before.safe_max_index);
     // A W leader pins the recovery suffix, even under extreme size pressure.
     ctx.cfg.raft_log_gc_size_limit = Some(tikv_util::config::ReadableSize(1));

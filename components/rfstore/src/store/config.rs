@@ -582,9 +582,14 @@ pub struct Config {
     /// truncate its optional checkpointed log prefix. Low absolute free space
     /// can trigger the same reclaim before this percentage on a small device.
     /// The safety boundary is still the persisted ShardMeta/control SafeMax.
-    /// Online changes also update pressure-based business admission; they do
-    /// not change reserved physical IO budgets or any truncation pin.
+    /// Online changes affect retention timing, not business admission. GC
+    /// must become eligible no later than the fixed pressure high watermark.
     pub witness_raft_disk_gc_high_watermark: u64,
+    /// Raft-device used percentage that closes business admission. Keep this
+    /// restart-only: a Full's critical latch needs actual resource relief,
+    /// and cannot be cleared by raising an online retention threshold.
+    #[online_config(skip)]
+    pub witness_raft_disk_pressure_high_watermark: u64,
     /// Deterministic Raft-device `(capacity, available)` for tests that do not
     /// exercise disk pressure. This keeps unrelated witness tests independent
     /// of the host running them; production builds always sample the device.
@@ -936,6 +941,7 @@ impl Default for Config {
             witness_control_reserve: ReadableSize::gb(1),
             witness_pressure_sample_interval: ReadableDuration::secs(1),
             witness_raft_disk_gc_high_watermark: 90,
+            witness_raft_disk_pressure_high_watermark: 90,
             #[cfg(any(test, feature = "testexport"))]
             witness_disk_stats_for_test: Some((ReadableSize::gb(100).0, ReadableSize::gb(100).0)),
             raft_log_gc_size_limit: Some(ReadableSize::mb(32)),
@@ -1066,6 +1072,9 @@ impl Config {
             || self.witness_control_reserve.0 == 0
             || self.witness_pressure_sample_interval.0.is_zero()
             || !(1..100).contains(&self.witness_raft_disk_gc_high_watermark)
+            || !(1..100).contains(&self.witness_raft_disk_pressure_high_watermark)
+            || self.witness_raft_disk_gc_high_watermark
+                > self.witness_raft_disk_pressure_high_watermark
         {
             return Err(box_err!(
                 "invalid witness pressure policy or protocol-v2 business/in-flight ceilings"

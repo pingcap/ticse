@@ -31,8 +31,10 @@ def wrapped_command(original):
                ["/bin/sh", "/usr/local/bin/pd_start_script.sh"])
     if original not in allowed:
         raise RuntimeError("unrecognized service startup command; refusing to wrap it")
+    service = (["--writable-tikv-config", "/etc/tikv/tikv.toml", *original]
+               if original == allowed[0] else original)
     return ["/bin/sh", "-c", (ROOT / "test-init.sh").read_text(),
-            "witness-e2e-test-init", *original]
+            "witness-e2e-test-init", *service]
 
 
 class FaultRuntime:

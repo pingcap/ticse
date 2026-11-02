@@ -167,6 +167,36 @@ class FaultRuntimeTests(unittest.TestCase):
         result = subprocess.run(['/bin/sh', str(fault_runtime.ROOT / 'test-init.sh'), '/bin/sh', '-c', 'exit 7'])
         self.assertEqual(result.returncode, 7)
 
+    def test_init_updates_a_private_copy_and_preserves_read_only_operator_config(self):
+        with tempfile.TemporaryDirectory() as raw:
+            directory=Path(raw);config=directory/'operator.toml';startup=directory/'start.sh'
+            observed=directory/'observed.toml'
+            config.write_text('watermark=90\n');config.chmod(0o444)
+            startup.write_text('ARGS="--keep-flag \\\n--config='+str(config)+'\n"\n'
+                'for arg in $ARGS; do\ncase "$arg" in --config=*) config=${arg#--config=};; esac\ndone\n'
+                'printf "%s\\n" "$config"\nprintf "watermark=1\\n" >> "$config"\n'
+                'cp "$config" "'+str(observed)+'"\nexit 7\n')
+            result=subprocess.run(['/bin/sh',str(fault_runtime.ROOT/'test-init.sh'),
+                '--writable-tikv-config',str(config),'/bin/sh',str(startup)],capture_output=True,text=True)
+            self.assertEqual(result.returncode,7,result.stderr)
+            actual=Path(result.stdout.strip())
+            self.assertTrue(str(actual).startswith('/tmp/witness-e2e-config.'))
+            self.assertFalse(actual.exists(),'private configuration must be removed after service exit')
+            self.assertEqual(config.read_text(),'watermark=90\n')
+            self.assertEqual(config.stat().st_mode & 0o777,0o444)
+            self.assertEqual(observed.read_text(),'watermark=90\nwatermark=1\n')
+
+    def test_init_rejects_ambiguous_config_paths_before_starting_service(self):
+        for references in (0,2):
+            with self.subTest(references=references), tempfile.TemporaryDirectory() as raw:
+                directory=Path(raw);config=directory/'operator.toml';startup=directory/'start.sh'
+                marker=directory/'service-started';config.write_text('watermark=90\n')
+                startup.write_text(('# --config='+str(config)+'\n')*references+'touch "'+str(marker)+'"\n')
+                result=subprocess.run(['/bin/sh',str(fault_runtime.ROOT/'test-init.sh'),
+                    '--writable-tikv-config',str(config),'/bin/sh',str(startup)],capture_output=True,text=True)
+                self.assertNotEqual(result.returncode,0)
+                self.assertFalse(marker.exists())
+
     def test_ready_pod_waits_for_the_service_startup_script(self):
         with tempfile.TemporaryDirectory() as raw:
             experiment, resources, events = self.fixture(Path(raw))

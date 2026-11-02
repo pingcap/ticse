@@ -3033,8 +3033,11 @@ echo resumed'''
         url = "http://" + store["status_address"].removeprefix("http://") + "/config"
         config = self.http(url).get("raftstore", {})
         value = config.get("witness-raft-disk-gc-high-watermark")
+        pressure = config.get("witness-raft-disk-pressure-high-watermark")
         if (config.get("store-capability") != "log-only" or isinstance(value, bool)
-                or not isinstance(value, int) or not 1 <= value < 100):
+                or not isinstance(value, int) or not 1 <= value < 100
+                or isinstance(pressure, bool) or not isinstance(pressure, int)
+                or not value <= pressure < 100):
             raise RuntimeError("invalid live LogOnly GC watermark configuration")
         return value
 
@@ -3114,8 +3117,9 @@ echo resumed'''
                    "store_id": store_id, "region_id": region_id, "follower_last_index": follower_last_index}
         self.save(WITNESS_GC_JOURNAL, journal)
         try:
-            # All SQL/prewrite/flush work is complete. Lowering this policy also
-            # affects business admission, so never enter the outage with it set.
+            # All SQL/prewrite/flush work is complete. Retention timing is
+            # independent of admission; restore the original policy before
+            # entering the measured recovery window.
             self.update_witness_gc_watermark(store_id, 1)
             journal.update(state="lowered")
             self.save(WITNESS_GC_JOURNAL, journal)

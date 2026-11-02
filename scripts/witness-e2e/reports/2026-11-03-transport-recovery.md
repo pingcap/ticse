@@ -126,7 +126,29 @@ Legacy、Full和LogOnly均在发布配置、调整线程池前拒绝非法值；
 用于该确切runtime源码，未更新共享daily标签。原环境已恢复测试包装器及
 Operator reconciliation，恢复前后6行基线checksum均为4239927；随后原地滚动
 升级仍须校验registry leaf及每个TiKV/worker的实际binary source。
-截至本节记录时，新镜像仍在构建；上述本机与离线结果不计入真实snapshot通过。
+该镜像已构建成功，并于2026-11-02 22:29:05 UTC完成原地升级；五个TiKV及
+worker的实际binary source/digest、原Store ID、capability和基线均核对通过。
+AMD64 leaf为`sha256:91f93b2e103db300cd9855c81b8bdf9d16232bb7e28d4e0c590698acb64a7f73`。
+新runtime的retained-log PD-down用例也再次通过。
+
+### 本轮snapshot准备失败与修复
+
+新用例在原主和PD停止前失败。Full重启隔离后的last index为159，W checkpoint
+为171、control为172、truncated仍为5。配置POST返回500：Operator挂载的原始
+配置目录只读，而现有ConfigController先发布内存配置，再尝试写文件。因此不能
+把该POST视为完整成功，也未形成真实日志缺口。
+
+将GC水位恢复为90后，Full仍以`witness retained-log pressure`拒绝预写事务的
+rollback。原有critical解除规则要求真实资源改善，恢复策略值本身不构成改善。
+常规Full flush未解除该锁存；随后逐个滚动重启准确的两个Full，核对原Store及
+已应用数据，再完成普通rollback。事务journal已为cleaned，GC策略已恢复90，
+没有遗留进程停止或网络隔离。该次driver仍保留失败，未改写为通过。
+
+后续修复将在线GC时机与启动时业务压力水位分开，两者默认仍为90，且GC水位
+不能晚于压力水位；不放宽原critical解除规则或物理预算。测试包装器使用私有
+mode-600可写配置副本，仅替换原启动脚本中唯一的配置路径。原ConfigMap、
+其他启动参数和服务源码保持原值；HTTP配置更新仍必须完整成功。
+这些修复的验证及真实snapshot复测尚待执行。
 
 ## 环境与剩余验收
 
