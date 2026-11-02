@@ -1965,11 +1965,13 @@ impl Peer {
     /// Bind the exact parked drain plan to the Store owner before Raft sees the
     /// leader packet. Messages without a plan remain ordinary heartbeats. Once
     /// bound, a retry cannot replace the plan or owner identity for this drain
-    /// episode.
+    /// episode. While physical reclamation freezes the owner, cap a known
+    /// Full leader's heartbeat at the local commit to preserve quorum without
+    /// generating an unfunded persistent Ready.
     pub(crate) fn bind_witness_drain_owner(
         &mut self,
         ctx: &RaftContext,
-        message: &RaftMessage,
+        message: &mut RaftMessage,
     ) -> bool {
         let matching_owner = ctx
             .global
@@ -1983,20 +1985,26 @@ impl Peer {
             if owner.phase(record.id()) != Some(DrainPhase::Active) {
                 let raft = message.get_message();
                 // Physical owner seal must not make the surviving Full
-                // leader lose quorum. Only a same-term heartbeat from the
-                // known leader that cannot advance the local commit is
-                // side-effect-free. The leader may advertise a newer commit
-                // than W's last log; Raft caps that value at local last_index,
-                // so it is still safe when W has no uncommitted suffix.
-                // Entries, snapshots, votes and effective term/commit changes
-                // wait for owner removal and then retry normally.
-                return raft.get_msg_type() == MessageType::MsgHeartbeat
+                // leader lose quorum, including when the leader has committed
+                // an election no-op that W has not applied yet. A heartbeat
+                // response proves activity, not log persistence. Postpone its
+                // commit update until the original IO window reopens.
+                // Entries, snapshots, votes and term changes still wait.
+                let heartbeat = self.get_role() == raft::StateRole::Follower
+                    && raft.get_msg_type() == MessageType::MsgHeartbeat
                     && raft.get_from() == self.leader_id()
                     && raft.get_term() == self.term()
-                    && cmp::min(
-                        raft.get_commit(),
-                        self.raft_group.raft.raft_log.last_index(),
-                    ) <= self.raft_group.raft.raft_log.committed;
+                    && self.region().get_peers().iter().any(|peer| {
+                        peer.get_id() == raft.get_from()
+                            && !peer.get_is_witness()
+                            && peer.get_role() == PeerRole::Voter
+                    });
+                if heartbeat {
+                    let commit =
+                        cmp::min(raft.get_commit(), self.raft_group.raft.raft_log.committed);
+                    message.mut_message().set_commit(commit);
+                }
+                return heartbeat;
             }
         }
         if !message.has_witness_log_pressure()

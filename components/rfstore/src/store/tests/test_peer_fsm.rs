@@ -5813,9 +5813,9 @@ fn check_witness_owner_gc_and_seal(scenario: OwnerGcScenario) {
     assert!(io_receiver.try_recv().is_err());
     fsm.peer.need_campaign = false;
 
-    // Sealing keeps current Full-leader heartbeats alive for quorum when the
-    // advertised commit is beyond W's log and therefore cannot advance local
-    // durable state. It still rejects anything that could move durable state.
+    // Sealing keeps Full's quorum alive even if its new-term no-op has
+    // committed while W still has an uncommitted tail. Postpone the advertised
+    // commit, preserving the frozen durable frontier and finite IO budget.
     let committed = fsm.peer.raft_group.raft.raft_log.committed;
     let last_index = fsm.peer.raft_group.raft.raft_log.last_index();
     assert!(committed < last_index);
@@ -5825,9 +5825,6 @@ fn check_witness_owner_gc_and_seal(scenario: OwnerGcScenario) {
         .set_msg_type(MessageType::MsgHeartbeat);
     heartbeat.mut_message().set_from(2);
     heartbeat.mut_message().set_term(fsm.peer.term());
-    heartbeat.mut_message().set_commit(committed);
-    assert!(fsm.peer.bind_witness_drain_owner(&ctx, &heartbeat));
-
     // Do not process the queued IO seal or Ready callbacks. A safe heartbeat
     // ACK must still reach Full immediately, preserving quorum throughout
     // physical reclamation without consuming more owner IO.
@@ -5836,40 +5833,50 @@ fn check_witness_owner_gc_and_seal(scenario: OwnerGcScenario) {
     ctx.global.trans = Box::new(transport);
     let pending_callbacks = ctx.persist_readies.len();
     fsm.peer.last_applying_idx = fsm.peer.get_store().raft_state.last_preprocessed_index;
-    fsm.peer
-        .step(&mut ctx, heartbeat.get_message().clone())
-        .unwrap();
-    fsm.peer.handle_raft_ready(&mut ctx, None);
-    let messages = sent_messages.lock().unwrap();
-    assert_eq!(messages.len(), 1);
-    let ack = messages[0].get_message();
-    assert_eq!(ack.get_msg_type(), MessageType::MsgHeartbeatResponse);
-    assert_eq!(ack.get_from(), fsm.peer.peer_id());
-    assert_eq!(ack.get_to(), 2);
-    assert_eq!(ack.get_term(), fsm.peer.term());
-    assert_eq!(ctx.persist_readies.len(), pending_callbacks + 1);
-    assert!(ctx.persist_readies.last().unwrap().raft_messages.is_empty());
-    assert!(ctx.raft_wb.is_empty());
-    assert!(io_receiver.try_recv().is_err());
-    assert_eq!(owner.phase(owner_id), frozen_phase);
-    assert_eq!(
-        owner.record().unwrap().io_used().ready_batches,
-        if recovery { 2 } else { 1 }
-    );
-    drop(messages);
+    for (round, advertised) in [committed, committed + 1, last_index + 1]
+        .into_iter()
+        .enumerate()
+    {
+        heartbeat.mut_message().set_commit(advertised);
+        assert!(fsm.peer.bind_witness_drain_owner(&ctx, &mut heartbeat));
+        assert_eq!(heartbeat.get_message().get_commit(), committed);
+        fsm.peer
+            .step(&mut ctx, heartbeat.get_message().clone())
+            .unwrap();
+        fsm.peer.handle_raft_ready(&mut ctx, None);
+        let messages = sent_messages.lock().unwrap();
+        assert_eq!(messages.len(), round + 1);
+        let ack = messages[round].get_message();
+        assert_eq!(ack.get_msg_type(), MessageType::MsgHeartbeatResponse);
+        assert_eq!(ack.get_from(), fsm.peer.peer_id());
+        assert_eq!(ack.get_to(), 2);
+        assert_eq!(ack.get_term(), fsm.peer.term());
+        assert_eq!(ctx.persist_readies.len(), pending_callbacks + round + 1);
+        assert!(ctx.persist_readies.last().unwrap().raft_messages.is_empty());
+        assert!(ctx.raft_wb.is_empty());
+        assert!(io_receiver.try_recv().is_err());
+        assert_eq!(fsm.peer.raft_group.raft.raft_log.committed, committed);
+        assert_eq!(fsm.peer.raft_group.raft.raft_log.last_index(), last_index);
+        assert_eq!(owner.phase(owner_id), frozen_phase);
+        assert_eq!(
+            owner.record().unwrap().io_used().ready_batches,
+            if recovery { 2 } else { 1 }
+        );
+    }
 
-    heartbeat.mut_message().set_commit(committed + 1);
-    assert!(!fsm.peer.bind_witness_drain_owner(&ctx, &heartbeat));
-
-    // Once recovery has committed the complete local suffix, a newer leader
-    // commit is capped at last_index and cannot change W's HardState.
-    fsm.peer.raft_group.raft.raft_log.committed = last_index;
-    heartbeat.mut_message().set_commit(last_index + 1);
-    assert!(fsm.peer.bind_witness_drain_owner(&ctx, &heartbeat));
+    // A wrong leader or term must not borrow this state-free heartbeat path.
+    for (from, term) in [(3, fsm.peer.term()), (2, fsm.peer.term() + 1)] {
+        let mut invalid = heartbeat.clone();
+        invalid.mut_message().set_from(from);
+        invalid.mut_message().set_term(term);
+        invalid.mut_message().set_commit(last_index + 1);
+        assert!(!fsm.peer.bind_witness_drain_owner(&ctx, &mut invalid));
+        assert_eq!(invalid.get_message().get_commit(), last_index + 1);
+    }
 
     let mut append = heartbeat.clone();
     append.mut_message().set_msg_type(MessageType::MsgAppend);
-    assert!(!fsm.peer.bind_witness_drain_owner(&ctx, &append));
+    assert!(!fsm.peer.bind_witness_drain_owner(&ctx, &mut append));
 
     mark_shutdown();
 }

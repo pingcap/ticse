@@ -29,6 +29,10 @@ ancestor election once control apply covers commit, retaining any uncommitted
 tail. Both handoff and retirement still require physical seal, complete
 next-window funding and all-copy clear; failed rollover preserves the old
 budget. Restart reconstructs an ancestor demand through retransmission.
+During physical seal, same-term heartbeats from the known Full voter leader
+keep quorum alive. Their commit is capped at W's frozen local commit before
+Raft step; the ACK cannot certify log persistence or advance control apply.
+Append, snapshot, election and term changes still wait for the funded window.
 
 After selection, both Full-drain and recovery-only owners use the same Store
 dispatch fence: only the active source peer may produce persistent work.

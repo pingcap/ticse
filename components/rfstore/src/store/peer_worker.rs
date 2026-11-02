@@ -5329,7 +5329,7 @@ mod tests {
             fsm.peer.mut_store().set_region(region);
             fsm.peer.witness_pressure = Some(Box::default());
         }
-        let (message, plan_id) = test_pre_step_heartbeat_with_plan(&peer);
+        let (mut message, plan_id) = test_pre_step_heartbeat_with_plan(&peer);
         let mut fsm = peer.peer_fsm.lock().unwrap();
         let region = fsm.peer.region().clone();
         let term = fsm.peer.term();
@@ -5358,7 +5358,7 @@ mod tests {
         )
         .unwrap();
         owner.try_select(candidate, &engine).unwrap();
-        assert!(fsm.peer.bind_witness_drain_owner(&worker.ctx, &message));
+        assert!(fsm.peer.bind_witness_drain_owner(&worker.ctx, &mut message));
         let response = fsm
             .peer
             .witness_pressure

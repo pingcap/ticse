@@ -1899,7 +1899,7 @@ impl<'a> PeerMsgHandler<'a> {
             self.on_force_switch_mem_table(0, Callback::None);
             super::metrics::WITNESS_PRESSURE_FLUSH_REQUESTS.inc();
         }
-        if !self.fsm.peer.bind_witness_drain_owner(self.ctx, &msg) {
+        if !self.fsm.peer.bind_witness_drain_owner(self.ctx, &mut msg) {
             warn!(
                 "drop witness drain message whose plan is not bound to the Store owner";
                 "tag" => self.peer.tag(),

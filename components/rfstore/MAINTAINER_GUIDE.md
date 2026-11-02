@@ -1655,8 +1655,11 @@ request is volatile and must be reconstructed after restart; failed rollover
 retains the original quota. A validated vote arriving during seal may occupy
 that same single slot, but an ancestor demand replaces it to avoid inversion.
 Full-drain retirement and snapshot/GC safety bounds remain stricter.
-While an owner is frozen, only same-term heartbeats from the known Full leader
-whose effective commit cannot advance local state may enter Raft. Their
+While an owner is frozen, only same-term heartbeats from the known Full voter
+leader may enter the follower's Raft. Cap their advertised commit at W's local
+commit, including when an uncommitted tail is retained, so they cannot generate
+an unfunded persistent Ready. Heartbeat ACKs prove activity, not persistence.
+Their
 state-free heartbeat responses bypass the slow physical-seal IO queue, while
 empty Ready persistence callbacks retain their original order. This keeps
 Full's quorum alive without allowing new owner writes or early persistence
