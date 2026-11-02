@@ -1246,7 +1246,8 @@ impl StoreDrainOwner {
     }
 
     /// Request a recovery-only handoff to a distinct ancestor Region. The
-    /// caller validates both the local parent lineage and election envelope.
+    /// caller validates local parent lineage and either the election envelope
+    /// or the ancestor's live temporary-leader tick.
     pub(crate) fn request_parent_recovery(&self, id: Uuid, parent: u64) -> bool {
         let mut guard = self.owner.lock().unwrap();
         let Some(current) = guard.as_mut().filter(|current| {

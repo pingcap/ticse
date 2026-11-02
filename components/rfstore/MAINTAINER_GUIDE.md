@@ -1651,17 +1651,20 @@ repairing it. A replacement Full leader may be absent from lagging local
 membership: for recovery-only handoff, use the current leader's cached peer hint
 when local metadata has no such ID. A known local learner/W overrides that hint.
 This is not membership evidence for GC or typed transfer. A dependent candidate
-may likewise yield to a validated ancestor election. Both paths retain the
+may yield to an ancestor election or temporary-leader tick. Never-funded claims
+return the held bundle via unpublished cancellation; published paths retain the
 uncommitted tail and require physical rollover.
 Follower recovery handoff also requires a real current-term Full leader
 Append/Heartbeat within one election timeout. Wall-clock expiry continues
 during seal: a dead leader ID and another peer's repeated votes must not keep
 resealing the next window and starve W's own election.
-That election is held with a peer/term/epoch/incarnation fence and runs first
+That recovery control has a peer/term/epoch/incarnation fence and runs first
 after physical seal, complete next-window funding and all-copy clear. The
 request is volatile and must be reconstructed after restart; failed rollover
 retains the original quota. A validated vote arriving during seal may occupy
 that same single slot, but an ancestor demand replaces it to avoid inversion.
+Campaigns and temporary leaders consume held idle credit even after resource
+relief, so a dependent cannot retake it while ancestor transfer replies wait.
 Full-drain retirement and snapshot/GC safety bounds remain stricter.
 If that Full's membership/epoch is ahead, its current-term heartbeat can still
 schedule a rate-limited local disk sample. It cannot acknowledge the mismatched

@@ -1400,6 +1400,21 @@ impl<'a> PeerMsgHandler<'a> {
             recovery_only
                 && super::witness_admission::witness_has_parent_region(&self.peer, *parent)
         });
+        if parent_recovery.is_some()
+            && owner.phase(record.id()) == Some(DrainPhase::Active)
+            && record.io_used().ready_batches == 0
+        {
+            // A stable candidate can select the idle window without producing
+            // a Ready. Return only this never-funded claim so the ancestor can
+            // resume; the existing cancellation proof retains the whole bundle
+            // and rejects every publishing/durable owner.
+            assert!(
+                owner
+                    .cancel_unpublished(record.id())
+                    .expect("cancel unused dependent witness recovery window")
+            );
+            return true;
+        }
         let follows_full = self.peer.get_role() == raft::StateRole::Follower
             && self.peer.region().get_peers().iter().any(|peer| {
                 peer.get_id() == leader_id

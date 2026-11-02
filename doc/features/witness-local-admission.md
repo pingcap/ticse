@@ -32,9 +32,11 @@ Handoff also requires actual current-term leader Append/Heartbeat activity
 within one election timeout, measured by wall clock while seal pauses ticks.
 A stale leader ID or a lagging Full's votes cannot cause repeated resealing
 that prevents W from campaigning in its retained recovery window.
-A dependent candidate can yield to a validated
-ancestor election once control apply covers commit, retaining any uncommitted
-tail. Both handoff and retirement still require physical seal, complete
+A dependent candidate can yield to a validated ancestor election or a live
+temporary ancestor leader's tick. A never-funded selection returns its whole
+idle bundle through the existing unpublished-cancellation proof. Published
+owners wait until control apply covers commit, retaining any uncommitted
+tail. Both published handoff and retirement require physical seal, complete
 next-window funding and all-copy clear; failed rollover preserves the old
 budget. Restart reconstructs an ancestor demand through retransmission.
 During physical seal, same-term heartbeats from the known Full voter leader
@@ -64,7 +66,7 @@ RFEngine directly. Automatic Store ticking starts after the Start notification.
 
 | Input | Persistent effects | Admission / Store owner dispatch |
 | --- | --- | --- |
-| Tick | Election hard state/no-op, control progress, checkpoint GC | Select before local control when needed. Only active source ticks run under an owner; foreign/frozen or rejected ticks retry periodically. |
+| Tick | Election hard state/no-op, control progress, checkpoint GC | Select before local control when needed. A temporary ancestor leader can retain one tick to request dependent-owner handoff; other foreign/frozen or rejected ticks retry periodically. |
 | Vote, PreVote, TimeoutNow and election replies | Term/vote/no-op or recovery messages | Select before Raft step if needed. Keep at most one validated election through physical seal/clear; an ancestor demand takes priority and can request a recovery-only dependent owner handoff. |
 | Append/Heartbeat | Commit/preprocessing and optional new entries | Existing owner whitelist applies. Local owners admit no new business or Full flush commands; retained suffix retries and canonical no-ops remain bounded. |
 | ApplyResult | Durable control cursor and Store topology notification | Runs for the active owner. Reliable callbacks for another Region or a frozen owner remain queued. |
@@ -84,9 +86,13 @@ start does not authorize GC: an initial-flushed durable ShardMeta checkpoint,
 control progress and dependency gates remain mandatory for deleting logs.
 An unrelated current-term, non-advancing Full heartbeat may pass the fence to
 preserve quorum. Its drain-plan payload is removed, so it cannot claim a second
-owner. The single retained election is fenced by peer identity, incarnation,
+owner. The single retained recovery control (election or ancestor tick) is
+fenced by peer identity, incarnation,
 term and epoch, and receives first admission after all-copy clear. It cannot
-step Raft through a held owner. Other Raft packets and periodic ticks are
+step Raft through a held owner. A campaign/temporary leader consumes the held
+idle window even after resource relief, preventing dependent reselection while
+transfer replies are in flight. Healthy Full-following W stays on its ordinary
+path. Other Raft packets and periodic ticks are
 retransmittable.
 
 ## Store event consumers

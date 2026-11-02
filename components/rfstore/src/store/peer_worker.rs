@@ -327,9 +327,16 @@ fn valid_witness_election(message: &PeerMsg, peer: &Peer) -> bool {
             .any(|member| member == message.get_from_peer())
 }
 
-struct WitnessDeferredElection {
+struct WitnessDeferredControl {
     fence: WitnessPreStepFence,
     inbox: PeerInbox,
+}
+
+/// A campaign or temporary leader must consume the held recovery window even
+/// after disk relief, so a dependent cannot take it while transfer replies are
+/// in flight. Healthy Full-following witnesses keep ordinary replication.
+fn needs_held_witness_recovery_window(peer: &Peer, owner: &StoreDrainOwner) -> bool {
+    owner.has_idle_bundle() && (peer.need_campaign || peer.get_role() != raft::StateRole::Follower)
 }
 
 #[derive(Debug)]
@@ -535,7 +542,7 @@ pub(crate) struct RaftWorker {
     deferred_peer_trigger_kind: WitnessPreStepKind,
     local_witness_retry_at: HashMap<u64, StdInstant>,
     deferred_owner_store_msgs: VecDeque<StoreMsg>,
-    deferred_witness_election: Option<WitnessDeferredElection>,
+    deferred_witness_control: Option<WitnessDeferredControl>,
     admitted_witness_trigger: Option<(WitnessPreStepFence, uuid::Uuid)>,
     admitted_witness_owner: Option<uuid::Uuid>,
     batch_msg_count: usize,
@@ -601,7 +608,7 @@ impl RaftWorker {
             deferred_peer_trigger_kind: WitnessPreStepKind::FullPlan,
             local_witness_retry_at: HashMap::new(),
             deferred_owner_store_msgs: VecDeque::new(),
-            deferred_witness_election: None,
+            deferred_witness_control: None,
             admitted_witness_trigger: None,
             admitted_witness_owner: None,
             batch_msg_count: 0,
@@ -1604,7 +1611,15 @@ impl RaftWorker {
                 .is_some_and(|pressure| pressure.should_gc_checkpointed_prefix(&self.ctx.cfg));
         let local_recovery = !full_plan
             && owner.is_none()
-            && !normal_resources
+            && (!normal_resources
+                || self
+                    .ctx
+                    .global
+                    .witness_drain_owner
+                    .as_ref()
+                    .is_some_and(|owner| {
+                        needs_held_witness_recovery_window(&peer_fsm.peer, owner)
+                    }))
             && local_window_needed
             && peer_fsm.peer.is_witness()
             && witness_local_control_input(input);
@@ -1719,10 +1734,9 @@ impl RaftWorker {
             return false;
         }
         let pressure_progress = fsm.peer.get_store().witness_pressure_progress();
-        !fsm.peer
-            .witness_pressure
-            .as_ref()
-            .is_some_and(|pressure| pressure.has_normal_resources(pressure_progress, &self.ctx.cfg))
+        (!fsm.peer.witness_pressure.as_ref().is_some_and(|pressure| {
+            pressure.has_normal_resources(pressure_progress, &self.ctx.cfg)
+        }) || needs_held_witness_recovery_window(&fsm.peer, owner))
             && (owner.has_idle_bundle()
                 || fsm.peer.need_campaign
                 || fsm.peer.get_role() != raft::StateRole::Follower
@@ -1825,27 +1839,34 @@ impl RaftWorker {
             };
             if safe {
                 runnable.push(input);
-            } else if valid_witness_election(input.as_ref(), &fsm.peer) {
+            } else if valid_witness_election(input.as_ref(), &fsm.peer)
+                || (matches!(input.as_ref(), PeerMsg::Tick)
+                    && fsm.peer.is_witness()
+                    && fsm.peer.is_leader()
+                    && !fsm.stopped
+                    && !fsm.peer.pending_remove
+                    && dependent_owner.is_some())
+            {
                 // An ancestor demand takes priority over an unrelated vote
                 // retained during seal. Otherwise that bounded slot could
                 // prevent the dependent owner from yielding at all.
                 let ancestor = self
-                    .deferred_witness_election
+                    .deferred_witness_control
                     .as_ref()
                     .is_none_or(|pending| pending.fence.region_id != region_id)
                     && dependent_owner.is_some_and(|(owner, record)| {
                         owner.request_parent_recovery(record.id(), region_id)
                     });
-                let frozen = self.deferred_witness_election.is_none()
+                let frozen = self.deferred_witness_control.is_none()
                     && record.as_ref().is_some_and(|(owner, record)| {
                         owner.phase(record.id()) != Some(DrainPhase::Active)
                     });
                 if ancestor || frozen {
-                    info!("retain witness election until physical owner clear";
+                    info!("retain witness recovery control until physical owner clear";
                         "region_id" => region_id,
                         "ancestor_handoff" => ancestor);
                     let epoch = fsm.peer.region().get_region_epoch();
-                    self.deferred_witness_election = Some(WitnessDeferredElection {
+                    self.deferred_witness_control = Some(WitnessDeferredControl {
                         fence: WitnessPreStepFence {
                             region_id,
                             peer_id: fsm.peer.peer_id(),
@@ -2171,7 +2192,7 @@ impl RaftWorker {
             || !self.deferred_peer_inboxes.is_empty()
         {
             let mut pending = mem::take(&mut self.deferred_peer_inboxes);
-            if let Some(inbox) = self.take_deferred_witness_election() {
+            if let Some(inbox) = self.take_deferred_witness_control() {
                 pending.push_front(inbox);
             }
             pending.extend(inboxes);
@@ -2189,11 +2210,11 @@ impl RaftWorker {
         }
     }
 
-    /// The retained election gets the first input after physical owner clear,
+    /// The retained recovery control gets the first input after physical clear,
     /// before another peer can take the idle ticket again. Ancestor recovery
     /// takes priority over an unrelated election retained during seal.
     /// A replaced peer or changed Raft image cannot reuse an old demand.
-    fn take_deferred_witness_election(&mut self) -> Option<PeerInbox> {
+    fn take_deferred_witness_control(&mut self) -> Option<PeerInbox> {
         if self
             .ctx
             .global
@@ -2203,7 +2224,7 @@ impl RaftWorker {
         {
             return None;
         }
-        let demand = self.deferred_witness_election.take()?;
+        let demand = self.deferred_witness_control.take()?;
         let current = self.ctx.try_get_peer(demand.fence.region_id)?;
         if !Arc::ptr_eq(&current.peer_fsm, &demand.inbox.peer.peer_fsm) {
             return None;
@@ -5127,24 +5148,24 @@ mod tests {
     }
 
     #[test]
-    fn test_retained_ancestor_election_waits_for_clear_and_checks_peer_identity() {
+    fn test_retained_ancestor_control_waits_for_clear_and_checks_peer_identity() {
         let (mut worker, peer, _directory) = new_test_worker();
         let (_owner_directory, _engine, owner, _region) = new_test_drain_owner();
         let id = owner.record().unwrap().id();
         worker.ctx.global.witness_drain_owner = Some(owner.clone());
         let fence = test_pre_step_fence_for_peer(&peer);
-        worker.deferred_witness_election = Some(WitnessDeferredElection {
+        worker.deferred_witness_control = Some(WitnessDeferredControl {
             fence,
             inbox: PeerInbox {
                 peer: peer.clone(),
                 msgs: vec![Box::new(PeerMsg::Tick)],
             },
         });
-        assert!(worker.take_deferred_witness_election().is_none());
-        assert!(worker.deferred_witness_election.is_some());
+        assert!(worker.take_deferred_witness_control().is_none());
+        assert!(worker.deferred_witness_control.is_some());
         assert!(owner.cancel_unpublished(id).unwrap());
-        assert!(worker.take_deferred_witness_election().is_some());
-        assert!(worker.take_deferred_witness_election().is_none());
+        assert!(worker.take_deferred_witness_control().is_some());
+        assert!(worker.take_deferred_witness_control().is_none());
         for stale in [
             WitnessPreStepFence {
                 term: fence.term + 1,
@@ -5163,25 +5184,25 @@ mod tests {
                 ..fence
             },
         ] {
-            worker.deferred_witness_election = Some(WitnessDeferredElection {
+            worker.deferred_witness_control = Some(WitnessDeferredControl {
                 fence: stale,
                 inbox: PeerInbox {
                     peer: peer.clone(),
                     msgs: vec![Box::new(PeerMsg::Tick)],
                 },
             });
-            assert!(worker.take_deferred_witness_election().is_none());
+            assert!(worker.take_deferred_witness_control().is_none());
         }
         let (_replacement_worker, replacement, _replacement_directory) = new_test_worker();
         worker.ctx.insert_peer(fence.region_id, replacement);
-        worker.deferred_witness_election = Some(WitnessDeferredElection {
+        worker.deferred_witness_control = Some(WitnessDeferredControl {
             fence,
             inbox: PeerInbox {
                 peer,
                 msgs: vec![Box::new(PeerMsg::Tick)],
             },
         });
-        assert!(worker.take_deferred_witness_election().is_none());
+        assert!(worker.take_deferred_witness_control().is_none());
         tikv_util::thread_group::mark_shutdown();
     }
 
@@ -5386,6 +5407,11 @@ mod tests {
     }
 
     #[test]
+    fn test_witness_campaign_keeps_idle_recovery_budget_after_resource_relief() {
+        exercise_witness_selector(TestWitnessSelectorInput::HealthyLocalTick);
+    }
+
+    #[test]
     fn test_witness_vote_selects_recovery_budget_before_term_change_without_pd() {
         exercise_witness_selector(TestWitnessSelectorInput::LocalVote);
     }
@@ -5394,6 +5420,7 @@ mod tests {
     enum TestWitnessSelectorInput {
         FullPlan,
         LocalTick,
+        HealthyLocalTick,
         LocalVote,
     }
 
@@ -5456,7 +5483,10 @@ mod tests {
         );
         let peer = PeerStates::new(Applier::new_from_peer(&fsm), fsm);
         let owner = Arc::new(StoreDrainOwner::load(&engines.raft).unwrap());
-        if matches!(input, TestWitnessSelectorInput::LocalTick) {
+        if matches!(
+            input,
+            TestWitnessSelectorInput::LocalTick | TestWitnessSelectorInput::HealthyLocalTick
+        ) {
             let mut fsm = peer.peer_fsm.lock().unwrap();
             let request = witness_suffix::WitnessSuffixRequest::capture_recovery(
                 &fsm.peer,
@@ -5489,6 +5519,27 @@ mod tests {
             assert!(owner.has_idle_bundle());
             fsm.peer.need_campaign = true;
             fsm.ticker.schedule(crate::store::ticker::PEER_TICK_RAFT);
+            if matches!(input, TestWitnessSelectorInput::HealthyLocalTick) {
+                let mut pressure = witness_pressure::WitnessPressure::default();
+                let (sample_id, received) = pressure.start_sample(Duration::ZERO).unwrap();
+                pressure.complete_sample(
+                    sample_id,
+                    received,
+                    witness_pressure::WitnessResourceSample {
+                        usage: Some(rfengine::RetainedLogUsage {
+                            checkpoint_index: fsm
+                                .peer
+                                .get_store()
+                                .witness_pressure_progress()
+                                .retention_boundary(),
+                            ..Default::default()
+                        }),
+                        available: Some(cfg.witness_control_reserve.0 * 4),
+                        used_percent: Some(10),
+                    },
+                );
+                fsm.peer.witness_pressure = Some(Box::new(pressure));
+            }
         }
         ctx.global.witness_drain_owner = Some(owner.clone());
 
@@ -5575,7 +5626,9 @@ mod tests {
                 let (heartbeat, plan) = test_pre_step_heartbeat_with_plan(&peer);
                 (PeerMsg::RaftMessage(heartbeat), Some(plan))
             }
-            TestWitnessSelectorInput::LocalTick => (PeerMsg::Tick, None),
+            TestWitnessSelectorInput::LocalTick | TestWitnessSelectorInput::HealthyLocalTick => {
+                (PeerMsg::Tick, None)
+            }
             TestWitnessSelectorInput::LocalVote => {
                 let fsm = peer.peer_fsm.lock().unwrap();
                 let mut message = kvproto::raft_serverpb::RaftMessage::default();
@@ -5643,7 +5696,8 @@ mod tests {
             assert_eq!(owner_record.limits().full_control_entries, 0);
             assert!(worker.admitted_witness_trigger.is_none());
             match input {
-                TestWitnessSelectorInput::LocalTick => assert!(matches!(
+                TestWitnessSelectorInput::LocalTick
+                | TestWitnessSelectorInput::HealthyLocalTick => assert!(matches!(
                     peer_fsm.peer.get_role(),
                     raft::StateRole::PreCandidate | raft::StateRole::Candidate
                 )),
@@ -5671,7 +5725,9 @@ mod tests {
         }
         if matches!(
             input,
-            TestWitnessSelectorInput::LocalTick | TestWitnessSelectorInput::FullPlan
+            TestWitnessSelectorInput::LocalTick
+                | TestWitnessSelectorInput::HealthyLocalTick
+                | TestWitnessSelectorInput::FullPlan
         ) {
             let control_result = || MsgApplyResult {
                 peer_id: 1,
