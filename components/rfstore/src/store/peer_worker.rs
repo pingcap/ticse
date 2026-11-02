@@ -5695,6 +5695,9 @@ mod tests {
             assert!(worker.deferred_peer_inboxes.is_empty());
             assert!(owner.record().is_none());
             assert!(owner.has_idle_bundle());
+            // Ordinary Readies are batched until the worker's loop boundary;
+            // owner Readies publish immediately through their funded window.
+            persist_states(&mut worker.ctx, &io_sender);
             let (persisted_tx, persisted_rx) = sync_channel(1);
             io_sender
                 .send(Some(IoWorkerTask::Barrier {
