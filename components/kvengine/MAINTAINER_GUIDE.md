@@ -1870,9 +1870,10 @@ Why:
 - `Engine::get_all_shard_stats()` is a full diagnostic walk: it clones shard
   state and recomputes per-file/per-level stats on demand. Do not use it in
   periodic heartbeat or metrics paths.
-- Periodic store-usage collection should use the lightweight cached stats path
-  (`collect_store_usage_stats`), which reuses summaries refreshed by
-  `Shard::refresh_states()` and only reads live memtable state on demand.
+- Periodic store-usage and engine-metrics collection must use the lightweight
+  cached stats path (`collect_store_usage_stats`), which reuses summaries
+  refreshed by `Shard::refresh_states()` and only reads lightweight live shard
+  state on demand.
 
 ### 26.2 Debug Features
 
