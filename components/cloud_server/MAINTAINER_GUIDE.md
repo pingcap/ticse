@@ -721,20 +721,24 @@ and connection management, including Cold heartbeat traffic.
 
 ### Address resolver
 `PdStoreAddrResolver` resolves store ids to addresses using PD.
-It runs in a dedicated worker and caches results by TTL.
+It shares confirmed addresses between callers and a dedicated refresh worker.
 
 Key behaviors.
 - Uses PD get_store and handles tombstone stores explicitly.
-- Caches address for `STORE_ADDRESS_REFRESH_SECONDS`.
-- Returns error for empty address (tests may set it empty).
+- Known addresses return immediately, including after the refresh interval.
+  Expiry schedules one background refresh per Store; transient PD errors retain
+  the address and pace retries. One blocked PD query cannot block reconnects to
+  any known Store. This is required for elections and W-to-F recovery without PD.
+- Tombstone or empty-address PD responses invalidate the cached address.
+  Unknown Stores still require PD; the cache does not authorize membership.
 
 Why caching exists.
 - Raft message transport is hot path and must avoid PD hammering.
 - Store address changes are infrequent compared to Raft traffic.
 
 Resolver execution model.
-- Each resolve call enqueues a Task onto a worker Scheduler.
-- The callback is executed on the worker thread and returns a Result.
+- Cold lookups and refreshes use the worker Scheduler. Known-address callbacks
+  run on the caller thread, outside the cache lock, and may reenter the resolver.
 
 ### RaftClient architecture
 RaftClient manages gRPC streams per (store_id, conn_id).
