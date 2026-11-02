@@ -89,11 +89,13 @@ preserve quorum. Its drain-plan payload is removed, so it cannot claim a second
 owner. The single retained recovery control (election or ancestor tick) is
 fenced by peer identity, incarnation,
 term and epoch, and receives first admission after all-copy clear. It cannot
-step Raft through a held owner. A campaign/temporary leader consumes the held
-idle window even after resource relief, preventing dependent reselection while
-transfer replies are in flight. Healthy Full-following W stays on its ordinary
-path. Other Raft packets and periodic ticks are
-retransmittable.
+step Raft through a held owner. A temporary leader consumes the held idle
+window even after resource relief, preventing dependent reselection while
+transfer replies are in flight. Fresh-Normal candidates and Full-following W
+use ordinary prepaid IO; an idle bundle alone cannot force every healthy
+election through Store-wide seal/clear. Unknown or pressured observations
+retain the finite recovery admission path. Other Raft packets and periodic
+ticks are retransmittable.
 
 ## Store event consumers
 

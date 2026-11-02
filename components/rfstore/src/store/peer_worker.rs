@@ -332,11 +332,15 @@ struct WitnessDeferredControl {
     inbox: PeerInbox,
 }
 
-/// A campaign or temporary leader must consume the held recovery window even
-/// after disk relief, so a dependent cannot take it while transfer replies are
-/// in flight. Healthy Full-following witnesses keep ordinary replication.
+/// A temporary leader consumes the held window even after disk relief, so a
+/// dependent cannot take it while transfer replies wait. Fresh Normal evidence
+/// lets candidates and Full-following witnesses use ordinary prepaid IO.
 fn needs_held_witness_recovery_window(peer: &Peer, owner: &StoreDrainOwner) -> bool {
-    owner.has_idle_bundle() && (peer.need_campaign || peer.get_role() != raft::StateRole::Follower)
+    // A temporary leader must finish repair/transfer without another Region
+    // taking its held window. A fresh-Normal candidate can use ordinary prepaid
+    // IO; selecting an owner for every candidate serializes otherwise healthy
+    // elections behind Store-wide physical seal/clear cycles.
+    owner.has_idle_bundle() && peer.get_role() == raft::StateRole::Leader
 }
 
 #[derive(Debug)]
@@ -5407,8 +5411,18 @@ mod tests {
     }
 
     #[test]
-    fn test_witness_campaign_keeps_idle_recovery_budget_after_resource_relief() {
+    fn test_witness_normal_campaign_keeps_idle_budget_without_selecting_owner() {
         exercise_witness_selector(TestWitnessSelectorInput::HealthyLocalTick);
+    }
+
+    #[test]
+    fn test_witness_normal_vote_persists_without_selecting_idle_recovery_owner() {
+        exercise_witness_selector(TestWitnessSelectorInput::HealthyLocalVote);
+    }
+
+    #[test]
+    fn test_witness_temporary_leader_keeps_idle_budget_after_resource_relief() {
+        exercise_witness_selector(TestWitnessSelectorInput::HealthyLeaderTick);
     }
 
     #[test]
@@ -5421,6 +5435,8 @@ mod tests {
         FullPlan,
         LocalTick,
         HealthyLocalTick,
+        HealthyLocalVote,
+        HealthyLeaderTick,
         LocalVote,
     }
 
@@ -5485,7 +5501,10 @@ mod tests {
         let owner = Arc::new(StoreDrainOwner::load(&engines.raft).unwrap());
         if matches!(
             input,
-            TestWitnessSelectorInput::LocalTick | TestWitnessSelectorInput::HealthyLocalTick
+            TestWitnessSelectorInput::LocalTick
+                | TestWitnessSelectorInput::HealthyLocalTick
+                | TestWitnessSelectorInput::HealthyLocalVote
+                | TestWitnessSelectorInput::HealthyLeaderTick
         ) {
             let mut fsm = peer.peer_fsm.lock().unwrap();
             let request = witness_suffix::WitnessSuffixRequest::capture_recovery(
@@ -5517,9 +5536,24 @@ mod tests {
             );
             assert!(owner.cancel_unpublished(id).unwrap());
             assert!(owner.has_idle_bundle());
-            fsm.peer.need_campaign = true;
+            fsm.peer.need_campaign = !matches!(
+                input,
+                TestWitnessSelectorInput::HealthyLocalVote
+                    | TestWitnessSelectorInput::HealthyLeaderTick
+            );
+            if matches!(input, TestWitnessSelectorInput::HealthyLeaderTick) {
+                // Preserve the stable durable frontier while exercising a
+                // temporary leader that already finished its election Ready.
+                fsm.peer.raft_group.raft.state = raft::StateRole::Leader;
+                fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
+            }
             fsm.ticker.schedule(crate::store::ticker::PEER_TICK_RAFT);
-            if matches!(input, TestWitnessSelectorInput::HealthyLocalTick) {
+            if matches!(
+                input,
+                TestWitnessSelectorInput::HealthyLocalTick
+                    | TestWitnessSelectorInput::HealthyLocalVote
+                    | TestWitnessSelectorInput::HealthyLeaderTick
+            ) {
                 let mut pressure = witness_pressure::WitnessPressure::default();
                 let (sample_id, received) = pressure.start_sample(Duration::ZERO).unwrap();
                 pressure.complete_sample(
@@ -5626,10 +5660,10 @@ mod tests {
                 let (heartbeat, plan) = test_pre_step_heartbeat_with_plan(&peer);
                 (PeerMsg::RaftMessage(heartbeat), Some(plan))
             }
-            TestWitnessSelectorInput::LocalTick | TestWitnessSelectorInput::HealthyLocalTick => {
-                (PeerMsg::Tick, None)
-            }
-            TestWitnessSelectorInput::LocalVote => {
+            TestWitnessSelectorInput::LocalTick
+            | TestWitnessSelectorInput::HealthyLocalTick
+            | TestWitnessSelectorInput::HealthyLeaderTick => (PeerMsg::Tick, None),
+            TestWitnessSelectorInput::LocalVote | TestWitnessSelectorInput::HealthyLocalVote => {
                 let fsm = peer.peer_fsm.lock().unwrap();
                 let mut message = kvproto::raft_serverpb::RaftMessage::default();
                 message.set_region_id(1);
@@ -5653,6 +5687,46 @@ mod tests {
             }],
             &mut [],
         );
+        if matches!(
+            input,
+            TestWitnessSelectorInput::HealthyLocalTick | TestWitnessSelectorInput::HealthyLocalVote
+        ) {
+            assert!(!worker.witness_pre_step.is_blocked());
+            assert!(worker.deferred_peer_inboxes.is_empty());
+            assert!(owner.record().is_none());
+            assert!(owner.has_idle_bundle());
+            let (persisted_tx, persisted_rx) = sync_channel(1);
+            io_sender
+                .send(Some(IoWorkerTask::Barrier {
+                    completion: persisted_tx,
+                }))
+                .unwrap();
+            persisted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            if matches!(input, TestWitnessSelectorInput::HealthyLocalVote) {
+                let state =
+                    crate::store::peer_storage::load_last_raft_state(&engines.raft, 1).unwrap();
+                assert_eq!(state.term, RAFT_INIT_LOG_TERM + 1);
+                assert_eq!(state.vote, 2);
+            } else {
+                assert!(matches!(
+                    peer.peer_fsm.lock().unwrap().peer.get_role(),
+                    raft::StateRole::PreCandidate | raft::StateRole::Candidate
+                ));
+            }
+            assert!(
+                engines
+                    .raft
+                    .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+                    .is_none()
+            );
+            io_sender.send(None).unwrap();
+            io_thread.join().unwrap();
+            drop(worker);
+            read_worker.stop();
+            drop(directory);
+            tikv_util::thread_group::mark_shutdown();
+            return;
+        }
         assert!(worker.witness_pre_step.is_blocked());
         assert_eq!(worker.deferred_peer_inboxes.len(), 1);
 
@@ -5669,6 +5743,18 @@ mod tests {
         assert_eq!(owner.phase(owner_record.id()), Some(DrainPhase::Active));
         assert!(worker.deferred_peer_trigger.is_none());
 
+        // A temporary leader's later canonical no-op is funded by the held
+        // window. Candidate/vote paths with fresh Normal evidence above keep
+        // that same idle bundle untouched and use ordinary prepaid IO instead.
+        if matches!(input, TestWitnessSelectorInput::HealthyLeaderTick) {
+            peer.peer_fsm
+                .lock()
+                .unwrap()
+                .peer
+                .raft_group
+                .propose(vec![], vec![])
+                .unwrap();
+        }
         // Dispatching the exact parked Heartbeat records the plan/owner pair
         // before Raft step, so the next pressure response can acknowledge it.
         worker.process_received_inboxes(vec![], &mut []);
@@ -5696,15 +5782,19 @@ mod tests {
             assert_eq!(owner_record.limits().full_control_entries, 0);
             assert!(worker.admitted_witness_trigger.is_none());
             match input {
-                TestWitnessSelectorInput::LocalTick
-                | TestWitnessSelectorInput::HealthyLocalTick => assert!(matches!(
+                TestWitnessSelectorInput::LocalTick => assert!(matches!(
                     peer_fsm.peer.get_role(),
                     raft::StateRole::PreCandidate | raft::StateRole::Candidate
                 )),
+                TestWitnessSelectorInput::HealthyLeaderTick => {
+                    assert_eq!(peer_fsm.peer.get_role(), raft::StateRole::Leader)
+                }
                 TestWitnessSelectorInput::LocalVote => {
                     assert_eq!(peer_fsm.peer.term(), RAFT_INIT_LOG_TERM + 1)
                 }
-                TestWitnessSelectorInput::FullPlan => unreachable!(),
+                TestWitnessSelectorInput::HealthyLocalTick
+                | TestWitnessSelectorInput::HealthyLocalVote
+                | TestWitnessSelectorInput::FullPlan => unreachable!(),
             }
         }
         drop(peer_fsm);
@@ -5726,7 +5816,7 @@ mod tests {
         if matches!(
             input,
             TestWitnessSelectorInput::LocalTick
-                | TestWitnessSelectorInput::HealthyLocalTick
+                | TestWitnessSelectorInput::HealthyLeaderTick
                 | TestWitnessSelectorInput::FullPlan
         ) {
             let control_result = || MsgApplyResult {

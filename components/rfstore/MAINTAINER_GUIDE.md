@@ -1663,8 +1663,11 @@ after physical seal, complete next-window funding and all-copy clear. The
 request is volatile and must be reconstructed after restart; failed rollover
 retains the original quota. A validated vote arriving during seal may occupy
 that same single slot, but an ancestor demand replaces it to avoid inversion.
-Campaigns and temporary leaders consume held idle credit even after resource
-relief, so a dependent cannot retake it while ancestor transfer replies wait.
+Temporary leaders consume held idle credit even after resource relief, so a
+dependent cannot retake it while ancestor transfer replies wait. A candidate
+with fresh Normal evidence uses ordinary prepaid IO instead: idle credit alone
+must not serialize every healthy election behind physical seal/clear. Unknown
+or pressured resources still require selecting the finite recovery window.
 Full-drain retirement and snapshot/GC safety bounds remain stricter.
 If that Full's membership/epoch is ahead, its current-term heartbeat can still
 schedule a rate-limited local disk sample. It cannot acknowledge the mismatched
