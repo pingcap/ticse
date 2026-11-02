@@ -3,12 +3,14 @@
 
 pub mod apply;
 pub mod bootstrap;
+pub mod capability;
 pub mod cmd_resp;
 pub mod config;
 pub mod config_manager;
 mod disk_probe;
 pub mod engine;
 mod fail_fast;
+pub mod file_refs;
 pub mod ingest;
 pub mod io_limiter;
 pub mod memory;
@@ -23,6 +25,7 @@ pub mod preprocess;
 pub mod read;
 pub mod read_queue;
 pub mod recover;
+mod recovery_status;
 pub mod rlog;
 pub mod snapshot;
 pub mod state;
@@ -30,6 +33,15 @@ pub mod store_fsm;
 pub mod ticker;
 pub mod transport;
 pub mod util;
+pub mod witness_admission;
+pub mod witness_drain;
+// The wire identity is deliberately dark until the W selector also derives
+// and reserves its complete physical IO quote from the plan.
+#[allow(dead_code)]
+mod witness_drain_plan;
+mod witness_log_budget;
+mod witness_pressure;
+pub(crate) mod witness_suffix;
 pub mod worker;
 
 #[cfg(test)]
@@ -40,6 +52,7 @@ pub(crate) static LOAD_SPLIT_METRIC_TEST_MUTEX: std::sync::Mutex<()> = std::sync
 
 pub use apply::*;
 pub use bootstrap::*;
+pub use capability::*;
 pub use config::*;
 pub use engine::*;
 pub use fail_fast::*;

@@ -67,7 +67,9 @@ use rfstore::{
     store::{
         Callback, CasualMessage, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, RegionSnapshot, StoreMsg,
         TERM_KEY,
-        peer_storage::{collect_prefix_regions, load_raft_engine_meta, load_region_state},
+        peer_storage::{
+            collect_prefix_regions, load_last_peer_state, load_raft_engine_meta, load_region_state,
+        },
         state::RaftState,
         write_engine_meta_bytes, write_peer_state,
     },
@@ -1702,8 +1704,29 @@ impl StatusServer {
     async fn dump_kvengine_stats(
         req: Request<Body>,
         engine: &kvengine::Engine,
+        rfengine: &RfEngine,
     ) -> hyper::Result<Response<Body>> {
         let path = req.uri().path();
+        if path == "/kvengine/gc_file_refs" {
+            let kv = engine.clone();
+            let raft = rfengine.clone();
+            return Ok(
+                match tokio::task::spawn_blocking(move || {
+                    rfstore::store::file_refs::collect_gc_file_references(&kv, &raft)
+                })
+                .await
+                {
+                    Ok(Ok(refs)) => Response::builder()
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(serde_json::to_vec(&refs).unwrap()))
+                        .unwrap(),
+                    result => make_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("DFS reference collection failed: {:?}", result),
+                    ),
+                },
+            );
+        }
         let last = get_last_path_segment(path);
         let res;
         if let Ok(id) = u64::from_str(last) {
@@ -1739,6 +1762,14 @@ impl StatusServer {
             res = serde_json::to_string(&files_with_type);
         } else if path.starts_with("/kvengine/files") {
             // NOTE: Must be the last for /kvengine/files... paths.
+            // Legacy collectors cannot understand W references or the new
+            // fence. Refuse their collection phase before they mark objects.
+            if rfstore::store::file_refs::legacy_dfs_gc_fenced(rfengine) {
+                return Ok(make_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "DFS GC is fenced by LogOnly peer references; use /kvengine/gc_file_refs for inspection",
+                ));
+            }
             let mut all_shard_files: Vec<(u64, Vec<u64>)> = engine
                 .get_all_shard_id_vers()
                 .iter()
@@ -2206,6 +2237,30 @@ impl StatusServer {
         } else {
             return Ok(bad_request_resp("query parameters invalid"));
         };
+
+        // A live LogOnly peer normally has no KV Shard; that is not evidence
+        // that it is blacklisted. This Full-only recovery protocol cannot reset
+        // a witness's control cursor or coordinate its retained recovery suffix.
+        // Preflight the entire selection before constructing any recovery batch.
+        for &(peer_id, region_id, ..) in &target_regions {
+            let Some(state) = load_last_peer_state(rf, peer_id) else {
+                return Ok(bad_request_resp(&format!(
+                    "region {} peer {} local state not exists",
+                    region_id, peer_id
+                )));
+            };
+            if state
+                .get_region()
+                .get_peers()
+                .iter()
+                .any(|peer| peer.get_is_witness())
+            {
+                return Ok(bad_request_resp(&format!(
+                    "unsafe recovery is not supported for region {} containing LogOnly peers",
+                    region_id
+                )));
+            }
+        }
 
         let target_regions_len = target_regions.len();
         let mut wb = WriteBatch::new();
@@ -4247,6 +4302,40 @@ impl StatusServer {
         Ok(Response::new(body.into()))
     }
 
+    /// Returns only live, local Raft state. This path deliberately performs no
+    /// PD lookup and makes no leadership or user-data mutation.
+    async fn witness_e2e_region_state(
+        req: Request<Body>,
+        router: RaftRouter,
+    ) -> hyper::Result<Response<Body>> {
+        let region_id = req
+            .uri()
+            .path()
+            .strip_prefix("/debug/witness-e2e/regions/")
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|id| *id != 0);
+        let Some(region_id) = region_id else {
+            return Ok(make_response(StatusCode::BAD_REQUEST, "invalid Region ID"));
+        };
+        let (callback, response) = paired_future_callback();
+        router.send_casual_msg(
+            region_id,
+            CasualMessage::WitnessE2eRegionState {
+                callback: Box::new(callback),
+            },
+        );
+        Ok(
+            match tokio::time::timeout(Duration::from_secs(3), response).await {
+                Ok(Ok(state)) => json_response(StatusCode::OK, &state),
+                Ok(Err(_)) => make_response(StatusCode::NOT_FOUND, "local Region peer not found"),
+                Err(_) => make_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "local Region peer did not respond",
+                ),
+            },
+        )
+    }
+
     async fn handle_sync_region(
         req: Request<Body>,
         ctx: StatusContext,
@@ -4528,6 +4617,9 @@ impl StatusServer {
                             }
                             #[cfg(debug_assertions)]
                             (Method::GET, "/debug/sleep") => Self::handle_debug_sleep().await,
+                            (Method::GET, path) if path.starts_with("/debug/witness-e2e/regions/") => {
+                                Self::witness_e2e_region_state(req, ctx.router).await
+                            }
                             (Method::GET, path) if path.starts_with("/region") => {
                                 Self::dump_region_meta(req, ctx.router).await
                             }
@@ -4556,7 +4648,7 @@ impl StatusServer {
                                 } else if path.starts_with("/kvengine/meta/") {
                                     Self::dump_kvengine_meta(req, &ctx.kvengine).await
                                 } else {
-                                    Self::dump_kvengine_stats(req, &ctx.kvengine).await
+                                    Self::dump_kvengine_stats(req, &ctx.kvengine, &ctx.rfengine).await
                                 }
                             }
                             (Method::POST, "/kvengine/online-snapshot/prepare") => {
@@ -5067,7 +5159,13 @@ async fn check_follower_available_space(
     let followers = region
         .get_peers()
         .iter()
-        .filter(|p| p.store_id != current_store_id && p.role != metapb::PeerRole::Learner);
+        // This check admits user-data installation. W needs only control/log
+        // capacity and must not be judged against a Full Store's data budget.
+        .filter(|p| {
+            p.store_id != current_store_id
+                && p.role != metapb::PeerRole::Learner
+                && !p.get_is_witness()
+        });
     let mut join_set = JoinSet::new();
     for follower in followers {
         let stores_info = ctx.stores_info.clone();

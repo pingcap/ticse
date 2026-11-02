@@ -64,7 +64,7 @@ use resource_control::{
     CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
     TotalCpuSubscriber, TransferLeaderLimiter, TransferLeaderSubscriber,
 };
-use rfengine::{RfEngine, STORE_IDENT_KEY};
+use rfengine::{IoAdmissionConfig, RfEngine, STORE_IDENT_KEY};
 #[cfg(feature = "testexport")]
 use rfstore::store::Transport;
 use rfstore::{
@@ -72,7 +72,7 @@ use rfstore::{
     store::{
         AutoSplitController, BlackList, CheckLeaderRunner, ColdRegionPolicy, Engines, LocalReader,
         MetaChangeListener, PENDING_MSG_CAP, PdIdAllocator, RaftBatchSystem,
-        ResolveTxnFileLocksTask, StoreMeta, StoreMsg, TxnFileLockResolveLimiter,
+        ResolveTxnFileLocksTask, StoreCapability, StoreMeta, StoreMsg, TxnFileLockResolveLimiter,
         TxnFileLockResolveScheduler, load_raft_engine_meta,
         memory::MEMTRACE_ROOT as MEMTRACE_RFSTORE,
     },
@@ -147,6 +147,16 @@ const TXN_FILE_LOCK_RESOLVE_WORKER_PENDING_CAPACITY: usize = 64;
 const PD_CLIENT_RETRY_COUNT: usize = 10;
 const ENV_K8S_HOST: &str = "KUBERNETES_SERVICE_HOST";
 const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
+// A 5Gi LogOnly data PVC can expose less than 5Gi through statvfs after
+// formatting. This remains a mount sanity floor, not a physical IO budget.
+const K8S_MIN_LOG_ONLY_DISK_CAPACITY: u64 = ReadableSize::gb(4).0;
+
+fn minimum_k8s_data_disk_capacity(capability: StoreCapability) -> u64 {
+    match capability {
+        StoreCapability::LogOnly => K8S_MIN_LOG_ONLY_DISK_CAPACITY,
+        StoreCapability::Legacy | StoreCapability::Full => K8S_MIN_DISK_CAPACITY,
+    }
+}
 
 const BLACKLIST_KEYSPACE_FILE: &str = "blacklist_keyspace.json";
 const WHITELIST_KEYSPACE_FILE: &str = "whitelist_keyspace.json";
@@ -1467,7 +1477,20 @@ impl TikvServer {
     ) -> rfengine::Result<RfEngine> {
         let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
         let data_dir = Path::new(&conf.storage.data_dir);
-        RfEngine::open(raft_db_path, &conf.rfengine, Some(data_dir), dfs)
+        if conf.raft_store.store_capability == StoreCapability::LogOnly {
+            RfEngine::open_with_io_budget(
+                raft_db_path,
+                &conf.rfengine,
+                Some(data_dir),
+                dfs,
+                IoAdmissionConfig {
+                    minimum_free: conf.storage.reserve_raft_space.0,
+                    admission_headroom: conf.raft_store.witness_control_reserve.0,
+                },
+            )
+        } else {
+            RfEngine::open(raft_db_path, &conf.rfengine, Some(data_dir), dfs)
+        }
     }
 
     pub fn kv_engine_path(conf: &TikvConfig) -> PathBuf {
@@ -1638,7 +1661,7 @@ impl TikvServer {
         master_key: MasterKey,
         security_mgr: Arc<SecurityManager>,
     ) -> Engines {
-        Self::check_disk_capacity_on_k8s(&conf.storage.data_dir);
+        Self::check_disk_capacity_on_k8s(&conf.storage.data_dir, conf.raft_store.store_capability);
         let panic_regions = Self::load_panic_regions(&conf.storage.data_dir);
         let panic_region_ids = panic_regions.iter().map(|(id, _)| *id).collect::<Vec<_>>();
         let black_list_regions = panic_regions
@@ -1647,6 +1670,10 @@ impl TikvServer {
             .map(|(id, _)| id)
             .collect::<Vec<_>>();
         let rf_engine = Self::init_raft_engine(conf, Some(dfs.clone())).unwrap();
+        conf.raft_store
+            .store_capability
+            .validate_engine(&rf_engine)
+            .unwrap();
         let (black_list_tables, black_list_keyspaces) = Self::escalate_blacklist_level(
             &rf_engine,
             &panic_region_ids,
@@ -1697,7 +1724,7 @@ impl TikvServer {
     // check the system disk capacity on k8s.
     // It is used to avoid the situation that the local disk is not mounted before
     // pod start.
-    fn check_disk_capacity_on_k8s(data_dir: &str) {
+    fn check_disk_capacity_on_k8s(data_dir: &str, capability: StoreCapability) {
         if env::var(ENV_K8S_HOST).is_err() {
             // It is not running on K8S, skip disk capacity check.
             return;
@@ -1708,10 +1735,11 @@ impl TikvServer {
                 let cap = stats.total_space();
                 info!("capacity of data dir: {}, available: {}", cap, stats.available_space();
                     "path" => data_path.display());
-                if cap < K8S_MIN_DISK_CAPACITY {
+                let minimum = minimum_k8s_data_disk_capacity(capability);
+                if cap < minimum {
                     fatal!(
                         "insufficient disk space for k8s deploy, at least {} bytes required, but got {} bytes",
-                        K8S_MIN_DISK_CAPACITY,
+                        minimum,
                         cap
                     );
                 }
@@ -2207,6 +2235,35 @@ impl Stop for Arc<resource_control::ServiceLimitFetcher> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_log_only_accepts_five_gib_data_volume_without_lowering_full_floor() {
+        let volume = ReadableSize::gb(5).0;
+        assert!(volume >= minimum_k8s_data_disk_capacity(StoreCapability::LogOnly));
+        assert!(volume < minimum_k8s_data_disk_capacity(StoreCapability::Full));
+        assert!(volume < minimum_k8s_data_disk_capacity(StoreCapability::Legacy));
+        assert!(ReadableSize::gb(3).0 < minimum_k8s_data_disk_capacity(StoreCapability::LogOnly));
+    }
+
+    #[test]
+    fn test_log_only_initializes_physical_io_admission() {
+        let (mut config, _directory) = TikvConfig::with_tmp().unwrap();
+        config.raft_store.store_capability = StoreCapability::LogOnly;
+        config.storage.reserve_raft_space = ReadableSize::mb(1);
+        config.validate().unwrap();
+
+        let engine = TikvServer::init_raft_engine(&config, None).unwrap();
+        let limits = rfengine::OwnerIoLimits {
+            uncompressed_bytes: ReadableSize::mb(1).0,
+            log_entries: 1,
+            peer_images: 2,
+            ready_batches: 1,
+            manifest_growth_bytes: ReadableSize::mb(1).0,
+        };
+        engine
+            .reserve_owner_io(limits, rfengine::OwnerIoUsage::default())
+            .unwrap();
+    }
 
     #[test]
     fn test_startup_config_json_redacts_dfs_credentials() {

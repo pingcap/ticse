@@ -3383,7 +3383,10 @@ mod tests {
     use more_asserts::{assert_ge, assert_lt};
     use protobuf::Message;
     use raft::StateRole;
-    use raftstore::RegionInfo;
+    use raftstore::{
+        RegionInfo,
+        store::{ReadStats, WriteStats},
+    };
     use resource_control::CpuThrottleManager;
     use test_coprocessor::ProductTable;
     use tidb_query_common::util::convert_to_prefix_next;
@@ -3398,15 +3401,24 @@ mod tests {
 
     use super::*;
     use crate::{
-        config::CoprReadPoolConfig,
+        config::{CoprReadPoolConfig, FairnessConfig, UnifiedReadPoolConfig},
         coprocessor::readpool_impl::build_read_pool_for_test,
-        read_pool::ReadPool,
+        read_pool::{ReadPool, build_yatp_read_pool},
         storage::{
             Store, TestEngineBuilder,
-            kv::BTreeEngine,
+            kv::{BTreeEngine, FlowStatsReporter},
             txn::tests::{must_commit, must_prewrite_put},
         },
     };
+
+    #[derive(Clone)]
+    struct DummyReadPoolReporter;
+
+    impl FlowStatsReporter for DummyReadPoolReporter {
+        fn report_read_stats(&self, _read_stats: ReadStats) {}
+
+        fn report_write_stats(&self, _write_stats: WriteStats) {}
+    }
 
     struct TestTrackerScope {
         previous: TrackerToken,

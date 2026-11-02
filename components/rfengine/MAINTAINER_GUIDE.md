@@ -103,6 +103,15 @@ Invariant:
 Invariant:
 - Truncation only moves forward unless a special restore path resets it.
 - A tombstone peer should never be resurrected without a restore path.
+- `WITNESS_DFS_GC_FENCE_KEY` belongs to store-level peer 0. It is persisted
+  with witness Region state and must outlive peer truncation/removal; it is
+  not a per-peer file manifest and cannot be cleared by peer cleanup.
+- rfstore's `RECOVERY_SNAPSHOT_ROOT_KEY_PREFIX` and
+  `IMMUTABLE_DFS_GC_REQUIRED_KEY` also belong to peer 0. Snapshot roots use the
+  existing ChangeSets format and outlive source peer removal; the capability
+  requirement cannot be cleared on restart or ordinary peer cleanup.
+- `STORE_CAPABILITY_KEY` likewise belongs to peer 0 and persists rfstore's
+  immutable Full/LogOnly Store admission mode across peer removal and restart.
 
 ### Dependents (split safety)
 
@@ -126,6 +135,17 @@ Rationale:
 Invariant:
 - A WAL epoch can only be overwritten once compaction has advanced.
 - Rotation must not overwrite epochs that are not yet compacted.
+- Physical IO quotes identify every configured copy separately, while statfs
+  samples identify each distinct device once. Paths aliasing the same WAL
+  directory cannot describe independent copies. A missing or changed writer
+  path invalidates its device's observation even when another path on that
+  same filesystem still works.
+- Owner quotes require explicit uncompressed Ready bytes, log-entry/Ready/peer
+  counts, and projected complete metadata-image growth. Compression and byte
+  limits alone do not bound per-batch alignment, rlog file tails or split-child
+  ShardMeta duplication. Certified all-device bundles cannot be replaced with
+  a scalar sum of free bytes from independent disks.
+
 
 ### Manifest change sets
 
@@ -407,6 +427,11 @@ Rationale:
 
 - `get_term` and `get_raft_entry` read from in-memory logs only.
 - `fetch_raft_entries_to` validates compaction and truncation boundaries.
+- `fetch_raft_entries_to_bounded` is a strict byte-limited evidence read: it
+  returns only a fitting prefix, including zero entries if the first is too
+  large. Offloaded reads inspect one rlog offset at a time and stop before
+  allocating an entry whose data cannot fit. A caller needing a complete
+  suffix must reject a short result.
 - `get_last_state_with_prefix` relies on ordered BTreeMap iteration.
 
 These APIs assume the in-memory layer is already consistent with the WAL.
@@ -558,6 +583,20 @@ Rationale:
 
 - This bounds MANIFEST size while keeping append-fast in steady state.
 - A full rewrite also compacts away stale tombstones and old files.
+- A configured physical-IO budget keeps a prepaid maintenance escrow pending
+  across rewrites. Its charge includes the complete retained metadata image,
+  filesystem allocation rounding and temporary output; a raw ChangeSet delta
+  alone is not a bound for full ShardMeta or split-child duplication. Grow the
+  window before admitting input that expands the projected image.
+- Rewrite IO adds conservative completed-write debt without refunding the
+  escrow. The superseded MANIFEST descriptor must have no directory links,
+  must close, and the directory must sync before reuse can be considered. A
+  new successful sample begun after that retirement is still required. Failed
+  IO or retirement invalidates prior/in-flight observations and retains debt.
+- The mandatory `minimum_free` floor is reserved for filesystem/OS safety.
+  Normal business leaves additional drain/maintenance headroom; using the
+  entire drain window as the mandatory floor would prevent an owner using it.
+
 
 ### Rlog GC from MANIFEST
 
@@ -568,11 +607,93 @@ Rationale:
   from in-memory MANIFEST state and deleted locally when no retained metadata
   references the same `(peer_id, first_index, last_index)` path.
 - Missing files are tolerated only when their metadata is already obsolete.
-- GC is logged with file sizes to a dedicated histogram.
+- Logical pruning queues physical paths separately. Failed unlinks remain
+  pending through subsequent compactions; successful unlink is not complete
+  until the containing directory is synced. Every retry rechecks retained
+  references to the same path before deleting it.
+- Startup also discovers canonical rlog paths absent from the recovered
+  MANIFEST. This recovers failed deletion debt after a MANIFEST rewrite and
+  output files left by a crash before publishing their metadata.
+- GC is logged with file sizes to a dedicated histogram. A metadata-map update
+  is never a physical reclamation certificate.
 
 Invariant:
 
 - GC only occurs after a successful MANIFEST update.
+- A prepaid batch keeps its complete multi-device claim pending through both
+  sync writers, async `fdatasync`, and the output epoch's durable MANIFEST.
+  Queued tasks own non-clonable completion stages, including after a cache miss.
+  A skipped writer cancels only its unused stage; uncertain started IO records
+  write debt and invalidates samples. A budgeted compaction cannot retry a spent
+  scope after a partial output. IO routing alone does not enable admission:
+  producer and startup reservations must be installed before accepting traffic.
+  `open_with_io_budget` establishes the shared domain: lock before migration,
+  prepay full-slot copy/repair before bootstrap mutations, decode every pending
+  authoritative epoch, and reserve async replay plus future compaction before
+  publishing workers. Historical intermediate state images set the rewrite
+  high-water mark even when the latest recovered state deleted them. Recovery
+  completion syncs the entire queued async suffix before settling its ticket.
+  The opt-in API rejects CLI/disabled-compaction modes rather than omitting a
+  required path. Server activation additionally requires pre-Raft producer
+  admission and explicit idle-epoch sealing; ordinary `open` is unchanged.
+- The backend-issued owner bundle retains original limits and cumulative usage.
+  Recovery requotes only remaining encoded bytes, entries, Ready count and
+  metadata growth; peer-image count is a per-Ready maximum. Actual WriteBatch
+  funding splits this original all-device claim and atomically grows the shared
+  rewrite escrow before apply. Equal-size owner-marker replacement is allowed;
+  introducing an unquoted retained metadata key or larger value is rejected.
+  Backend marginal credits are protected from business writes: each remaining
+  Ready can dirty an epoch and require another seal, plus one final seal round
+  remains after the last Ready. A round rotates through compaction delay and
+  orders both sync-copy queues, async sync and the original epoch's MANIFEST.
+  The final new empty epoch retains its own future ChangeSet ticket as a stable
+  engine baseline, so owner completion does not wait for another business write.
+  Repeating an unchanged owner revision does not consume another round. These
+  finite header/empty-ChangeSet credits do not duplicate the full rewrite escrow.
+  A physical plan's per-device quote, retained image escrow and OS floor must
+  fit the actual Log Store disk; a configured logical one-GiB drain threshold
+  alone does not prove a three-copy worst-case plan can be paid.
+- The engine can report the exact admission footprint of an already projected
+  complete WriteBatch without reserving space. A caller may append finite
+  future Ready bounds to it using checked arithmetic: encoded bytes, entries,
+  Ready count and metadata growth are cumulative, while peer images are the
+  maximum for any one Ready. Combining limits is not authorization; the whole
+  immutable plan must still enter one atomic backend owner reservation before
+  Raft accepts work, and an existing owner cannot use it to replenish limits.
+- Drain-owner IO uses an engine-issued session and monotonic write revision.
+  WriteBatch merging preserves its tokens. A later write invalidates an older
+  barrier; old engine incarnations cannot release a restarted owner. Proof
+  generation captures the existing WAL epoch and every later actual persisted
+  epoch, rather than trusting a caller's shortened log index after overwrite.
+  Durable MANIFEST publication also publishes peer-scoped physical deletion
+  debt; an unrelated peer's failed unlink does not freeze this owner. Idle
+  reclamation refreshes use the ordered service/compact queues to retry unlink,
+  directory sync and orphan discovery without new WAL IO or seal credits. Their
+  completion reports an attempt, not a physical reclamation proof. Retained
+  live control tails become actual occupied baseline bytes, never a reclaimed
+  credit. Lifecycle readiness alone still cannot release ownership: capacity
+  rollover and complete clear-copy durability are required. The Store must durably clear its
+  owner marker with reserved control IO before releasing the original bundle.
+  The complete expected marker image must match durable MANIFEST state; an
+  applied-only marker cannot authorize release. Capture final usage-counter
+  bytes from persistence, after the producer's same-size placeholder backfill.
+- Prepared owner reclamation atomically rolls all unused device claims into a
+  complete next plan while retaining the exact isolated Store-0 clear. Its
+  67-byte encoded batch includes full WAL framing and independent future
+  compaction credits; no unrelated batch can coalesce into it. The clear forces
+  async sync even without subsequent traffic. A skipped/failed configured copy
+  never reports durable clear. The runtime privately retains the next claim
+  across dropped/incomplete handles; only all-copy durability permits transfer
+  or release. Dropping a completed handle deliberately releases that next plan,
+  so a later owner must acquire its complete quote before accepting new work.
+  Session sealing quiesces further owned Ready IO through this short clear
+  transition. Restart discards RAM capabilities and recovers the durable marker
+  and usage; callbacks from earlier engine generations cannot submit the clear.
+- A reclaimed owner bundle may remain as the Store's idle physical window. A
+  later owner whose finite quote exceeds that window requotes it only while it
+  is unassigned and has zero usage. The ledger rollover holds the old claims
+  until a fresh all-device sample admits the component-wise larger quote; an
+  active owner can never use this path to replenish immutable limits.
 
 ## Service worker: concurrency and task flow
 
@@ -1045,6 +1166,16 @@ durability and retention implications.
 - If too high, memory pressure may impact raft or other components.
 
 ## Observability and key metrics
+
+`RaftPeers::retained_log_usage` measures suffix pressure off the Raft FSM: it
+charges in-memory WAL payloads plus whole overlapping rlog files, including
+partially truncated files. `retained_log_usage_after` additionally separates
+the bytes newer than a caller-provided durable recovery checkpoint; an rlog
+file crossing that boundary is charged in full. Unlike `PeerStats::size`, both
+cover offloaded and restart-restored logs. Duplicate coverage is conservative.
+A missing peer/file is an unknown sample, never zero; this observation can
+trigger GC timing but cannot define or advance the caller's truncation boundary.
+
 
 RfEngine exposes a focused set of metrics for operational health.
 These are the primary signals to watch during incidents.

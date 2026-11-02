@@ -10,19 +10,65 @@ use bytes::{Buf, BufMut, Bytes};
 use kvproto::raft_serverpb::RegionLocalState;
 use raft_proto::eraftpb;
 
-use crate::{PeerMeta, log_batch::RaftLogOp};
+use crate::{PeerMeta, budgeted_io::PreparedIo, log_batch::RaftLogOp, reclamation::OwnerIoToken};
 
 /// `WriteBatch` contains multiple regions' `RegionBatch`.
 #[derive(Default)]
 pub struct WriteBatch {
     pub(crate) peers: HashMap<u64, PeerBatch>,
+    owner_io: Vec<OwnerIoToken>,
+    pub(crate) io_funding: Vec<PreparedIo>,
+}
+
+/// Immutable logical writes captured before a prepaid batch is published.
+/// IO funding and owner tokens are deliberately excluded: this snapshot binds
+/// peer identity, state bytes, log bytes, and truncation without duplicating
+/// or transferring the physical reservation handles.
+pub struct LogicalWriteSet {
+    peers: HashMap<u64, PeerBatch>,
+}
+
+impl std::fmt::Debug for LogicalWriteSet {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LogicalWriteSet")
+            .field("peer_count", &self.peers.len())
+            .finish()
+    }
+}
+
+impl LogicalWriteSet {
+    /// Return whether `actual` still contains exactly the captured writes.
+    pub fn matches(&self, actual: &WriteBatch) -> bool {
+        self.peers.len() == actual.peers.len()
+            && self.peers.iter().all(|(id, peer)| {
+                actual.peers.get(id).is_some_and(|other| {
+                    peer.peer_id == other.peer_id
+                        && peer.region_id == other.region_id
+                        && peer.keyspace_id == other.keyspace_id
+                        && peer.truncated_idx == other.truncated_idx
+                        && peer.states == other.states
+                        && peer.raft_logs == other.raft_logs
+                })
+            })
+    }
 }
 
 impl WriteBatch {
     pub fn new() -> Self {
         Self {
             peers: Default::default(),
+            owner_io: Vec::new(),
+            io_funding: Vec::new(),
         }
+    }
+
+    /// Attaches owner identity to the complete Ready batch before applying it.
+    /// Merging batches transfers every token; dropping the batch cannot certify
+    /// IO.
+    pub fn attach_owner_io(&mut self, mut token: OwnerIoToken) {
+        token.attach();
+        self.owner_io.push(token);
     }
 
     pub(crate) fn get_peer_mut(
@@ -114,12 +160,40 @@ impl WriteBatch {
         Some(peer_batch.truncated_idx)
     }
 
+    /// Compare the complete logical writes, independent of map ordering and IO
+    /// tickets. This binds a prepaid prospective batch to the actual Ready:
+    /// equal footprints alone must not authorize different values or peers.
+    pub fn same_writes(&self, other: &Self) -> bool {
+        self.peers.len() == other.peers.len()
+            && self.peers.iter().all(|(id, peer)| {
+                other.peers.get(id).is_some_and(|other| {
+                    peer.peer_id == other.peer_id
+                        && peer.region_id == other.region_id
+                        && peer.keyspace_id == other.keyspace_id
+                        && peer.truncated_idx == other.truncated_idx
+                        && peer.states == other.states
+                        && peer.raft_logs == other.raft_logs
+                })
+            })
+    }
+
+    /// Capture the exact logical writes without copying physical IO tokens.
+    /// Owner admission uses this after funding has finalized its Store marker
+    /// and validates it again before apply and on the IO worker.
+    pub fn logical_writes(&self) -> LogicalWriteSet {
+        LogicalWriteSet {
+            peers: self.peers.clone(),
+        }
+    }
+
     pub fn clear_peer(&mut self, peer_id: u64) {
         self.peers.remove(&peer_id);
     }
 
     pub fn reset(&mut self) {
-        self.peers.clear()
+        self.peers.clear();
+        self.owner_io.clear();
+        self.io_funding.clear();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -142,8 +216,27 @@ impl WriteBatch {
     }
 
     pub fn merge_write_batch(&mut self, other: WriteBatch) {
+        self.owner_io.extend(other.owner_io);
+        self.io_funding.extend(other.io_funding);
         for (_, peer_batch) in other.peers {
             self.merge_peer(peer_batch);
+        }
+    }
+
+    /// Copies the ordered state overlay into a private metadata projection.
+    /// Empty values remain tombstones. Logs, truncation operations, owner IO
+    /// tokens and funding tickets stay exclusively in the original batch.
+    pub fn copy_states_to(&self, target: &mut WriteBatch) {
+        for (&peer_id, peer) in &self.peers {
+            for (key, value) in &peer.states {
+                target.set_state_bytes(
+                    peer_id,
+                    peer.region_id,
+                    peer.keyspace_id,
+                    key.clone(),
+                    value.clone(),
+                );
+            }
         }
     }
 
@@ -169,12 +262,28 @@ impl WriteBatch {
         }
     }
 
+    /// Visit every peer identity without collapsing peers sharing a Region.
+    /// Callers that rewrite state values must preserve these original IDs.
+    pub fn iterate_peers(&self, mut visit: impl FnMut(u64, u64, u32)) {
+        for (&peer_id, peer) in &self.peers {
+            visit(peer_id, peer.region_id, peer.keyspace_id);
+        }
+    }
+
     pub fn get_region_peer_map(&self) -> HashMap<u64, u64> {
         self.peers.iter().map(|(k, v)| (v.region_id, *k)).collect()
     }
 
     pub fn estimated_size(&self) -> usize {
         self.peers.values().map(|b| b.encoded_len()).sum()
+    }
+
+    pub(crate) fn into_io_parts(self) -> (Vec<PeerBatch>, Vec<OwnerIoToken>, Vec<PreparedIo>) {
+        (
+            self.peers.into_values().collect(),
+            self.owner_io,
+            self.io_funding,
+        )
     }
 
     /// Convert `WriteBatch` into a vector of `PeerBatch` to make the iteration
@@ -345,6 +454,101 @@ mod tests {
     use eraftpb::{Entry, EntryType};
 
     use super::*;
+
+    #[test]
+    fn test_same_writes_binds_identity_contents_and_truncation() {
+        fn batch() -> WriteBatch {
+            let mut batch = WriteBatch::new();
+            batch.set_state(7, 17, 27, b"key", b"value");
+            batch.set_state(8, 18, 28, b"other", b"state");
+            batch.append_raft_log(
+                7,
+                17,
+                27,
+                &new_raft_entry(EntryType::EntryNormal, 5, 9, b"log", 0),
+            );
+            batch.truncate_raft_log(7, 17, 27, 8);
+            batch
+        }
+        let expected = batch();
+        assert!(expected.same_writes(&batch()));
+        let mut changed = batch();
+        changed.set_state(7, 17, 27, b"key", b"VALUE");
+        assert!(!expected.same_writes(&changed));
+        let mut changed = batch();
+        changed.get_peer_mut(7, 17, 27).region_id = 19;
+        assert!(!expected.same_writes(&changed));
+        let mut changed = batch();
+        changed.get_peer_mut(7, 17, 27).keyspace_id = 29;
+        assert!(!expected.same_writes(&changed));
+        let mut changed = batch();
+        changed.get_peer_mut(7, 17, 27).truncated_idx = 7;
+        assert!(!expected.same_writes(&changed));
+        let mut changed = batch();
+        changed.get_peer_mut(7, 17, 27).raft_logs[0].data = Bytes::from_static(b"LOG");
+        assert!(!expected.same_writes(&changed));
+        let mut changed = batch();
+        let mut peer = changed.peers.remove(&7).unwrap();
+        peer.peer_id = 9;
+        changed.peers.insert(9, peer);
+        assert!(!expected.same_writes(&changed));
+        let registry = crate::reclamation::OwnerIoRegistry::new();
+        let owner = registry.register(uuid::Uuid::new_v4(), 7).unwrap();
+        let mut actual = batch();
+        actual.attach_owner_io(owner.begin_write().unwrap());
+        assert!(expected.same_writes(&actual));
+    }
+
+    #[test]
+    fn test_copy_states_to_preserves_identity_without_copying_io_or_logs() {
+        let registry = crate::reclamation::OwnerIoRegistry::new();
+        let owner = registry.register(uuid::Uuid::new_v4(), 7).unwrap();
+        let mut source = WriteBatch::new();
+        source.attach_owner_io(owner.begin_write().unwrap());
+        source.set_state(7, 17, 27, b"live", b"value");
+        source.set_state(7, 17, 27, b"deleted", b"");
+        source.append_raft_log(
+            7,
+            17,
+            27,
+            &new_raft_entry(EntryType::EntryNormal, 5, 9, b"log", 0),
+        );
+        source.truncate_raft_log(7, 17, 27, 8);
+        let mut target = WriteBatch::new();
+        target.set_state(7, 17, 27, b"live", b"old");
+        source.copy_states_to(&mut target);
+        let peer = target.get_peer(7).unwrap();
+        assert_eq!(peer.region_id, 17);
+        assert_eq!(peer.keyspace_id, 27);
+        assert_eq!(peer.get_state(b"live"), Some(&b"value"[..]));
+        assert_eq!(peer.get_state(b"deleted"), Some(&b""[..]));
+        assert!(peer.raft_logs.is_empty());
+        assert_eq!(peer.truncated_idx, 0);
+        assert!(target.owner_io.is_empty());
+        assert!(target.io_funding.is_empty());
+        assert_eq!(source.owner_io.len(), 1);
+        assert!(owner.capture_barrier().is_none());
+        assert_eq!(source.get_peer(7).unwrap().raft_logs.len(), 1);
+        assert_eq!(source.get_truncated_idx(7), Some(8));
+    }
+
+    #[test]
+    fn test_write_batch_merge_retains_all_owner_io_tokens() {
+        let engine = crate::reclamation::OwnerIoRegistry::new();
+        let owner = engine.register(uuid::Uuid::new_v4(), 7).unwrap();
+        let mut first = WriteBatch::new();
+        first.attach_owner_io(owner.begin_write().unwrap());
+        let mut second = WriteBatch::new();
+        second.attach_owner_io(owner.begin_write().unwrap());
+        first.merge_write_batch(second);
+        assert_eq!(first.owner_io.len(), 2);
+        assert!(owner.capture_barrier().is_none());
+        first.reset();
+        assert!(
+            owner.capture_barrier().is_none(),
+            "discarding queued Ready data is not IO completion"
+        );
+    }
 
     fn new_raft_entry(tp: EntryType, term: u64, index: u64, data: &[u8], context: u8) -> Entry {
         let mut entry = Entry::new();

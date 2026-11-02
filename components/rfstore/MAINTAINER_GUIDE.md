@@ -14,6 +14,7 @@ When you need exact struct fields, read the source under `components/rfstore/src
 - Message channels and queues
 - Store level FSM and metadata
 - Peer lifecycle and state
+- Witness recovery boundaries
 - Internal data structures and caches
 - Raft ready pipeline
 - Persistence pipeline (rfengine and IO worker)
@@ -177,6 +178,10 @@ Raft worker threads.
 - One main Raft worker (`RaftWorker`) runs the main loop.
 - Optional auxiliary Raft workers (`RaftAuxWorker`) offload inbox processing.
 - Aux workers are enabled dynamically based on `main_worker_max_util` and `aux_worker_max_util`.
+- Explicit LogOnly Stores keep peer and Store messages on the main Raft worker.
+  Its Store-wide witness admission needs one ordered pending-state frontier;
+  auxiliary workers cannot publish independent Raft batches until they share
+  that frontier. Other Store modes retain normal auxiliary-worker scheduling.
 - Aux workers only take work when the main worker is saturated and `raft_wb` is empty.
 - The main worker syncs with aux workers each loop to avoid races.
 - Raft workers handle `PeerMsg` and `StoreMsg`, then call `Peer::handle_raft_ready`.
@@ -415,6 +420,127 @@ Peer destruction path.
 - Destruction is delayed if dependents exist or snapshot is applying.
 - The store FSM enforces these gates to avoid unsafe log truncation.
 
+## Witness recovery boundaries
+A peer with `is_witness` participates in Raft but is never a data-serving
+leader. Treat `Peer::is_data_leader` as the capability check for leases,
+max-ts, in-memory locks, reads, split/schema work, and data compaction. A
+witness rejects KV, replica-read, stale-read, and ordinary admin requests even
+while it temporarily leads Raft.
+Data observers receive a follower role and no leader hint for a witness leader;
+the actual Raft role remains unchanged for consensus and recovery.
+See the [progress and leadership consumer matrices](../../doc/features/witness-consumers.md)
+when adding an apply-index consumer or leader-only side effect.
+
+A witness leader autonomously probes an active full voter on Raft ticks; PD
+is not required. Versioned recovery contexts bind the target, term, epoch and
+session to separate durable-log and ordered-apply progress. The prototype waits
+for the entire committed prefix to apply, conservatively including KV entries,
+before standard raft-rs transfer. It ignores ordinary PD transfer requests and
+does not restart an active transfer's timeout. Lost probes and timed-out transfers
+are retried; role changes invalidate the session. Regions containing a witness
+never enter Cold, so elections and recovery keep ticking without PD.
+Unrelated learner snapshots do not block recovery transfer, while the ordinary
+transfer path keeps its all-peer snapshot check.
+
+A witness advances a durable control apply cursor in rfengine and preprocesses
+ShardMeta updates, but it never applies user data or materializes a KVEngine
+shard. Snapshot generation is selected by the target peer: a witness target
+receives a tagged LogOnly snapshot, while a full target receives a full
+snapshot. A witness source can generate a full snapshot for a full voter from
+ShardMeta and the shared DFS files, after the Ready carrying the metadata has
+persisted. The receiver still prepares files and completes data installation;
+W never materializes them. Data learners, including TiFlash, wait for a full
+leader. Existing initial-flush, epoch, request-index and retained-suffix checks
+still apply. Startup recovery must likewise exclude witness ShardMeta from
+KVEngine recovery; metadata remains in rfengine for Raft and control recovery.
+
+Explicit `raftstore.store-capability = "full" | "log-only"` is a Store-owned,
+restart-only admission boundary; the default `legacy` preserves existing mixed
+placement. Peer-0 capability state survives peer removal and forbids changing or
+disabling an explicit mode. Validate it and all active peers before KV recovery,
+then enforce it at peer creation, member proposals and snapshot admission. The
+durable Store drain owner is loaded before Store workers start. A LogOnly Store
+re-reserves its unfinished physical IO plan on restart; failed re-reservation
+stops startup, and Full/Legacy cannot ignore a retained owner marker. The
+fixed-size v4/v5 owner record persists separate total/recovery IO counters and
+the remaining Full flush-command count. Legacy v2/v3 records fail startup
+closed: their physical quote omitted recovery-election IO, and expanding their
+shorter marker after pressure begins is unsafe. Peer tombstone, all-log truncation,
+and the terminal Store marker share one isolated prepaid batch. On restart the
+terminal marker requires the matching durable peer tombstone and truncation; it
+keeps the owner claim even though no live peer is loaded. The joined IO worker
+drives terminal owners through seal, physical proof, and all-copy durable clear,
+including after restart without a peer FSM. Single-flight backend callbacks are
+polled with bounded idle retries; shutdown never waits for them or releases an
+unfinished claim. Active-owner sealing requires the main admission frontier to
+be frozen first; engine indices alone cannot authorize it. The reserved
+`cse-store-capability` declaration advertises this local authority to PD;
+ordinary placement labels never authorize a different local mode. Explicit-mode
+leaders query/cache immutable destination declarations before adding/promoting a
+remote peer; unknown targets fail closed without blocking the Raft thread.
+Existing-group recovery and transfer do not consult this PD cache.
+The [wire protocol version](src/store/capability.rs) is separate from the immutable role label. New LogOnly or
+immutable-object membership changes require compatible declarations from the
+controller and every resulting remote member, including data learners. Controller
+permits bind the Region epoch, expire after five seconds and are consumed once;
+HA and scheduling-primary changes cannot reuse a permanent positive cache.
+Removal and leaving joint state remain available without those lookups. Positive reader
+declarations are sticky for Store identity in PD, even after returning to 3F.
+
+Peer capability is immutable within a conf change. Replacing a full peer with a
+witness, or the reverse, requires removing the old peer and adding a new peer.
+Split children inherit `is_witness` from the corresponding parent peer.
+Full leaders may propose split, merge, and restore-shard commands for witness
+groups. Witness preprocessing persists the same topology metadata and emits
+ordered control results without preparing data files or creating KV shards.
+Split children persist their initial control cursor in the metadata batch.
+Committed merge source tombstones take precedence during restart recovery;
+parent/dependent gates continue to protect logs and DFS references. A temporary
+witness leader cannot initiate topology work, but may hand off after applying
+an existing PrepareMerge or joint configuration so the Full leader can finish it.
+
+Never run the full-peer Raft log GC rule on a witness. A follower W may truncate
+at most `SafeMax = min(ShardMeta.data_sequence, control applied_index)` after the
+metadata Ready has persisted. The checkpoint proves that a Full already created
+the shared DFS files and committed their ChangeSet; it does not wait for a
+lagging Full to apply. W cannot use the Full-peer empty-memtable shortcut to
+advance `data_sequence`. While both percentage and absolute-space guards are
+healthy, W retains the checkpointed prefix as optional fast catch-up history.
+It truncates to SafeMax at the configured used-space high watermark or when
+free space reaches twice the control reserve; the absolute guard prevents a
+small Raft device from entering business backpressure before percentage-based
+GC becomes eligible. Disk pressure authorizes timing, never a larger boundary.
+Pressure feedback charges only the suffix newer than the
+sampled SafeMax, so optional history does not repeatedly force another flush.
+Filesystem sampling remains asynchronous and unknown/stale samples do not
+authorize GC. GC persists ShardMeta, Region state, control cursor and truncated
+index/term in one rfengine batch. Parent/dependent, merge and snapshot
+installation gates still apply. A temporary W leader pins its entire log suffix
+until it steps down, conservatively protecting every active recovery session.
+Pending Full-peer restore truncation cannot bypass these limits.
+
+DFS reference inspection combines Full/W ShardMeta, parent chains, the entire
+retained suffix (including uncommitted external references), Full-shard pending
+files, and durable outgoing-snapshot roots. The versioned status endpoint binds
+the inventory to Store/cluster identity. Legacy `/kvengine/files` is fenced
+permanently after using witnesses or immutable recovery copies.
+
+With `dfs.immutable-gc` enabled on every participant, incoming log, snapshot and
+online topology references get fresh immutable physical copies before the IO
+worker persists/acknowledges them. Restart reconstructs protection from ShardMeta
+and retained logs; snapshots wait for metadata persistence. Snapshot roots live
+under store-owned rfengine state and are retired only after a validated durable
+AppendResponse from the target, never by timeout. Lost acknowledgements or
+permanently removed targets conservatively retain their object roots.
+
+GC lists each candidate page before collecting references, then mutates only
+those exact physical keys. A later publisher creates another key, so even an
+old request completing after a crash cannot re-mark its recovery copy. Missing
+participants, capability/mode/identity mismatches and concurrent inventory
+replacement fail closed. Store-owned capability state rejects disabling key
+resolution after restart. See [immutable GC protocol](../../doc/features/witness-immutable-gc.md)
+for rollout, storage costs and the prototype's cleanup limits.
+
 ## Internal data structures and caches
 rfstore maintains several per peer caches for performance.
 These caches also affect correctness in subtle ways.
@@ -489,10 +615,32 @@ In raft thread persistence.
 - `RaftContext` collects `raft_wb` and `persist_readies` per batch.
 - `persist_states` applies the write batch to rfengine and sends an `IoTask`.
 - `IoTask` contains persisted readies and merged write batches.
+- An owner-funded batch bypasses generic `prepare_io` only when its IO task
+  still matches the exact logical write set captured after funding finalized
+  the Store owner marker. Raw Ready/state tokens remain restricted to the
+  witness peer and permitted Store image. A token minted from the private
+  complete Ready projection may additionally carry its exact split/merge peer
+  images and ordered DFS/dependency effects; the IO boundary validates all of
+  them again and rejects post-prepayment mutation. Checkpoint GC may also
+  rewrite the fixed sticky DFS fence in that Store image. A task token can
+  cover state-only control/GC writes with no Raft Ready number, after the
+  producer constructs the prospective batch before changing live state.
+  `post_apply` flushes earlier Store writes, funds a private prospective control
+  cursor batch, then advances the live cursor and immediately publishes that task.
+  Witness GC likewise flushes earlier writes, plans ShardMeta, Region state,
+  control cursor, and truncation atomically, funds the exact image, then advances
+  the in-memory truncated cursor and publishes the isolated task.
+  RFEngine validates original funding at apply and persist; mixed peer state
+  fails before apply.
 
 IO worker flow.
 - `IoWorker` receives `IoTask` and merges write batches.
 - It persists a combined batch via `rfengine::RfEngine::persist`.
+- After successful persistence, it settles an optional Store drain task token
+  before routing peer callbacks. Owner durability cannot depend on a peer
+  surviving until `PeerMsg::Persisted` is delivered, or on state-only writes
+  having a Ready callback. A token without a Store owner fails closed; stale
+  incarnation, owner and publication identities are ignored.
 - It sends raft messages after persistence to avoid sending unpersisted logs.
 - It returns `PeerMsg::Persisted` to the raft worker for each ready.
 - It sleeps to enforce `io_worker_min_write_duration` to reduce write amplification.
@@ -597,8 +745,19 @@ They are generated by kvengine and replicated via raft to all peers.
 
 Where change sets originate.
 - `MetaChangeListener::on_change_set` sends `StoreMsg::GenerateEngineChangeSet`.
+  Normal flushes carry a move-only local obligation beside the replicated
+  ChangeSet; compaction and other producers carry no obligation.
 - The store FSM forwards it to the target peer for proposal.
 - The peer wraps the change set in a custom raft log.
+
+Normal-flush obligation ownership follows proposal routing and leader-transfer
+retries. It records the exact locally accepted Raft index rather than relying on
+the conditional proposed callback. A confirmed rejection rearms the generation;
+an accepted entry stays claimed until KVEngine apply removes its immutable
+memtable. RFStore rejects a routed envelope if its process-local shard
+incarnation no longer matches KVEngine, including same-id/version snapshot
+replacement. The obligation and incarnation are local-only and are never
+encoded in the Raft log.
 
 Preprocess for change sets.
 - Preprocess validates shard version against `ShardMeta`.
@@ -783,6 +942,8 @@ Request policy selection.
 
 Local read fast path.
 - `LocalReader` uses `ReadDelegate` to serve reads without raft.
+- Direct user snapshots require a current Full `ReadDelegate` before opening
+  a Shard; missing peers and witnesses fail even if stale user data exists.
 - It validates store id, peer id, term, and region epoch.
 - It checks the leader lease before executing local reads.
 - If validation fails, it forwards the request to raftstore.
@@ -1429,6 +1590,10 @@ Cold regions.
 Log GC.
 - `raft_log_gc_tick_interval` schedules log GC.
 - `raft_log_gc_size_limit` and `raft_log_gc_no_kv_count` gate GC triggers.
+- `witness_raft_disk_gc_high_watermark` defaults to 90 percent. A fresh async
+  Raft-device sample at or above it, or with free bytes no greater than twice
+  `witness_control_reserve`, lets a follower W reclaim only its checkpointed
+  prefix. Watermark values must be in `[1, 99]` and require restart.
 
 GC and file cleanup.
 - `local_file_gc_timeout` and `local_file_gc_tick_interval` control file GC.
@@ -1440,6 +1605,311 @@ GC and file cleanup.
 Why some defaults differ from upstream raftstore.
 - rfstore optimizes for cloud storage and larger shard sizes.
 - IO batching and apply parallelism are tuned for higher throughput.
+
+## Witness pressure admission
+
+Finite owner admission advertises LogOnly protocol 3. New membership and
+topology activation require that protocol from all retained readers and the
+current PD/Scheduling control plane; existing-group recovery stays PD-free.
+Explicit Stores durably upgrade fixed-role format 1 to 2 before registration,
+preserving the role and making older binaries fail before peer recovery.
+
+W pressure is carried with ordinary Append/Heartbeat exchanges using a Full
+leader's term/epoch/session/request fence. The Full consumes it before stepping
+the ACK. Critical/unknown feedback pauses business proposals, while checkpoint,
+flush, no-op and membership/topology control remain admissible until a finite
+Store owner is selected. After selection, new network log input is restricted
+to quoted SwitchMemTable/flush entries and recovery no-ops; topology/config
+changes wait for the recovered Full leader. A new term or a
+timeout does not clear known critical pressure; a fresh low-resource report or
+removal of that exact W does. An unreachable W does not stop two healthy Fulls.
+Any live Store drain owner independently fences Normal reports across Raft
+term/plan changes until physical clear completes. After clear, fresh known
+healthy resources let W ignore retransmitted drain plans and answer their
+original nonce with Normal instead of immediately selecting another owner.
+Ordinary GC can also retire an owner without an election once fresh resources
+are healthy and W follows a Full voter; checkpoint, durable control progress,
+dependency checks, physical seal and all-copy clear still apply.
+Before resource relief, a logically complete owner can freeze and physically
+seal its checkpoint while retaining the same owner, counters and protected
+recovery window. This lets idle GC cause relief rather than waiting for relief
+before reclaiming bytes. A completed seal is bound to the exact owner write
+revision: duplicate ticks cannot spend another round, later writes invalidate
+reuse, and final retirement can reuse an unchanged completed checkpoint. After
+restart only the durable Active record is trusted and the physical seal is
+re-established with the recovered finite claim.
+Once that checkpoint is sealed, continued percentage-based pressure does not
+block a handoff to another Region: the IO worker attempts the same physical
+retirement proof, complete all-device next-plan rollover and durable clear.
+If backing or capacity is not ready, it reopens the unchanged recovery window
+instead of freezing elections until the entire Store becomes healthy.
+Recovery-only retirement preserves all logs and ShardMeta parent references,
+so it requires durable metadata rather than an initial-flushed GC checkpoint.
+A dependent candidate may also yield to one validated ancestor election once
+its control cursor covers commit; an uncommitted election tail remains retained.
+That election is held with a peer/term/epoch/incarnation fence and runs first
+after physical seal, complete next-window funding and all-copy clear. The
+request is volatile and must be reconstructed after restart; failed rollover
+retains the original quota. A validated vote arriving during seal may occupy
+that same single slot, but an ancestor demand replaces it to avoid inversion.
+Full-drain retirement and snapshot/GC safety bounds remain stricter.
+While an owner is frozen, only same-term heartbeats from the known Full leader
+whose effective commit cannot advance local state may enter Raft. Their
+state-free heartbeat responses bypass the slow physical-seal IO queue, while
+empty Ready persistence callbacks retain their original order. This keeps
+Full's quorum alive without allowing new owner writes or early persistence
+callbacks. Local Raft ticks and cold/pending campaigns also defer mutations
+until the finite window reopens, including when Full fails during slow seal.
+Duplicate ACK nonces are obsolete evidence: they neither refresh normal-report
+TTL nor create missing-report pressure. Valid leader probes drive rate-limited
+sampling even when an idle W produces no new persistent Ready.
+Raft periodically clears `Progress::recent_active` while checking quorum, so
+that bit alone is not a stable admission lease. A real current-term Full voter
+Append/Heartbeat response is retained for at most one election timeout; assumed
+startup heartbeat timestamps never fund this lease. A fresh fenced W pressure
+response already proves W activity and must not be rejected solely because the
+independent Raft activity bit was reset.
+
+Only Full marks semantically validated maintenance with `ProposalContext::CONTROL`
+before encryption. User KV, transaction-file references, ingest and restore
+remain business; `PRE_PROCESS` alone is not a control classification. New
+split/PrepareMerge proposals wait for resource recovery; completion of committed
+topology and required member repairs remain admissible. Legacy
+unmarked entries conservatively consume business admission.
+
+A Full may proactively send a W a durable ShardMeta checkpoint, even from an
+older term, through the ordinary to-peer snapshot path. C must be no later than
+Full commit/persisted/apply, cover its committed business backlog, and leave
+only a bounded explicit control/no-op/config suffix. Uncommitted business is
+never included by this shortcut. Missing checkpoint/suffix evidence retains
+flush-and-retry; existing pending snapshots and DFS roots are not replaced.
+
+Per-Region admission caches the complete uncommitted suffix as index/length
+metadata and trims it only on actual commit. A term/epoch/tip change resamples
+the retained log; unknown or partial reads never fund business. This includes
+pending AddW before membership apply, with its required-budget marker persisted
+beside the accepted ConfChange. Async fetch incarnation and tip checks precede
+consumption of the temporary fetched payload. All W business first applies the
+current-term no-op; checkpoint recovery does not require that fence. Protocol v2 caps
+business admission in contains-W groups at 256 MiB/1024 entries; three-Full
+groups bypass this witness gate. W quotes must cover the shared ceilings,
+not a different local Full limit. V2 fixes the W Append window at one message
+and bounds supported message/entry data to 128 MiB. Explicit Full/LogOnly
+profiles enforce this at startup and online updates, so a committed topology
+change cannot be stranded by an incompatible online size. Legacy no-W 3F keeps
+its generic sizes. Peer creation/restart, new W membership and snapshot targets
+also validate this envelope. Complete Ready/metadata projection must still fit
+the backend WAL bound; the payload ceiling alone is not that proof.
+`witness_admission` projects a finite complete suffix against detached metadata,
+with a private batch and a captured Store-serialized pending-state overlay.
+Ordinary `ShardMeta::clone` shares mutable properties and cannot isolate a
+projection; detached capture preserves parent aliases only within its copy.
+`witness_suffix` obtains the complete follower-W suffix on the async read worker
+through a separate caller-owned reply channel; the leader-only Raft log fetch
+callback cannot be reused. The same bounded result includes the preprocessing
+frontier's index/term, so an empty or nonempty suffix can validate an arriving
+Append's `prev_log_term` without synchronous IO on the Raft worker. Its storage
+preprocessing cursor is authoritative only when peer cursor <= storage cursor
+<= commit <= tip. The returned result
+must be rechecked against term, epoch, incarnation and tip. The owner selector
+first waits for an ordered IO barrier, then captures the Store metadata frontier
+while peer/Store dispatch remains parked.
+Unknown, partial or oversized reads authorize no owner. This raw log evidence
+neither proves metadata durability nor reserves IO.
+The versioned Full-to-W plan is constructed only after business admission is
+closed and Full reaches `applied == commit == last`. It binds one UUID to the
+Full flush-ledger incarnation/revision, writable generation/write sequence,
+and the aggregate future ChangeSet/L0 bounds plus the largest single ChangeSet
+bound. The maximum is required independently to prove RFEngine's per-Ready
+encoding limit. Retransmission preserves that UUID only while every identity
+and the sealed Raft frontier still match; any change requires a new plan. A
+Full leader installs the plan only after a target W has reported critical
+pressure, new business is blocked, Region/preprocessed metadata agree, and
+`applied == commit == persisted == last`. Raft `matched` and the W's current
+known-space critical report must also prove that sealed source index is durable
+on W; otherwise the physical quote would depend on unseen catch-up logs. A
+later heartbeat retries coherent flush-ledger capture without widening that
+frontier; an unknown ledger or W durable frontier sends no plan. W
+rejects unknown plan fields and validates the identity, but never treats the
+aggregate as physical capacity. It separately prices one Ready and apply-cursor
+batch per future SwitchMemTable/flush command and two final-size ShardMeta
+images per flush Ready. Recovery-root quoting uses the larger of that final
+ShardMeta bound and existing pinned snapshot items. For each
+Full target it charges all eight growing pin images and all eight
+late-ACK shrinking images (N² full ChangeSet payloads), plus their Region/Store
+state batches and a per-Ready WAL limit check. Initial pinned generations add
+ACK frames and rewrite allowances while the next pin window fills. A mixed
+Ready bills root/Full-metadata bytes and framing to those components while its
+actual election no-op log slots consume the protected quota.
+Each target also has a fixed Store0 owner-UUID/generation-count record, priced
+in the quote. Pin and count persist atomically; ACK, member removal and restart
+never refund a generation. The concurrent root cap alone cannot bound lifetime
+rewrites. Both Ready projection and online message construction use the actual
+selected owner, including before its first marker is durable. Exhaustion delays
+the snapshot instead of publishing an uncharged root or poisoning the owner.
+Explicit Store format 3 fences older writers that could ignore these counters.
+An owned recovery snapshot can target only a Full voter. W peers and learners
+wait for the restored Full leader, because the finite quote covers Full targets.
+Upgrading an older format while its persistent owner claim remains is rejected:
+that owner's old physical quote did not fund generation records. Finish the
+ordinary all-copy retirement first; upgrading never clears or renews a claim.
+The typed complete-quote builder
+combines those bounds with the exact projected triggering Ready/local suffix,
+a conservative key-complete terminal tombstone bound, future flush work, and an
+initial GC round plus one checkpoint-driven GC round per future ChangeSet. It
+also reserves a finite recovery component for repeated W election hard-state
+writes/no-ops, F catch-up, typed transfer, and the replacement Full's no-op.
+That component is persisted as a protected sub-budget: Full flush/control
+Ready batches are charged only to the non-recovery partition and cannot consume
+the last IO needed to finish recovery.
+Recovery-only owner records use formats 6/7 with zero business and Full-control
+allowances. Every write, including the first marker and later state/root writes,
+consumes the protected quota; an inherited larger idle ticket does not enlarge
+that quota. Such a record never acknowledges a Full flush plan. Since it admits
+no new data debt, logical retirement preserves existing logs, ShardMeta roots
+and topology dependencies rather than requiring their truncation/removal.
+Durable control progress, physical seal, fresh complete next-window funding
+and all-copy clear remain mandatory. Older drain-only readers reject the new
+format instead of interpreting it as a Full plan.
+Constructing that quote does not reserve capacity. The production selector
+builds and revalidates both exact batches before reserving one all-copy RFEngine
+owner bundle. The pre-step projector reconciles a parked Append or Heartbeat
+against the bounded local suffix and its frontier term, requires the sealed
+Full source to be locally committed, rejects business entries after that
+source, projects committed metadata and returns a fully priced but unselected
+owner candidate. It neither steps Raft nor reserves IO. The main worker parks
+the leader packet, publishes all earlier Store batches, and waits for an IO
+barrier before scheduling the suffix read. It revalidates the suffix and peer
+identity under the Store metadata frontier, then the IO worker atomically
+selects the candidate. Only a matching successful completion releases the
+packet; `on_raft_message` binds that exact plan UUID and owner UUID before Raft
+step. While that owner is active, the main worker checks every Append before
+raft-rs: duplicates require the locally retained term; a canonical empty no-op
+may overwrite only an uncommitted suffix and consumes fresh protected credit
+without refunding discarded physical debt. Earlier packets' possible commits
+also fence later packets in the same inbox. Context/unknown-field payloads are
+not recovery no-ops. New entries use this no-op or the quoted flush family; incoming
+snapshots are rejected. The check is aggregated across one peer inbox so
+several messages cannot spend the same persisted counter. Invalid packets are
+dropped individually, preserving election/transfer messages needed for
+PD-independent recovery. New peers cannot enter this path because a valid plan requires the W to
+have already persisted and acknowledged the sealed source.
+The fixed Store owner marker is an overlay on every owner-funded Region/state
+batch, not an independent Ready sequence: its exact RFEngine bytes repeat for
+each bounded batch, its Store peer image adds to a Region-only batch, and its
+fixed key/value shape can grow the retained MANIFEST only once. Snapshot-root
+batches already contain Store0, so the marker does not add another peer image
+there. The complete builder computes this overlay per component before taking
+the sequential maximum; applying one aggregate `peer_images = max` rule would
+either underquote Region-only batches or overquote root batches.
+Pressure responses clear the request's plan payload and acknowledge admission
+only with both the matching plan UUID and the selected Store owner UUID. A
+partial, unsent, stale-session or same-ID/different-evidence acknowledgement is
+invalid; cloning a request into a response is never owner evidence.
+The Store pre-step frontier parks a fenced witness Append or Heartbeat carrying
+a drain plan, or a typed local recovery control event. Local recovery uses its
+own quote and cannot borrow the Full packet's initial Append exemption or ACK.
+It reuses an idle prepaid bundle, or selects a fresh one before election/known
+physical-pressure control work; a fresh Normal sample keeps ordinary dispatch.
+Role is included in local suffix identity so a stable candidate/temporary
+leader cannot consume an earlier follower image. Local reads start at the
+control cursor and validate the preprocessed backlog without replaying its
+metadata. Under physical pressure, an owned follower may reclaim each complete
+checkpoint through its quoted GC round before sealing; it must not spend a new
+round at every control-cursor increment. See
+[`witness-local-admission.md`](../../doc/features/witness-local-admission.md)
+for event consumers and the unfinished topology/Store-producer boundaries.
+Full-drain and recovery-only windows share the foreign/frozen peer and Store
+callback fence. Store ticks remain runnable for liveness: they must never write
+RFEngine directly, and any persistent maintenance must return through an
+admitted peer event. Deferred foreign work cannot hide an owned completion.
+Optional old-version cleanup outside an owner prepays an isolated ordinary
+batch before apply; pending earlier work or denied capacity leaves it for a
+later tick instead of mixing unpaid tombstones into mandatory work.
+Heartbeat admission is required because Full publishes the plan
+only after W has acknowledged the sealed source, when normal Raft replication
+has no new entry to send. A
+denied, timed-out or stale selection reopens the frontier only after dropping
+that retransmittable trigger and every later state-changing Raft network
+message already in the same peer inbox; local ticks, apply results and
+callbacks remain queued. A same-term leader heartbeat whose effective commit
+is capped by W's local last index may be retained for quorum liveness. Its
+denied drain plan is removed while the pressure session remains, so it reaches
+Raft instead of immediately re-entering owner admission. Store work received
+behind a peer-triggered frontier is unrelated and remains queued. This prevents
+both a Store-wide fail-stop on ordinary capacity denial and a later Append from
+bypassing the rejected owner's IO decision.
+An asynchronous success arriving after timeout, or after the peer fence became
+stale, must cancel the exact owner ID only while it has never funded/published
+a write. Its complete reservation moves back to the Store idle slot rather
+than being released through a capacity gap. Any published/durable owner is not
+cancellable and fails closed through the ordinary durable lifecycle.
+Its Admission scene records dependency effects without publishing them,
+resolving encryption keys, or dispatching data/apply work. The separate complete
+Ready projection requires an empty pending Store batch and follows committed
+preprocessing, snapshot, append and final HardState order. Moving this private
+projection into owner funding captures the finalized logical write set, Ready
+identity, and ordered effects in the task token. The independent online pass
+must normalize unordered metadata on both sides and match that complete plan
+before publishing; a mismatch poisons the owner because live state may already
+have changed. The IO boundary checks the same binding again.
+Snapshot roots may also retire when a retained source peer preprocesses a
+committed removal of that exact target. Its root tombstone shares the Region metadata batch; source
+removal, timeouts and voter/learner role changes do not suffice. Snapshot message
+construction and the post-persist callback both check the preprocessed member
+set, so delayed work cannot repin or send to the removed target before Raft's
+configuration-apply callback catches up. Ready projection follows the same
+before/after-preprocessing message order. A still-present target without ACK
+remains pinned under the existing finite generation bound.
+Online preprocessing records dependency additions beside the same Store batch
+as DFS adoptions and dependency removals. Additions remain immediate,
+conservative GC pins, but IO never replays them after persistence; their
+retained identities exist for exact owner-effect comparison.
+Normalization is owner-only and preserves log payloads and diff/field order.
+The owner schema rejects unknown fields/nonempty maps before constructing ShardMeta;
+matching byte counts or a peer-ID wildcard is unsafe.
+The same detached Ready shadow emits a terminal bound without changing live
+state. It tombstones every durable/projected peer key plus the fixed keys that
+future flush, control and GC work may create, truncates all logs, writes the
+peer tombstone and retains the Store DFS fence. This is a capacity bound, not a
+terminal write to publish early.
+An unfunded projection is not an IO ticket. `handle_raft_ready` uses this path
+only for an already active Store owner: it first drains the earlier Store batch,
+holds the Store-wide frontier through projection and the online pass, and then
+publishes the isolated prepaid task. Ordinary LogOnly operation can create an
+owner only through the parked pre-step selector above.
+Future apply-cursor, checkpoint GC and snapshot-root writes are included in the
+typed complete quote, but remain unusable until the pre-step selector reserves
+that quote and binds its owner identity to the parked message.
+Snapshot replacement clears engine-visible and pending metadata keys; it keeps
+parent dependencies until the new checkpoint and DFS references are durable.
+Outgoing immutable-recovery roots are planned into the same Ready write set as
+the snapshot message. Even a raft-rs pre-persist `MsgSnapshot` is moved to the
+Ready's persisted-message callback, so the message cannot outlive an unfunded
+or non-durable root. A durable AppendResponse retires roots through an
+owner-funded Region-plus-Store state batch; if another Region owns the Store
+window, retaining the old root is the fail-safe outcome. Timeouts do not prove
+non-delivery, so each `(Region,target)` retains at most eight unacknowledged
+generations; snapshot generation waits at that boundary instead of creating
+unquotable Store state.
+W preserves opaque encryption properties through topology and restart without
+resolving their keys; Full continues to resolve them in online preprocessing.
+Admission also bounds the W-specific Append window and validates recovery
+headroom against maximum message/entry bytes. Filesystem sampling runs on the
+async read worker across rlog and all sync WAL disks. It reports the most
+occupied device and distinguishes total physical retained history from the
+suffix newer than the sampled SafeMax. Received bytes are only subtracted from
+incremental pressure after their Ready persistence boundary. A sample taken at
+a newer boundary than current durable data/control progress is unknown rather
+than permission to undercharge. These Region budgets do not constitute
+a Store-wide physical disk reservation; concurrent Region IO requires separate
+Store pending-byte credits. Explicit LogOnly servers therefore open RFEngine's
+shared physical-IO ledger: the configured Raft reserve is the mandatory device
+floor, the witness control reserve is protected from normal Ready IO, and the
+complete Store batch obtains its ticket before in-memory apply and IO-queue
+publication. Pressure never overrides W SafeMax/dependency GC fences, including
+the RecoveringLeader suffix pin. Common `propose_normal`
+admission also covers internal memory-lock proposals and observer rewrites.
 
 ## Metrics and slow log signals
 rfstore uses metrics to capture performance and health.
@@ -1457,6 +1927,14 @@ Key rfstore specific metrics.
 - `rfstore_lock_cache_len` and `rfstore_lock_cache_capacity` monitor lock cache.
 - `tikv_rfstore_apply_running_duration_secs` tracks apply future running time per poll round.
 - `tikv_rfstore_apply_handle_msgs_batch_number` tracks how many apply batches one poll round handles.
+- Region heartbeats explicitly distinguish current Full size samples from
+  historical and unknown sizes. Only a Full's sampled range version can be
+  `SIZE_CURRENT`. A Full piggybacks its last sample on property-bearing
+  ChangeSets; ShardMeta persistence and snapshots retain it across W restarts.
+  The property binds Region ID and range version, so split/merge/restore cannot
+  reuse a parent range's size. A recovering W reports `data_service_ready=false`
+  and historical size when available, otherwise explicit unknown. These sizes
+  do not authorize scheduling, advance apply/GC, or enter storage metering.
 - Region heartbeats update region-level `tikv_store_size_bytes` and maintain
   the keyspace-level aggregate `tikv_keyspace_size_bytes` from the same
   exported storage-size samples.

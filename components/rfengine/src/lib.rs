@@ -21,9 +21,15 @@ pub use config::{Config as RfEngineConfig, WAL_BATCH_SIZE_LIMIT};
 pub use config_manager::RfEngineConfigManager;
 
 pub mod bg_service_worker;
+mod budgeted_io;
 pub mod compact;
 pub mod dfs_worker;
+pub mod disk_budget;
 pub mod engine;
+pub mod io_budget;
+mod io_metadata;
+mod io_recovery;
+pub use io_recovery::IoAdmissionConfig;
 pub mod iterator;
 pub mod load;
 mod log_batch;
@@ -34,6 +40,7 @@ pub use metrics::{
     RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER, RFENGINE_DFS_WORKER_HEALTHY_GAUGE,
 };
 pub mod peers;
+pub mod reclamation;
 pub mod service_worker;
 pub mod utils;
 mod write_batch;
@@ -44,13 +51,21 @@ use std::num::ParseIntError;
 pub use bg_service_worker::*;
 pub use dfs_worker::*;
 pub use engine::*;
+pub use io_budget::{
+    LocalIoLayout, MAX_PREPAID_WAL_BATCH_SIZE, OwnerIoBundle, OwnerIoLimits, OwnerIoQuote,
+    OwnerIoUsage,
+};
 use iterator::*;
 pub use log_batch::RaftLogOp;
 use metrics::*;
+pub use reclamation::{
+    DRAIN_OWNER_STATE_KEY, OwnerIoSession, OwnerIoToken, PendingReclamation, ReclamationBarrier,
+    ReclamationProof,
+};
 use thiserror::Error as ThisError;
 use tikv_util::errors::IoError;
 pub use utils::*;
-pub use write_batch::WriteBatch;
+pub use write_batch::{LogicalWriteSet, WriteBatch};
 pub use writer::*;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -132,6 +147,8 @@ pub enum Error {
     EntriesUnavailable,
     #[error("The entries of region is compacted")]
     EntriesCompacted,
+    #[error("disk admission error: {0}")]
+    DiskBudget(#[from] disk_budget::BudgetError),
     #[error("Other error: {0}")]
     Other(String),
     #[error("dfs error: {0}")]

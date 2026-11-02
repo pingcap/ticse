@@ -333,13 +333,13 @@ fn build_test_engine_from_tester(
 
 #[derive(Clone)]
 struct TestMetaChangeListener {
-    sender: mpsc::Sender<pb::ChangeSet>,
+    sender: mpsc::Sender<EngineMetaChange>,
 }
 
 impl MetaChangeListener for TestMetaChangeListener {
-    fn on_change_set(&self, cs: pb::ChangeSet) {
+    fn on_change_set(&self, change: EngineMetaChange) {
         info!("on meta change listener");
-        self.sender.send(cs).unwrap();
+        self.sender.send(change).unwrap();
     }
 }
 
@@ -457,11 +457,11 @@ impl IdAllocator for EngineTesterCore {
 
 struct MetaListener {
     applier_tx: mpsc::Sender<ApplyTask>,
-    meta_rx: mpsc::Receiver<pb::ChangeSet>,
+    meta_rx: mpsc::Receiver<EngineMetaChange>,
 }
 
 impl MetaListener {
-    fn new(meta_rx: mpsc::Receiver<pb::ChangeSet>, applier_tx: mpsc::Sender<ApplyTask>) -> Self {
+    fn new(meta_rx: mpsc::Receiver<EngineMetaChange>, applier_tx: mpsc::Sender<ApplyTask>) -> Self {
         Self {
             meta_rx,
             applier_tx,
@@ -470,9 +470,9 @@ impl MetaListener {
 
     fn run(&self) {
         loop {
-            let cs = unwrap_or_return!(self.meta_rx.recv(), "meta_listener_a");
+            let change = unwrap_or_return!(self.meta_rx.recv(), "meta_listener_a");
             let (tx, rx) = mpsc::bounded(1);
-            let task = ApplyTask::new_cs(cs, tx);
+            let task = ApplyTask::new_meta_change(change, tx);
             self.applier_tx.send(task).unwrap();
             let res = unwrap_or_return!(rx.recv(), "meta_listener_b");
             unwrap_or_return!(res, "meta_listener_c");
@@ -526,6 +526,9 @@ impl Applier {
                     );
                 }
             }
+            if let Some(obligation) = task.flush_obligation.take() {
+                obligation.applied();
+            }
             task.result_tx.send(Ok(seq)).unwrap();
         }
     }
@@ -534,6 +537,7 @@ impl Applier {
 pub struct ApplyTask {
     wb: Option<WriteBatch>,
     cs: Option<pb::ChangeSet>,
+    flush_obligation: Option<FlushObligation>,
     result_tx: mpsc::Sender<Result<u64 /* write_sequence */>>,
 }
 
@@ -543,14 +547,23 @@ impl ApplyTask {
         Self {
             wb: None,
             cs: Some(cs),
+            flush_obligation: None,
             result_tx,
         }
+    }
+
+    fn new_meta_change(change: EngineMetaChange, result_tx: mpsc::Sender<Result<u64>>) -> Self {
+        let (cs, flush_obligation) = change.into_parts();
+        let mut task = Self::new_cs(cs, result_tx);
+        task.flush_obligation = flush_obligation;
+        task
     }
 
     pub fn new_wb(wb: WriteBatch, result_tx: mpsc::Sender<Result<u64>>) -> Self {
         Self {
             wb: Some(wb),
             cs: None,
+            flush_obligation: None,
             result_tx,
         }
     }
@@ -595,6 +608,7 @@ impl Splitter {
         let task = ApplyTask {
             cs: Some(cs),
             wb: None,
+            flush_obligation: None,
             result_tx: tx,
         };
         self.apply_sender.send(task).unwrap();
@@ -678,6 +692,203 @@ pub fn new_test_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::table::{SnapVersion, memtable::CfTable};
+
+    fn incomplete_initial_fixture() -> EngineTester {
+        let tester = EngineTester::new(false, DEF_BLOCK_SIZE);
+        let mut child = tester.metas.get(&1).unwrap().as_ref().clone();
+        let mut parent = child.clone();
+        parent.id = 99;
+        child.parent = Some(Box::new(parent));
+        tester.metas.insert(1, Arc::new(child));
+        tester
+    }
+
+    fn open_captured_flush_engine(
+        tester: &EngineTester,
+    ) -> (TestEngine, mpsc::Receiver<EngineMetaChange>) {
+        let (sender, receiver) = mpsc::unbounded();
+        let mut meta_iter = tester.clone();
+        let engine = Engine::open(
+            tester.fs.clone(),
+            tester.opts.clone(),
+            tester.config.clone(),
+            &mut meta_iter,
+            tester.clone(),
+            tester.core.clone(),
+            Box::new(TestMetaChangeListener { sender }),
+            Arc::new(IoRateLimiter::new_for_test()),
+            Arc::new(StoreLimiter::dummy()),
+            None,
+            MasterKey::new(&[1u8; 32]),
+            Arc::new(SecurityManager::default()),
+            true,
+        )
+        .unwrap();
+        (
+            TestEngine {
+                engine,
+                key_builder: KeyBuilder::new(0, ""),
+            },
+            receiver,
+        )
+    }
+
+    fn initial_task_evidence(engine: &Engine) -> InitialFlushTaskDebt {
+        let InitialFlushObligationEvidence::Known(known) =
+            engine.initial_flush_obligation_evidence(1, 1)
+        else {
+            panic!("the flush worker must publish its captured-task quote");
+        };
+        known.task.expect("initial flush is still pending apply")
+    }
+
+    #[test]
+    fn test_initial_flush_worker_rejection_retries_then_apply_retires_claim() {
+        let tester = incomplete_initial_fixture();
+        let (engine, receiver) = open_captured_flush_engine(&tester);
+        let shard = engine.get_shard(1).unwrap();
+        assert!(!shard.get_initial_flushed());
+        assert_eq!(
+            engine.initial_flush_obligation_evidence(1, 1),
+            InitialFlushObligationEvidence::Unknown(InitialFlushUnknownReason::TaskNotCaptured)
+        );
+
+        engine.set_shard_active(1, true);
+        let first = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        let first_task = initial_task_evidence(&engine);
+        assert_eq!(first_task.phase, InitialFlushPhase::Routed);
+        assert!(engine.is_current_engine_meta_change(&first));
+        let (_, token) = first.into_parts();
+        token.unwrap().retry();
+
+        // An explicit proposal rejection clears the old worker before it
+        // captures a replacement task; no stale result owns the new claim.
+        engine.set_shard_active(1, true);
+        let second = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        let second_task = initial_task_evidence(&engine);
+        assert_ne!(second_task.capture_id, first_task.capture_id);
+        let (mut change, token) = second.into_parts();
+        let token = token.unwrap();
+        token.proposed(2, 10);
+        token.committed(2, 10);
+        assert_eq!(
+            initial_task_evidence(&engine).phase,
+            InitialFlushPhase::Committed { term: 2, index: 10 }
+        );
+
+        change.set_sequence(10);
+        engine.meta_committed(&change, false);
+        let change = engine
+            .prepare_change_set(change, PrepareOpts::default())
+            .unwrap();
+        engine.apply_change_set(&change).unwrap();
+        token.applied();
+        let InitialFlushObligationEvidence::Known(after) =
+            engine.initial_flush_obligation_evidence(1, 1)
+        else {
+            panic!("applied initial flush must leave no initial-task debt");
+        };
+        assert!(after.task.is_none());
+        assert!(engine.get_shard(1).unwrap().get_initial_flushed());
+    }
+
+    #[test]
+    fn test_initial_flush_worker_restart_and_same_version_replacement_fence_callbacks() {
+        let tester = incomplete_initial_fixture();
+        let (engine, receiver) = open_captured_flush_engine(&tester);
+        engine.set_shard_active(1, true);
+        let old_change = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        let old_incarnation = engine.get_shard(1).unwrap().flush_incarnation();
+        let (_, old_token) = old_change.into_parts();
+        let old_token = old_token.unwrap();
+        old_token.proposed(2, 10);
+        // The proposal callback is retained across this simulated process
+        // boundary; the new engine must rebuild from persisted shard metadata.
+        drop(engine);
+
+        let (engine, receiver) = open_captured_flush_engine(&tester);
+        assert_ne!(
+            engine.get_shard(1).unwrap().flush_incarnation(),
+            old_incarnation
+        );
+        assert_eq!(
+            engine.initial_flush_obligation_evidence(1, 1),
+            InitialFlushObligationEvidence::Unknown(InitialFlushUnknownReason::TaskNotCaptured)
+        );
+        engine.set_shard_active(1, true);
+        let current = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        let expected = initial_task_evidence(&engine);
+        old_token.committed(2, 10);
+        drop(old_token);
+        assert_eq!(initial_task_evidence(&engine), expected);
+
+        // A same-id/version ingest installs a new process-local shard. Its
+        // old routed result must be rejected before another Raft proposal.
+        let mut replacement = new_initial_cs(false);
+        replacement.set_sequence(100);
+        let replacement = engine
+            .prepare_change_set(replacement, PrepareOpts::default())
+            .unwrap();
+        engine.ingest(replacement, false).unwrap();
+        assert!(!engine.is_current_engine_meta_change(&current));
+        drop(current);
+        let InitialFlushObligationEvidence::Known(after) =
+            engine.initial_flush_obligation_evidence(1, 1)
+        else {
+            panic!("replacement snapshot is already initial flushed");
+        };
+        assert!(after.task.is_none());
+    }
+
+    #[test]
+    fn test_initial_flush_capture_distinguishes_materialized_and_consumed_generations() {
+        let tester = incomplete_initial_fixture();
+        let (engine, receiver) = open_captured_flush_engine(&tester);
+        let shard = engine.get_shard(1).unwrap();
+        shard.set_base_version(1000);
+
+        let empty = CfTable::new();
+        empty.set_snap_version(SnapVersion::from(10));
+        empty.seal();
+
+        let properties_only = CfTable::new();
+        properties_only.set_snap_version(SnapVersion::from(20));
+        let mut properties = pb::Properties::new();
+        properties.mut_keys().push(TERM_KEY.to_owned());
+        properties.mut_values().push(7u64.to_le_bytes().to_vec());
+        properties_only.set_properties(properties);
+        properties_only.seal();
+
+        let materialized = CfTable::new();
+        materialized.set_snap_version(SnapVersion::from(30));
+        let mut batch = table::memtable::WriteBatch::new();
+        let key = engine.key_builder.i_to_inner_key(1);
+        batch.put(key.as_ref(), 0, &[], 1, b"value");
+        materialized
+            .get_cf(WRITE_CF)
+            .put_batch(&mut batch, None, WRITE_CF);
+        materialized.seal();
+
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_mem_tbls(vec![CfTable::new(), empty, properties_only, materialized]);
+        shard.set_data(builder.build());
+        for memtable in &shard.get_data().mem_tbls[1..] {
+            engine.register_normal_flush_obligation(&shard, memtable);
+        }
+        engine.refresh_writable_flush_obligation(&shard);
+
+        engine.set_shard_active(1, true);
+        let envelope = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        let CapturedFlushEvidence::Known(view) = engine.captured_flush_evidence(1, 1) else {
+            panic!("worker result must retain coherent initial coverage");
+        };
+        let initial = view.initial.unwrap();
+        assert_eq!(initial.memtable_versions, vec![30]);
+        assert_eq!(initial.consumed_memtable_versions, vec![10, 20, 30]);
+        assert!(view.normal.is_empty());
+        drop(envelope);
+    }
 
     #[test]
     fn test_engine_bootstraps_legacy_mode_from_global_master_key_vendor() {

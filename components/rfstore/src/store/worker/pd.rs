@@ -109,8 +109,9 @@ use crate::{
     store::{
         AutoSplitController, Callback, CasualMessage, ColdRegionPolicy, ColdStoreLiveness,
         Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag, RegionIdVer, RegionMap,
-        SplitSource, SplitValidator, StoreInfo, StoreMsg, encode_split_flag_encryption_keys,
-        encode_split_flag_encryption_metas, raw_end_key, raw_start_key,
+        SplitSource, SplitValidator, StoreCapability, StoreCapabilityCache, StoreInfo, StoreMsg,
+        encode_split_flag_encryption_keys, encode_split_flag_encryption_metas, raw_end_key,
+        raw_start_key,
         worker::split_controller::{AutoSplitControllerContext, SplitInfo, TOP_N},
     },
 };
@@ -156,6 +157,7 @@ pub struct HeartbeatTask {
     pub approximate_ia_kv_size: u64,
     pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,
+    pub recovery_status: pdpb::RegionRecoveryStatus,
     pub replication_status: Option<RegionReplicationStatus>,
     pub bucket_stat: Option<BucketStat>,
 }
@@ -182,6 +184,16 @@ pub enum PdTask {
     },
     ReportBatchSplit {
         regions: Vec<metapb::Region>,
+    },
+    QueryStoreCapability {
+        store_id: u64,
+        cache: Arc<StoreCapabilityCache>,
+    },
+    QueryLogOnlyController {
+        region_id: u64,
+        epoch: metapb::RegionEpoch,
+        request_id: u64,
+        cache: Arc<StoreCapabilityCache>,
     },
     ValidatePeer {
         region: metapb::Region,
@@ -643,6 +655,12 @@ impl Display for PdTask {
                 write!(f, "store heartbeat stats: {:?}", stats)
             }
             PdTask::ReportBatchSplit { ref regions } => write!(f, "report split {:?}", regions),
+            PdTask::QueryStoreCapability { store_id, .. } => {
+                write!(f, "query store {} capability", store_id)
+            }
+            PdTask::QueryLogOnlyController { region_id, .. } => {
+                write!(f, "query region {} LogOnly controller protocol", region_id)
+            }
             PdTask::ValidatePeer {
                 ref region,
                 ref peer,
@@ -2009,7 +2027,9 @@ impl PdRunner {
         // heartbeats are only emitted by leaders, so this is a cheap fallback
         // to re-arm the loop if a prior role-change event was dropped.
         if let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()) {
-            if keyspace_id != 0
+            if region_stat.recovery_status.as_ref().is_none_or(|status| {
+                status.get_state() != pdpb::RegionRecoveryState::RecoveringLeader
+            }) && keyspace_id != 0
                 && keyspace_id != NULL_KEYSPACE_ID
                 && Self::is_keyspace_anchor_region(&region, keyspace_id)
             {
@@ -3597,8 +3617,9 @@ impl Runnable for PdRunner {
                         cpu_stats,
                     )
                 };
-                let skip_storage_size_metric =
-                    if hb_task.approximate_kv_size < self.skip_storage_size_metrics_threshold {
+                let skip_storage_size_metric = hb_task.recovery_status.get_size_source()
+                    != pdpb::RegionSizeSource::SizeCurrent
+                    || if hb_task.approximate_kv_size < self.skip_storage_size_metrics_threshold {
                         let raw_start = decode_bytes(&mut hb_task.region.get_start_key(), false)
                             .unwrap_or_default();
                         let raw_end = decode_bytes(&mut hb_task.region.get_end_key(), false)
@@ -3632,6 +3653,7 @@ impl Runnable for PdRunner {
                         last_report_ts,
                         cpu_usage,
                         cpu_stats,
+                        recovery_status: Some(hb_task.recovery_status),
                     },
                     hb_task.replication_status,
                     skip_storage_size_metric,
@@ -3647,6 +3669,51 @@ impl Runnable for PdRunner {
                 send_detailed_report,
             } => self.handle_store_heartbeat(stats, Some(store_info), send_detailed_report),
             PdTask::ReportBatchSplit { regions } => self.handle_report_batch_split(regions),
+            PdTask::QueryStoreCapability { store_id, cache } => {
+                let client = self.pd_client.clone();
+                self.remote.spawn(async move {
+                    let store = client.get_store_async(store_id).await;
+                    let capability = match store {
+                        Ok(store) if store.get_id() == store_id => {
+                            match StoreCapability::from_store(&store) {
+                                Ok(capability) => {
+                                    cache.finish_protocol_query(
+                                        store_id,
+                                        store.get_log_only_protocol_version(),
+                                    );
+                                    Some(capability)
+                                }
+                                Err(_) => {
+                                    cache.finish_protocol_query(store_id, 0);
+                                    None
+                                }
+                            }
+                        }
+                        Ok(_) => {
+                            cache.finish_protocol_query(store_id, 0);
+                            None
+                        }
+                        Err(error) => {
+                            warn!("failed to query store capability"; "store_id" => store_id, "err" => ?error);
+                            cache.finish_protocol_query(store_id, 0);
+                            None
+                        },
+                    };
+                    cache.finish_query(store_id, capability);
+                });
+            }
+            PdTask::QueryLogOnlyController {
+                region_id,
+                epoch,
+                request_id,
+                cache,
+            } => {
+                let client = self.pd_client.clone();
+                self.remote.spawn(async move {
+                    let version = client.get_log_only_protocol_version().await.unwrap_or(0);
+                    cache.finish_controller_query(region_id, &epoch, request_id, version);
+                });
+            }
             PdTask::ValidatePeer { region, peer } => self.handle_validate_peer(region, peer),
             PdTask::ReadStats { read_stats } => self.handle_read_stats(read_stats),
             PdTask::WriteStats { write_stats } => self.handle_write_stats(write_stats),

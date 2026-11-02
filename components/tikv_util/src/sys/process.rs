@@ -963,12 +963,16 @@ mod tests {
 
     #[test]
     fn test_restart_child_restarts_process_without_false_stop_error() {
-        let (_dir, mut supervisor) =
+        let (dir, mut supervisor) =
             test_supervisor("rep-pd", |ready| graceful_term_script(0, ready));
+        let ready_file = dir.path().join("rep-pd.ready");
+        std::fs::remove_file(&ready_file).unwrap();
         supervisor.restart_child().unwrap();
         assert_eq!(supervisor.state, ChildState::Running);
         assert!(supervisor.child.try_wait().unwrap().is_none());
-        thread::sleep(Duration::from_millis(50));
+        // A successful spawn is not proof that Python installed its SIGTERM
+        // handler. Wait for the restarted child, not the old ready marker.
+        wait_for_path(&ready_file, Duration::from_secs(1));
         supervisor.stop_child(StopReason::Destroy).unwrap();
     }
 

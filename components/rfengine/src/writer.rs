@@ -27,7 +27,7 @@ use tikv_util::{
     warn,
 };
 
-use crate::{config::Config, load::wal_exists, write_batch::PeerBatch, *};
+use crate::{budgeted_io::IoStage, config::Config, load::wal_exists, write_batch::PeerBatch, *};
 
 pub(crate) const EPOCH_SNAPSHOT_LEN: u32 = 8;
 
@@ -473,6 +473,7 @@ impl WalWriter {
         &mut self,
         wb: &[PeerBatch],
         request_rotate: bool,
+        mut io: Option<IoStage>,
     ) -> Result<(u32, u64, bool)> {
         for peer_batch in wb {
             self.append_region_data(peer_batch);
@@ -488,7 +489,35 @@ impl WalWriter {
             );
             return Err(Error::MaxBatchSizeExceeded);
         }
-        self.flush(request_rotate)
+        if let Some(stage) = &mut io {
+            stage.begin();
+        }
+        let result = self.flush(request_rotate)?;
+        if let Some(stage) = io {
+            // Direct sync writes are durable already; explicitly sync also
+            // covers CLI/buffered writers and rotation metadata in this scope.
+            self.file().sync_data()?;
+            stage.complete();
+        }
+        Ok(result)
+    }
+
+    /// Seals an epoch with only the next file header/EOF. A decoded empty
+    /// batch is an iterator terminator and must never precede future records.
+    fn seal_epoch(&mut self, mut io: Option<IoStage>) -> Result<(u32, u64, bool)> {
+        assert!(self.writer_type != WriterType::Async);
+        while !self.safe_to_rotate() {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        if let Some(stage) = &mut io {
+            stage.begin();
+        }
+        self.rotate()?;
+        self.file().sync_all()?;
+        if let Some(stage) = io {
+            stage.complete();
+        }
+        Ok((self.epoch_id, self.file_off, true))
     }
 
     fn find_largest_region(&self, wb: &[PeerBatch]) -> u64 {
@@ -602,11 +631,51 @@ impl WalWriterExt {
         &mut self,
         wb: Arc<Vec<PeerBatch>>,
         request_rotate: bool,
+        primary_io: Option<IoStage>,
+        secondary_io: Option<IoStage>,
     ) -> Result<(u32, u64, bool)> {
         match self {
-            WalWriterExt::SingleWriter(writer) => writer.write_batch(wb.as_slice(), request_rotate),
+            WalWriterExt::SingleWriter(writer) => {
+                assert!(secondary_io.is_none());
+                writer.write_batch(wb.as_slice(), request_rotate, primary_io)
+            }
             WalWriterExt::DoubleWriter(double_writer) => {
-                double_writer.write_batch(wb, request_rotate)
+                double_writer.write_batch(wb, request_rotate, primary_io, secondary_io, false)
+            }
+        }
+    }
+
+    pub(crate) fn seal_epoch(
+        &mut self,
+        primary: Option<IoStage>,
+        secondary: Option<IoStage>,
+    ) -> Result<(u32, u64, bool)> {
+        match self {
+            Self::SingleWriter(writer) => {
+                assert!(secondary.is_none());
+                writer.seal_epoch(primary)
+            }
+            Self::DoubleWriter(writer) => {
+                writer.write_batch(Arc::new(Vec::new()), true, primary, secondary, true)
+            }
+        }
+    }
+
+    /// Orders after every queued write on both paths, including the slower
+    /// double writer that did not supply the original successful response.
+    pub(crate) fn sync_all(&self) -> Result<()> {
+        match self {
+            Self::SingleWriter(writer) => Ok(writer.file().sync_all()?),
+            Self::DoubleWriter(writer) => {
+                let (tx, rx) = tikv_util::mpsc::bounded(2);
+                for sender in &writer.senders {
+                    sender
+                        .send(DoubleWriterMessage::Sync { result: tx.clone() })
+                        .unwrap();
+                }
+                rx.recv().unwrap()?;
+                rx.recv().unwrap()?;
+                Ok(())
             }
         }
     }
@@ -754,8 +823,12 @@ impl DoubleWriter {
         &mut self,
         wb: Arc<Vec<PeerBatch>>,
         request_rotate: bool,
+        primary_io: Option<IoStage>,
+        secondary_io: Option<IoStage>,
+        seal_only: bool,
     ) -> Result<(u32, u64, bool)> {
         let (tx, rx) = tikv_util::mpsc::bounded(2);
+        let mut io = IntoIterator::into_iter([primary_io, secondary_io]);
         self.total_size
             .fetch_add(write_batch_size(&wb), Ordering::SeqCst);
         for sender in &self.senders {
@@ -764,6 +837,8 @@ impl DoubleWriter {
                     wb: wb.clone(),
                     res_tx: tx.clone(),
                     request_rotate,
+                    io: io.next().unwrap(),
+                    seal_only,
                 })
                 .unwrap();
         }
@@ -816,6 +891,11 @@ pub(crate) enum DoubleWriterMessage {
         wb: Arc<Vec<PeerBatch>>,
         res_tx: Sender<Result<(u32, u64, bool)>>,
         request_rotate: bool,
+        io: Option<IoStage>,
+        seal_only: bool,
+    },
+    Sync {
+        result: Sender<Result<()>>,
     },
     OpenFile {
         epoch_id: u32,
@@ -853,8 +933,13 @@ impl DoubleWriterWorker {
                     wb,
                     res_tx,
                     request_rotate,
+                    io,
+                    seal_only,
                 } => {
                     if !self.healthy {
+                        if let Some(io) = io {
+                            io.cancel_without_io();
+                        }
                         continue;
                     }
                     let fall_behind_size =
@@ -868,10 +953,21 @@ impl DoubleWriterWorker {
                             dir_str
                         );
                         RFENGINE_DOUBLE_WRITE_HEALTHY_GAUGE.set(0);
+                        if let Some(io) = io {
+                            io.cancel_without_io();
+                        }
                         continue;
                     }
                     self.handled_size += write_batch_size(&wb);
-                    let _ = res_tx.send(self.writer.write_batch(&wb, request_rotate));
+                    let result = if seal_only {
+                        self.writer.seal_epoch(io)
+                    } else {
+                        self.writer.write_batch(&wb, request_rotate, io)
+                    };
+                    let _ = res_tx.send(result);
+                }
+                DoubleWriterMessage::Sync { result } => {
+                    let _ = result.send(self.writer.file().sync_all().map_err(Into::into));
                 }
                 DoubleWriterMessage::OpenFile {
                     epoch_id,

@@ -397,6 +397,7 @@ struct PdCluster {
     region_id_keys: HashMap<u64, Key>,
     region_approximate_size: HashMap<u64, u64>,
     region_approximate_keys: HashMap<u64, u64>,
+    region_recovery_status: HashMap<u64, pdpb::RegionRecoveryStatus>,
     region_cpu_stats: HashMap<u64, pdpb::CpuStats>,
     region_last_report_ts: HashMap<u64, UnixSecs>,
     region_last_report_term: HashMap<u64, u64>,
@@ -450,6 +451,7 @@ impl PdCluster {
             region_id_keys: HashMap::default(),
             region_approximate_size: HashMap::default(),
             region_approximate_keys: HashMap::default(),
+            region_recovery_status: HashMap::default(),
             region_cpu_stats: HashMap::default(),
             region_last_report_ts: HashMap::default(),
             region_last_report_term: HashMap::default(),
@@ -889,6 +891,11 @@ impl PdCluster {
         }
         self.leaders.insert(region.get_id(), leader.clone());
 
+        if let Some(status) = region_stat.recovery_status {
+            self.region_recovery_status.insert(region.get_id(), status);
+        } else {
+            self.region_recovery_status.remove(&region.get_id());
+        }
         self.region_approximate_size
             .insert(region.get_id(), region_stat.approximate_size);
         self.region_approximate_keys
@@ -1241,6 +1248,7 @@ pub struct TestPdClient {
     is_incompatible: bool,
     tso: AtomicU64,
     trigger_tso_failure: AtomicBool,
+    available: Arc<AtomicBool>,
     feature_gate: FeatureGate,
     trigger_leader_info_loss: AtomicBool,
     keyspace_encryption: RwLock<HashMap<u32, KeyspaceEncryptionConfig>>,
@@ -1275,6 +1283,7 @@ impl TestPdClient {
             is_incompatible,
             tso: AtomicU64::new(1),
             trigger_tso_failure: AtomicBool::new(false),
+            available: Arc::new(AtomicBool::new(true)),
             trigger_leader_info_loss: AtomicBool::new(false),
             feature_gate,
             keyspace_encryption: Default::default(),
@@ -1386,7 +1395,21 @@ impl TestPdClient {
         Ok(self.cluster.rl().get_stores())
     }
 
+    /// Simulates a PD outage for metadata, heartbeats, scheduling and TSO.
+    /// The switch is per client so tests can run concurrently.
+    pub fn set_available(&self, available: bool) {
+        self.available.store(available, Ordering::SeqCst);
+    }
+
+    fn check_available(&self) -> Result<()> {
+        if !self.available.load(Ordering::SeqCst) {
+            return Err(box_err!("test PD is unavailable"));
+        }
+        Ok(())
+    }
+
     fn check_bootstrap(&self) -> Result<()> {
+        self.check_available()?;
         if !self.is_cluster_bootstrapped().unwrap() {
             return Err(Error::ClusterNotBootstrapped(self.cluster_id));
         }
@@ -1770,6 +1793,15 @@ impl TestPdClient {
         self.cluster.rl().get_region_approximate_size(region_id)
     }
 
+    /// Return the recovery status from the latest actual Region heartbeat.
+    pub fn get_region_recovery_status(&self, region_id: u64) -> Option<pdpb::RegionRecoveryStatus> {
+        self.cluster
+            .rl()
+            .region_recovery_status
+            .get(&region_id)
+            .cloned()
+    }
+
     pub fn get_region_approximate_keys(&self, region_id: u64) -> Option<u64> {
         self.cluster.rl().get_region_approximate_keys(region_id)
     }
@@ -1968,6 +2000,11 @@ impl TestPdClient {
 impl GetSecurityManager for TestPdClient {}
 
 impl PdClient for TestPdClient {
+    fn get_log_only_protocol_version(&self) -> PdFuture<u32> {
+        // This in-process controller implements the current witness protocol.
+        Box::pin(ok(3))
+    }
+
     fn load_global_config_by_path(
         &self,
         _path: String,
@@ -1999,6 +2036,7 @@ impl PdClient for TestPdClient {
     }
 
     fn alloc_id(&self) -> Result<u64> {
+        self.check_available()?;
         self.cluster.rl().alloc_id()
     }
 
@@ -2184,6 +2222,7 @@ impl PdClient for TestPdClient {
         Self: Sized,
     {
         let cluster1 = Arc::clone(&self.cluster);
+        let available = self.available.clone();
         let timer = self.timer.clone();
         let mut cluster = self.cluster.wl();
         let store = cluster
@@ -2193,24 +2232,31 @@ impl PdClient for TestPdClient {
         let rx = store.receiver.take().unwrap();
         let st1 = rx.map(|resp| vec![resp]);
         let st2 = stream::unfold(
-            (timer, cluster1, store_id),
-            |(timer, cluster1, store_id)| async move {
+            (timer, cluster1, store_id, available),
+            |(timer, cluster1, store_id, available)| async move {
                 timer
                     .delay(std::time::Instant::now() + Duration::from_millis(500))
                     .compat()
                     .await
                     .unwrap();
                 let mut cluster = cluster1.wl();
-                let resps = cluster.poll_heartbeat_responses_for(store_id);
+                let resps = if available.load(Ordering::SeqCst) {
+                    cluster.poll_heartbeat_responses_for(store_id)
+                } else {
+                    vec![]
+                };
                 drop(cluster);
-                Some((resps, (timer, cluster1, store_id)))
+                Some((resps, (timer, cluster1, store_id, available)))
             },
         );
+        let response_available = self.available.clone();
         Box::pin(
             stream::select(st1, st2)
                 .for_each(move |resps| {
                     for resp in resps {
-                        f(resp);
+                        if response_available.load(Ordering::SeqCst) {
+                            f(resp);
+                        }
                     }
                     futures::future::ready(())
                 })
@@ -2519,6 +2565,9 @@ impl PdClient for TestPdClient {
     }
 
     fn batch_get_tso(&self, count: u32) -> PdFuture<TimeStamp> {
+        if let Err(e) = self.check_available() {
+            return Box::pin(err(e));
+        }
         fail_point!("test_raftstore_get_tso", |t| {
             let duration = Duration::from_millis(t.map_or(1000, |t| t.parse().unwrap()));
             Box::pin(async move {

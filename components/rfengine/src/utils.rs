@@ -20,6 +20,23 @@ pub const KV_ENGINE_META_KEY: &[u8] = &[5];
 pub const RAFT_TRUNCATED_STATE_KEY: &[u8] = &[6];
 pub const KV_ENGINE_META_DIFF_KEY: &[u8] = &[7];
 pub const KV_ENGINE_META_SNAP_DIFF_KEY: &[u8] = &[8];
+/// Applied control-log position for a witness peer.
+///
+/// Full peers persist their apply position in kvengine. A witness has no local
+/// data shard, so its control state machine needs an rfengine-owned cursor.
+pub const WITNESS_APPLY_STATE_KEY: &[u8] = &[9];
+/// Sticky fence for legacy DFS reference collectors after hosting a witness
+/// Region. Stored under peer 0 and never cleared on peer removal. The versioned
+/// collector may use the immutable-key protocol without clearing this marker.
+pub const WITNESS_DFS_GC_FENCE_KEY: &[u8] = &[10];
+/// Store-owned outgoing snapshot roots. rfstore appends Region and target IDs
+/// to this prefix under peer 0 and stores their ShardMeta ChangeSets.
+pub const RECOVERY_SNAPSHOT_ROOT_KEY_PREFIX: u8 = 11;
+/// Store-owned, irreversible requirement to resolve immutable DFS recovery
+/// keys.
+pub const IMMUTABLE_DFS_GC_REQUIRED_KEY: &[u8] = &[12];
+/// Immutable Full/LogOnly Store capability, owned by peer 0.
+pub const STORE_CAPABILITY_KEY: &[u8] = &[13];
 
 pub const LAST_WAL_CHUNK_SUFFIX: &str = ".last";
 
@@ -82,6 +99,51 @@ pub(crate) fn raft_log_file_name(dir: &Path, peer_id: u64, first: u64, last: u64
         "{:016x}_{:016x}_{:016x}.rlog",
         peer_id, first, last,
     ))
+}
+
+/// Returns the filesystem allocation unit for an already-open file. Admission
+/// must round physical output bounds using the filesystem rather than DMA size.
+pub(crate) fn filesystem_allocation_unit(file: &std::fs::File) -> std::io::Result<u64> {
+    use std::os::unix::io::AsRawFd;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: fstatvfs receives writable storage of the declared C struct size.
+    // It initializes the struct on success; no fields are read on an error.
+    if unsafe { libc::fstatvfs(file.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the successful syscall initialized stats.
+    let stats = unsafe { stats.assume_init() };
+    let bytes = stats.f_frsize.max(stats.f_bsize);
+    if bytes == 0 {
+        return Err(std::io::Error::other(
+            "filesystem reported zero allocation unit",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Parses only canonical local rlog names; other files never enter rlog GC.
+pub(crate) fn parse_raft_log_file_name(name: &str) -> Option<(u64, u64, u64)> {
+    let stem = name.strip_suffix(".rlog")?;
+    let mut parts = stem.split('_');
+    let mut next = || {
+        let part = parts.next()?;
+        if part.len() != 16
+            || !part
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+        u64::from_str_radix(part, 16).ok()
+    };
+    let peer = next()?;
+    let first = next()?;
+    let last = next()?;
+    if parts.next().is_some() || first > last {
+        return None;
+    }
+    Some((peer, first, last))
 }
 
 pub fn wal_file_key(store_id: u64, epoch_id: u32, start_off: u64, end_off: u64) -> String {
@@ -619,6 +681,31 @@ pub mod test_util {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_filesystem_allocation_unit_uses_open_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create(dir.path().join("allocation-unit")).unwrap();
+        assert!(super::filesystem_allocation_unit(&file).unwrap() > 0);
+    }
+
+    #[test]
+    fn test_parse_canonical_rlog_file_name() {
+        assert_eq!(
+            super::parse_raft_log_file_name(
+                "0000000000000007_0000000000000001_000000000000000a.rlog"
+            ),
+            Some((7, 1, 10))
+        );
+        for name in [
+            "7_1_a.rlog",
+            "0000000000000007_0000000000000001_000000000000000A.rlog",
+            "0000000000000007_000000000000000a_0000000000000001.rlog",
+            "0000000000000007_0000000000000001_000000000000000a.rlog.tmp",
+        ] {
+            assert!(super::parse_raft_log_file_name(name).is_none());
+        }
+    }
+
     use std::convert::TryInto;
 
     use super::*;

@@ -212,6 +212,10 @@ Why:
 - `ShardData` holds memtables, L0 tables, L1+ tables, columnar levels,
   vector indexes, FTS levels, and blob table mapping.
 - `ShardMeta` is persisted metadata used at startup and recovery.
+- `ShardMeta::clone` shares mutable Properties. Isolated projections use
+  `detached_clone`, preserving memory-only txn locks and property aliases
+  within the copied parent chain while detaching every alias from live state.
+  The caller still owns capture serialization against live mutations.
 
 Why separate ShardData and ShardMeta:
 
@@ -414,6 +418,63 @@ Memtable storage invariants:
 - Ensures the new shard owns a clean data boundary.
 - Initial flush uses a dedicated ChangeSet type and sets shard metadata.
 
+Normal-flush metadata can be quoted from row/key/property bounds through
+`flush_debt::NormalFlushDebt`: L0 file boundaries come from disjoint key
+partitions, with at most one additional combined non-WRITE L0. The quote uses
+the builder's canonical property filter and does not count SST payload bytes
+as metadata. Skiplist submitted counters do not cover txn-file iterator rows;
+Full background txn-file preparation validates whole chunks and caches rows
+plus complete inner-key bytes (including compressed prefixes, ignored operations,
+and range overlap). Admission only reads successful immutable caches: unprepared
+files and failed/overflowing scans remain Unknown, including zero-size estimates.
+W never loads or scans txn files for this quote. This component excludes
+initial-flush file inventory, pending generations, and full checkpoint/IO copies.
+
+Every normal immutable generation is also registered in a store-wide semantic
+obligation ledger before its `ShardData` is published. The still-published
+writable memtable first gets a uniquely owned Unknown transition marker; only
+that marker may publish the final quote after seal and final properties. Same-
+incarnation runtime reconciliation is monotonic and cannot add a missing entry,
+so a stale `ShardData` snapshot cannot erase a concurrent transition or revive
+an applied generation. Quiescent startup recovery has a separate authoritative
+mode that may add parent-attached generations before the engine is published.
+Conflicting quotes and abandoned
+transitions become terminal Unknown instead of being upgraded by a later stale
+observation. A move-only authority follows the DFS result through Raft proposal
+retries; the ledger entry is retired only after apply has published `ShardData`
+without that memtable. Process-local shard incarnations fence callbacks from
+snapshot/split/merge/restore replacements.
+
+Startup rebuilds the entire ledger before the flush worker starts. Only a Full
+peer whose recovered Region contains a witness prepares missing txn-file
+summaries; ordinary Full Regions remain cache-only and W never scans data.
+Legacy encryption mode is established before any such preparation. Quote or
+rebuild failure is represented as Unknown and never fails ordinary KV apply.
+Triggering a flush only claims an existing sealed/recovered generation; it must
+not recreate ledger state from a potentially stale `ShardData` snapshot.
+Normal-flush evidence covers only registered immutable generations. Initial
+flush, unfinished seal transitions, unquoted generations, and claimed normal
+flushes with pending results report Unknown. Initial-flush evidence separately
+identifies one captured task, its worker/proposal phase, and its ChangeSet bound.
+The coherent `CapturedFlushEvidence` view additionally includes the current
+writable generation under the same ledger lock: serialized Full apply marks it
+Unknown before mutating any CF, property, or txn-file membership and publishes
+one cache-only quote afterwards; a memtable switch rotates its process-local
+generation identity. This quote uses current row bounds, final shard properties,
+and already cached txn summaries, never storage IO. Accepted-but-not-applied
+input, future writes, and complete Witness owner IO remain outside the view, so
+captured evidence alone cannot authorize owner selection.
+`CapturedFlushView::aggregate_debt` sums the future ChangeSet count, encoded
+metadata bounds, largest per-command bound, and L0 descriptors without
+double-counting generations owned by initial flush. The per-command maximum is
+independent evidence for the RFEngine Ready encoding limit; the sum cannot
+prove it. `final_shard_meta_bytes_bound` conservatively adds the current image,
+all supplied metadata, hidden unconverted-L0 IDs and merged-command framing.
+This aggregate is still only Full semantic evidence: a drain plan must
+separately seal accepted input and charge SwitchMemTable, Raft entry framing,
+full ShardMeta images, Ready batches, WAL/rlog copies, and MANIFEST growth
+before a Witness can reserve physical IO.
+
 ### 7.3 Flush Scheduling
 
 - Background flush worker consumes FlushMsg events.
@@ -422,6 +483,15 @@ Memtable storage invariants:
 - CMEK/keyspace-aware flush tasks are enqueued before resolving a pending
   encryption key. If the key is unavailable, the flush worker delays retry
   instead of failing before the task reaches the retry queue.
+- Clearing a shard takes and rearms obligations still owned by queued tasks.
+  Reactivation and proposal rejection use one ordered worker message that
+  clears first, observes the latest active state, and then triggers the current
+  shard. Queued tasks and results carry the process-local shard incarnation;
+  inactive, replaced, or wrong-version work is discarded and its local token
+  rearmed. Already-routed obligations are no longer in the task queue and are
+  not cancelled; their `EngineMetaChange` keeps the same incarnation identity,
+  and RFStore validates it against the currently installed shard immediately
+  before proposal.
 
 Why:
 
@@ -907,12 +977,27 @@ Property handling during flush:
 - Initial flush is for split/merge.
 - Sets shard range bounds and base_version in metadata.
 - Creates L0 files representing a clean shard snapshot.
+- The actual flush performs content overlap checks before the shared, no-IO
+  metadata builder. Its conservative quote includes every inherited row file
+  and adds normal-flush debt for each selected immutable memtable, including
+  the extra unconverted-L0 IDs when columnar tracking is active. Unloaded
+  tables, missing txn-file summaries, invalid properties, and arithmetic
+  overflow leave the quote Unknown. The trigger claims one immutable input
+  snapshot; its typed obligation follows worker retries, result routing, and
+  Raft proposal through apply. A conflicting quote or oversized result stays
+  Unknown. Queue clearing rearms only task-owned claims; accepted proposals
+  remain charged until apply. Startup reconstructs incomplete initial flush
+  as Unknown until a new worker quotes it, and incarnation/claim IDs fence
+  delayed callbacks. Known covers only that captured initial ChangeSet.
 
 ### 14.3 Apply Flush Consistency Checks
 
 - Apply flush verifies last memtable SnapVersion matches L0 SnapVersion.
 - Mismatch is fatal to avoid silent divergence.
 - After apply, the flushed memtable is freed asynchronously.
+- Applying a flush retires the matching normal-flush obligation only after the
+  new `ShardData` is published; DFS create, proposal, and commit are not release
+  points.
 
 Why:
 
@@ -1707,6 +1792,13 @@ Why:
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
 - S3-backed DFS supports storage class operations.
+- `dfs.immutable-gc` protects new durable references with fresh physical recovery
+  keys below the canonical file's lifecycle prefix. Logical file IDs and file
+  contents do not change. Reads resolve recovery keys after restart; GC must
+  mark/delete exact listed keys and must never canonicalize a recovery key.
+  Copies remain while their logical file ID is referenced. See
+  [the protocol and rollout constraints](../../doc/features/witness-immutable-gc.md).
+
 - S3-backed DFS also speaks the GCS XML API through the
   `storage.googleapis.com` endpoint. It uses path-style requests and defaults an
   empty signing region to `auto`.

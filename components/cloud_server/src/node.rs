@@ -143,6 +143,10 @@ impl Node {
     }
 
     pub fn try_bootstrap_store(&mut self, engines: Engines) -> Result<()> {
+        self.system.store_capability().advertise(&mut self.store)?;
+        self.system
+            .store_capability()
+            .validate_engine(&engines.raft)?;
         let mut store_id = self.check_store(&engines)?;
         if store_id == INVALID_ID {
             store_id = self.alloc_id()?;
@@ -152,6 +156,7 @@ impl Node {
                 "injected error: node_after_bootstrap_store"
             )));
         }
+        self.system.store_capability().persist(&engines.raft)?;
         self.store.set_id(store_id);
         engines.kv.set_engine_id(store_id);
         engines.raft.set_engine_id(store_id);
@@ -314,6 +319,11 @@ impl Node {
         }
         if self.check_cluster_bootstrapped()? {
             return Ok(None);
+        }
+        if self.system.store_capability() == store::StoreCapability::LogOnly {
+            return Err(box_err!(
+                "LogOnly Store cannot bootstrap a data Region; start a Full Store first"
+            ));
         }
         self.prepare_bootstrap_cluster(engines, store_id).map(Some)
     }

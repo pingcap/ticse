@@ -219,6 +219,34 @@ pub trait Dfs: Any + Sync + Send {
         Err(Error::Other("exist is unsupported".to_string()))
     }
 
+    /// Whether new durable references are protected by immutable recovery
+    /// copies.
+    fn immutable_gc_enabled(&self) -> bool {
+        false
+    }
+
+    /// Creates a fresh, immutable physical key before publishing a reference.
+    /// Old GC requests can only affect previously listed keys, never this copy.
+    async fn protect_gc_reference(&self, _file_id: u64, _file_type: FileType) -> Result<()> {
+        Err(Error::Other(
+            "immutable GC protection is unsupported".to_string(),
+        ))
+    }
+
+    /// Marks the exact listed physical key, including recovery copies. Never
+    /// translate this operation back to the canonical file-id key.
+    async fn mark_gc_object(&self, _key: &str, _file_len: u64) -> Result<()> {
+        Err(Error::Other("mark_gc_object is unsupported".to_string()))
+    }
+
+    /// Deletes the exact physical key on test backends only. Production
+    /// providers must use lifecycle expiry, including for recovery copies.
+    async fn permanently_remove_gc_object(&self, _key: &str) -> Result<()> {
+        Err(Error::Other(
+            "physical object GC is unsupported".to_string(),
+        ))
+    }
+
     async fn retain_file(&self, _file_key: &str) -> Result<()> {
         Err(Error::Other("retain_file is unsupported".to_string()))
     }
@@ -391,6 +419,10 @@ pub async fn reserve_quota_async(
 }
 
 pub fn new_dfs_from_config(conf: DFSConfig) -> Arc<dyn Dfs> {
+    assert!(
+        !conf.immutable_gc || !conf.backend.eq_ignore_ascii_case("azure"),
+        "immutable-gc currently requires S3-compatible storage; Azure is not supported"
+    );
     match conf.backend.to_ascii_lowercase().as_str() {
         "azure" => Arc::new(AzureFs::new_from_config(conf)),
         _ => Arc::new(S3Fs::new_from_config(conf)),
@@ -969,10 +1001,14 @@ pub fn try_parse_other_file_id(key: &str) -> Option<(u64, FileType)> {
     }
     let caps = RE.captures(key)?;
 
-    if caps["filetype"] != caps["subdir"] {
+    let file_type = FileType::try_from(&caps["filetype"]).ok()?;
+    let expected_dir = match file_type {
+        FileType::FtsPackedFile | FileType::FtsDedicatedFile => "fts",
+        _ => file_type.suffix(),
+    };
+    if caps["subdir"] != *expected_dir {
         return None;
     }
-    let file_type = FileType::try_from(&caps["filetype"]).ok()?;
     let file_id = u64::from_str_radix(&caps["fileid"], 16).ok()?;
     Some((file_id, file_type))
 }
@@ -1205,6 +1241,9 @@ mod tests {
             FileType::Schema,
             FileType::Columnar,
             FileType::VectorIndex,
+            FileType::FtsPackedFile,
+            FileType::FtsDedicatedFile,
+            FileType::EncryptionDict,
         ] {
             for file_key in [
                 "".to_string(),

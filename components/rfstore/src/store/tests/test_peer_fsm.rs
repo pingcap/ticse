@@ -15,7 +15,7 @@
 use std::{
     collections::{HashSet, VecDeque},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use kvengine::{
@@ -44,6 +44,7 @@ use raftstore::{
     coprocessor::{ObserveHandle, RegionChangeReason},
     store::{fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT},
 };
+use rfengine::{OwnerIoLimits, WITNESS_APPLY_STATE_KEY};
 use tikv_util::{
     codec::bytes::encode_bytes,
     config::ReadableDuration,
@@ -51,11 +52,24 @@ use tikv_util::{
     worker::{ReceiverWrapper, Worker},
 };
 use txn_types::{Lock, LockType, TimeStamp};
+use uuid::Uuid;
 
 use super::*;
 use crate::{
     Error, RaftRouter,
-    store::{initial_region, *},
+    store::{
+        initial_region,
+        peer::{
+            RECOVERY_TRANSFER_LEADER_REPLY_CTX, RECOVERY_TRANSFER_LEADER_REQUEST_CTX,
+            RecoveryTransfer,
+        },
+        witness_drain::{
+            DrainLimits, DrainOwnerRecord, DrainPhase, DrainReady, DrainReclaimProgress,
+            DrainSelection, DrainStart, StoreDrainOwner,
+        },
+        witness_suffix::{WitnessSuffixFetch, WitnessSuffixRequest},
+        *,
+    },
 };
 
 #[derive(Default)]
@@ -69,6 +83,14 @@ const TASK_RECV_TIMEOUT: Duration = Duration::from_secs(3);
 /// context.
 fn build_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {
     build_test_env_with_region_and_role(cfg, initial_region(1, 1, 1), metapb::PeerRole::Voter)
+}
+
+fn build_witness_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {
+    let mut region = initial_region(1, 1, 1);
+    region.mut_peers()[0].set_is_witness(true);
+    append_peer(&mut region, 2, 2);
+    append_peer(&mut region, 3, 3);
+    build_test_env_with_region(cfg, region)
 }
 
 fn build_cold_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {
@@ -101,6 +123,10 @@ fn build_test_env_with_region(
     // Build the peer FSM
     let fsm = new_test_peer_fsm(engines.clone(), &region).expect("Failed to create test PeerFsm");
     let raft_ctx = new_test_raft_ctx(engines, cfg.pd_scheduler);
+    raft_ctx.global.readers.pin().insert(
+        fsm.region_id(),
+        crate::store::read::ReadDelegate::from_peer(&fsm.peer),
+    );
     (fsm, raft_ctx, tmp_dir)
 }
 
@@ -1480,6 +1506,814 @@ fn test_pre_propose_raft_command() {
 }
 
 #[test]
+fn test_witness_rejects_data_request() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_witness_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.r.state = Leader;
+
+    let mut req = RaftCmdRequest::default();
+    req.mut_header().set_peer(fsm.peer.peer.clone());
+    let mut get = Request::default();
+    get.set_cmd_type(CmdType::Get);
+    req.mut_requests().push(get);
+
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    assert!(matches!(
+        handler.pre_propose_raft_command(&req).unwrap_err(),
+        Error::NotLeader(_, None)
+    ));
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_suffix_capture_fences_stale_peer_image() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, _raft_ctx, _tmp_dir) = build_witness_test_env(TestConfig::default());
+    let request = WitnessSuffixRequest::capture(&fsm.peer, 1024, 1024)
+        .expect("an initialized follower W has a stable empty suffix");
+    let engine = fsm.peer.get_store().engines.raft.clone();
+    let result = request.clone().fetch(&engine);
+    assert!(matches!(result, WitnessSuffixFetch::Complete { .. }));
+    assert!(
+        request
+            .clone()
+            .fetch(&engine)
+            .into_entries_if_identity_current(&request, &fsm.peer)
+            .is_some()
+    );
+
+    // The retained result is invalid after a peer incarnation change.
+    let stale = request.clone().fetch(&engine);
+    fsm.peer.mut_store().fetch_generation = Uuid::new_v4();
+    assert!(
+        stale
+            .into_entries_if_identity_current(&request, &fsm.peer)
+            .is_none()
+    );
+
+    let request = WitnessSuffixRequest::capture(&fsm.peer, 1024, 1024).unwrap();
+    let stale = request.clone().fetch(&engine);
+    let version = fsm.peer.region().get_region_epoch().get_version();
+    fsm.peer
+        .mut_store()
+        .region
+        .mut_region_epoch()
+        .set_version(version + 1);
+    assert!(
+        stale
+            .into_entries_if_identity_current(&request, &fsm.peer)
+            .is_none()
+    );
+    fsm.peer
+        .mut_store()
+        .region
+        .mut_region_epoch()
+        .set_version(version);
+
+    let request = WitnessSuffixRequest::capture(&fsm.peer, 1024, 1024).unwrap();
+    let stale = request.clone().fetch(&engine);
+    fsm.peer.mut_store().raft_state.last_index += 1;
+    assert!(
+        stale
+            .into_entries_if_identity_current(&request, &fsm.peer)
+            .is_none()
+    );
+    fsm.peer.mut_store().raft_state.last_index -= 1;
+
+    let request = WitnessSuffixRequest::capture(&fsm.peer, 1024, 1024).unwrap();
+    let stale = request.clone().fetch(&engine);
+    fsm.peer.raft_group.raft.term += 1;
+    assert!(
+        stale
+            .into_entries_if_identity_current(&request, &fsm.peer)
+            .is_none()
+    );
+    fsm.peer.raft_group.raft.term -= 1;
+
+    // A runtime cursor that leads the storage cursor cannot define a safe
+    // suffix start, even when the storage tip has not changed.
+    fsm.peer.preprocessed_index = fsm.peer.get_store().raft_state.last_preprocessed_index + 1;
+    assert!(WitnessSuffixRequest::capture(&fsm.peer, 1024, 1024).is_none());
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_owner_post_apply_prepays_and_isolates_control_cursor() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let mut region = initial_region(1, 1, 1);
+    region.mut_peers()[0].set_is_witness(true);
+    append_peer(&mut region, 2, 2);
+    append_peer(&mut region, 3, 3);
+    let (engines, _directory) = new_test_engines_with_io_budget(&region);
+    let mut fsm = new_test_peer_fsm(engines.clone(), &region).unwrap();
+    let mut raft_ctx = new_test_raft_ctx(engines.clone(), None);
+    let owner = Arc::new(StoreDrainOwner::load(&engines.raft).unwrap());
+    let store = fsm.peer.get_store();
+    let last_index = store.last_index();
+    let candidate = DrainOwnerRecord::candidate(
+        &region,
+        fsm.peer.peer_id(),
+        fsm.peer.term(),
+        DrainStart {
+            data_persisted_index: store.snapshot_index(),
+            truncated_index: store.truncated_index(),
+            last_index,
+        },
+        DrainLimits {
+            business_bytes: 1024,
+            io: OwnerIoLimits {
+                uncompressed_bytes: 1 << 20,
+                log_entries: 64,
+                peer_images: 2,
+                // Two cursor writes plus the protected recovery Ready.
+                ready_batches: 3,
+                manifest_growth_bytes: 1 << 20,
+            },
+            recovery_io: OwnerIoLimits {
+                uncompressed_bytes: 1 << 17,
+                log_entries: 16,
+                peer_images: 2,
+                ready_batches: 1,
+                manifest_growth_bytes: 1 << 17,
+            },
+            full_control_entries: 8,
+        },
+    )
+    .unwrap();
+    let owner_id = candidate.id();
+    assert_eq!(
+        owner.try_select(candidate, &engines.raft).unwrap(),
+        DrainSelection::Selected(owner_id)
+    );
+    raft_ctx.global.witness_drain_owner = Some(owner.clone());
+    let (io_sender, io_receiver) = tikv_util::mpsc::unbounded();
+    raft_ctx.owner_io_sender = Some(io_sender);
+    let pending_truncate = (fsm.peer.term(), last_index);
+    fsm.peer.pending_truncate = Some(pending_truncate);
+
+    // An unrelated Store write pending in the loop must get its own task.
+    raft_ctx.raft_wb.set_state(2, 2, 0, b"other-peer", b"value");
+    let initial_apply_state = fsm.peer.get_store().apply_state();
+    let mut entry = Entry::default();
+    entry.set_index(last_index + 1);
+    entry.set_term(fsm.peer.term());
+    fsm.peer.raft_group.raft.raft_log.append(&[entry]);
+    fsm.peer.raft_group.raft.raft_log.commit_to(last_index + 1);
+    let apply_state = RaftApplyState::new(last_index + 1, fsm.peer.term());
+    let apply_result = MsgApplyResult {
+        peer_id: fsm.peer.peer_id(),
+        results: VecDeque::default(),
+        apply_state,
+        metrics: ApplyMetrics::default(),
+        bucket_stat: None,
+        encryption_paused_index: None,
+    };
+    // An unfunded owner image, another peer for the same Region, and Store
+    // root state all need a separate owner protocol before they can publish.
+    for (peer_id, region_id) in [(1, 1), (4, 1), (0, 0)] {
+        raft_ctx
+            .raft_wb
+            .set_state(peer_id, region_id, 0, b"unfunded-owner", b"value");
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fsm.peer.post_apply(&mut raft_ctx, &apply_result)
+            }))
+            .is_err()
+        );
+        assert_eq!(fsm.peer.get_store().apply_state(), initial_apply_state);
+        assert!(io_receiver.try_recv().is_err());
+        raft_ctx.raft_wb.clear_peer(peer_id);
+    }
+
+    // A heartbeat's empty Ready callback may share the earlier unrelated
+    // batch. It allocates no owner IO and must not strand post-apply or seal.
+    raft_ctx.persist_readies.push(PersistReady {
+        region_id: region.get_id(),
+        ready_number: 1,
+        peer_id: fsm.peer.peer_id(),
+        _commit_idx: last_index,
+        raft_messages: vec![],
+    });
+    raft_ctx.raft_wb_entry_trackers.push(vec![]);
+    fsm.peer.post_apply(&mut raft_ctx, &apply_result);
+    assert_eq!(fsm.peer.pending_truncate, Some(pending_truncate));
+    let ordinary = match io_receiver.try_recv().unwrap().unwrap() {
+        IoWorkerTask::IoTask(task) => task,
+        IoWorkerTask::Barrier { .. } => panic!("unexpected IO barrier"),
+        IoWorkerTask::SelectWitnessOwner { .. } => panic!("unexpected owner selection"),
+        IoWorkerTask::SealWitnessOwner { .. } => panic!("unexpected owner seal"),
+        IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
+    };
+    let funded = match io_receiver.try_recv().unwrap().unwrap() {
+        IoWorkerTask::IoTask(task) => task,
+        IoWorkerTask::Barrier { .. } => panic!("unexpected IO barrier"),
+        IoWorkerTask::SelectWitnessOwner { .. } => panic!("unexpected owner selection"),
+        IoWorkerTask::SealWitnessOwner { .. } => panic!("unexpected owner seal"),
+        IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
+    };
+    assert!(ordinary.drain_token.is_none());
+    assert_eq!(ordinary.readies.len(), 1);
+    assert_eq!(ordinary.readies[0].peer_id, fsm.peer.peer_id());
+    assert_eq!(
+        ordinary.raft_wb.get_state(2, b"other-peer"),
+        Some(&b"value"[..])
+    );
+    assert!(
+        ordinary
+            .raft_wb
+            .get_state(1, WITNESS_APPLY_STATE_KEY)
+            .is_none()
+    );
+    assert!(funded.drain_token.is_some());
+    assert_eq!(funded.raft_wb.get_truncated_idx(2), None);
+    let expected_cursor = apply_state.marshal();
+    assert_eq!(
+        funded.raft_wb.get_state(1, WITNESS_APPLY_STATE_KEY),
+        Some(expected_cursor.as_ref())
+    );
+    assert!(io_receiver.try_recv().is_err());
+
+    let progress = DrainReclaimProgress {
+        data_persisted_index: last_index,
+        control_applied_index: apply_state.applied_index,
+        truncated_index: last_index,
+        has_parent: false,
+        has_dependents: false,
+    };
+    assert!(!owner.logical_reclaim_ready(owner_id, progress));
+    engines.raft.persist(ordinary.raft_wb).unwrap();
+    assert!(!owner.logical_reclaim_ready(owner_id, progress));
+    engines.raft.persist(funded.raft_wb).unwrap();
+    owner.on_persisted(funded.drain_token.unwrap());
+    assert_eq!(
+        engines.raft.get_state(1, WITNESS_APPLY_STATE_KEY).unwrap(),
+        expected_cursor
+    );
+    assert!(owner.logical_reclaim_ready(owner_id, progress));
+
+    // The next cursor must revoke the previous durable proof before its IO
+    // task finishes, and an exhausted budget must fail before memory changes.
+    fsm.peer.post_apply(&mut raft_ctx, &apply_result);
+    assert!(!owner.logical_reclaim_ready(owner_id, progress));
+    let _second = io_receiver.try_recv().unwrap().unwrap();
+    let mut failed_result = apply_result;
+    failed_result.encryption_paused_index = Some(last_index + 1);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fsm.peer.post_apply(&mut raft_ctx, &failed_result)
+        }))
+        .is_err()
+    );
+    assert_eq!(fsm.peer.encryption_paused_index, None);
+    assert_eq!(fsm.peer.get_store().apply_state(), apply_state);
+    assert!(!owner.logical_reclaim_ready(owner_id, progress));
+    assert!(io_receiver.try_recv().is_err());
+    mark_shutdown();
+}
+
+#[test]
+fn test_recovery_transfer_only_waits_for_target_full_voter() {
+    ::test_util::init_log_for_test();
+    let mut region = initial_region(1, 1, 1);
+    region.mut_peers()[0].set_is_witness(true);
+    append_peer(&mut region, 2, 2);
+    let mut learner = new_peer(3, 3);
+    learner.set_role(metapb::PeerRole::Learner);
+    region.mut_peers().push(learner);
+    let target = region.get_peers()[1].clone();
+    let (mut fsm, mut raft_ctx, _tmp_dir) =
+        build_test_env_with_region(TestConfig::default(), region);
+    fsm.peer.raft_group.raft.r.state = Leader;
+    fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
+    let last_index = fsm.peer.get_store().last_index();
+    fsm.peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(3)
+        .unwrap()
+        .become_snapshot(last_index);
+
+    assert_eq!(
+        fsm.peer
+            .ready_to_transfer_leader(&mut raft_ctx, last_index, &target, false),
+        Some("untyped witness transfer")
+    );
+    assert_eq!(
+        fsm.peer
+            .ready_to_transfer_leader(&mut raft_ctx, last_index, &target, true),
+        None
+    );
+
+    fsm.peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(target.get_id())
+        .unwrap()
+        .become_snapshot(last_index);
+    assert_eq!(
+        fsm.peer
+            .ready_to_transfer_leader(&mut raft_ctx, last_index, &target, true),
+        Some("pending snapshot")
+    );
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_normal_transfer_waits_for_unrelated_learner_snapshot() {
+    ::test_util::init_log_for_test();
+    let mut region = initial_region(1, 1, 1);
+    append_peer(&mut region, 2, 2);
+    let mut learner = new_peer(3, 3);
+    learner.set_role(metapb::PeerRole::Learner);
+    region.mut_peers().push(learner);
+    let target = region.get_peers()[1].clone();
+    let (mut fsm, mut raft_ctx, _tmp_dir) =
+        build_test_env_with_region(TestConfig::default(), region);
+    fsm.peer.raft_group.raft.r.state = Leader;
+    let last_index = fsm.peer.get_store().last_index();
+    fsm.peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(3)
+        .unwrap()
+        .become_snapshot(last_index);
+
+    assert_eq!(
+        fsm.peer
+            .ready_to_transfer_leader(&mut raft_ctx, last_index, &target, false),
+        Some("pending snapshot")
+    );
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_recovery_transfer_reports_durable_log_and_ordered_apply() {
+    ::test_util::init_log_for_test();
+    let mut region = initial_region(1, 1, 1);
+    let mut witness = new_peer(2, 2);
+    witness.set_is_witness(true);
+    region.mut_peers().push(witness);
+    let (mut fsm, _raft_ctx, _tmp_dir) = build_test_env_with_region(TestConfig::default(), region);
+    fsm.peer.raft_group.raft.leader_id = 2;
+    fsm.peer.raft_group.raft.msgs.clear();
+    let persisted = fsm.peer.raft_group.raft.raft_log.persisted;
+    let applied = fsm.peer.get_store().applied_index();
+    let mut probe = RecoveryTransfer {
+        session_id: Uuid::new_v4(),
+        epoch: fsm.peer.region().get_region_epoch().clone(),
+        last_index: persisted,
+        commit_index: applied,
+        persisted_index: 0,
+        applied_index: 0,
+    };
+    let mut request = raft_proto::eraftpb::Message::default();
+    request.set_msg_type(MessageType::MsgTransferLeader);
+    request.set_from(2);
+    request.set_to(fsm.peer.peer_id());
+    request.set_log_term(fsm.peer.term());
+
+    // Log persistence alone is insufficient when the committed prefix still
+    // contains unapplied management commands.
+    probe.commit_index = applied + 1;
+    request.set_context(probe.encode(RECOVERY_TRANSFER_LEADER_REQUEST_CTX));
+    fsm.peer.execute_recovery_transfer(&request);
+    assert!(fsm.peer.raft_group.raft.msgs.is_empty());
+    probe.commit_index = applied;
+    probe.last_index = persisted + 1;
+    request.set_context(probe.encode(RECOVERY_TRANSFER_LEADER_REQUEST_CTX));
+    fsm.peer.execute_recovery_transfer(&request);
+    assert!(fsm.peer.raft_group.raft.msgs.is_empty());
+
+    probe.last_index = persisted;
+    request.set_context(probe.encode(RECOVERY_TRANSFER_LEADER_REQUEST_CTX));
+    fsm.peer.execute_recovery_transfer(&request);
+    let response = fsm.peer.raft_group.raft.msgs.pop().unwrap();
+    let reply =
+        RecoveryTransfer::decode(response.get_context(), RECOVERY_TRANSFER_LEADER_REPLY_CTX)
+            .unwrap();
+    assert_eq!(reply.session_id, probe.session_id);
+    assert_eq!(reply.persisted_index, persisted);
+    assert_eq!(reply.applied_index, applied);
+    assert_eq!(reply.epoch, probe.epoch);
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_recovery_rejects_stale_replies_and_preserves_transfer_timeout() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_witness_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.r.state = Leader;
+    fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
+    let last_index = fsm.peer.get_store().last_index();
+    let term = fsm.peer.term();
+    fsm.peer
+        .mut_store()
+        .set_applied_state(RaftApplyState::new(last_index, term));
+    fsm.peer.raft_group.raft.raft_log.committed = last_index;
+    {
+        let progress = fsm.peer.raft_group.raft.mut_prs().get_mut(2).unwrap();
+        progress.matched = last_index;
+        progress.recent_active = true;
+    }
+    fsm.peer.raft_group.raft.msgs.clear();
+    fsm.peer.maybe_transfer_witness_leader(&raft_ctx.cfg);
+    let request = fsm
+        .peer
+        .raft_group
+        .raft
+        .msgs
+        .iter()
+        .find(|msg| msg.get_msg_type() == MessageType::MsgTransferLeader)
+        .unwrap();
+    let mut reply =
+        RecoveryTransfer::decode(request.get_context(), RECOVERY_TRANSFER_LEADER_REQUEST_CTX)
+            .unwrap();
+    reply.persisted_index = last_index;
+    reply.applied_index = last_index;
+    let mut message = raft_proto::eraftpb::Message::default();
+    message.set_msg_type(MessageType::MsgTransferLeader);
+    message.set_from(2);
+    message.set_to(fsm.peer.peer_id());
+    message.set_log_term(term);
+
+    let mut stale = reply.clone();
+    stale.session_id = Uuid::new_v4();
+    message.set_context(stale.encode(RECOVERY_TRANSFER_LEADER_REPLY_CTX));
+    fsm.peer.on_recovery_transfer_reply(&mut raft_ctx, &message);
+    assert!(fsm.peer.raft_group.raft.lead_transferee.is_none());
+    stale = reply.clone();
+    stale.epoch.set_conf_ver(stale.epoch.get_conf_ver() + 1);
+    message.set_context(stale.encode(RECOVERY_TRANSFER_LEADER_REPLY_CTX));
+    fsm.peer.on_recovery_transfer_reply(&mut raft_ctx, &message);
+    assert!(fsm.peer.raft_group.raft.lead_transferee.is_none());
+    stale = reply.clone();
+    stale.applied_index = last_index - 1;
+    message.set_context(stale.encode(RECOVERY_TRANSFER_LEADER_REPLY_CTX));
+    fsm.peer.on_recovery_transfer_reply(&mut raft_ctx, &message);
+    assert!(fsm.peer.raft_group.raft.lead_transferee.is_none());
+    message.set_context(reply.encode(RECOVERY_TRANSFER_LEADER_REPLY_CTX));
+    message.set_log_term(term + 1);
+    fsm.peer.on_recovery_transfer_reply(&mut raft_ctx, &message);
+    assert!(fsm.peer.raft_group.raft.lead_transferee.is_none());
+
+    message.set_log_term(term);
+    fsm.peer.on_recovery_transfer_reply(&mut raft_ctx, &message);
+    assert_eq!(fsm.peer.raft_group.raft.lead_transferee, Some(2));
+    fsm.peer.raft_group.raft.msgs.clear();
+    // Neither duplicate replies nor the recovery tick may restart an active
+    // raft-rs transfer; otherwise a lost TimeoutNow could stall it forever.
+    fsm.peer.on_recovery_transfer_reply(&mut raft_ctx, &message);
+    fsm.peer.maybe_transfer_witness_leader(&raft_ctx.cfg);
+    assert!(fsm.peer.raft_group.raft.msgs.is_empty());
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_region_disables_cold_for_full_voters() {
+    ::test_util::init_log_for_test();
+    let mut region = cold_test_region();
+    append_peer(&mut region, 2, 2);
+    region.mut_peers()[1].set_is_witness(true);
+    let (mut fsm, mut raft_ctx, _tmp_dir) =
+        build_test_env_with_region(TestConfig::default(), region);
+    raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
+    for role in [Follower, Leader] {
+        fsm.peer.raft_group.raft.r.state = role;
+        fsm.peer.saturate_election_elapsed();
+        fsm.refresh_cold_state(&raft_ctx);
+        assert_eq!(fsm.peer.cold_state(), ColdPeerState::Regular);
+    }
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_never_requests_data_timestamp_initialization() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let mut pd_worker = LazyWorker::new("test-logonly-max-ts");
+    let scheduler = pd_worker.scheduler();
+    let (mut witness, _ctx, _directory) = build_witness_test_env(TestConfig {
+        pd_scheduler: Some(scheduler.clone()),
+    });
+    let (sender, receiver) = tikv_util::mpsc::unbounded();
+    assert!(pd_worker.start(CapturePdTaskRunner { sender }));
+    let status = &witness.peer.txn_ext.max_ts_sync_status;
+    status.store(47, std::sync::atomic::Ordering::SeqCst);
+    for role in [Follower, Leader] {
+        witness.peer.raft_group.raft.state = role;
+        witness.peer.require_updating_max_ts(&scheduler);
+        assert_eq!(
+            witness
+                .peer
+                .txn_ext
+                .max_ts_sync_status
+                .load(std::sync::atomic::Ordering::SeqCst),
+            47
+        );
+    }
+    wait_for_task_completion(&scheduler);
+    assert!(receiver.try_recv().is_err());
+
+    // A Full follower still requests max_ts after merge. Guarding this by
+    // is_data_leader instead of capability would break that existing fence.
+    let (mut full, _full_ctx, _full_directory) = build_test_env(TestConfig {
+        pd_scheduler: Some(scheduler.clone()),
+    });
+    for role in [Follower, Leader] {
+        full.peer.raft_group.raft.state = role;
+        full.peer.require_updating_max_ts(&scheduler);
+        let task = receiver.recv_timeout(TASK_RECV_TIMEOUT).unwrap();
+        assert!(matches!(task, PdTask::UpdateMaxTimestamp { region_id, .. }
+            if region_id == full.peer.region_id));
+    }
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_context_snapshot_rejects_a_leftover_user_shard() {
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, ctx, _directory) = build_test_env(TestConfig::default());
+    let region_id = fsm.region_id();
+    let version = ctx
+        .global
+        .engines
+        .kv
+        .get_snap_access(region_id)
+        .unwrap()
+        .get_version();
+    crate::store::read::ReadExecutor::get_snapshot(&ctx, region_id, version)
+        .expect("a current Full delegate can open its user Shard");
+    ctx.global.readers.pin().remove(&region_id);
+    assert!(matches!(
+        crate::store::read::ReadExecutor::get_snapshot(&ctx, region_id, version),
+        Err(Error::RegionNotFound(1, None))
+    ));
+    // Model stale data independently of capability. The public snapshot
+    // executor must reject before opening a Shard, even if one still exists.
+    fsm.peer.peer.set_is_witness(true);
+    ctx.global.readers.pin().insert(
+        region_id,
+        crate::store::read::ReadDelegate::from_peer(&fsm.peer),
+    );
+    assert!(matches!(
+        crate::store::read::ReadExecutor::get_snapshot(&ctx, region_id, version),
+        Err(Error::NotLeader(1, None))
+    ));
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_leadership_is_not_republished_by_region_observers() {
+    use raftstore::coprocessor::{
+        BoxRegionChangeObserver, Coprocessor, ObserverContext, RegionChangeEvent,
+        RegionChangeObserver,
+    };
+
+    #[derive(Clone)]
+    struct CaptureObserver(Arc<std::sync::Mutex<Vec<(raft::StateRole, Option<u64>)>>>);
+
+    impl Coprocessor for CaptureObserver {}
+
+    impl RegionChangeObserver for CaptureObserver {
+        fn on_region_changed(
+            &self,
+            _: &mut ObserverContext<'_>,
+            event: RegionChangeEvent,
+            role: raft::StateRole,
+        ) {
+            let leader = match event {
+                RegionChangeEvent::UpdateLeader(leader) => Some(leader),
+                _ => None,
+            };
+            self.0.lock().unwrap().push((role, leader));
+        }
+    }
+
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    for (local_witness, role, leader, remote_witness, data_role, data_leader) in [
+        (true, Leader, 1, false, Follower, raft::INVALID_ID),
+        (false, Leader, 1, false, Leader, 1),
+        (false, Follower, 2, true, Follower, raft::INVALID_ID),
+        (false, Follower, 2, false, Follower, 2),
+    ] {
+        let mut region = initial_region(1, 1, 1);
+        region.mut_peers()[0].set_is_witness(local_witness);
+        append_peer(&mut region, 2, 2);
+        region.mut_peers()[1].set_is_witness(remote_witness);
+        append_peer(&mut region, 3, 3);
+        let (mut fsm, mut ctx, _directory) =
+            build_test_env_with_region(TestConfig::default(), region.clone());
+        fsm.peer.raft_group.raft.state = role;
+        fsm.peer.raft_group.raft.leader_id = leader;
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        ctx.global
+            .coprocessor_host
+            .registry
+            .register_region_change_observer(
+                1,
+                BoxRegionChangeObserver::new(CaptureObserver(events.clone())),
+            );
+
+        // Metadata updates run after the initial role notification. They
+        // must not reintroduce temporary W leadership into data observers.
+        let mut reader = crate::store::read::ReadDelegate::from_peer(&fsm.peer)
+            .as_ref()
+            .clone_for_update();
+        fsm.peer.set_region(
+            &ctx.global.coprocessor_host,
+            &mut reader,
+            region,
+            RegionChangeReason::ChangePeer,
+        );
+        assert_eq!(events.lock().unwrap().as_slice(), &[(data_role, None)]);
+        events.lock().unwrap().clear();
+        ctx.global
+            .readers
+            .pin()
+            .insert(fsm.region_id(), Arc::new(reader));
+
+        // The continuous Ready notification carries a leader ID separately
+        // from its role; a Full follower must also mask a W leader hint.
+        fsm.peer.handle_raft_ready(&mut ctx, None);
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .contains(&(data_role, Some(data_leader)))
+        );
+        assert_eq!(fsm.peer.get_role(), role);
+        assert_eq!(fsm.peer.leader_id(), leader);
+    }
+    mark_shutdown();
+}
+
+#[test]
+fn test_split_child_inherits_witness_capability() {
+    let mut region = initial_region(1, 1, 1);
+    append_peer(&mut region, 2, 2);
+    region.mut_peers()[1].set_is_witness(true);
+
+    let mut split = SplitRequest::default();
+    split.set_split_key(b"m".to_vec());
+    split.set_new_region_id(2);
+    split.set_new_peer_ids(vec![3, 4]);
+    let mut splits = BatchSplitRequest::default();
+    splits.mut_requests().push(split);
+
+    let regions = split_gen_new_region_metas(1, &region, &splits).unwrap();
+    let child = regions.iter().find(|region| region.get_id() == 2).unwrap();
+    assert!(!child.get_peers()[0].get_is_witness());
+    assert!(child.get_peers()[1].get_is_witness());
+}
+
+#[test]
+fn test_removed_snapshot_target_is_fenced_before_build_and_after_persist() {
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut context, _directory) = build_witness_test_env(TestConfig::default());
+    let transport = MockTransport::new();
+    context.global.trans = Box::new(transport.clone());
+    fsm.peer.raft_group.raft.state = Leader;
+    fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
+    let index = fsm.peer.get_store().last_index();
+    let mut current = fsm.peer.region().clone();
+    current.set_peers(
+        vec![
+            current.get_peers()[0].clone(),
+            current.get_peers()[2].clone(),
+        ]
+        .into(),
+    );
+    current.mut_region_epoch().set_conf_ver(2);
+    fsm.peer.mut_store().preprocessed_region = Some(current);
+    for target in [2, 3] {
+        fsm.peer
+            .raft_group
+            .raft
+            .mut_prs()
+            .get_mut(target)
+            .unwrap()
+            .become_snapshot(index);
+    }
+    let snapshot = |target: u64| {
+        let mut message = raft::eraftpb::Message::default();
+        message.set_msg_type(MessageType::MsgSnapshot);
+        message.set_from(1);
+        message.set_to(target);
+        message.set_term(fsm.peer.term());
+        message.mut_snapshot().mut_metadata().set_index(index);
+        message
+    };
+    let removed = snapshot(2);
+    let retained = snapshot(3);
+    let mut delayed = RaftMessage::default();
+    delayed.set_region_id(1);
+    delayed.set_to_peer(new_peer(2, 2));
+    delayed.set_message(removed.clone());
+    let persisted = PersistReady {
+        region_id: 1,
+        peer_id: 1,
+        ready_number: 0,
+        _commit_idx: index,
+        raft_messages: vec![delayed],
+    };
+    // Raft still has the old target in Snapshot state: membership fencing
+    // must work before the delayed configuration-apply callback runs.
+    handle_peer_msgs(&mut fsm, &mut context, vec![PeerMsg::Persisted(persisted)]);
+    assert!(transport.messages.lock().unwrap().is_empty());
+    let messages = fsm
+        .peer
+        .build_raft_messages(&mut context, vec![removed, retained]);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].get_to_peer().get_id(), 3);
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_snapshot_targets_and_metadata_persistence() {
+    ::test_util::init_log_for_test();
+    let mut region = initial_region(1, 1, 1);
+    region.mut_peers()[0].set_is_witness(true);
+    let mut learner = new_peer(2, 2);
+    learner.set_role(metapb::PeerRole::Learner);
+    region.mut_peers().push(learner);
+    region.mut_peers().push(new_peer(3, 3));
+    let (mut fsm, mut raft_ctx, _tmp_dir) =
+        build_test_env_with_region(TestConfig::default(), region);
+
+    // Data learners and unknown peers cannot receive recovery snapshots from W.
+    for peer_id in [2, 99] {
+        assert!(matches!(
+            raft::Storage::snapshot(fsm.peer.get_store(), 0, peer_id),
+            Err(raft::Error::Store(
+                raft::StorageError::SnapshotTemporarilyUnavailable
+            ))
+        ));
+    }
+    let store = fsm.peer.mut_store();
+    let meta = store.shard_meta.as_mut().unwrap();
+    // Metadata can be newer than the file boundary. Snapshot index must stay
+    // at data_sequence, never at the ChangeSet or control apply index.
+    meta.seq += 10;
+    let data_index = meta.data_sequence;
+    let snap = raft::Storage::snapshot(store, 0, 3).unwrap();
+    assert_eq!(snap.get_metadata().get_index(), data_index);
+    let (snapshot_region, cs) = decode_snap_data(snap.get_data()).unwrap();
+    assert_eq!(snap.get_data(), encode_snap_data(&snapshot_region, &cs));
+    assert_eq!(cs.get_snapshot().get_data_sequence(), data_index);
+    assert!(cs.get_sequence() > data_index);
+
+    // Processing Ready may update ShardMeta before its IO batch finishes.
+    fsm.peer.raft_group.raft.r.state = Leader;
+    fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
+    fsm.peer.handle_raft_ready(&mut raft_ctx, None);
+    assert_eq!(fsm.peer.get_store().witness_gc_limit(), None);
+    let ready_number = raft_ctx.persist_readies.last().unwrap().ready_number;
+    assert!(matches!(
+        raft::Storage::snapshot(fsm.peer.get_store(), 0, 3),
+        Err(raft::Error::Store(
+            raft::StorageError::SnapshotTemporarilyUnavailable
+        ))
+    ));
+    fsm.peer.mut_store().on_persist_ready(ready_number - 1);
+    raft::Storage::snapshot(fsm.peer.get_store(), 0, 3).unwrap_err();
+    fsm.peer.on_persist_ready(&mut raft_ctx, ready_number);
+    assert!(fsm.peer.get_store().witness_gc_limit().is_some());
+    raft::Storage::snapshot(fsm.peer.get_store(), 0, 3).unwrap();
+    // request_index and unresolved initial flush still use the existing checks.
+    raft::Storage::snapshot(fsm.peer.get_store(), data_index + 1, 3).unwrap_err();
+    fsm.peer.mut_store().shard_meta.as_mut().unwrap().parent = Some(Box::new(ShardMeta::default()));
+    raft::Storage::snapshot(fsm.peer.get_store(), 0, 3).unwrap_err();
+    fsm.peer.mut_store().shard_meta.as_mut().unwrap().parent = None;
+    // A baseline below first_index - 1 cannot bridge the missing log range.
+    let term = fsm.peer.get_store().snapshot_term();
+    fsm.peer
+        .mut_store()
+        .truncate_raft_log(&mut raft_ctx.raft_wb, data_index + 1, term);
+    raft::Storage::snapshot(fsm.peer.get_store(), 0, 3).unwrap_err();
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
 fn test_propose_raft_command() {
     ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
@@ -1649,6 +2483,162 @@ fn test_cold_heartbeat_reports_only_pd_down_peers() {
     assert_eq!(task.down_peers.len(), 1);
     assert_eq!(task.down_peers[0].get_peer().get_store_id(), 2);
     assert_eq!(fsm.peer.down_peer_ids, vec![2]);
+    mark_shutdown();
+}
+
+#[test]
+fn test_recovery_heartbeat_distinguishes_unknown_current_and_historical_sizes() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let mut worker = LazyWorker::new("recovery-status-pd");
+    let (sender, receiver) = tikv_util::mpsc::unbounded();
+    assert!(worker.start(CapturePdTaskRunner { sender }));
+    let (mut full, mut full_context, _full_directory) = build_test_env(TestConfig {
+        pd_scheduler: Some(worker.scheduler()),
+    });
+    full.peer.raft_group.raft.state = Leader;
+    full.peer.raft_group.raft.term = full.peer.get_store().applied_index_term();
+    let heartbeat = |fsm: &mut PeerFsm, context: &RaftContext| {
+        fsm.peer.heartbeat_pd(context, false);
+        let PdTask::Heartbeat(task) = receiver.recv_timeout(TASK_RECV_TIMEOUT).unwrap() else {
+            panic!("expected recovery heartbeat");
+        };
+        task
+    };
+    let unknown = heartbeat(&mut full, &full_context);
+    assert_eq!(
+        unknown.recovery_status.get_size_source(),
+        kvproto::pdpb::RegionSizeSource::SizeUnknown
+    );
+    assert!(unknown.recovery_status.get_data_service_ready());
+    assert_eq!(unknown.approximate_size, 0);
+
+    // The first real Shard sample makes even an empty Region explicitly known.
+    full_context.cfg.split_region_check_tick_interval = ReadableDuration::millis(1);
+    full.ticker
+        .update_peer_ticker(&full_context.cfg, full.region_id());
+    full.ticker.schedule(PEER_TICK_SPLIT_CHECK);
+    tick_peer(&mut full, &mut full_context);
+    let current = heartbeat(&mut full, &full_context);
+    assert_eq!(
+        current.recovery_status.get_size_source(),
+        kvproto::pdpb::RegionSizeSource::SizeCurrent
+    );
+    assert!(current.approximate_size > 0);
+    full.peer.peer_stat.approximate_size = 123;
+    full.peer.peer_stat.approximate_keys = 29;
+    let mut change = kvengine::new_change_set(
+        full.region_id(),
+        full.peer.region().get_region_epoch().get_version(),
+    );
+    change.mut_flush().set_version(RAFT_INIT_LOG_INDEX + 1);
+    full.peer.attach_region_size(&mut change);
+
+    let (mut witness, mut witness_context, _witness_directory) =
+        build_witness_test_env(TestConfig {
+            pd_scheduler: Some(worker.scheduler()),
+        });
+    witness_context
+        .global
+        .engines
+        .kv
+        .remove_shard(witness.region_id());
+    witness.peer.raft_group.raft.state = Leader;
+    witness.peer.raft_group.raft.term = witness.peer.get_store().applied_index_term();
+    let unknown = heartbeat(&mut witness, &witness_context);
+    assert_eq!(
+        unknown.recovery_status.get_state(),
+        kvproto::pdpb::RegionRecoveryState::RecoveringLeader
+    );
+    assert_eq!(
+        unknown.recovery_status.get_size_source(),
+        kvproto::pdpb::RegionSizeSource::SizeUnknown
+    );
+    assert!(!unknown.recovery_status.get_data_service_ready());
+
+    // Only committed ChangeSet preprocessing publishes the Full observation.
+    let mut builder = CustomBuilder::new();
+    builder.set_change_set(&change);
+    let mut entry = Entry::default();
+    entry.set_index(RAFT_INIT_LOG_INDEX + 1);
+    entry.set_term(witness.peer.term());
+    {
+        let mut context = PreprocessContext::from_raft_context(&mut witness_context);
+        assert!(matches!(
+            PreprocessRef::from_peer(&mut witness.peer).preprocess_change_set(
+                &mut context,
+                &entry,
+                &builder.build()
+            ),
+            PreprocessResult::Ok
+        ));
+        let batch = std::mem::take(context.raft_wb);
+        context.raft.write(batch).unwrap();
+    }
+    let metadata =
+        load_engine_meta(&witness_context.global.engines.raft, 1, witness.peer_id()).unwrap();
+    witness.peer.mut_store().shard_meta = Some(metadata);
+    assert!(
+        witness_context
+            .global
+            .engines
+            .kv
+            .get_shard(witness.region_id())
+            .is_none()
+    );
+    let historical = heartbeat(&mut witness, &witness_context);
+    assert_eq!(
+        historical.recovery_status.get_size_source(),
+        kvproto::pdpb::RegionSizeSource::SizeHistorical
+    );
+    assert!(!historical.recovery_status.get_data_service_ready());
+    assert_eq!(historical.approximate_size, 123);
+    assert_eq!(historical.approximate_keys, 29);
+
+    // Starting a real typed recovery probe reports its target and session.
+    let last = witness.peer.get_store().last_index();
+    witness.peer.raft_group.raft.leader_id = witness.peer_id();
+    witness
+        .peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(2)
+        .unwrap()
+        .matched = last;
+    witness
+        .peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(2)
+        .unwrap()
+        .recent_active = true;
+    witness
+        .peer
+        .maybe_transfer_witness_leader(&witness_context.cfg);
+    let recovering = heartbeat(&mut witness, &witness_context);
+    assert_eq!(recovering.recovery_status.get_target_peer_id(), 2);
+    assert_eq!(recovering.recovery_status.get_session_id().len(), 16);
+
+    // Range changes invalidate an inherited sample, and stale sessions disappear.
+    let mut region = witness.peer.region().clone();
+    region.mut_region_epoch().version += 1;
+    witness.peer.mut_store().set_region(region);
+    let changed = heartbeat(&mut witness, &witness_context);
+    assert_eq!(
+        changed.recovery_status.get_size_source(),
+        kvproto::pdpb::RegionSizeSource::SizeUnknown
+    );
+    assert_eq!(changed.recovery_status.get_target_peer_id(), 0);
+    assert!(changed.recovery_status.get_session_id().is_empty());
+    assert_eq!(changed.approximate_size, 0);
+    full.peer.mut_store().snap_state = SnapState::Applying;
+    assert!(
+        !heartbeat(&mut full, &full_context)
+            .recovery_status
+            .get_data_service_ready()
+    );
     mark_shutdown();
 }
 
@@ -2475,7 +3465,16 @@ fn test_reject_merge_when_pending_encryption_meta_change() {
         source_region.set_region_epoch(target_region.get_region_epoch().clone());
         source_region.set_peers(target_region.get_peers().to_vec().into());
 
+        let mut baseline = initial_change_set(
+            source_region.get_id(),
+            source_region.get_region_epoch().get_version(),
+        )
+        .change_set;
+        baseline.mut_snapshot().set_outer_start(b"k00000".to_vec());
+        baseline.mut_snapshot().set_outer_end(b"k00001".to_vec());
         let mut cm = CommitMergeRequest::default();
+        cm.set_commit(RAFT_INIT_LOG_INDEX);
+        cm.set_source_meta(baseline.write_to_bytes().unwrap());
         cm.set_source(source_region);
 
         let mut admin_req = AdminRequest::default();
@@ -2641,6 +3640,127 @@ fn callback_expect_err_msg(expected_msg: &str) -> Callback {
             err_msg
         );
     }))
+}
+
+#[test]
+fn test_witness_rejects_capture_change_at_both_stages() {
+    set_properties(Some(GroupProperties::default()));
+    let constructors: [fn(u64, ObserveHandle) -> ChangeObserver; 3] = [
+        ChangeObserver::from_cdc,
+        ChangeObserver::from_rts,
+        ChangeObserver::from_pitr,
+    ];
+    for role in [Follower, Leader] {
+        for can_apply in [false, true] {
+            for construct in constructors {
+                let (mut fsm, mut ctx, _directory) = build_witness_test_env(TestConfig::default());
+                fsm.peer.raft_group.raft.state = role;
+                fsm.peer.raft_group.raft.leader_id = if role == Leader { 1 } else { 2 };
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let region_epoch = fsm.peer.region().get_region_epoch().clone();
+                handle_peer_msgs(
+                    &mut fsm,
+                    &mut ctx,
+                    vec![PeerMsg::SignificantMsg(SignificantMsg::CaptureChange {
+                        cmd: construct(1, ObserveHandle::new()),
+                        region_epoch,
+                        callback: Callback::read(Box::new(move |response| {
+                            sender.send(response).unwrap();
+                        })),
+                        can_apply,
+                    })],
+                );
+                let response = receiver.recv_timeout(TASK_RECV_TIMEOUT).unwrap();
+                let error = response.response.get_header().get_error();
+                assert!(error.has_not_leader());
+                assert_eq!(error.get_not_leader().has_leader(), role == Follower);
+                if role == Follower {
+                    assert_eq!(error.get_not_leader().get_leader().get_id(), 2);
+                }
+                assert!(response.snapshot.is_none());
+                assert!(ctx.apply_msgs.msgs.is_empty());
+            }
+        }
+    }
+    mark_shutdown();
+}
+
+#[test]
+fn test_data_errors_never_redirect_to_witness() {
+    set_properties(Some(GroupProperties::default()));
+    for (local_witness, role, leader, remote_witness, expected) in [
+        (true, Leader, 1, false, None),
+        (false, Follower, 2, true, None),
+        (true, Follower, 2, false, Some(2)),
+        (false, Follower, 2, false, Some(2)),
+    ] {
+        let mut region = initial_region(1, 1, 1);
+        region.mut_peers()[0].set_is_witness(local_witness);
+        append_peer(&mut region, 2, 2);
+        region.mut_peers()[1].set_is_witness(remote_witness);
+        let (mut fsm, mut ctx, _directory) =
+            build_test_env_with_region(TestConfig::default(), region);
+        fsm.peer.raft_group.raft.state = role;
+        fsm.peer.raft_group.raft.leader_id = leader;
+        let request = new_valid_read_request(&fsm, CmdType::Get);
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut ctx);
+        match handler.pre_propose_raft_command(&request) {
+            Err(Error::NotLeader(1, hint)) => {
+                assert_eq!(hint.map(|peer| peer.get_id()), expected);
+            }
+            other => panic!("expected a data-routing rejection: {:?}", other),
+        }
+        for ingest in [false, true] {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let callback = Callback::read(Box::new(move |response| {
+                sender.send(response).unwrap();
+            }));
+            if ingest {
+                handler.on_ingest_files(kvenginepb::ChangeSet::default(), callback);
+            } else {
+                handler.on_check_leader(0, callback);
+            }
+            let response = receiver.recv_timeout(TASK_RECV_TIMEOUT).unwrap();
+            let error = response.response.get_header().get_error();
+            assert!(error.has_not_leader());
+            let hint = error.get_not_leader();
+            assert_eq!(
+                hint.has_leader().then(|| hint.get_leader().get_id()),
+                expected
+            );
+        }
+    }
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_lock_reactivation_tick_keeps_locks_unavailable() {
+    use raftstore::store::LocksStatus;
+
+    set_properties(Some(GroupProperties::default()));
+    for witness in [false, true] {
+        let mut region = initial_region(1, 1, 1);
+        region.mut_peers()[0].set_is_witness(witness);
+        let (mut fsm, mut ctx, _directory) =
+            build_test_env_with_region(TestConfig::default(), region);
+        fsm.peer.raft_group.raft.state = Leader;
+        fsm.peer.raft_group.raft.leader_id = 1;
+        fsm.peer.txn_ext.pessimistic_locks.write().status = LocksStatus::TransferringLeader;
+        fsm.reactivate_memory_lock_ticks = ctx.cfg.reactive_memory_lock_timeout_tick;
+        ctx.cfg.reactive_memory_lock_tick_interval = ReadableDuration::millis(1);
+        fsm.ticker.update_peer_ticker(&ctx.cfg, 1);
+        fsm.ticker.schedule(PEER_TICK_REACTIVATE_MEMORY_LOCK);
+        tick_peer(&mut fsm, &mut ctx);
+        assert_eq!(
+            fsm.peer.txn_ext.pessimistic_locks.read().status,
+            if witness {
+                LocksStatus::TransferringLeader
+            } else {
+                LocksStatus::Normal
+            }
+        );
+    }
+    mark_shutdown();
 }
 
 #[test]
@@ -3108,6 +4228,7 @@ fn test_on_restore_shard(
 
     if !invalid_command {
         let rs = cs.mut_restore_shard();
+        rs.mut_schema_meta().set_restore_version(1);
         if invalid_snap_range {
             // Set wrong outer start/end keys.
             rs.set_outer_start(b"bad_start".to_vec());
@@ -3172,6 +4293,7 @@ fn test_preprocess_restore_shard_respects_scene() {
             "online" => PreprocessScene::Online {
                 kv: &kv,
                 router: &router,
+                add_dependents: None,
             },
             "restore" => PreprocessScene::Restore,
             "merged_engine_without_router" => PreprocessScene::MergedEngine { router: None },
@@ -3184,6 +4306,7 @@ fn test_preprocess_restore_shard_respects_scene() {
             store_id: fsm.peer.peer.get_store_id(),
             raft: &raft,
             raft_wb: &mut raft_wb,
+            dfs_file_adoptions: None,
             remove_dependents: &mut remove_dependents,
             apply_msgs: &mut apply_msgs,
             cfg: &cfg,
@@ -3330,6 +4453,7 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
             "online" => PreprocessScene::Online {
                 kv: &kv,
                 router: &router,
+                add_dependents: None,
             },
             "merged_engine_without_router" => PreprocessScene::MergedEngine { router: None },
             "merged_engine_with_router" => PreprocessScene::MergedEngine {
@@ -3341,6 +4465,7 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
             store_id,
             raft: &raft,
             raft_wb: &mut raft_wb,
+            dfs_file_adoptions: None,
             remove_dependents: &mut remove_dependents,
             apply_msgs: &mut apply_msgs,
             cfg: &cfg,
@@ -3550,6 +4675,63 @@ fn test_check_merge_proposal(#[case] cmd_type: AdminCmdType, #[case] is_sibling:
         err_str
     );
     // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[rstest]
+#[case::complete("complete")]
+#[case::no_snapshot("no_snapshot")]
+#[case::has_parent("has_parent")]
+#[case::behind_prepare("behind_prepare")]
+#[case::sequence_behind_data("sequence_behind_data")]
+#[case::wrong_region("wrong_region")]
+#[case::wrong_version("wrong_version")]
+fn test_commit_merge_requires_complete_persisted_baseline(#[case] case: &str) {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut context, _directory) = build_test_env(TestConfig::default());
+    let mut target = fsm.peer.region().clone();
+    target.set_start_key(encode_bytes(b"k00001"));
+    target.set_end_key(encode_bytes(b"k00002"));
+    fsm.peer.mut_store().set_region(target.clone());
+    let mut source = target.clone();
+    source.set_id(3);
+    source.set_start_key(encode_bytes(b"k00000"));
+    source.set_end_key(encode_bytes(b"k00001"));
+    let mut baseline = initial_change_set(3, source.get_region_epoch().get_version()).change_set;
+    baseline.mut_snapshot().set_outer_start(b"k00000".to_vec());
+    baseline.mut_snapshot().set_outer_end(b"k00001".to_vec());
+    match case {
+        "complete" => {}
+        "no_snapshot" => baseline.clear_snapshot(),
+        "has_parent" => baseline.set_parent(initial_change_set(9, 1).change_set),
+        "behind_prepare" => baseline
+            .mut_snapshot()
+            .set_data_sequence(RAFT_INIT_LOG_INDEX - 1),
+        "sequence_behind_data" => baseline.set_sequence(RAFT_INIT_LOG_INDEX - 1),
+        "wrong_region" => baseline.set_shard_id(4),
+        "wrong_version" => baseline.set_shard_ver(source.get_region_epoch().get_version() + 1),
+        _ => unreachable!(),
+    }
+    let mut request = RaftCmdRequest::default();
+    request
+        .mut_admin_request()
+        .set_cmd_type(AdminCmdType::CommitMerge);
+    let commit = request.mut_admin_request().mut_commit_merge();
+    commit.set_source(source);
+    commit.set_commit(RAFT_INIT_LOG_INDEX);
+    commit.set_source_meta(baseline.write_to_bytes().unwrap());
+    let result = PeerMsgHandler::new(&mut fsm, &mut context).check_merge_proposal(&request, None);
+    if case == "complete" {
+        result.unwrap();
+    } else {
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("complete persisted baseline")
+        );
+    }
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
 }
@@ -4010,3 +5192,968 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
 }
+
+// Build a recoverable file boundary at 10 and a retained suffix through 15.
+// The metadata entry itself is newer than the data it makes recoverable.
+fn build_witness_gc_env() -> (PeerFsm, RaftContext, TempDir) {
+    build_witness_gc_env_with_options(false, 10)
+}
+
+fn build_witness_gc_env_with_options(
+    budgeted_io: bool,
+    data_sequence: u64,
+) -> (PeerFsm, RaftContext, TempDir) {
+    let (mut fsm, ctx, dir) = if budgeted_io {
+        let mut region = initial_region(1, 1, 1);
+        region.mut_peers()[0].set_is_witness(true);
+        append_peer(&mut region, 2, 2);
+        append_peer(&mut region, 3, 3);
+        let (engines, dir) = new_test_engines_with_io_budget(&region);
+        let fsm = new_test_peer_fsm(engines.clone(), &region).unwrap();
+        let ctx = new_test_raft_ctx(engines, None);
+        (fsm, ctx, dir)
+    } else {
+        build_witness_test_env(TestConfig::default())
+    };
+    let store = fsm.peer.mut_store();
+    let mut wb = rfengine::WriteBatch::new();
+    let initial = RaftTruncatedState {
+        truncated_index: RAFT_INIT_LOG_INDEX,
+        truncated_index_term: RAFT_INIT_LOG_TERM,
+    };
+    wb.set_state(
+        1,
+        1,
+        0,
+        rfengine::RAFT_TRUNCATED_STATE_KEY,
+        &initial.marshal(),
+    );
+    wb.truncate_raft_log(1, 1, 0, RAFT_INIT_LOG_INDEX);
+    for index in 6..=15 {
+        wb.append_raft_log(
+            1,
+            1,
+            0,
+            &Entry {
+                index,
+                term: 6,
+                ..Default::default()
+            },
+        );
+    }
+    store.raft_state.last_index = 15;
+    store.raft_state.commit = 15;
+    store.raft_state.term = 6;
+    store.raft_state.last_preprocessed_index = 15;
+    wb.set_state(
+        1,
+        1,
+        0,
+        &rfengine::raft_state_key(1),
+        &store.raft_state.marshal(),
+    );
+    store.set_applied_state(RaftApplyState::new(15, 6));
+    let meta = store.shard_meta.as_mut().unwrap();
+    meta.data_sequence = data_sequence;
+    meta.seq = 14;
+    meta.set_property(TERM_KEY, &6u64.to_le_bytes());
+    write_engine_meta(&mut wb, 1, meta);
+    store.write_witness_apply_state(&mut wb);
+    store.engines.raft.write(wb).unwrap();
+    (fsm, ctx, dir)
+}
+
+fn run_witness_gc_tick(fsm: &mut PeerFsm, ctx: &mut RaftContext) {
+    ctx.cfg.raft_log_gc_tick_interval = ReadableDuration::millis(1);
+    fsm.ticker.update_peer_ticker(&ctx.cfg, fsm.region_id());
+    fsm.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
+    PeerMsgHandler::new(fsm, ctx).handle_msgs(&mut vec![Box::new(PeerMsg::Tick)]);
+    PeerMsgHandler::new(fsm, ctx).try_advance_witness_owner();
+}
+
+fn set_witness_raft_disk_usage(fsm: &mut PeerFsm, available: u64, used_percent: u64) {
+    let mut pressure = Box::new(super::super::witness_pressure::WitnessPressure::default());
+    let (sample_id, received_bytes) = pressure.start_sample(Duration::ZERO).unwrap();
+    pressure.complete_sample(
+        sample_id,
+        received_bytes,
+        super::super::witness_pressure::WitnessResourceSample {
+            usage: None,
+            available: Some(available),
+            used_percent: Some(used_percent),
+        },
+    );
+    fsm.peer.witness_pressure = Some(pressure);
+}
+
+fn set_witness_raft_disk_used_percent(fsm: &mut PeerFsm, used_percent: u64) {
+    set_witness_raft_disk_usage(fsm, u64::MAX, used_percent);
+}
+
+#[test]
+fn test_witness_gc_small_disk_uses_absolute_reserve_trigger() {
+    let (mut fsm, mut ctx, _dir) = build_witness_gc_env();
+    let raft_disk_capacity = tikv_util::config::ReadableSize::gb(5).0;
+    let gc_reserve = ctx.cfg.witness_control_reserve.0.saturating_mul(2);
+    assert!(gc_reserve < raft_disk_capacity);
+    let used_percent = (raft_disk_capacity - gc_reserve) * 100 / raft_disk_capacity;
+    assert!(used_percent < ctx.cfg.witness_raft_disk_gc_high_watermark);
+
+    // Just above the absolute reserve and below the percentage watermark, the
+    // optional checkpointed prefix remains available for faster recovery.
+    set_witness_raft_disk_usage(&mut fsm, gc_reserve + 1, used_percent);
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
+
+    // At the reserve boundary, reclaim the safe prefix even though this 5 GiB
+    // device is still well below the percentage watermark. Otherwise business
+    // admission can stop before GC ever becomes eligible.
+    set_witness_raft_disk_usage(&mut fsm, gc_reserve, used_percent);
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    assert_eq!(fsm.peer.get_store().truncated_index(), 10);
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_obsolete_version_cleanup_waits_for_isolated_prepaid_batch() {
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _directory) = build_witness_gc_env_with_options(true, 10);
+    ctx.cfg.store_capability = StoreCapability::LogOnly;
+    ctx.cfg.peer_long_check_interval = ctx.cfg.raft_base_tick_interval;
+    let raft = ctx.global.engines.raft.clone();
+    let old_key = rfengine::raft_state_key(0);
+    let mut old = rfengine::WriteBatch::new();
+    old.set_state(1, 1, 0, &old_key, b"obsolete-version");
+    raft.write(old).unwrap();
+    let current_key = rfengine::raft_state_key(1);
+    let current = raft.get_state(1, &current_key).unwrap();
+    let (sender, receiver) = tikv_util::mpsc::unbounded();
+    ctx.owner_io_sender = Some(sender);
+
+    // Earlier mandatory work keeps its order. Optional cleanup waits without
+    // mixing tombstones into that batch or changing engine-visible metadata.
+    ctx.raft_wb.set_state(2, 2, 0, b"earlier", b"value");
+    fsm.ticker.update_peer_ticker(&ctx.cfg, fsm.region_id());
+    fsm.ticker.schedule(PEER_TICK_CHECK_LONG);
+    PeerMsgHandler::new(&mut fsm, &mut ctx).handle_msgs(&mut vec![Box::new(PeerMsg::Tick)]);
+    assert_eq!(
+        raft.get_state(1, &old_key).unwrap().as_ref(),
+        b"obsolete-version"
+    );
+    assert!(ctx.raft_wb.get_state(1, &old_key).is_none());
+    assert!(receiver.try_recv().is_err());
+    raft.write(std::mem::take(&mut ctx.raft_wb)).unwrap();
+
+    // The next ordinary maintenance tick pays the complete isolated write
+    // before apply, then sends the same funded batch to the IO worker.
+    PeerMsgHandler::new(&mut fsm, &mut ctx).handle_msgs(&mut vec![Box::new(PeerMsg::Tick)]);
+    let IoWorkerTask::IoTask(task) = receiver.try_recv().unwrap().unwrap() else {
+        panic!("expected optional metadata cleanup");
+    };
+    assert!(task.drain_token.is_none());
+    assert_eq!(task.raft_wb.get_state(1, &old_key), Some(&b""[..]));
+    raft.persist(task.raft_wb).unwrap();
+    assert!(raft.get_state(1, &old_key).is_none());
+    assert_eq!(raft.get_state(1, &current_key).unwrap(), current);
+    assert!(ctx.raft_wb.is_empty());
+    mark_shutdown();
+}
+
+#[test]
+fn test_local_recovery_gc_waits_for_whole_checkpoint_and_spends_one_round() {
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _dir) = build_witness_gc_env_with_options(true, 10);
+    ctx.cfg.store_capability = StoreCapability::LogOnly;
+    fsm.peer.raft_group.raft.state = Follower;
+    fsm.peer.raft_group.raft.leader_id = 2;
+    fsm.peer
+        .mut_store()
+        .set_applied_state(RaftApplyState::new(8, 6));
+    let raft = ctx.global.engines.raft.clone();
+    let admission = witness_admission::WitnessMetadataAdmission::default();
+    let frontier = admission.capture(|_| {});
+    let candidate = witness_admission::project_witness_local_recovery(
+        &mut fsm,
+        &raft,
+        &ctx.cfg,
+        &HashSet::default(),
+        &frontier,
+        super::super::witness_suffix::WitnessSuffixEntries {
+            base_index: 8,
+            base_term: 6,
+            entries: (9..=15)
+                .map(|index| Entry {
+                    index,
+                    term: 6,
+                    ..Default::default()
+                })
+                .collect(),
+            encoded_bytes: 0,
+        },
+    )
+    .unwrap();
+    let id = candidate.id();
+    let owner = Arc::new(StoreDrainOwner::load(&raft).unwrap());
+    assert_eq!(
+        owner.try_select(candidate, &raft).unwrap(),
+        DrainSelection::Selected(id)
+    );
+    ctx.global.witness_drain_owner = Some(owner.clone());
+    let (sender, receiver) = tikv_util::mpsc::unbounded();
+    ctx.owner_io_sender = Some(sender);
+    set_witness_raft_disk_used_percent(&mut fsm, ctx.cfg.witness_raft_disk_gc_high_watermark);
+
+    // Both cursor increments are below the same file checkpoint. Spending a
+    // separate GC batch at each increment would exhaust its one quoted round.
+    for applied in [8, 9] {
+        fsm.peer
+            .mut_store()
+            .set_applied_state(RaftApplyState::new(applied, 6));
+        PeerMsgHandler::new(&mut fsm, &mut ctx).try_advance_witness_owner();
+        assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
+        assert_eq!(owner.record().unwrap().io_used().ready_batches, 0);
+        assert!(receiver.try_recv().is_err());
+    }
+    fsm.peer
+        .mut_store()
+        .set_applied_state(RaftApplyState::new(10, 6));
+    PeerMsgHandler::new(&mut fsm, &mut ctx).try_advance_witness_owner();
+    let IoWorkerTask::IoTask(task) = receiver.try_recv().unwrap().unwrap() else {
+        panic!("expected owner-funded checkpoint GC");
+    };
+    assert!(task.drain_token.is_some());
+    assert_eq!(task.raft_wb.get_truncated_idx(1), Some(10));
+    raft.persist(task.raft_wb).unwrap();
+    owner.on_persisted(task.drain_token.unwrap());
+    assert_eq!(owner.record().unwrap().io_used().ready_batches, 1);
+    assert!(raft.get_term(1, 9).is_none());
+    assert_eq!(raft.get_term(1, 11), Some(6));
+    assert_eq!(load_engine_meta(&raft, 1, 1).unwrap().data_sequence, 10);
+
+    // Remaining control work does not create another GC round for that root.
+    PeerMsgHandler::new(&mut fsm, &mut ctx).try_advance_witness_owner();
+    assert!(receiver.try_recv().is_err());
+    assert_eq!(owner.record().unwrap().io_used().ready_batches, 1);
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_owner_gc_funds_checkpoint_and_isolates_concurrent_peer_write() {
+    check_witness_owner_gc_and_seal(OwnerGcScenario::Recovery);
+}
+
+#[test]
+fn test_witness_owner_reclaims_after_resource_relief_without_election() {
+    check_witness_owner_gc_and_seal(OwnerGcScenario::ResourceRelief);
+}
+
+#[test]
+fn test_witness_owner_seals_checkpoint_under_persistent_pressure() {
+    check_witness_owner_gc_and_seal(OwnerGcScenario::PersistentPressure);
+}
+
+#[test]
+fn test_witness_owner_retries_handoff_under_persistent_pressure() {
+    check_witness_owner_gc_and_seal(OwnerGcScenario::PersistentPressureHandoff);
+}
+
+enum OwnerGcScenario {
+    Recovery,
+    ResourceRelief,
+    PersistentPressure,
+    PersistentPressureHandoff,
+}
+
+fn check_witness_owner_gc_and_seal(scenario: OwnerGcScenario) {
+    let recovery = matches!(scenario, OwnerGcScenario::Recovery);
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _dir) = build_witness_gc_env_with_options(true, 15);
+    let raft = ctx.global.engines.raft.clone();
+    let region = fsm.peer.region().clone();
+    let owner = Arc::new(StoreDrainOwner::load(&raft).unwrap());
+    let candidate = DrainOwnerRecord::candidate(
+        &region,
+        fsm.peer.peer_id(),
+        fsm.peer.term(),
+        DrainStart {
+            data_persisted_index: 15,
+            truncated_index: RAFT_INIT_LOG_INDEX,
+            last_index: 15,
+        },
+        DrainLimits {
+            business_bytes: 1024,
+            io: OwnerIoLimits {
+                uncompressed_bytes: 1 << 20,
+                log_entries: 64,
+                peer_images: 2,
+                ready_batches: 2,
+                manifest_growth_bytes: 1 << 20,
+            },
+            recovery_io: OwnerIoLimits {
+                uncompressed_bytes: 1 << 17,
+                log_entries: 16,
+                peer_images: 2,
+                ready_batches: 1,
+                manifest_growth_bytes: 1 << 17,
+            },
+            full_control_entries: 8,
+        },
+    )
+    .unwrap();
+    let owner_id = candidate.id();
+    assert_eq!(
+        owner.try_select(candidate, &raft).unwrap(),
+        DrainSelection::Selected(owner_id)
+    );
+    ctx.global.witness_drain_owner = Some(owner.clone());
+    let (io_sender, io_receiver) = tikv_util::mpsc::unbounded();
+    ctx.owner_io_sender = Some(io_sender);
+
+    // Flush an unrelated peer first; the GC metadata and owner marker must
+    // travel together in a separate, fully funded IO task.
+    ctx.raft_wb.set_state(2, 2, 0, b"other-peer", b"value");
+    set_witness_raft_disk_used_percent(&mut fsm, ctx.cfg.witness_raft_disk_gc_high_watermark);
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    assert_eq!(fsm.peer.get_store().truncated_index(), 15);
+    assert!(ctx.raft_wb.is_empty());
+    let ordinary = match io_receiver.try_recv().unwrap().unwrap() {
+        IoWorkerTask::IoTask(task) => task,
+        IoWorkerTask::Barrier { .. } => panic!("unexpected IO barrier"),
+        IoWorkerTask::SelectWitnessOwner { .. } => panic!("unexpected owner selection"),
+        IoWorkerTask::SealWitnessOwner { .. } => panic!("unexpected owner seal"),
+        IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
+    };
+    let funded = match io_receiver.try_recv().unwrap().unwrap() {
+        IoWorkerTask::IoTask(task) => task,
+        IoWorkerTask::Barrier { .. } => panic!("unexpected IO barrier"),
+        IoWorkerTask::SelectWitnessOwner { .. } => panic!("unexpected owner selection"),
+        IoWorkerTask::SealWitnessOwner { .. } => panic!("unexpected owner seal"),
+        IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
+    };
+    assert!(ordinary.drain_token.is_none());
+    assert_eq!(
+        ordinary.raft_wb.get_state(2, b"other-peer"),
+        Some(&b"value"[..])
+    );
+    assert_eq!(ordinary.raft_wb.get_truncated_idx(1), None);
+    assert!(funded.drain_token.is_some());
+    assert_eq!(funded.raft_wb.get_truncated_idx(1), Some(15));
+    assert_eq!(funded.raft_wb.get_truncated_idx(2), None);
+    assert_eq!(
+        funded
+            .raft_wb
+            .get_state(0, rfengine::WITNESS_DFS_GC_FENCE_KEY),
+        Some(&[1][..])
+    );
+    assert!(
+        funded
+            .raft_wb
+            .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+            .is_some()
+    );
+    assert!(
+        funded
+            .raft_wb
+            .get_state(1, WITNESS_APPLY_STATE_KEY)
+            .is_some()
+    );
+    assert!(
+        funded
+            .raft_wb
+            .get_state(1, rfengine::KV_ENGINE_META_KEY)
+            .is_some()
+    );
+    assert!(funded.raft_wb.get_latest_peer_state(1).is_some());
+    assert!(io_receiver.try_recv().is_err());
+
+    let progress = DrainReclaimProgress {
+        data_persisted_index: 15,
+        control_applied_index: 15,
+        truncated_index: fsm.peer.get_store().truncated_index(),
+        has_parent: false,
+        has_dependents: false,
+    };
+    assert!(!owner.logical_reclaim_ready(owner_id, progress));
+    raft.persist(ordinary.raft_wb).unwrap();
+    assert!(!owner.logical_reclaim_ready(owner_id, progress));
+    raft.persist(funded.raft_wb).unwrap();
+    owner.on_persisted(funded.drain_token.unwrap());
+    assert!(owner.logical_reclaim_ready(owner_id, progress));
+    assert_eq!(load_raft_truncated_state(&raft, 1).unwrap().get_index(), 15);
+    assert_eq!(owner.record().unwrap().io_used().ready_batches, 1);
+
+    if recovery {
+        // Fund and persist the protected Ready proving that W entered a
+        // recovery election. Ordinary Full work cannot consume this partition.
+        let mut batch = rfengine::WriteBatch::new();
+        let recovery_token = owner
+            .prepare_ready(
+                owner_id,
+                DrainReady {
+                    number: 1,
+                    term: fsm.peer.term() + 1,
+                    epoch: fsm.peer.region().get_region_epoch(),
+                    entries: &[],
+                    recovery_control: true,
+                },
+                &mut batch,
+            )
+            .unwrap();
+        raft.persist(batch).unwrap();
+        owner.on_persisted(recovery_token);
+        assert!(owner.record().unwrap().recovery_started());
+    } else if matches!(scenario, OwnerGcScenario::ResourceRelief) {
+        // GC relief without an election must eventually retire the same
+        // owner. A healthy sample is evidence only for the liveness trigger;
+        // the durable checkpoint and physical seal gates remain mandatory.
+        let pressure = fsm.peer.witness_pressure.as_mut().unwrap();
+        let (sample_id, received) = pressure.start_sample(Duration::ZERO).unwrap();
+        pressure.complete_sample(
+            sample_id,
+            received,
+            super::super::witness_pressure::WitnessResourceSample {
+                usage: Some(rfengine::RetainedLogUsage {
+                    checkpoint_index: 15,
+                    last_index: 15,
+                    truncated_index: 15,
+                    ..Default::default()
+                }),
+                available: Some(ctx.cfg.witness_control_reserve.0 * 4),
+                used_percent: Some(10),
+            },
+        );
+        assert!(!owner.record().unwrap().recovery_started());
+    }
+    // Even a healthy resource sample cannot retire a campaigning W.
+    fsm.peer.raft_group.raft.r.state = raft::StateRole::Candidate;
+    fsm.peer.raft_group.raft.leader_id = raft::INVALID_ID;
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    assert_eq!(owner.phase(owner_id), Some(DrainPhase::Active));
+    assert!(io_receiver.try_recv().is_err());
+
+    // Once W follows a Full voter, close Store admission and hand the fully
+    // durable owner to the joined IO worker. It cannot publish a second GC.
+    fsm.peer.raft_group.raft.r.state = raft::StateRole::Follower;
+    fsm.peer.raft_group.raft.leader_id = 2;
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    let frozen_phase = owner.phase(owner_id);
+    assert_ne!(
+        frozen_phase,
+        Some(DrainPhase::Active),
+        "checkpointed GC must start physical seal without waiting for a healthy disk sample"
+    );
+    match io_receiver.try_recv().unwrap().unwrap() {
+        IoWorkerTask::SealWitnessOwner { owner_id: sealed } => assert_eq!(sealed, owner_id),
+        _ => panic!("expected active owner seal"),
+    }
+    assert_eq!(
+        frozen_phase,
+        Some(
+            if matches!(
+                scenario,
+                OwnerGcScenario::PersistentPressure | OwnerGcScenario::PersistentPressureHandoff
+            ) {
+                DrainPhase::CheckpointSealing
+            } else {
+                DrainPhase::Sealing
+            }
+        )
+    );
+    assert!(io_receiver.try_recv().is_err());
+    assert_eq!(
+        owner.record().unwrap().io_used().ready_batches,
+        if recovery { 2 } else { 1 }
+    );
+
+    if matches!(scenario, OwnerGcScenario::PersistentPressureHandoff) {
+        // Complete the physical checkpoint while the percentage-based sample
+        // remains critical. Retry the production advancement hook before the
+        // independent frozen-heartbeat simulation mutates this fixture's Raft.
+        let mut seal = owner.begin_frozen_seal(owner_id, &raft).unwrap().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let result = loop {
+            match seal.completion.try_recv() {
+                Ok(result) => break result,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "checkpoint seal did not complete"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("checkpoint seal callback failed: {}", error),
+            }
+        };
+        assert!(owner.on_sealed(seal.token, result).unwrap());
+        assert_eq!(owner.phase(owner_id), Some(DrainPhase::Active));
+        PeerMsgHandler::new(&mut fsm, &mut ctx).try_advance_witness_owner();
+        assert_eq!(
+            owner.phase(owner_id),
+            Some(DrainPhase::Sealing),
+            "a completed checkpoint must attempt physical rollover even while the Store remains critical"
+        );
+        mark_shutdown();
+        return;
+    }
+
+    // Even a missing Full leader must not cause a persistent election Ready
+    // while seal holds the frontier. Keep the campaign pending for reopening.
+    let frozen_term = fsm.peer.term();
+    ctx.cfg.raft_base_tick_interval = ReadableDuration::millis(1);
+    fsm.ticker.schedule(PEER_TICK_RAFT);
+    fsm.peer.need_campaign = true;
+    for _ in 0..ctx.cfg.raft_election_timeout_ticks * 2 {
+        run_witness_gc_tick(&mut fsm, &mut ctx);
+    }
+    assert_eq!(fsm.peer.term(), frozen_term);
+    assert_eq!(fsm.peer.get_role(), raft::StateRole::Follower);
+    assert!(fsm.peer.need_campaign);
+    assert!(io_receiver.try_recv().is_err());
+    fsm.peer.need_campaign = false;
+
+    // Sealing keeps current Full-leader heartbeats alive for quorum when the
+    // advertised commit is beyond W's log and therefore cannot advance local
+    // durable state. It still rejects anything that could move durable state.
+    let committed = fsm.peer.raft_group.raft.raft_log.committed;
+    let last_index = fsm.peer.raft_group.raft.raft_log.last_index();
+    assert!(committed < last_index);
+    let mut heartbeat = RaftMessage::default();
+    heartbeat
+        .mut_message()
+        .set_msg_type(MessageType::MsgHeartbeat);
+    heartbeat.mut_message().set_from(2);
+    heartbeat.mut_message().set_term(fsm.peer.term());
+    heartbeat.mut_message().set_commit(committed);
+    assert!(fsm.peer.bind_witness_drain_owner(&ctx, &heartbeat));
+
+    // Do not process the queued IO seal or Ready callbacks. A safe heartbeat
+    // ACK must still reach Full immediately, preserving quorum throughout
+    // physical reclamation without consuming more owner IO.
+    let transport = MockTransport::new();
+    let sent_messages = transport.messages.clone();
+    ctx.global.trans = Box::new(transport);
+    let pending_callbacks = ctx.persist_readies.len();
+    fsm.peer.last_applying_idx = fsm.peer.get_store().raft_state.last_preprocessed_index;
+    fsm.peer
+        .step(&mut ctx, heartbeat.get_message().clone())
+        .unwrap();
+    fsm.peer.handle_raft_ready(&mut ctx, None);
+    let messages = sent_messages.lock().unwrap();
+    assert_eq!(messages.len(), 1);
+    let ack = messages[0].get_message();
+    assert_eq!(ack.get_msg_type(), MessageType::MsgHeartbeatResponse);
+    assert_eq!(ack.get_from(), fsm.peer.peer_id());
+    assert_eq!(ack.get_to(), 2);
+    assert_eq!(ack.get_term(), fsm.peer.term());
+    assert_eq!(ctx.persist_readies.len(), pending_callbacks + 1);
+    assert!(ctx.persist_readies.last().unwrap().raft_messages.is_empty());
+    assert!(ctx.raft_wb.is_empty());
+    assert!(io_receiver.try_recv().is_err());
+    assert_eq!(owner.phase(owner_id), frozen_phase);
+    assert_eq!(
+        owner.record().unwrap().io_used().ready_batches,
+        if recovery { 2 } else { 1 }
+    );
+    drop(messages);
+
+    heartbeat.mut_message().set_commit(committed + 1);
+    assert!(!fsm.peer.bind_witness_drain_owner(&ctx, &heartbeat));
+
+    // Once recovery has committed the complete local suffix, a newer leader
+    // commit is capped at last_index and cannot change W's HardState.
+    fsm.peer.raft_group.raft.raft_log.committed = last_index;
+    heartbeat.mut_message().set_commit(last_index + 1);
+    assert!(fsm.peer.bind_witness_drain_owner(&ctx, &heartbeat));
+
+    let mut append = heartbeat.clone();
+    append.mut_message().set_msg_type(MessageType::MsgAppend);
+    assert!(!fsm.peer.bind_witness_drain_owner(&ctx, &append));
+
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_owner_gc_budget_failure_does_not_advance_memory() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _dir) = build_witness_gc_env_with_options(true, 10);
+    let raft = ctx.global.engines.raft.clone();
+    let region = fsm.peer.region().clone();
+    let owner = Arc::new(StoreDrainOwner::load(&raft).unwrap());
+    let candidate = DrainOwnerRecord::candidate(
+        &region,
+        fsm.peer.peer_id(),
+        fsm.peer.term(),
+        DrainStart {
+            data_persisted_index: 10,
+            truncated_index: RAFT_INIT_LOG_INDEX,
+            last_index: 15,
+        },
+        DrainLimits {
+            business_bytes: 1024,
+            io: OwnerIoLimits {
+                uncompressed_bytes: 1 << 20,
+                log_entries: 64,
+                peer_images: 2,
+                ready_batches: 2,
+                manifest_growth_bytes: 1 << 20,
+            },
+            recovery_io: OwnerIoLimits {
+                uncompressed_bytes: 1 << 17,
+                log_entries: 16,
+                peer_images: 2,
+                ready_batches: 1,
+                manifest_growth_bytes: 1 << 17,
+            },
+            full_control_entries: 8,
+        },
+    )
+    .unwrap();
+    let owner_id = candidate.id();
+    owner.try_select(candidate, &raft).unwrap();
+    ctx.global.witness_drain_owner = Some(owner.clone());
+    let (io_sender, io_receiver) = tikv_util::mpsc::unbounded();
+    ctx.owner_io_sender = Some(io_sender);
+
+    // Consume the one planned IO task with a durable control cursor. The GC
+    // must fail before touching PeerStorage when its own task cannot be paid.
+    let mut cursor = rfengine::WriteBatch::new();
+    fsm.peer.get_store().write_witness_apply_state(&mut cursor);
+    let token = owner.prepare_state_write(owner_id, &mut cursor).unwrap();
+    ctx.publish_owner_state(cursor, token);
+    let prior = match io_receiver.try_recv().unwrap().unwrap() {
+        IoWorkerTask::IoTask(task) => task,
+        IoWorkerTask::Barrier { .. } => panic!("unexpected IO barrier"),
+        IoWorkerTask::SelectWitnessOwner { .. } => panic!("unexpected owner selection"),
+        IoWorkerTask::SealWitnessOwner { .. } => panic!("unexpected owner seal"),
+        IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
+    };
+    raft.persist(prior.raft_wb).unwrap();
+    owner.on_persisted(prior.drain_token.unwrap());
+
+    set_witness_raft_disk_used_percent(&mut fsm, ctx.cfg.witness_raft_disk_gc_high_watermark);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_witness_gc_tick(&mut fsm, &mut ctx)
+        }))
+        .is_err()
+    );
+    assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
+    assert_eq!(
+        load_raft_truncated_state(&raft, 1).unwrap().get_index(),
+        RAFT_INIT_LOG_INDEX
+    );
+    assert!(ctx.raft_wb.is_empty());
+    assert!(io_receiver.try_recv().is_err());
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_gc_caps_data_and_control_and_pins_recovery() {
+    let (mut fsm, mut ctx, _dir) = build_witness_gc_env();
+    let raft = ctx.global.engines.raft.clone();
+    // A safe checkpoint authorizes truncation but does not force it while the
+    // Raft device remains below the configured high watermark.
+    set_witness_raft_disk_used_percent(&mut fsm, ctx.cfg.witness_raft_disk_gc_high_watermark - 1);
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
+
+    set_witness_raft_disk_used_percent(&mut fsm, ctx.cfg.witness_raft_disk_gc_high_watermark);
+    // A W leader pins the recovery suffix, even under extreme size pressure.
+    ctx.cfg.raft_log_gc_size_limit = Some(tikv_util::config::ReadableSize(1));
+    fsm.peer.raft_group.raft.state = Leader;
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
+    fsm.peer.raft_group.raft.state = Follower;
+
+    // Parent/dependent protection takes precedence over local file progress.
+    raft.add_dependent(1, 99);
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
+    raft.remove_dependent(1, 99);
+    fsm.peer.mut_store().shard_meta.as_mut().unwrap().parent = Some(Box::default());
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
+    fsm.peer.mut_store().shard_meta.as_mut().unwrap().parent = None;
+
+    // Control effects can lag the file boundary. A pending truncate cannot
+    // bypass this limit, and cannot stall later control progress.
+    fsm.peer.pending_truncate = Some((6, 14));
+    fsm.peer
+        .mut_store()
+        .set_applied_state(RaftApplyState::new(8, 6));
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    assert_eq!(fsm.peer.get_store().truncated_index(), 8);
+    raft.write(std::mem::take(&mut ctx.raft_wb)).unwrap();
+    assert_eq!(
+        load_witness_apply_state(&raft, 1)
+            .unwrap()
+            .unwrap()
+            .applied_index,
+        8
+    );
+    assert!(raft.get_term(1, 8).is_none());
+    assert_eq!(raft.get_term(1, 9), Some(6));
+
+    // Finishing control apply permits the data boundary, never meta.seq or
+    // last_index. A W has no right to advance data_sequence by itself.
+    fsm.peer
+        .mut_store()
+        .set_applied_state(RaftApplyState::new(15, 6));
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    assert_eq!(fsm.peer.get_store().truncated_index(), 10);
+    raft.write(std::mem::take(&mut ctx.raft_wb)).unwrap();
+    assert_eq!(load_engine_meta(&raft, 1, 1).unwrap().data_sequence, 10);
+    assert_eq!(
+        load_witness_apply_state(&raft, 1)
+            .unwrap()
+            .unwrap()
+            .applied_index,
+        15
+    );
+    assert_eq!(raft.get_term(1, 11), Some(6));
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_owner_gc_crash_child() {
+    let Ok(marker) = std::env::var("CSE_WITNESS_OWNER_GC_CRASH_MARKER") else {
+        return;
+    };
+    let (mut fsm, mut ctx, dir) = build_witness_gc_env_with_options(true, 10);
+    std::fs::write(marker, dir.path().to_str().unwrap()).unwrap();
+    let raft = ctx.global.engines.raft.clone();
+    let owner = Arc::new(StoreDrainOwner::load(&raft).unwrap());
+    let candidate = DrainOwnerRecord::candidate(
+        fsm.peer.region(),
+        fsm.peer.peer_id(),
+        fsm.peer.term(),
+        DrainStart {
+            data_persisted_index: 10,
+            truncated_index: RAFT_INIT_LOG_INDEX,
+            last_index: 15,
+        },
+        DrainLimits {
+            business_bytes: 1024,
+            io: OwnerIoLimits {
+                uncompressed_bytes: 1 << 20,
+                log_entries: 64,
+                peer_images: 2,
+                ready_batches: 2,
+                manifest_growth_bytes: 1 << 20,
+            },
+            recovery_io: OwnerIoLimits {
+                uncompressed_bytes: 1 << 17,
+                log_entries: 16,
+                peer_images: 2,
+                ready_batches: 1,
+                manifest_growth_bytes: 1 << 17,
+            },
+            full_control_entries: 8,
+        },
+    )
+    .unwrap();
+    let owner_id = candidate.id();
+    owner.try_select(candidate, &raft).unwrap();
+    ctx.global.witness_drain_owner = Some(owner.clone());
+    let phase = std::env::var("CSE_WITNESS_OWNER_GC_CRASH_PHASE").unwrap();
+    if phase == "before-publish" {
+        let mut batch = rfengine::WriteBatch::new();
+        let plan = fsm
+            .peer
+            .get_store()
+            .plan_witness_raft_log_gc(&mut batch, 15)
+            .unwrap();
+        let _token = owner.prepare_state_write(owner_id, &mut batch).unwrap();
+        assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
+        assert_eq!(plan.get_index(), 10);
+        // Crash with a paid prospective batch that has not entered rfengine.
+        std::process::exit(86);
+    }
+    let (io_sender, io_receiver) = tikv_util::mpsc::unbounded();
+    ctx.owner_io_sender = Some(io_sender);
+    set_witness_raft_disk_used_percent(&mut fsm, ctx.cfg.witness_raft_disk_gc_high_watermark);
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    let funded = match io_receiver.try_recv().unwrap().unwrap() {
+        IoWorkerTask::IoTask(task) => task,
+        IoWorkerTask::Barrier { .. } => panic!("unexpected IO barrier"),
+        IoWorkerTask::SelectWitnessOwner { .. } => panic!("unexpected owner selection"),
+        IoWorkerTask::SealWitnessOwner { .. } => panic!("unexpected owner seal"),
+        IoWorkerTask::UpdateConfig { .. } => panic!("unexpected IO config task"),
+    };
+    assert!(funded.drain_token.is_some());
+    if phase == "after-persist" {
+        raft.persist(funded.raft_wb).unwrap();
+    }
+    // Stop without the persistence callback, engine close, or destructor.
+    std::process::exit(86);
+}
+
+#[test]
+fn test_witness_owner_gc_restores_atomic_batch_after_crash() {
+    let parent = ::test_util::temp_dir("witness_owner_gc_crash", true);
+    for phase in ["before-publish", "before-persist", "after-persist"] {
+        let marker = parent.path().join(phase);
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store::tests::test_peer_fsm::test_witness_owner_gc_crash_child",
+                "--nocapture",
+            ])
+            .env("CSE_WITNESS_OWNER_GC_CRASH_MARKER", &marker)
+            .env("CSE_WITNESS_OWNER_GC_CRASH_PHASE", phase)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(86),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let dir = std::path::PathBuf::from(std::fs::read_to_string(&marker).unwrap());
+        let mut cfg = rfengine::RfEngineConfig::default();
+        cfg.wal_sync_dir = dir.join("wal").to_str().unwrap().to_owned();
+        let raft = rfengine::RfEngine::open_with_io_budget(
+            &dir.join("rfengine"),
+            &cfg,
+            Some(&dir),
+            None,
+            rfengine::IoAdmissionConfig {
+                minimum_free: 0,
+                admission_headroom: 0,
+            },
+        )
+        .unwrap();
+        let persisted = phase == "after-persist";
+        assert_eq!(
+            load_raft_truncated_state(&raft, 1).unwrap().get_index(),
+            if persisted { 10 } else { RAFT_INIT_LOG_INDEX }
+        );
+        assert_eq!(
+            StoreDrainOwner::load(&raft).unwrap().record().is_some(),
+            persisted
+        );
+        assert_eq!(load_engine_meta(&raft, 1, 1).unwrap().data_sequence, 10);
+        assert_eq!(
+            load_witness_apply_state(&raft, 1)
+                .unwrap()
+                .unwrap()
+                .applied_index,
+            15
+        );
+        raft.close_writer();
+        drop(raft);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn test_witness_gc_crash_child() {
+    let Ok(marker) = std::env::var("CSE_WITNESS_GC_CRASH_MARKER") else {
+        return;
+    };
+    let (mut fsm, mut ctx, dir) = build_witness_gc_env();
+    std::fs::write(marker, dir.path().to_str().unwrap()).unwrap();
+    fsm.peer
+        .mut_store()
+        .truncate_witness_raft_log(&mut ctx.raft_wb, 15);
+    let wb = std::mem::take(&mut ctx.raft_wb);
+    ctx.global.engines.raft.apply(&wb);
+    if std::env::var("CSE_WITNESS_GC_CRASH_PHASE").unwrap() == "after-persist" {
+        ctx.global.engines.raft.persist(wb).unwrap();
+    }
+    // Terminate without destructors, engine close or graceful node shutdown.
+    // Also give background reclamation a chance to observe the memory update.
+    std::thread::sleep(Duration::from_millis(100));
+    std::process::exit(86);
+}
+
+#[test]
+fn test_witness_gc_recovers_atomic_boundary_after_crash() {
+    let parent = ::test_util::temp_dir("witness_gc_crash", true);
+    for phase in ["before-persist", "after-persist"] {
+        let marker = parent.path().join(phase);
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store::tests::test_peer_fsm::test_witness_gc_crash_child",
+                "--nocapture",
+            ])
+            .env("CSE_WITNESS_GC_CRASH_MARKER", &marker)
+            .env("CSE_WITNESS_GC_CRASH_PHASE", phase)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(86),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let dir = std::path::PathBuf::from(std::fs::read_to_string(&marker).unwrap());
+        let mut cfg = rfengine::RfEngineConfig::default();
+        cfg.wal_sync_dir = dir.join("wal").to_str().unwrap().to_owned();
+        let raft = rfengine::RfEngine::open(&dir.join("rfengine"), &cfg, Some(&dir), None).unwrap();
+        let expected = if phase == "before-persist" {
+            RAFT_INIT_LOG_INDEX
+        } else {
+            10
+        };
+        assert_eq!(
+            load_raft_truncated_state(&raft, 1).unwrap().get_index(),
+            expected
+        );
+        assert_eq!(load_engine_meta(&raft, 1, 1).unwrap().data_sequence, 10);
+        assert_eq!(
+            load_witness_apply_state(&raft, 1)
+                .unwrap()
+                .unwrap()
+                .applied_index,
+            15
+        );
+        assert_eq!(raft.get_term(1, expected + 1), Some(6));
+        if phase == "after-persist" {
+            assert!(raft.get_term(1, 10).is_none());
+            assert!(super::super::file_refs::legacy_dfs_gc_fenced(&raft));
+        }
+        raft.close_writer();
+        drop(raft);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[path = "test_witness_transfer_topology.rs"]
+mod witness_transfer_topology_tests;
+
+#[test]
+fn test_restore_rejects_zero_incarnation_before_committing_control() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.r.state = Leader;
+    let mut change = kvengine::new_change_set(
+        fsm.peer.region_id,
+        fsm.peer.region().get_region_epoch().get_version(),
+    );
+    change
+        .mut_restore_shard()
+        .set_outer_start(raw_start_key(fsm.peer.region()));
+    change
+        .mut_restore_shard()
+        .set_outer_end(raw_end_key(fsm.peer.region()));
+    let proposals = ctx.raft_metrics.propose.all.get();
+    let last_index = fsm.peer.get_store().last_index();
+    PeerMsgHandler::new(&mut fsm, &mut ctx).on_restore_shard(
+        change,
+        None,
+        callback_expect_err_msg("invalid restore version"),
+    );
+    assert_eq!(ctx.raft_metrics.propose.all.get(), proposals);
+    assert_eq!(fsm.peer.get_store().last_index(), last_index);
+    mark_shutdown();
+}
+
+#[path = "test_witness_pressure.rs"]
+mod witness_pressure_tests;

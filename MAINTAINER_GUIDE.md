@@ -122,7 +122,8 @@ Key interactions:
 Role:
 - Raft layer for the cloud engine stack.
 - Owns Raft groups, proposal lifecycle, and application to kvengine.
-- Maps each Raft region to exactly one kvengine shard.
+- Full peers map each Region to a kvengine Shard; LogOnly peers retain metadata
+  without a data Shard.
 
 Why this separation exists:
 - Raft correctness is complex and needs dedicated, testable logic.
@@ -360,7 +361,7 @@ Key concepts:
 - Keyspace: logical key prefix that isolates ranges and metadata.
 
 Important mapping invariants:
-- A region maps to exactly one shard, and vice versa.
+- A Full peer has one data Shard per Region; a LogOnly peer keeps only ShardMeta.
 - Peer storage uses rfengine for Raft state and kvengine for user data.
 - ChangeSets must apply in the same order on all replicas.
 - Keyspace IDs are part of the metadata state used by backup and replication.
@@ -693,6 +694,10 @@ The ordering of metadata updates is critical for correctness.
 
 rfstore snapshots embed kvengine ChangeSet data.
 rfengine snapshots provide Raft log state for recovery and backup.
+Outgoing DFS roots survive source removal. A retained source may retire an
+exact target's roots with committed membership metadata, and delayed snapshot
+callbacks must respect that preprocessed membership. See the
+[rfstore lifetime contract](components/rfstore/MAINTAINER_GUIDE.md#witness-pressure-admission).
 
 Why this matters:
 - Snapshot data must align with the Raft state and shard metadata.

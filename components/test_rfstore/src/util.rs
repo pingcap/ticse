@@ -14,7 +14,6 @@
 
 use std::{
     fmt::Write,
-    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -76,14 +75,8 @@ pub fn create_test_engine(
     cfg.rfengine.wal_secondary_dir = format!("{}/wal2", dir.display());
 
     let rfengine_dir = dir.join("rfengine");
-    let data_dir = Path::new(&cfg.storage.data_dir);
-    let rf_engine = RfEngine::open(
-        rfengine_dir.as_path(),
-        &cfg.rfengine,
-        Some(data_dir),
-        Some(dfs.clone()),
-    )
-    .unwrap();
+    cfg.raft_store.raftdb_path = rfengine_dir.to_str().unwrap().to_owned();
+    let rf_engine = TikvServer::init_raft_engine(&cfg, Some(dfs.clone())).unwrap();
 
     let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
     let mut meta_iter = recoverer.clone();

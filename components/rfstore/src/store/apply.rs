@@ -90,6 +90,7 @@ use crate::{
             APPLY_CDC_DEFERRED_CALLBACK_DURATION_HISTOGRAM, APPLY_HANDLE_BATCH_COUNT_HISTOGRAM,
             APPLY_POLL_DURATION_HISTOGRAM, LOCK_CACHE_CAPCITY, LOCK_CACHE_LEN,
             RAFT_TXN_FILE_COLLECT_PESSIMISTIC_LOCK_DUR, STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER,
+            WITNESS_LOG_ONLY_APPLIED_ENTRIES,
         },
         worker::SchemaTask,
     },
@@ -326,6 +327,11 @@ pub struct Applier {
 
     pub(crate) pending_split: HashMap<u64, PendingSplit>,
 
+    /// Successful topology preprocessing waiting for its ordered control entry.
+    /// Keep this rare state indirect so ordinary Full peers pay one pointer.
+    #[allow(clippy::box_collection)] // Avoid a map-sized field on every idle Full applier.
+    pending_log_only_topology: Option<Box<HashMap<u64, ExecResult>>>,
+
     pub(crate) commit_merge_source_tables: HashMap<u64, ChangeSet>,
 
     pub(crate) paused_apply_queue: PausedApplyQueue,
@@ -529,6 +535,7 @@ impl Applier {
             snap: None,
             metrics: ApplyMetrics::default(),
             pending_split: HashMap::default(),
+            pending_log_only_topology: None,
             commit_merge_source_tables: HashMap::default(),
             paused_apply_queue: PausedApplyQueue::default(),
             scheduled_change_sets: VecDeque::new(),
@@ -557,6 +564,11 @@ impl Applier {
     fn tag(&self) -> PeerTag {
         let id_ver = RegionIdVer::new(self.region.id, self.region.get_region_epoch().version);
         PeerTag::new(self.peer.store_id, id_ver)
+    }
+
+    #[inline]
+    fn is_witness(&self) -> bool {
+        self.peer.get_is_witness()
     }
 
     fn pause_for_encryption(
@@ -667,6 +679,7 @@ impl Applier {
             last_lock_cache_cap: 0,
             metrics: ApplyMetrics::default(),
             pending_split: HashMap::default(),
+            pending_log_only_topology: None,
             commit_merge_source_tables: HashMap::default(),
             paused_apply_queue: PausedApplyQueue::default(),
             scheduled_change_sets: VecDeque::new(),
@@ -1499,7 +1512,12 @@ impl Applier {
                 ExecResult::RollbackMerge { region, .. } => {
                     self.region = region.clone();
                 }
-                ExecResult::RestoreShard { .. } => unreachable!(),
+                ExecResult::RestoreShard { cs } => {
+                    // Full restore completes through prepared files. A witness
+                    // consumes the preprocessed transition at the log entry.
+                    debug_assert!(self.is_witness());
+                    self.region.mut_region_epoch().set_version(cs.shard_ver + 1);
+                }
                 ExecResult::TransferLeader { .. } => {
                     // TransferLeader doesn't modify region state.
                     // It's handled by store_fsm to send ack message.
@@ -1513,7 +1531,7 @@ impl Applier {
         let cmd_cb = self.find_callback(ctx.exec_log_index, ctx.exec_log_term, is_conf_change);
         let response = cmd.response.clone();
 
-        if ctx.coprocessor_host.is_some() {
+        if !self.is_witness() && ctx.coprocessor_host.is_some() {
             debug_assert_eq!(ctx.cmd_batch.len(), 1);
             ctx.cmd_batch[0].push(&self.observe_info, self.region_id(), cmd);
         }
@@ -1654,7 +1672,7 @@ impl Applier {
         );
 
         let changes = vec![request.clone()];
-        let region = region_apply_conf_change(&self.region, &changes, self.id(), self.tag())?;
+        let region = region_apply_conf_change(&self.region, &changes, self.id(), self.tag(), true)?;
 
         let mut resp = AdminResponse::default();
         resp.mut_change_peer().set_region(region.clone());
@@ -1690,8 +1708,13 @@ impl Applier {
             "epoch" => ?self.region.get_region_epoch(),
         );
 
-        let region =
-            region_apply_conf_change(&self.region, changes.as_slice(), self.id(), self.tag())?;
+        let region = region_apply_conf_change(
+            &self.region,
+            changes.as_slice(),
+            self.id(),
+            self.tag(),
+            true,
+        )?;
 
         let mut resp = AdminResponse::default();
         resp.mut_change_peer().set_region(region.clone());
@@ -1799,7 +1822,9 @@ impl Applier {
         } = pending_split.unwrap();
         // Applier `encryption_key` should be updated after split to a whole keyspace
         // with encryption enabled.
-        let encryption_state = if let Some(properties) = cs
+        let encryption_state = if self.is_witness() {
+            EncryptionState::Disabled
+        } else if let Some(properties) = cs
             .get_split()
             .get_new_shards()
             .iter()
@@ -1815,18 +1840,21 @@ impl Applier {
             EncryptionState::Disabled
         };
         let mut resp = AdminResponse::default();
-        if let Err(err) = ctx
-            .engine
-            .split(cs, RAFT_INIT_LOG_INDEX, &skip_new_shard_ids)
-        {
-            // This must be a follower that fall behind, we need to pause the apply and wait
-            // for split files to finish in the background worker.
-            panic!(
-                "region {} failed to execute split operation, error {:?}",
-                self.tag(),
-                err
-            );
+        if !self.is_witness() {
+            if let Err(err) = ctx
+                .engine
+                .split(cs, RAFT_INIT_LOG_INDEX, &skip_new_shard_ids)
+            {
+                // A Full follower must finish preparing split files before apply.
+                panic!(
+                    "region {} failed to execute split operation, error {:?}",
+                    self.tag(),
+                    err
+                );
+            }
         }
+        // Witness child ShardMeta and initial Raft state were written together
+        // during preprocessing. Only publish the Region lifecycle below.
         self.encryption_state = encryption_state;
 
         self.snap.take(); // snapshot is outdated.
@@ -1981,6 +2009,10 @@ impl Applier {
         if apply.entries.is_empty() {
             return;
         }
+        if self.is_witness() {
+            self.handle_log_only_committed_entries(ctx, apply);
+            return;
+        }
         // Use one callback policy for the whole apply pass. This handle may only
         // transition from observing to stopped concurrently; a new observing handle
         // is installed by a serialized ApplyMsg::Change, while ApplyMsg::Registration
@@ -2111,9 +2143,213 @@ impl Applier {
         ctx.finish_for(self, results);
     }
 
+    /// Applies the witness control state machine without touching kvengine.
+    /// Engine-meta entries were already reflected in ShardMeta by raft-thread
+    /// preprocessing. User-data entries only advance the control cursor, while
+    /// membership changes and typed leader transfer keep their Raft effects.
+    fn handle_log_only_committed_entries(&mut self, ctx: &mut ApplyContext, apply: &mut MsgApply) {
+        debug_assert!(self.is_witness());
+        let mut results = VecDeque::new();
+        let mut applied_count = 0;
+
+        for (pos, entry) in apply.entries.iter().enumerate() {
+            if self.pending_remove {
+                break;
+            }
+            let expected_index = self.apply_state.applied_index + 1;
+            if entry.get_index() != expected_index {
+                error!(
+                    "LogOnly apply index is not contiguous";
+                    "tag" => self.tag(),
+                    "expected" => expected_index,
+                    "actual" => entry.get_index(),
+                );
+                break;
+            }
+            ctx.exec_log_index = entry.index;
+            ctx.exec_log_term = entry.term;
+
+            let result = match entry.get_entry_type() {
+                eraftpb::EntryType::EntryConfChange | eraftpb::EntryType::EntryConfChangeV2 => {
+                    self.handle_log_only_conf_change(ctx, entry)
+                }
+                eraftpb::EntryType::EntryNormal => self.handle_log_only_normal_entry(ctx, entry),
+            };
+            if let ApplyResult::Res(result) = result {
+                results.push_back(result);
+            }
+            WITNESS_LOG_ONLY_APPLIED_ENTRIES.inc();
+            applied_count = pos + 1;
+        }
+        apply.entries.drain(..applied_count);
+        ctx.finish_for(self, results);
+    }
+
+    fn handle_log_only_conf_change(
+        &mut self,
+        ctx: &mut ApplyContext,
+        entry: &eraftpb::Entry,
+    ) -> ApplyResult {
+        let index = entry.get_index();
+        let term = entry.get_term();
+        let (cmd, conf_change) = parse_conf_change_cmd(entry, self.tag());
+        let Ok((resp, result)) =
+            self.apply_raft_log(ctx, TraceContext::default(), cmd, index, term)
+        else {
+            error!(
+                "unexpected encryption pause for LogOnly conf change";
+                "tag" => self.tag(),
+                "index" => index,
+            );
+            return self.finish_skipped_log_only_entry(index, term, true);
+        };
+        self.handle_apply_result(ctx, resp, &result, true);
+        match result {
+            ApplyResult::Res(ExecResult::ChangePeer(mut change_peer)) => {
+                change_peer.conf_change = conf_change;
+                ApplyResult::Res(ExecResult::ChangePeer(change_peer))
+            }
+            _ => ApplyResult::Res(ExecResult::ChangePeer(Default::default())),
+        }
+    }
+
+    fn handle_log_only_normal_entry(
+        &mut self,
+        ctx: &mut ApplyContext,
+        entry: &eraftpb::Entry,
+    ) -> ApplyResult {
+        let index = entry.get_index();
+        let term = entry.get_term();
+        if entry.get_data().is_empty() {
+            self.apply_state = RaftApplyState::new(index, term);
+            while let Some(cmd) = self.pending_cmds.pop_normal(u64::MAX, term - 1) {
+                cmd.cb
+                    .invoke_with_response(err_resp(Error::StaleCommand, term));
+            }
+            return ApplyResult::None;
+        }
+
+        let proposal_ctx = ProposalContext::from_bytes(entry.get_context());
+        if proposal_ctx.contains(ProposalContext::ENCRYPTED) {
+            // Encrypted entries contain user data only. A witness intentionally
+            // does not decrypt or execute them.
+            return self.finish_skipped_log_only_entry(index, term, false);
+        }
+
+        let req = match self.parse_cmd(entry) {
+            Ok(req) => req,
+            Err(err) => {
+                error!(
+                    "failed to parse LogOnly entry, skipping its data effect";
+                    "tag" => self.tag(),
+                    "index" => index,
+                    "err" => %err,
+                );
+                return self.finish_skipped_log_only_entry(index, term, false);
+            }
+        };
+        if let Some(result) = self.take_log_only_topology(index) {
+            // The result is produced only after successful preprocessing. In
+            // particular, a rejected PrepareMerge must not advance the epoch.
+            // After restart, durable Region metadata may already contain this
+            // transition; the old request then fails its epoch check and merely
+            // advances the control cursor.
+            let validation = match &result {
+                // EngineMeta is fenced by its ChangeSet version, as on Full
+                // peers. Internal replay records need not carry a request epoch.
+                ExecResult::RestoreShard { cs }
+                    if cs.shard_ver != self.region.get_region_epoch().get_version() =>
+                {
+                    Err(Error::EpochNotMatch(
+                        "LogOnly restore control version".to_owned(),
+                        vec![self.region.clone()],
+                    ))
+                }
+                ExecResult::RestoreShard { .. } => Ok(()),
+                _ => check_region_epoch(&req, &self.region, true),
+            };
+            let (response, result) = match validation {
+                Ok(()) => (RaftCmdResponse::default(), ApplyResult::Res(result)),
+                Err(error) => (err_resp(error, term), ApplyResult::None),
+            };
+            let cmd = Cmd::new(index, term, req, response);
+            self.handle_apply_result(ctx, cmd, &result, false);
+            return result;
+        }
+        if req.has_admin_request() {
+            let cmd_type = req.get_admin_request().get_cmd_type();
+            if matches!(
+                cmd_type,
+                AdminCmdType::BatchSplit | AdminCmdType::TransferLeader | AdminCmdType::CompactLog
+            ) {
+                match self.apply_raft_log(ctx, TraceContext::default(), req, index, term) {
+                    Ok((cmd, result)) => {
+                        self.handle_apply_result(ctx, cmd, &result, false);
+                        return result;
+                    }
+                    Err(_) => {
+                        error!(
+                            "unexpected encryption pause for LogOnly admin command";
+                            "tag" => self.tag(),
+                            "index" => index,
+                        );
+                        return self.finish_skipped_log_only_entry(index, term, false);
+                    }
+                }
+            }
+
+            error!(
+                "unsupported admin command committed to witness, skipping its data effect";
+                "tag" => self.tag(),
+                "index" => index,
+                "command" => ?cmd_type,
+            );
+            let response = err_resp(
+                Error::Other(box_err!(
+                    "admin command {:?} is not supported by a LogOnly peer",
+                    cmd_type
+                )),
+                term,
+            );
+            let cmd = Cmd::new(index, term, req, response);
+            let result = ApplyResult::None;
+            self.handle_apply_result(ctx, cmd, &result, false);
+            return result;
+        }
+
+        // ChangeSet and ordinary KV entries have no witness-local data effect.
+        // Preprocessing has already persisted any ShardMeta transition.
+        let cmd = Cmd::new(index, term, req, RaftCmdResponse::default());
+        let result = ApplyResult::None;
+        self.handle_apply_result(ctx, cmd, &result, false);
+        result
+    }
+
+    fn take_log_only_topology(&mut self, index: u64) -> Option<ExecResult> {
+        let pending = self.pending_log_only_topology.as_mut()?;
+        let result = pending.remove(&index);
+        if pending.is_empty() {
+            self.pending_log_only_topology = None;
+        }
+        result
+    }
+
+    fn finish_skipped_log_only_entry(
+        &mut self,
+        index: u64,
+        term: u64,
+        is_conf_change: bool,
+    ) -> ApplyResult {
+        self.apply_state = RaftApplyState::new(index, term);
+        if let Some(cmd) = self.find_callback(index, term, is_conf_change) {
+            notify_stale_req(term, cmd, "witness skipped a data entry");
+        }
+        ApplyResult::None
+    }
+
     fn on_role_changed(&mut self, new_role: StateRole) {
         self.role = new_role;
-        self.shard_pending_active = Some((self.term, self.is_leader()));
+        self.shard_pending_active = (!self.is_witness()).then_some((self.term, self.is_leader()));
     }
 
     fn set_shard_active(&self, ctx: &ApplyContext, active: bool) {
@@ -2153,9 +2389,11 @@ impl Applier {
 
     fn process_apply_msg(&mut self, ctx: &mut ApplyContext, mut apply: MsgApply) {
         self.metrics = ApplyMetrics::default();
-        if let Some(meta) = apply.bucket_meta.clone() {
-            let bucket_stats = new_bucket_write_stats(&meta);
-            self.buckets = Some(BucketStat::new(meta, bucket_stats));
+        if !self.is_witness() {
+            if let Some(meta) = apply.bucket_meta.clone() {
+                let bucket_stats = new_bucket_write_stats(&meta);
+                self.buckets = Some(BucketStat::new(meta, bucket_stats));
+            }
         }
         self.term = apply.term;
         let trace_ctxs = apply
@@ -2379,6 +2617,7 @@ impl Applier {
         self.pending_cmds.normals.clear();
         self.pending_cmds.normals.shrink_to_fit();
         self.prepared_txn_files.clear();
+        self.pending_log_only_topology = None;
         let mut event = TraceEvent::default();
         if let Some(e) = self.trace.reset(ApplyMemoryTrace::default()) {
             event = event + e;
@@ -2520,6 +2759,11 @@ impl Applier {
         source: kvenginepb::ChangeSet,
         commit_index: u64,
     ) {
+        if self.is_witness() {
+            // The source's committed metadata is already owned by rfengine.
+            // Preparing its files here would materialize user data on W.
+            return;
+        }
         self.maybe_pause_for_merge();
         let is_leader = self.is_leader();
         let engine = ctx.engine.clone();
@@ -2625,6 +2869,9 @@ impl Applier {
     }
 
     fn handle_prepare_rollback_merge(&mut self, ctx: &mut ApplyContext, initial_flush_seq: u64) {
+        if self.is_witness() {
+            return;
+        }
         let shard = ctx.engine.get_shard(self.region_id()).unwrap();
         if shard.get_meta_sequence() < initial_flush_seq {
             // Wait for initial flush before apply rollback merge.
@@ -2656,6 +2903,15 @@ impl Applier {
         let region_id = self.region_id();
         let peer_id = self.id();
         let apply_generation = self.apply_generation;
+        // Only Full's existing background preparation may scan content for a
+        // flush-debt quote. W keeps metadata/log-only behavior and never gains
+        // txn-file IO through this cache.
+        let prepare_flush_summary = !self.is_witness()
+            && self
+                .region
+                .get_peers()
+                .iter()
+                .any(|peer| peer.get_is_witness());
         let worker_pool = txn_chunk_manager.worker_pool().clone();
         let start = Instant::now();
         worker_pool.spawn_blocking(move || {
@@ -2692,6 +2948,14 @@ impl Applier {
                         tag, err, txn_file_ref, entry_index
                     )
                 });
+            if prepare_flush_summary {
+                if let Err(err) = txn_file.prepare_flush_summary() {
+                    // Do not publish a partial/zero quote or change ordinary
+                    // data apply. Admission remains Unknown on this file.
+                    warn!("txn-file flush summary is unavailable";
+                        "tag" => %tag, "entry_index" => entry_index, "error" => ?err);
+                }
+            }
             fail_point!("after_load_local_txn_files");
             router.send(
                 region_id,
@@ -2759,6 +3023,13 @@ impl Applier {
         region_epoch: metapb::RegionEpoch,
         cb: Callback,
     ) {
+        if self.is_witness() {
+            cb.invoke_with_response(cmd_resp::new_error(Error::NotLeader(
+                self.region_id(),
+                None,
+            )));
+            return;
+        }
         let ChangeObserver { region_id, ty } = cmd;
 
         let is_stale_cmd = match ty {
@@ -2875,14 +3146,32 @@ impl Applier {
                     prepare_type,
                 );
             }
+            ApplyMsg::FinishLogOnlySnapshot(cs) => {
+                debug_assert!(self.peer.get_is_witness());
+                debug_assert!(cs.has_snapshot());
+                self.clear_caches();
+                self.apply_state = RaftApplyState::from_snapshot(cs.get_snapshot());
+                let router = ctx.router.as_ref().unwrap();
+                router.send(self.region_id(), PeerMsg::ApplySnapshotResult(cs));
+            }
             ApplyMsg::ApplyChangeSet(cs) => {
                 self.handle_apply_change_set(ctx, cs);
             }
             ApplyMsg::Maintenance { region_id } => {
                 self.handle_maintenance(ctx, region_id);
             }
+            ApplyMsg::LogOnlyTopology { index, result } => {
+                debug_assert!(self.is_witness());
+                if index > self.apply_state.applied_index {
+                    self.pending_log_only_topology
+                        .get_or_insert_with(Default::default)
+                        .insert(index, result);
+                }
+            }
             ApplyMsg::PrepareMerge => {
-                self.maybe_pause_for_merge();
+                if !self.is_witness() {
+                    self.maybe_pause_for_merge();
+                }
             }
             ApplyMsg::PrepareCommitMerge {
                 source,
@@ -3203,6 +3492,7 @@ pub(crate) fn split_gen_new_region_metas(
             new_peer.set_id(req.new_peer_ids[j]);
             new_peer.set_store_id(derived.peers[j].get_store_id());
             new_peer.set_role(derived.peers[j].get_role());
+            new_peer.set_is_witness(derived.peers[j].get_is_witness());
             new_region.mut_peers().push(new_peer);
         }
         new_regions.push(new_region);
@@ -3308,6 +3598,7 @@ pub(crate) fn region_apply_conf_change(
     changes: &[ChangePeerRequest],
     peer_id: u64,
     tag: PeerTag,
+    record_metrics: bool,
 ) -> Result<Region> {
     let kind = ConfChangeKind::confchange_kind(changes.len());
     let mut region = old_region.clone();
@@ -3335,7 +3626,9 @@ pub(crate) fn region_apply_conf_change(
         let (change_type, peer) = (cp.get_change_type(), cp.get_peer());
         let store_id = peer.get_store_id();
 
-        confchange_cmd_metric::inc_all(change_type);
+        if record_metrics {
+            confchange_cmd_metric::inc_all(change_type);
+        }
 
         if let Some(exist_peer) = find_peer(&region, store_id) {
             let r = exist_peer.get_role();
@@ -3453,7 +3746,9 @@ pub(crate) fn region_apply_conf_change(
                 }
             }
         }
-        confchange_cmd_metric::inc_success(change_type);
+        if record_metrics {
+            confchange_cmd_metric::inc_success(change_type);
+        }
     }
     let conf_ver = region.get_region_epoch().get_conf_ver() + changes.len() as u64;
     region.mut_region_epoch().set_conf_ver(conf_ver);
@@ -4174,6 +4469,117 @@ mod tests {
 
     use super::*;
     use crate::store::tests::new_test_engines;
+
+    #[test]
+    fn test_capture_change_requires_full_capability_even_with_a_user_shard() {
+        let (engines, _directory) = new_test_engines();
+        let constructors: [fn(u64, ObserveHandle) -> ChangeObserver; 3] = [
+            ChangeObserver::from_cdc,
+            ChangeObserver::from_rts,
+            ChangeObserver::from_pitr,
+        ];
+        for witness in [false, true] {
+            for construct in constructors {
+                let mut ctx = test_util::new_test_apply_ctx(engines.kv.clone());
+                let mut applier = Applier::new_for_test();
+                applier.peer.set_is_witness(witness);
+                let before = (
+                    applier.observe_info.cdc_id.id,
+                    applier.observe_info.rts_id.id,
+                    applier.observe_info.pitr_id.id,
+                );
+                let epoch = applier.region.get_region_epoch().clone();
+                let (sender, receiver) = std::sync::mpsc::channel();
+                applier.handle_msg(
+                    &mut ctx,
+                    ApplyMsg::Change {
+                        cmd: construct(1, ObserveHandle::new()),
+                        region_epoch: epoch,
+                        cb: Callback::read(Box::new(move |response| {
+                            sender.send(response).unwrap();
+                        })),
+                    },
+                );
+                let response = receiver.recv_timeout(Duration::from_secs(1)).unwrap();
+                if witness {
+                    let error = response.response.get_header().get_error();
+                    assert!(error.has_not_leader());
+                    assert!(!error.get_not_leader().has_leader());
+                    assert!(response.snapshot.is_none());
+                    assert_eq!(
+                        (
+                            applier.observe_info.cdc_id.id,
+                            applier.observe_info.rts_id.id,
+                            applier.observe_info.pitr_id.id,
+                        ),
+                        before
+                    );
+                } else {
+                    assert!(!response.response.get_header().has_error());
+                    assert!(response.snapshot.is_some());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_witness_advances_control_cursor_without_applying_user_data() {
+        let (engines, _tmp_dir) = new_test_engines();
+        let shard = engines.kv.get_shard(1).unwrap();
+        let initial_sequence = shard.get_write_sequence();
+        let mut ctx = test_util::new_test_apply_ctx(engines.kv.clone());
+        let mut applier = Applier::new_for_test();
+        applier.peer.set_is_witness(true);
+
+        let mut builder = crate::store::rlog::CustomBuilder::new();
+        builder.set_type(crate::store::rlog::CustomRaftLogType::Prewrite);
+        builder.append_lock(b"k", b"lock");
+        let mut req = RaftCmdRequest::default();
+        req.mut_header().set_region_id(1);
+        req.set_custom_request(builder.build());
+        let normal_data_entry = Entry {
+            index: 6,
+            term: 1,
+            data: req.write_to_bytes().unwrap().into(),
+            ..Default::default()
+        };
+        let encrypted_data_entry = Entry {
+            index: 7,
+            term: 1,
+            data: vec![1, 2, 3].into(),
+            context: ProposalContext::ENCRYPTED.to_vec().into(),
+            ..Default::default()
+        };
+        // Nonexistent chunks make accidental W preparation/download visible:
+        // txn-file business entries must stay opaque on the log-only path.
+        let mut txn_builder = crate::store::rlog::CustomBuilder::new();
+        txn_builder.set_txn_file(&test_util::new_test_txn_file_ref(vec![u64::MAX]));
+        let mut txn_request = RaftCmdRequest::default();
+        txn_request.mut_header().set_region_id(1);
+        txn_request.set_custom_request(txn_builder.build());
+        let txn_entry = Entry {
+            index: 8,
+            term: 1,
+            data: txn_request.write_to_bytes().unwrap().into(),
+            context: ProposalContext::PRE_PROCESS.to_vec().into(),
+            ..Default::default()
+        };
+        let apply = MsgApply {
+            term: 1,
+            entries: vec![normal_data_entry, encrypted_data_entry, txn_entry],
+            new_role: None,
+            cbs: vec![],
+            bucket_meta: None,
+        };
+
+        applier.handle_apply(&mut ctx, apply);
+
+        assert_eq!(applier.apply_state, RaftApplyState::new(8, 1));
+        assert!(applier.prepared_txn_files.entries.is_empty());
+        assert!(applier.paused_apply_queue.paused_sequences.is_empty());
+        assert_eq!(shard.get_write_sequence(), initial_sequence);
+        assert!(applier.metrics.written_keys == 0 && applier.metrics.written_bytes == 0);
+    }
 
     fn build_pessimistic_txn_chunk(engine: &kvengine::Engine, chunk_id: u64, keys: &[&[u8]]) {
         let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
@@ -5401,3 +5807,11 @@ mod tests {
         assert!(applier.find_callback(8, 1, false).is_some());
     }
 }
+
+#[cfg(test)]
+#[path = "tests/test_witness_apply_topology.rs"]
+mod witness_topology_tests;
+
+#[cfg(test)]
+#[path = "tests/test_witness_topology_crash.rs"]
+mod witness_topology_crash_tests;

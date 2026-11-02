@@ -68,6 +68,9 @@ pub struct RegionStat {
     pub read_bytes: u64,
     pub read_keys: u64,
     pub query_stats: QueryStats,
+    /// Explicit recovery/data-serving and size provenance; absent for legacy
+    /// callers.
+    pub recovery_status: Option<pdpb::RegionRecoveryStatus>,
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
@@ -437,6 +440,13 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     /// Gets store information if it is not a tombstone store asynchronously
     fn get_store_async(&self, _store_id: u64) -> PdFuture<metapb::Store> {
         unimplemented!();
+    }
+
+    /// Returns the active control plane's LogOnly protocol level. Older or
+    /// unmodified clients fail closed for new LogOnly membership admission.
+    /// Existing Raft replication and recovery never call this method.
+    fn get_log_only_protocol_version(&self) -> PdFuture<u32> {
+        Box::pin(async { Ok(0) })
     }
 
     /// Gets all stores information.

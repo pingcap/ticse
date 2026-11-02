@@ -326,6 +326,7 @@ impl<'a> RecoverTxnFileLocksContext<'a> {
             store_id: self.store_id,
             raft: self.raft,
             raft_wb: &mut self.raft_wb,
+            dfs_file_adoptions: None,
             remove_dependents: &mut self.remove_dependents,
             apply_msgs: &mut self.apply_msgs,
             cfg: &self.cfg,

@@ -278,6 +278,9 @@ impl Default for ColdRegionConfig {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct Config {
+    /// Restart-only, persistent admission for heterogeneous Store deployments.
+    #[online_config(skip)]
+    pub store_capability: super::StoreCapability,
     // =====================================================================
     // Deprecated configs (for compatibility with Raftstore)
     // ---------------------------------------------------------------------
@@ -553,6 +556,43 @@ pub struct Config {
     // When the entry exceed the max size, reject to propose it.
     pub raft_entry_max_size: ReadableSize,
 
+    /// Retained W log bytes that request a Full flush (not a GC override).
+    #[online_config(skip)]
+    pub witness_log_retention_soft_limit: ReadableSize,
+    /// Retained W log bytes that pause new business proposals.
+    #[online_config(skip)]
+    pub witness_log_retention_hard_limit: ReadableSize,
+    /// Per-W Append window. Its byte bound includes a maximum-sized entry.
+    #[online_config(skip)]
+    pub witness_max_inflight_msgs: usize,
+    /// Business admission ceiling; control proposals remain able to progress.
+    #[online_config(skip)]
+    pub witness_uncommitted_size_limit: ReadableSize,
+    /// Entry/Ready framing needs an independent bound for tiny proposals.
+    /// Counts the actual uncommitted log suffix across leadership changes.
+    #[online_config(skip)]
+    pub witness_uncommitted_entry_limit: u64,
+    /// Region-level recovery headroom. Store-wide physical credits are
+    /// separate.
+    #[online_config(skip)]
+    pub witness_control_reserve: ReadableSize,
+    #[online_config(skip)]
+    pub witness_pressure_sample_interval: ReadableDuration,
+    /// Raft-device used percentage that permits a follower W to physically
+    /// truncate its optional checkpointed log prefix. Low absolute free space
+    /// can trigger the same reclaim before this percentage on a small device.
+    /// The safety boundary is still the persisted ShardMeta/control SafeMax.
+    #[online_config(skip)]
+    pub witness_raft_disk_gc_high_watermark: u64,
+    /// Deterministic Raft-device `(capacity, available)` for tests that do not
+    /// exercise disk pressure. This keeps unrelated witness tests independent
+    /// of the host running them; production builds always sample the device.
+    #[cfg(any(test, feature = "testexport"))]
+    #[doc(hidden)]
+    #[serde(skip)]
+    #[online_config(skip)]
+    pub witness_disk_stats_for_test: Option<(u64, u64)>,
+
     // When the approximate size of raft log entries exceed this value,
     // gc will be forced trigger.
     pub raft_log_gc_size_limit: Option<ReadableSize>,
@@ -798,6 +838,7 @@ impl Default for Config {
     fn default() -> Config {
         let cpu_quota = SysQuota::cpu_cores_quota();
         Config {
+            store_capability: super::StoreCapability::Legacy,
             // Deprecated configs [for compatibility to Raftstore]
             raft_log_compact_sync_interval: ReadableDuration::secs(2),
             raft_log_gc_threshold: 50,
@@ -883,6 +924,19 @@ impl Default for Config {
             raft_max_size_per_msg: ReadableSize::mb(1),
             raft_max_inflight_msgs: 256,
             raft_entry_max_size: RAFT_ENTRY_MAX_SIZE_DEFAULT,
+            witness_log_retention_soft_limit: ReadableSize::mb(64),
+            witness_log_retention_hard_limit: ReadableSize::mb(128),
+            witness_max_inflight_msgs: 1,
+            witness_uncommitted_size_limit: ReadableSize(
+                super::witness_pressure::MAX_UNCOMMITTED_BUSINESS_BYTES,
+            ),
+            witness_uncommitted_entry_limit:
+                super::witness_pressure::MAX_UNCOMMITTED_BUSINESS_ENTRIES,
+            witness_control_reserve: ReadableSize::gb(1),
+            witness_pressure_sample_interval: ReadableDuration::secs(1),
+            witness_raft_disk_gc_high_watermark: 90,
+            #[cfg(any(test, feature = "testexport"))]
+            witness_disk_stats_for_test: Some((ReadableSize::gb(100).0, ReadableSize::gb(100).0)),
             raft_log_gc_size_limit: Some(ReadableSize::mb(32)),
             raft_log_gc_tick_interval: ReadableDuration::secs(3),
             // Enlarged to 16k. NextGen currently lacks entry cache eviction, so memory
@@ -993,6 +1047,60 @@ impl Config {
 
     pub fn raft_log_gc_count_limit(&self) -> u64 {
         self.raft_log_gc_count_limit.unwrap()
+    }
+
+    /// Validate witness-specific policy independently of generic 3F transport
+    /// sizes. Generic message/entry limits are checked when a Region has W.
+    pub fn validate_witness_pressure(&self) -> Result<()> {
+        if self.witness_max_inflight_msgs != super::witness_pressure::MAX_INFLIGHT_APPEND_MESSAGES
+            || self.witness_max_inflight_msgs > self.raft_max_inflight_msgs
+            || self.witness_uncommitted_size_limit.0 == 0
+            || self.witness_uncommitted_size_limit.0
+                > super::witness_pressure::MAX_UNCOMMITTED_BUSINESS_BYTES
+            || self.witness_uncommitted_entry_limit == 0
+            || self.witness_uncommitted_entry_limit
+                > super::witness_pressure::MAX_UNCOMMITTED_BUSINESS_ENTRIES
+            || self.witness_log_retention_soft_limit.0 == 0
+            || self.witness_log_retention_soft_limit.0 >= self.witness_log_retention_hard_limit.0
+            || self.witness_control_reserve.0 == 0
+            || self.witness_pressure_sample_interval.0.is_zero()
+            || !(1..100).contains(&self.witness_raft_disk_gc_high_watermark)
+        {
+            return Err(box_err!(
+                "invalid witness pressure policy or protocol-v2 business/in-flight ceilings"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Supported protocol-v2 envelope for any Region containing W. Every Full
+    /// and W uses these shared ceilings, including restart/snapshot admission;
+    /// a W's smaller local proposal settings cannot shrink a remote promise.
+    pub fn validate_witness_wire_limits(&self) -> Result<()> {
+        self.validate_witness_pressure()?;
+        let maximum = super::witness_pressure::MAX_APPEND_DATA_BYTES;
+        if self.raft_entry_max_size.0 > maximum
+            || self.raft_max_size_per_msg.0 > maximum
+            || self.witness_uncommitted_size_limit.0 < self.raft_entry_max_size.0
+        {
+            return Err(box_err!(
+                "region with witness requires message/entry <=128MiB and entry <= configured business limit"
+            ));
+        }
+        let Some(minimum) = self
+            .witness_uncommitted_size_limit
+            .0
+            .checked_add(self.raft_max_size_per_msg.0.max(self.raft_entry_max_size.0))
+            .and_then(|bytes| bytes.checked_add(self.raft_entry_max_size.0))
+        else {
+            return Err(box_err!("witness control reserve overflow"));
+        };
+        if self.witness_control_reserve.0 <= minimum {
+            return Err(box_err!(
+                "witness control reserve must exceed business, one in-flight Append and one control entry"
+            ));
+        }
+        Ok(())
     }
 
     pub fn raft_log_gc_size_limit(&self) -> ReadableSize {
@@ -1164,6 +1272,10 @@ impl Config {
             return Err(box_err!(
                 "raftstore.txn-file-lock-active-resolve.concurrency should be >= 1"
             ));
+        }
+        self.validate_witness_pressure()?;
+        if self.store_capability != super::StoreCapability::Legacy {
+            self.validate_witness_wire_limits()?;
         }
         self.validate_cold_region()?;
 

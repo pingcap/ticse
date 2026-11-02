@@ -41,6 +41,7 @@ use crate::{
     BackupTask, CompressionType, DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE, DfsMeter, Error,
     MAX_SNAPSHOT_RLOG_OBJECT_SIZE, NotifyOnDrop, Result, RfEngineConfig, RlogCache,
     bg_service_worker::{CompactTask, CompactWorker, WorkerHandle, backup_callback, wal_file_name},
+    budgeted_io::IoStage,
     dfs_worker::{
         Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageTransition,
         ObjectStorageWorker,
@@ -100,9 +101,26 @@ pub(crate) enum ServiceTask {
         cache_wb_for_compact: bool,
         // Whether forcing compact worker to take and upload snapshot.
         require_snapshot: bool,
+        asynchronous: Option<IoStage>,
     },
     Write {
         wb: Arc<Vec<PeerBatch>>,
+        asynchronous: Option<IoStage>,
+        compaction: Option<IoStage>,
+        force_async_sync: bool,
+    },
+    RecoveryCredits {
+        epoch_id: u32,
+        asynchronous: Option<IoStage>,
+        compaction: IoStage,
+    },
+    RecoveryBarrier,
+    SealBarrier {
+        target_epoch: u32,
+        callback: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    RefreshReclamation {
+        callback: tokio::sync::oneshot::Sender<()>,
     },
     Backup(BackupTask),
     Truncates(Vec<Vec<RaftLogBlock>>),
@@ -126,6 +144,12 @@ impl fmt::Debug for ServiceTask {
             }
             ServiceTask::Rotate { .. } => write!(f, "ServiceTask::Rotate"),
             ServiceTask::Write { .. } => write!(f, "ServiceTask::Write"),
+            ServiceTask::RecoveryCredits { .. } => write!(f, "ServiceTask::RecoveryCredits"),
+            ServiceTask::RecoveryBarrier => write!(f, "ServiceTask::RecoveryBarrier"),
+            ServiceTask::SealBarrier { .. } => write!(f, "ServiceTask::SealBarrier"),
+            ServiceTask::RefreshReclamation { .. } => {
+                write!(f, "ServiceTask::RefreshReclamation")
+            }
             ServiceTask::Backup(_) => write!(f, "ServiceTask::Backup"),
             ServiceTask::Truncates(_) => write!(f, "ServiceTask::Truncates"),
             ServiceTask::Upload(_) => write!(f, "ServiceTask::Upload"),
@@ -146,6 +170,9 @@ pub(crate) struct ServiceWorker {
     epoch_id: Arc<AtomicU32>,
     async_wal_writer: Option<WalWriter>,
     bytes_since_last_sync: u64,
+    // Buffered writes remain charged until fdatasync, not merely write(2).
+    pending_async_io: Vec<IoStage>,
+    recovery_async_io: Vec<IoStage>,
     rx: Receiver<ServiceTask>,
     compact_worker_handle: WorkerHandle,
     dfs_worker_handle: Option<ObjectStorageWorkerHandle>,
@@ -268,6 +295,8 @@ impl ServiceWorker {
             epoch_id: service_worker_epoch,
             async_wal_writer,
             bytes_since_last_sync: 0,
+            pending_async_io: Vec::new(),
+            recovery_async_io: Vec::new(),
             dfs_worker_handle,
             rx,
             compact_worker_handle,
@@ -289,8 +318,60 @@ impl ServiceWorker {
     pub(crate) fn run(&mut self) {
         while let Ok(task) = self.rx.recv() {
             match task {
-                ServiceTask::Write { wb } => {
-                    self.handle_write(wb);
+                ServiceTask::Write {
+                    wb,
+                    asynchronous,
+                    compaction,
+                    force_async_sync,
+                } => {
+                    self.handle_write(wb, asynchronous, compaction, force_async_sync);
+                }
+                ServiceTask::RecoveryCredits {
+                    epoch_id,
+                    mut asynchronous,
+                    compaction,
+                } => {
+                    if let Some(stage) = &mut asynchronous {
+                        stage.begin();
+                    }
+                    if let Some(stage) = asynchronous {
+                        self.recovery_async_io.push(stage);
+                    }
+                    self.compact_worker_handle
+                        .try_send(CompactTask::RecoveryCredit {
+                            epoch_id,
+                            io: compaction,
+                        });
+                }
+                ServiceTask::SealBarrier {
+                    target_epoch,
+                    callback,
+                } => {
+                    if let Some(writer) = &self.async_wal_writer {
+                        writer.file().sync_all().unwrap();
+                    }
+                    for stage in std::mem::take(&mut self.pending_async_io) {
+                        stage.complete();
+                    }
+                    for stage in std::mem::take(&mut self.recovery_async_io) {
+                        stage.complete();
+                    }
+                    self.compact_worker_handle.try_send(CompactTask::Barrier {
+                        target_epoch,
+                        callback,
+                    });
+                }
+                ServiceTask::RefreshReclamation { callback } => {
+                    self.compact_worker_handle
+                        .try_send(CompactTask::RefreshReclamation { callback });
+                }
+                ServiceTask::RecoveryBarrier => {
+                    if let Some(writer) = &self.async_wal_writer {
+                        writer.file().sync_data().unwrap();
+                    }
+                    for stage in std::mem::take(&mut self.recovery_async_io) {
+                        stage.complete();
+                    }
                 }
                 ServiceTask::Dump {
                     epoch_id,
@@ -313,8 +394,14 @@ impl ServiceWorker {
                     epoch_id,
                     cache_wb_for_compact,
                     require_snapshot,
+                    asynchronous,
                 } => {
-                    self.handle_rotate(epoch_id, cache_wb_for_compact, require_snapshot);
+                    self.handle_rotate(
+                        epoch_id,
+                        cache_wb_for_compact,
+                        require_snapshot,
+                        asynchronous,
+                    );
                 }
                 ServiceTask::Truncates(truncates) => drop(truncates),
                 ServiceTask::Upload(sender) => {
@@ -352,11 +439,25 @@ impl ServiceWorker {
         self.engine_id.load(Ordering::SeqCst)
     }
 
-    fn handle_write(&mut self, wb: Arc<Vec<PeerBatch>>) {
+    fn handle_write(
+        &mut self,
+        wb: Arc<Vec<PeerBatch>>,
+        mut asynchronous: Option<IoStage>,
+        compaction: Option<IoStage>,
+        force_async_sync: bool,
+    ) {
         let async_wal_sync_success_at_millis = self.async_wal_sync_success_at_millis.clone();
         if let Some(wal_writer) = &mut self.async_wal_writer {
             let old_file_off = wal_writer.file_off;
-            let (epoch_id, file_off, rotated) = wal_writer.write_batch(&wb, false).unwrap();
+            if let Some(stage) = &mut asynchronous {
+                stage.begin();
+            }
+            // Keep its stage outside WalWriter: buffered allocation and sync
+            // may finish well after the successful write syscall.
+            let (epoch_id, file_off, rotated) = wal_writer.write_batch(&wb, false, None).unwrap();
+            if let Some(stage) = asynchronous.take() {
+                self.pending_async_io.push(stage);
+            }
             if rotated {
                 // When rotated, the old file is already synced.
                 self.bytes_since_last_sync = 0;
@@ -365,8 +466,11 @@ impl ServiceWorker {
             } else {
                 self.bytes_since_last_sync += file_off - old_file_off;
             }
-            if self.bytes_since_last_sync > ASYNC_WRITER_SYNC_SIZE {
+            if force_async_sync || self.bytes_since_last_sync > ASYNC_WRITER_SYNC_SIZE {
                 wal_writer.file().sync_data().unwrap();
+                for stage in std::mem::take(&mut self.pending_async_io) {
+                    stage.complete();
+                }
                 self.bytes_since_last_sync = 0;
                 async_wal_sync_success_at_millis
                     .fetch_max(monotonic_raw_now_millis(), Ordering::Relaxed);
@@ -378,10 +482,18 @@ impl ServiceWorker {
             }
         }
 
+        assert!(
+            asynchronous.is_none(),
+            "async IO credit without its configured writer"
+        );
         let _ = self
             .compact_worker_handle
             .task_sender
-            .send(CompactTask::Write { wb });
+            .send(CompactTask::Write {
+                epoch_id: self.epoch_id.load(Ordering::SeqCst),
+                wb,
+                io: compaction,
+            });
     }
 
     /// `partial_content`:
@@ -549,7 +661,13 @@ impl ServiceWorker {
         }
     }
 
-    fn handle_rotate(&mut self, epoch_id: u32, cache_wb_for_compact: bool, require_snapshot: bool) {
+    fn handle_rotate(
+        &mut self,
+        epoch_id: u32,
+        cache_wb_for_compact: bool,
+        require_snapshot: bool,
+        mut asynchronous: Option<IoStage>,
+    ) {
         let prev_epoch_id = self.epoch_id.swap(epoch_id + 1, Ordering::SeqCst);
         assert_eq!(prev_epoch_id, epoch_id); // panic on unexpected to avoid data corruption.
         let mut dfs_file_off = None;
@@ -562,9 +680,26 @@ impl ServiceWorker {
             );
             if writer.epoch_id == epoch_id {
                 dfs_file_off = Some(writer.file_off);
-                writer.rotate().unwrap();
+                if let Some(stage) = &mut asynchronous {
+                    stage.begin();
+                }
+                writer.rotate().unwrap(); // Syncs the old async descriptor.
+                for stage in std::mem::take(&mut self.pending_async_io) {
+                    stage.complete();
+                }
+                if let Some(stage) = asynchronous.take() {
+                    self.pending_async_io.push(stage);
+                }
+                self.bytes_since_last_sync = 0;
+            } else if let Some(stage) = asynchronous.take() {
+                // Recovery may replay a rotation already present in async WAL.
+                stage.cancel_without_io();
             }
         }
+        assert!(
+            asynchronous.is_none(),
+            "async rotation credit without its writer"
+        );
 
         // Queue compaction before the DFS worker can request its snapshot.
         self.compact_worker_handle.try_send(CompactTask::Rotate {
@@ -581,6 +716,14 @@ impl ServiceWorker {
     }
 
     fn handle_close(&mut self, force: bool) {
+        if !force {
+            if let Some(writer) = &self.async_wal_writer {
+                writer.file().sync_data().unwrap();
+                for stage in std::mem::take(&mut self.pending_async_io) {
+                    stage.complete();
+                }
+            }
+        }
         // Close and join object storage thread.
         if let Some(dfs_worker_handle) = self.dfs_worker_handle.take() {
             // If force close, we skip flushing wal chunk and close task thread.

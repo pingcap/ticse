@@ -34,7 +34,8 @@ use trace_event::types::TraceContext;
 use crate::store::{
     Applier, ApplyContext, ApplyLogError, CustomRaftLog, PeerTag, RaftApplyState, RaftState,
     RegionIdVer, TERM_KEY, is_change_set_affect_mem_table, is_property_change_set,
-    load_raft_engine_meta, load_raft_truncated_state, load_region_state, rlog,
+    load_last_peer_state, load_raft_engine_meta, load_raft_truncated_state, load_region_state,
+    rlog,
 };
 
 #[derive(Clone)]
@@ -394,6 +395,20 @@ impl kvengine::RecoverHandler for RecoverHandler {
     fn meta_pack_reader(&self) -> Option<&MetaPackReader> {
         self.meta_pack_reader.as_ref()
     }
+
+    fn should_prepare_normal_flush_debt(&self, info: &ShardMeta) -> bool {
+        let (region, _) = self.load_region_meta(info.id, info.ver);
+        topology_needs_normal_flush_debt(&region, self.store_id)
+    }
+}
+
+fn topology_needs_normal_flush_debt(region: &metapb::Region, store_id: u64) -> bool {
+    let local_is_full = region
+        .get_peers()
+        .iter()
+        .find(|peer| peer.get_store_id() == store_id)
+        .is_some_and(|peer| !peer.get_is_witness());
+    local_is_full && region.get_peers().iter().any(|peer| peer.get_is_witness())
 }
 
 fn prepare_txn_file_ref(
@@ -476,14 +491,8 @@ impl kvengine::MetaIterator for RecoverHandler {
             if let Some(cs) = load_raft_engine_meta(&self.rf_engine, peer_id) {
                 assert_eq!(region_id, cs.shard_id);
                 let tag = PeerTag::new(store_id, RegionIdVer::new(region_id, cs.shard_ver));
-                let region_local_state = load_region_state(&self.rf_engine, peer_id, cs.shard_ver)
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "{} recover: failed to get region state, state key {:?}",
-                            tag,
-                            region_state_key(cs.shard_ver)
-                        );
-                    });
+                let latest_state = load_last_peer_state(&self.rf_engine, peer_id)
+                    .unwrap_or_else(|| panic!("{} recover: missing latest Region state", tag));
 
                 let parent_id = cs.has_parent().then(|| {
                     let parent = cs.get_parent();
@@ -491,31 +500,45 @@ impl kvengine::MetaIterator for RecoverHandler {
                     parent.shard_id
                 });
 
-                if region_local_state.get_state() == PeerState::Tombstone {
+                // CommitMerge writes the source tombstone atomically with the
+                // target metadata. The local source may not yet have applied
+                // PrepareMerge, so its ShardMeta can still name an older epoch.
+                // Lifecycle follows the latest state; parent/dependent gates
+                // below still retain any old metadata/logs needed by children.
+                if latest_state.get_state() == PeerState::Tombstone {
+                    let version = latest_state.get_region().get_region_epoch().get_version();
                     info!(
                         "{} recover: cleanup tombstone peer, region {:?}",
                         tag,
-                        region_local_state.get_region()
+                        latest_state.get_region()
                     );
-                    destroy_peer(
-                        region_local_state,
-                        region_id,
-                        peer_id,
-                        cs.shard_ver,
-                        parent_id,
-                    );
+                    destroy_peer(latest_state, region_id, peer_id, version, parent_id);
                     continue;
                 }
+                let region_local_state =
+                    if latest_state.get_region().get_region_epoch().get_version() == cs.shard_ver {
+                        latest_state
+                    } else {
+                        load_region_state(&self.rf_engine, peer_id, cs.shard_ver).unwrap_or_else(
+                            || {
+                                panic!(
+                                    "{} recover: failed to get region state, state key {:?}",
+                                    tag,
+                                    region_state_key(cs.shard_ver)
+                                );
+                            },
+                        )
+                    };
 
                 // Check if the store exists in the region peers. The peer may be already
                 // removed in region local state, but not destroyed yet. It's safe to destroy
                 // it.
-                if !region_local_state
+                let local_peer = region_local_state
                     .get_region()
                     .get_peers()
                     .iter()
-                    .any(|p| p.get_store_id() == store_id)
-                {
+                    .find(|p| p.get_store_id() == store_id);
+                let Some(local_peer) = local_peer else {
                     warn!(
                         "{} recover: store {} not found in region peers {:?}, set it to tombstone",
                         tag,
@@ -530,7 +553,9 @@ impl kvengine::MetaIterator for RecoverHandler {
                         parent_id,
                     );
                     continue;
-                }
+                };
+
+                let local_is_witness = local_peer.get_is_witness();
                 if let Some(contained_region_ids) = self.contained_region_ids.as_mut() {
                     if !contained_region_ids.contains(&region_id) {
                         warn!("{} recover: region removed by pd", tag);
@@ -543,6 +568,17 @@ impl kvengine::MetaIterator for RecoverHandler {
                         );
                         continue;
                     }
+                }
+                // A witness persists ShardMeta so it can follow metadata changes and
+                // recover its Raft control cursor, but it must never materialize that
+                // metadata as a local KVEngine shard. Keep this after lifecycle checks
+                // so a stale witness is still tombstoned and cleaned up.
+                if local_is_witness {
+                    info!(
+                        "{} recover: skip KVEngine shard recovery for witness peer {}",
+                        tag, peer_id
+                    );
+                    continue;
                 }
                 if let Some(black_list) = self.black_list.as_mut() {
                     let snap = cs.get_snapshot();
@@ -679,4 +715,28 @@ pub fn apply_custom_log_in_recover(
     debug!("{} apply_custom_log_in_recover", shard.tag(); "log_index" => ctx.exec_log_index);
     let _ = applier.exec_custom_log(&mut ctx, TraceContext::default(), &custom, None)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(store_id: u64, is_witness: bool) -> metapb::Peer {
+        let mut peer = metapb::Peer::default();
+        peer.set_store_id(store_id);
+        peer.set_is_witness(is_witness);
+        peer
+    }
+
+    #[test]
+    fn test_normal_flush_debt_summary_is_topology_scoped() {
+        let mut region = metapb::Region::default();
+        region.set_peers(vec![peer(1, false), peer(2, false)].into());
+        assert!(!topology_needs_normal_flush_debt(&region, 1));
+
+        region.mut_peers().push(peer(3, true));
+        assert!(topology_needs_normal_flush_debt(&region, 1));
+        assert!(!topology_needs_normal_flush_debt(&region, 3));
+        assert!(!topology_needs_normal_flush_debt(&region, 99));
+    }
 }

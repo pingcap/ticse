@@ -26,9 +26,9 @@ use raft_proto::eraftpb::Entry;
 use tikv_util::{debug, defer, info, time::Instant};
 
 use crate::{
-    AsyncFetchInfo, Error, PeerStats, RAFT_STATE_KEY_BYTE, REGION_META_KEY_BYTE,
+    AsyncFetchInfo, Error, PeerStats, RAFT_STATE_KEY_BYTE, REGION_META_KEY_BYTE, RetainedLogUsage,
     TRUNCATE_ALL_INDEX, WriteBatch,
-    bg_service_worker::fetch_entries_from_rlog,
+    bg_service_worker::{fetch_entries_from_rlog, fetch_entries_from_rlog_bounded},
     engine::PeerData,
     log_batch::{RaftLogBlock, RaftLogs},
     manifest::{PeerFile, generate_rlog_read_plan, rlog_by_entry_index},
@@ -348,6 +348,70 @@ impl RaftPeers {
             .unwrap_or_default()
     }
 
+    /// Sample retained-suffix pressure, including logs already offloaded to
+    /// rlog files. This performs filesystem metadata IO and must run on a read
+    /// or background worker, never on the Raft FSM. Failure is unknown usage,
+    /// not an empty suffix.
+    pub fn retained_log_usage(&self, peer_id: u64) -> crate::Result<RetainedLogUsage> {
+        self.retained_log_usage_after(peer_id, 0)
+    }
+
+    /// Samples both the complete retained suffix and the part newer than a
+    /// durable recovery checkpoint. The prefix at or before the checkpoint is
+    /// optional catch-up history; it need not make a Full leader flush again.
+    pub fn retained_log_usage_after(
+        &self,
+        peer_id: u64,
+        checkpoint_index: u64,
+    ) -> crate::Result<RetainedLogUsage> {
+        let peers = self.peers.pin();
+        let data = peers
+            .get(&peer_id)
+            .ok_or_else(|| Error::Other(format!("missing peer {peer_id} for retained log sample")))?
+            .read()
+            .unwrap();
+        // Hold the peer read lock while taking the file-map snapshot: offload
+        // must not drop the in-memory entries between the two observations.
+        let files = self.peer_rlog_files.load_full();
+        let truncated = data.truncated_idx;
+        let checkpoint = checkpoint_index.max(truncated);
+        let (bytes_after_checkpoint, entries_after_checkpoint) =
+            data.raft_logs.usage_after(checkpoint);
+        let mut usage = RetainedLogUsage {
+            bytes: (data.raft_logs.size() as u64)
+                .saturating_add((data.raft_logs.len() as u64).saturating_mul(32)),
+            bytes_after_checkpoint: (bytes_after_checkpoint as u64)
+                .saturating_add((entries_after_checkpoint as u64).saturating_mul(32)),
+            checkpoint_index: checkpoint,
+            last_index: data.raft_logs.last_index(),
+            truncated_index: truncated,
+        };
+        drop(data);
+        if truncated == TRUNCATE_ALL_INDEX {
+            return Ok(RetainedLogUsage::default());
+        }
+        if let Some(files) = files.get(&peer_id) {
+            for file in files.iter().filter(|file| file.last_index > truncated) {
+                let path = crate::utils::raft_log_file_name(
+                    &self.dir,
+                    peer_id,
+                    file.first_index,
+                    file.last_index,
+                );
+                let bytes = std::fs::metadata(path)?.len();
+                usage.bytes = usage.bytes.saturating_add(bytes);
+                if file.last_index > checkpoint {
+                    // Charge a boundary-crossing immutable file in full. This
+                    // may request an earlier checkpoint, never a later one.
+                    usage.bytes_after_checkpoint =
+                        usage.bytes_after_checkpoint.saturating_add(bytes);
+                }
+                usage.last_index = usage.last_index.max(file.last_index);
+            }
+        }
+        Ok(usage)
+    }
+
     /// Returns the log index up to which logs should be truncated for the given
     /// peer so that its total log usage (including in-memory and offloaded
     /// entries) is reduced below the specified size limit.
@@ -533,6 +597,85 @@ impl RaftPeers {
         Ok(buf.len() - old_len)
     }
 
+    /// Appends only the prefix of `[low, high)` whose protobuf-encoded size
+    /// fits `max_size`. Unlike Raft's `fetch_raft_entries_to`, this can return
+    /// zero entries when the first entry is too large. Callers requiring a
+    /// complete range must treat a short result as unavailable evidence.
+    pub fn fetch_raft_entries_to_bounded(
+        &self,
+        peer_id: u64,
+        low: u64,
+        high: u64,
+        max_size: usize,
+        buf: &mut Vec<Entry>,
+    ) -> crate::Result<usize> {
+        if high <= low {
+            return Ok(0);
+        }
+        let old_len = buf.len();
+        let peers = self.peers.pin();
+        let peer_data = peers.get(&peer_id).ok_or(crate::Error::EntriesCompacted)?;
+        let peer_data = peer_data.read().unwrap();
+        if low <= peer_data.meta.truncated_idx {
+            return Err(crate::Error::EntriesCompacted);
+        }
+        if max_size == 0 {
+            return Ok(0);
+        }
+
+        let mut remaining_size = max_size;
+        let first_idx_in_mem = peer_data.raft_logs.first_index();
+        if first_idx_in_mem == 0 || low < first_idx_in_mem {
+            let disk_high = if first_idx_in_mem == 0 {
+                high
+            } else {
+                first_idx_in_mem.min(high)
+            };
+            let read_plan = generate_rlog_read_plan(
+                self.peer_rlog_files
+                    .load()
+                    .get(&peer_id)
+                    .ok_or(crate::Error::EntriesUnavailable)?,
+                low,
+                disk_high,
+            )?;
+            for (range, peer_file) in read_plan {
+                let count = fetch_entries_from_rlog_bounded(
+                    &self.dir,
+                    peer_id,
+                    peer_file.first_index,
+                    peer_file.last_index,
+                    range.start,
+                    range.end,
+                    &mut remaining_size,
+                    buf,
+                )
+                .map_err(|_| crate::Error::EntriesUnavailable)?;
+                if count as u64 != range.end - range.start + 1 || remaining_size == 0 {
+                    return Ok(buf.len() - old_len);
+                }
+            }
+        }
+
+        if first_idx_in_mem != 0 && first_idx_in_mem < high {
+            for index in low.max(first_idx_in_mem)..high {
+                let entry = peer_data
+                    .get(index)
+                    .ok_or(crate::Error::EntriesUnavailable)?;
+                let entry_size = entry.compute_size() as usize;
+                if entry_size > remaining_size {
+                    break;
+                }
+                remaining_size -= entry_size;
+                buf.push(entry);
+                if remaining_size == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(buf.len() - old_len)
+    }
+
     pub fn load_region_state(
         &self,
         peer_id: u64,
@@ -598,6 +741,41 @@ mod tests {
 
     use super::*;
     use crate::{RaftLogOp, WriteBatch, log_batch::RaftLogs, raft_state_key, region_state_key};
+
+    #[test]
+    fn test_retained_log_usage_counts_offloaded_files_and_missing_is_unknown() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = crate::manifest::PeerFile::new(1, 6, 9, 3);
+        let files = Arc::new(ArcSwap::from_pointee(HashMap::from([(
+            10,
+            VecDeque::from([file]),
+        )])));
+        let peers = RaftPeers::new(directory.path().to_path_buf(), files);
+        let mut batch = WriteBatch::new();
+        batch.set_state(10, 20, 0, &raft_state_key(1), b"seed");
+        batch.truncate_raft_log(10, 20, 0, 5);
+        peers.apply(&batch, 0);
+        let path = crate::utils::raft_log_file_name(directory.path(), 10, 6, 9);
+        std::fs::write(&path, [7; 128]).unwrap();
+        // A restarted/offloaded peer has no in-memory log payloads at all.
+        assert_eq!(peers.get_peer_stats(10).size, 0);
+        let sample = peers.retained_log_usage(10).unwrap();
+        assert_eq!(sample.bytes, 128);
+        assert_eq!(sample.bytes_after_checkpoint, 128);
+        assert_eq!(sample.checkpoint_index, 5);
+        assert_eq!(sample.last_index, 9);
+        assert_eq!(sample.truncated_index, 5);
+        let checkpointed = peers.retained_log_usage_after(10, 9).unwrap();
+        assert_eq!(checkpointed.bytes, 128);
+        assert_eq!(checkpointed.bytes_after_checkpoint, 0);
+        assert_eq!(checkpointed.checkpoint_index, 9);
+        std::fs::remove_file(&path).unwrap();
+        peers.retained_log_usage(10).unwrap_err();
+        let mut batch = WriteBatch::new();
+        batch.truncate_raft_log(10, 20, 0, 9);
+        peers.apply(&batch, 0);
+        assert_eq!(peers.retained_log_usage(10).unwrap().bytes, 0);
+    }
 
     #[test]
     fn test_collect_obsolete_state_versions() {

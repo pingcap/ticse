@@ -18,6 +18,7 @@ mod test_committed_lock_scan;
 mod test_compaction;
 mod test_disk_usage;
 mod test_encryption_auto_rotate;
+mod test_flush_obligation;
 mod test_load_data;
 mod test_merge;
 mod test_native_br;
@@ -30,6 +31,7 @@ mod test_rfstore_online_config;
 mod test_split_region;
 mod test_transaction;
 mod test_trim_over_bound;
+mod test_witness_gc;
 
 mod test_local_file_gc;
 mod test_sst_io_error;
@@ -169,3 +171,7 @@ pub(crate) fn cfg_notify_after(
 
     (rx, guard)
 }
+
+mod test_witness_topology;
+
+mod test_witness_status;

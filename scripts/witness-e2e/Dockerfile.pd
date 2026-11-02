@@ -1,0 +1,20 @@
+# Copyright 2026 PingCAP, Inc.
+# The workflow supplies only the verified public PD checkout as build context.
+FROM registry-mirror.pingcap.net/library/golang:1.27.3-alpine@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS builder
+RUN apk add --no-cache make git bash curl gcc g++ binutils-gold
+WORKDIR /pd
+COPY . .
+ARG EXPECTED_PD_SHA
+ARG PD_RELEASE_VERSION
+RUN test "$(git rev-parse HEAD)" = "$EXPECTED_PD_SHA" \
+    && printf '%s\n' "$PD_RELEASE_VERSION" \
+        | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$' \
+    && make NEXT_GEN=1 DASHBOARD=0 SWAGGER=0 RELEASE_VERSION="$PD_RELEASE_VERSION" build
+
+FROM registry-mirror.pingcap.net/library/alpine:3.22@sha256:2e0b81d60597f449baa56dc25d355367869d2dca4cd57e866f1e2b52af3eb55f
+RUN apk add --no-cache curl
+COPY --from=builder /pd/bin/pd-server /pd-server
+COPY --from=builder /pd/bin/pd-ctl /pd-ctl
+COPY --from=builder /pd/bin/pd-recover /pd-recover
+EXPOSE 2379 2380
+ENTRYPOINT ["/pd-server"]

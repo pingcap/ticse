@@ -28,16 +28,17 @@ use raft_serverpb::RegionLocalState;
 use raftstore::store::{util, util::conf_state_from_region};
 use rfengine::{
     self, KV_ENGINE_META_DIFF_KEY, KV_ENGINE_META_KEY, KV_ENGINE_META_SNAP_DIFF_KEY,
-    RAFT_STATE_KEY_BYTE, RAFT_TRUNCATED_STATE_KEY, REGION_META_KEY_PREFIX, raft_state_key,
-    region_state_key,
+    RAFT_STATE_KEY_BYTE, RAFT_TRUNCATED_STATE_KEY, REGION_META_KEY_PREFIX, WITNESS_APPLY_STATE_KEY,
+    raft_state_key, region_state_key,
 };
 use tikv_util::{box_err, debug, info, warn, worker::Scheduler};
+use uuid::Uuid;
 
 use crate::{
     errors::*,
     store::{
         Engines, PeerTag, RaftApplyState, RaftContext, RaftState, RaftTruncatedState, RegionIdVer,
-        SLOW_LOG_DURATION, TERM_KEY, worker::ReadTask,
+        SLOW_LOG_DURATION, TERM_KEY, metrics::WITNESS_SNAPSHOT_COUNTER_VEC, worker::ReadTask,
     },
 };
 
@@ -50,6 +51,20 @@ pub const RAFT_INIT_LOG_INDEX: u64 = 5;
 pub const INIT_EPOCH_VER: u64 = 1;
 /// The initial region epoch conf_version.
 pub const INIT_EPOCH_CONF_VER: u64 = 1;
+
+const LOG_ONLY_SNAPSHOT_TRAILER: &[u8] = b"CSE_LOG_ONLY_SNAPSHOT_V1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotMode {
+    Full,
+    LogOnly,
+}
+
+pub(crate) struct RestoredSnapshot {
+    pub(crate) change_set: kvenginepb::ChangeSet,
+    pub(crate) ready_number: u64,
+    pub(crate) mode: SnapshotMode,
+}
 
 pub const JOB_STATUS_PENDING: usize = 0;
 pub const JOB_STATUS_RUNNING: usize = 1;
@@ -84,6 +99,7 @@ pub struct RaftlogFetchResult {
     pub tried_cnt: usize,
     // the term when the task issued
     pub term: u64,
+    pub generation: Uuid,
 }
 
 impl std::fmt::Debug for RaftlogFetchResult {
@@ -95,6 +111,7 @@ impl std::fmt::Debug for RaftlogFetchResult {
             .field("hit_size_limit", &self.hit_size_limit)
             .field("tried_cnt", &self.tried_cnt)
             .field("term", &self.term)
+            .field("generation", &self.generation)
             .finish()
     }
 }
@@ -170,6 +187,8 @@ pub(crate) struct PeerStorage {
     pub(crate) engines: Engines,
 
     pub(crate) peer_id: u64,
+    pub(crate) fetch_generation: Uuid,
+    witness_budget_index: Option<u64>,
     pub(crate) store_id: u64,
     pub(crate) region: metapb::Region,
     pub(crate) keyspace_id: u32,
@@ -185,9 +204,12 @@ pub(crate) struct PeerStorage {
     pub(crate) snap_state: SnapState,
 
     pub(crate) shard_meta: Option<kvengine::ShardMeta>,
+    // A witness may preprocess metadata ahead of IO. Do not publish a recovery
+    // snapshot until the Ready carrying its latest metadata has persisted.
+    pending_metadata_ready: u64,
     /// Boxed because it's set only while a snapshot is being applied. Inline,
     /// it would push every `PeerFsm` into a larger allocation size class.
-    pub(crate) restored_snapshot: Option<Box<(kvenginepb::ChangeSet, u64)>>,
+    pub(crate) restored_snapshot: Option<Box<RestoredSnapshot>>,
     pub(crate) on_apply_snapshot_msgs: Vec<RaftMessage>,
     /// !initial_flushed peer can't generate snapshot until initial_flush change
     /// set is committed. If majority followers are created by raft msg
@@ -406,6 +428,7 @@ impl raft::Storage for PeerStorage {
                         max_size: async_info.max_size.unwrap_or(usize::MAX),
                         tried_cnt,
                         term,
+                        generation: self.fetch_generation,
                     };
                     match self.read_scheduler.schedule(task) {
                         Ok(()) => {
@@ -488,6 +511,44 @@ impl raft::Storage for PeerStorage {
     }
 
     fn snapshot(&self, request_index: u64, to: u64) -> raft::Result<eraftpb::Snapshot> {
+        if self.engines.kv.get_dfs().immutable_gc_enabled() && self.pending_metadata_ready != 0 {
+            self.snapshot_not_ready_peers.borrow_mut().insert(to);
+            return Err(raft::Error::Store(
+                StorageError::SnapshotTemporarilyUnavailable,
+            ));
+        }
+        let local_is_witness = self
+            .region()
+            .get_peers()
+            .iter()
+            .find(|peer| peer.get_id() == self.peer_id)
+            .is_some_and(|peer| peer.get_is_witness());
+        let target = self
+            .region()
+            .get_peers()
+            .iter()
+            .find(|peer| peer.get_id() == to);
+        let target_is_witness = target.is_some_and(|peer| peer.get_is_witness());
+        // A recovering witness can restore a full voter from shared DFS files.
+        // Data learners (including TiFlash) must wait for a full leader; they
+        // must never receive a LogOnly snapshot. Unknown targets are rejected.
+        if local_is_witness
+            && (self.pending_metadata_ready != 0
+                || target.is_none_or(|peer| {
+                    !peer.get_is_witness() && peer.get_role() != metapb::PeerRole::Voter
+                }))
+        {
+            debug!(
+                "witness snapshot is not ready for target";
+                "region" => self.tag(),
+                "to" => to,
+                "pending_metadata_ready" => self.pending_metadata_ready,
+            );
+            self.snapshot_not_ready_peers.borrow_mut().insert(to);
+            return Err(raft::Error::Store(
+                StorageError::SnapshotTemporarilyUnavailable,
+            ));
+        }
         if !self.initial_flushed() {
             info!("shard has not flushed for generating snapshot"; "region" => self.tag(), "to" => to);
             self.snapshot_not_ready_peers.borrow_mut().insert(to);
@@ -505,6 +566,13 @@ impl raft::Storage for PeerStorage {
             ));
         }
         let snap_index = self.snapshot_index();
+        // Metadata must describe a baseline at or above the retained prefix.
+        // Otherwise installing it would leave a gap before the log suffix.
+        if snap_index < self.truncated_index() {
+            return Err(raft::Error::Store(
+                StorageError::SnapshotTemporarilyUnavailable,
+            ));
+        }
         if snap_index < request_index {
             info!("requesting index is too high"; "region" => self.tag(),
                 "request_index" => request_index, "snap_index" => snap_index);
@@ -517,7 +585,56 @@ impl raft::Storage for PeerStorage {
 
         let mut snap = eraftpb::Snapshot::default();
         let change_set = self.shard_meta.as_ref().unwrap().to_change_set();
-        let snap_data = encode_snap_data(self.region(), &change_set);
+        if self.engines.kv.get_dfs().immutable_gc_enabled() {
+            let mut planned_root = rfengine::WriteBatch::new();
+            let planned = super::witness_drain::DrainOwnerRecord::durable_snapshot_owner(
+                &self.engines.raft,
+                self.get_region_id(),
+            )
+            .and_then(|owner| {
+                if owner.is_some()
+                    && target.is_none_or(|peer| {
+                        peer.get_is_witness() || peer.get_role() != metapb::PeerRole::Voter
+                    })
+                {
+                    return Ok(super::file_refs::RecoverySnapshotPlan::Blocked);
+                }
+                super::file_refs::plan_recovery_snapshot_pin(
+                    &self.engines.raft,
+                    &mut planned_root,
+                    self.get_region_id(),
+                    to,
+                    snap_index,
+                    &change_set,
+                    owner,
+                )
+            });
+            if matches!(
+                planned,
+                Ok(super::file_refs::RecoverySnapshotPlan::Blocked) | Err(_)
+            ) {
+                warn!(
+                    "recovery snapshot root is not admissible";
+                    "region" => self.tag(),
+                    "to" => to,
+                    "plan" => ?planned,
+                );
+                self.snapshot_not_ready_peers.borrow_mut().insert(to);
+                return Err(raft::Error::Store(
+                    StorageError::SnapshotTemporarilyUnavailable,
+                ));
+            }
+        }
+        // The outgoing message path pins immutable DFS roots in the same
+        // Ready batch and delays MsgSnapshot until that batch is durable.
+        // Writing here would bypass an active Store owner and could send a
+        // snapshot whose reference root was not covered by its finite ticket.
+        let snap_data = if target_is_witness {
+            WITNESS_SNAPSHOT_COUNTER_VEC.generate.inc();
+            encode_log_only_snap_data(self.region(), &change_set)
+        } else {
+            encode_snap_data(self.region(), &change_set)
+        };
         snap.set_data(snap_data);
         let mut snap_meta = eraftpb::SnapshotMetadata::default();
         snap_meta.set_index(snap_index);
@@ -536,12 +653,14 @@ impl PeerStorage {
         region: metapb::Region,
         peer_id: u64,
         store_id: u64,
+        is_witness: bool,
         read_scheduler: Scheduler<ReadTask>,
     ) -> Result<PeerStorage> {
+        super::file_refs::ensure_immutable_gc_mode(&engines.raft, engines.kv.get_dfs().as_ref())?;
         let keyspace_id =
             ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()).unwrap_or_default();
         let raft_state = init_raft_state(&engines.raft, peer_id, &region)?;
-        let apply_state = init_apply_state(&engines.kv, &region);
+        let apply_state = init_apply_state(&engines, &region, peer_id, is_witness)?;
         let truncated_state = init_truncated_state(&engines.raft, peer_id, &region);
         let mut shard_meta: Option<ShardMeta> = None;
         if apply_state.applied_index > 0 {
@@ -549,15 +668,30 @@ impl PeerStorage {
             if let Some(parent) = &meta.parent {
                 engines.raft.add_dependent(parent.id, meta.id);
             }
-            meta.recover_txn_file_locks_from_kv(&engines.kv);
-            meta.fix_table_meta_offset(&engines.kv);
+            if !is_witness {
+                meta.recover_txn_file_locks_from_kv(&engines.kv);
+                meta.fix_table_meta_offset(&engines.kv);
+            }
+            super::file_refs::protect_restarted_peer(&engines, peer_id, &meta)?;
             shard_meta = Some(meta);
         }
         let last_term = init_last_term(&engines, peer_id, &region, raft_state)?;
         validate_states(peer_id, &region, &raft_state, &apply_state)?;
+        let witness_budget_index = match engines
+            .raft
+            .get_state(peer_id, super::witness_log_budget::REQUIRED_KEY)
+        {
+            Some(value) if value.len() == 8 && LittleEndian::read_u64(&value) > 0 => {
+                Some(LittleEndian::read_u64(&value))
+            }
+            Some(_) => return Err(box_err!("invalid witness budget adoption marker")),
+            None => None,
+        };
         Ok(PeerStorage {
             engines,
             peer_id,
+            fetch_generation: Uuid::new_v4(),
+            witness_budget_index,
             store_id,
             region,
             keyspace_id,
@@ -568,6 +702,7 @@ impl PeerStorage {
             last_term,
             snap_state: SnapState::Relax,
             shard_meta,
+            pending_metadata_ready: 0,
             restored_snapshot: None,
             on_apply_snapshot_msgs: vec![],
             snapshot_not_ready_peers: RefCell::default(),
@@ -579,6 +714,105 @@ impl PeerStorage {
 
     pub(crate) fn tag(&self) -> PeerTag {
         PeerTag::new(self.store_id, RegionIdVer::from_region(&self.region))
+    }
+
+    /// Returns the recoverable prefix for LogOnly GC. The control cursor is
+    /// not a data boundary: only a persisted, initial-flushed ShardMeta can
+    /// prove that shared DFS files replace the removed data log entries.
+    pub(crate) fn witness_gc_limit(&self) -> Option<u64> {
+        self.recovery_checkpoint_index()
+            .map(|index| index.min(self.applied_index()))
+    }
+
+    /// Shared-DFS baseline whose metadata has crossed the ordinary Ready
+    /// durability barrier. Callers must also cap it by their independent Raft
+    /// commit/persisted and ordered apply cursors before sending a snapshot.
+    pub(crate) fn recovery_checkpoint_index(&self) -> Option<u64> {
+        if self.pending_metadata_ready != 0
+            || self.is_applying_snapshot()
+            || !self.region_match_preprocessed()
+        {
+            return None;
+        }
+        let meta = self.shard_meta.as_ref()?;
+        if !meta.initial_flushed() {
+            return None;
+        }
+        Some(meta.data_sequence)
+    }
+
+    /// Durable metadata for recovery-only owner retirement or handoff. Unlike
+    /// a snapshot/GC checkpoint, this retains the entire parent lineage and
+    /// every log; an initial flush is deliberately not required. Metadata
+    /// still must cross the same Ready barrier before ownership can move.
+    pub(crate) fn recovery_metadata_index(&self) -> Option<u64> {
+        if self.pending_metadata_ready != 0
+            || self.is_applying_snapshot()
+            || !self.region_match_preprocessed()
+        {
+            return None;
+        }
+        self.data_persisted_log_index()
+    }
+
+    /// Build the checkpointed LogOnly truncation without advancing the live
+    /// cursor. An owner must fund this exact batch before committing the plan.
+    pub(crate) fn plan_witness_raft_log_gc(
+        &self,
+        wb: &mut rfengine::WriteBatch,
+        requested: u64,
+    ) -> Option<RaftTruncatedState> {
+        let limit = self.witness_gc_limit()?;
+        let index = requested.min(limit);
+        if index <= self.truncated_index() {
+            return None;
+        }
+        let term = raft::Storage::term(self, index).unwrap();
+        let truncated_state = RaftTruncatedState {
+            truncated_index: index,
+            truncated_index_term: term,
+        };
+        // Metadata, Region state and control cursor must survive or disappear
+        // with the truncation record on restart.
+        write_engine_meta(wb, self.peer_id, self.shard_meta.as_ref().unwrap());
+        write_peer_state(wb, self.peer_id, &self.region, PeerState::Normal, None);
+        self.write_witness_apply_state(wb);
+        wb.truncate_raft_log(self.peer_id, self.get_region_id(), self.keyspace_id, index);
+        wb.set_state(
+            self.peer_id,
+            self.get_region_id(),
+            self.keyspace_id,
+            RAFT_TRUNCATED_STATE_KEY,
+            &truncated_state.marshal(),
+        );
+        Some(truncated_state)
+    }
+
+    /// Advance the live LogOnly GC cursor after its prospective batch is
+    /// funded. The caller publishes that batch as one ordered IO task.
+    pub(crate) fn commit_witness_raft_log_gc(&mut self, truncated_state: RaftTruncatedState) {
+        assert!(truncated_state.truncated_index > self.truncated_index());
+        self.truncated_state = truncated_state;
+        info!(
+            "{} truncate witness raft logs to {}, term {}, data boundary {}, control {}",
+            self.tag(),
+            truncated_state.truncated_index,
+            truncated_state.truncated_index_term,
+            self.snapshot_index(),
+            self.applied_index()
+        );
+    }
+
+    /// Persists the control cursor and its metadata in the same batch as the
+    /// truncation record. rfengine replays this batch atomically on restart.
+    pub(crate) fn truncate_witness_raft_log(
+        &mut self,
+        wb: &mut rfengine::WriteBatch,
+        requested: u64,
+    ) {
+        if let Some(plan) = self.plan_witness_raft_log_gc(wb, requested) {
+            self.commit_witness_raft_log_gc(plan);
+        }
     }
 
     pub(crate) fn truncate_raft_log(
@@ -608,6 +842,14 @@ impl PeerStorage {
                 rwb.set_state(peer_id, region_id, self.keyspace_id, k, &[]);
                 true
             });
+        // A previous preprocessing pass in this batch may have introduced a
+        // version key that is not visible in rfengine yet. Clear that pending
+        // image too, otherwise installing a snapshot can resurrect stale meta.
+        let mut pending_keys = Vec::new();
+        rwb.iterate_peer_states_bytes(peer_id, |key, _| pending_keys.push(key.clone()));
+        for key in pending_keys {
+            rwb.set_state(peer_id, region_id, self.keyspace_id, &key, &[]);
+        }
         if truncate_logs {
             self.truncate_raft_log(rwb, rfengine::TRUNCATE_ALL_INDEX, self.raft_state.term);
         }
@@ -736,6 +978,14 @@ impl PeerStorage {
         let start = tikv_util::time::Instant::now_coarse();
         let mut res = None;
         let prev_raft_state = self.raft_state;
+        if self
+            .region()
+            .get_peers()
+            .iter()
+            .any(|peer| peer.get_id() == self.peer_id && peer.get_is_witness())
+        {
+            self.pending_metadata_ready = ready.number();
+        }
         if !ready.snapshot().is_empty() {
             let prev_region = self.region().clone();
             self.restore_snapshot(ready, ctx).unwrap();
@@ -777,6 +1027,14 @@ impl PeerStorage {
         res
     }
 
+    /// Makes metadata eligible for snapshot generation only after its IO batch
+    /// completes. An older callback must not release a newer metadata batch.
+    pub(crate) fn on_persist_ready(&mut self, ready_number: u64) {
+        if ready_number >= self.pending_metadata_ready {
+            self.pending_metadata_ready = 0;
+        }
+    }
+
     pub fn write_raft_state(&mut self, ctx: &mut RaftContext) {
         debug!("{} write raft state {:?}", self.tag(), self.raft_state);
         write_raft_state(
@@ -794,7 +1052,7 @@ impl PeerStorage {
             ready.number()
         );
         let snap = ready.snapshot();
-        let (region, change_set) = decode_snap_data(snap.get_data())?;
+        let (region, change_set, encoded_mode) = decode_snap_data_with_mode(snap.get_data())?;
         if region.get_id() != self.get_region_id() {
             return Err(box_err!(
                 "mismatch region id {} != {}",
@@ -802,12 +1060,43 @@ impl PeerStorage {
                 self.get_region_id()
             ));
         }
+        let target = region
+            .get_peers()
+            .iter()
+            .find(|peer| peer.get_id() == self.peer_id && peer.get_store_id() == self.store_id)
+            .ok_or_else(|| {
+                crate::Error::Other(box_err!(
+                    "snapshot does not contain local peer {}",
+                    self.peer_id
+                ))
+            })?;
+        ctx.cfg.store_capability.check_peer(target)?;
+        let local_is_witness = target.get_is_witness();
+        if encoded_mode == SnapshotMode::LogOnly && !local_is_witness {
+            return Err(box_err!(
+                "full peer {} can not restore a LogOnly snapshot",
+                self.tag()
+            ));
+        }
+        // A new witness may receive a legacy full snapshot from an older
+        // sender during a rolling upgrade. Its local capability is the source
+        // of truth: restore only the metadata and control cursor.
+        let restore_mode = if local_is_witness {
+            SnapshotMode::LogOnly
+        } else {
+            SnapshotMode::Full
+        };
+        self.fetch_generation = Uuid::new_v4();
+        self.async_fetch_results.borrow_mut().clear();
         // If the region is created by raft message, parent_id is always None, but it's
         // possible a split request is applied lately and added it to the
         // dependent, so we avoid adding dependent when splitting regions by
         // checking peer existence to handle such a case.
         if let Some(parent_id) = self.parent_id() {
-            ctx.remove_dependent(parent_id, self.get_region_id());
+            // Keep the parent pinned until the replacement checkpoint and its
+            // DFS references are durable, just like an initial-flush ChangeSet.
+            ctx.remove_dependents
+                .push((parent_id, self.get_region_id()));
         }
         if self.is_initialized() {
             // we can only delete the old data when the peer is initialized.
@@ -829,14 +1118,92 @@ impl PeerStorage {
         self.last_term = last_term;
         self.apply_state.applied_index = last_index;
         self.apply_state.applied_index_term = last_term;
+        ctx.dfs_file_adoptions.push(change_set.clone());
         let shard_meta = ShardMeta::new(self.store_id, &change_set);
         write_engine_meta(&mut ctx.raft_wb, self.peer_id, &shard_meta);
         self.truncate_raft_log(&mut ctx.raft_wb, last_index, last_term);
         self.shard_meta = Some(shard_meta);
         self.region = region;
         self.snap_state = SnapState::Applying;
-        self.restored_snapshot = Some(Box::new((change_set, ready.number())));
+        if restore_mode == SnapshotMode::LogOnly {
+            WITNESS_SNAPSHOT_COUNTER_VEC.restore.inc();
+            self.write_witness_apply_state(&mut ctx.raft_wb);
+        }
+        self.restored_snapshot = Some(Box::new(RestoredSnapshot {
+            change_set,
+            ready_number: ready.number(),
+            mode: restore_mode,
+        }));
         Ok(())
+    }
+
+    pub(crate) fn write_witness_apply_state(&self, wb: &mut rfengine::WriteBatch) {
+        self.write_witness_apply_state_for(wb, &self.apply_state);
+    }
+
+    /// Encode a prospective control cursor before publishing it in memory.
+    /// Owner-backed state-only writes must be funded from this exact image.
+    pub(crate) fn write_witness_apply_state_for(
+        &self,
+        wb: &mut rfengine::WriteBatch,
+        apply_state: &RaftApplyState,
+    ) {
+        let keyspace_id = self
+            .shard_meta
+            .as_ref()
+            .map(|meta| meta.range.keyspace_id)
+            .unwrap_or(self.keyspace_id);
+        wb.set_state(
+            self.peer_id,
+            self.get_region_id(),
+            keyspace_id,
+            WITNESS_APPLY_STATE_KEY,
+            &apply_state.marshal(),
+        );
+    }
+
+    /// Earliest unapplied entry requiring the witness log budget marker.
+    pub fn witness_budget_index(&self) -> Option<u64> {
+        self.witness_budget_index
+    }
+
+    pub(crate) fn witness_budget_required(&self) -> bool {
+        self.witness_budget_index.is_some()
+    }
+
+    pub(crate) fn note_witness_budget(&mut self, index: u64) {
+        if index > self.apply_state.applied_index {
+            self.witness_budget_index = Some(
+                self.witness_budget_index
+                    .map_or(index, |old| old.min(index)),
+            );
+        }
+    }
+
+    pub(crate) fn maybe_clear_witness_budget(&mut self, wb: &mut rfengine::WriteBatch) {
+        if self
+            .witness_budget_index
+            .is_some_and(|index| self.applied_index() >= index)
+            && !self
+                .region()
+                .get_peers()
+                .iter()
+                .any(|peer| peer.get_is_witness())
+            && !self
+                .get_preprocessed_region()
+                .get_peers()
+                .iter()
+                .any(|peer| peer.get_is_witness())
+        {
+            self.witness_budget_index = None;
+            wb.set_state(
+                self.peer_id,
+                self.get_region_id(),
+                self.keyspace_id,
+                super::witness_log_budget::REQUIRED_KEY,
+                &[],
+            );
+        }
     }
 
     fn append(&mut self, entries: Vec<eraftpb::Entry>, raft_wb: &mut rfengine::WriteBatch) {
@@ -844,7 +1211,19 @@ impl PeerStorage {
             return;
         }
         for e in &entries {
+            if super::witness_log_budget::entry_adds_witness(e) {
+                self.note_witness_budget(e.index);
+            }
             raft_wb.append_raft_log(self.peer_id, self.get_region_id(), self.keyspace_id, e);
+        }
+        if let Some(index) = self.witness_budget_index {
+            raft_wb.set_state(
+                self.peer_id,
+                self.get_region_id(),
+                self.keyspace_id,
+                super::witness_log_budget::REQUIRED_KEY,
+                &index.to_le_bytes(),
+            );
         }
         let last_entry = entries.last().unwrap();
         self.raft_state.last_index = last_entry.get_index();
@@ -880,6 +1259,15 @@ impl PeerStorage {
     }
 
     pub(crate) fn get_encryption_state(&self) -> EncryptionState {
+        // W persists opaque encryption properties for Full recovery, but never
+        // opens the data files. Rebuilding it must not resolve keys either.
+        if self.region.get_peers().iter().any(|peer| {
+            peer.get_id() == self.peer_id
+                && peer.get_store_id() == self.store_id
+                && peer.get_is_witness()
+        }) {
+            return EncryptionState::Disabled;
+        }
         let Some(meta) = self.shard_meta.as_ref() else {
             return EncryptionState::Disabled;
         };
@@ -947,16 +1335,26 @@ fn init_raft_state(
     Ok(rs)
 }
 
-fn init_apply_state(kv_engine: &kvengine::Engine, region: &metapb::Region) -> RaftApplyState {
+fn init_apply_state(
+    engines: &Engines,
+    region: &metapb::Region,
+    peer_id: u64,
+    is_witness: bool,
+) -> Result<RaftApplyState> {
     if region.get_peers().is_empty() {
-        return RaftApplyState::new(0, 0);
+        return Ok(RaftApplyState::new(0, 0));
     }
-    if let Some(shard) = kv_engine.get_shard(region.get_id()) {
+    if is_witness {
+        if let Some(state) = load_witness_apply_state(&engines.raft, peer_id)? {
+            return Ok(state);
+        }
+    }
+    if let Some(shard) = engines.kv.get_shard(region.get_id()) {
         let mut term_bin = shard.get_property(TERM_KEY).unwrap();
         let applied_index = shard.get_write_sequence();
-        return RaftApplyState::new(applied_index, term_bin.get_u64_le());
+        return Ok(RaftApplyState::new(applied_index, term_bin.get_u64_le()));
     }
-    RaftApplyState::new(RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM)
+    Ok(RaftApplyState::new(RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM))
 }
 
 fn init_truncated_state(
@@ -994,6 +1392,13 @@ fn init_last_term(
     let term = engines.raft.get_term(peer_id, last_index);
     if let Some(term) = term {
         return Ok(term);
+    }
+    // GC can remove the entire retained suffix. W has no kvengine Shard to
+    // recover the last term from; the atomic truncation record owns it.
+    if let Some(state) = load_raft_truncated_state(&engines.raft, peer_id) {
+        if state.get_index() == last_index {
+            return Ok(state.get_term());
+        }
     }
     if let Some(shard) = engines.kv.get_shard(region.get_id()) {
         let term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
@@ -1038,6 +1443,12 @@ pub fn write_peer_state(
     peer_state: PeerState,
     merge_state: Option<MergeState>,
 ) {
+    if region.get_peers().iter().any(|peer| peer.get_is_witness()) {
+        // Protect the whole Region, including Full peers, before publishing
+        // membership or snapshot metadata. This survives removal and restart.
+        raft_wb.set_state(0, 0, 0, rfengine::WITNESS_DFS_GC_FENCE_KEY, &[1]);
+    }
+
     let store_id = region
         .get_peers()
         .iter()
@@ -1303,28 +1714,102 @@ pub fn load_engine_meta_from_wb(
 }
 
 pub fn encode_snap_data(region: &metapb::Region, change_set: &kvenginepb::ChangeSet) -> Bytes {
+    encode_snap_data_with_mode(region, change_set, SnapshotMode::Full)
+}
+
+pub(crate) fn encode_log_only_snap_data(
+    region: &metapb::Region,
+    change_set: &kvenginepb::ChangeSet,
+) -> Bytes {
+    encode_snap_data_with_mode(region, change_set, SnapshotMode::LogOnly)
+}
+
+fn encode_snap_data_with_mode(
+    region: &metapb::Region,
+    change_set: &kvenginepb::ChangeSet,
+    mode: SnapshotMode,
+) -> Bytes {
     let size1 = region.compute_size() as usize;
     let size2 = change_set.compute_size() as usize;
-    let mut buf = BytesMut::with_capacity(4 + size1 + 4 + size2);
+    let trailer_size = if mode == SnapshotMode::LogOnly {
+        LOG_ONLY_SNAPSHOT_TRAILER.len()
+    } else {
+        0
+    };
+    let mut buf = BytesMut::with_capacity(4 + size1 + 4 + size2 + trailer_size);
     buf.put_u32_le(size1 as u32);
     buf.extend_from_slice(&region.write_to_bytes().unwrap());
     buf.put_u32_le(size2 as u32);
     buf.extend_from_slice(&change_set.write_to_bytes().unwrap());
+    if mode == SnapshotMode::LogOnly {
+        buf.extend_from_slice(LOG_ONLY_SNAPSHOT_TRAILER);
+    }
     buf.freeze()
 }
 
 pub fn decode_snap_data(data: &[u8]) -> Result<(metapb::Region, kvenginepb::ChangeSet)> {
+    let (region, change_set, _) = decode_snap_data_with_mode(data)?;
+    Ok((region, change_set))
+}
+
+fn decode_snap_data_with_mode(
+    data: &[u8],
+) -> Result<(metapb::Region, kvenginepb::ChangeSet, SnapshotMode)> {
+    if data.len() < 8 {
+        return Err(box_err!("invalid snapshot data: {} bytes", data.len()));
+    }
     let mut offset = 0;
-    let size1 = LittleEndian::read_u32(data) as usize;
+    let size1 = LittleEndian::read_u32(&data[offset..]) as usize;
     offset += 4;
+    let Some(region_end) = offset.checked_add(size1).filter(|end| *end <= data.len()) else {
+        return Err(box_err!("invalid snapshot region size {}", size1));
+    };
     let mut region = metapb::Region::default();
-    region.merge_from_bytes(&data[offset..(offset + size1)])?;
-    offset += size1;
+    region.merge_from_bytes(&data[offset..region_end])?;
+    offset = region_end;
+    if data.len().saturating_sub(offset) < 4 {
+        return Err(box_err!("snapshot data misses change-set size"));
+    }
     let size2 = LittleEndian::read_u32(&data[offset..]) as usize;
     offset += 4;
+    let Some(change_set_end) = offset.checked_add(size2).filter(|end| *end <= data.len()) else {
+        return Err(box_err!("invalid snapshot change-set size {}", size2));
+    };
     let mut change_set = kvenginepb::ChangeSet::default();
-    change_set.merge_from_bytes(&data[offset..(offset + size2)])?;
-    Ok((region, change_set))
+    change_set.merge_from_bytes(&data[offset..change_set_end])?;
+    let trailer = &data[change_set_end..];
+    let mode = if trailer.is_empty() {
+        SnapshotMode::Full
+    } else if trailer == LOG_ONLY_SNAPSHOT_TRAILER {
+        SnapshotMode::LogOnly
+    } else {
+        return Err(box_err!("invalid snapshot trailer"));
+    };
+    Ok((region, change_set, mode))
+}
+
+/// Loads a witness peer's durable control apply cursor from rfengine.
+///
+/// A malformed cursor is reported as an error so startup does not silently
+/// replay from the initial index after raft logs may already have been
+/// compacted.
+pub fn load_witness_apply_state(
+    raft: &rfengine::RfEngine,
+    peer_id: u64,
+) -> Result<Option<RaftApplyState>> {
+    let Some(data) = raft.get_state(peer_id, WITNESS_APPLY_STATE_KEY) else {
+        return Ok(None);
+    };
+    if data.len() != 16 {
+        return Err(box_err!(
+            "invalid witness apply state length {} for peer {}",
+            data.len(),
+            peer_id
+        ));
+    }
+    let mut state = RaftApplyState::default();
+    state.unmarshal(&data);
+    Ok(Some(state))
 }
 
 pub fn load_last_peer_state(raft: &rfengine::RfEngine, peer_id: u64) -> Option<RegionLocalState> {
@@ -1449,4 +1934,96 @@ fn validate_states(
             "commit" => commit_index);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_recovery_metadata_preserves_parent_without_becoming_a_gc_checkpoint() {
+        tikv_util::thread_group::set_properties(Some(
+            tikv_util::thread_group::GroupProperties::default(),
+        ));
+        let (engines, directory) = crate::store::tests::new_test_engines();
+        let region = crate::store::initial_region(1, 1, 1);
+        let mut fsm = crate::store::tests::new_test_peer_fsm(engines.clone(), &region).unwrap();
+        let storage = fsm.peer.mut_store();
+        let index = storage.recovery_checkpoint_index().unwrap();
+        let mut parent = storage.shard_meta.as_ref().unwrap().clone();
+        parent.id = 10;
+        storage.shard_meta.as_mut().unwrap().parent = Some(Box::new(parent));
+        assert_eq!(storage.recovery_metadata_index(), Some(index));
+        assert_eq!(storage.recovery_checkpoint_index(), None);
+        assert_eq!(storage.witness_gc_limit(), None);
+
+        // Even metadata-preserving retirement cannot use a pending Ready or
+        // a topology image that has not reached the installed peer epoch.
+        storage.pending_metadata_ready = 1;
+        assert_eq!(storage.recovery_metadata_index(), None);
+        storage.pending_metadata_ready = 0;
+        let mut newer_region = region;
+        newer_region.mut_region_epoch().set_version(2);
+        storage.preprocessed_region = Some(newer_region);
+        assert_eq!(storage.recovery_metadata_index(), None);
+        storage.preprocessed_region = None;
+        assert_eq!(storage.recovery_metadata_index(), Some(index));
+        assert_eq!(
+            storage
+                .shard_meta
+                .as_ref()
+                .unwrap()
+                .parent
+                .as_ref()
+                .unwrap()
+                .id,
+            10
+        );
+        tikv_util::thread_group::mark_shutdown();
+        drop(fsm);
+        drop(engines);
+        drop(directory);
+    }
+
+    #[test]
+    fn test_witness_recovers_last_term_when_gc_removes_entire_suffix() {
+        let (engines, _dir) = crate::store::tests::new_test_engines();
+        let mut wb = rfengine::WriteBatch::new();
+        let truncated = RaftTruncatedState {
+            truncated_index: 10,
+            truncated_index_term: 7,
+        };
+        wb.truncate_raft_log(1, 1, 0, 10);
+        wb.set_state(1, 1, 0, RAFT_TRUNCATED_STATE_KEY, &truncated.marshal());
+        engines.raft.write(wb).unwrap();
+        let region = crate::store::initial_region(1, 1, 1);
+        let state = RaftState {
+            last_index: 10,
+            ..Default::default()
+        };
+        assert_eq!(init_last_term(&engines, 1, &region, state).unwrap(), 7);
+    }
+
+    #[test]
+    fn test_snapshot_mode_round_trip_and_validation() {
+        let mut region = metapb::Region::default();
+        region.set_id(11);
+        let mut change_set = kvenginepb::ChangeSet::default();
+        change_set.set_shard_id(11);
+
+        let full = encode_snap_data(&region, &change_set);
+        let (decoded_region, decoded_change_set, mode) = decode_snap_data_with_mode(&full).unwrap();
+        assert_eq!(decoded_region.get_id(), 11);
+        assert_eq!(decoded_change_set.get_shard_id(), 11);
+        assert_eq!(mode, SnapshotMode::Full);
+
+        let log_only = encode_log_only_snap_data(&region, &change_set);
+        let (_, _, mode) = decode_snap_data_with_mode(&log_only).unwrap();
+        assert_eq!(mode, SnapshotMode::LogOnly);
+
+        let mut invalid = full.to_vec();
+        invalid.extend_from_slice(b"unknown snapshot mode");
+        decode_snap_data_with_mode(&invalid).unwrap_err();
+        decode_snap_data_with_mode(&[0; 7]).unwrap_err();
+    }
 }

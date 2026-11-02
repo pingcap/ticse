@@ -244,6 +244,15 @@ impl<T: Simulator> Cluster<T> {
         Ok(())
     }
 
+    /// Installs a shared DFS before the test cluster creates any engines.
+    pub fn set_dfs(&mut self, dfs: Arc<dyn Dfs>) {
+        assert!(
+            self.engines.is_empty(),
+            "DFS must be configured before bootstrap"
+        );
+        self.dfs = dfs;
+    }
+
     fn create_engine(&mut self) -> (Engines, TempDir) {
         let dir = test_util::temp_dir("test_node_", self.cfg.prefer_mem);
         let master_key = self
@@ -272,6 +281,26 @@ impl<T: Simulator> Cluster<T> {
         for _ in 0..self.count {
             engines.push(self.create_engine());
         }
+        engines
+    }
+
+    /// Creates one engine per fixed Store with its immutable local capability.
+    /// This keeps test bootstrap faithful to production, where a LogOnly Store
+    /// opens RFEngine with physical IO admission before raftstore starts.
+    pub fn create_engines_with_store_capabilities(
+        &mut self,
+        capabilities: &[rfstore::store::StoreCapability],
+    ) -> Vec<(Engines, TempDir)> {
+        assert_eq!(capabilities.len(), self.count);
+        let configured = self.cfg.raft_store.store_capability;
+        let engines = capabilities
+            .iter()
+            .map(|capability| {
+                self.cfg.raft_store.store_capability = *capability;
+                self.create_engine()
+            })
+            .collect();
+        self.cfg.raft_store.store_capability = configured;
         engines
     }
 
@@ -754,6 +783,7 @@ impl<T: Simulator> Cluster<T> {
             .unwrap();
         for id in self.engines.keys() {
             let mut store = new_store(*id, "".to_owned());
+            store.set_log_only_protocol_version(rfstore::store::LOG_ONLY_PROTOCOL_VERSION);
             if let Some(labels) = self.labels.get(id) {
                 for (key, value) in labels.iter() {
                     store.labels.push(StoreLabel {
@@ -1106,9 +1136,23 @@ impl<T: Simulator> Cluster<T> {
         self.async_request(req)
     }
 
+    /// Waits for the write, including a fresh witness's bounded admission
+    /// backoff.
     pub fn must_put(&mut self, key: &[u8], value: &[u8]) {
-        if let Err(e) = self.put_custom(key, new_put_cmd(key, value)) {
-            panic!("has error: {:?}", e);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match self.put_custom(key, new_put_cmd(key, value)) {
+                Ok(_) => return,
+                Err(error)
+                    if error.has_server_is_busy()
+                        && error.get_server_is_busy().get_reason()
+                            == "witness retained-log pressure"
+                        && Instant::now() < deadline =>
+                {
+                    sleep_ms(10);
+                }
+                Err(error) => panic!("has error: {:?}", error),
+            }
         }
     }
 

@@ -375,7 +375,7 @@ impl SchemaRunner {
                 );
             }
         }));
-        let msg = StoreMsg::GenerateEngineChangeSet(cs, cb);
+        let msg = StoreMsg::GenerateEngineChangeSet(kvengine::EngineMetaChange::new(cs), cb);
         if let Err(e) = self.router.store_sender.send(msg) {
             error!("{} update storage class: send failed: {:?}", tag, e);
             return false;
@@ -881,7 +881,7 @@ mod tests {
         first.set_property(STORAGE_CLASS_KEY, &ia_spec);
         replacement.set_property(STORAGE_CLASS_KEY, &ia_spec);
         runner.run(storage_class_task(&first));
-        next_proposal();
+        let _ = next_proposal();
         runner.run(storage_class_task(&replacement));
         replacement.set_property(STORAGE_CLASS_KEY, &StorageClassSpec::default().marshal());
         assert_eq!(status(replacement.id, StorageClass::Standard), 0);

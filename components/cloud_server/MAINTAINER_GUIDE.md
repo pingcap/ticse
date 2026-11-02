@@ -335,6 +335,12 @@ Key behaviors.
 - If the cluster id in StoreIdent mismatches PD, startup fails.
 - If StoreIdent is missing, a new store id is allocated.
 - The store id is also set on kvengine and rfengine.
+- Explicit Full/LogOnly Store capability is checked before KV recovery and
+  persisted before PD registration. Node generates its reserved capability label
+  from local configuration; a LogOnly Store cannot bootstrap the first data Region.
+- The Full-only `/unsafe_recover/clear` protocol preflights every selected Region
+  and rejects any containing LogOnly peers. Absence of a KV Shard does not mean a
+  live witness is blacklisted; resetting its log without its control cursor is unsafe.
 
 ### Cluster bootstrap
 If the cluster is not bootstrapped, the first store may bootstrap it.
@@ -465,6 +471,10 @@ IO metrics flusher.
 ### Kubernetes disk capacity check
 On Kubernetes, startup checks disk capacity for the data dir.
 If capacity is too low, startup fails fast.
+Legacy and Full Stores keep the 50 GiB mount sanity floor. A LogOnly Store uses
+a 4 GiB floor so a separately mounted 5 GiB data volume can pass after
+filesystem overhead. This check does not reserve free space or prove a PVC's
+actual quota; Raft log volumes and physical IO admission are separate.
 
 Why this exists.
 - Prevents booting a pod before volumes are properly mounted.
@@ -1088,7 +1098,13 @@ Storage engine operations.
   `rfengine.lightweight-backup` field; there is no DFS-worker-specific POST.
 - Restore shard (ChangeSet based).
 - Online snapshot Store prepare and full-CF Region capture.
-- Metadata-only typed Region file-reference dumps.
+- Metadata-only typed Region file-reference dumps. `/kvengine/gc_file_refs`
+  includes identity/version and Full/W references from kvengine and raft db.
+  It advertises immutable-GC mode and includes durable outgoing-snapshot roots.
+  Upgraded GC tools may collect W namespaces with immutable protection enabled;
+  legacy `/kvengine/files` stays fenced after peer removal or restart. Callers
+  must not interpret failures, unsupported versions or mode mismatches as empty
+  inventories.
 - DFS file read and write helpers.
 - Columnar build and cleanup.
 - Storage-class status counts local replicas whose immediate tier matches the

@@ -1,16 +1,35 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-use std::fmt;
+use std::{fmt, sync::mpsc::SyncSender};
 
+use fail::fail_point;
 use raft::GetEntriesContext;
 use rfengine::RfEngine;
 use tikv_util::worker::Runnable;
 
-use crate::store::peer_storage::RaftlogFetchResult;
+use crate::store::{
+    peer_storage::RaftlogFetchResult,
+    witness_suffix::{WitnessSuffixFetch, WitnessSuffixRequest},
+};
 
 /// Task for async raft log reading.
 pub enum ReadTask {
+    /// Filesystem sampling stays off the Raft FSM and never consults PD.
+    WitnessResources {
+        peer_id: u64,
+        checkpoint_index: u64,
+        #[cfg(any(test, feature = "testexport"))]
+        disk_stats_for_test: Option<(u64, u64)>,
+        callback:
+            Box<dyn FnOnce(Option<rfengine::RetainedLogUsage>, Option<u64>, Option<u64>) + Send>,
+    },
+    /// Read-only follower-W evidence. Its caller-owned reply channel is
+    /// independent of the Store and Peer receivers paused by pre-step.
+    WitnessSuffixEvidence {
+        request: WitnessSuffixRequest,
+        completion: SyncSender<WitnessSuffixFetch>,
+    },
     FetchLogs {
         region_id: u64,
         peer_id: u64,
@@ -20,12 +39,27 @@ pub enum ReadTask {
         max_size: usize,
         tried_cnt: usize,
         term: u64,
+        generation: uuid::Uuid,
     },
 }
 
 impl fmt::Display for ReadTask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ReadTask::WitnessResources {
+                peer_id,
+                checkpoint_index,
+                ..
+            } => {
+                write!(
+                    f,
+                    "WitnessResources(peer_id={}, checkpoint_index={})",
+                    peer_id, checkpoint_index
+                )
+            }
+            ReadTask::WitnessSuffixEvidence { request, .. } => {
+                write!(f, "WitnessSuffixEvidence({request})")
+            }
             ReadTask::FetchLogs {
                 region_id,
                 peer_id,
@@ -66,6 +100,53 @@ impl<N> ReadRunner<N>
 where
     N: AsyncReadNotifier,
 {
+    fn witness_resources(
+        &self,
+        peer_id: u64,
+        checkpoint_index: u64,
+        #[cfg(any(test, feature = "testexport"))] disk_stats_for_test: Option<(u64, u64)>,
+    ) -> (Option<rfengine::RetainedLogUsage>, Option<u64>, Option<u64>) {
+        fail_point!("witness_resource_sample_unknown", |_| (None, None, None));
+        let usage = self
+            .raft_engine
+            .retained_log_usage_after(peer_id, checkpoint_index)
+            .ok();
+        // Both the rlog/WAL data directory and an independent sync WAL
+        // mount must have recovery headroom. Never use KV disk stats.
+        let directories = self
+            .raft_engine
+            .db_dir()
+            .into_iter()
+            .chain(self.raft_engine.sync_wal_dirs());
+        let samples = directories
+            .map(|path| {
+                #[cfg(any(test, feature = "testexport"))]
+                let disk_stats = disk_stats_for_test.map(Ok).unwrap_or_else(|| {
+                    tikv_util::sys::disk::get_disks_stats(&[path.to_path_buf()])
+                });
+                #[cfg(not(any(test, feature = "testexport")))]
+                let disk_stats = tikv_util::sys::disk::get_disks_stats(&[path.to_path_buf()]);
+                disk_stats.and_then(|(capacity, available)| {
+                    if capacity == 0 || available > capacity {
+                        return Err(std::io::Error::other("invalid raft disk capacity sample"));
+                    }
+                    let used = capacity - available;
+                    let used_percent =
+                        (u128::from(used) * 100).div_ceil(u128::from(capacity)) as u64;
+                    Ok((available, used_percent.min(100)))
+                })
+            })
+            .collect::<std::io::Result<Vec<_>>>()
+            .ok();
+        let available = samples
+            .as_ref()
+            .and_then(|samples| samples.iter().map(|(available, _)| *available).min());
+        let used_percent = samples
+            .as_ref()
+            .and_then(|samples| samples.iter().map(|(_, used)| *used).max());
+        (usage, available, used_percent)
+    }
+
     pub fn new(raft_engine: RfEngine, notifier: N) -> Self {
         ReadRunner {
             notifier,
@@ -82,6 +163,29 @@ where
 
     fn run(&mut self, task: ReadTask) {
         match task {
+            ReadTask::WitnessResources {
+                peer_id,
+                checkpoint_index,
+                #[cfg(any(test, feature = "testexport"))]
+                disk_stats_for_test,
+                callback,
+            } => {
+                let (usage, available, used_percent) = self.witness_resources(
+                    peer_id,
+                    checkpoint_index,
+                    #[cfg(any(test, feature = "testexport"))]
+                    disk_stats_for_test,
+                );
+                callback(usage, available, used_percent);
+            }
+            ReadTask::WitnessSuffixEvidence {
+                request,
+                completion,
+            } => {
+                // A full or dropped one-shot receiver is Unknown to its caller.
+                // Never block this worker on a paused Store or Peer receiver.
+                let _ = completion.try_send(request.fetch(&self.raft_engine));
+            }
             ReadTask::FetchLogs {
                 region_id,
                 peer_id,
@@ -91,6 +195,7 @@ where
                 context,
                 tried_cnt,
                 term,
+                generation,
             } => {
                 let mut ents = Vec::with_capacity((high - low) as usize);
                 let res = self.raft_engine.fetch_raft_entries_to(
@@ -118,6 +223,7 @@ where
                             hit_size_limit,
                             tried_cnt,
                             term,
+                            generation,
                         }),
                     },
                 );

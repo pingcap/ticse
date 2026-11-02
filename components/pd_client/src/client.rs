@@ -653,6 +653,11 @@ fn set_region_heartbeat_stats(req: &mut pdpb::RegionHeartbeatRequest, region_sta
     req.set_approximate_columnar_kv_size(region_stat.approximate_columnar_kv_size);
     req.set_cpu_usage(region_stat.cpu_usage);
     req.set_cpu_stats(region_stat.cpu_stats);
+    if let Some(status) = region_stat.recovery_status {
+        req.set_recovery_status(status);
+    } else {
+        req.clear_recovery_status();
+    }
     let mut interval = pdpb::TimeInterval::default();
     interval.set_start_timestamp(region_stat.last_report_ts.into_inner());
     interval.set_end_timestamp(UnixSecs::now().into_inner());
@@ -847,6 +852,26 @@ impl PdClient for RpcClient {
 
     fn get_store_async(&self, store_id: u64) -> PdFuture<metapb::Store> {
         self.get_store_and_stats(store_id).map_ok(|x| x.0).boxed()
+    }
+
+    fn get_log_only_protocol_version(&self) -> PdFuture<u32> {
+        let req = pdpb::GetClusterInfoRequest::default();
+        let executor = move |client: &Client, req: pdpb::GetClusterInfoRequest| {
+            let handler = {
+                let inner = client.inner.rl();
+                inner
+                    .client_stub
+                    .get_cluster_info_async_opt(&req, call_option_inner(&inner))
+            };
+            Box::pin(async move {
+                let resp = handler?.await?;
+                check_resp_header(resp.get_header())?;
+                Ok(resp.get_log_only_protocol_version())
+            }) as PdFuture<_>
+        };
+        self.pd_client
+            .request(req, executor, LEADER_CHANGE_RETRY)
+            .execute()
     }
 
     fn get_all_stores(&self, exclude_tombstone: bool) -> Result<Vec<metapb::Store>> {
@@ -2070,6 +2095,43 @@ mod tests {
             },
         );
         assert_eq!(req.get_approximate_ia_kv_size(), 100);
+    }
+
+    #[test]
+    fn test_set_region_heartbeat_stats_preserves_recovery_provenance() {
+        let mut request = pdpb::RegionHeartbeatRequest::default();
+        let mut status = pdpb::RegionRecoveryStatus::default();
+        status.set_state(pdpb::RegionRecoveryState::RecoveringLeader);
+        status.set_data_service_ready(false);
+        status.set_size_source(pdpb::RegionSizeSource::SizeHistorical);
+        status.set_required_reader_protocol_version(2);
+        status.set_target_peer_id(7);
+        status.set_session_id(vec![4; 16]);
+        set_region_heartbeat_stats(
+            &mut request,
+            RegionStat {
+                approximate_size: 103,
+                approximate_keys: 23,
+                recovery_status: Some(status.clone()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(request.get_recovery_status(), &status);
+        assert_eq!(request.get_approximate_size(), 103);
+        assert_eq!(request.get_approximate_keys(), 23);
+        // An explicit unknown and legacy absence remain different on the wire.
+        status.set_size_source(pdpb::RegionSizeSource::SizeUnknown);
+        set_region_heartbeat_stats(
+            &mut request,
+            RegionStat {
+                recovery_status: Some(status.clone()),
+                ..Default::default()
+            },
+        );
+        assert!(request.has_recovery_status());
+        assert_eq!(request.get_recovery_status(), &status);
+        set_region_heartbeat_stats(&mut request, RegionStat::default());
+        assert!(!request.has_recovery_status());
     }
 
     #[test]

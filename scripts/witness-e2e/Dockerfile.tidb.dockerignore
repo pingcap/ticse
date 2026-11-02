@@ -1,0 +1,4 @@
+# Copyright 2026 PingCAP, Inc.
+# Keep the exact public checkout, including .git and its tracked Dockerfile.
+# A Dockerfile-specific empty rule set overrides TiDB's root .dockerignore,
+# whose Dockerfile exclusion would dirty the source and its VCS build stamp.

@@ -49,6 +49,9 @@ pub type Result<T> = core::result::Result<T, Error>;
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("witness retained-log pressure")]
+    WitnessLogPressure,
+
     #[error("{0} peer in merging mode, can't do proposal")]
     ProposalInMergingMode(u64),
 
@@ -253,6 +256,12 @@ impl From<Error> for errorpb::Error {
                     .set_reason(reason.to_string());
                 errorpb.mut_read_index_not_ready().set_region_id(region_id);
             }
+            Error::WitnessLogPressure => {
+                errorpb.set_server_is_busy(new_server_is_busy(
+                    ServerIsBusyType::Raftstore,
+                    "witness retained-log pressure",
+                ));
+            }
             Error::Transport(DiscardReason::Full) => {
                 errorpb.set_server_is_busy(new_server_is_busy(
                     ServerIsBusyType::Raftstore,
@@ -336,6 +345,7 @@ impl From<Error> for errorpb::Error {
 impl ErrorCodeExt for Error {
     fn error_code(&self) -> ErrorCode {
         match self {
+            Error::WitnessLogPressure => error_code::raftstore::SERVER_IS_BUSY,
             Error::ReadIndexNotReady { .. } => error_code::raftstore::READ_INDEX_NOT_READY,
             Error::RaftEntryTooLarge { .. } => error_code::raftstore::ENTRY_TOO_LARGE,
             Error::StoreNotMatch { .. } => error_code::raftstore::STORE_NOT_MATCH,
