@@ -1480,7 +1480,7 @@ impl<'a> PeerMsgHandler<'a> {
 
         let resources_normal = self.peer.witness_pressure.as_ref().is_some_and(|pressure| {
             pressure.has_normal_resources(
-                self.peer.get_store().witness_gc_limit().unwrap_or_default(),
+                self.peer.get_store().witness_pressure_progress(),
                 &self.ctx.cfg,
             )
         });

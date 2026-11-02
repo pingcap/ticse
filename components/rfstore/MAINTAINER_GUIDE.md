@@ -1923,8 +1923,10 @@ headroom against maximum message/entry bytes. Filesystem sampling runs on the
 async read worker across rlog and all sync WAL disks. It reports the most
 occupied device and distinguishes total physical retained history from the
 suffix newer than the sampled SafeMax. Received bytes are only subtracted from
-incremental pressure after their Ready persistence boundary. A sample taken at
-a newer boundary than current durable data/control progress is unknown. A
+incremental pressure after their Ready persistence boundary. A sample beyond
+both the local truncation and data/control frontier is unknown. A split child's
+already initialized truncation can bound pressure before its first flush; it
+does not create a DFS checkpoint or authorize GC/dependency removal. A
 zero-frontier, uninitialized W may sample an absent RFEngine row as empty;
 completion rechecks storage generation/frontier and still needs real disk
 space. Existing peer/file IO errors stay Unknown. These Region budgets are not

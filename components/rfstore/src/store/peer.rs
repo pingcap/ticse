@@ -1771,21 +1771,10 @@ impl Peer {
                 })
                 .map(|record| record.id());
             let persisted = self.raft_group.raft.raft_log.persisted;
-            let data_persisted = self
-                .get_store()
-                .data_persisted_log_index()
-                .unwrap_or_default();
-            let control_applied = self.get_store().applied_index();
+            let progress = self.get_store().witness_pressure_progress();
             if let Some(report) = self.witness_pressure.as_mut().and_then(|state| {
                 state.retain_drain_owner(active_owner);
-                state.response(
-                    term,
-                    &epoch,
-                    persisted,
-                    data_persisted,
-                    control_applied,
-                    &ctx.cfg,
-                )
+                state.response(term, &epoch, persisted, progress, &ctx.cfg)
             }) {
                 message.set_witness_log_pressure(report);
             }

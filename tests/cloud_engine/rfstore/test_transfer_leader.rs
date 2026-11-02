@@ -316,11 +316,7 @@ fn test_log_store_recovers_multiple_regions_after_full_and_pd_fail() {
                         dependents.extend(values.iter().copied());
                     });
                     dependents.sort_unstable();
-                    let meta = load_engine_meta(
-                        &engine,
-                        item.witness.id,
-                        item.region.get_region_epoch().get_version(),
-                    );
+                    let meta = load_engine_meta(&engine, 2, item.witness.id);
                     (
                         item.region.id,
                         dependents,

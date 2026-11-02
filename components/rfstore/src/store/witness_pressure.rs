@@ -43,6 +43,25 @@ pub struct WitnessResourceSample {
     pub used_percent: Option<u64>,
 }
 
+/// Local progress used to interpret retained-log pressure. The existing Raft
+/// truncation is also a valid start for measuring the remaining suffix, even
+/// when a split child has not produced its first shared-data checkpoint.
+#[derive(Clone, Copy, Debug)]
+pub struct WitnessPressureProgress {
+    pub data_persisted_index: u64,
+    pub control_applied_index: u64,
+    pub truncated_index: u64,
+}
+
+impl WitnessPressureProgress {
+    /// This is only an accounting boundary, never permission to truncate logs
+    /// or discard parent dependencies. GC still needs its durable checkpoint.
+    pub fn retention_boundary(self) -> u64 {
+        self.truncated_index
+            .max(self.data_persisted_index.min(self.control_applied_index))
+    }
+}
+
 /// A replayed reply carries no new resource evidence. It must neither refresh
 /// the normal-report lease nor turn an already consumed normal reply unknown.
 #[derive(Debug, PartialEq, Eq)]
@@ -415,8 +434,7 @@ impl WitnessPressure {
         term: u64,
         epoch: &RegionEpoch,
         persisted: u64,
-        data_persisted: u64,
-        control_applied: u64,
+        progress: WitnessPressureProgress,
         cfg: &Config,
     ) -> Option<WitnessLogPressure> {
         let (request_term, request_epoch, request) = self.received_request.as_ref()?;
@@ -437,9 +455,10 @@ impl WitnessPressure {
             report.set_drain_owner_id(owner.as_bytes().to_vec());
         }
         report.set_persisted_index(persisted);
-        report.set_data_persisted_index(data_persisted);
-        report.set_control_applied_index(control_applied);
-        self.update_resource_report(&mut report, data_persisted.min(control_applied), cfg);
+        report.set_data_persisted_index(progress.data_persisted_index);
+        report.set_control_applied_index(progress.control_applied_index);
+        report.set_truncated_index(progress.truncated_index);
+        self.update_resource_report(&mut report, progress.retention_boundary(), cfg);
         // A Store owner is a durable physical reservation, not merely one
         // Full leader's plan acknowledgement. PressureFlush keeps this W out
         // of a writable quorum without overwriting the real disk evidence;
@@ -455,17 +474,22 @@ impl WitnessPressure {
     /// Fresh local resource relief makes an old Full drain request obsolete.
     /// This deliberately excludes the live-owner fence: callers must first
     /// prove the Store owner has completed physical reclamation.
-    pub fn has_normal_resources(&self, safe_max: u64, cfg: &Config) -> bool {
+    pub fn has_normal_resources(&self, progress: WitnessPressureProgress, cfg: &Config) -> bool {
         let mut report = WitnessLogPressure::default();
-        self.update_resource_report(&mut report, safe_max, cfg);
+        self.update_resource_report(&mut report, progress.retention_boundary(), cfg);
         report.get_level() == WitnessLogPressureLevel::PressureNormal
     }
 
-    fn update_resource_report(&self, report: &mut WitnessLogPressure, safe_max: u64, cfg: &Config) {
+    fn update_resource_report(
+        &self,
+        report: &mut WitnessLogPressure,
+        retention_boundary: u64,
+        cfg: &Config,
+    ) {
         let sample = self.current_sample(cfg);
         let usage = sample
             .and_then(|sample| sample.usage.as_ref())
-            .filter(|usage| usage.checkpoint_index <= safe_max);
+            .filter(|usage| usage.checkpoint_index <= retention_boundary);
         let available = sample.and_then(|sample| sample.available);
         let used_percent = sample.and_then(|sample| sample.used_percent);
         let retained = usage.map(|usage| {
@@ -475,7 +499,6 @@ impl WitnessPressure {
             )
         });
         report.set_retained_log_bytes(retained.unwrap_or_default());
-        report.set_truncated_index(usage.map_or(0, |usage| usage.truncated_index));
         report.set_raft_disk_space_known(
             retained.is_some() && available.is_some() && used_percent.is_some(),
         );
@@ -888,6 +911,14 @@ mod tests {
         }
     }
 
+    fn progress(data: u64, control: u64, truncated: u64) -> WitnessPressureProgress {
+        WitnessPressureProgress {
+            data_persisted_index: data,
+            control_applied_index: control,
+            truncated_index: truncated,
+        }
+    }
+
     fn report(
         request: &WitnessLogPressure,
         level: WitnessLogPressureLevel,
@@ -934,7 +965,9 @@ mod tests {
                 used_percent: Some(10),
             },
         );
-        let first = witness.response(9, &epoch, 17, 17, 17, &cfg).unwrap();
+        let first = witness
+            .response(9, &epoch, 17, progress(17, 17, 0), &cfg)
+            .unwrap();
         assert!(!first.has_drain_plan());
         assert!(first.get_accepted_drain_plan_id().is_empty());
         assert!(first.get_drain_owner_id().is_empty());
@@ -948,7 +981,9 @@ mod tests {
         assert!(!witness.record_drain_owner(9, &epoch, plan_id, Uuid::new_v4()));
         let retry = leader.request(9, &epoch);
         witness.receive_request(9, &epoch, &retry);
-        let accepted = witness.response(9, &epoch, 17, 17, 17, &cfg).unwrap();
+        let accepted = witness
+            .response(9, &epoch, 17, progress(17, 17, 0), &cfg)
+            .unwrap();
         assert_eq!(accepted.get_accepted_drain_plan_id(), plan_id.as_bytes());
         assert_eq!(accepted.get_drain_owner_id(), owner_id.as_bytes());
         assert_eq!(
@@ -963,7 +998,9 @@ mod tests {
         let next_owner = Uuid::new_v4();
         witness.retain_drain_owner(Some(next_owner));
         assert!(witness.record_drain_owner(9, &epoch, plan_id, next_owner));
-        let rebound = witness.response(9, &epoch, 17, 17, 17, &cfg).unwrap();
+        let rebound = witness
+            .response(9, &epoch, 17, progress(17, 17, 0), &cfg)
+            .unwrap();
         assert_eq!(rebound.get_drain_owner_id(), next_owner.as_bytes());
 
         // The owner ID disappears only after Store-level physical reclaim.
@@ -971,7 +1008,9 @@ mod tests {
         witness.retain_drain_owner(None);
         let released_request = leader.request(9, &epoch);
         witness.receive_request(9, &epoch, &released_request);
-        let released = witness.response(9, &epoch, 17, 17, 17, &cfg).unwrap();
+        let released = witness
+            .response(9, &epoch, 17, progress(17, 17, 0), &cfg)
+            .unwrap();
         assert!(released.get_accepted_drain_plan_id().is_empty());
         assert!(released.get_drain_owner_id().is_empty());
         assert_eq!(
@@ -994,7 +1033,9 @@ mod tests {
         let next_term = replacement.request(10, &epoch);
         assert!(!next_term.has_drain_plan());
         witness.receive_request(10, &epoch, &next_term);
-        let response = witness.response(10, &epoch, 17, 17, 17, &cfg).unwrap();
+        let response = witness
+            .response(10, &epoch, 17, progress(17, 17, 0), &cfg)
+            .unwrap();
         assert!(response.get_accepted_drain_plan_id().is_empty());
         assert!(response.get_drain_owner_id().is_empty());
         assert_eq!(response.get_level(), WitnessLogPressureLevel::PressureFlush);
@@ -1007,7 +1048,9 @@ mod tests {
         witness.retain_drain_owner(None);
         let owner_free = replacement.request(10, &epoch);
         witness.receive_request(10, &epoch, &owner_free);
-        let response = witness.response(10, &epoch, 17, 17, 17, &cfg).unwrap();
+        let response = witness
+            .response(10, &epoch, 17, progress(17, 17, 0), &cfg)
+            .unwrap();
         assert_eq!(
             response.get_level(),
             WitnessLogPressureLevel::PressureNormal
@@ -1337,6 +1380,52 @@ mod tests {
     }
 
     #[test]
+    fn test_split_child_pressure_uses_existing_truncation_without_a_data_checkpoint() {
+        let cfg = Config::default();
+        let epoch = epoch();
+        let mut leader = WitnessPressure::default();
+        let request = leader.request(9, &epoch);
+        let mut witness = WitnessPressure::default();
+        witness.receive_request(9, &epoch, &request);
+        let (sample_id, received) = witness.start_sample(Duration::ZERO).unwrap();
+        witness.complete_sample(
+            sample_id,
+            received,
+            WitnessResourceSample {
+                usage: Some(rfengine::RetainedLogUsage {
+                    checkpoint_index: 5,
+                    last_index: 5,
+                    truncated_index: 5,
+                    ..Default::default()
+                }),
+                available: Some(cfg.witness_control_reserve.0 * 4),
+                used_percent: Some(10),
+            },
+        );
+        let child = progress(0, 5, 5);
+        let response = witness.response(9, &epoch, 5, child, &cfg).unwrap();
+        assert_eq!(
+            response.get_level(),
+            WitnessLogPressureLevel::PressureNormal
+        );
+        assert!(response.get_raft_disk_space_known());
+        assert_eq!(response.get_data_persisted_index(), 0);
+        assert_eq!(response.get_control_applied_index(), 5);
+        assert_eq!(response.get_truncated_index(), 5);
+        assert!(witness.has_normal_resources(child, &cfg));
+        // The sample cannot prove a truncation newer than local state, and
+        // the report must not manufacture a data checkpoint at index 5.
+        assert!(!witness.has_normal_resources(progress(0, 5, 4), &cfg));
+        assert_eq!(response.get_retained_log_bytes(), 0);
+        // An older sample can conservatively account for retained bytes, but
+        // must not overwrite the peer's current truncation in the wire report.
+        let advanced = witness
+            .response(9, &epoch, 6, progress(0, 6, 6), &cfg)
+            .unwrap();
+        assert_eq!(advanced.get_truncated_index(), 6);
+    }
+
+    #[test]
     fn test_witness_pressure_sampling_never_forgets_an_unpersisted_append() {
         let cfg = Config::default();
         let epoch = epoch();
@@ -1366,7 +1455,9 @@ mod tests {
                 used_percent: Some(10),
             },
         );
-        let response = witness.response(9, &epoch, 6, 5, 5, &cfg).unwrap();
+        let response = witness
+            .response(9, &epoch, 6, progress(5, 5, 0), &cfg)
+            .unwrap();
         assert_eq!(response.get_retained_log_bytes(), 300);
         assert!(response.get_raft_disk_space_known());
         witness.record_persisted(2);
@@ -1391,13 +1482,19 @@ mod tests {
                 used_percent: Some(0),
             },
         );
-        let response = witness.response(9, &epoch, 7, 5, 5, &cfg).unwrap();
+        let response = witness
+            .response(9, &epoch, 7, progress(5, 5, 0), &cfg)
+            .unwrap();
         assert!(!response.get_raft_disk_space_known());
         assert_eq!(
             response.get_level(),
             WitnessLogPressureLevel::PressureCritical
         );
-        assert!(witness.response(10, &epoch, 7, 5, 5, &cfg).is_none());
+        assert!(
+            witness
+                .response(10, &epoch, 7, progress(5, 5, 0), &cfg)
+                .is_none()
+        );
     }
 
     #[test]
@@ -1425,15 +1522,17 @@ mod tests {
                 used_percent: Some(cfg.witness_raft_disk_gc_high_watermark - 10),
             },
         );
-        let response = witness.response(9, &epoch, 11, 10, 10, &cfg).unwrap();
+        let response = witness
+            .response(9, &epoch, 11, progress(10, 10, 0), &cfg)
+            .unwrap();
         assert_eq!(response.get_retained_log_bytes(), 1);
         assert_eq!(
             response.get_level(),
             WitnessLogPressureLevel::PressureNormal
         );
         assert!(!witness.should_gc_checkpointed_prefix(&cfg));
-        assert!(witness.has_normal_resources(10, &cfg));
-        assert!(!witness.has_normal_resources(9, &cfg));
+        assert!(witness.has_normal_resources(progress(10, 10, 0), &cfg));
+        assert!(!witness.has_normal_resources(progress(9, 9, 0), &cfg));
 
         let (sample_id, received) = witness.start_sample(Duration::ZERO).unwrap();
         witness.complete_sample(
@@ -1451,13 +1550,15 @@ mod tests {
                 used_percent: Some(cfg.witness_raft_disk_gc_high_watermark),
             },
         );
-        let response = witness.response(9, &epoch, 11, 10, 10, &cfg).unwrap();
+        let response = witness
+            .response(9, &epoch, 11, progress(10, 10, 0), &cfg)
+            .unwrap();
         assert_eq!(
             response.get_level(),
             WitnessLogPressureLevel::PressureCritical
         );
         assert!(witness.should_gc_checkpointed_prefix(&cfg));
-        assert!(!witness.has_normal_resources(10, &cfg));
+        assert!(!witness.has_normal_resources(progress(10, 10, 0), &cfg));
     }
 
     #[test]

@@ -42,7 +42,10 @@ fn test_uninitialized_witness_requests_an_empty_frontier_disk_sample() {
             .witness_pressure
             .as_ref()
             .unwrap()
-            .has_normal_resources(0, &context.cfg)
+            .has_normal_resources(
+                fsm.peer.get_store().witness_pressure_progress(),
+                &context.cfg
+            )
     );
     mark_shutdown();
 }
@@ -99,7 +102,10 @@ fn test_empty_peer_sample_revalidates_storage_generation_and_log_frontier() {
                 .witness_pressure
                 .as_ref()
                 .unwrap()
-                .has_normal_resources(0, &context.cfg),
+                .has_normal_resources(
+                    fsm.peer.get_store().witness_pressure_progress(),
+                    &context.cfg
+                ),
             expected
         );
         mark_shutdown();
@@ -168,10 +174,19 @@ fn test_stale_configuration_probe_samples_local_disk_without_accepting_pressure_
         Some(crate::store::worker::ReadTask::WitnessResources { peer_id: 1, .. })
     ));
     let state = fsm.peer.witness_pressure.as_ref().unwrap();
-    assert!(!state.has_normal_resources(5, &context.cfg));
+    assert!(!state.has_normal_resources(
+        fsm.peer.get_store().witness_pressure_progress(),
+        &context.cfg
+    ));
     assert!(
         state
-            .response(fsm.peer.term(), &epoch, 5, 5, 5, &context.cfg)
+            .response(
+                fsm.peer.term(),
+                &epoch,
+                5,
+                fsm.peer.get_store().witness_pressure_progress(),
+                &context.cfg
+            )
             .is_none()
     );
     assert!(!fsm.peer.on_witness_pressure(&context, &request));

@@ -76,6 +76,12 @@ RFEngine directly. Automatic Store ticking starts after the Start notification.
 Deferred peer inboxes are inspected once per processing round. A reliable
 callback retained after a denied selection uses a bounded retry delay; resource
 samples and diagnostics can pass it without replaying the unfunded mutation.
+Retained-log pressure is measured after the larger of the existing Raft
+truncation and the data/control accounting frontier. A split child can therefore
+report healthy physical space before its first flush even when its data
+sequence is zero and its initialized Raft truncation is five. That accounting
+start does not authorize GC: an initial-flushed durable ShardMeta checkpoint,
+control progress and dependency gates remain mandatory for deleting logs.
 An unrelated current-term, non-advancing Full heartbeat may pass the fence to
 preserve quorum. Its drain-plan payload is removed, so it cannot claim a second
 owner. The single retained election is fenced by peer identity, incarnation,

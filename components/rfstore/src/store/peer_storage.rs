@@ -724,6 +724,18 @@ impl PeerStorage {
             .map(|index| index.min(self.applied_index()))
     }
 
+    /// Pressure accounts only for logs which still exist. A split child's
+    /// initialized truncation is not a newly recoverable data checkpoint.
+    pub(crate) fn witness_pressure_progress(
+        &self,
+    ) -> super::witness_pressure::WitnessPressureProgress {
+        super::witness_pressure::WitnessPressureProgress {
+            data_persisted_index: self.data_persisted_log_index().unwrap_or_default(),
+            control_applied_index: self.applied_index(),
+            truncated_index: self.truncated_index(),
+        }
+    }
+
     /// Shared-DFS baseline whose metadata has crossed the ordinary Ready
     /// durability barrier. Callers must also cap it by their independent Raft
     /// commit/persisted and ordered apply cursors before sending a snapshot.
@@ -1939,6 +1951,40 @@ fn validate_states(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_split_child_pressure_boundary_does_not_authorize_log_gc() {
+        tikv_util::thread_group::set_properties(Some(
+            tikv_util::thread_group::GroupProperties::default(),
+        ));
+        let (engines, directory) = crate::store::tests::new_test_engines();
+        let region = crate::store::initial_region(1, 1, 1);
+        let mut fsm = crate::store::tests::new_test_peer_fsm(engines.clone(), &region).unwrap();
+        let storage = fsm.peer.mut_store();
+        let mut parent = storage.shard_meta.as_ref().unwrap().clone();
+        parent.id = 10;
+        let meta = storage.shard_meta.as_mut().unwrap();
+        meta.parent = Some(Box::new(parent));
+        meta.data_sequence = 0;
+        let progress = storage.witness_pressure_progress();
+        assert_eq!(progress.data_persisted_index, 0);
+        assert_eq!(progress.retention_boundary(), storage.truncated_index());
+        assert!(progress.retention_boundary() > 0);
+        assert_eq!(storage.recovery_checkpoint_index(), None);
+        assert_eq!(storage.witness_gc_limit(), None);
+        let mut batch = rfengine::WriteBatch::new();
+        assert!(
+            storage
+                .plan_witness_raft_log_gc(&mut batch, u64::MAX)
+                .is_none()
+        );
+        assert!(batch.is_empty());
+        assert_eq!(storage.parent_id(), Some(10));
+        tikv_util::thread_group::mark_shutdown();
+        drop(fsm);
+        drop(engines);
+        drop(directory);
+    }
 
     #[test]
     fn test_recovery_metadata_preserves_parent_without_becoming_a_gc_checkpoint() {

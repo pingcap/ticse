@@ -1573,17 +1573,14 @@ impl RaftWorker {
             // heartbeats preserve quorum, while persistent work is rejected.
             return false;
         }
-        let safe_max = peer_fsm
-            .peer
-            .get_store()
-            .data_persisted_log_index()
-            .unwrap_or_default()
-            .min(peer_fsm.peer.get_store().applied_index());
+        let pressure_progress = peer_fsm.peer.get_store().witness_pressure_progress();
         let normal_resources = peer_fsm
             .peer
             .witness_pressure
             .as_ref()
-            .is_some_and(|pressure| pressure.has_normal_resources(safe_max, &self.ctx.cfg));
+            .is_some_and(|pressure| {
+                pressure.has_normal_resources(pressure_progress, &self.ctx.cfg)
+            });
         let local_window_needed = self
             .ctx
             .global
@@ -1721,16 +1718,11 @@ impl RaftWorker {
         if !fsm.peer.is_witness() {
             return false;
         }
-        let safe_max = fsm
-            .peer
-            .get_store()
-            .data_persisted_log_index()
-            .unwrap_or_default()
-            .min(fsm.peer.get_store().applied_index());
+        let pressure_progress = fsm.peer.get_store().witness_pressure_progress();
         !fsm.peer
             .witness_pressure
             .as_ref()
-            .is_some_and(|pressure| pressure.has_normal_resources(safe_max, &self.ctx.cfg))
+            .is_some_and(|pressure| pressure.has_normal_resources(pressure_progress, &self.ctx.cfg))
             && (owner.has_idle_bundle()
                 || fsm.peer.need_campaign
                 || fsm.peer.get_role() != raft::StateRole::Follower
@@ -1773,13 +1765,8 @@ impl RaftWorker {
             return false;
         }
         let normal = fsm.peer.witness_pressure.as_ref().is_some_and(|pressure| {
-            let safe_max = fsm
-                .peer
-                .get_store()
-                .data_persisted_log_index()
-                .unwrap_or_default()
-                .min(fsm.peer.get_store().applied_index());
-            pressure.has_normal_resources(safe_max, &self.ctx.cfg)
+            let pressure_progress = fsm.peer.get_store().witness_pressure_progress();
+            pressure.has_normal_resources(pressure_progress, &self.ctx.cfg)
         });
         if record.is_none() && normal {
             self.local_witness_retry_at.remove(&region_id);
@@ -5370,7 +5357,13 @@ mod tests {
             .witness_pressure
             .as_ref()
             .unwrap()
-            .response(term, region.get_region_epoch(), 5, 0, 5, &worker.ctx.cfg)
+            .response(
+                term,
+                region.get_region_epoch(),
+                5,
+                fsm.peer.get_store().witness_pressure_progress(),
+                &worker.ctx.cfg,
+            )
             .unwrap();
         assert!(response.get_accepted_drain_plan_id().is_empty());
         assert!(response.get_drain_owner_id().is_empty());
@@ -5638,12 +5631,7 @@ mod tests {
                     peer_fsm.peer.term(),
                     peer_fsm.peer.region().get_region_epoch(),
                     peer_fsm.peer.raft_group.raft.raft_log.persisted,
-                    peer_fsm
-                        .peer
-                        .get_store()
-                        .data_persisted_log_index()
-                        .unwrap_or_default(),
-                    peer_fsm.peer.get_store().applied_index(),
+                    peer_fsm.peer.get_store().witness_pressure_progress(),
                     &cfg,
                 )
                 .unwrap();
