@@ -2407,6 +2407,35 @@ class RuntimeTests(unittest.TestCase):
                         self.assertRaises(RuntimeError):
                     exp.scheduling_preflight()
 
+    def test_native_scheduling_success_requires_every_grouped_store_on_a_distinct_host(self):
+        with tempfile.TemporaryDirectory() as raw:
+            output,manifest,_=initial(Path(raw));exp=run.Experiment(output)
+            exp.identity['shape']='2:2:2'
+            full=manifest['items'][0]
+            full['spec']['tikv']['replicas']=2
+            second=copy.deepcopy(full);second['name']='full-b'
+            third=copy.deepcopy(full);third['name']='full-c'
+            manifest['items']=[full,second,third]
+            (output/'testbed.json').write_text(json.dumps(manifest))
+            app='witness-e2e-'+exp.identity['run_id']
+            pods=[]
+            for cluster in ('tc','full-b','full-c'):
+                for index in range(2):
+                    pods.append({'name':app+'/'+cluster+'-tikv-'+str(index),
+                                 'nodeName':'host-'+str(len(pods))})
+            for condition in ('distinct','colocated','missing'):
+                observed=copy.deepcopy(pods)
+                if condition=='colocated':observed[-1]['nodeName']=observed[0]['nodeName']
+                if condition=='missing':observed.pop()
+                response={'result':'Success','scheduledPods':{app:observed}}
+                with self.subTest(condition=condition),mock.patch.object(exp,'api',return_value=response):
+                    if condition=='distinct':
+                        self.assertTrue(exp.scheduling_preflight()['distinct_tikv_hosts'])
+                    else:
+                        with self.assertRaisesRegex(RuntimeError,'distinct TiKV hosts'):
+                            exp.scheduling_preflight()
+                        self.assertFalse(json.loads((output/'scheduling-before.json').read_text())['distinct_tikv_hosts'])
+
     def test_create_rejects_insufficient_or_invalid_accounting_without_submission(self):
         def resource(cpu=0,memory=0,disks=0):
             return {'cpu':{'core':cpu},'memory':{'byte':memory},'fastDisk':{'count':disks}}

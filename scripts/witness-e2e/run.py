@@ -817,10 +817,23 @@ class Experiment:
         evidence = {"at": utc(), "pool": self.identity["pool"], "result": response["result"],
                     "manifest_sha256": hashlib.sha256((self.directory / "testbed.json").read_bytes()).hexdigest(),
                     "scheduled": placed, "unscheduled": blocked, "allocated": False}
+        profile = shape(self.identity.get("shape", "legacy"))
+        if profile["group_size"]:
+            # The native builder can omit component affinity in its synthetic
+            # Pods. Success alone is not proof of our distinct-host contract.
+            expected = {app + "/" + item["name"] + "-tikv-" + str(index)
+                        for item in manifest["items"] if item["type"] == "TIDB_CLUSTER"
+                        for index in range(item["spec"].get("tikv", {}).get("replicas", 0))}
+            stores = [pod for pod in placed if pod["name"] in expected]
+            evidence["distinct_tikv_hosts"] = (
+                len(expected) == profile["full"] + profile["witness"] == len(stores)
+                and len({pod["nodeName"] for pod in stores}) == len(stores))
         # Raw Pod YAML can carry credentials. Retain only placement/reason fields.
         self.save("scheduling-before.json", evidence)
         if response["result"] != "Success" or blocked:
             raise RuntimeError("native Pods cannot be scheduled; see scheduling-before.json; refusing allocation")
+        if evidence.get("distinct_tikv_hosts") is False:
+            raise RuntimeError("simulation does not prove distinct TiKV hosts; refusing allocation")
         return evidence
 
     def preflight(self):

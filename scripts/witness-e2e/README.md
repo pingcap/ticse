@@ -45,6 +45,9 @@ smaller W host; smaller Pod requests alone can never produce `verified`.
   `scheduling-before.json` retains names/placements or rejection reasons, without
   raw Pod credentials. A successful simulation is a snapshot, not a reservation;
   it never injects fixed hostname hints or bypasses the pending-priority check.
+  The native builder can omit component affinity from synthetic Pods, so grouped
+  runs additionally require every expected TiKV Pod on a distinct simulated host.
+  Discovery still verifies the actual placement after allocation.
   Before allocation the controller calls `/resource-pool/status` and
   `/resource-pool/testbeds-resource`, both GET requests with JSON body
   `{"resourcePool":"ksyun-benchbot"}`. It follows TPS: total capacity minus
