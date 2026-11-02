@@ -4729,9 +4729,8 @@ mod tests {
         for wait in [Wait::Selector, Wait::UnconfirmedOwner, Wait::FrozenOwner] {
             let (mut worker, peer, _directory) = new_test_worker();
             worker.ctx.cfg.store_capability = StoreCapability::LogOnly;
-            let (_owner_directory, _owner_engine, owner, _region) = new_test_drain_owner();
+            let (_owner_directory, owner_engine, owner, region) = new_test_drain_owner();
             let id = owner.record().unwrap().id();
-            let owner_used = owner.record().unwrap().io_used();
             let mut fsm = peer.peer_fsm.lock().unwrap();
             fsm.peer.peer.set_is_witness(true);
             let witness = fsm.peer.peer.clone();
@@ -4758,6 +4757,7 @@ mod tests {
             } else {
                 worker.ctx.global.witness_drain_owner = Some(owner.clone());
                 if matches!(wait, Wait::FrozenOwner) {
+                    persist_test_active_owner(&owner, &owner_engine, &region);
                     worker.admitted_witness_owner = Some(id);
                     assert!(
                         owner
@@ -4767,6 +4767,7 @@ mod tests {
                 }
             }
             drop(fsm);
+            let owner_used = owner.record().unwrap().io_used();
             // Status behind an unfunded Tick remains observable. Neither
             // valid queries nor invalid requests can release that Tick.
             let mut messages = vec![Box::new(PeerMsg::Tick)];

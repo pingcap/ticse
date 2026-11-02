@@ -479,7 +479,7 @@ ordinary placement labels never authorize a different local mode. Explicit-mode
 leaders query/cache immutable destination declarations before adding/promoting a
 remote peer; unknown targets fail closed without blocking the Raft thread.
 Existing-group recovery and transfer do not consult this PD cache.
-Protocol version 2 is separate from the immutable role label. New LogOnly or
+The [wire protocol version](src/store/capability.rs) is separate from the immutable role label. New LogOnly or
 immutable-object membership changes require compatible declarations from the
 controller and every resulting remote member, including data learners. Controller
 permits bind the Region epoch, expire after five seconds and are consumed once;
