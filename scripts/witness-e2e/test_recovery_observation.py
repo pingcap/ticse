@@ -64,7 +64,7 @@ class RecoveryObservationTests(unittest.TestCase):
                     mock.patch.object(e, 'save', side_effect=OSError('disk full')):
                 e.capture_recovery_failure(2, 100, RuntimeError('original failure'))
 
-    def test_process_lag_keeps_transports_and_uses_an_inflight_upper_bound(self):
+    def test_process_lag_keeps_transports_but_cannot_prove_a_snapshot_gap(self):
         for snapshot, truncated in ((False, 10), (True, 60), (True, 53)):
             with self.subTest(snapshot=snapshot, truncated=truncated), tempfile.TemporaryDirectory() as raw:
                 e = self.experiment(Path(raw))
@@ -149,11 +149,13 @@ class RecoveryObservationTests(unittest.TestCase):
                                'recovery_logs': mock.Mock(side_effect=lambda *args: events.append('transfer'))}
                     for name, value in options.items():
                         stack.enter_context(mock.patch.object(e, name, value))
-                    if snapshot and truncated == 53:
-                        with self.assertRaisesRegex(RuntimeError, 'did not truncate'):
+                    if snapshot:
+                        with self.assertRaisesRegex(ValueError, 'discarded buffered traffic'):
                             e.recovery(snapshot=True, pd_down=True, follower_process_pause=True)
                         options['isolate'].assert_not_called()
+                        options['suspend'].assert_not_called()
                         native.commit_and_read.assert_not_called()
+                        native.cleanup.assert_not_called()
                     else:
                         e.recovery(snapshot=snapshot, pd_down=True, follower_process_pause=True)
                         options['isolate'].assert_called_once_with(1)
@@ -161,9 +163,10 @@ class RecoveryObservationTests(unittest.TestCase):
                         boundary = next(call for call in options['record'].call_args_list
                                         if call.args[0] == 'recovery-boundary')
                         self.assertEqual(boundary.kwargs['follower_last_index'], 50)
-                        self.assertEqual(boundary.kwargs['follower_last_index_upper_bound'], 55)
+                        self.assertIsNone(boundary.kwargs['follower_last_index_upper_bound'])
+                        self.assertEqual(boundary.kwargs['follower_pre_pause_log_index_bound'], 55)
+                        native.cleanup.assert_called_once()
                     self.assertFalse(flags['frozen'] or flags['pd'] or flags['leader'])
-                    native.cleanup.assert_called_once()
 
 
 if __name__ == '__main__':
