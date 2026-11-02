@@ -116,11 +116,13 @@ pub(super) fn matching_peer(
 }
 
 /// Prepares all local Peers before requesting one Store-wide publication.
-/// Preparation acknowledges durable targets and visible initial snapshots;
-/// completion still waits for published export progress covering each target.
+/// Preparation acknowledges preprocessed targets after batch writes become
+/// visible. Force requests also capture a minimum snapshot index; completion
+/// requires published snapshot and log coverage.
 pub async fn collect_export_states(
     router: RaftRouter,
     requested_regions: Vec<BackupRegion>,
+    force_generate_initial_snapshot: bool,
 ) -> BackupResults {
     let mut preparations = Vec::with_capacity(requested_regions.len());
     let mut completions = Vec::with_capacity(requested_regions.len());
@@ -132,6 +134,7 @@ pub async fn collect_export_states(
             region_id,
             CasualMessage::ExportRaftGroupBackup {
                 requested,
+                force_generate_initial_snapshot,
                 ready,
                 callback,
             },
@@ -156,43 +159,25 @@ pub async fn collect_export_states(
         .flatten()
         .collect::<Vec<_>>();
     if !regions.is_empty() {
-        router.send_store_msg(StoreMsg::FlushRaftGroupBackup { regions });
+        router.send_store_msg(StoreMsg::FlushRaftGroupBackup {
+            regions,
+            force_generate_initial_snapshot,
+        });
     }
     futures::future::join_all(completions).await
 }
 
 /// Rotates each Region's initial snapshot using its latest durable metadata.
-/// Unchanged metadata succeeds without forcing a flush or log publication.
+/// Covered snapshot indexes succeed without forcing a flush or publication.
 pub async fn rotate_initial_snapshots(
     router: RaftRouter,
     regions: Vec<BackupRegion>,
 ) -> Vec<(u64, std::result::Result<(), errorpb::Error>)> {
-    futures::future::join_all(regions.into_iter().map(|requested| {
-        let router = router.clone();
-        async move {
-            let region_id = requested.region_id;
-            let (callback, future) = paired_future_callback();
-            router.send_casual_msg(
-                region_id,
-                CasualMessage::RotateRaftGroupBackupInitialSnapshot {
-                    requested,
-                    callback,
-                },
-            );
-            let result = future
-                .await
-                .unwrap_or_else(|err| {
-                    Err(box_err!(
-                        "failed to wait for region {} rotation: {}",
-                        region_id,
-                        err
-                    ))
-                })
-                .map_err(errorpb::Error::from);
-            (region_id, result)
-        }
-    }))
-    .await
+    collect_export_states(router, regions, true)
+        .await
+        .into_iter()
+        .map(|(id, result)| (id, result.map(|_| ()).map_err(errorpb::Error::from)))
+        .collect()
 }
 
 /// Proposes control changes in parallel and waits for each local Raft apply.
@@ -252,6 +237,68 @@ mod tests {
     use raftstore::RegionInfo;
 
     use super::*;
+
+    #[test]
+    fn test_backup_publication_waits_for_all_preparations_and_carries_force_option() {
+        use std::{collections::BTreeSet, time::Duration};
+
+        use crate::store::PeerMsg;
+        for force in [false, true] {
+            let (peer_tx, peers) = crate::raft_router_peer_channel(8);
+            let (store_tx, store) = tikv_util::mpsc::unbounded();
+            let router = RaftRouter::new(peer_tx, store_tx);
+            let requested = [11, 13].map(|region_id| BackupRegion {
+                region_id,
+                epoch_version: 1,
+            });
+            let coordinator = std::thread::spawn(move || {
+                futures::executor::block_on(collect_export_states(
+                    router,
+                    requested.to_vec(),
+                    force,
+                ))
+            });
+            let mut callbacks = Vec::new();
+            for index in 0..2 {
+                let (id, message) = peers.recv_timeout(Duration::from_secs(3)).unwrap();
+                let PeerMsg::CasualMessage(CasualMessage::ExportRaftGroupBackup {
+                    ready,
+                    callback,
+                    force_generate_initial_snapshot,
+                    ..
+                }) = *message
+                else {
+                    panic!("expected backup preparation")
+                };
+                assert_eq!(force_generate_initial_snapshot, force);
+                ready(());
+                callbacks.push((id, callback));
+                if index == 0 {
+                    store.try_recv().unwrap_err();
+                }
+            }
+            let StoreMsg::FlushRaftGroupBackup {
+                regions,
+                force_generate_initial_snapshot,
+            } = store.recv_timeout(Duration::from_secs(3)).unwrap()
+            else {
+                panic!("expected one Store publication")
+            };
+            assert_eq!(force_generate_initial_snapshot, force);
+            assert_eq!(
+                regions.into_iter().collect::<BTreeSet<_>>(),
+                BTreeSet::from([11, 13])
+            );
+            for (region_id, callback) in callbacks {
+                callback(Ok(rfenginepb::RegionExport {
+                    region_id,
+                    ..Default::default()
+                }));
+            }
+            assert_eq!(coordinator.join().unwrap().len(), 2);
+            store.try_recv().unwrap_err();
+        }
+    }
 
     #[test]
     fn test_range_request_selects_intersecting_leaders_once() {

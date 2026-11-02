@@ -18,7 +18,7 @@ pub(crate) use manifest::backup_name;
 pub use manifest::load_backup_meta;
 pub use replay::{BatchId, RegionProgress, ReplaySession};
 pub use restore::{RestoreContext, restore_keyspace};
-pub use source::{BackupStorage, ReplayBatch, SegmentDownloader};
+pub use source::{BackupStorage, BlockRead, ReplayBatch, SegmentDownloader};
 pub use stats::{StorageStats, collect_backup_references, collect_storage_stats};
 
 pub(crate) const BACKUP_DIR: &str = "raft_group_backup";
@@ -32,5 +32,17 @@ fn decode_error_source(error: rfstore::Error) -> Box<dyn std::error::Error + Sen
         rfstore::Error::Protobuf(source) => Box::new(source),
         rfstore::Error::Other(source) => source,
         _ => unreachable!("archive decoders only return protobuf and format errors: {error}"),
+    }
+}
+
+/// Retains DFS failure classification across the shared archive reader's boxed
+/// error boundary; decoder failures keep their original cause and context.
+pub(super) fn archive_read_error(
+    context: String,
+    source: Box<dyn std::error::Error + Send + Sync>,
+) -> crate::error::Error {
+    match source.downcast::<kvengine::dfs::Error>() {
+        Ok(error) => (*error).into(),
+        Err(source) => crate::error::RaftGroupBackupError::Decode { context, source }.into(),
     }
 }

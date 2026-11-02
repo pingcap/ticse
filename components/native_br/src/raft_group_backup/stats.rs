@@ -1,6 +1,9 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashSet, num::NonZeroUsize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    num::NonZeroUsize,
+};
 
 use engine_traits::GetObjectOptions;
 use futures::{Stream, StreamExt, TryStreamExt, future, stream};
@@ -8,8 +11,10 @@ use kvengine::{
     ShardMeta,
     dfs::{Dfs, FileType, Options},
 };
-use rfenginepb::{RaftEntrySegment, RaftGroupBackupMeta, RegionExport};
-use rfstore::store::peer_storage::decode_snap_data;
+use rfenginepb::{InitialSnapshot, RaftEntrySegment, RaftGroupBackupMeta};
+use rfstore::store::{
+    peer_storage::decode_snap_data, raft_group_backup::format::snapshot_from_segment,
+};
 
 use super::{
     BACKUP_DIR, SHARD_META_ENGINE_ID, decode_error_source,
@@ -45,6 +50,54 @@ struct InitialSnapshotIdentity {
     index: u64,
 }
 
+/// Selected segment entries still needed to enumerate snapshot file references.
+#[derive(Default)]
+struct SnapshotReferences(BTreeMap<u64, Vec<InitialSnapshot>>);
+
+impl SnapshotReferences {
+    fn insert(&mut self, snapshot: &InitialSnapshot) -> Result<Option<ShardMeta>> {
+        if snapshot.has_in_segment() {
+            self.0
+                .entry(snapshot.get_in_segment().id)
+                .or_default()
+                .push(snapshot.clone());
+            return Ok(None);
+        }
+        decode_initial_snapshot(snapshot).map(Some)
+    }
+
+    fn resolve(&mut self, segment: &RaftEntrySegment) -> Result<Vec<ShardMeta>> {
+        self.0
+            .remove(&segment.segment_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|snapshot| {
+                let inline = snapshot_from_segment(segment, &snapshot).map_err(|source| {
+                    RaftGroupBackupError::Decode {
+                        context: format!(
+                            "snapshot {}:{}",
+                            segment.segment_id,
+                            snapshot.get_in_segment().index
+                        ),
+                        source,
+                    }
+                })?;
+                decode_initial_snapshot(inline)
+            })
+            .collect()
+    }
+
+    fn finish(self) -> Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        Err(RaftGroupBackupError::InvalidArchive(
+            "selected initial snapshot segments are missing".to_owned(),
+        )
+        .into())
+    }
+}
+
 /// Collects raft-group backup storage statistics with paginated listing and
 /// bounded concurrent object reads.
 pub async fn collect_storage_stats(
@@ -69,6 +122,7 @@ pub async fn collect_storage_stats(
     let mut initial_snapshots = HashSet::new();
     let mut sst_ids = HashSet::new();
     let mut intervals = Vec::new();
+    let mut snapshots = SnapshotReferences::default();
     while let Some(backup) = manifests.try_next().await? {
         stats.backup_manifest_count += 1;
         for region in &backup.regions {
@@ -78,10 +132,12 @@ pub async fn collect_storage_stats(
                 epoch_version: region.epoch_version,
                 index: region.get_state().get_initial_snapshot().index,
             });
-            sst_ids.extend(
-                snapshot_files(&decode_initial_snapshot(region)?)
-                    .filter_map(|(file_type, id)| (file_type == FileType::Sst).then_some(id)),
-            );
+            if let Some(meta) = snapshots.insert(region.get_state().get_initial_snapshot())? {
+                sst_ids.extend(
+                    snapshot_files(&meta)
+                        .filter_map(|(kind, id)| (kind == FileType::Sst).then_some(id)),
+                );
+            }
             intervals.extend(replay_interval(region));
         }
     }
@@ -94,21 +150,42 @@ pub async fn collect_storage_stats(
             .enumerate(FileType::RaftLogSegment)
             .try_fold(0, |total, _| future::ok(total + 1))
             .await?;
+        // Complete backups need only their explicitly selected snapshot segments.
+        let ids = snapshots.0.keys().copied().collect::<Vec<_>>();
+        for id in ids {
+            let (segment, size) = rfstore::store::raft_group_backup::format::read_segment(dfs, id)
+                .await
+                .map_err(|source| super::archive_read_error(format!("segment {id}"), source))?;
+            stats.referenced_segment_bytes =
+                stats.referenced_segment_bytes.saturating_add(size as u64);
+            for meta in snapshots.resolve(&segment)? {
+                sst_ids.extend(
+                    snapshot_files(&meta)
+                        .filter_map(|(kind, id)| (kind == FileType::Sst).then_some(id)),
+                );
+            }
+        }
     } else {
-        stats = storage
-            .read_segment_metadata_with_size(concurrency)
-            .try_fold(stats, |mut stats, (segment, size)| {
-                stats.generated_segment_count += 1;
-                let mut files = ranges.files(&segment).peekable();
-                if files.peek().is_some() {
-                    stats.referenced_segment_bytes =
-                        stats.referenced_segment_bytes.saturating_add(size);
-                    data_file_ids.extend(files);
-                }
-                future::ok(stats)
-            })
-            .await?;
+        let segments = storage.read_segment_metadata_with_size(concurrency);
+        futures::pin_mut!(segments);
+        while let Some((segment, size)) = segments.try_next().await? {
+            stats.generated_segment_count += 1;
+            let selected_snapshot = snapshots.0.contains_key(&segment.segment_id);
+            for meta in snapshots.resolve(&segment)? {
+                sst_ids.extend(
+                    snapshot_files(&meta)
+                        .filter_map(|(kind, id)| (kind == FileType::Sst).then_some(id)),
+                );
+            }
+            let mut files = ranges.files(&segment).peekable();
+            if selected_snapshot || files.peek().is_some() {
+                stats.referenced_segment_bytes =
+                    stats.referenced_segment_bytes.saturating_add(size);
+                data_file_ids.extend(files);
+            }
+        }
     }
+    snapshots.finish()?;
     stats.referenced_initial_snapshot_sst_bytes = stream::iter(sst_ids)
         .map(|id| dfs.size(id, Options::default().with_type(FileType::Sst)))
         .buffer_unordered(concurrency.get())
@@ -133,7 +210,7 @@ pub async fn collect_storage_stats(
 /// metadata. Returns typed file IDs addressable with `Dfs::file_key`.
 /// The top-level API owns cluster identity validation. The caller owns metadata
 /// I/O and concurrency; `BackupStorage::read_segment_metadata` is the DFS
-/// adapter. Empty backup sets and complete snapshots leave the segment
+/// adapter. Empty backup sets and complete inline snapshots leave the segment
 /// stream unpolled. Per-Region replay envelopes retain redundant exports and
 /// gaps between requested intervals. Replay continuity and object existence
 /// belong to restore.
@@ -142,9 +219,15 @@ pub async fn collect_backup_references(
     segments: impl Stream<Item = Result<RaftEntrySegment>>,
 ) -> Result<HashSet<(FileType, u64)>> {
     let mut references = HashSet::new();
+    let mut snapshots = SnapshotReferences::default();
     for backup in backups {
         for region in &backup.regions {
-            references.extend(snapshot_files(&decode_initial_snapshot(region)?));
+            let snapshot = region.get_state().get_initial_snapshot();
+            if let Some(meta) = snapshots.insert(snapshot)? {
+                references.extend(snapshot_files(&meta));
+            } else {
+                references.insert((FileType::RaftLogSegment, snapshot.get_in_segment().id));
+            }
             for dependency in &region.get_state().dependency_objects {
                 let file_type = u8::try_from(dependency.file_type)
                     .ok()
@@ -166,37 +249,41 @@ pub async fn collect_backup_references(
             .iter()
             .flat_map(|backup| backup.regions.iter().filter_map(replay_interval)),
     );
-    if ranges.is_empty() {
+    if ranges.is_empty() && snapshots.0.is_empty() {
         return Ok(references);
     }
-    segments
-        .try_fold(references, |mut references, segment| {
-            let mut files = ranges.files(&segment).peekable();
-            if files.peek().is_some() {
-                references.insert((FileType::RaftLogSegment, segment.segment_id));
-                references.extend(files.map(|id| (FileType::RaftLogSegmentData, id)));
-            }
-            future::ok(references)
-        })
-        .await
+    futures::pin_mut!(segments);
+    while let Some(segment) = segments.try_next().await? {
+        for meta in snapshots.resolve(&segment)? {
+            references.extend(snapshot_files(&meta));
+        }
+        let mut files = ranges.files(&segment).peekable();
+        if files.peek().is_some() {
+            references.insert((FileType::RaftLogSegment, segment.segment_id));
+            references.extend(files.map(|id| (FileType::RaftLogSegmentData, id)));
+        }
+        if ranges.is_empty() && snapshots.0.is_empty() {
+            return Ok(references);
+        }
+    }
+    snapshots.finish()?;
+    Ok(references)
 }
 
-fn decode_initial_snapshot(region: &RegionExport) -> Result<ShardMeta> {
-    let state = region.get_state();
-    if !state.has_initial_snapshot() {
+fn decode_initial_snapshot(snapshot: &InitialSnapshot) -> Result<ShardMeta> {
+    if !snapshot.has_snapshot_data() {
         return Err(RaftGroupBackupError::InvalidArchive(format!(
-            "region {} has no initial_snapshot",
-            region.region_id,
+            "snapshot {} has no inline data",
+            snapshot.index,
         ))
         .into());
     }
-    let (_, change_set) =
-        decode_snap_data(&state.get_initial_snapshot().snapshot_data).map_err(|source| {
-            RaftGroupBackupError::Decode {
-                context: format!("initial_snapshot for region {}", region.region_id),
-                source: decode_error_source(source),
-            }
-        })?;
+    let (_, change_set) = decode_snap_data(snapshot.get_snapshot_data()).map_err(|source| {
+        RaftGroupBackupError::Decode {
+            context: format!("initial snapshot at index {}", snapshot.index),
+            source: decode_error_source(source),
+        }
+    })?;
     Ok(ShardMeta::new(SHARD_META_ENGINE_ID, &change_set))
 }
 
@@ -250,7 +337,7 @@ mod tests {
     use kvenginepb::L0Create;
     use kvproto::metapb::Region;
     use protobuf::Message;
-    use rfenginepb::{FileDependency, InitialSnapshot};
+    use rfenginepb::{FileDependency, RegionExport};
     use rfstore::store::peer_storage::encode_snap_data;
     use test_cloud_server::oss::prepare_dfs;
 
@@ -313,8 +400,8 @@ mod tests {
 
         let mut initial_snapshot = InitialSnapshot::new();
         initial_snapshot.index = index;
-        initial_snapshot.snapshot_data =
-            encode_snap_data(&region, &shard_meta.to_change_set()).to_vec();
+        initial_snapshot
+            .set_snapshot_data(encode_snap_data(&region, &shard_meta.to_change_set()).to_vec());
         initial_snapshot
     }
 
@@ -411,6 +498,90 @@ mod tests {
     }
 
     #[test]
+    fn test_snapshot_only_references_select_entries_by_ordinal() {
+        let mut selected = export(2, 10, 10, &[902]);
+        let mut archived = segment(77, &[]);
+        archived.initial_snapshots = vec![
+            initial_snapshot(1, 2, 10, &[901]),
+            selected.get_state().get_initial_snapshot().clone(),
+        ]
+        .into();
+        selected
+            .mut_state()
+            .mut_initial_snapshot()
+            .set_in_segment(rfenginepb::SegmentPosition {
+                id: 77,
+                index: 1,
+                ..Default::default()
+            });
+        let backups = [backup(vec![selected])];
+        let references = block_on(collect_backup_references(
+            &backups,
+            stream::iter([Ok(archived.clone())]),
+        ))
+        .unwrap();
+        assert_eq!(
+            references,
+            HashSet::from([(RaftLogSegment, 77), (Sst, 902)])
+        );
+        block_on(collect_backup_references(&backups, stream::empty())).unwrap_err();
+        archived.initial_snapshots.truncate(1);
+        block_on(collect_backup_references(
+            &backups,
+            stream::iter([Ok(archived)]),
+        ))
+        .unwrap_err();
+    }
+
+    #[test]
+    fn test_snapshot_only_storage_stats_include_selected_segment() {
+        let (_path, _oss, config) = prepare_dfs("snapshot-segment-stats");
+        let dfs = new_dfs_from_config(config);
+        dfs.get_runtime().block_on(async {
+            let dfs = dfs.as_ref();
+            let mut selected = export(2, 10, 10, &[902]);
+            let mut archived = segment(77, &[]);
+            archived.initial_snapshots = vec![
+                initial_snapshot(1, 2, 10, &[901]),
+                selected.get_state().get_initial_snapshot().clone(),
+            ]
+            .into();
+            let bytes = put_segment(dfs, archived).await;
+            selected.mut_state().mut_initial_snapshot().set_in_segment(
+                rfenginepb::SegmentPosition {
+                    id: 77,
+                    index: 1,
+                    ..Default::default()
+                },
+            );
+            let key = format!("{}/{BACKUP_DIR}/selected.meta", dfs.get_prefix());
+            put_object(
+                dfs,
+                key,
+                backup(vec![selected]).write_to_bytes().unwrap().into(),
+            )
+            .await;
+            dfs.create(902, Bytes::from_static(b"sst"), Options::default())
+                .await
+                .unwrap();
+            // An unselected segment contributes to inventory without requiring a metadata
+            // read.
+            dfs.create(
+                88,
+                Bytes::from_static(b"unselected"),
+                Options::default().with_type(RaftLogSegment),
+            )
+            .await
+            .unwrap();
+            let stats = collect_storage_stats(dfs, NonZeroUsize::MIN).await.unwrap();
+            assert_eq!(stats.generated_segment_count, 2);
+            assert_eq!(stats.referenced_initial_snapshot_count, 1);
+            assert_eq!(stats.referenced_initial_snapshot_sst_bytes, 3);
+            assert_eq!(stats.referenced_segment_bytes, bytes);
+        });
+    }
+
+    #[test]
     fn test_backup_references_reject_unknown_dependency_type() {
         let mut region = export(1, 10, 20, &[]);
         region.mut_state().dependency_objects.push(FileDependency {
@@ -488,8 +659,13 @@ mod tests {
     #[test]
     fn test_backup_references_include_snapshot_file_types_and_parents() {
         let mut export = export(1, 10, 10, &[100]);
-        let (region, mut change_set) =
-            decode_snap_data(&export.get_state().get_initial_snapshot().snapshot_data).unwrap();
+        let (region, mut change_set) = decode_snap_data(
+            export
+                .get_state()
+                .get_initial_snapshot()
+                .get_snapshot_data(),
+        )
+        .unwrap();
         let snapshot = change_set.mut_snapshot();
         snapshot.blob_creates.push(kvenginepb::BlobCreate {
             id: 101,
@@ -530,10 +706,12 @@ mod tests {
 
         // Files in the previous epoch's parent snapshot remain required.
         let (_, parent) =
-            decode_snap_data(&initial_snapshot(1, 1, 5, &[110]).snapshot_data).unwrap();
+            decode_snap_data(initial_snapshot(1, 1, 5, &[110]).get_snapshot_data()).unwrap();
         change_set.set_parent(parent);
-        export.mut_state().mut_initial_snapshot().snapshot_data =
-            encode_snap_data(&region, &change_set).to_vec();
+        export
+            .mut_state()
+            .mut_initial_snapshot()
+            .set_snapshot_data(encode_snap_data(&region, &change_set).to_vec());
 
         let backup = backup(vec![export]);
         let references = block_on(collect_backup_references(&[backup], stream::empty())).unwrap();

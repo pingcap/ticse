@@ -528,14 +528,18 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
   Segment decoding trusts writer-established field relationships after checksum
   verification. Segment cluster/store IDs are debug provenance reserved for
   future use; readers must not validate them.
-- Explicit snapshot rotation must not force a data flush or discard the
-  published replay tail. Snapshot restore and Peer destruction proceed
-  independently of export. Cold-fetch memory and locking belong to rfengine.
+- Publication owns initial-snapshot selection and generation. Backup-triggered
+  publications carry a per-Region force option; explicit rotation uses the same
+  request and completion path. A covered snapshot index is a successful no-op.
+  Rotation preserves the published replay tail and never forces a data flush.
+  Snapshot restore and Peer destruction proceed independently of export.
   GC reaching the exported index preserves the next replay entry, so ordinary
-  flushes must retain the initial snapshot while Region identity stays stable.
-- Data files precede segment metadata. Upload retries reuse encoded bytes and
-  object IDs. Completion releases the Store publication slot independently of
-  Peer installation. No entry data is retained between publications.
+  flushes retain the initial snapshot while Region identity stays stable.
+- Data files precede segment metadata, including snapshot-only publications.
+  Snapshot references become visible only after segment publication. They use a
+  segment ID and zero-based entry ordinal, independently of Region identity or
+  the snapshot's Raft index. Upload retries reuse encoded bytes and object IDs.
+  Completion releases the Store slot independently of Peer installation.
 - Export-state versions gate gossip compatibility only, preserving local state
   and its GC fence when a peer sends a future version. Compatible field additions
   keep the version; a bump requires older gossip readers to skip the state.
@@ -559,9 +563,9 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
   state. Receiving a snapshot itself never proves that its logs were exported.
 - Admission and recovery integrity remain independent. Stopped Peers reject
   publications and gossip. Installation requires an initial snapshot and coverage
-  of current truncation. Publication deltas require an installed complete state.
-  Clear allows received complete progress or a fresh initial-flushed snapshot
-  to supply the next interval.
+  of current truncation. Publication results carry a complete candidate state.
+  Clear allows received complete progress or a freshly published initial-flushed
+  snapshot to supply the next interval.
   Enable/Disable operation tokens and toggle counters add no recovery invariant
   and must not gate progress.
 - Dependencies comprise both incremental entry references and the initial

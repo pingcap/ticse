@@ -3,7 +3,7 @@
 
 //! Initializes raft-group backup replay and joins the shared restore pipeline.
 
-use std::{fs, future::Future, path::PathBuf, sync::Arc};
+use std::{fs, path::PathBuf, sync::Arc};
 
 use api_version::ApiV2;
 use cloud_encryption::MasterKey;
@@ -20,7 +20,7 @@ use tokio::runtime::Runtime;
 use super::{
     manifest::load_backup_meta,
     replay::{ReplaySession, validate_export},
-    source::{ReplayBatch, SegmentDownloader},
+    source::{BlockRead, SegmentDownloader},
 };
 use crate::{
     error::{Error, RaftGroupBackupError, Result},
@@ -97,6 +97,11 @@ pub fn restore_keyspace(
     let source_cluster_id = backup_meta.cluster_id;
     let master_key =
         resolve_master_key(&context.dfs, &context.config.security, context.master_key)?;
+    let downloader = SegmentDownloader::new(context.dfs.clone(), &backup_meta, reporter.clone());
+    let blocks = runtime.block_on(downloader.discover(
+        backup_meta.mut_regions(),
+        context.config.raft_group_backup_prefetch,
+    ))?;
     let snapshots = backup_meta
         .regions
         .iter()
@@ -118,13 +123,13 @@ pub fn restore_keyspace(
     )?;
 
     reporter.report_step(RestoreStep::ReplayRaftGroupBackup);
-    let metas = replay_backup(
+    let metas = context.dfs.get_runtime().block_on(replay_backup(
         backup_meta,
         cluster.get_kvengine(),
-        context.dfs.clone(),
+        context.dfs.as_ref(),
         context.config.raft_group_backup_prefetch,
-        reporter.clone(),
-    )?;
+        blocks,
+    ))?;
     cluster.update_shard_metas_before_flush(metas);
 
     resolve_flush_and_restore_cluster(
@@ -142,58 +147,51 @@ pub fn restore_keyspace(
 /// Replays selected Regions in the restore engine and returns their current
 /// metadata. The caller retains the engine's memtables until the common final
 /// flush. Coverage is checked against consumed indexes rather than flushes.
-fn replay_backup(
+async fn replay_backup(
     mut backup_meta: RaftGroupBackupMeta,
     engine: Engine,
-    dfs: Arc<dyn Dfs>,
+    dfs: &dyn Dfs,
     file_concurrency: usize,
-    reporter: Arc<dyn ReportRestoreStepTrait>,
+    blocks: impl Stream<Item = Result<BlockRead>>,
 ) -> Result<Vec<ShardMeta>> {
-    dfs.get_runtime().block_on(async {
-        let downloader = SegmentDownloader::new(dfs.clone(), &backup_meta, reporter);
-        let mut session = ReplaySession::new(
-            engine,
-            recovery_concurrency().min(backup_meta.regions.len().max(1)),
-        )?;
-        session.load(backup_meta.take_regions().into_vec())?;
-        session.next_completed().await?;
-        let segment_ids = downloader.list_segments().await?;
-        let files = downloader.read_blocks(segment_ids, file_concurrency);
-        drive_replay(files, &mut session, file_concurrency).await?;
-        session
-            .regions()
-            .map(|progress| {
-                let state = progress.export.get_state();
-                if progress.consumed_index < state.exported_index {
-                    return Err(RaftGroupBackupError::IncompleteBackup(format!(
-                        "Region {} is incomplete: consumed index {}, exported index {}",
-                        progress.export.region_id, progress.consumed_index, state.exported_index,
-                    ))
-                    .into());
-                }
-                validate_export(&progress.export).map(|(_, meta)| meta)
-            })
-            .collect()
-    })
+    let mut session = ReplaySession::new(
+        engine,
+        recovery_concurrency().min(backup_meta.regions.len().max(1)),
+    )?;
+    session.load(backup_meta.take_regions().into_vec())?;
+    session.next_completed().await?;
+    drive_replay(blocks, dfs, &mut session, file_concurrency).await?;
+    session
+        .regions()
+        .map(|progress| {
+            let state = progress.export.get_state();
+            if progress.consumed_index < state.exported_index {
+                return Err(RaftGroupBackupError::IncompleteBackup(format!(
+                    "Region {} is incomplete: consumed index {}, exported index {}",
+                    progress.export.region_id, progress.consumed_index, state.exported_index,
+                ))
+                .into());
+            }
+            validate_export(&progress.export).map(|(_, meta)| meta)
+        })
+        .collect()
 }
 
 // This full-restore adapter owns admission and EOF policy. Other hosts can
 // submit batches and collect completions alongside their own work.
-async fn drive_replay<F>(
-    files: impl Stream<Item = Result<F>>,
+async fn drive_replay(
+    blocks: impl Stream<Item = Result<BlockRead>>,
+    dfs: &dyn Dfs,
     session: &mut ReplaySession,
     file_concurrency: usize,
-) -> Result<()>
-where
-    F: Future<Output = Result<ReplayBatch>>,
-{
+) -> Result<()> {
     let capacity = file_concurrency.max(1);
-    let files = files.fuse();
-    futures::pin_mut!(files);
+    let blocks = blocks.fuse();
+    futures::pin_mut!(blocks);
     let mut downloads = FuturesOrdered::new();
     loop {
         let pending = session.pending_batches();
-        if files.is_terminated() && downloads.is_empty() && pending == 0 {
+        if blocks.is_terminated() && downloads.is_empty() && pending == 0 {
             return Ok(());
         }
         tokio::select! {
@@ -202,10 +200,10 @@ where
             Some(downloaded) = downloads.next(), if !downloads.is_empty() => {
                 session.submit(downloaded?)?;
             }
-            file = files.try_next(),
-                if !files.is_terminated() && downloads.len() + pending < capacity => {
-                if let Some(file) = file? {
-                    downloads.push_back(file);
+            block = blocks.try_next(),
+                if !blocks.is_terminated() && downloads.len() + pending < capacity => {
+                if let Some(block) = block? {
+                    downloads.push_back(block.download(dfs));
                 }
             }
         }
@@ -225,11 +223,10 @@ fn recovery_concurrency() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, future::Future, sync::Arc};
+    use std::{collections::BTreeMap, sync::Arc};
 
     use api_version::ApiV2;
     use bytes::Bytes;
-    use futures::future::ready;
     use kvengine::ShardMeta;
     use kvproto::metapb;
     use protobuf::Message;
@@ -247,7 +244,8 @@ mod tests {
     use super::*;
     use crate::{
         raft_group_backup::{
-            SHARD_META_ENGINE_ID, segment_trace::SegmentObjectTrace, source::ReplayInput,
+            SHARD_META_ENGINE_ID,
+            source::test_util::{put_segment, segment},
         },
         restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
         snapshot_test::{SnapshotTestEnv, key},
@@ -259,21 +257,44 @@ mod tests {
         fn report_step(&self, _step: RestoreStep) {}
     }
 
-    fn replay_test_regions<F>(
+    fn replay_test_regions(
         counts: &[u64],
-        files: impl Stream<Item = Result<F>> + Send + 'static,
-    ) -> Result<()>
-    where
-        F: Future<Output = Result<ReplayBatch>> + Send + 'static,
-    {
+        data: Bytes,
+        mut file: RaftEntrySegmentDataFile,
+    ) -> Result<()> {
+        use kvengine::dfs::{FileType, Options};
+
         let (test_engine, _) = kvengine::test_engine::new_test_engine_default_options(false);
         let engine = &test_engine.engine;
         engine.remove_shard(1);
         engine.fs.get_runtime().block_on(async {
+            file.id = 42;
+            engine
+                .fs
+                .create(
+                    file.id,
+                    data,
+                    Options::default().with_type(FileType::RaftLogSegmentData),
+                )
+                .await?;
+            let mut metadata = segment(1, &[]);
+            metadata.segment_data[0].data_files.push(file);
+            put_segment(engine.fs.as_ref(), metadata).await;
+            let mut meta = RaftGroupBackupMeta::default();
+            meta.regions = test_exports(counts).into();
+            let downloader =
+                SegmentDownloader::new(engine.fs.clone(), &meta, Arc::new(TestReporter));
+            let blocks = downloader.discover(meta.mut_regions(), 1).await?;
+            let blocks = blocks.chain(futures::stream::pending());
             let mut session = ReplaySession::new(engine.clone(), 2)?;
-            session.load(test_exports(counts))?;
+            session.load(meta.take_regions().into_vec())?;
             session.next_completed().await?;
-            drive_replay(files, &mut session, 2).await
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                drive_replay(blocks, engine.fs.as_ref(), &mut session, 2),
+            )
+            .await
+            .expect("replay waited for source after a worker failure")
         })
     }
 
@@ -301,35 +322,6 @@ mod tests {
                 snapshot_export(&meta.to_change_set(), *count)
             })
             .collect()
-    }
-
-    fn replay_inputs(
-        batches: impl Stream<Item = Result<Vec<(u64, Entry)>>> + Send + 'static,
-    ) -> impl Stream<Item = Result<impl Future<Output = Result<ReplayBatch>> + Send>> + Send {
-        batches.map_ok(move |entries| {
-            let (data, file) = encoded_data_file(0, entries);
-            ready(Ok(compressed_replay_batch(data, file)))
-        })
-    }
-
-    fn compressed_replay_batch(data: Bytes, file: RaftEntrySegmentDataFile) -> ReplayBatch {
-        let trace = Arc::new(SegmentObjectTrace::segment(0, 0, Arc::new(TestReporter)));
-        let file_trace = SegmentObjectTrace::data_file(&trace, file.id, &file.region_blocks[0]);
-        let inputs = file
-            .region_blocks
-            .into_iter()
-            .map(|block| {
-                let start = block.compressed_offset as usize;
-                let end = start + block.compressed_length as usize;
-                ReplayInput {
-                    data: data.slice(start..end),
-                    region_id: block.region_id,
-                    file_id: file.id,
-                    compression_type: file.compression_type,
-                }
-            })
-            .collect();
-        ReplayBatch::new(inputs, file_trace, trace)
     }
 
     fn custom_entry(
@@ -399,7 +391,9 @@ mod tests {
         let state = export.mut_state();
         state.exported_index = target;
         state.mut_initial_snapshot().index = cs.get_snapshot().data_sequence;
-        state.mut_initial_snapshot().snapshot_data = encode_snap_data(&region, cs).to_vec();
+        state
+            .mut_initial_snapshot()
+            .set_snapshot_data(encode_snap_data(&region, cs).to_vec());
         export
     }
 
@@ -482,6 +476,13 @@ mod tests {
                 .into_iter()
                 .filter(|region| region.start_key >= start && region.end_key <= end)
                 .collect();
+            let downloader =
+                SegmentDownloader::new(env.dfs.clone(), &selected, Arc::new(TestReporter));
+            let blocks = env
+                .dfs
+                .get_runtime()
+                .block_on(downloader.discover(selected.mut_regions(), concurrency))
+                .unwrap();
             let snapshots = selected
                 .regions
                 .iter()
@@ -492,14 +493,17 @@ mod tests {
                 &snapshots,
                 &format!("replay-{concurrency}-{keyspace}"),
             );
-            let metas = replay_backup(
-                selected,
-                cluster.get_kvengine(),
-                env.dfs.clone(),
-                concurrency,
-                Arc::new(TestReporter),
-            )
-            .unwrap();
+            let metas = env
+                .dfs
+                .get_runtime()
+                .block_on(replay_backup(
+                    selected,
+                    cluster.get_kvengine(),
+                    env.dfs.as_ref(),
+                    concurrency,
+                    blocks,
+                ))
+                .unwrap();
             cluster.update_shard_metas_before_flush(metas);
             cluster
                 .flush_shards(std::time::Duration::from_secs(30))
@@ -674,6 +678,37 @@ mod tests {
             .zip([9, 5, 9])
             .map(|(cs, target)| snapshot_export(cs, target))
             .collect();
+        // Reference ordinals intentionally differ from Region order and Raft indexes.
+        let mut archived = RaftEntrySegment::new();
+        archived.segment_id = 3003;
+        archived.initial_snapshots = input
+            .regions
+            .iter()
+            .rev()
+            .map(|export| export.get_state().get_initial_snapshot().clone())
+            .collect();
+        env.dfs
+            .get_runtime()
+            .block_on(
+                env.dfs.create(
+                    3003,
+                    encode_segment(archived).unwrap(),
+                    kvengine::dfs::Options::default()
+                        .with_type(kvengine::dfs::FileType::RaftLogSegment),
+                ),
+            )
+            .unwrap();
+        let count = input.regions.len();
+        for (ordinal, export) in input.regions.iter_mut().enumerate() {
+            export
+                .mut_state()
+                .mut_initial_snapshot()
+                .set_in_segment(rfenginepb::SegmentPosition {
+                    id: 3003,
+                    index: (count - ordinal - 1) as u64,
+                    ..Default::default()
+                });
+        }
         for concurrency in [1, 3] {
             let snapshots = replay_snapshots(&env, input.clone(), concurrency);
             // Consume the returned snapshots directly after replay's engine closes.
@@ -695,23 +730,18 @@ mod tests {
                 .unwrap();
             let downloader =
                 SegmentDownloader::new(env.dfs.clone(), &input, Arc::new(TestReporter));
-            let files = downloader.read_blocks(vec![1001, invalid_id], 1);
-            futures::pin_mut!(files);
-            let first = files.try_next().await.unwrap().unwrap();
-            first.await.unwrap();
-            let error = files.try_next().await.err().unwrap();
+            let blocks = downloader.discover(input.mut_regions(), 1).await.unwrap();
+            futures::pin_mut!(blocks);
+            let first = blocks.try_next().await.unwrap().unwrap();
+            first.download(env.dfs.as_ref()).await.unwrap();
+            let dfs = env.dfs.as_ref();
+            let error = blocks
+                .try_for_each(|block| async move { block.download(dfs).await.map(|_| ()) })
+                .await
+                .unwrap_err();
             assert!(matches!(
                 error,
                 Error::RaftGroupBackup(RaftGroupBackupError::Decode { .. })
-            ));
-
-            // A deferred block whose prefix never arrives must fail at EOF.
-            let files = downloader.read_blocks(vec![450], 1);
-            futures::pin_mut!(files);
-            let error = files.try_next().await.err().unwrap();
-            assert!(matches!(
-                error,
-                Error::RaftGroupBackup(RaftGroupBackupError::IncompleteBackup(_))
             ));
         });
     }
@@ -825,15 +855,24 @@ mod tests {
             .iter()
             .map(|cs| snapshot_export(cs, if cs.shard_id == 701 { 13 } else { 0 }))
             .collect();
+        let downloader = SegmentDownloader::new(env.dfs.clone(), &input, Arc::new(TestReporter));
+        let blocks = env
+            .dfs
+            .get_runtime()
+            .block_on(downloader.discover(input.mut_regions(), 2))
+            .unwrap();
         let engine = cluster.get_kvengine();
-        let metas = replay_backup(
-            input,
-            engine.clone(),
-            env.dfs.clone(),
-            2,
-            Arc::new(TestReporter),
-        )
-        .unwrap();
+        let metas = env
+            .dfs
+            .get_runtime()
+            .block_on(replay_backup(
+                input,
+                engine.clone(),
+                env.dfs.as_ref(),
+                2,
+                blocks,
+            ))
+            .unwrap();
         let replayed = metas.iter().find(|meta| meta.id == 701).unwrap();
         assert_eq!(replayed.data_sequence, 7);
         assert_eq!(replayed.all_files().len(), files.len());
@@ -864,12 +903,11 @@ mod tests {
 
     #[test]
     fn test_replay_returns_apply_error_while_source_is_pending() {
-        let batches = replay_inputs(async_stream::try_stream! {
-            yield vec![empty_entry(10, 2)];
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            panic!("replay waited for source after a worker failure");
-        });
-        let error = replay_test_regions(&[2], batches).unwrap_err();
+        let (data, mut file) = encoded_data_file(0, vec![empty_entry(10, 2)]);
+        // The archive directory advertises a prefix omitted from its payload.
+        // The worker must report that hole even while metadata is pending.
+        file.region_blocks[0].first_index = 1;
+        let error = replay_test_regions(&[2], data, file).unwrap_err();
         assert!(error.to_string().contains("index hole"));
     }
 
@@ -877,21 +915,16 @@ mod tests {
     fn test_replay_returns_decode_error_while_source_is_pending() {
         let data = Bytes::from_static(b"bad");
         let mut file = RaftEntrySegmentDataFile::default();
-        file.id = 42;
         file.compression_type = rfengine::CompressionType::Lz4Compression.to();
         file.region_blocks.push(RaftEntrySegmentRegionBlock {
             region_id: 10,
+            first_index: 1,
+            last_index: 1,
             compressed_length: data.len() as u64,
             ..Default::default()
         });
         // Selecting and dispatching compressed bytes does not decode them.
-        let batch = compressed_replay_batch(data, file);
-        let batches = async_stream::try_stream! {
-            yield ready(Ok(batch));
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            panic!("replay waited for source after a worker failure");
-        };
-        let error = replay_test_regions(&[1], batches).unwrap_err();
+        let error = replay_test_regions(&[1], data, file).unwrap_err();
         assert!(matches!(
             error,
             Error::RaftGroupBackup(RaftGroupBackupError::Decode { .. })

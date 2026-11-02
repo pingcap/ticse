@@ -117,7 +117,8 @@ impl ReplaySession {
     /// existing workers alongside submitted replay work. Collect its completion
     /// before submitting inputs for these Regions. Region IDs must be new to
     /// the session, including IDs reserved by earlier loads. Shards already
-    /// loaded from these snapshots by the restore cluster are reused.
+    /// loaded from these snapshots by the restore cluster are reused. Snapshot
+    /// references must be materialized to inline data before submission.
     pub fn load(&mut self, exports: Vec<RegionExport>) -> Result<BatchId> {
         self.ensure_healthy()?;
         let mut region_ids = HashSet::with_capacity(exports.len());
@@ -158,8 +159,9 @@ impl ReplaySession {
                     meta.engine_id = engine.get_engine_id();
                     // Normalize self-contained snapshots even when the input
                     // already covers its target.
-                    export.mut_state().mut_initial_snapshot().snapshot_data =
-                        encode_snap_data(&region, &meta.to_change_set()).to_vec();
+                    export.mut_state().mut_initial_snapshot().set_snapshot_data(
+                        encode_snap_data(&region, &meta.to_change_set()).to_vec(),
+                    );
                     let replayer = Replayer::new(
                         &engine,
                         region,
@@ -373,7 +375,7 @@ impl ReplaySession {
 pub(super) fn validate_export(export: &RegionExport) -> Result<(metapb::Region, ShardMeta)> {
     let region_id = export.region_id;
     let state = export.get_state();
-    if !state.has_initial_snapshot() {
+    if !state.has_initial_snapshot() || !state.get_initial_snapshot().has_snapshot_data() {
         return Err(RaftGroupBackupError::InvalidArchive(format!(
             "region {region_id} has no initial_snapshot"
         ))
@@ -381,7 +383,7 @@ pub(super) fn validate_export(export: &RegionExport) -> Result<(metapb::Region, 
     }
     let initial_snapshot = state.get_initial_snapshot();
     let (region, change_set) =
-        decode_snap_data(&initial_snapshot.snapshot_data).map_err(|source| {
+        decode_snap_data(initial_snapshot.get_snapshot_data()).map_err(|source| {
             RaftGroupBackupError::Decode {
                 context: format!("initial_snapshot for region {region_id}"),
                 source: decode_error_source(source),

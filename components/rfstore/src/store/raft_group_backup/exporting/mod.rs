@@ -13,7 +13,7 @@ pub use requests::{
     BackupRegion, BackupResults, RangeRequest, collect_export_states, rotate_initial_snapshots,
     set_export_enabled,
 };
-pub use state::{Batch, Published, load_ready_export_state, new_initial_snapshot};
+pub use state::{Batch, load_ready_export_state, new_initial_snapshot};
 pub(crate) use state::{
     PeerContext, PublicationRequests, RAFT_LOG_EXPORT_STATE_PREFIX, current_export_state,
     load_export_state, write_export_state,

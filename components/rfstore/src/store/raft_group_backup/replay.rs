@@ -200,12 +200,12 @@ impl Replayer {
     /// Captures the current file layout and properties. The snapshot index is
     /// the persisted data sequence; tail memtables still belong to the engine.
     pub fn snapshot(&self) -> InitialSnapshot {
-        InitialSnapshot {
-            index: self.region.meta.data_sequence,
-            snapshot_data: encode_snap_data(&self.source_region, &self.region.meta.to_change_set())
-                .to_vec(),
-            ..Default::default()
-        }
+        let mut snapshot = InitialSnapshot::new();
+        snapshot.index = self.region.meta.data_sequence;
+        snapshot.set_snapshot_data(
+            encode_snap_data(&self.source_region, &self.region.meta.to_change_set()).to_vec(),
+        );
+        snapshot
     }
 }
 
@@ -666,7 +666,7 @@ mod tests {
         replayer.replay_entries(history.into()).unwrap();
         assert_eq!(replayer.consumed_index(), 6);
         let snapshot = replayer.snapshot();
-        let (_, metadata) = decode_snap_data(&snapshot.snapshot_data).unwrap();
+        let (_, metadata) = decode_snap_data(snapshot.get_snapshot_data()).unwrap();
         let meta = ShardMeta::new(engine.get_engine_id(), &metadata);
         assert_eq!(meta.get_property(TERM_KEY).unwrap().get_u64_le(), 4);
         expected.verify(&engine, &[shard.id]);

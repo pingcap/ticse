@@ -120,6 +120,8 @@ enum RegionExportStateVersion {
     // Legacy states without an explicit version.
     Unspecified = 0;
     V1 = 1;
+    // Initial snapshots may refer to an entry in an immutable segment.
+    V2 = 2;
 }
 
 // Raft-group-scoped export state. Its storage or message envelope supplies the
@@ -136,7 +138,16 @@ message RegionExportState {
 // Snapshot selected only by Raft log index.
 message InitialSnapshot {
     uint64 index = 1;
-    bytes snapshot_data = 2;
+    oneof data {
+        bytes snapshot_data = 2;
+        SegmentPosition in_segment = 3;
+    }
+}
+
+// An entry ordinal within one immutable segment.
+message SegmentPosition {
+    uint64 id = 1;
+    uint64 index = 2;
 }
 
 message RaftEntryRecord {
@@ -181,6 +192,8 @@ message RaftEntrySegment {
     uint64 cluster_id = 5;
     repeated RaftEntrySegmentData segment_data = 6;
     uint64 store_id = 7;
+    // Inline snapshots addressed by their zero-based entry ordinal.
+    repeated InitialSnapshot initial_snapshots = 8;
 }
 
 message RaftGroupBackupMeta {

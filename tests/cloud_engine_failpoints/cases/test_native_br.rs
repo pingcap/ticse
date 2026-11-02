@@ -1304,8 +1304,8 @@ fn test_api_v1_x_raft_group_backup_and_restore() {
         );
     }
 
-    // A repeated enable advances metadata through Raft while leaving flushed
-    // data unchanged. Both backups retain the unflushed writes after that data.
+    // Metadata-only changes retain the published snapshot at the same Raft index.
+    // Both backups retain the unflushed writes after that data.
     br_cli
         .set_raft_group_backup_export_enabled(SOURCE_KEYSPACE_ID, true)
         .unwrap();
@@ -1325,13 +1325,8 @@ fn test_api_v1_x_raft_group_backup_and_restore() {
         let snapshot = region.get_state().get_initial_snapshot();
         let previous_snapshot = previous.get_state().get_initial_snapshot();
         assert_eq!(snapshot.index, previous_snapshot.index);
-        let (_, metadata) =
-            rfstore::store::peer_storage::decode_snap_data(&snapshot.snapshot_data).unwrap();
-        let (_, previous_metadata) =
-            rfstore::store::peer_storage::decode_snap_data(&previous_snapshot.snapshot_data)
-                .unwrap();
-        assert!(metadata.sequence > previous_metadata.sequence);
-        assert!(metadata.sequence > snapshot.index);
+        assert_eq!(snapshot, previous_snapshot);
+        assert!(snapshot.has_in_segment());
     }
     let mut expected = client.dump_ref_store();
     expected.rewrite_keyspace_prefix(TARGET_KEYSPACE_ID);

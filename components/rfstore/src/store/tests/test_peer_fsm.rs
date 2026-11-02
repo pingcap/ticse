@@ -79,7 +79,7 @@ fn test_future_export_state_gossip_preserves_published_progress_and_gc_fence() {
     published.exported_index = 42;
     exporting::write_export_state(&mut wb, 103, fsm.peer.region(), &published);
     ctx.global.engines.raft.write(wb).unwrap();
-    published.version = rfenginepb::RegionExportStateVersion::V1;
+    published.version = rfenginepb::RegionExportStateVersion::V2;
     assert_eq!(
         exporting::load_ready_export_state(&ctx.global.engines.raft, 103, 42).unwrap(),
         published

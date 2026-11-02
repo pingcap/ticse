@@ -7,10 +7,12 @@
 use std::{borrow::Cow, convert::TryFrom, io};
 
 use bytes::Bytes;
+use kvengine::dfs::{Dfs, FileType, Options};
 use protobuf::{Message, ProtobufEnum};
 use raft_proto::eraftpb::{self, Entry};
 use rfenginepb::{
-    RaftEntryRecord, RaftEntrySegment, RaftEntrySegmentDataFile, RaftEntrySegmentRegionBlock,
+    InitialSnapshot, RaftEntryRecord, RaftEntrySegment, RaftEntrySegmentDataFile,
+    RaftEntrySegmentRegionBlock,
 };
 use tikv_util::{box_err, errors::BoxError};
 
@@ -51,6 +53,50 @@ pub fn decode_segment(data: &[u8]) -> Result<RaftEntrySegment> {
         ));
     }
     Ok(segment)
+}
+
+/// Reads and verifies one immutable segment, retaining its physical byte count.
+pub async fn read_segment(dfs: &dyn Dfs, id: u64) -> Result<(RaftEntrySegment, usize)> {
+    let data = dfs
+        .read_file(id, Options::default().with_type(FileType::RaftLogSegment))
+        .await?;
+    let size = data.len();
+    let segment = decode_segment(&data)?;
+    // Corrupt headers must not redirect snapshot references to another object.
+    if segment.segment_id != id {
+        return Err(box_err!(
+            "segment ID mismatch: object {id}, metadata {}",
+            segment.segment_id
+        ));
+    }
+    Ok((segment, size))
+}
+
+/// Resolves a snapshot by segment ID and entry ordinal, preserving its Raft
+/// boundary.
+pub fn snapshot_from_segment<'a>(
+    segment: &'a RaftEntrySegment,
+    snapshot: &InitialSnapshot,
+) -> Result<&'a InitialSnapshot> {
+    let position = snapshot.get_in_segment();
+    // Corrupt archive references can contain an overflowing or out-of-range
+    // ordinal.
+    let selected = usize::try_from(position.index)
+        .ok()
+        .and_then(|index| segment.initial_snapshots.get(index))
+        .filter(|selected| {
+            position.id == segment.segment_id
+                && selected.has_snapshot_data()
+                && selected.index == snapshot.index
+        });
+    selected.ok_or_else(|| {
+        box_err!(
+            "invalid snapshot reference {}:{} at Raft index {}",
+            position.id,
+            position.index,
+            snapshot.index
+        )
+    })
 }
 
 /// Builds a data file and its block directory with one compression setting.
@@ -177,6 +223,49 @@ mod tests {
         segment.checksum = 0;
         segment.checksum = crc32c::crc32c(&segment.write_to_bytes().unwrap());
         segment.write_to_bytes().unwrap().into()
+    }
+
+    #[test]
+    fn test_snapshot_reference_selects_ordinal_and_validates_boundary() {
+        use rfenginepb::SegmentPosition;
+
+        let inline = |data: &[u8]| {
+            let mut snapshot = InitialSnapshot::new();
+            snapshot.index = 5;
+            snapshot.set_snapshot_data(data.to_vec());
+            snapshot
+        };
+        let mut segment = RaftEntrySegment::new();
+        segment.segment_id = 77;
+        segment.initial_snapshots = vec![inline(b"first"), inline(b"second")].into();
+        let reference = |id, ordinal, index| {
+            let mut snapshot = InitialSnapshot::new();
+            snapshot.index = index;
+            snapshot.set_in_segment(SegmentPosition {
+                id,
+                index: ordinal,
+                ..Default::default()
+            });
+            snapshot
+        };
+        assert_eq!(
+            snapshot_from_segment(&segment, &reference(77, 1, 5)).unwrap(),
+            &inline(b"second")
+        );
+        assert_eq!(
+            snapshot_from_segment(&segment, &reference(77, 0, 5)).unwrap(),
+            &inline(b"first")
+        );
+        for invalid in [
+            reference(78, 0, 5),
+            reference(77, 2, 5),
+            reference(77, u64::MAX, 5),
+            reference(77, 0, 6),
+        ] {
+            snapshot_from_segment(&segment, &invalid).unwrap_err();
+        }
+        segment.initial_snapshots[0].clear_snapshot_data();
+        snapshot_from_segment(&segment, &reference(77, 0, 5)).unwrap_err();
     }
 
     #[test]

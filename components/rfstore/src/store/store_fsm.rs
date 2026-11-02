@@ -1808,22 +1808,19 @@ impl StoreFsm {
         let regions = requests
             .regions
             .into_iter()
-            .filter_map(|region_id| {
+            .filter_map(|(region_id, force_generate_initial_snapshot)| {
                 let peer = ctx.try_get_peer(region_id)?;
                 let peer = peer.peer_fsm.lock().unwrap();
                 if peer.stopped || !peer.peer.export_control().is_running() {
                     return None;
                 }
                 Some(exporting::worker::Target {
-                    region_id,
+                    region: peer.peer.get_preprocessed_region().clone(),
                     peer_id: peer.peer_id(),
-                    keyspace_id: peer.peer.get_store().keyspace_id,
-                    epoch_version: peer
-                        .peer
-                        .get_preprocessed_region()
-                        .get_region_epoch()
-                        .version,
+                    meta: peer.peer.get_store().shard_meta.as_ref().unwrap().clone(),
                     backupable_index: peer.peer.backupable_index(),
+                    truncated_index: peer.peer.get_store().truncated_index(),
+                    force_generate_initial_snapshot,
                 })
             })
             .collect::<Vec<_>>();
@@ -1868,8 +1865,18 @@ impl<'a> StoreMsgHandler<'a> {
         let mut apply_region = None;
         match msg {
             StoreMsg::Tick => self.on_tick(),
-            StoreMsg::FlushRaftGroupBackup { regions } => {
-                self.store.export_requests.regions.extend(regions);
+            StoreMsg::FlushRaftGroupBackup {
+                regions,
+                force_generate_initial_snapshot,
+            } => {
+                for region in regions {
+                    *self
+                        .store
+                        .export_requests
+                        .regions
+                        .entry(region)
+                        .or_default() |= force_generate_initial_snapshot;
+                }
                 self.store.export_flush_requested = true;
             }
             StoreMsg::RaftLogExportPublished => {

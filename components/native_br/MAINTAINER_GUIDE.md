@@ -542,9 +542,10 @@ Restore replays directly in the keyspace pipeline's temporary KVEngine
   topology changes independently of PD's leader view. The worker and Store
   protocols must be upgraded together. Publication still requires exact,
   gap-free Region coverage.
-- Explicit snapshot rotation must not force a data flush or alter existing
-  manifests. It refreshes future backup baselines while preserving their replay
-  tails. Stopped export requires an explicit mode change.
+- Explicit snapshot rotation is a backup publication with forced snapshot
+  selection. Already-covered snapshot indexes are successful no-ops. Rotation
+  preserves existing manifests and replay tails, without forcing a data flush.
+  Stopped export requires an explicit mode change.
 - Region identity belongs beside the group-scoped export state. Restore must
   validate the selected snapshot against that identity before replay. Snapshot
   ordering and replay boundaries follow the
@@ -559,14 +560,20 @@ Restore replays directly in the keyspace pipeline's temporary KVEngine
   metadata EOF; the restore adapter checks final coverage.
 - `SegmentDownloader` selects Regions independently of Session execution. DFS
   owns file addressing; range requests read only selected compressed blocks.
-  The driver bounds concurrent downloads and replay batches; this count limit
-  does not bound metadata or total process memory. Selected blocks retain their
-  downloaded bytes until worker-side decoding; batches retain source traces
+  The driver owns download admission so downloads and queued replay share one
+  capacity limit. Discovering a descriptor must not initiate a data read. This
+  count limit does not bound metadata or total process memory. Selected blocks
+  retain their downloaded bytes until worker-side decoding; batches retain source traces
   until their inputs are consumed. Decoded entries above the latest data
   sequence remain owned by their Replayer until the Region reaches its target.
-  Complete snapshots require no archive reads. Apply resolves table and
-  transaction-file references.
-- Segment discovery uses DFS's ordered ID enumeration. Metadata byte statistics
+  Apply resolves table and transaction-file references.
+- Snapshot references and replay ranges share one segment metadata discovery
+  stream. Before all snapshots are ready, retain only selected block descriptors;
+  materialize snapshots to inline data for validation and loading, then resume
+  the same stream through replay ordering and download admission. This avoids
+  reading snapshot-bearing metadata again for log selection. Complete snapshots
+  skip enumeration: inline inputs need no reads, references read only selected
+  segments. Log tails use DFS's ordered ID enumeration. Metadata byte statistics
   come from bytes already downloaded, keeping storage inventory out of the
   discovery interface.
 - [Reference collection](src/raft_group_backup/stats.rs) keeps one inclusive replay
@@ -577,7 +584,9 @@ Restore replays directly in the keyspace pipeline's temporary KVEngine
   so that identity only deduplicates statistics. Restore owns continuity and
   content validation separately from reference inventory. Keep reference evaluation
   independent of statistics and DFS scheduling: callers need to choose metadata
-  sources and execution policy independently.
+  sources and execution policy independently. Segment-backed snapshots retain
+  their selected segment and physical files even when no log replay is needed;
+  unselected snapshot entries in the same segment add no file references.
 - Manifest construction validates only that selected Region states form one
   exact, gap-free keyspace tree. It must not read segments or add per-Region
   content preflight checks unless a concrete end-to-end failure can violate the

@@ -3489,7 +3489,7 @@ impl StatusServer {
             .into_iter()
             .map(|region| exporting::BackupRegion::from_region(&region))
             .collect();
-        let results = exporting::collect_export_states(ctx.router.clone(), requested).await;
+        let results = exporting::collect_export_states(ctx.router.clone(), requested, false).await;
         let mut response = RaftGroupBackupResponse::new();
         for (region_id, result) in results {
             let mut region_result = RegionExportResult::new();

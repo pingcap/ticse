@@ -902,11 +902,12 @@ impl<'a> PeerMsgHandler<'a> {
                 current_size,
                 callback,
             } => self.on_force_switch_mem_table(current_size, callback),
-            // TODO: Group these four operations under one CasualMessage variant carrying
+            // TODO: Group these operations under one CasualMessage variant carrying
             // a raft_group_backup-owned message enum, and move their dispatch into that
             // module. Use RaftGroupBackup naming consistently; RaftLogExport is legacy.
             CasualMessage::ExportRaftGroupBackup {
                 requested,
+                force_generate_initial_snapshot,
                 ready,
                 callback,
             } => {
@@ -922,20 +923,10 @@ impl<'a> PeerMsgHandler<'a> {
                     &self.fsm.peer,
                     self.ctx,
                     requested,
+                    force_generate_initial_snapshot,
                     ready,
                     callback,
                 );
-            }
-            CasualMessage::RotateRaftGroupBackupInitialSnapshot {
-                requested,
-                callback,
-            } => {
-                let result = self.fsm.peer.rotate_initial_snapshot(
-                    self.ctx,
-                    &requested,
-                    &mut self.fsm.export,
-                );
-                callback(result);
             }
             CasualMessage::RaftLogExportState {
                 // TODO: 在 Peer 的 Casual Message 里面塞 peer id 是担心什么？
