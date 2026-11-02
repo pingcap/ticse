@@ -2970,10 +2970,13 @@ class RuntimeTests(unittest.TestCase):
     def test_witness_gc_policy_rejects_invalid_config_and_changed_owner(self):
         with tempfile.TemporaryDirectory() as raw:
             exp=self.setup_exp(Path(raw));exp.state['owner_uid']='owned-marker'
-            for mode,value in (('full',90),('log-only',True),('log-only',0),('log-only',100),('log-only','90')):
-                with self.subTest(mode=mode,value=value), \
+            for mode,value,pressure in (('full',90,90),('log-only',True,90),('log-only',0,90),
+                    ('log-only',100,90),('log-only','90',90),('log-only',90,None),
+                    ('log-only',90,89),('log-only',90,True)):
+                with self.subTest(mode=mode,value=value,pressure=pressure), \
                         mock.patch.object(exp,'http',return_value={'raftstore':{
-                            'store-capability':mode,'witness-raft-disk-gc-high-watermark':value}}), \
+                            'store-capability':mode,'witness-raft-disk-gc-high-watermark':value,
+                            'witness-raft-disk-pressure-high-watermark':pressure}}), \
                         self.assertRaisesRegex(RuntimeError,'invalid live'):
                     exp.witness_gc_watermark(2)
             for value in (0,100,True,'90'):

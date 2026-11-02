@@ -1512,11 +1512,11 @@ mod tests {
             received,
             WitnessResourceSample {
                 usage: Some(rfengine::RetainedLogUsage {
+                    bytes: cfg.witness_log_retention_hard_limit.0 * 8,
                     checkpoint_index: 10,
                     last_index: 11,
                     truncated_index: 5,
                     bytes_after_checkpoint: 1,
-                    ..Default::default()
                 }),
                 available: Some(cfg.witness_control_reserve.0 * 4),
                 used_percent: Some(50),
