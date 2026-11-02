@@ -115,6 +115,21 @@ boundary. Only then are the original Full and PD stopped and F unisolated.
 The existing exact-Region snapshot-send/install-boundary and typed-transfer
 proofs, cached transaction commit/read and restoration checks still apply.
 
+Flush advances W's safe checkpoint; normal retention may still keep the old
+logs. After all SQL/native-prewrite and Full flush work, the snapshot fixture
+waits for an unpinned durable checkpoint and temporarily sets the online
+`raftstore.witness-raft-disk-gc-high-watermark` to 1. It waits for real truncation,
+restores the exact original watermark, and requires normal resource admission
+and no active Store recovery owner before stopping the original Full/PD.
+SafeMax, topology pins and physical IO budgets stay active throughout.
+The original policy is journaled before the POST; cleanup restores it even
+after a lost reply. Following a controller crash, run
+`python3 scripts/witness-e2e/run.py restore-gc-policy --directory "$RUN_DIR"`
+with the same frozen harness before another fault. An unresolved policy journal
+blocks fault preflight. The last GC state and real truncation/normal-admission
+boundary are retained in separate artifacts; an older image without these
+diagnostics fails preparation.
+
 Only empty successful JSON GET transport replies have bounded observation
 retries; mutations are never automatically replayed. A failed recovery captures
 a bounded redacted W log tail before restoring faults. Missing diagnostics never
@@ -686,9 +701,10 @@ The recovery sequence deliberately uses real network faults:
 3. Commit SQL writes through L+W, then prove that W covers the acknowledged
    commit and F's local log is behind. If the network plugin does not actually
    block log delivery, fail the fixture.
-4. For snapshot recovery, flush the table and wait until W's truncated index
-   exceeds F's last index. Do not force progress metadata or remove log files
-   behind raftstore's back.
+4. For snapshot recovery, flush the table, reclaim a safe prefix through the
+   journaled online retention policy, and require W's truncated index to exceed
+   F's last index. Restore the original policy and normal admission before the
+   outage. Do not force progress metadata or remove log files behind raftstore.
 5. Isolate and SIGSTOP the original leader; optionally SIGSTOP all PD processes
    and prove the PD API is unavailable. Restore F's network only after L is
    inert. W must win an election to repair F; the script never transfers to W.

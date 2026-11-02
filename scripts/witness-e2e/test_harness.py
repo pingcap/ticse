@@ -2844,6 +2844,12 @@ class RuntimeTests(unittest.TestCase):
                     def restore():
                         flags['pd_stopped']=False;events.append('faults-restored')
                     def flush(*args,**kwargs):flags['flushed']=True
+                    def snapshot_gap(*args):
+                        self.assertTrue(flags['prepared'])
+                        self.assertTrue(flags['flushed'])
+                        self.assertFalse(flags['pd_stopped'])
+                        events.append('gc-policy-restored')
+                        return local(2,100)
                     with contextlib.ExitStack() as stack:
                         patches={'table_regions':mock.Mock(return_value=[100]),'region':mock.Mock(return_value=region),
                                  'compatible':mock.Mock(return_value=True),'local':mock.Mock(side_effect=local),
@@ -2857,6 +2863,7 @@ class RuntimeTests(unittest.TestCase):
                                  'unisolate':mock.Mock(side_effect=lambda policy:flags.__setitem__('recovered',True)),
                                  'suspend':mock.Mock(side_effect=suspend),'restore_faults':mock.Mock(side_effect=restore),
                                  'sql':mock.Mock(side_effect=sql),'http':mock.Mock(side_effect=flush),
+                                 'prepare_snapshot_log_gap':mock.Mock(side_effect=snapshot_gap),
                                  'pd':mock.Mock(side_effect=RuntimeError('PD unavailable')),'record':mock.Mock(),
                                  'capture_metrics':mock.Mock(),'capture_recovery_failure':mock.Mock(),
                                  'recovery_logs':mock.Mock(side_effect=lambda *args:events.append('transfer-proved')),
@@ -2882,6 +2889,104 @@ class RuntimeTests(unittest.TestCase):
                     if failure=='caught-up':
                         native.commit_and_read.assert_not_called()
                         patches['suspend'].assert_not_called()
+                    if snapshot and failure=='none':
+                        patches['prepare_snapshot_log_gap'].assert_called_once_with(2,100,50)
+                        self.assertLess(events.index('prewritten'),events.index('gc-policy-restored'))
+                        self.assertLess(events.index('gc-policy-restored'),events.index('native-commit'))
+
+    def test_snapshot_gc_restores_policy_before_outage_and_after_preparation_failures(self):
+        for failure in ('none','checkpoint','parent','dependents','owner','gc','lost-reply','restore','not-normal'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as raw:
+                exp=self.setup_exp(Path(raw));exp.state['owner_uid']='owned-marker'
+                exp.save('environment.json',exp.state)
+                flags={'watermark':90,'lowered':False,'normal_polls':0}
+                writes=[]
+                def http(url,method='GET',body=None,**kwargs):
+                    self.assertEqual(url,'http://log:20180/config')
+                    if method=='POST':
+                        value=body['raftstore.witness-raft-disk-gc-high-watermark']
+                        writes.append(value)
+                        if value==90 and failure=='restore':raise RuntimeError('restore failed')
+                        flags['watermark']=value
+                        flags['lowered'] |= value==1
+                        if value==1 and failure=='lost-reply':raise RuntimeError('lost update reply')
+                        return ''
+                    return {'raftstore':{'store-capability':'log-only',
+                            'witness-raft-disk-gc-high-watermark':flags['watermark']}}
+                def local(*args):
+                    normal=flags['watermark']==90
+                    if normal and flags['lowered']:
+                        flags['normal_polls']+=1
+                        normal=flags['normal_polls']>=2 and failure!='not-normal'
+                    gc={'safe_max_index':None if failure=='checkpoint' else 80,
+                        'resources_normal':normal,'requested_by_disk_pressure':flags['watermark']==1,
+                        'parent_region_id':1 if failure=='parent' else None,
+                        'has_dependents':failure=='dependents','store_owner_active':failure=='owner'}
+                    return state_value(truncated_index=60 if flags['lowered'] and failure!='gc' else 10,
+                                       witness_gc=gc)
+                def wait(callback,message,timeout):
+                    for _ in range(3):
+                        value=callback()
+                        if value:return value
+                    raise RuntimeError(message)
+                with mock.patch.object(exp,'verify_owner'), mock.patch.object(exp,'http',side_effect=http), \
+                        mock.patch.object(exp,'local',side_effect=local), mock.patch.object(exp,'wait',side_effect=wait):
+                    if failure=='none':
+                        state=exp.prepare_snapshot_log_gap(2,100,50)
+                        self.assertGreater(state['truncated_index'],50)
+                        self.assertTrue(state['witness_gc']['resources_normal'])
+                        self.assertGreaterEqual(flags['normal_polls'],2)
+                    else:
+                        with self.assertRaises(RuntimeError):exp.prepare_snapshot_log_gap(2,100,50)
+                if failure in ('checkpoint','parent','dependents','owner'):
+                    self.assertEqual(writes,[])
+                    self.assertFalse((exp.directory/run.WITNESS_GC_JOURNAL).exists())
+                    continue
+                self.assertEqual(writes,[1,90])
+                journal=json.loads((exp.directory/run.WITNESS_GC_JOURNAL).read_text())
+                self.assertEqual(journal['original'],90)
+                self.assertEqual(journal['state'],'restoring' if failure=='restore' else 'restored')
+                self.assertEqual(flags['watermark'],1 if failure=='restore' else 90)
+                if failure=='restore':
+                    # A new controller must reject another fault, then recover
+                    # the exact original policy from the durable intent.
+                    restarted=run.Experiment(exp.directory)
+                    with mock.patch.object(restarted,'census') as census, \
+                            self.assertRaisesRegex(RuntimeError,'restore-gc-policy'):
+                        restarted.fault_preflight()
+                    census.assert_not_called()
+                    failure='none'
+                    with mock.patch.object(restarted,'verify_owner'), \
+                            mock.patch.object(restarted,'http',side_effect=http):
+                        restarted.restore_witness_gc_policy()
+                    self.assertEqual(flags['watermark'],90)
+                if failure=='none':
+                    # Restoring a completed journal must not replay any update.
+                    with mock.patch.object(exp,'http') as remote:
+                        exp.restore_witness_gc_policy()
+                    remote.assert_not_called()
+
+    def test_witness_gc_policy_rejects_invalid_config_and_changed_owner(self):
+        with tempfile.TemporaryDirectory() as raw:
+            exp=self.setup_exp(Path(raw));exp.state['owner_uid']='owned-marker'
+            for mode,value in (('full',90),('log-only',True),('log-only',0),('log-only',100),('log-only','90')):
+                with self.subTest(mode=mode,value=value), \
+                        mock.patch.object(exp,'http',return_value={'raftstore':{
+                            'store-capability':mode,'witness-raft-disk-gc-high-watermark':value}}), \
+                        self.assertRaisesRegex(RuntimeError,'invalid live'):
+                    exp.witness_gc_watermark(2)
+            for value in (0,100,True,'90'):
+                with mock.patch.object(exp,'http') as remote, self.assertRaises(ValueError):
+                    exp.update_witness_gc_watermark(2,value)
+                remote.assert_not_called()
+            journal={**{key:exp.state[key] for key in (*run.IDENTITY_FIELDS,'owner_uid')},
+                     'schema_version':1,'state':'lowering','store_id':2,'original':90}
+            journal['owner_uid']='replacement-marker'
+            exp.save(run.WITNESS_GC_JOURNAL,journal)
+            with mock.patch.object(exp,'http') as remote, \
+                    self.assertRaisesRegex(RuntimeError,'journal identity'):
+                exp.restore_witness_gc_policy()
+            remote.assert_not_called()
 
     def test_snapshot_recovery_rejects_process_pause_before_any_fault(self):
         with tempfile.TemporaryDirectory() as raw:

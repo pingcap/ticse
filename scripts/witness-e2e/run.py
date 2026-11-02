@@ -36,6 +36,7 @@ STATE_FIELDS = ("store_id", "peer_id", "region_id", "is_witness", "raft_role", "
                 "last_index", "persisted_index", "commit_index", "applied_index",
                 "control_applied_index", "data_persisted_log_index", "truncated_index",
                 "has_data_shard")
+WITNESS_GC_JOURNAL = "witness-gc-policy.json"
 NODE_INSTANCE_TYPE_LABELS = ("node.kubernetes.io/instance-type",
                              "beta.kubernetes.io/instance-type")
 NODE_TOPOLOGY_LABELS = ("topology.kubernetes.io/region", "topology.kubernetes.io/zone",
@@ -2363,6 +2364,9 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
     def fault_preflight(self):
         if self.suspended or self.policies:
             raise RuntimeError("fault preflight refuses an active or unresolved fault journal")
+        gc_journal = self.directory / WITNESS_GC_JOURNAL
+        if gc_journal.exists() and json.loads(gc_journal.read_text()).get("state") != "restored":
+            raise RuntimeError("restore-gc-policy before starting another fault fixture")
         fault_mode(self.identity)
         require_idle(self)
         profile = shape(self.identity.get("shape", "legacy"))
@@ -3014,8 +3018,117 @@ echo resumed'''
                 self.unisolate(name)
             except Exception as error:
                 failures.append(str(error))
+        try:
+            self.restore_witness_gc_policy()
+        except Exception as error:
+            failures.append(str(error))
         if failures:
             raise RuntimeError("fault cleanup failed: " + "; ".join(failures))
+
+    def witness_gc_watermark(self, store_id):
+        """Read the live retention policy from an explicit LogOnly Store."""
+        store = self.state["stores"][str(store_id)]
+        if store.get("capability") != "log-only-v1":
+            raise RuntimeError("GC policy fixture requires a LogOnly Store")
+        url = "http://" + store["status_address"].removeprefix("http://") + "/config"
+        config = self.http(url).get("raftstore", {})
+        value = config.get("witness-raft-disk-gc-high-watermark")
+        if (config.get("store-capability") != "log-only" or isinstance(value, bool)
+                or not isinstance(value, int) or not 1 <= value < 100):
+            raise RuntimeError("invalid live LogOnly GC watermark configuration")
+        return value
+
+    def update_witness_gc_watermark(self, store_id, value):
+        """Change only GC timing; all durable safety and physical IO limits remain active."""
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value < 100:
+            raise ValueError("GC watermark must be within 1..99")
+        self.verify_owner()
+        self.witness_gc_watermark(store_id)
+        address = self.state["stores"][str(store_id)]["status_address"].removeprefix("http://")
+        self.http("http://" + address + "/config", "POST",
+                  {"raftstore.witness-raft-disk-gc-high-watermark": value}, json_response=False)
+        if self.witness_gc_watermark(store_id) != value:
+            raise RuntimeError("online witness GC watermark did not take effect")
+
+    def restore_witness_gc_policy(self):
+        """Recover the original policy even after a lost update reply or controller restart."""
+        path = self.directory / WITNESS_GC_JOURNAL
+        if not path.exists():
+            return None
+        journal = json.loads(path.read_text())
+        identity = {key: self.state[key] for key in (*IDENTITY_FIELDS, "owner_uid")}
+        original = journal.get("original")
+        if (journal.get("schema_version") != 1
+                or any(journal.get(key) != value for key, value in identity.items())
+                or journal.get("state") not in ("lowering", "lowered", "restoring", "restored")
+                or isinstance(original, bool) or not isinstance(original, int) or not 1 <= original < 100
+                or str(journal.get("store_id")) not in self.state["stores"]):
+            raise RuntimeError("witness GC policy journal identity or state is invalid")
+        if journal["state"] == "restored":
+            return journal
+        self.verify_owner()
+        current = self.witness_gc_watermark(journal["store_id"])
+        if current not in (1, original):
+            raise RuntimeError("witness GC policy changed outside this fixture; refusing to overwrite it")
+        journal.update(state="restoring")
+        self.save(WITNESS_GC_JOURNAL, journal)
+        if current != original:
+            self.update_witness_gc_watermark(journal["store_id"], original)
+        journal.update(state="restored", restored_at=utc())
+        self.save(WITNESS_GC_JOURNAL, journal)
+        self.record("witness-gc-policy-restored", store_id=journal["store_id"], watermark=original)
+        return journal
+
+    def prepare_snapshot_log_gap(self, store_id, region_id, follower_last_index):
+        """After writes/flush, reclaim a real safe prefix, then restore normal admission."""
+        fault_mode(self.identity)
+        self.verify_owner()
+        if (self.directory / WITNESS_GC_JOURNAL).exists():
+            raise RuntimeError("snapshot GC policy already journaled; use a new evidence directory")
+        original = self.witness_gc_watermark(store_id)
+
+        def observe():
+            state = self.local(store_id, region_id)
+            gc = state.get("witness_gc")
+            if not state["is_witness"] or not isinstance(gc, dict):
+                raise RuntimeError("snapshot fixture requires live witness GC diagnostics")
+            self.save("snapshot-gc-last-state.json", state)
+            return state
+
+        def checkpoint_ready():
+            state = observe()
+            gc = state["witness_gc"]
+            safe = gc.get("safe_max_index")
+            if (not isinstance(safe, bool) and isinstance(safe, int) and safe > follower_last_index
+                    and state["raft_role"] == "Follower" and state.get("initialized")
+                    and not state.get("applying_snapshot") and not state.get("pending_merge")
+                    and gc.get("parent_region_id") is None
+                    and gc.get("has_dependents") is False and gc.get("store_owner_active") is False
+                    and gc.get("resources_normal") is True):
+                return state
+            return None
+
+        self.wait(checkpoint_ready, "W checkpoint or GC pins did not become ready", timeout=180)
+        journal = {**{key: self.state[key] for key in (*IDENTITY_FIELDS, "owner_uid")},
+                   "schema_version": 1, "state": "lowering", "at": utc(), "original": original,
+                   "store_id": store_id, "region_id": region_id, "follower_last_index": follower_last_index}
+        self.save(WITNESS_GC_JOURNAL, journal)
+        try:
+            # All SQL/prewrite/flush work is complete. Lowering this policy also
+            # affects business admission, so never enter the outage with it set.
+            self.update_witness_gc_watermark(store_id, 1)
+            journal.update(state="lowered")
+            self.save(WITNESS_GC_JOURNAL, journal)
+            boundary = self.wait(lambda: (s if (s := observe())["truncated_index"] > follower_last_index else None),
+                                 "W did not truncate logs needed by F", timeout=180)
+        finally:
+            self.restore_witness_gc_policy()
+        normal = self.wait(lambda: (s if (s := observe())["witness_gc"].get("resources_normal") is True
+                                   and s["witness_gc"].get("store_owner_active") is False else None),
+                           "W did not return to normal admission after GC policy restoration", timeout=60)
+        self.save("snapshot-gc-boundary.json", {"at": utc(), "boundary": boundary, "normal": normal,
+                  "original_watermark": original, "follower_last_index": follower_last_index})
+        return normal
 
     def capture_metrics(self, label):
         """Keep raw counter/RSS snapshots tied to this run's Store identities."""
@@ -3118,7 +3231,7 @@ echo resumed'''
                 table_id = int(rows[0]["TIDB_TABLE_ID"])
                 address = self.state["stores"][str(leader["store_id"])]["status_address"]
                 self.http("http://" + address + "/flush?" + urllib.parse.urlencode({"keyspace_id": self.state["keyspace_id"], "table_id": table_id}), "POST", timeout=70, json_response=False)
-                w = self.wait(lambda: (s if (s := self.local(witness["store_id"], region_id))["truncated_index"] > upper_bound else None), "W did not truncate logs needed by F", timeout=180)
+                w = self.prepare_snapshot_log_gap(witness["store_id"], region_id, upper_bound)
             # Preparation and flush can take long enough for delayed traffic
             # to catch F up. Bind the fault premise to its current state.
             if frozen_follower:
@@ -3479,7 +3592,7 @@ echo resumed'''
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("preflight", "dryrun", "create", "adopt", "discover", "placement", "smoke", "prepare-density", "install-native-probe", "recover-log", "recover-snapshot", "restart", "split-merge", "gc", "census", "observe", "steady", "node-fault", "collect", "cleanup"))
+    parser.add_argument("command", choices=("preflight", "dryrun", "create", "adopt", "discover", "placement", "smoke", "prepare-density", "install-native-probe", "recover-log", "recover-snapshot", "restart", "split-merge", "gc", "restore-gc-policy", "census", "observe", "steady", "node-fault", "collect", "cleanup"))
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--published-pr")
     parser.add_argument("--pd-down", action="store_true")
@@ -3554,7 +3667,8 @@ def main():
         experiment.verify_owner()
     actions = {"discover": experiment.discover, "placement": experiment.placement, "smoke": experiment.smoke,
                "restart": experiment.restart_witness, "split-merge": experiment.split_merge,
-               "gc": experiment.gc, "census": experiment.census, "collect": experiment.collect, "cleanup": experiment.cleanup}
+               "gc": experiment.gc, "restore-gc-policy": experiment.restore_witness_gc_policy,
+               "census": experiment.census, "collect": experiment.collect, "cleanup": experiment.cleanup}
     if args.command.startswith("recover-"):
         experiment.recovery(snapshot=args.command == "recover-snapshot", pd_down=args.pd_down,
                             follower_process_pause=args.follower_process_pause,
