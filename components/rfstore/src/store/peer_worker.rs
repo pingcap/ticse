@@ -1753,7 +1753,7 @@ impl RaftWorker {
             .witness_drain_owner
             .as_ref()
             .and_then(|owner| owner.record().map(|record| (owner, record)));
-        let fsm = inbox.peer.peer_fsm.lock().unwrap();
+        let mut fsm = inbox.peer.peer_fsm.lock().unwrap();
         let region_id = fsm.peer.region_id;
         let blocked = if let Some((owner, record)) = record.as_ref() {
             (record.region_id(), record.peer_id()) != (region_id, fsm.peer.peer_id())
@@ -1784,6 +1784,13 @@ impl RaftWorker {
         if record.is_none() && normal {
             self.local_witness_retry_at.remove(&region_id);
             return false;
+        }
+        // Foreign/frozen peers cannot run the ticks that normally refresh
+        // resources. Keep this read-only, coalesced sampling alive while their
+        // persistent work waits, so an expired healthy sample does not force
+        // another recovery owner immediately after physical clear.
+        if fsm.peer.is_witness() && !fsm.stopped && !fsm.peer.pending_remove {
+            fsm.peer.schedule_witness_pressure_sample(&self.ctx);
         }
         let mut runnable = Vec::new();
         let mut deferred = Vec::new();

@@ -51,6 +51,11 @@ Append, snapshot, election and term changes still wait for the funded window.
 After selection, both Full-drain and recovery-only owners use the same Store
 dispatch fence: only the active source peer may produce persistent work.
 Foreign or frozen callbacks wait without hiding owned IO/apply completions.
+Foreign/frozen peers continue coalesced read-only resource sampling even though
+their Raft ticks are fenced. Otherwise a healthy sample can expire during
+physical seal and force another recovery owner before ordinary replication
+can apply deferred metadata. Samples never spend owner IO or authorize a
+larger GC boundary; unknown or critical observations keep admission closed.
 Store ticks and unreachable notifications remain runnable: they update memory,
 report liveness or route work back to admitted events, and never write
 RFEngine directly. Automatic Store ticking starts after the Start notification.

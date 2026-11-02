@@ -1838,7 +1838,10 @@ round at every control-cursor increment. See
 [`witness-local-admission.md`](../../doc/features/witness-local-admission.md)
 for event consumers and the unfinished topology/Store-producer boundaries.
 Full-drain and recovery-only windows share the foreign/frozen peer and Store
-callback fence. Store ticks remain runnable for liveness: they must never write
+callback fence. Fenced peers refresh their coalesced read-only resource samples
+without relying on Raft ticks; expiry during seal must not cause endless owner
+reselection on a healthy Store. Sampling cannot spend IO or bypass admission.
+Store ticks remain runnable for liveness: they must never write
 RFEngine directly; persistent maintenance returns through an admitted event.
 Deferred foreign work cannot hide an owned completion. Optional old-version
 and snapshot-budget cleanup prepay isolated ordinary batches before apply;
