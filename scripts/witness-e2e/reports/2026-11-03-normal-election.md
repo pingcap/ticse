@@ -4,6 +4,9 @@
 PD companion 仍为 `9bea49fbb650d3f5722b34037b2b5e10baa12345`。
 实现及测试均先签名提交、推送 draft PR 6381，再执行验证。
 
+后续该 runtime 已完成原地升级，但真实 PD-down 回归暴露了地址解析依赖；
+传输修复和验证见[后续报告](2026-11-03-transport-recovery.md)。
+
 ## 真实环境暴露的问题
 
 [8215291](https://tcms.pingcap.net/dashboard/executions/plan/8215291) 是本轮唯一
@@ -75,8 +78,9 @@ temporary-leader、TimeoutNow 和 parent-first 用例已在对应组内，未重
 
 仅为本轮精确 runtime 提交一次
 [构建 41510598780](https://github.com/tidbcloud/cloud-storage-engine/actions/runs/41510598780)，
-禁用共享 daily tag 更新。该镜像尚未完成运行时验收。后续继续复用
-8215291，升级须保留原源码/镜像的失败记录和新的部署来源证明。
+禁用共享 daily tag 更新。该镜像的双架构构建、registry 校验和8215291原地
+升级已完成，SQL checksum保持一致；真实 PD-down 日志恢复失败，snapshot
+阶段未执行。后续继续复用8215291，并保留不同源码的失败记录和部署证明。
 
 ## 尚未完成
 
