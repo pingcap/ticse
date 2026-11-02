@@ -1195,10 +1195,10 @@ impl<'a> PeerMsgHandler<'a> {
         if can_apply {
             // Check peer. The leadership may change before this 2nd message, so
             // we should do a check again.
-            if !self.peer.is_leader() {
+            if !self.peer.is_data_leader() {
                 cb.invoke_with_response(new_error(Error::NotLeader(
                     self.peer.region_id,
-                    self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id()),
+                    self.fsm.peer.data_leader_peer(),
                 )));
             } else {
                 self.ctx.apply_msgs.msgs.push(ApplyMsg::Change {
@@ -1809,7 +1809,8 @@ impl<'a> PeerMsgHandler<'a> {
         let mut pessimistic_locks = self.fsm.peer.txn_ext.pessimistic_locks.write();
 
         // Only handle this if we're the leader and in TransferringLeader status.
-        if !self.fsm.peer.is_leader() || pessimistic_locks.status != LocksStatus::TransferringLeader
+        if !self.fsm.peer.is_data_leader()
+            || pessimistic_locks.status != LocksStatus::TransferringLeader
         {
             return;
         }
@@ -2435,11 +2436,7 @@ impl<'a> PeerMsgHandler<'a> {
             msg.has_admin_request() && msg.get_admin_request().has_transfer_leader();
         if self.fsm.peer.is_witness() && !is_transfer_leader {
             self.ctx.raft_metrics.invalid_proposal.not_leader.inc();
-            let leader = if self.fsm.peer.is_leader() {
-                None
-            } else {
-                self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id())
-            };
+            let leader = self.fsm.peer.data_leader_peer();
             return Err(Error::NotLeader(self.region_id(), leader));
         }
 
@@ -2469,7 +2466,7 @@ impl<'a> PeerMsgHandler<'a> {
             && (is_read_index_request || allow_replica_read || get_or_snap);
         if reject_not_leader && !recover_cold_follower_read {
             self.ctx.raft_metrics.invalid_proposal.not_leader.inc();
-            let leader = self.fsm.peer.get_peer_from_cache(leader_id);
+            let leader = self.fsm.peer.data_leader_peer();
             return Err(Error::NotLeader(region_id, leader));
         }
         // peer_id must be the same as peer's.
@@ -2540,7 +2537,7 @@ impl<'a> PeerMsgHandler<'a> {
             Err(e) => Err(e),
             Ok(()) if recover_cold_follower_read && reject_not_leader => {
                 self.ctx.raft_metrics.invalid_proposal.not_leader.inc();
-                let leader = self.fsm.peer.get_peer_from_cache(leader_id);
+                let leader = self.fsm.peer.data_leader_peer();
                 self.start_cold_request_recovery();
                 Err(Error::NotLeader(region_id, leader))
             }
@@ -3197,7 +3194,7 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return Err(Error::NotLeader(
                 self.region_id(),
-                self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id()),
+                self.fsm.peer.data_leader_peer(),
             ));
         }
 
@@ -3466,11 +3463,8 @@ impl<'a> PeerMsgHandler<'a> {
             let error = header.mut_error();
             let not_leader = error.mut_not_leader();
             not_leader.set_region_id(self.region_id());
-            let leader_id = self.peer.leader_id();
-            if leader_id != 0 {
-                if let Some(p) = self.region().get_peers().iter().find(|p| p.id == leader_id) {
-                    not_leader.set_leader(p.clone());
-                }
+            if let Some(peer) = self.peer.data_leader_peer() {
+                not_leader.set_leader(peer);
             }
         } else if shard_ver != 0 && self.region().get_region_epoch().version != shard_ver {
             let header = resp.mut_header();
@@ -3538,11 +3532,8 @@ impl<'a> PeerMsgHandler<'a> {
             let error = header.mut_error();
             let not_leader = error.mut_not_leader();
             not_leader.set_region_id(self.region_id());
-            let leader_id = self.peer.leader_id();
-            if leader_id != 0 {
-                if let Some(p) = self.region().get_peers().iter().find(|p| p.id == leader_id) {
-                    not_leader.set_leader(p.clone());
-                }
+            if let Some(peer) = self.peer.data_leader_peer() {
+                not_leader.set_leader(peer);
             }
             callback.invoke_with_response(resp);
             return;
@@ -4783,7 +4774,7 @@ impl<'a> PeerMsgHandler<'a> {
             self.start_cold_request_recovery();
             callback.invoke_with_response(new_error(Error::NotLeader(
                 self.peer.region_id,
-                self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id()),
+                self.fsm.peer.data_leader_peer(),
             )));
             return;
         }

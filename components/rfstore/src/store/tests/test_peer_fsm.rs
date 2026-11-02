@@ -3630,6 +3630,127 @@ fn callback_expect_err_msg(expected_msg: &str) -> Callback {
 }
 
 #[test]
+fn test_witness_rejects_capture_change_at_both_stages() {
+    set_properties(Some(GroupProperties::default()));
+    let constructors: [fn(u64, ObserveHandle) -> ChangeObserver; 3] = [
+        ChangeObserver::from_cdc,
+        ChangeObserver::from_rts,
+        ChangeObserver::from_pitr,
+    ];
+    for role in [Follower, Leader] {
+        for can_apply in [false, true] {
+            for construct in constructors {
+                let (mut fsm, mut ctx, _directory) = build_witness_test_env(TestConfig::default());
+                fsm.peer.raft_group.raft.state = role;
+                fsm.peer.raft_group.raft.leader_id = if role == Leader { 1 } else { 2 };
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let region_epoch = fsm.peer.region().get_region_epoch().clone();
+                handle_peer_msgs(
+                    &mut fsm,
+                    &mut ctx,
+                    vec![PeerMsg::SignificantMsg(SignificantMsg::CaptureChange {
+                        cmd: construct(1, ObserveHandle::new()),
+                        region_epoch,
+                        callback: Callback::read(Box::new(move |response| {
+                            sender.send(response).unwrap();
+                        })),
+                        can_apply,
+                    })],
+                );
+                let response = receiver.recv_timeout(TASK_RECV_TIMEOUT).unwrap();
+                let error = response.response.get_header().get_error();
+                assert!(error.has_not_leader());
+                assert_eq!(error.get_not_leader().has_leader(), role == Follower);
+                if role == Follower {
+                    assert_eq!(error.get_not_leader().get_leader().get_id(), 2);
+                }
+                assert!(response.snapshot.is_none());
+                assert!(ctx.apply_msgs.msgs.is_empty());
+            }
+        }
+    }
+    mark_shutdown();
+}
+
+#[test]
+fn test_data_errors_never_redirect_to_witness() {
+    set_properties(Some(GroupProperties::default()));
+    for (local_witness, role, leader, remote_witness, expected) in [
+        (true, Leader, 1, false, None),
+        (false, Follower, 2, true, None),
+        (true, Follower, 2, false, Some(2)),
+        (false, Follower, 2, false, Some(2)),
+    ] {
+        let mut region = initial_region(1, 1, 1);
+        region.mut_peers()[0].set_is_witness(local_witness);
+        append_peer(&mut region, 2, 2);
+        region.mut_peers()[1].set_is_witness(remote_witness);
+        let (mut fsm, mut ctx, _directory) =
+            build_test_env_with_region(TestConfig::default(), region);
+        fsm.peer.raft_group.raft.state = role;
+        fsm.peer.raft_group.raft.leader_id = leader;
+        let request = new_valid_read_request(&fsm, CmdType::Get);
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut ctx);
+        match handler.pre_propose_raft_command(&request) {
+            Err(Error::NotLeader(1, hint)) => {
+                assert_eq!(hint.map(|peer| peer.get_id()), expected);
+            }
+            other => panic!("expected a data-routing rejection: {other:?}"),
+        }
+        for ingest in [false, true] {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let callback = Callback::read(Box::new(move |response| {
+                sender.send(response).unwrap();
+            }));
+            if ingest {
+                handler.on_ingest_files(kvenginepb::ChangeSet::default(), callback);
+            } else {
+                handler.on_check_leader(0, callback);
+            }
+            let response = receiver.recv_timeout(TASK_RECV_TIMEOUT).unwrap();
+            let error = response.response.get_header().get_error();
+            assert!(error.has_not_leader());
+            let hint = error.get_not_leader();
+            assert_eq!(
+                hint.has_leader().then(|| hint.get_leader().get_id()),
+                expected
+            );
+        }
+    }
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_lock_reactivation_tick_keeps_locks_unavailable() {
+    use raftstore::store::LocksStatus;
+
+    set_properties(Some(GroupProperties::default()));
+    for witness in [false, true] {
+        let mut region = initial_region(1, 1, 1);
+        region.mut_peers()[0].set_is_witness(witness);
+        let (mut fsm, mut ctx, _directory) =
+            build_test_env_with_region(TestConfig::default(), region);
+        fsm.peer.raft_group.raft.state = Leader;
+        fsm.peer.raft_group.raft.leader_id = 1;
+        fsm.peer.txn_ext.pessimistic_locks.write().status = LocksStatus::TransferringLeader;
+        fsm.reactivate_memory_lock_ticks = ctx.cfg.reactive_memory_lock_timeout_tick;
+        ctx.cfg.reactive_memory_lock_tick_interval = ReadableDuration::millis(1);
+        fsm.ticker.update_peer_ticker(&ctx.cfg, 1);
+        fsm.ticker.schedule(PEER_TICK_REACTIVATE_MEMORY_LOCK);
+        tick_peer(&mut fsm, &mut ctx);
+        assert_eq!(
+            fsm.peer.txn_ext.pessimistic_locks.read().status,
+            if witness {
+                LocksStatus::TransferringLeader
+            } else {
+                LocksStatus::Normal
+            }
+        );
+    }
+    mark_shutdown();
+}
+
+#[test]
 fn test_capture_change_can_apply_rejects_follower() {
     ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());

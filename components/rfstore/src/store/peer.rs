@@ -1170,13 +1170,19 @@ impl Peer {
         }
     }
 
-    /// Data observers must never advertise a LogOnly Raft leader as a
-    /// destination for user-data work, including on its Full followers.
-    fn data_observer_leader_id(&self) -> u64 {
+    /// Return only a current Full member as a user-data routing hint.
+    pub(crate) fn data_leader_peer(&self) -> Option<metapb::Peer> {
         self.region()
             .get_peers()
             .iter()
             .find(|peer| peer.get_id() == self.leader_id() && !peer.get_is_witness())
+            .cloned()
+    }
+
+    /// Data observers must never advertise a LogOnly Raft leader as a
+    /// destination for user-data work, including on its Full followers.
+    fn data_observer_leader_id(&self) -> u64 {
+        self.data_leader_peer()
             .map_or(INVALID_ID, |peer| peer.get_id())
     }
 

@@ -3023,6 +3023,13 @@ impl Applier {
         region_epoch: metapb::RegionEpoch,
         cb: Callback,
     ) {
+        if self.is_witness() {
+            cb.invoke_with_response(cmd_resp::new_error(Error::NotLeader(
+                self.region_id(),
+                None,
+            )));
+            return;
+        }
         let ChangeObserver { region_id, ty } = cmd;
 
         let is_stale_cmd = match ty {
@@ -4462,6 +4469,58 @@ mod tests {
 
     use super::*;
     use crate::store::tests::new_test_engines;
+
+    #[test]
+    fn test_capture_change_requires_full_capability_even_with_a_user_shard() {
+        let (engines, _directory) = new_test_engines();
+        let constructors: [fn(u64, ObserveHandle) -> ChangeObserver; 3] = [
+            ChangeObserver::from_cdc,
+            ChangeObserver::from_rts,
+            ChangeObserver::from_pitr,
+        ];
+        for witness in [false, true] {
+            for construct in constructors {
+                let mut ctx = test_util::new_test_apply_ctx(engines.kv.clone());
+                let mut applier = Applier::new_for_test();
+                applier.peer.set_is_witness(witness);
+                let before = (
+                    applier.observe_info.cdc_id.id,
+                    applier.observe_info.rts_id.id,
+                    applier.observe_info.pitr_id.id,
+                );
+                let epoch = applier.region.get_region_epoch().clone();
+                let (sender, receiver) = std::sync::mpsc::channel();
+                applier.handle_msg(
+                    &mut ctx,
+                    ApplyMsg::Change {
+                        cmd: construct(1, ObserveHandle::new()),
+                        region_epoch: epoch,
+                        cb: Callback::read(Box::new(move |response| {
+                            sender.send(response).unwrap();
+                        })),
+                    },
+                );
+                let response = receiver.recv_timeout(Duration::from_secs(1)).unwrap();
+                if witness {
+                    let error = response.response.get_header().get_error();
+                    assert!(error.has_not_leader());
+                    assert!(!error.get_not_leader().has_leader());
+                    assert!(response.snapshot.is_none());
+                    assert_eq!(
+                        (
+                            applier.observe_info.cdc_id.id,
+                            applier.observe_info.rts_id.id,
+                            applier.observe_info.pitr_id.id,
+                        ),
+                        before
+                    );
+                } else {
+                    assert!(!response.response.get_header().has_error());
+                    assert!(response.snapshot.is_some());
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_witness_advances_control_cursor_without_applying_user_data() {
