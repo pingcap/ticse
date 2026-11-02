@@ -71,8 +71,10 @@ use crate::{
     table::{
         BoundedDataSet, ChecksumType, DataBound, InnerKey, OwnedInnerKey, SnapVersion,
         blobtable::{
+            BlobTables,
             blobtable::BlobTable,
             builder::{BlobTableBuildOptions, BlobTableBuilder},
+            validate_blob_id_map,
         },
         columnar::{
             Block, ColumnarCompactReader, ColumnarConcatReader, ColumnarFileBuilder,
@@ -599,8 +601,8 @@ impl CompactionClient {
 }
 
 /// `CURRENT_COMPACTOR_VERSION` is used for version compatibility checking of
-/// remote compactor. NOTE: Increase `CURRENT_COMPACTOR_VERSION` by 1 when add
-/// new feature to remote compactor.
+/// remote compactor. Increase it when older compactors must reject new
+/// requests.
 pub const CURRENT_COMPACTOR_VERSION: u32 = 3;
 
 pub const INCOMPATIBLE_COMPACTOR_ERROR_CODE: StatusCode = StatusCode::NOT_IMPLEMENTED;
@@ -667,6 +669,8 @@ pub struct CompactionRequest {
     /// output WRITE_CF SSTs. `None` from older requesters leaves the property
     /// out, and readers fall back to estimating it.
     pub min_blob_size: Option<u32>,
+    /// SST blob reference IDs mapped to physical input blob files.
+    pub blob_id_map: HashMap<u64, u64>,
 }
 
 impl std::fmt::Debug for CompactionRequest {
@@ -1605,6 +1609,7 @@ impl Engine {
             exported_encryption_meta,
             input_size: 0,
             min_blob_size: Some(self.opts.blob_table_build_options.min_blob_size),
+            blob_id_map: HashMap::new(),
         }
     }
 
@@ -2894,7 +2899,12 @@ impl Engine {
             ln_tables.insert(cf, ssts_for_cf);
         }
         total_size += data.l0_tbls.iter().map(|t| t.size()).sum::<u64>();
-        total_size += data.blob_tbl_map.values().map(|t| t.size()).sum::<u64>();
+        total_size += data
+            .blob_tbl_map
+            .files
+            .values()
+            .map(|t| t.size())
+            .sum::<u64>();
 
         let no_skip = (|| {
             fail_point!("trigger_major_compaction_no_skip_on_empty", |_| true);
@@ -2928,14 +2938,15 @@ impl Engine {
         try_set_alloc_ids_for_request!(
             &mut req,
             self.id_allocator,
-            data.l0_tbls.len() + num_ln_files + data.blob_tbl_map.len(),
+            data.l0_tbls.len() + num_ln_files + data.blob_tbl_map.files.len(),
             estimated_num_files
         );
+        req.blob_id_map = data.blob_tbl_map.id_map.clone();
         let major_compaction = MajorCompaction {
             gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
             l0_tables: data.l0_tbls.iter().map(|t| t.id()).collect(),
             ln_tables,
-            blob_tables: data.blob_tbl_map.keys().copied().collect(),
+            blob_tables: data.blob_tbl_map.files.keys().copied().collect(),
             sst_config,
             bt_config,
         };
@@ -3708,6 +3719,7 @@ impl Engine {
 
         let blob_tbls = data
             .blob_tbl_map
+            .files
             .values()
             .filter(|t| {
                 let data_bound = t.data_bound();
@@ -3732,6 +3744,16 @@ impl Engine {
             l0_tbls.len() + num_ln_files + blob_tbls.len(),
             estimated_num_files
         );
+        if !data.blob_tbl_map.id_map.is_empty() {
+            let blob_ids: HashSet<_> = blob_tbls.iter().map(|t| t.id()).collect();
+            req.blob_id_map = data
+                .blob_tbl_map
+                .id_map
+                .iter()
+                .filter(|(_, id)| blob_ids.contains(id))
+                .map(|(&reference_id, &physical_id)| (reference_id, physical_id))
+                .collect();
+        }
         let major_compaction = ColumnarMajorCompaction {
             gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
             l0_tables: l0_tbls.iter().map(|t| t.id()).collect(),
@@ -4619,7 +4641,7 @@ async fn load_blob_tables(
     ctx: &CompactionCtx,
     blob_table_ids: &[u64],
     opts: dfs::Options,
-) -> Result<HashMap<u64, BlobTable>> {
+) -> Result<BlobTables> {
     let opts = opts.with_type(FileType::Blob);
     let files = load_table_files(
         blob_table_ids,
@@ -4648,7 +4670,11 @@ async fn load_blob_tables(
         blob_tables.insert(file.id(), BlobTable::new(file)?);
     }
     debug_assert_eq!(blob_tables.len(), blob_table_ids.len());
-    Ok(blob_tables)
+    validate_blob_id_map(&ctx.req.blob_id_map, blob_table_ids.iter().copied())?;
+    Ok(BlobTables {
+        files: blob_tables,
+        id_map: ctx.req.blob_id_map.clone(),
+    })
 }
 
 impl EngineCore {
@@ -4673,7 +4699,7 @@ impl EngineCore {
             return;
         }
         let data = shard.get_data();
-        if data.blob_tbl_map.is_empty() || data.has_unconverted_l0s() {
+        if data.blob_tbl_map.files.is_empty() || data.has_unconverted_l0s() {
             return;
         }
         let mut priority = shard.compaction_priority.write().unwrap();
@@ -6352,7 +6378,7 @@ async fn compact_for_cf(
     sst_config: &TableBuilderOptions,
     bt_config: Option<BlobTableBuildOptions>,
     keep_latest_obsolete_tombstone: bool,
-    blob_tables: &HashMap<u64, BlobTable>,
+    blob_tables: &BlobTables,
     id_allocator: &mut LocalIdAllocator,
     stats: &mut CompactionFileStats,
 ) -> Result<(Vec<TableCreate>, Vec<BlobCreate>)> {
@@ -6512,14 +6538,14 @@ async fn compact_for_cf(
             }
             let mut need_recompress_blob = false;
             if val.is_blob_ref() {
-                if blob_tables.is_empty() {
+                if blob_tables.files.is_empty() {
                     sst_builder.add(key, &val, None)?;
                     output_rows += 1;
                 } else {
                     // If it is a blob link, we need to deref it and may need to decompress it as
                     // well.
                     let blob_ref = val.get_blob_ref();
-                    let blob_table = blob_tables.get(&blob_ref.fid).unwrap_or_else(|| {
+                    let blob_table = blob_tables.get_by_ref(&blob_ref).unwrap_or_else(|| {
                         panic!(
                             "[{}] blob table {} not found for key {:?}",
                             shard_id, blob_ref.fid, key,
@@ -6582,9 +6608,9 @@ async fn compact_for_cf(
             // If we are not building blob tables, we can still convert blob refs to inline
             // values when the caller provides the referenced blob tables (e.g.
             // blob enabled -> disabled).
-            if val.is_blob_ref() && !blob_tables.is_empty() {
+            if val.is_blob_ref() && !blob_tables.files.is_empty() {
                 let blob_ref = val.get_blob_ref();
-                let blob_table = blob_tables.get(&blob_ref.fid).unwrap_or_else(|| {
+                let blob_table = blob_tables.get_by_ref(&blob_ref).unwrap_or_else(|| {
                     panic!(
                         "[{}] blob table {} not found for key {:?}",
                         shard_id, blob_ref.fid, key,
@@ -6728,7 +6754,7 @@ async fn l0_compact(
             l0_compaction.bt_config,
             //&None,
             true,
-            &HashMap::new(),
+            &BlobTables::default(),
             id_allocator,
             &mut stats,
         )
@@ -6795,7 +6821,7 @@ async fn l1_plus_compact(
         &l1_plus_compaction.sst_config,
         l1_plus_compaction.bt_config,
         l1_plus_compaction.keep_latest_obsolete_tombstone,
-        &HashMap::new(),
+        &BlobTables::default(),
         id_allocator,
         &mut stats,
     )
@@ -7085,7 +7111,7 @@ async fn set_columnar_reader_handle_range(
 async fn transform_for_columnar(
     ctx: &CompactionCtx,
     tbls: &Vec<SsTable>,
-    blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+    blob_tbls: Option<Arc<BlobTables>>,
     table_ids: Vec<i64>,
     schema_file: &SchemaFile,
     target_lvl: u32,
