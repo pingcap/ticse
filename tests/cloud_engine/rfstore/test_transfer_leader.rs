@@ -433,6 +433,7 @@ fn test_log_store_recovers_multiple_regions_after_full_and_pd_fail() {
     for item in &recovery {
         while local_region_leader(&cluster, item.region.id, 3) != Some(item.follower.id)
             || item.transfers.load(Ordering::SeqCst) == 0
+            || cluster.apply_state(item.region.id, 3).get_applied_index() < item.committed
         {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -441,11 +442,19 @@ fn test_log_store_recovers_multiple_regions_after_full_and_pd_fail() {
             );
             sleep_ms(10);
         }
-        must_get_equal(
-            &cluster.get_engine(3),
-            item.region.id,
-            &item.key,
+        let engine = cluster.get_engine(3);
+        let snapshot = engine.get_snap_access(item.region.id).unwrap();
+        let value = snapshot.get(kvengine::WRITE_CF, &item.key, 0);
+        assert_eq!(
+            value.get_value(),
             b"acknowledged",
+            "Region {}, key {:?}, acknowledged index {}, F data apply {:?}, F raft {:?}, metadata {:?}",
+            item.region.id,
+            item.key,
+            item.committed,
+            cluster.apply_state(item.region.id, 3),
+            cluster.raft_state(item.follower.id, 3),
+            load_engine_meta(&cluster.get_raft_engine(3), 3, item.follower.id),
         );
     }
 
