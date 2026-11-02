@@ -721,6 +721,16 @@ Why:
 - Values above a threshold are stored in BlobTable.
 - Main LSM stores a BlobRef pointing to (file id, offset, length).
 - Blob data is fetched on demand during reads.
+- `Snapshot.blob_id_map` maps the IDs in SST references to physical blob file
+  IDs after packed-backup migration. Missing entries mean identity. `ShardMeta`
+  persists the map; `BlobTables` keeps it with physical table handles. Readers
+  resolve through `get_by_ref` while retaining the original reference for
+  decryption. File inventories, IA, and GC always use physical IDs.
+- Preserve mappings through snapshots, initial flush, split/merge, and ordinary
+  SST rewrites. Major compaction consumes them and drops entries with the old
+  blob files. Row and columnar major requests carry mappings under the existing
+  compactor protocol v3. Upgrade nodes and workers before enabling blob storage
+  or restoring mapped backups.
 
 ### 11.2 Blob Table Build
 
