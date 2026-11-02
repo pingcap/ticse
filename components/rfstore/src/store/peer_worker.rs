@@ -332,15 +332,27 @@ struct WitnessDeferredControl {
     inbox: PeerInbox,
 }
 
-/// A temporary leader consumes the held window even after disk relief, so a
-/// dependent cannot take it while transfer replies wait. Fresh Normal evidence
-/// lets candidates and Full-following witnesses use ordinary prepaid IO.
+/// Keep topology recovery and temporary leadership in the held window even
+/// after disk relief. A candidate without parent/dependent obligations can
+/// instead use ordinary prepaid IO with fresh Normal resource evidence.
 fn needs_held_witness_recovery_window(peer: &Peer, owner: &StoreDrainOwner) -> bool {
-    // A temporary leader must finish repair/transfer without another Region
-    // taking its held window. A fresh-Normal candidate can use ordinary prepaid
-    // IO; selecting an owner for every candidate serializes otherwise healthy
-    // elections behind Store-wide physical seal/clear cycles.
-    owner.has_idle_bundle() && peer.get_role() == raft::StateRole::Leader
+    if !owner.has_idle_bundle() {
+        return false;
+    }
+    if peer.get_role() == raft::StateRole::Leader {
+        return true;
+    }
+    let storage = peer.get_store();
+    let has_topology_dependency = storage
+        .shard_meta
+        .as_ref()
+        .is_some_and(|meta| meta.parent.is_some())
+        || storage.engines.raft.has_dependents(peer.region_id);
+    // A dependent candidate must not take the bundle while its ancestor
+    // needs to apply the split before transfer. Reserving before either can
+    // become leader also avoids creating an unpriced topology/control backlog.
+    has_topology_dependency
+        && (peer.need_campaign || peer.get_role() != raft::StateRole::Follower)
 }
 
 #[derive(Debug)]
