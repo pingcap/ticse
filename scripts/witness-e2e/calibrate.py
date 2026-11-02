@@ -12,6 +12,7 @@ import re
 
 from compare import (
     MATCHED_DATA_FIELDS,
+    finite_number,
     load,
     require_equal,
     save as save_result,
@@ -121,22 +122,64 @@ def stage(directory: Path, policy, policy_sha, *, density_label="default",
         "runtime_by_role": runtime,
         "mounted_filesystems_by_role": mount_usage,
         "node_hardware": node_hardware,
+        "reuse_provenance": {
+            "testbed_identity": steady.get("testbed_identity"),
+            "expected_testbed_identity": {key: environment.get(key)
+                                          for key in ("namespace", "owner_uid")},
+            "pod_runtime": steady.get("pod_runtime"),
+            "process_starts": {key: value["process_start_time_seconds"]
+                               for key, value in steady["runtime_metrics"]["stores"].items()},
+            "started_unix": workload.get("started_unix"),
+            "elapsed_seconds": workload.get("elapsed_seconds"),
+        },
         "passed": not violations,
         "violations": violations,
     }
 
 
-def calibrate(directories, policy_path: Path, *, density_label="default",
-              steady_label="default"):
-    if len(directories) < 2:
-        raise RuntimeError("calibration requires at least two independently frozen density runs")
+def validate_reused_testbed(previous, current):
+    """Keep sequential stages from one unchanged testbed explicitly correlated."""
+    if previous["directory"] != current["directory"] or previous["identity"] != current["identity"]:
+        raise RuntimeError("reused testbed stages require the same directory and frozen identity")
+    for value in (previous, current):
+        proof = value["reuse_provenance"]
+        owner = proof["testbed_identity"]
+        if (not isinstance(owner, dict) or set(owner) != {"namespace", "owner_uid"}
+                or any(not isinstance(item, str) or not item for item in owner.values())
+                or owner != proof["expected_testbed_identity"]):
+            raise RuntimeError("reused testbed stage lacks its matching namespace/owner identity")
+        pods = proof["pod_runtime"]
+        if (not isinstance(pods, dict) or set(pods) != {"before", "after"}
+                or not isinstance(pods["before"], dict) or not pods["before"]
+                or pods["before"] != pods["after"]):
+            raise RuntimeError("reused testbed stage lacks unchanged Pod/container evidence")
+        finite_number(proof["started_unix"], "reused stage start time", positive=True)
+        elapsed = finite_number(proof["elapsed_seconds"], "reused stage duration", positive=True)
+        if elapsed < value["steady_intent"]["seconds"]:
+            raise RuntimeError("reused testbed stage ended before its frozen duration")
+    before, after = previous["reuse_provenance"], current["reuse_provenance"]
+    if any(before[key] != after[key] for key in ("testbed_identity", "pod_runtime", "process_starts")):
+        raise RuntimeError("reused testbed owner, Pod/container or process changed between stages")
+    if after["started_unix"] < before["started_unix"] + before["elapsed_seconds"]:
+        raise RuntimeError("reused testbed density stages overlap or run out of order")
+
+
+def calibrate_stages(stage_inputs, policy_path: Path):
+    """Calibrate distinct immutable stages, allowing sequential testbed reuse."""
+    if len(stage_inputs) < 2:
+        raise RuntimeError("calibration requires at least two frozen density stages")
     policy, policy_sha = load_policy(policy_path.resolve())
-    # Validate labels before reading any run so malformed values cannot select
-    # paths outside the immutable evidence namespace.
-    stage_file("density", density_label)
-    stage_file("steady", steady_label)
-    stages = [stage(directory, policy, policy_sha, density_label=density_label,
-                    steady_label=steady_label) for directory in directories]
+    stages = []
+    selected = set()
+    for directory, density_label, steady_label in stage_inputs:
+        stage_file("density", density_label)
+        stage_file("steady", steady_label)
+        key = (Path(directory).resolve(), density_label, steady_label)
+        if key in selected:
+            raise RuntimeError("calibration selects the same frozen stage more than once")
+        selected.add(key)
+        stages.append(stage(key[0], policy, policy_sha, density_label=density_label,
+                            steady_label=steady_label))
     stages.sort(key=lambda value: value["full_peer_count_max"])
     counts = [value["full_peer_count_max"] for value in stages]
     if len(set(counts)) != len(counts):
@@ -145,17 +188,28 @@ def calibrate(directories, policy_path: Path, *, density_label="default",
     if any(right <= left for left, right in zip(targets, targets[1:])):
         raise RuntimeError("calibration table Region targets must increase with Full peer counts")
     baseline = stages[0]
-    run_ids = set()
-    dfs = set()
+    runs = {}
+    dfs = {}
+    labels = {}
+    reused = False
     for value in stages:
         identity = value["identity"]
-        if identity["run_id"] in run_ids:
-            raise RuntimeError("calibration stages must have distinct run IDs")
-        run_ids.add(identity["run_id"])
+        run_id = identity["run_id"]
+        if run_id in runs:
+            validate_reused_testbed(runs[run_id], value)
+            seen_density, seen_steady = labels[run_id]
+            if value["density_label"] in seen_density or value["steady_label"] in seen_steady:
+                raise RuntimeError("reused testbed stages require distinct density and steady labels")
+            reused = True
+        else:
+            labels[run_id] = (set(), set())
+        labels[run_id][0].add(value["density_label"])
+        labels[run_id][1].add(value["steady_label"])
+        runs[run_id] = value
         namespace = (identity.get("dfs_bucket"), identity.get("dfs_prefix"))
-        if namespace in dfs:
-            raise RuntimeError("calibration stages must have isolated DFS namespaces")
-        dfs.add(namespace)
+        if namespace in dfs and dfs[namespace] != run_id:
+            raise RuntimeError("different calibration runs must have isolated DFS namespaces")
+        dfs[namespace] = run_id
         require_equal(baseline["identity"], identity, MATCHED_IDENTITY_FIELDS,
                       "calibration identity")
         require_equal(baseline["density_intent"], value["density_intent"],
@@ -197,6 +251,7 @@ def calibrate(directories, policy_path: Path, *, density_label="default",
             "witness_peer_count_max", "throughput_ops_per_second", "read_p99_microseconds",
             "write_p99_microseconds", "runtime_by_role", "mounted_filesystems_by_role",
             "node_hardware", "passed", "violations")})
+        compact[-1]["reuse_provenance"] = value["reuse_provenance"]
     return {
         "schema_version": 1,
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -211,20 +266,37 @@ def calibrate(directories, policy_path: Path, *, density_label="default",
         "first_failing_full_peer_count": first_failure,
         "calibrated_full_region_limit": lower_bound if bracketed else None,
         "stages": compact,
-        "interpretation": "K is emitted only with a passing stage and a strictly higher failing stage under the pre-bound policy",
+        "interpretation": ("K is emitted only with a passing stage and a strictly higher failing stage under the pre-bound policy. "
+                           + ("Reused-testbed stages are correlated capacity samples, not independent repetitions."
+                              if reused else "Stages use independent run/DFS namespaces.")),
     }
+
+
+def calibrate(directories, policy_path: Path, *, density_label="default",
+              steady_label="default"):
+    return calibrate_stages([(directory, density_label, steady_label)
+                             for directory in directories], policy_path)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy", required=True, type=Path)
-    parser.add_argument("--run", required=True, action="append", type=Path)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--run", action="append", type=Path)
+    inputs.add_argument("--stage", action="append", nargs=3,
+                        metavar=("RUN", "DENSITY_LABEL", "STEADY_LABEL"),
+                        help="repeat for distinct sequential stages on one owned testbed")
     parser.add_argument("--density-label", default="default")
     parser.add_argument("--steady-label", default="default")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
-    result = calibrate(args.run, args.policy, density_label=args.density_label,
-                       steady_label=args.steady_label)
+    if args.stage:
+        if args.density_label != "default" or args.steady_label != "default":
+            parser.error("--stage includes its labels; do not also pass global stage labels")
+        result = calibrate_stages(args.stage, args.policy)
+    else:
+        result = calibrate(args.run, args.policy, density_label=args.density_label,
+                           steady_label=args.steady_label)
     save_result(args.output, result)
     print(json.dumps({"output": str(args.output.resolve()), "status": result["status"],
                       "calibrated_full_region_limit": result["calibrated_full_region_limit"]},

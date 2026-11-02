@@ -1942,6 +1942,8 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
                 "samples": samples, "sample_interval_seconds": interval,
                 "sampled_file_peaks": peaks, "workload": workload_result,
                 "runtime_metrics": runtime_metrics,
+                "testbed_identity": {key: self.state.get(key)
+                                     for key in ("namespace", "owner_uid")},
                 "pod_runtime": {"before": pod_runtime_before, "after": pod_runtime_after},
                 "sampled_mounts": summarize_mount_observations(storage_samples, self.state["stores"]),
                 "data_after": data_after,

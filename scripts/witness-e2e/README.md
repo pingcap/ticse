@@ -441,8 +441,8 @@ intent/result file; the default labels retain the legacy `density.json` and
 `steady.json` names. A later density stage intentionally recreates
 `density_probe`, so finish every workload for the current density before
 starting the next one. Stages from one testbed are correlated capacity-curve
-samples, not independent runs, and therefore do not satisfy `calibrate.py`'s
-independent-run requirement by themselves.
+samples, not independent repetitions. `calibrate.py --stage` can use them to
+bracket the operating limit without allocating another testbed for each density.
 
 `steady` runs a fixed-seed, closed-loop point workload against the frozen table
 while collecting the same Store metrics and data/Raft filesystem samples. Reads
@@ -471,8 +471,23 @@ both success and failure. `steady-scheduler-journal.json` remains as crash and
 restoration evidence; a retry restores any non-restored journal before it
 starts a new window. Replica repair scheduling is not disabled.
 
-After at least two independently frozen high-density runs of one shape, build
-the operating-limit report with the same policy file:
+After at least two frozen high-density stages of one shape, build the
+operating-limit report with the same policy file. Prefer reusing one testbed:
+
+```bash
+python3 scripts/witness-e2e/calibrate.py \
+  --policy /private/path/policy.json \
+  --stage "$DENSITY_RUN" regions-256 write-256 \
+  --stage "$DENSITY_RUN" regions-512 write-512 \
+  --output "$PRIVATE_REPORT/calibration.json"
+```
+
+Reused stages require distinct density/steady labels, unchanged namespace and
+owner UID, identical Pod/container and process identities, and non-overlapping
+windows in increasing density order. Each workload must complete its frozen
+duration. The report labels these measurements as correlated. Older evidence
+without per-window ownership/timing cannot authorize this reuse.
+Separate independent runs remain supported:
 
 ```bash
 python3 scripts/witness-e2e/calibrate.py \
@@ -482,7 +497,7 @@ python3 scripts/witness-e2e/calibrate.py \
   --output "$PRIVATE_REPORT/calibration.json"
 ```
 
-The analyzer requires isolated DFS/run identities, identical source/runtime
+The analyzer requires isolated DFS identities between different runs, identical source/runtime
 image/data/workload/volume evidence, the same combined SHA-256 of the executable
 harness sources, and strictly increasing per-Full peer counts.
 `--density-label` and `--steady-label` select the same immutable named stage in

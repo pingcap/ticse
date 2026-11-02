@@ -1946,6 +1946,104 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(result['stages'][0]['mounted_filesystems_by_role']['witness'][
                 'data']['capacity_bytes'],8*1024**3)
 
+    def reused_calibration_stages(self, root):
+        low=self.calibration_stage(root,'density-reused',4,100)
+        high=self.calibration_stage(root,'density-high',12,50)
+        environment=json.loads((low/'environment.json').read_text())
+        owner={'namespace':'witness-e2e-density-reused-tps-123-1-x','owner_uid':'owner-uid'}
+        environment.update(owner)
+        (low/'environment.json').write_text(json.dumps(environment))
+        pods={name:{'uid':'uid-'+name,'containers':{
+            component:{'id':'container-'+name+'-'+component,'restarts':0,'image':image}
+            for component,image in pod['images'].items()}}
+              for name,pod in environment['pods'].items()}
+        stages=[]
+        for index,(source,label) in enumerate(((low,'regions-4'),(high,'regions-12'))):
+            for prefix in ('density-intent','density','steady-intent','steady'):
+                value=json.loads((source/(prefix+'.json')).read_text())
+                value['density_label']=label
+                if prefix.startswith('steady'):
+                    value['steady_label']=label
+                if prefix=='steady':
+                    value['workload'].update(started_unix=1000+index*120,elapsed_seconds=60)
+                    value['testbed_identity']=owner
+                    value['pod_runtime']={'before':pods,'after':pods}
+                (low/(prefix+'-'+label+'.json')).write_text(json.dumps(value))
+            stages.append((low,label,label))
+        return stages
+
+    def test_high_density_calibration_reuses_one_testbed_with_distinct_frozen_stages(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root=Path(raw);policy=write_slo_policy(root)
+            inputs=self.reused_calibration_stages(root)
+            result=calibrate.calibrate_stages(list(reversed(inputs)),policy)
+            self.assertEqual(result['status'],'bracketed')
+            self.assertEqual(result['calibrated_full_region_limit'],3)
+            self.assertEqual(result['first_failing_full_peer_count'],7)
+            self.assertEqual({stage['run_id'] for stage in result['stages']},{'density-reused'})
+            self.assertEqual([stage['density_label'] for stage in result['stages']],
+                             ['regions-4','regions-12'])
+            self.assertIn('correlated',result['interpretation'])
+            artifact=root/'calibration.json';artifact.write_text(json.dumps(result))
+            loaded,_=render.load_calibration(artifact)
+            self.assertEqual(loaded['calibrated_full_region_limit'],3)
+
+    def test_reused_calibration_rejects_missing_or_changed_runtime_and_overlapping_windows(self):
+        cases=('missing-owner','changed-owner','missing-pods','changed-pods',
+               'changed-process','overlap','short-window','missing-time')
+        for case in cases:
+            with self.subTest(case=case),tempfile.TemporaryDirectory() as raw:
+                root=Path(raw);policy=write_slo_policy(root)
+                inputs=self.reused_calibration_stages(root)
+                directory,label,_=inputs[-1]
+                path=directory/('steady-'+label+'.json')
+                value=json.loads(path.read_text())
+                if case=='missing-owner':
+                    del value['testbed_identity']
+                elif case=='changed-owner':
+                    value['testbed_identity']['owner_uid']='replacement'
+                elif case=='missing-pods':
+                    del value['pod_runtime']
+                elif case=='changed-pods':
+                    value['pod_runtime']['before']['tikv-1']['uid']='replaced'
+                    value['pod_runtime']['after']['tikv-1']['uid']='replaced'
+                elif case=='changed-process':
+                    value['runtime_metrics']['stores']['1']['process_start_time_seconds']+=1
+                elif case=='overlap':
+                    value['workload']['started_unix']=1030
+                elif case=='short-window':
+                    value['workload']['elapsed_seconds']=30
+                elif case=='missing-time':
+                    del value['workload']['started_unix']
+                path.write_text(json.dumps(value))
+                with self.assertRaisesRegex(RuntimeError,'reused'):
+                    calibrate.calibrate_stages(inputs,policy)
+
+    def test_reused_calibration_rejects_duplicate_selection_and_changed_dataset(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root=Path(raw);policy=write_slo_policy(root)
+            inputs=self.reused_calibration_stages(root)
+            with self.assertRaisesRegex(RuntimeError,'same frozen stage'):
+                calibrate.calibrate_stages([inputs[0],inputs[0]],policy)
+            with self.assertRaisesRegex(ValueError,'stage label'):
+                calibrate.calibrate_stages([inputs[0],(inputs[0][0],'../escape','regions-12')],policy)
+            path=inputs[-1][0]/'density-regions-12.json'
+            value=json.loads(path.read_text());value['data']['checksum']+=1
+            path.write_text(json.dumps(value))
+            with self.assertRaisesRegex(RuntimeError,'calibration data'):
+                calibrate.calibrate_stages(inputs,policy)
+
+    def test_reused_calibration_cli_selects_explicit_stage_triples(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root=Path(raw);policy=write_slo_policy(root)
+            inputs=self.reused_calibration_stages(root);output=root/'cli-calibration.json'
+            arguments=['calibrate.py','--policy',str(policy),'--output',str(output)]
+            for directory,density_label,steady_label in inputs:
+                arguments+=['--stage',str(directory),density_label,steady_label]
+            with mock.patch.object(sys,'argv',arguments),contextlib.redirect_stdout(io.StringIO()):
+                calibrate.main()
+            self.assertEqual(json.loads(output.read_text())['status'],'bracketed')
+
     def test_high_density_calibration_rejects_post_failure_pass_and_fault_artifacts(self):
         with tempfile.TemporaryDirectory() as raw:
             root=Path(raw);policy=write_slo_policy(root)
