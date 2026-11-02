@@ -139,7 +139,7 @@ pub(crate) struct Context {
 }
 
 impl Context {
-    fn memory_pressure(&self) -> bool {
+    pub(crate) fn memory_pressure(&self) -> bool {
         matches!(&self.ia_ctx, IaCtx::Enabled(manager, _) if manager.memory_pressure())
     }
 
@@ -660,7 +660,7 @@ async fn execute_remote_compaction(
     }
 }
 
-fn memory_pressure_response() -> hyper::Response<hyper::Body> {
+pub(crate) fn memory_pressure_response() -> hyper::Response<hyper::Body> {
     crate::common::make_response(
         StatusCode::SERVICE_UNAVAILABLE,
         "worker memory usage reached high water",

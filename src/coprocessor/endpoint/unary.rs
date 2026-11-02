@@ -12,49 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use resource_metering::ResourceMeteringTag;
+
 use super::*;
 
 impl<E: Engine> Endpoint<E> {
-    /// Handle a unary request and run on the read pool.
-    ///
-    /// Returns `Err(err)` if the read pool is full. Returns `Ok(future)` in
-    /// other cases. The future inside may be an error however.
+    /// Handles a unary request on the read pool and materializes its response.
     pub(super) fn handle_unary_request(
         &self,
         r: ParseCopRequestResult<E::Snap>,
     ) -> impl Future<Output = Result<TracedResponse>> {
-        let remote_dispatch_precharge_bytes = r.remote_dispatch_precharge_bytes;
-        let req_ctx = r.req_ctx;
         let req_tag = r.req_tag;
-        let priority = req_ctx.context.get_priority();
-        let keyspace_id = req_ctx.context.get_keyspace_id();
-        let region_id = req_ctx.context.region_id;
-        let task_id = req_ctx.build_task_id();
-        #[cfg(feature = "testexport")]
-        let task_id = crate::read_pool::test_util::mock_spawn_task_id(
-            req_ctx.context.get_resource_group_tag(),
-            req_ctx.context.get_region_id(),
-        )
-        .unwrap_or(task_id);
-        let request_deadline = req_ctx.deadline.to_std_instant();
-        let raw_key_ranges = if is_user_read_req(req_tag) {
-            req_ctx
-                .ranges
-                .iter()
-                .map(|key_range| (key_range.get_start().to_vec(), key_range.get_end().to_vec()))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let resource_tag = self
-            .resource_tag_factory
-            .new_tag_with_key_ranges(&req_ctx.context, raw_key_ranges);
-        let mut allocated_bytes = resource_tag.approximate_heap_size();
-        // box the tracker so that moving it is cheap.
-        let tracker = Box::new(Tracker::new(req_ctx, r.req_tag, self.slow_log_threshold));
-        allocated_bytes += tracker.approximate_mem_size();
-
-        let remote_ctx = self.remote_ctx.clone();
+        let tracker = Box::new(Tracker::new(r.req_ctx, req_tag, self.slow_log_threshold));
+        let submission =
+            ReadPoolSubmission::new(self, &tracker, req_tag, r.remote_dispatch_precharge_bytes);
+        let keyspace_id = tracker.req_ctx.context.get_keyspace_id();
+        let region_id = tracker.req_ctx.context.region_id;
+        let request_deadline = tracker.req_ctx.deadline.to_std_instant();
         let (resource_enabled, resource_dry_run, resource_debug) = self
             .resource_controller
             .as_ref()
@@ -71,17 +45,13 @@ impl<E: Engine> Endpoint<E> {
         } else {
             (None, None)
         };
-        let tracker_token = get_tls_tracker_token();
-        let (tx, rx) = oneshot::channel();
-        let request_memory_quota_guard =
-            Arc::new(Mutex::new(OwnedAllocated::new(self.memory_quota.clone())));
         let fair_cpu_task_type = match req_tag {
             ReqTag::select => Some(FairCpuTaskType::DagSelect),
             ReqTag::index => Some(FairCpuTaskType::DagIndex),
             _ => None,
         };
-        let poll_cpu_recorder = read_limiter.as_ref().and_then(|read_limiter| {
-            if !read_limiter.is_cpu_throttle_enabled() || fair_cpu_task_type.is_none() {
+        let poll_cpu_recorder = read_limiter.as_ref().and_then(|limiter| {
+            if !limiter.is_cpu_throttle_enabled() || fair_cpu_task_type.is_none() {
                 return None;
             }
             resource_publisher.as_ref().map(|publisher| {
@@ -97,62 +67,45 @@ impl<E: Engine> Endpoint<E> {
             self.read_pool.uses_fair_global_cpu_gate() && poll_cpu_recorder.is_some();
         let future = Self::handle_unary_request_impl(
             tracker,
-            r.handler_builder,
-            remote_dispatch_precharge_bytes,
-            Some(Arc::clone(&request_memory_quota_guard)),
-            remote_ctx,
-            tracker_token,
+            r.execution_builder,
+            r.remote_dispatch_precharge_bytes,
+            Some(Arc::clone(&submission.memory_quota_guard)),
+            self.remote_ctx.clone(),
+            submission.tracker_token,
             resource_publisher,
             poll_cpu_recorder.clone(),
             fair_global_cpu_gate_active,
             read_limiter,
             resource_dry_run,
             resource_debug,
-        )
-        .in_resource_metering_tag(resource_tag)
-        .map(|res| {
-            sync_read_pool_metrics_to_current_tracker(true);
-            let _ = tx.send(res);
-        });
-        let task_options = match (poll_cpu_recorder.as_ref(), fair_cpu_task_type) {
+        );
+        let options = match (poll_cpu_recorder, fair_cpu_task_type) {
             (Some(recorder), Some(task_type)) => ReadPoolTaskOptions::default()
-                .with_poll_cpu_recorder(recorder.clone() as Arc<dyn ReadPoolTaskPollCpuRecorder>)
+                .with_poll_cpu_recorder(recorder as Arc<dyn ReadPoolTaskPollCpuRecorder>)
                 .with_fair_cpu_admission(task_type, Some(request_deadline)),
             _ => ReadPoolTaskOptions::default(),
         };
-        let read_pool = self.read_pool.clone();
-        TrackedFuture::new(async move {
-            Self::read_pool_spawn_with_memory_quota_check(
-                &read_pool,
-                allocated_bytes,
-                remote_dispatch_precharge_bytes,
-                future,
-                request_memory_quota_guard,
-                priority,
-                keyspace_id,
-                task_id,
-                task_options,
-            )?;
-            let HandlerOutput { response, state } =
-                rx.map_err(|_| Error::MaxPendingTasksExceeded).await??;
+        let future = submission.spawn(future, options);
+        async move {
+            let HandlerOutput { response, state } = future.await?;
             match state {
                 HandlerOutputState::Ready => Ok(response),
                 HandlerOutputState::Mergeable(_) => {
                     unreachable!("ordinary store output must be materialized")
                 }
             }
-        })
+        }
     }
 
     /// The real implementation of handling a unary request.
     ///
     /// It first retrieves a snapshot, then builds the `RequestHandler` over the
-    /// snapshot and the given `handler_builder`. Finally, it calls the unary
+    /// snapshot and the given `execution_builder`. Finally, it calls the unary
     /// request interface of the `RequestHandler` to process the request and
-    /// produce a result.
+    /// produce a materialized result.
     pub(super) async fn handle_unary_request_impl(
         mut tracker: Box<Tracker<E>>,
-        handler_builder: RequestHandlerBuilder<E::Snap>,
+        execution_builder: RequestExecutionBuilder<E::Snap>,
         remote_dispatch_precharge_bytes: usize,
         request_memory_quota_guard: Option<SharedOwnedAllocated>,
         remote_ctx: Option<RemoteContext>,
@@ -167,52 +120,14 @@ impl<E: Engine> Endpoint<E> {
         with_tls_tracker(|tracker1| {
             record_network_in_bytes(tracker1.metrics.grpc_req_size);
         });
-        // When this function is being executed, it may be queued for a long time, so
-        // that deadline may exceed.
-        tracker.on_scheduled();
-        tracker.req_ctx.deadline.check()?;
-
-        // Safety: spawning this function using a `FuturePool` ensures that a TLS engine
-        // exists.
-        let snapshot =
-            unsafe { with_tls_engine(|engine| Self::async_snapshot(engine, &tracker.req_ctx)) }
-                .await?;
-        let latest_buckets = snapshot.ext().get_buckets();
-
-        // Check if the buckets version is latest.
-        if let Some(ref buckets) = latest_buckets {
-            if buckets.version > tracker.req_ctx.context.buckets_version {
-                // check if the request has large range, we don't need to return error if the
-                // range is small.
-                let lower_bound_key = encode_bytes(&tracker.req_ctx.lower_bound);
-                let upper_bound_key = encode_bytes(&tracker.req_ctx.upper_bound);
-                if buckets.span_count(&lower_bound_key, &upper_bound_key) > 1 {
-                    let mut bucket_not_match = errorpb::BucketVersionNotMatch::default();
-                    bucket_not_match.set_version(buckets.version);
-                    bucket_not_match.set_keys(buckets.keys.clone().into());
-                    let mut err = errorpb::Error::default();
-                    err.set_bucket_version_not_match(bucket_not_match);
-                    return Err(Error::Region(err));
-                }
-            }
-        }
-        // When snapshot is retrieved, deadline may exceed.
-        tracker.on_snapshot_finished();
-        tracker.req_ctx.deadline.check()?;
-        tracker.buckets = latest_buckets;
-        let buckets_version = tracker.buckets.as_ref().map_or(0, |b| b.version);
-
-        let mut handler = if can_handle_by_cached_request(&snapshot, &tracker.req_ctx) {
-            // Build a cached request handler instead if cache version is matching.
-            CachedRequestHandler::builder()(snapshot, &tracker.req_ctx)?
-        } else {
-            handler_builder(snapshot, &tracker.req_ctx)?
-        };
-        Self::refund_remote_dispatch_precharge_if_local(
-            &request_memory_quota_guard,
+        let (execution, buckets_version) = Self::prepare_unary_request(
+            &mut tracker,
+            execution_builder,
             remote_dispatch_precharge_bytes,
-        );
-
+            &request_memory_quota_guard,
+        )
+        .await?;
+        let mut handler = execution.into_handler();
         tracker.on_slow_down();
 
         let (mut request_type, mut is_remote) = (RequestType::Unknown, false);
@@ -298,7 +213,16 @@ impl<E: Engine> Endpoint<E> {
             )
         };
 
-        let handle_request_future = check_deadline(handler.handle_request(), deadline);
+        let handle_request_future = check_deadline(
+            async {
+                let output = handler.handle_request().await?;
+                let response = output
+                    .into_response()
+                    .unwrap_or_else(|failure| make_error_response(failure.error).into());
+                Ok(HandlerOutput::ready_traced(response))
+            },
+            deadline,
+        );
         let handle_request_future = track(handle_request_future, &mut tracker);
 
         let cpu_metrics_ctx = CpuThrottleMetricsContext {
@@ -334,7 +258,93 @@ impl<E: Engine> Endpoint<E> {
         drop(cpu_token_handle);
 
         let result = deadline_res.map_err(Error::from).and_then(|res| res);
+        let mut final_is_remote = is_remote;
+        GLOBAL_TRACKERS.with_tracker(tracker_token, |tracker| {
+            final_is_remote = tracker.req_info.is_remote;
+        });
+        if is_remote && !final_is_remote {
+            Self::refund_remote_dispatch_precharge_if_local(
+                &request_memory_quota_guard,
+                remote_dispatch_precharge_bytes,
+            );
+        }
+        let output = Self::finish_unary_request(
+            &mut tracker,
+            handler.as_mut(),
+            result,
+            buckets_version,
+            remote_ctx,
+        );
+        Self::record_response_bytes(&output.response);
+        Ok(output)
+    }
 
+    /// Takes the request's snapshot and builds its execution over it. Returns
+    /// the execution and the buckets version.
+    pub(super) async fn prepare_unary_request(
+        tracker: &mut Tracker<E>,
+        execution_builder: RequestExecutionBuilder<E::Snap>,
+        remote_dispatch_precharge_bytes: usize,
+        request_memory_quota_guard: &Option<SharedOwnedAllocated>,
+    ) -> Result<(RequestExecution<E::Snap>, u64)> {
+        // When this function is being executed, it may be queued for a long time, so
+        // that deadline may exceed.
+        tracker.on_scheduled();
+        tracker.req_ctx.deadline.check()?;
+
+        // Safety: spawning this function using a `FuturePool` ensures that a TLS engine
+        // exists.
+        let snapshot =
+            unsafe { with_tls_engine(|engine| Self::async_snapshot(engine, &tracker.req_ctx)) }
+                .await?;
+        let latest_buckets = snapshot.ext().get_buckets();
+
+        // Check if the buckets version is latest.
+        if let Some(ref buckets) = latest_buckets {
+            if buckets.version > tracker.req_ctx.context.buckets_version {
+                // check if the request has large range, we don't need to return error if the
+                // range is small.
+                let lower_bound_key = encode_bytes(&tracker.req_ctx.lower_bound);
+                let upper_bound_key = encode_bytes(&tracker.req_ctx.upper_bound);
+                if buckets.span_count(&lower_bound_key, &upper_bound_key) > 1 {
+                    let mut bucket_not_match = errorpb::BucketVersionNotMatch::default();
+                    bucket_not_match.set_version(buckets.version);
+                    bucket_not_match.set_keys(buckets.keys.clone().into());
+                    let mut err = errorpb::Error::default();
+                    err.set_bucket_version_not_match(bucket_not_match);
+                    return Err(Error::Region(err));
+                }
+            }
+        }
+        // When snapshot is retrieved, deadline may exceed.
+        tracker.on_snapshot_finished();
+        tracker.req_ctx.deadline.check()?;
+        tracker.buckets = latest_buckets;
+        let buckets_version = tracker.buckets.as_ref().map_or(0, |b| b.version);
+
+        let execution = if can_handle_by_cached_request(&snapshot, &tracker.req_ctx) {
+            // Build a cached request handler instead if cache version is matching.
+            RequestExecution::Handler(CachedRequestHandler::builder()(snapshot, &tracker.req_ctx)?)
+        } else {
+            execution_builder(snapshot, &tracker.req_ctx)?
+        };
+        Self::refund_remote_dispatch_precharge_if_local(
+            request_memory_quota_guard,
+            remote_dispatch_precharge_bytes,
+        );
+
+        Ok((execution, buckets_version))
+    }
+
+    /// Collects the handler's statistics into the tracker, finishes the
+    /// tracker, and fills the execution details of the handler's output.
+    pub(super) fn finish_unary_request(
+        tracker: &mut Tracker<E>,
+        handler: &mut dyn RequestHandler,
+        result: Result<HandlerOutput>,
+        buckets_version: u64,
+        remote_ctx: Option<RemoteContext>,
+    ) -> HandlerOutput {
         // There might be errors when handling requests. In this case, we still need its
         // execution metrics.
         let mut exec_summary = ExecSummary::default();
@@ -344,19 +354,6 @@ impl<E: Engine> Endpoint<E> {
         handler.collect_scan_statistics(&mut storage_stats);
         let total_size = storage_stats.total_size;
         tracker.collect_storage_statistics(storage_stats);
-        let final_is_remote = {
-            let mut final_is_remote = is_remote;
-            GLOBAL_TRACKERS.with_tracker(tracker_token, |tracker| {
-                final_is_remote = tracker.req_info.is_remote;
-            });
-            final_is_remote
-        };
-        if is_remote && !final_is_remote {
-            Self::refund_remote_dispatch_precharge_if_local(
-                &request_memory_quota_guard,
-                remote_dispatch_precharge_bytes,
-            );
-        }
         let (exec_details, exec_details_v2) = tracker.get_exec_details();
         tracker.on_finish_all_items();
         record_logical_read_bytes(exec_details_v2.get_scan_detail_v2().processed_versions_size);
@@ -379,12 +376,7 @@ impl<E: Engine> Endpoint<E> {
         });
 
         let mut output = match result {
-            Ok(output) => {
-                let resp_size = output.response.data.len() as u64;
-                COPR_RESP_SIZE.inc_by(resp_size);
-                record_network_out_bytes(resp_size);
-                output
-            }
+            Ok(output) => output,
             Err(e) => HandlerOutput::ready(make_error_response(e)),
         };
         output.response.set_exec_details(exec_details);
@@ -398,6 +390,123 @@ impl<E: Engine> Endpoint<E> {
             resp_bytes,
         );
         output.response.set_latest_buckets_version(buckets_version);
-        Ok(output)
+        output
+    }
+
+    /// Records the data bytes that `response` returns, with its batch tasks.
+    pub(super) fn record_response_bytes(response: &coppb::Response) {
+        let bytes = response
+            .get_batch_responses()
+            .iter()
+            .fold(response.get_data().len() as u64, |sum, item| {
+                sum.saturating_add(item.get_data().len() as u64)
+            });
+        COPR_RESP_SIZE.inc_by(bytes);
+        record_network_out_bytes(bytes);
+    }
+
+    /// Adds the store's scan and read-pool details from the request's tracker.
+    pub(super) fn fill_store_exec_details(response: &mut coppb::Response, token: TrackerToken) {
+        GLOBAL_TRACKERS.with_tracker(token, |tracker| {
+            let details = response.mut_exec_details_v2();
+            tracker.write_scan_detail(details.mut_scan_detail_v2());
+            if let Some(pool) = tracker.read_pool_task_details() {
+                details.set_read_pool_task_details(pool);
+            }
+        });
+    }
+}
+
+/// What a request needs to run as a read-pool task: its resource tag, task ID,
+/// priority, memory charge, and tracker.
+pub(super) struct ReadPoolSubmission {
+    pool: ReadPoolHandle,
+    resource_tag: ResourceMeteringTag,
+    pub(super) tracker_token: TrackerToken,
+    priority: kvrpcpb::CommandPri,
+    keyspace_id: u32,
+    task_id: u64,
+    allocated_bytes: usize,
+    remote_dispatch_precharge_bytes: usize,
+    pub(super) memory_quota_guard: SharedOwnedAllocated,
+}
+
+impl ReadPoolSubmission {
+    /// Captures the TLS tracker token, so the request's tracker must be
+    /// installed when this is called.
+    pub(super) fn new<E: Engine>(
+        endpoint: &Endpoint<E>,
+        tracker: &Tracker<E>,
+        req_tag: ReqTag,
+        remote_dispatch_precharge_bytes: usize,
+    ) -> Self {
+        let req_ctx = &tracker.req_ctx;
+        let ranges = if is_user_read_req(req_tag) {
+            req_ctx
+                .ranges
+                .iter()
+                .map(|range| (range.start.clone(), range.end.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let resource_tag = endpoint
+            .resource_tag_factory
+            .new_tag_with_key_ranges(&req_ctx.context, ranges);
+        let task_id = req_ctx.build_task_id();
+        #[cfg(feature = "testexport")]
+        let task_id = crate::read_pool::test_util::mock_spawn_task_id(
+            req_ctx.context.get_resource_group_tag(),
+            req_ctx.context.region_id,
+        )
+        .unwrap_or(task_id);
+        Self {
+            pool: endpoint.read_pool.clone(),
+            allocated_bytes: resource_tag.approximate_heap_size() + tracker.approximate_mem_size(),
+            resource_tag,
+            tracker_token: get_tls_tracker_token(),
+            priority: req_ctx.context.get_priority(),
+            keyspace_id: req_ctx.context.get_keyspace_id(),
+            task_id,
+            remote_dispatch_precharge_bytes,
+            memory_quota_guard: Arc::new(Mutex::new(OwnedAllocated::new(Arc::clone(
+                &endpoint.memory_quota,
+            )))),
+        }
+    }
+
+    /// Charges the request's memory and submits `future` to the read pool when
+    /// the returned future is first polled. The memory charge lasts until
+    /// `future` ends.
+    pub(super) fn spawn<T: Send + 'static>(
+        self,
+        future: impl Future<Output = Result<T>> + Send + 'static,
+        options: ReadPoolTaskOptions,
+    ) -> impl Future<Output = Result<T>> + Send + 'static {
+        let (tx, rx) = oneshot::channel();
+        let memory_quota_guard = Arc::clone(&self.memory_quota_guard);
+        // Send outside the tag: the send can poll the waiting future on this
+        // thread, and that future can attach its own tag.
+        let future = future
+            .in_resource_metering_tag(self.resource_tag)
+            .map(move |result| {
+                sync_read_pool_metrics_to_current_tracker(true);
+                let _ = tx.send(result);
+                drop(memory_quota_guard);
+            });
+        let bytes =
+            self.allocated_bytes + self.remote_dispatch_precharge_bytes + mem::size_of_val(&future);
+        let pool = self.pool;
+        let memory_quota_guard = self.memory_quota_guard;
+        let priority = self.priority;
+        let keyspace_id = self.keyspace_id;
+        let task_id = self.task_id;
+        // Capture the parsing tracker before the caller restores its TLS token.
+        TrackedFuture::new(async move {
+            memory_quota_guard.lock().unwrap().alloc(bytes)?;
+            pool.spawn_with_options(future, priority, keyspace_id, task_id, options)
+                .map_err(|_| Error::MaxPendingTasksExceeded)?;
+            rx.await.map_err(|_| Error::MaxPendingTasksExceeded)?
+        })
     }
 }
