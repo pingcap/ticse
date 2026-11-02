@@ -74,6 +74,12 @@ struct RemotePressure {
     flush_requested: bool,
 }
 
+struct FullLeaderActivity {
+    peer_id: u64,
+    term: u64,
+    observed_at: Instant,
+}
+
 /// Region-scoped pressure admission. It reserves a bounded Raft window and
 /// excludes business proposals while retaining control/flush progress. Store
 /// physical-space credits are separate from this per-Region mechanism.
@@ -82,6 +88,7 @@ pub struct WitnessPressure {
     session: Option<Session>,
     remote: HashMap<u64, RemotePressure>,
     full_observed_at: HashMap<u64, Instant>,
+    full_leader_activity: Option<FullLeaderActivity>,
     received_request: Option<(u64, RegionEpoch, WitnessLogPressure)>,
     sample: Option<WitnessResourceSample>,
     sample_id: u64,
@@ -101,6 +108,25 @@ pub struct WitnessPressure {
 }
 
 impl WitnessPressure {
+    /// Record only an accepted current-leader Append/Heartbeat after Raft step.
+    /// Startup metadata and vote traffic cannot fund a follower handoff.
+    pub fn observe_full_leader(&mut self, peer_id: u64, term: u64) {
+        self.full_leader_activity = Some(FullLeaderActivity {
+            peer_id,
+            term,
+            observed_at: Instant::now(),
+        });
+    }
+
+    /// Expire in wall-clock time even while physical seal pauses Raft ticks.
+    pub fn has_recent_full_leader(&self, peer_id: u64, term: u64, timeout: Duration) -> bool {
+        self.full_leader_activity.as_ref().is_some_and(|activity| {
+            activity.peer_id == peer_id
+                && activity.term == term
+                && activity.observed_at.elapsed() <= timeout
+        })
+    }
+
     fn session(&mut self, term: u64, epoch: &RegionEpoch) -> &mut Session {
         if self
             .session
@@ -791,6 +817,19 @@ mod tests {
     use tikv_util::config::ReadableSize;
 
     use super::*;
+
+    #[test]
+    fn test_full_leader_activity_expires_and_fences_peer_and_term() {
+        let mut pressure = WitnessPressure::default();
+        let timeout = Duration::from_millis(100);
+        assert!(!pressure.has_recent_full_leader(2, 7, timeout));
+        pressure.observe_full_leader(2, 7);
+        assert!(pressure.has_recent_full_leader(2, 7, timeout));
+        assert!(!pressure.has_recent_full_leader(3, 7, timeout));
+        assert!(!pressure.has_recent_full_leader(2, 8, timeout));
+        pressure.full_leader_activity.as_mut().unwrap().observed_at = Instant::now() - timeout * 2;
+        assert!(!pressure.has_recent_full_leader(2, 7, timeout));
+    }
     use crate::store::CustomBuilder;
 
     fn epoch() -> RegionEpoch {

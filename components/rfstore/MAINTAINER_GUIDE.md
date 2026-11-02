@@ -1653,6 +1653,10 @@ when local metadata has no such ID. A known local learner/W overrides that hint.
 This is not membership evidence for GC or typed transfer. A dependent candidate
 may likewise yield to a validated ancestor election. Both paths retain the
 uncommitted tail and require physical rollover.
+Follower recovery handoff also requires a real current-term Full leader
+Append/Heartbeat within one election timeout. Wall-clock expiry continues
+during seal: a dead leader ID and another peer's repeated votes must not keep
+resealing the next window and starve W's own election.
 That election is held with a peer/term/epoch/incarnation fence and runs first
 after physical seal, complete next-window funding and all-copy clear. The
 request is volatile and must be reconstructed after restart; failed rollover

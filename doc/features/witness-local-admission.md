@@ -28,6 +28,10 @@ A replacement Full absent from the stale local members can be recognized from
 the current leader's cached peer hint. Local membership takes precedence; a W
 or learner hint cannot qualify. This fallback funds no business, changes no
 membership and does not relax GC or typed-transfer checks.
+Handoff also requires actual current-term leader Append/Heartbeat activity
+within one election timeout, measured by wall clock while seal pauses ticks.
+A stale leader ID or a lagging Full's votes cannot cause repeated resealing
+that prevents W from campaigning in its retained recovery window.
 A dependent candidate can yield to a validated
 ancestor election once control apply covers commit, retaining any uncommitted
 tail. Both handoff and retirement still require physical seal, complete

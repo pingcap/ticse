@@ -1483,6 +1483,20 @@ impl<'a> PeerMsgHandler<'a> {
         {
             return true;
         }
+        if recovery_only
+            && parent_recovery.is_none()
+            && !self.peer.witness_pressure.as_ref().is_some_and(|pressure| {
+                pressure.has_recent_full_leader(
+                    leader_id,
+                    self.peer.term(),
+                    self.ctx.cfg.raft_election_timeout(),
+                )
+            })
+        {
+            // A stale leader_id must not repeatedly seal the next recovery
+            // window before W's own election ticks get a chance to run.
+            return true;
+        }
         let retire = record.recovery_started() || resources_normal;
 
         self.ctx.flush_before_owner_state(region_id, peer_id);
@@ -1939,6 +1953,7 @@ impl<'a> PeerMsgHandler<'a> {
         let regions_to_destroy = self.check_snapshot(&msg)?;
 
         let from_peer_id = msg.get_from_peer().get_id();
+        let from_term = msg.get_message().get_term();
         let cold_leader_probe_response = if msg_type == MessageType::MsgReadIndexResp {
             msg.get_message()
                 .get_entries()
@@ -1966,6 +1981,19 @@ impl<'a> PeerMsgHandler<'a> {
             }
             self.fsm.peer.step(self.ctx, msg.take_message())
         };
+
+        if result.is_ok()
+            && self.peer.is_witness()
+            && matches!(msg_type, MessageType::MsgAppend | MessageType::MsgHeartbeat)
+            && from_term == self.peer.term()
+            && from_peer_id == self.peer.leader_id()
+            && self.peer.follows_known_full_voter()
+        {
+            self.peer
+                .witness_pressure
+                .get_or_insert_with(Default::default)
+                .observe_full_leader(from_peer_id, from_term);
+        }
 
         if result.is_ok()
             && cold_leader_probe_response.is_some_and(|(probe_id, response_term)| {

@@ -5469,6 +5469,17 @@ fn check_follower_recovery_owner_handoff(stale_configuration: bool) {
         assert!(receiver.try_recv().is_err());
     }
     fsm.peer.raft_group.raft.state = Follower;
+    PeerMsgHandler::new(&mut fsm, &mut ctx).try_advance_witness_owner();
+    assert_eq!(owner.phase(id), Some(DrainPhase::Active));
+    assert!(
+        receiver.try_recv().is_err(),
+        "leader metadata is not activity evidence"
+    );
+    let term = fsm.peer.term();
+    fsm.peer
+        .witness_pressure
+        .get_or_insert_with(Default::default)
+        .observe_full_leader(leader_id, term);
     if stale_configuration {
         assert!(
             !fsm.peer
