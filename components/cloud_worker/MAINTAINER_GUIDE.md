@@ -809,9 +809,6 @@ It runs inside the worker process and handles:
 - Tracking restore progress and state.
 - Enforcing concurrency and task conflict rules.
 
-Raft-group periodic backups have an independent schedule. Explicit instant
-lightweight backups remain available for restore protection and API requests.
-
 Cluster backup ownership is an exception to the general multi-worker deployment
 model: cluster backup requests are routed to one designated cloud worker. Its
 `BackupWorker` owns periodic and instant backups, including instant requests

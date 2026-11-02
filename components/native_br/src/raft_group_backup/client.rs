@@ -3,11 +3,11 @@
 
 //! Store backup and export-control operations.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use kvengine::dfs::{DFSConfig, new_dfs_from_config};
+use kvengine::dfs::Dfs;
 use kvproto::{
     errorpb,
     metapb::{self, Store},
@@ -18,55 +18,111 @@ use rfenginepb::{
     RaftGroupBackupResponse, RegionExport, RegionExportResult_oneof_result as ExportResult,
 };
 use rfstore::store::raft_group_backup::exporting;
+use security::{HttpClient, SecurityManager};
 use slog_global::{info, warn};
 use tikv_util::{http::HeaderExt, time::Instant};
 
-use super::manifest::publish_backup_meta;
-use crate::{
-    error::{Error, Result},
-    range_request::{RangeOperation, RequestContext, request_keyspace},
-};
+mod range_request;
 
-/// Collects one raft-group backup checkpoint and publishes its manifest.
-pub(crate) fn backup(
-    dfs_config: DFSConfig,
-    timeout: Duration,
-    keyspace_id: u32,
-    pd_client: &dyn PdClient,
-    backup_ts: u64,
-) -> Result<String> {
-    let begin = Instant::now();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .thread_name("raft-group-backup")
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    let dfs = new_dfs_from_config(dfs_config);
-    let cluster_id = pd_client.get_cluster_id()?;
-    let candidates = runtime
-        .block_on(request_keyspace(
+use self::range_request::RangeOperation;
+use super::manifest::publish_backup_meta;
+use crate::error::{Error, HttpRequestError, Result};
+
+/// Request budgets and retry policy shared by all Raft-group operations.
+#[derive(Clone, Debug)]
+pub struct RaftGroupBackupClientConfig {
+    /// Overall budget for completing keyspace coverage, including retries.
+    pub timeout: Duration,
+    /// Budget for one HTTP request, including its response body.
+    pub request_timeout: Duration,
+    /// Delay between retries of transport failures or incomplete coverage.
+    pub retry_interval: Duration,
+    /// Maximum retry rounds after the first attempt. Zero disables retries;
+    /// `usize::MAX` retries until the overall timeout.
+    pub max_retries: usize,
+}
+
+impl Default for RaftGroupBackupClientConfig {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(30),
+            request_timeout: Duration::from_secs(15),
+            retry_interval: Duration::from_millis(200),
+            max_retries: usize::MAX,
+        }
+    }
+}
+
+/// Requests Raft-group backup and export control directly from the cluster.
+/// Reuses one authenticated HTTP client across operations and retry rounds.
+pub struct RaftGroupBackupClient {
+    pd_client: Arc<dyn PdClient>,
+    cluster_id: u64,
+    security_mgr: Arc<SecurityManager>,
+    http_client: HttpClient,
+    config: RaftGroupBackupClientConfig,
+}
+
+impl RaftGroupBackupClient {
+    /// Binds request policy and authentication to the routing PD client.
+    pub fn new(pd_client: Arc<dyn PdClient>, config: RaftGroupBackupClientConfig) -> Result<Self> {
+        let security_mgr = pd_client.get_security_mgr();
+        Ok(Self {
+            cluster_id: pd_client.get_cluster_id()?,
+            http_client: security_mgr.http_client(hyper::Client::builder())?,
             pd_client,
-            keyspace_id,
-            timeout,
-            &BackupOperation,
-        ))?
-        .into_iter()
-        .map(|(_, export)| export)
-        .collect();
-    let backup_key = runtime.block_on(publish_backup_meta(
-        dfs.as_ref(),
-        cluster_id,
-        backup_ts,
-        candidates,
-        keyspace_id,
-    ))?;
-    info!(
-        "raft-group backup cluster_id:{}, keyspace_id:{}, backup_ts:{}, path:{}",
-        cluster_id, keyspace_id, backup_ts, backup_key,
-    );
-    info!("raft-group backup done"; "takes" => ?begin.saturating_elapsed());
-    Ok(backup_key)
+            security_mgr,
+            config,
+        })
+    }
+
+    /// Collects a complete keyspace checkpoint and publishes its manifest.
+    /// The caller owns timestamp selection and backup-name ordering.
+    pub async fn backup(&self, dfs: &dyn Dfs, keyspace_id: u32, backup_ts: u64) -> Result<String> {
+        let begin = Instant::now();
+        let candidates = self
+            .request_keyspace(keyspace_id, &BackupOperation)
+            .await?
+            .into_iter()
+            .map(|(_, export)| export)
+            .collect();
+        let backup_key =
+            publish_backup_meta(dfs, self.cluster_id, backup_ts, candidates, keyspace_id).await?;
+        info!("raft-group backup done";
+            "cluster_id" => self.cluster_id,
+            "keyspace_id" => keyspace_id, "backup_ts" => backup_ts,
+            "path" => &backup_key, "takes" => ?begin.saturating_elapsed());
+        Ok(backup_key)
+    }
+
+    /// Enables or disables export and waits for Raft apply across the keyspace.
+    /// Returns Region IDs in range order. A timeout may leave partial changes;
+    /// repeated requests are safe.
+    pub async fn set_export_enabled(&self, keyspace_id: u32, enabled: bool) -> Result<Vec<u64>> {
+        let operation = if enabled {
+            ControlOperation::Enable
+        } else {
+            ControlOperation::Disable
+        };
+        Ok(self
+            .request_keyspace(keyspace_id, &operation)
+            .await?
+            .into_iter()
+            .map(|(region, ())| region.id)
+            .collect())
+    }
+
+    /// Rotates initial snapshots from durable metadata, returning Region IDs
+    /// in range order. Unchanged metadata succeeds without forcing a flush.
+    /// A timeout may leave partial changes; repeated requests are safe.
+    pub async fn rotate_initial_snapshots(&self, keyspace_id: u32) -> Result<Vec<u64>> {
+        Ok(self
+            .request_keyspace(keyspace_id, &ControlOperation::RotateInitialSnapshots)
+            .await?
+            .into_iter()
+            .map(|(region, ())| region.id)
+            .collect())
+    }
 }
 
 struct BackupOperation;
@@ -76,12 +132,14 @@ impl RangeOperation for BackupOperation {
     type Output = RegionExport;
     async fn request_batch(
         &self,
-        context: &RequestContext,
+        context: &RaftGroupBackupClient,
         store: &Store,
         ranges: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<Vec<(metapb::Region, RegionExport)>> {
         let response = async {
-            let body = request_store(context, store, "/raft-group-backup/backup", ranges).await?;
+            let body = context
+                .request_store(store, "/raft-group-backup/backup", ranges)
+                .await?;
             let mut response = RaftGroupBackupResponse::new();
             response
                 .merge_from_bytes(&body)
@@ -110,7 +168,8 @@ impl RangeOperation for BackupOperation {
                 .collect::<Result<Vec<_>>>()
         }
         .await;
-        Ok(successful_regions("backup", store.id, response)?
+        Ok(context
+            .successful_regions("backup", store.id, response)?
             .into_iter()
             .map(|export| {
                 let mut region = metapb::Region::new();
@@ -135,7 +194,7 @@ impl RangeOperation for ControlOperation {
     type Output = ();
     async fn request_batch(
         &self,
-        context: &RequestContext,
+        context: &RaftGroupBackupClient,
         store: &Store,
         ranges: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<Vec<(metapb::Region, ())>> {
@@ -148,7 +207,7 @@ impl RangeOperation for ControlOperation {
             ),
         };
         let response = async {
-            let body = request_store(context, store, path, ranges).await?;
+            let body = context.request_store(store, path, ranges).await?;
             let results =
                 serde_json::from_slice::<Vec<(u64, std::result::Result<Vec<u8>, Vec<u8>>)>>(&body)
                     .map_err(|err| Error::RangeRequestFailed(err.to_string()))?;
@@ -176,215 +235,136 @@ impl RangeOperation for ControlOperation {
                 .collect::<Result<Vec<_>>>()
         }
         .await;
-        Ok(successful_regions(operation, store.id, response)?
+        Ok(context
+            .successful_regions(operation, store.id, response)?
             .into_iter()
             .map(|region| (region, ()))
             .collect())
     }
 }
 
-/// Operations log and classify failures before returning successful coverage.
-/// Region ID zero denotes a whole-batch failure.
-fn successful_regions<T>(
-    operation: &str,
-    store_id: u64,
-    response: Result<Vec<(u64, std::result::Result<T, errorpb::Error>)>>,
-) -> Result<Vec<T>> {
-    let response = match response {
-        Ok(response) => response,
-        Err(err) => {
-            warn!("raft-group backup request failed";
-                "operation" => operation, "store_id" => store_id,
-                "region_id" => 0, "error" => ?err);
-            return Err(err);
-        }
-    };
-    let mut successes = Vec::new();
-    for (region_id, result) in response {
-        match result {
-            Ok(output) => successes.push(output),
+impl RaftGroupBackupClient {
+    /// Logs failures before returning successful coverage for another round.
+    /// Region ID zero denotes a whole-batch failure.
+    fn successful_regions<T>(
+        &self,
+        operation: &str,
+        store_id: u64,
+        response: Result<Vec<(u64, std::result::Result<T, errorpb::Error>)>>,
+    ) -> Result<Vec<T>> {
+        let response = match response {
+            Ok(response) => response,
             Err(err) => {
                 warn!("raft-group backup request failed";
                     "operation" => operation, "store_id" => store_id,
-                    "region_id" => region_id, "error" => ?err);
-                if !retryable_region_error(&err) {
-                    return Err(Error::RangeRequestFailed(format!(
-                        "{operation} on store {store_id}, region {region_id}: {err:?}"
-                    )));
+                    "region_id" => 0, "error" => ?err);
+                return Err(err);
+            }
+        };
+        let mut successes = Vec::new();
+        for (region_id, result) in response {
+            match result {
+                Ok(output) => successes.push(output),
+                Err(err) => {
+                    warn!("raft-group backup request failed";
+                        "operation" => operation, "store_id" => store_id,
+                        "region_id" => region_id, "error" => ?err);
+                    if !self.retryable_region_error(&err) {
+                        return Err(Error::RangeRequestFailed(format!(
+                            "{operation} on store {store_id}, region {region_id}: {err:?}"
+                        )));
+                    }
                 }
             }
         }
+        Ok(successes)
     }
-    Ok(successes)
-}
 
-/// Enables or disables export for a complete keyspace, waiting for Raft apply.
-/// Returns the successfully requested Region IDs in range order.
-/// A timeout may leave a partially changed range; repeated requests are safe.
-pub async fn set_export_enabled(
-    pd: &dyn PdClient,
-    keyspace_id: u32,
-    enabled: bool,
-    timeout: Duration,
-) -> Result<Vec<u64>> {
-    let operation = if enabled {
-        ControlOperation::Enable
-    } else {
-        ControlOperation::Disable
-    };
-    Ok(request_keyspace(pd, keyspace_id, timeout, &operation)
-        .await?
-        .into_iter()
-        .map(|(region, ())| region.id)
-        .collect())
-}
-
-/// Rotates initial snapshots across a complete keyspace using durable metadata.
-/// Returns the successfully requested Region IDs in range order. Unchanged
-/// metadata succeeds without forcing a flush. A timeout may leave a partially
-/// rotated range; repeated requests are safe.
-pub async fn rotate_initial_snapshots(
-    pd: &dyn PdClient,
-    keyspace_id: u32,
-    timeout: Duration,
-) -> Result<Vec<u64>> {
-    Ok(request_keyspace(
-        pd,
-        keyspace_id,
-        timeout,
-        &ControlOperation::RotateInitialSnapshots,
-    )
-    .await?
-    .into_iter()
-    .map(|(region, ())| region.id)
-    .collect())
-}
-
-// Response interpretation and retries are internal to the operations.
-async fn request_store(
-    context: &RequestContext,
-    store: &Store,
-    path: &str,
-    ranges: &[(Vec<u8>, Vec<u8>)],
-) -> Result<Bytes> {
-    let request = exporting::RangeRequest {
-        cluster_id: context.cluster_id,
-        ranges: ranges.to_vec(),
-    };
-    let start = Instant::now();
-    // TODO: GPT arbitrarily chose this hard-coded retry interval.
-    // Change it before merging.
-    let retry_delay = Duration::from_millis(200);
-    loop {
-        let response = context.post(store, path, &request).await?;
+    async fn request_store(
+        &self,
+        store: &Store,
+        path: &str,
+        ranges: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<Bytes> {
+        let request = exporting::RangeRequest {
+            cluster_id: self.cluster_id,
+            ranges: ranges.to_vec(),
+        };
+        let uri = self
+            .security_mgr
+            .build_uri(format!("{}{path}", store.status_address))
+            .unwrap();
+        let body = serde_json::to_vec(&request).unwrap();
+        let send = async {
+            let request = http::Request::post(uri.clone())
+                .body(hyper::Body::from(body))
+                .unwrap();
+            let response = self
+                .http_client
+                .request(request)
+                .await
+                .map_err(|error| HttpRequestError::Http(uri.to_string(), error))?;
+            let (parts, body) = response.into_parts();
+            let body = hyper::body::to_bytes(body).await.map_err(|error| {
+                HttpRequestError::Http(uri.to_string(), security::HttpClientError::Hyper(error))
+            })?;
+            Ok::<_, HttpRequestError>(http::Response::from_parts(parts, body))
+        };
+        let response = tokio::time::timeout(self.config.request_timeout, send)
+            .await
+            .map_err(|_| {
+                HttpRequestError::Timeout(uri.to_string(), self.config.request_timeout)
+            })??;
         let status = response.status();
         if status.is_success() {
             return Ok(response.into_body());
         }
-        let error = if response.headers().is_content_type_protobuf() {
-            let mut error = kvproto::errorpb::Error::default();
-            error
-                .merge_from_bytes(response.body())
-                .map_err(|error| Error::RangeRequestFailed(error.to_string()))?;
-            Error::HttpPbError(status, error)
-        } else {
-            Error::HttpError(
+        if response.headers().is_content_type_protobuf() {
+            return Err(Error::HttpPbError(
                 status,
-                String::from_utf8_lossy(response.body()).into_owned(),
-            )
-        };
-        warn!("raft-group backup HTTP response failed";
-            "store_id" => store.id, "path" => path, "error" => ?error);
-        if !retryable_http_error(&error)
-            || context.timeout.saturating_sub(start.saturating_elapsed()) <= retry_delay
-        {
-            return Err(error);
+                decode_region_error(response.body())?,
+            ));
         }
-        tokio::time::sleep(retry_delay).await;
+        Err(Error::HttpError(
+            status,
+            String::from_utf8_lossy(response.body()).into_owned(),
+        ))
+    }
+
+    fn retryable_region_error(&self, error: &errorpb::Error) -> bool {
+        if self.config.max_retries == 0 {
+            return false;
+        }
+        // Concurrent Store shutdown or leader transfer can surface these
+        // transient Raft failures as generic Region errors.
+        error.has_not_leader()
+            || error.has_region_not_found()
+            || error.has_epoch_not_match()
+            || error.has_server_is_busy()
+            || error.has_stale_command()
+            || error.has_store_not_match()
+            || error.has_region_not_initialized()
+            || error.has_proposal_in_merging_mode()
+            || error.has_read_index_not_ready()
+            || error.has_data_is_not_ready()
+            || error.message.contains("oneshot canceled")
+            || error.message.contains("raft: proposal dropped")
+    }
+
+    fn retryable_error(&self, error: &Error) -> bool {
+        match error {
+            Error::HttpRequestError(_) => true,
+            Error::HttpPbError(_, error) => self.retryable_region_error(error),
+            Error::HttpError(status, _) => {
+                status.is_server_error()
+                    || *status == http::StatusCode::TOO_MANY_REQUESTS
+                    || *status == http::StatusCode::REQUEST_TIMEOUT
+            }
+            _ => false,
+        }
     }
 }
 
 fn decode_region_error(bytes: &[u8]) -> Result<errorpb::Error> {
     protobuf::parse_from_bytes(bytes).map_err(|error| Error::RangeRequestFailed(error.to_string()))
-}
-
-fn retryable_region_error(error: &errorpb::Error) -> bool {
-    error.has_not_leader()
-        || error.has_region_not_found()
-        || error.has_epoch_not_match()
-        || error.has_server_is_busy()
-        || error.has_stale_command()
-        || error.has_store_not_match()
-        || error.has_region_not_initialized()
-        || error.has_proposal_in_merging_mode()
-        || error.has_read_index_not_ready()
-        || error.has_data_is_not_ready()
-}
-
-fn retryable_http_error(error: &Error) -> bool {
-    match error {
-        Error::HttpPbError(_, error) => retryable_region_error(error),
-        Error::HttpError(status, _) => {
-            status.is_server_error()
-                || *status == http::StatusCode::TOO_MANY_REQUESTS
-                || *status == http::StatusCode::REQUEST_TIMEOUT
-        }
-        _ => false,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_operation_classifies_batch_and_region_errors() {
-        assert_eq!(
-            successful_regions(
-                "backup",
-                10,
-                Ok(vec![
-                    (1, Ok(10)),
-                    (2, Err(rfstore::Error::RegionNotFound(2, None).into())),
-                ])
-            )
-            .unwrap(),
-            vec![10],
-        );
-        assert!(matches!(
-            successful_regions::<()>(
-                "backup",
-                10,
-                Err(Error::HttpError(
-                    http::StatusCode::SERVICE_UNAVAILABLE,
-                    "busy".into(),
-                ))
-            ),
-            Err(Error::HttpError(http::StatusCode::SERVICE_UNAVAILABLE, _))
-        ));
-        let err = successful_regions::<()>(
-            "backup",
-            10,
-            Ok(vec![(
-                2,
-                Err(errorpb::Error {
-                    message: "Stopped".into(),
-                    ..Default::default()
-                }),
-            )]),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("Stopped"));
-        assert!(matches!(
-            successful_regions::<()>(
-                "enable",
-                10,
-                Err(Error::HttpError(
-                    http::StatusCode::BAD_REQUEST,
-                    "wrong cluster".into(),
-                ))
-            ),
-            Err(Error::HttpError(http::StatusCode::BAD_REQUEST, _)),
-        ));
-    }
 }

@@ -1,36 +1,33 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2026 PingCAP, Inc.
 
 //! Complete a keyspace range using only successfully requested Region coverage.
 
 use std::{
     collections::BTreeMap,
     ops::Bound::{Excluded, Included, Unbounded},
-    time::Duration,
 };
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream::FuturesUnordered};
 use kvproto::metapb::{Region, Store};
-use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
+use pd_client::util::get_all_stores_except_tiflash_async;
 
+use super::RaftGroupBackupClient;
 use crate::{
     error::{Error, Result},
     region_scan::keyspace_region_range,
 };
 
-mod context;
-
-pub use context::RequestContext;
-
-/// The executor sees successes or a terminal failure, never retry-region lists.
+/// Returns successful coverage; the client owns retry policy.
 #[async_trait]
-pub trait RangeOperation: Sync {
+pub(super) trait RangeOperation: Sync {
     type Output: Send;
     /// Returns successful, self-described Regions intersecting the encoded
     /// ranges. Each returned Region retains its complete, unclipped range.
     async fn request_batch(
         &self,
-        context: &RequestContext,
+        client: &RaftGroupBackupClient,
         store: &Store,
         ranges: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<Vec<(Region, Self::Output)>>;
@@ -80,95 +77,105 @@ impl<T> RegionTree<T> {
     }
 }
 
-/// Fills uncovered ranges through batched operations within one deadline.
-/// Any routing or operation error ends the request immediately. A completed
-/// range is retained until a newer successful Region overlaps it.
-pub async fn request_keyspace<O: RangeOperation>(
-    pd: &dyn PdClient,
-    keyspace_id: u32,
-    timeout: Duration,
-    operation: &O,
-) -> Result<Vec<(Region, O::Output)>> {
-    let (start, end) = keyspace_region_range(keyspace_id);
-    // TODO: GPT arbitrarily added this overall request timeout.
-    // Change it before merging.
-    tokio::time::timeout(timeout, async {
-        let security_mgr = pd.get_security_mgr();
-        let context = RequestContext {
-            cluster_id: pd.get_cluster_id()?,
-            client: security_mgr.http_client(hyper::Client::builder())?,
-            security_mgr,
-            timeout,
-        };
-        let mut tree = RegionTree(BTreeMap::new());
-        loop {
-            let missing = tree.missing_ranges(&start, &end);
-            if missing.is_empty() {
-                return Ok(tree.0.into_values().collect());
-            }
-            let stores = get_all_stores_except_tiflash_async(pd, true).await?;
-            let context = &context;
-            let mut batches = stores
-                .iter()
-                .map(|store| operation.request_batch(context, store, &missing))
-                .collect::<FuturesUnordered<_>>();
-            while let Some(batch) = batches.next().await {
-                for (region, output) in batch? {
-                    if region.start_key < start
-                        || region.end_key > end
-                        || region.start_key >= region.end_key
-                    {
-                        return Err(Error::RangeRequestFailed(format!(
-                            "region {} is outside keyspace {keyspace_id}",
-                            region.id
-                        )));
-                    }
-                    let index = missing.partition_point(|(_, end)| *end <= region.start_key);
-                    if missing
-                        .get(index)
-                        .is_none_or(|(start, _)| *start >= region.end_key)
-                    {
-                        return Err(Error::RangeRequestFailed(format!(
-                            "region {} does not intersect the requested ranges",
-                            region.id
-                        )));
-                    }
-                    tree.insert(region, output);
+impl RaftGroupBackupClient {
+    /// Retains successful coverage across retry rounds and topology changes.
+    pub(super) async fn request_keyspace<O: RangeOperation>(
+        &self,
+        keyspace_id: u32,
+        operation: &O,
+    ) -> Result<Vec<(Region, O::Output)>> {
+        let (start, end) = keyspace_region_range(keyspace_id);
+        let config = &self.config;
+        tokio::time::timeout(config.timeout, async {
+            let mut tree = RegionTree(BTreeMap::new());
+            let mut retries = 0;
+            loop {
+                let missing = tree.missing_ranges(&start, &end);
+                if missing.is_empty() {
+                    return Ok(tree.0.into_values().collect());
                 }
+                let stores =
+                    get_all_stores_except_tiflash_async(self.pd_client.as_ref(), true).await?;
+                let mut batches = stores
+                    .iter()
+                    .map(|store| operation.request_batch(self, store, &missing))
+                    .collect::<FuturesUnordered<_>>();
+                let mut last_error = None;
+                while let Some(batch) = batches.next().await {
+                    let regions = match batch {
+                        Ok(regions) => regions,
+                        Err(error) if self.retryable_error(&error) => {
+                            last_error = Some(error);
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    for (region, output) in regions {
+                        if region.start_key < start
+                            || region.end_key > end
+                            || region.start_key >= region.end_key
+                        {
+                            return Err(Error::RangeRequestFailed(format!(
+                                "region {} is outside keyspace {keyspace_id}",
+                                region.id
+                            )));
+                        }
+                        let index = missing.partition_point(|(_, end)| *end <= region.start_key);
+                        if missing
+                            .get(index)
+                            .is_none_or(|(start, _)| *start >= region.end_key)
+                        {
+                            return Err(Error::RangeRequestFailed(format!(
+                                "region {} does not intersect the requested ranges",
+                                region.id
+                            )));
+                        }
+                        tree.insert(region, output);
+                    }
+                }
+                if tree.missing_ranges(&start, &end).is_empty() {
+                    return Ok(tree.0.into_values().collect());
+                }
+                if retries >= config.max_retries {
+                    return Err(last_error.unwrap_or_else(|| Error::RangeRequestFailed(format!(
+                        "keyspace {keyspace_id} range request incomplete after {retries} retries"
+                    ))));
+                }
+                retries += 1;
+                tokio::time::sleep(config.retry_interval).await;
             }
-            // TODO: GPT arbitrarily chose this hard-coded retry interval.
-            // Change it before merging.
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    })
-    .await
-    .map_err(|_| {
-        Error::RangeRequestFailed(format!(
-            "keyspace {keyspace_id} range request timed out; partial changes may have applied"
-        ))
-    })?
+        })
+        .await
+        .map_err(|_| {
+            Error::RangeRequestFailed(format!(
+                "keyspace {keyspace_id} range request timed out; partial changes may have applied"
+            ))
+        })?
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+    use std::{
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
     };
 
     use kvproto::pdpb;
-    use pd_client::PdFuture;
+    use pd_client::{PdClient, PdFuture};
     use proptest::prelude::*;
     use security::{GetSecurityManager, SecurityManager};
     use txn_types::Key;
 
-    use super::*;
+    use super::{super::RaftGroupBackupClientConfig, *};
 
     #[derive(Default)]
     struct TestPd {
         security_mgr: Arc<SecurityManager>,
         stores: Vec<Store>,
-        fail_store: bool,
         store_lookups: AtomicUsize,
     }
 
@@ -189,13 +196,7 @@ mod tests {
 
         fn get_all_stores_async(&self, _: bool) -> PdFuture<Vec<Store>> {
             self.store_lookups.fetch_add(1, Ordering::Relaxed);
-            let result = if self.fail_store {
-                Err(pd_client::Error::Other(tikv_util::box_err!(
-                    "store lookup failed"
-                )))
-            } else {
-                Ok(self.stores.clone())
-            };
+            let result = Ok(self.stores.clone());
             Box::pin(async move { result })
         }
     }
@@ -208,6 +209,18 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    fn client(pd: Arc<TestPd>) -> RaftGroupBackupClient {
+        RaftGroupBackupClient::new(
+            pd,
+            RaftGroupBackupClientConfig {
+                timeout: Duration::from_secs(5),
+                retry_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        )
+        .unwrap()
     }
 
     fn test_regions() -> [Region; 2] {
@@ -223,9 +236,7 @@ mod tests {
 
     #[derive(Default)]
     struct TestOperation {
-        security_mgr: Arc<SecurityManager>,
         requests: Mutex<Vec<(u64, Vec<(Vec<u8>, Vec<u8>)>)>>,
-        fail: bool,
         responses: Option<Vec<Region>>,
     }
 
@@ -235,24 +246,14 @@ mod tests {
 
         async fn request_batch(
             &self,
-            context: &RequestContext,
+            _client: &RaftGroupBackupClient,
             store: &Store,
             ranges: &[(Vec<u8>, Vec<u8>)],
         ) -> Result<Vec<(Region, ())>> {
-            assert_eq!(context.cluster_id, 42);
-            assert_eq!(context.timeout, Duration::from_secs(5));
-            assert!(Arc::ptr_eq(&context.security_mgr, &self.security_mgr));
             self.requests
                 .lock()
                 .unwrap()
                 .push((store.id, ranges.to_vec()));
-            if self.fail {
-                // Even a 503 must not be classified or retried by the executor.
-                return Err(Error::HttpError(
-                    http::StatusCode::SERVICE_UNAVAILABLE,
-                    "operation failed".into(),
-                ));
-            }
             let regions = self.responses.clone().unwrap_or_else(|| {
                 test_regions()
                     .into_iter()
@@ -270,12 +271,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_partial_success_requests_only_uncovered_regions() {
-        let pd = test_pd();
-        let operation = TestOperation {
-            security_mgr: pd.security_mgr.clone(),
-            ..Default::default()
-        };
-        let results = request_keyspace(&pd, 1, Duration::from_secs(5), &operation)
+        let pd = Arc::new(test_pd());
+        let operation = TestOperation::default();
+        let results = client(pd.clone())
+            .request_keyspace(1, &operation)
             .await
             .unwrap();
         assert_eq!(
@@ -291,28 +290,6 @@ mod tests {
             ]
         );
         assert_eq!(pd.store_lookups.load(Ordering::Relaxed), 2);
-    }
-
-    #[tokio::test]
-    async fn test_routing_and_operation_errors_abort_without_retry() {
-        for failure in ["store", "operation"] {
-            let mut pd = test_pd();
-            pd.fail_store = failure == "store";
-            let operation = TestOperation {
-                security_mgr: pd.security_mgr.clone(),
-                fail: failure == "operation",
-                ..Default::default()
-            };
-            let err = request_keyspace(&pd, 1, Duration::from_secs(5), &operation)
-                .await
-                .unwrap_err();
-            assert!(err.to_string().contains(failure), "{err:?}");
-            assert_eq!(pd.store_lookups.load(Ordering::Relaxed), 1);
-            assert_eq!(
-                operation.requests.lock().unwrap().len(),
-                usize::from(failure == "operation")
-            );
-        }
     }
 
     #[tokio::test]
@@ -333,11 +310,12 @@ mod tests {
         pd.stores.push(tiflash);
         let [first, second] = test_regions();
         let operation = TestOperation {
-            security_mgr: pd.security_mgr.clone(),
             responses: Some(vec![second.clone(), first, second]),
             ..Default::default()
         };
-        let results = request_keyspace(&pd, 1, Duration::from_secs(5), &operation)
+        let pd = Arc::new(pd);
+        let results = client(pd.clone())
+            .request_keyspace(1, &operation)
             .await
             .unwrap();
         assert_eq!(
@@ -374,13 +352,13 @@ mod tests {
             ),
             (first, "does not intersect the requested ranges"),
         ] {
-            let pd = test_pd();
+            let pd = Arc::new(test_pd());
             let operation = TestOperation {
-                security_mgr: pd.security_mgr.clone(),
                 responses: Some(vec![region]),
                 ..Default::default()
             };
-            let error = request_keyspace(&pd, 1, Duration::from_secs(5), &operation)
+            let error = client(pd.clone())
+                .request_keyspace(1, &operation)
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains(expected_error), "{error}");

@@ -18,13 +18,13 @@ use cloud_worker::native_br::{
 use engine_traits::ObjectCache;
 use kvengine::dfs::{self, Dfs, new_dfs_from_config};
 use native_br::{
-    backup::BackupConfig,
+    backup::{self, BackupConfig},
     backup_worker,
     backup_worker::BackupWorker,
     common::send_request_to_store,
     error::Error,
     limiter::ThroughputLimiter,
-    raft_group_backup,
+    raft_group_backup::{self, RaftGroupBackupClient, RaftGroupBackupClientConfig},
     restore::{RestoreConfig, get_cluster_backup_meta, get_cluster_backup_meta_async},
     restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
 };
@@ -114,31 +114,17 @@ pub(crate) fn create_periodic_raft_group_backups(
             }
         }
     };
-    loop {
-        // Concurrent Store shutdown or leader transfer can return transient
-        // Raft failures as generic Region errors.
-        match runtime.block_on(raft_group_backup::set_export_enabled(
-            pd_client.as_ref(),
-            keyspace_id,
-            true,
-            timeout.saturating_sub(start.saturating_elapsed()),
-        )) {
-            Ok(_) => break,
-            Err(Error::RangeRequestFailed(message))
-                if (message.contains("oneshot canceled")
-                    || message.contains("raft: proposal dropped"))
-                    && start.saturating_elapsed() < timeout =>
-            {
-                warn!("retry raft-group backup export enable after transient Raft failure";
-                    "keyspace_id" => keyspace_id, "error" => message);
-                sleep(RAFT_GROUP_BACKUP_POLL_INTERVAL);
-            }
-            Err(err) => panic!(
-                "failed to enable raft-group backup export for keyspace {} within {:?}: {:?}",
-                keyspace_id, timeout, err,
-            ),
-        }
-    }
+    let backup_client = RaftGroupBackupClient::new(
+        pd_client.clone(),
+        RaftGroupBackupClientConfig {
+            timeout: timeout.saturating_sub(start.saturating_elapsed()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    runtime
+        .block_on(backup_client.set_export_enabled(keyspace_id, true))
+        .unwrap();
     let mut backup_worker = backup_worker::BackupWorker::new_with_periodic_backup(
         backup_config,
         pd_client,
@@ -196,7 +182,6 @@ pub(crate) fn create_periodic_raft_group_backups(
 pub(crate) fn spawn_raft_group_backup_restore(
     pd_client: Arc<TestPdClient>,
     mut client: ClusterKeyspaceClient,
-    br_client: NativeBrSvcClient,
     restore_config: RestoreConfig,
     keyspace_manager: KeyspaceManager,
     dfs: Arc<dyn Dfs>,
@@ -274,19 +259,40 @@ pub(crate) fn spawn_raft_group_backup_restore(
             // Exercise control changes while topology changes and restarts continue.
             // The keyspace lock keeps other backup callers out of the stopped window.
             if crate::env_switch_opt("RAFT_GROUP_BACKUP_EXPORT_TOGGLE", 0) {
+                let backup_client = RaftGroupBackupClient::new(
+                    pd_client.clone(),
+                    RaftGroupBackupClientConfig {
+                        timeout: RAFT_GROUP_BACKUP_TIMEOUT,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let stopped_client = RaftGroupBackupClient::new(
+                    pd_client.clone(),
+                    RaftGroupBackupClientConfig {
+                        max_retries: 0,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
                 for enabled in [true, false, true] {
                     sleep(Duration::from_millis(rng.gen_range(0..=500)));
-                    let region_ids = br_client
-                        .set_raft_group_backup_export_enabled(keyspace_id, enabled)
+                    let region_ids = runtime
+                        .block_on(backup_client.set_export_enabled(keyspace_id, enabled))
                         .unwrap();
                     assert!(!region_ids.is_empty());
                     info!("random raft-group backup export control applied";
                         "keyspace_id" => keyspace_id, "enabled" => enabled,
                         "region_ids" => ?region_ids);
                     if !enabled {
-                        let err = br_client.create_raft_group_backup(keyspace_id).unwrap_err();
-                        assert!(err.to_string().contains("409 Conflict"), "{:?}", err);
-                        assert!(err.to_string().contains("Stopped"), "{:?}", err);
+                        let err = runtime
+                            .block_on(stopped_client.backup(
+                                dfs.as_ref(),
+                                keyspace_id,
+                                backup::get_backup_ts(pd_client.as_ref()).unwrap(),
+                            ))
+                            .unwrap_err();
+                        assert!(err.to_string().contains("export is stopped"), "{:?}", err);
                         info!("random stopped raft-group backup rejected";
                             "keyspace_id" => keyspace_id, "error" => ?err);
                     }

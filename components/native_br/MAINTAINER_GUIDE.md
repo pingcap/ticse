@@ -219,11 +219,11 @@ packed-export hooks.
 
 ### Backup request ownership invariant
 
-The current deployment routes cluster backup requests to one designated cloud
-worker. Its `BackupWorker` / `BackupRunner` owns periodic and instant backups.
-Temporary DFS-worker enablement still uses the ordinary instant-backup path and
-therefore enters the same `BackupRunner` queue; there is no separate on-demand
-backup entry point.
+The current deployment routes lightweight cluster backup requests to one
+designated cloud worker. Its `BackupWorker` / `BackupRunner` owns periodic and
+instant backups. Temporary DFS-worker enablement still uses the ordinary
+instant-backup path and therefore enters the same `BackupRunner` queue; there
+is no separate on-demand backup entry point.
 
 The worker protects second-based backup names within that owner. If backup
 routing is changed to allow multiple owners, equivalent cluster-wide
@@ -508,6 +508,12 @@ Raft-group backup tracks each Region's snapshot and committed Raft-log position
 independently of source Store layout. Stores batch publication. Architectural
 requirements for the replay/restore boundary:
 
+- Callers coordinate Raft-group backup directly through `native_br`, independently
+  of cloud-worker HTTP tasks. [The client](src/raft_group_backup/client.rs) owns
+  authentication and request policy; `BackupWorker` retains batching and
+  timestamp ordering. One retry budget covers transport failures and incomplete
+  coverage. Disabling retries preserves Store errors for callers that
+  require immediate feedback.
 - Use the `raft_group_backup` namespace consistently across Rust APIs, HTTP
   routes, configuration, metrics, failpoints, and manifest paths. Keep producers
   and consumers aligned when changing these external names.
@@ -538,10 +544,10 @@ Restore replays directly in the keyspace pipeline's temporary KVEngine
   and membership-only epoch changes must not delay completion; Region logs need
   not become idle. Adding another completion condition requires explicit
   approval from a non-agent developer.
-- [Range requests](src/range_request.rs) discover leaders on Stores to tolerate
-  topology changes independently of PD's leader view. The worker and Store
-  protocols must be upgraded together. Publication still requires exact,
-  gap-free Region coverage.
+- [Range requests](src/raft_group_backup/client/range_request.rs) discover leaders
+  on Stores to tolerate topology changes independently of PD's leader view. The
+  worker and Store protocols must be upgraded together. Publication still
+  requires exact, gap-free Region coverage.
 - Explicit snapshot rotation is a backup publication with forced snapshot
   selection. Already-covered snapshot indexes are successful no-ops. Rotation
   preserves existing manifests and replay tails, without forcing a data flush.

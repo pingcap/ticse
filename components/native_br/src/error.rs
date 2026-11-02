@@ -166,18 +166,6 @@ pub enum Error {
     RejectReplayRestore,
 }
 
-impl Error {
-    /// Whether range collection failed terminally, including wrapped backup
-    /// results.
-    pub fn is_range_request_failed(&self) -> bool {
-        match self {
-            Self::RangeRequestFailed(_) => true,
-            Self::SharedError(err) => err.inner().is_range_request_failed(),
-            _ => false,
-        }
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum HttpRequestError {
     #[error("{0} timeout({1:?})")]

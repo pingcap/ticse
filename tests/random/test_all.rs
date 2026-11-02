@@ -275,12 +275,6 @@ fn test_random_all_impl(options: RandomTestOptions) {
                 handles.push(spawn_raft_group_backup_restore(
                     cluster.get_pd_client(),
                     runtime.block_on(cluster.new_keyspace_client()),
-                    cloud_worker::native_br::test_utils::NativeBrSvcClient::new(
-                        pd_client.get_cluster_id().unwrap(),
-                        cluster.tikv_worker_endpoints(),
-                        pd_client.get_security_mgr(),
-                    )
-                    .unwrap(),
                     restore_config.clone(),
                     keyspace_manager.clone(),
                     s3fs.clone(),
@@ -755,14 +749,16 @@ fn prepare_cluster(
     );
     KEYSPACE_COUNTER.store(initial_keyspace_count, Ordering::Relaxed);
     if enable_raft_log_export {
+        let backup_client = native_br::raft_group_backup::RaftGroupBackupClient::new(
+            pd_client.clone(),
+            native_br::raft_group_backup::RaftGroupBackupClientConfig {
+                timeout: Duration::from_secs(60),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         for keyspace_id in &keyspaces {
-            block_on(native_br::raft_group_backup::set_export_enabled(
-                pd_client.as_ref(),
-                *keyspace_id,
-                true,
-                Duration::from_secs(60),
-            ))
-            .unwrap();
+            block_on(backup_client.set_export_enabled(*keyspace_id, true)).unwrap();
         }
     }
     TABLE_COUNTER.store(

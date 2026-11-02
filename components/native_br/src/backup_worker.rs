@@ -30,7 +30,7 @@ use crate::{
     error::{Error, SharedError},
     metrics::{NATIVE_BR_BACKUP_BATCH_SIZE, NATIVE_BR_BACKUP_ERROR, NATIVE_BR_BACKUP_SUCCESS},
     pd_meta::{PdMetaProvider, PdMetaWatchCache},
-    raft_group_backup,
+    raft_group_backup::{self, RaftGroupBackupClient, RaftGroupBackupClientConfig},
 };
 
 pub const DEFAULT_TIMEOUT_INSTANT_BACKUP: ReadableDuration = ReadableDuration::secs(60);
@@ -43,15 +43,10 @@ pub struct InstantBackupResult {
     pub backup_ts: u64,
 }
 
-#[derive(Debug)]
-pub struct RaftGroupBackupResult {
-    pub backup_name: String,
-}
-
 #[derive(Clone)]
 enum BackupOutput {
     Normal(Arc<InstantBackupResult>),
-    RaftGroup(Arc<RaftGroupBackupResult>),
+    RaftGroup(Arc<String>),
 }
 
 impl BackupOutput {
@@ -62,7 +57,7 @@ impl BackupOutput {
         }
     }
 
-    fn into_raft_group(self) -> Arc<RaftGroupBackupResult> {
+    fn into_raft_group(self) -> Arc<String> {
         match self {
             Self::RaftGroup(result) => result,
             Self::Normal(_) => unreachable!("normal result for raft-group backup"),
@@ -191,11 +186,9 @@ impl BackupWorker {
             .map(BackupOutput::into_normal)
     }
 
-    /// Creates one self-contained raft-group backup for `keyspace_id`.
-    pub async fn instant_raft_group_backup(
-        &self,
-        keyspace_id: u32,
-    ) -> Result<Arc<RaftGroupBackupResult>> {
+    /// Creates one self-contained raft-group backup for `keyspace_id` and
+    /// returns its manifest name.
+    pub async fn instant_raft_group_backup(&self, keyspace_id: u32) -> Result<Arc<String>> {
         self.request_backup(InstantBackupType::RaftGroup { keyspace_id })
             .await
             .map(BackupOutput::into_raft_group)
@@ -227,17 +220,6 @@ impl BackupWorker {
         self.backup_with_retry(InstantBackupType::Normal, timeout)
             .await
             .map(BackupOutput::into_normal)
-    }
-
-    /// Retries a raft-group backup until it succeeds or `timeout` expires.
-    pub async fn instant_raft_group_backup_with_retry(
-        &self,
-        keyspace_id: u32,
-        timeout: Duration,
-    ) -> Result<Arc<RaftGroupBackupResult>> {
-        self.backup_with_retry(InstantBackupType::RaftGroup { keyspace_id }, timeout)
-            .await
-            .map(BackupOutput::into_raft_group)
     }
 
     async fn backup_with_retry(
@@ -512,16 +494,29 @@ impl BackupRunner {
                 self.pd_meta_provider.as_deref(),
             )
             .map(|(path, meta)| CompletedBackup::Normal { path, meta }),
-            InstantBackupType::RaftGroup { keyspace_id } => raft_group_backup::backup(
-                self.config.dfs.clone(),
-                self.config.timeout.0,
-                keyspace_id,
-                self.pd_client.as_ref(),
-                backup_ts,
-            )
-            .map(|path| CompletedBackup::RaftGroup { path, keyspace_id }),
+            InstantBackupType::RaftGroup { keyspace_id } => self
+                .backup_raft_group(keyspace_id, backup_ts)
+                .map(|path| CompletedBackup::RaftGroup { path, keyspace_id }),
         };
         self.handle_backup_result(backup_ts, res, batch);
+    }
+
+    fn backup_raft_group(&self, keyspace_id: u32, backup_ts: u64) -> Result<String> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .thread_name("raft-group-backup")
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = RaftGroupBackupClient::new(
+            self.pd_client.clone(),
+            RaftGroupBackupClientConfig {
+                timeout: self.config.timeout.0,
+                ..Default::default()
+            },
+        )?;
+        let dfs = kvengine::dfs::new_dfs_from_config(self.config.dfs.clone());
+        runtime.block_on(client.backup(dfs.as_ref(), keyspace_id, backup_ts))
     }
 
     fn handle_backup_result(
@@ -549,9 +544,10 @@ impl BackupRunner {
                     CompletedBackup::RaftGroup { path, keyspace_id } => {
                         info!("raft-group backup succeeded"; "path" => ?path);
                         self.last_raft_group_backup_ts = backup_ts;
-                        BackupOutput::RaftGroup(Arc::new(RaftGroupBackupResult {
-                            backup_name: raft_group_backup::backup_name(backup_ts, keyspace_id),
-                        }))
+                        BackupOutput::RaftGroup(Arc::new(raft_group_backup::backup_name(
+                            backup_ts,
+                            keyspace_id,
+                        )))
                     }
                 };
                 for req in batch.reqs {
