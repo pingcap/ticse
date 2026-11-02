@@ -1107,9 +1107,19 @@ class Experiment:
                              "python3.8", "-c", script], input_data=json.dumps(value), timeout=timeout)
 
     def http(self, url, method="GET", body=None, timeout=10, json_response=True):
-        text = self.remote(HTTP_SCRIPT, {"url": url, "method": method,
-                                         "body": body, "timeout": timeout})
-        return json.loads(text) if json_response else text
+        # Only an empty successful read transport is retryable here. Replaying
+        # a POST/DELETE after losing its reply could repeat a real mutation.
+        attempts = 3 if method == "GET" and json_response else 1
+        for attempt in range(attempts):
+            text = self.remote(HTTP_SCRIPT, {"url": url, "method": method,
+                                             "body": body, "timeout": timeout})
+            if text.strip() or attempts == 1:
+                return json.loads(text) if json_response else text
+            if attempt + 1 < attempts:
+                self.record("empty-http-read-retry", attempt=attempt + 1,
+                            path=urllib.parse.urlsplit(url).path)
+                time.sleep(.25)
+        raise RuntimeError("empty successful HTTP GET transport response after retries")
 
     def pd(self, path, method="GET", body=None):
         return self.http("http://tc-pd:2379" + path, method, body)
@@ -2822,6 +2832,32 @@ exit 1'''
         if observed != "stopped":
             raise RuntimeError("fault injection did not observe a stopped process")
         self.record("suspend", **entry)
+        return entry
+
+    def verify_suspended(self, entry):
+        """Revalidate one journaled kernel stop without querying that service."""
+        if entry not in self.suspended:
+            raise RuntimeError("process stop is not in this run's fault journal")
+        identity = self.container_identity(entry["pod"], entry["container"])
+        if identity != {key: entry[key] for key in ("pod_uid", "container_id")}:
+            raise RuntimeError("paused process container changed")
+        script = '''test "$(awk '{print $22}' "/proc/$1/stat")" = "$2"
+test "$(cat "/proc/$1/comm")" = "$3"
+case "$(awk '{print $3}' "/proc/$1/stat")" in T|t) echo stopped;; *) exit 1;; esac'''
+        observed = self.kubectl(["exec", entry["pod"], "-c", entry["container"], "--", "sh", "-ec",
+                                 script, "sh", entry["pid"], entry["start_ticks"], entry["binary"]]).strip()
+        if observed != "stopped":
+            raise RuntimeError("journaled process is no longer stopped")
+
+    def resume(self, entry):
+        """Resume one exact fault while keeping the other outage targets stopped."""
+        if entry not in self.suspended:
+            raise RuntimeError("process stop is not in this run's fault journal")
+        outcome = self.resume_process(entry)
+        self.suspended.remove(entry)
+        self.save_faults()
+        self.record("process-restored", outcome=outcome, **entry)
+        return outcome
 
     def container_identity(self, pod, container):
         """Read the live identity of one inventoried, namespace-owned container."""
@@ -2905,7 +2941,7 @@ echo resumed'''
             raise RuntimeError("native probe binary changed after installation")
         return probe
 
-    def recovery(self, *, snapshot, pd_down):
+    def recovery(self, *, snapshot, pd_down, follower_process_pause=False):
         self.fault_preflight()
         if (self.identity.get("shape", "legacy") != "legacy"
                 and self.identity.get("density_mode") != "functional-low"):
@@ -2932,15 +2968,25 @@ echo resumed'''
             # Keep this fixed-membership recovery fixture from replacing the
             # intentionally isolated F while SQL/TSO preparation is still live.
             self.freeze_steady_scheduling("fault-" + self.phase_name, freeze_recovery=True)
-            policy = self.isolate(follower["store_id"])
-            # Confirm isolation actually prevents advancing logs. Kubernetes
-            # plugin behavior is not assumed from successful policy creation.
+            frozen_follower = None
+            if follower_process_pause:
+                frozen_follower = self.suspend(
+                    self.state["stores"][str(follower["store_id"])]["pod"], "tikv", "tikv-server")
+                # Include every pre-existing leader entry that could already
+                # be queued for F, not just F's last persisted diagnostic.
+                before_writes = self.local(leader["store_id"], region_id)
+                frozen_upper_bound = max(f0["last_index"], before_writes["last_index"])
+            else:
+                policy = self.isolate(follower["store_id"])
+            # Create acknowledged entries only after the lagging-F fault is
+            # effective; the process variant keeps its gRPC transports intact.
             self.sql(f"INSERT INTO `{self.database}`.`probe` SELECT 100 + seq, REPEAT('lagging-{write_marker}',1000) FROM (SELECT 1 seq UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) AS s ON DUPLICATE KEY UPDATE v=CONCAT(VALUES(v), 'x')")
             expected = self.local(leader["store_id"], region_id)["commit_index"]
             w = self.wait(lambda: (s if (s := self.local(witness["store_id"], region_id))["control_applied_index"] >= expected else None), "W did not retain acknowledged writes")
-            f = self.local(follower["store_id"], region_id)
-            if f["last_index"] >= expected:
-                raise RuntimeError("network isolation did not hold F behind acknowledged writes")
+            f = f0 if frozen_follower else self.local(follower["store_id"], region_id)
+            upper_bound = frozen_upper_bound if frozen_follower else f["last_index"]
+            if upper_bound >= expected:
+                raise RuntimeError("follower fault did not hold F behind acknowledged writes")
             expected_checksum = self.sql(f"SELECT COUNT(*) n, SUM(CRC32(v)) checksum FROM `{self.database}`.`probe`")
             if native is not None:
                 # Capture SQL checksum before locking row 1. The independent
@@ -2955,18 +3001,24 @@ echo resumed'''
                 table_id = int(rows[0]["TIDB_TABLE_ID"])
                 address = self.state["stores"][str(leader["store_id"])]["status_address"]
                 self.http("http://" + address + "/flush?" + urllib.parse.urlencode({"keyspace_id": self.state["keyspace_id"], "table_id": table_id}), "POST", timeout=70, json_response=False)
-                w = self.wait(lambda: (s if (s := self.local(witness["store_id"], region_id))["truncated_index"] > f["last_index"] else None), "W did not truncate logs needed by F", timeout=180)
+                w = self.wait(lambda: (s if (s := self.local(witness["store_id"], region_id))["truncated_index"] > upper_bound else None), "W did not truncate logs needed by F", timeout=180)
             # Preparation and flush can take long enough for delayed traffic
             # to catch F up. Bind the fault premise to its current state.
-            f = self.local(follower["store_id"], region_id)
+            if frozen_follower:
+                self.verify_suspended(frozen_follower)
+            else:
+                f = self.local(follower["store_id"], region_id)
+                upper_bound = f["last_index"]
             if f["last_index"] >= expected:
                 raise RuntimeError("F caught up before fault injection; isolation did not preserve the recovery gap")
-            if snapshot and f["last_index"] >= w["truncated_index"]:
+            if snapshot and upper_bound >= w["truncated_index"]:
                 raise RuntimeError("F no longer needs the W snapshot boundary")
             if not snapshot and w["truncated_index"] > f["last_index"]:
                 raise RuntimeError("log-recovery fixture already requires a snapshot; reject wrong scenario")
             self.record("recovery-boundary", region_id=region_id, leader=leader, witness=witness,
                         follower=follower, follower_last_index=f["last_index"], expected_commit=expected,
+                        follower_last_index_upper_bound=upper_bound,
+                        follower_pause_scope="kernel-stopped process" if frozen_follower else "network isolation",
                         witness_truncated_index=w["truncated_index"], expect_snapshot=snapshot)
             outage_started = time.monotonic()
             self.isolate(leader["store_id"])
@@ -2982,7 +3034,11 @@ echo resumed'''
                     self.record("pd-unavailable")
                 else:
                     raise RuntimeError("PD outage was not effective")
-            self.unisolate(policy)
+            if frozen_follower:
+                if self.resume(frozen_follower) != "resumed":
+                    raise RuntimeError("paused follower changed before recovery; reject the fixture")
+            else:
+                self.unisolate(policy)
             repair_started = time.monotonic()
             # W may transfer before the polling interval. Require its durable
             # structured logs below even if the temporary role is not sampled.
@@ -3001,6 +3057,7 @@ echo resumed'''
             recovered_state = self.wait(recovered, "F did not recover and automatically become leader", timeout=120)
             self.record("full-recovered", **recovered_state,
                         outage_to_full_ready_seconds=time.monotonic() - outage_started,
+                        repair_after_follower_release_seconds=time.monotonic() - repair_started,
                         repair_after_unisolation_seconds=time.monotonic() - repair_started)
             self.recovery_logs(witness["store_id"], region_id, follower["id"], snapshot, log_cursor)
             if native is not None:
@@ -3011,6 +3068,9 @@ echo resumed'''
                     "snapshot_required": snapshot, "expected_commit_before_fault": expected,
                 })
                 self.record("native-write-available-with-pd-down", **result)
+        except Exception as error:
+            self.capture_recovery_failure(witness["store_id"], region_id, error)
+            raise
         finally:
             try:
                 self.restore_faults()
@@ -3076,7 +3136,8 @@ echo resumed'''
         if snapshot:
             before = next(json.loads(line) for line in reversed((self.directory / "events.jsonl").read_text().splitlines())
                           if json.loads(line).get("event") == "recovery-boundary")
-            if before["witness_truncated_index"] <= before["follower_last_index"]:
+            bound = before.get("follower_last_index_upper_bound", before["follower_last_index"])
+            if before["witness_truncated_index"] <= bound:
                 raise RuntimeError("snapshot fixture had no real retained-log gap")
             if not any(election < sent["line"] < transfer
                        and sent["index"] >= before["witness_truncated_index"]
@@ -3086,6 +3147,27 @@ echo resumed'''
             current = self.local(self._follower_store(target_peer, region_id), region_id)
             if current["truncated_index"] < before["witness_truncated_index"]:
                 raise RuntimeError("F did not install the snapshot boundary")
+
+    def capture_recovery_failure(self, store_id, region_id, error):
+        """Best-effort evidence before finally restores a failed outage fixture."""
+        evidence = {"region_id": region_id, "at": utc(), "error": self.redact_text(str(error))[:1000]}
+        try:
+            pod = self.state["stores"][str(store_id)]["pod"]
+            text = self.kubectl(["exec", pod, "-c", "tikv", "--", "tail", "-c", "2097152",
+                                 self.identity["tikv_log_path"]], timeout=15)
+            path = self.directory / (self.phase_name + "-failed-witness.log")
+            text = '\n'.join(line for line in text.splitlines() if 'using config' not in line)
+            path.write_text(self.redact_text(text))
+            path.chmod(0o600)
+            evidence['witness_log'] = path.name
+        except Exception as capture_error:
+            evidence['capture_error'] = self.redact_text(str(capture_error))[:1000]
+        try:
+            self.save(self.phase_name + "-failure.json", evidence)
+        except OSError:
+            # Diagnostic disk failure must not hide the failed recovery or
+            # prevent the caller's finally block from restoring live faults.
+            pass
 
     def _follower_store(self, peer_id, region_id):
         # This lookup intentionally uses local state and works while PD is down.
@@ -3281,6 +3363,8 @@ def main():
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--published-pr")
     parser.add_argument("--pd-down", action="store_true")
+    parser.add_argument("--follower-process-pause", action="store_true",
+                        help="hold lagging F with a verified kernel stop instead of disconnecting Raft transport")
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--interval", type=int, default=15)
     parser.add_argument("--fault-store", type=int)
@@ -3296,6 +3380,8 @@ def main():
     parser.add_argument("--native-probe-binary", type=Path)
     parser.add_argument("--native-probe-build-proof", type=Path)
     args = parser.parse_args()
+    if args.follower_process_pause and args.command not in ("recover-log", "recover-snapshot"):
+        parser.error("--follower-process-pause requires recover-log or recover-snapshot")
     experiment = Experiment(args.directory)
     if args.command == "preflight":
         print(json.dumps(experiment.preflight(), sort_keys=True))
@@ -3340,7 +3426,8 @@ def main():
                "restart": experiment.restart_witness, "split-merge": experiment.split_merge,
                "gc": experiment.gc, "census": experiment.census, "collect": experiment.collect, "cleanup": experiment.cleanup}
     if args.command.startswith("recover-"):
-        experiment.recovery(snapshot=args.command == "recover-snapshot", pd_down=args.pd_down)
+        experiment.recovery(snapshot=args.command == "recover-snapshot", pd_down=args.pd_down,
+                            follower_process_pause=args.follower_process_pause)
     else:
         actions[args.command]()
 

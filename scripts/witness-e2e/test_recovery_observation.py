@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+# Copyright 2026 PingCAP, Inc.
+"""Keep outage observations and follower-lag premises independently verifiable."""
+
+import contextlib
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+import test_harness as fixtures
+
+state_value = fixtures.state_value
+
+
+class RecoveryObservationTests(unittest.TestCase):
+    def experiment(self, directory):
+        return fixtures.RuntimeTests().setup_exp(directory)
+
+    def test_empty_json_get_retries_without_repeating_a_mutation(self):
+        with tempfile.TemporaryDirectory() as raw:
+            e = self.experiment(Path(raw))
+            with mock.patch.object(e, 'remote', side_effect=['', '  ', '{"ok":true}']) as remote, \
+                    mock.patch.object(e, 'record'), mock.patch('run.time.sleep'):
+                self.assertEqual(e.http('http://owned/status'), {'ok': True})
+            self.assertEqual(remote.call_count, 3)
+            for method in ('POST', 'DELETE'):
+                with mock.patch.object(e, 'remote', return_value='') as remote, \
+                        self.assertRaises(json.JSONDecodeError):
+                    e.http('http://owned/config', method)
+                remote.assert_called_once()
+
+    def test_empty_json_get_exhausts_a_finite_retry_budget(self):
+        with tempfile.TemporaryDirectory() as raw:
+            e = self.experiment(Path(raw))
+            with mock.patch.object(e, 'remote', return_value='') as remote, \
+                    mock.patch.object(e, 'record'), mock.patch('run.time.sleep'), \
+                    self.assertRaisesRegex(RuntimeError, 'after retries'):
+                e.http('http://owned/status')
+            self.assertEqual(remote.call_count, 3)
+            with mock.patch.object(e, 'remote', return_value='not-json') as remote, \
+                    self.assertRaises(json.JSONDecodeError):
+                e.http('http://owned/status')
+            remote.assert_called_once()
+
+    def test_raw_http_empty_body_is_not_an_observation_retry(self):
+        with tempfile.TemporaryDirectory() as raw:
+            e = self.experiment(Path(raw))
+            with mock.patch.object(e, 'remote', return_value='') as remote:
+                self.assertEqual(e.http('http://owned/metrics', json_response=False), '')
+            remote.assert_called_once()
+
+    def test_failed_diagnostic_collection_preserves_the_original_failure(self):
+        with tempfile.TemporaryDirectory() as raw:
+            e = self.experiment(Path(raw))
+            e.phase_name = 'log-recovery'
+            with mock.patch.object(e, 'kubectl', side_effect=RuntimeError('transport unavailable')):
+                e.capture_recovery_failure(2, 100, RuntimeError('original failure'))
+            proof = json.loads((e.directory / 'log-recovery-failure.json').read_text())
+            self.assertEqual(proof['error'], 'original failure')
+            self.assertIn('transport unavailable', proof['capture_error'])
+            with mock.patch.object(e, 'kubectl', side_effect=RuntimeError('transport unavailable')), \
+                    mock.patch.object(e, 'save', side_effect=OSError('disk full')):
+                e.capture_recovery_failure(2, 100, RuntimeError('original failure'))
+
+    def test_process_lag_keeps_transports_and_uses_an_inflight_upper_bound(self):
+        for snapshot, truncated in ((False, 10), (True, 60), (True, 53)):
+            with self.subTest(snapshot=snapshot, truncated=truncated), tempfile.TemporaryDirectory() as raw:
+                e = self.experiment(Path(raw))
+                e.state['stores'].update({'1': {'pod': 'tc-tikv-0', 'status_address': 'full:20180'},
+                                         '3': {'pod': 'tc-tikv-1'}})
+                e.state.update(pd_pods=['tc-pd-0'], keyspace_id=1)
+                region = {'id': 100, 'epoch': {'version': 1, 'conf_ver': 1}, 'leader': {'id': 11, 'store_id': 1},
+                          'peers': [{'id': 11, 'store_id': 1}, {'id': 22, 'store_id': 2, 'is_witness': True},
+                                    {'id': 33, 'store_id': 3}]}
+                flags = {'frozen': False, 'pd': False, 'leader': False, 'inserted': False,
+                         'prepared': False, 'flushed': False, 'recovered': False}
+                events = []
+                entry = {'pod': 'tc-tikv-1', 'pid': '17'}
+                native = mock.Mock()
+                native.prepare.side_effect = lambda **kwargs: flags.__setitem__('prepared', True)
+                def commit(**kwargs):
+                    self.assertTrue(flags['pd'] and flags['leader'] and flags['recovered'])
+                    self.assertIn('transfer', events)
+                    return {'pd_down': True}
+                native.commit_and_read.side_effect = commit
+                def cleanup():
+                    self.assertFalse(flags['pd'])
+                    flags['prepared'] = False
+                native.cleanup.side_effect = cleanup
+                def suspend(pod, *args):
+                    if pod == 'tc-tikv-1':
+                        flags['frozen'] = True
+                        return entry
+                    flags['pd' if pod == 'tc-pd-0' else 'leader'] = True
+                def verify(actual):
+                    self.assertEqual(actual, entry)
+                    self.assertTrue(flags['frozen'])
+                def resume(actual):
+                    verify(actual)
+                    self.assertTrue(flags['pd'] and flags['leader'])
+                    flags.update(frozen=False, recovered=True)
+                    events.append('resumed-follower')
+                    return 'resumed'
+                def restore():
+                    flags.update(frozen=False, pd=False, leader=False)
+                    events.append('faults-restored')
+                def local(store_id, region_id):
+                    if store_id == 3:
+                        self.assertFalse(flags['frozen'], 'never query HTTP inside a stopped follower')
+                        return state_value(False, store_id=3, peer_id=33, last_index=120 if flags['recovered'] else 50,
+                                           applied_index=120 if flags['recovered'] else 50,
+                                           term=6 if flags['recovered'] else 5,
+                                           raft_role='Leader' if flags['recovered'] else 'Follower')
+                    if store_id == 1:
+                        index = 110 if flags['prepared'] else 100 if flags['inserted'] else 55
+                        return state_value(False, store_id=1, peer_id=11, last_index=index, commit_index=index)
+                    return state_value(control_applied_index=120, truncated_index=truncated if flags['flushed'] else 10)
+                checksum = [{'n': 5, 'checksum': 1000}]
+                def sql(text):
+                    self.assertFalse(flags['pd'])
+                    if text.startswith('SELECT COUNT'):
+                        self.assertFalse(flags['prepared'])
+                        return checksum
+                    if text.startswith('SELECT TIDB_TABLE_ID'):
+                        return [{'TIDB_TABLE_ID': 7}]
+                    flags['inserted'] = True
+                    return []
+                def wait(callback, message, timeout=120):
+                    for _ in range(4):
+                        result = callback()
+                        if result:
+                            return result
+                    raise RuntimeError(message)
+                with contextlib.ExitStack() as stack:
+                    options = {'fault_preflight': mock.Mock(), 'table_regions': mock.Mock(return_value=[100]),
+                               'region': mock.Mock(return_value=region), 'compatible': mock.Mock(return_value=True),
+                               'local': mock.Mock(side_effect=local), 'wait': mock.Mock(side_effect=wait),
+                               'log_cursor': mock.Mock(return_value={}), 'capture_metrics': mock.Mock(),
+                               'native_write_probe': mock.Mock(return_value=native), 'sql': mock.Mock(side_effect=sql),
+                               'suspend': mock.Mock(side_effect=suspend), 'verify_suspended': mock.Mock(side_effect=verify),
+                               'resume': mock.Mock(side_effect=resume), 'restore_faults': mock.Mock(side_effect=restore),
+                               'freeze_steady_scheduling': mock.Mock(), 'restore_steady_scheduling': mock.Mock(),
+                               'isolate': mock.Mock(return_value='leader-policy'), 'unisolate': mock.Mock(),
+                               'http': mock.Mock(side_effect=lambda *args, **kwargs: flags.__setitem__('flushed', True)),
+                               'pd': mock.Mock(side_effect=RuntimeError('PD unavailable')), 'record': mock.Mock(),
+                               'capture_recovery_failure': mock.Mock(),
+                               'recovery_logs': mock.Mock(side_effect=lambda *args: events.append('transfer'))}
+                    for name, value in options.items():
+                        stack.enter_context(mock.patch.object(e, name, value))
+                    if snapshot and truncated == 53:
+                        with self.assertRaisesRegex(RuntimeError, 'did not truncate'):
+                            e.recovery(snapshot=True, pd_down=True, follower_process_pause=True)
+                        options['isolate'].assert_not_called()
+                        native.commit_and_read.assert_not_called()
+                    else:
+                        e.recovery(snapshot=snapshot, pd_down=True, follower_process_pause=True)
+                        options['isolate'].assert_called_once_with(1)
+                        options['unisolate'].assert_not_called()
+                        boundary = next(call for call in options['record'].call_args_list
+                                        if call.args[0] == 'recovery-boundary')
+                        self.assertEqual(boundary.kwargs['follower_last_index'], 50)
+                        self.assertEqual(boundary.kwargs['follower_last_index_upper_bound'], 55)
+                    self.assertFalse(flags['frozen'] or flags['pd'] or flags['leader'])
+                    native.cleanup.assert_called_once()
+
+
+if __name__ == '__main__':
+    unittest.main()

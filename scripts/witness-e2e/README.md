@@ -98,6 +98,20 @@ the resulting Pod identities before another measured window. When upgrading a
 previously frozen harness, create a derived evidence directory with explicit
 parent directory/hash provenance; do not relabel earlier measurements.
 
+The targeted recovery fixture accepts `--follower-process-pause`. It freezes
+the lagging F before creating acknowledged writes and releases it only after
+the original leader/PD outage is effective. This keeps its Raft connections
+intact while proving lag by kernel stop state. Its saved boundary distinguishes
+the last measured persisted index from a conservative upper bound covering
+every pre-existing leader entry; snapshot preparation must truncate beyond the
+upper bound. No HTTP request is sent to the stopped F. This alternative helps
+separate Raft election behavior from network-policy/reconnect delays.
+
+Only empty successful JSON GET transport replies have bounded observation
+retries; mutations are never automatically replayed. A failed recovery captures
+a bounded redacted W log tail before restoring faults. Missing diagnostics never
+turn a failed recovery into a pass.
+
 TiKV's existing `.github/workflows/cd.yml` accepts `workflow_dispatch` on the
 feature branch and publishes
 `hub.pingcap.net/sunxiaoguang/serverless/tikv:<full-source-SHA>-amd64`.

@@ -2851,8 +2851,9 @@ class RuntimeTests(unittest.TestCase):
                                  'suspend':mock.Mock(side_effect=suspend),'restore_faults':mock.Mock(side_effect=restore),
                                  'sql':mock.Mock(side_effect=sql),'http':mock.Mock(side_effect=flush),
                                  'pd':mock.Mock(side_effect=RuntimeError('PD unavailable')),'record':mock.Mock(),
-                                 'capture_metrics':mock.Mock(),
-                                 'recovery_logs':mock.Mock(side_effect=lambda *args:events.append('transfer-proved'))}
+                                 'capture_metrics':mock.Mock(),'capture_recovery_failure':mock.Mock(),
+                                 'recovery_logs':mock.Mock(side_effect=lambda *args:events.append('transfer-proved')),
+                                 'capture_recovery_failure':mock.Mock()}
                         for name,value in patches.items():stack.enter_context(mock.patch.object(exp,name,value))
                         if failure!='none':
                             error='native commit failed' if failure=='commit' else 'F caught up before fault'
