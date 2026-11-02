@@ -24,6 +24,10 @@ Recovery-only retirement uses durable ShardMeta even before initial flush:
 all parent references and retained logs survive. This metadata boundary is
 not a snapshot or GC checkpoint. A follower yields to Full after control apply
 covers live/queued commit, retaining any uncommitted tail for Raft to repair.
+A replacement Full absent from the stale local members can be recognized from
+the current leader's cached peer hint. Local membership takes precedence; a W
+or learner hint cannot qualify. This fallback funds no business, changes no
+membership and does not relax GC or typed-transfer checks.
 A dependent candidate can yield to a validated
 ancestor election once control apply covers commit, retaining any uncommitted
 tail. Both handoff and retirement still require physical seal, complete
@@ -32,6 +36,8 @@ budget. Restart reconstructs an ancestor demand through retransmission.
 During physical seal, same-term heartbeats from the known Full voter leader
 keep quorum alive. Their commit is capped at W's frozen local commit before
 Raft step; the ACK cannot certify log persistence or advance control apply.
+The Region range version must match; a newer configuration version is allowed
+so missing ConfChanges cannot suppress these state-free ACKs.
 Append, snapshot, election and term changes still wait for the funded window.
 
 After selection, both Full-drain and recovery-only owners use the same Store

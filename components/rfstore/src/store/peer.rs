@@ -1962,22 +1962,42 @@ impl Peer {
         }
     }
 
+    /// Observe the Full voter leader of this follower without requiring that
+    /// its committed membership changes have already reached local apply.
+    /// Current Region metadata takes precedence over an incoming peer hint.
+    /// The cache fallback is only for state-free heartbeat ACKs and recovery
+    /// owner handoff; it does not prove membership for GC or leader transfer.
+    pub(crate) fn follows_known_full_voter(&self) -> bool {
+        let leader_id = self.leader_id();
+        if self.get_role() != raft::StateRole::Follower || leader_id == raft::INVALID_ID {
+            return false;
+        }
+        let is_full =
+            |peer: &metapb::Peer| !peer.get_is_witness() && peer.get_role() == PeerRole::Voter;
+        if let Some(peer) = self
+            .region()
+            .get_peers()
+            .iter()
+            .find(|peer| peer.get_id() == leader_id)
+        {
+            return is_full(peer);
+        }
+        self.get_peer_from_cache(leader_id)
+            .as_ref()
+            .is_some_and(is_full)
+    }
+
     /// Prepare a heartbeat while Store admission is frozen. A same-term ACK
     /// to the known Full voter leader proves activity, not log persistence.
     /// Postpone commit advancement until the funded IO window reopens. The
     /// caller must still validate the outer peer/epoch/incarnation fence.
     pub(crate) fn prepare_frozen_witness_heartbeat(&self, message: &mut eraftpb::Message) -> bool {
-        if self.get_role() != raft::StateRole::Follower
+        if !self.follows_known_full_voter()
             || message.get_msg_type() != MessageType::MsgHeartbeat
             || !message.get_entries().is_empty()
             || message.has_snapshot()
             || message.get_from() != self.leader_id()
             || message.get_term() != self.term()
-            || !self.region().get_peers().iter().any(|peer| {
-                peer.get_id() == message.get_from()
-                    && !peer.get_is_witness()
-                    && peer.get_role() == PeerRole::Voter
-            })
         {
             return false;
         }

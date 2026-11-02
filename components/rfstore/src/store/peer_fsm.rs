@@ -1477,7 +1477,10 @@ impl<'a> PeerMsgHandler<'a> {
                 &self.ctx.cfg,
             )
         });
-        if !follows_full && parent_recovery.is_none() {
+        if !follows_full
+            && !(recovery_only && self.peer.follows_known_full_voter())
+            && parent_recovery.is_none()
+        {
             return true;
         }
         let retire = record.recovery_started() || resources_normal;

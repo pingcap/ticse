@@ -429,19 +429,20 @@ fn start_recovery_cluster(cluster: &mut Cluster<NodeCluster>, fixed_stores: bool
     if !fixed_stores {
         return cluster.run_conf_change();
     }
-    let engines = cluster.create_engines_with_store_capabilities(&[
-        StoreCapability::Full,
-        StoreCapability::LogOnly,
-        StoreCapability::Full,
-    ]);
+    let capabilities: Vec<_> = (1..=cluster.count)
+        .map(|node_id| {
+            if node_id == 2 {
+                StoreCapability::LogOnly
+            } else {
+                StoreCapability::Full
+            }
+        })
+        .collect();
+    let engines = cluster.create_engines_with_store_capabilities(&capabilities);
     let region_id = cluster.bootstrap_conf_change(engines);
-    for node_id in 1..=3 {
-        cluster.cfg.raft_store.store_capability = if node_id == 2 {
-            StoreCapability::LogOnly
-        } else {
-            StoreCapability::Full
-        };
-        cluster.run_node(node_id).unwrap();
+    for (index, capability) in capabilities.into_iter().enumerate() {
+        cluster.cfg.raft_store.store_capability = capability;
+        cluster.run_node((index + 1) as u64).unwrap();
     }
     cluster.cfg.raft_store.store_capability = StoreCapability::Full;
     region_id
@@ -496,6 +497,172 @@ fn local_region_leader<T: Simulator>(
                 .get_leader()
                 .get_id()
         })
+}
+
+#[test]
+fn test_log_store_hands_off_to_new_full_leader_with_stale_configuration_without_pd() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use futures::executor::block_on;
+    use raft::eraftpb::MessageType;
+    use rfstore::store::{ColdRegionPolicy, load_last_peer_state, load_witness_apply_state};
+    use tikv_util::{HandyRwLock, config::ReadableDuration, store::new_witness_peer};
+
+    let mut cluster = new_node_cluster(0, 4);
+    let healthy_disk_stats = cluster.cfg.raft_store.witness_disk_stats_for_test;
+    cluster.cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(20);
+    cluster.cfg.raft_store.raft_heartbeat_ticks = 2;
+    cluster.cfg.raft_store.raft_election_timeout_ticks = 10;
+    cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(100);
+    cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::secs(60);
+    cluster.cfg.raft_store.pd_heartbeat_tick_interval = ReadableDuration::millis(100);
+    cluster.cfg.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(100);
+    cluster.cfg.raft_store.cold_region.policy = ColdRegionPolicy::Enabled;
+    let pd = cluster.pd_client.clone();
+    pd.disable_default_operator();
+    let region_id = start_recovery_cluster(&mut cluster, true);
+    pd.must_add_peer(region_id, new_peer(3, 3));
+    pd.must_add_peer(region_id, new_witness_peer(2, 2));
+    cluster.must_put(b"baseline", b"before-replacement");
+    must_get_equal(
+        &cluster.get_engine(3),
+        region_id,
+        b"baseline",
+        b"before-replacement",
+    );
+    let before = cluster.raft_state(1, 1).unwrap().get_commit();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while load_witness_apply_state(&cluster.get_raft_engine(2), 2)
+        .unwrap()
+        .is_none_or(|state| state.get_applied_index() < before)
+    {
+        assert!(std::time::Instant::now() < deadline);
+        sleep_ms(10);
+    }
+
+    // Replace a Full while W misses the configuration entries. Heartbeats
+    // still reveal the new leader, whose ID is absent from W's local members.
+    let block_logs = Arc::new(AtomicBool::new(true));
+    cluster.sim.wl().add_recv_filter(
+        2,
+        Box::new(
+            RegionPacketFilter::new(region_id, 2)
+                .direction(Direction::Recv)
+                .msg_type(MessageType::MsgAppend)
+                .msg_type(MessageType::MsgSnapshot)
+                .when(block_logs.clone()),
+        ),
+    );
+    pd.must_add_peer(region_id, new_peer(4, 4));
+    cluster.must_transfer_leader(region_id, new_peer(4, 4));
+    pd.must_remove_peer(region_id, new_peer(1, 1));
+    let region = pd.get_region(b"baseline").unwrap();
+    cluster.stop_node(1);
+    let old = load_last_peer_state(&cluster.get_raft_engine(2), 2).unwrap();
+    assert!(
+        !old.get_region()
+            .get_peers()
+            .iter()
+            .any(|peer| peer.get_id() == 4)
+    );
+    assert!(
+        old.get_region().get_region_epoch().get_conf_ver()
+            < region.get_region_epoch().get_conf_ver()
+    );
+
+    // Restart under pressure to select a recovery-only owner from the old
+    // durable configuration. No external role conversion or recovery request
+    // can make this follower recognize Full through committed apply yet.
+    let capacity = healthy_disk_stats.unwrap().0;
+    cluster.cfg.raft_store.witness_disk_stats_for_test = Some((capacity, capacity / 10));
+    restart_recovery_witness(&mut cluster, true);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while cluster
+        .get_raft_engine(2)
+        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+        .is_none()
+        || local_region_leader(&cluster, region_id, 2) != Some(4)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "W did not follow replacement Full under its owner"
+        );
+        sleep_ms(10);
+    }
+    assert!(
+        !load_last_peer_state(&cluster.get_raft_engine(2), 2)
+            .unwrap()
+            .get_region()
+            .get_peers()
+            .iter()
+            .any(|peer| peer.get_id() == 4)
+    );
+
+    // Leave only replacement Full and W, with PD unavailable throughout
+    // physical seal. Newer-conf heartbeats must keep this Full's quorum alive
+    // while their commit remains capped at W's frozen local boundary.
+    let term = cluster.raft_state(4, 4).unwrap().get_term();
+    pd.set_available(false);
+    block_on(pd.get_tso()).unwrap_err();
+    cluster.stop_node(3);
+    cluster
+        .mut_rfstore_config_manager(2)
+        .unwrap()
+        .set_witness_disk_stats_for_test(healthy_disk_stats)
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while cluster
+        .get_raft_engine(2)
+        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+        .is_some()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stale configuration kept the recovery owner forever"
+        );
+        sleep_ms(10);
+    }
+    assert_eq!(local_region_leader(&cluster, region_id, 4), Some(4));
+    assert_eq!(cluster.raft_state(4, 4).unwrap().get_term(), term);
+
+    // Normal replication applies the missing membership after handoff, then
+    // the surviving Full provides reads and writes without PD assistance.
+    block_logs.store(false, Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while load_last_peer_state(&cluster.get_raft_engine(2), 2)
+        .unwrap()
+        .get_region()
+        .get_region_epoch()
+        != region.get_region_epoch()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "W did not catch up its configuration"
+        );
+        sleep_ms(10);
+    }
+    let mut write = new_write_request(
+        region_id,
+        region.get_region_epoch().clone(),
+        new_put_cmd(b"after-replacement", b"available"),
+    );
+    write.mut_header().set_peer(new_peer(4, 4));
+    must_call_after_witness_pressure_ready(&cluster, write);
+    must_get_equal(
+        &cluster.get_engine(4),
+        region_id,
+        b"baseline",
+        b"before-replacement",
+    );
+    must_get_equal(
+        &cluster.get_engine(4),
+        region_id,
+        b"after-replacement",
+        b"available",
+    );
+    shard_must_not_exist(&cluster.get_engine(2), region_id);
+    block_on(pd.get_region_by_id(region_id)).unwrap_err();
+    pd.set_available(true);
 }
 
 fn recover_lagging_full_voter_without_pd(fixed_stores: bool, admission: WitnessRecoveryAdmission) {

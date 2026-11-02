@@ -1647,8 +1647,12 @@ Recovery-only retirement preserves all logs and ShardMeta parent references,
 so it requires durable metadata rather than an initial-flushed GC checkpoint.
 A follower may yield back to Full once its control cursor covers the maximum
 live/queued commit; waiting for an uncommitted tail would prevent Full from
-repairing it. A dependent candidate may likewise yield to a validated ancestor
-election. Both paths retain the uncommitted tail and require physical rollover.
+repairing it. A replacement Full leader may be absent from lagging local
+membership: for recovery-only handoff, use the current leader's cached peer hint
+when local metadata has no such ID. A known local learner/W overrides that hint.
+This is not membership evidence for GC or typed transfer. A dependent candidate
+may likewise yield to a validated ancestor election. Both paths retain the
+uncommitted tail and require physical rollover.
 That election is held with a peer/term/epoch/incarnation fence and runs first
 after physical seal, complete next-window funding and all-copy clear. The
 request is volatile and must be reconstructed after restart; failed rollover
@@ -1656,8 +1660,9 @@ retains the original quota. A validated vote arriving during seal may occupy
 that same single slot, but an ancestor demand replaces it to avoid inversion.
 Full-drain retirement and snapshot/GC safety bounds remain stricter.
 While an owner is frozen, only same-term heartbeats from the known Full voter
-leader may enter the follower's Raft. Cap their advertised commit at W's local
-commit, including when an uncommitted tail is retained, so they cannot generate
+leader may enter the follower's Raft. Keep the same Region version, accepting a
+newer configuration version from that leader's cached peer hint. Cap commit at
+W's local commit, including when an uncommitted tail is retained, so they cannot generate
 an unfunded persistent Ready. Heartbeat ACKs prove activity, not persistence.
 Their
 state-free heartbeat responses bypass the slow physical-seal IO queue, while

@@ -1812,7 +1812,13 @@ impl RaftWorker {
                         && !message.has_extra_msg()
                         && fsm.peer.is_initialized()
                         && message.get_to_peer().get_id() == fsm.peer.peer_id()
-                        && message.get_region_epoch() == fsm.peer.region().get_region_epoch()
+                        // A missing ConfChange may introduce this Full leader.
+                        // ACK activity at the frozen commit while retaining the
+                        // exact Region range and rejecting stale configuration.
+                        && message.get_region_epoch().get_version()
+                            == fsm.peer.region().get_region_epoch().get_version()
+                        && message.get_region_epoch().get_conf_ver()
+                            >= fsm.peer.region().get_region_epoch().get_conf_ver()
                         && fsm
                             .peer
                             .prepare_frozen_witness_heartbeat(message.mut_message());

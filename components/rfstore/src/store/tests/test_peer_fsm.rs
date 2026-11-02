@@ -5350,11 +5350,46 @@ fn test_witness_obsolete_version_cleanup_waits_for_isolated_prepaid_batch() {
 
 #[test]
 fn test_follower_recovery_owner_hands_off_without_applying_uncommitted_tail() {
+    check_follower_recovery_owner_handoff(false);
+}
+
+#[test]
+fn test_follower_recovery_owner_hands_off_to_full_missing_from_stale_configuration() {
+    check_follower_recovery_owner_handoff(true);
+}
+
+#[test]
+fn test_current_member_role_overrides_cached_full_leader_hint() {
+    let (mut fsm, _ctx, _directory) = build_witness_gc_env();
+    fsm.peer.raft_group.raft.state = Follower;
+    fsm.peer.raft_group.raft.leader_id = 2;
+    for (witness, role, expected) in [
+        (true, metapb::PeerRole::Voter, false),
+        (false, metapb::PeerRole::Learner, false),
+        (false, metapb::PeerRole::Voter, true),
+    ] {
+        let mut region = fsm.peer.region().clone();
+        let member = region
+            .mut_peers()
+            .iter_mut()
+            .find(|peer| peer.get_id() == 2)
+            .unwrap();
+        member.set_is_witness(witness);
+        member.set_role(role);
+        fsm.peer.mut_store().set_region(region);
+        fsm.peer.insert_peer_cache(new_peer(2, 2));
+        assert_eq!(fsm.peer.follows_known_full_voter(), expected);
+    }
+    mark_shutdown();
+}
+
+fn check_follower_recovery_owner_handoff(stale_configuration: bool) {
     set_properties(Some(GroupProperties::default()));
     let (mut fsm, mut ctx, _directory) = build_witness_gc_env_with_options(true, 10);
     ctx.cfg.store_capability = StoreCapability::LogOnly;
     fsm.peer.raft_group.raft.state = Follower;
-    fsm.peer.raft_group.raft.leader_id = 2;
+    let leader_id = if stale_configuration { 4 } else { 2 };
+    fsm.peer.raft_group.raft.leader_id = leader_id;
     fsm.peer.raft_group.raft.term = 6;
     fsm.peer.raft_group.raft.raft_log.committed = 14;
     fsm.peer.witness_pressure = None;
@@ -5434,6 +5469,29 @@ fn test_follower_recovery_owner_hands_off_without_applying_uncommitted_tail() {
         assert!(receiver.try_recv().is_err());
     }
     fsm.peer.raft_group.raft.state = Follower;
+    if stale_configuration {
+        assert!(
+            !fsm.peer
+                .region()
+                .get_peers()
+                .iter()
+                .any(|peer| peer.get_id() == leader_id)
+        );
+        PeerMsgHandler::new(&mut fsm, &mut ctx).try_advance_witness_owner();
+        assert_eq!(owner.phase(id), Some(DrainPhase::Active));
+        assert!(receiver.try_recv().is_err());
+        // An unknown leader, a W hint or a learner cannot authorize handoff.
+        for peer in [
+            tikv_util::store::new_witness_peer(4, leader_id),
+            tikv_util::store::new_learner_peer(4, leader_id),
+        ] {
+            fsm.peer.insert_peer_cache(peer);
+            PeerMsgHandler::new(&mut fsm, &mut ctx).try_advance_witness_owner();
+            assert_eq!(owner.phase(id), Some(DrainPhase::Active));
+            assert!(receiver.try_recv().is_err());
+        }
+        fsm.peer.insert_peer_cache(new_peer(4, leader_id));
+    }
     for (queued, live) in [(14, 15), (15, 14)] {
         fsm.peer.mut_store().raft_state.commit = queued;
         fsm.peer.raft_group.raft.raft_log.committed = live;
