@@ -47,11 +47,18 @@ typed transfer。随后一次空 HTTP exec 响应终止观测。故障于 07:51:
 Commit/Get。native 用例只验证故障前已 prewrite、预留真实 TSO 的普通事务，
 不宣称 PD 不可用期间能取得新 SQL TSO。
 
-下一次仅申请一套
-[8250669](https://tcms.pingcap.net/dashboard/executions/plan/8250669)：
-ksyun-benchbot，2:2:1，Full 8C/32GiB，W 4C/16GiB，W data 请求 5GiB。
-提交前确认零 owned testbed、零 owned pending execution，并重新通过完整
-调度模拟和 TCMS dryrun。此处只记录申请，真实运行结果必须另行验证。
+后续仅申请的一套
+[8250669](https://tcms.pingcap.net/dashboard/executions/plan/8250669) 初始化失败。
+Full 8C/32GiB 的 Pod 未能完成调度，超时前发起的 4C/16GiB 回退也没有形成
+可验收运行。该环境于 2026-11-02 16:51:57 UTC 被系统释放，RMS 返回 404。
+18:17:59 UTC 再次核对：本任务零 owned testbed、零 owned pending execution。
+这次申请不计入异构部署、故障恢复或成本验收，也没有重新标记旧窗口结果。
+
+后续实现与本机验证见
+[多 Region 与 ancestor 恢复报告](2026-11-03-multi-region-recovery.md)：
+`4bcceb37d0` 通过 259 个独立单元测试、9 个本机 E2E（8 个 PD-down）、
+零 warning 的完整 clippy 与格式检查。该结果尚未证明真实集群 PD-down
+恢复通过；新镜像仍在构建，远端结果仍需独立验收。
 
 高密写入压测、W/Full CPU 和 RSS、W 两倍或三倍 peer、匹配 3F 的资源与
 成本比较仍未完成。5GiB 请求未证明硬 quota，也没有实际账单节省证据。
