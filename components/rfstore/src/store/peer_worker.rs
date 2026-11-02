@@ -5816,11 +5816,28 @@ mod tests {
             );
             assert!(owner.record().unwrap().io_used().ready_batches > 0);
         }
+        if matches!(input, TestWitnessSelectorInput::HealthyLeaderTick) {
+            // Its persisted no-op still exceeds control apply. Resource relief
+            // must not make that live temporary-leader window reclaimable.
+            assert!(
+                !owner
+                    .freeze_for_checkpoint_seal(
+                        owner_record.id(),
+                        witness_drain::DrainReclaimProgress {
+                            data_persisted_index: RAFT_INIT_LOG_INDEX,
+                            control_applied_index: RAFT_INIT_LOG_INDEX,
+                            truncated_index: RAFT_INIT_LOG_INDEX,
+                            has_parent: false,
+                            has_dependents: false,
+                        },
+                    )
+                    .unwrap()
+            );
+            assert_eq!(owner.phase(owner_record.id()), Some(DrainPhase::Active));
+        }
         if matches!(
             input,
-            TestWitnessSelectorInput::LocalTick
-                | TestWitnessSelectorInput::HealthyLeaderTick
-                | TestWitnessSelectorInput::FullPlan
+            TestWitnessSelectorInput::LocalTick | TestWitnessSelectorInput::FullPlan
         ) {
             let control_result = || MsgApplyResult {
                 peer_id: 1,
