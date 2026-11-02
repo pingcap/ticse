@@ -7294,6 +7294,7 @@ mod tests {
     #[test]
     fn test_empty_index_ranges_yield_to_short_request() {
         use futures::task::noop_waker;
+        use raftstore::store::{FlowStatsReporter, ReadStats, WriteStats};
         use tidb_query_datatype::FieldTypeTp;
 
         use crate::{
@@ -7304,9 +7305,10 @@ mod tests {
         #[derive(Clone)]
         struct DummyReadPoolReporter;
 
-        impl tikv_kv::FlowStatsReporter for DummyReadPoolReporter {
-            fn report_read_stats(&self, _read_stats: raftstore::store::ReadStats) {}
-            fn report_write_stats(&self, _write_stats: raftstore::store::WriteStats) {}
+        impl FlowStatsReporter for DummyReadPoolReporter {
+            fn report_read_stats(&self, _read_stats: ReadStats) {}
+
+            fn report_write_stats(&self, _write_stats: WriteStats) {}
         }
 
         struct RecordCompletion {
