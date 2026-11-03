@@ -3214,7 +3214,9 @@ echo resumed'''
         return probe
 
     def recovery(self, *, snapshot, pd_down, follower_process_pause=False,
-                 follower_restart_isolated=False):
+                 follower_restart_isolated=False, post_recovery_prewrite=False):
+        if post_recovery_prewrite and not pd_down:
+            raise ValueError("post-recovery Prewrite requires the PD-down recovery fixture")
         if follower_process_pause and (snapshot or follower_restart_isolated):
             raise ValueError("process pause is a log-only fixture; snapshot requires discarded buffered traffic")
         follower_restart_isolated = follower_restart_isolated or snapshot
@@ -3225,6 +3227,8 @@ echo resumed'''
         if not shape(self.identity.get("shape", "legacy"))["witness"]:
             raise RuntimeError("single-Region witness recovery requires a witness topology")
         self.phase_name = "snapshot-recovery" if snapshot else "log-recovery"
+        if post_recovery_prewrite:
+            self.phase_name += "-new-write"
         write_marker = str(time.time_ns())
         region_ids = self.table_regions()
         if len(region_ids) != 1:
@@ -3272,10 +3276,11 @@ echo resumed'''
                 # Capture SQL checksum before locking row 1. The independent
                 # anchor exists in the acknowledged lagging-write fixture.
                 native.prepare(region=region, table="probe", row=1,
-                               anchor_table="probe", anchor_row=101)
+                               anchor_table="probe", anchor_row=101,
+                               defer_prewrite=post_recovery_prewrite)
                 expected = self.local(leader["store_id"], region_id)["commit_index"]
                 w = self.wait(lambda: (s if (s := self.local(witness["store_id"], region_id))["control_applied_index"] >= expected else None),
-                              "W did not retain the native prewrite before the Full fault")
+                              "W did not retain the native row preparation before the Full fault")
             if snapshot:
                 rows = self.sql(f"SELECT TIDB_TABLE_ID FROM information_schema.tables WHERE table_schema='{self.database}' AND table_name='probe'")
                 table_id = int(rows[0]["TIDB_TABLE_ID"])
@@ -3345,9 +3350,13 @@ echo resumed'''
             self.recovery_logs(witness["store_id"], region_id, follower["id"], snapshot, log_cursor)
             if native is not None:
                 result = native.commit_and_read(failed_store=leader["store_id"], timeout=120)
+                if post_recovery_prewrite and result.get("prewrite_timing") != "after-verified-fault":
+                    raise RuntimeError("native Prewrite did not start after the verified Full/PD fault")
                 self.save(self.phase_name + "-native-pd-down.json", {
                     **result, "outage_to_native_read_upper_bound_seconds": time.monotonic() - outage_started,
-                    "scope": "commit/read of an ordinary transaction prewritten before the PD outage; no fresh SQL TSO",
+                    "scope": ("prewrite/commit/read after Full recovery using TSOs reserved before the PD outage; no fresh SQL TSO"
+                              if post_recovery_prewrite else
+                              "commit/read of an ordinary transaction prewritten before the PD outage; no fresh SQL TSO"),
                     "snapshot_required": snapshot, "expected_commit_before_fault": expected,
                 })
                 self.record("native-write-available-with-pd-down", **result)
@@ -3646,6 +3655,8 @@ def main():
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--published-pr")
     parser.add_argument("--pd-down", action="store_true")
+    parser.add_argument("--post-recovery-prewrite", action="store_true",
+                        help="with PD-down recovery, defer the native Prewrite until Full is ready")
     follower_fault = parser.add_mutually_exclusive_group()
     follower_fault.add_argument("--follower-process-pause", action="store_true",
                                 help="for recover-log, hold lagging F with a verified kernel stop")
@@ -3668,6 +3679,9 @@ def main():
     parser.add_argument("--native-probe-binary", type=Path)
     parser.add_argument("--native-probe-build-proof", type=Path)
     args = parser.parse_args()
+    if args.post_recovery_prewrite and (not args.pd_down
+            or args.command not in ("recover-log", "recover-snapshot")):
+        parser.error("--post-recovery-prewrite requires recover-log/recover-snapshot --pd-down")
     if args.follower_process_pause and args.command != "recover-log":
         parser.error("--follower-process-pause requires recover-log")
     if args.follower_restart_isolated and args.command not in ("recover-log", "recover-snapshot"):
@@ -3722,7 +3736,8 @@ def main():
     if args.command.startswith("recover-"):
         experiment.recovery(snapshot=args.command == "recover-snapshot", pd_down=args.pd_down,
                             follower_process_pause=args.follower_process_pause,
-                            follower_restart_isolated=args.follower_restart_isolated)
+                            follower_restart_isolated=args.follower_restart_isolated,
+                            post_recovery_prewrite=args.post_recovery_prewrite)
     else:
         actions[args.command]()
 

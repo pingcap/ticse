@@ -119,13 +119,15 @@ class NativeWriteProbe:
         if self.row_value() != desired:
             raise RuntimeError("native fixture compare-and-swap did not complete")
 
-    def prepare(self, *, region, table, row, anchor_table, anchor_row):
-        """Prepare a distinct encoded row and durable lock before reserving commit/read TSOs."""
+    def prepare(self, *, region, table, row, anchor_table, anchor_row, defer_prewrite=False):
+        """Stage the row and reserve TSOs, optionally leaving Prewrite for recovery."""
         if self.plan["phase"] != "new" or table not in ("probe", "density_probe") or anchor_table not in ("probe", "density_probe"):
             raise RuntimeError("invalid native fixture preparation")
         if (isinstance(row, bool) or not isinstance(row, int) or isinstance(anchor_row, bool)
                 or not isinstance(anchor_row, int) or (table, row) == (anchor_table, anchor_row)):
             raise RuntimeError("native fixture requires a distinct unlocked anchor")
+        if not isinstance(defer_prewrite, bool):
+            raise ValueError("defer_prewrite must be a boolean")
         peers = [peer for peer in region["peers"] if not peer.get("is_witness")]
         if not peers or any(self.e.state["stores"][str(peer["store_id"])]["capability"] != "full-v1" for peer in peers):
             raise RuntimeError("native fixture routes must be Full peers")
@@ -184,18 +186,28 @@ class NativeWriteProbe:
         if (value.get("not_found") or value.get("value_sha256") != self.plan["original_encoded_sha256"]
                 or value.get("value_bytes") != self.plan["original_encoded_bytes"]):
             raise RuntimeError("row changed before native prewrite")
-        self.save("prewrite-pending")
-        value = self.rpc("prewrite")
-        self.require_ok(value)
-        self.plan["prewrite_result"] = value
-        self.plan["prewritten_at_unix_seconds"] = time.time()
-        self.save("prewritten")
+        self.plan["defer_prewrite"] = defer_prewrite
+        if not defer_prewrite:
+            self._prewrite()
         commit = self.timestamp()
         read = self.timestamp()
-        if not self.plan["start_ts"] < commit < read or commit < value.get("min_commit_ts", 0):
+        if (not self.plan["start_ts"] < commit < read
+                or commit < self.plan.get("prewrite_result", {}).get("min_commit_ts", 0)):
             raise RuntimeError("native commit/read timestamp reservation is invalid")
-        self.plan.update(commit_ts=commit, read_ts=read)
-        self.save("prepared")
+        self.plan.update(commit_ts=commit, read_ts=read, prepared_at_unix_seconds=time.time())
+        self.save("prewrite-ready" if defer_prewrite else "prepared")
+
+    def _prewrite(self, *, failed_store=None):
+        """Journal uncertain Prewrite before RPC so restart cleanup can roll it back."""
+        # Preserve the first attempt's scope even when its reply was lost and a
+        # later controller retries after a different fault boundary.
+        timing = ("after-verified-fault" if failed_store is not None else "after-preparation")
+        self.plan.setdefault("prewrite_timing", timing if self.plan.get("defer_prewrite") else "before-fault")
+        self.save("prewrite-pending")
+        value = self.rpc("prewrite", failed_store=failed_store)
+        self.require_ok(value)
+        self.plan.update(prewrite_result=value, prewritten_at_unix_seconds=time.time())
+        self.save("prewritten")
 
     @staticmethod
     def require_ok(value):
@@ -263,10 +275,16 @@ case "$(awk '{print $3}' "/proc/$1/stat")" in T|t) echo stopped;; *) exit 1;; es
 
     def validate_commit_window(self, timeout):
         """Check preparation and remaining lock lifetime without starting the fault."""
-        if self.plan["phase"] not in ("prepared", "commit-pending", "committed") or not 0 < timeout <= 600:
+        phases = {"prepared", "commit-pending", "committed"}
+        if self.plan.get("defer_prewrite") is True:
+            phases.update(("prewrite-ready", "prewrite-pending", "prewritten"))
+        if self.plan["phase"] not in phases or not 0 < timeout <= 600:
             raise RuntimeError("native transaction is not prepared or timeout is unbounded")
-        age = time.time() - self.plan["prewritten_at_unix_seconds"]
-        if age < -60 or age + timeout + 30 >= 1800:
+        origin = self.plan.get("prewritten_at_unix_seconds", self.plan.get("prepared_at_unix_seconds"))
+        if not isinstance(origin, (int, float)) or isinstance(origin, bool):
+            raise RuntimeError("native transaction preparation time is missing")
+        age = time.time() - origin
+        if not -60 <= age < 1800 - timeout - 30:
             raise RuntimeError("native prewrite lock has insufficient remaining lifetime")
 
     def commit_and_read(self, *, timeout=120, failed_store=None):
@@ -279,9 +297,22 @@ case "$(awk '{print $3}' "/proc/$1/stat")" in T|t) echo stopped;; *) exit 1;; es
         if failed_store is not None:
             self.verify_stopped(failed_store)
         started = time.monotonic()
-        self.save("commit-pending" if self.plan["phase"] != "committed" else "committed")
+        deferred = (self.plan.get("defer_prewrite") is True
+                    and self.plan["phase"] in ("prewrite-ready", "prewrite-pending", "prewritten"))
+        if deferred and failed_store is not None:
+            self.plan.setdefault("prewrite_fault_gate_verified_at_unix_seconds", time.time())
+        if not deferred:
+            self.save("commit-pending" if self.plan["phase"] != "committed" else "committed")
         while time.monotonic() - started < timeout:
             try:
+                if self.plan["phase"] in ("prewrite-ready", "prewrite-pending"):
+                    self._prewrite(failed_store=failed_store)
+                if self.plan["phase"] == "prewritten":
+                    if self.plan["commit_ts"] < self.plan["prewrite_result"].get("min_commit_ts", 0):
+                        # Reserved timestamps cannot be refreshed while PD is
+                        # down. Abort instead of claiming a different Commit.
+                        raise ValueError("reserved Commit TSO is below the recovered Prewrite minimum")
+                    self.save("commit-pending")
                 if self.plan["phase"] != "committed":
                     value = self.rpc("commit", failed_store=failed_store)
                     self.require_ok(value)
@@ -305,6 +336,7 @@ case "$(awk '{print $3}' "/proc/$1/stat")" in T|t) echo stopped;; *) exit 1;; es
             return {"region_id": self.plan["region_id"], "row": self.plan["row"],
                     "value_sha256": self.plan["value_sha256"], "value_bytes": self.plan["value_bytes"],
                     "pd_down": failed_store is not None,
+                    "prewrite_timing": self.plan.get("prewrite_timing", "before-fault"),
                     "elapsed_after_verified_gate_seconds": self.plan["elapsed_after_verified_gate_seconds"]}
         raise RuntimeError("native commit/read did not complete within the bounded recovery interval")
 

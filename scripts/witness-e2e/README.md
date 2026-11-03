@@ -513,6 +513,11 @@ python3 scripts/witness-e2e/run.py node-fault --directory "$RUN_DIR" \
   --fault-store "$FULL_STORE_ID" --fault-timeout 180 --pd-down
 python3 scripts/witness-e2e/run.py recover-log --directory "$RUN_DIR" --pd-down
 python3 scripts/witness-e2e/run.py recover-snapshot --directory "$RUN_DIR" --pd-down
+# A separate low-density case issues Prewrite only after the recovered Full is
+# ready; its TSOs and routes are reserved before stopping PD. No SQL/TSO calls
+# occur in the fault window, and uncertain Prewrite is journaled for rollback.
+python3 scripts/witness-e2e/run.py recover-snapshot --directory "$RUN_DIR" \
+  --pd-down --post-recovery-prewrite
 python3 scripts/witness-e2e/run.py restart --directory "$RUN_DIR"
 python3 scripts/witness-e2e/run.py split-merge --directory "$RUN_DIR"
 WITNESS_TIKV_CONFIG_PATH=/path/to/generated/config.toml \

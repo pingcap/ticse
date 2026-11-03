@@ -133,8 +133,10 @@ class RecoveryObservationTests(unittest.TestCase):
                 e.capture_recovery_failure(2, 100, RuntimeError('original failure'))
 
     def test_process_lag_keeps_transports_but_cannot_prove_a_snapshot_gap(self):
-        for snapshot, truncated in ((False, 10), (True, 60), (True, 53)):
-            with self.subTest(snapshot=snapshot, truncated=truncated), tempfile.TemporaryDirectory() as raw:
+        for snapshot, truncated, deferred in ((False, 10, False), (False, 10, True),
+                                              (True, 60, False), (True, 53, False)):
+            with self.subTest(snapshot=snapshot, truncated=truncated, deferred=deferred), \
+                    tempfile.TemporaryDirectory() as raw:
                 e = self.experiment(Path(raw))
                 e.state['stores'].update({'1': {'pod': 'tc-tikv-0', 'status_address': 'full:20180'},
                                          '3': {'pod': 'tc-tikv-1'}})
@@ -151,7 +153,7 @@ class RecoveryObservationTests(unittest.TestCase):
                 def commit(**kwargs):
                     self.assertTrue(flags['pd'] and flags['leader'] and flags['recovered'])
                     self.assertIn('transfer', events)
-                    return {'pd_down': True}
+                    return {'pd_down': True, 'prewrite_timing': 'after-verified-fault' if deferred else 'before-fault'}
                 native.commit_and_read.side_effect = commit
                 def cleanup():
                     self.assertFalse(flags['pd'])
@@ -225,7 +227,10 @@ class RecoveryObservationTests(unittest.TestCase):
                         native.commit_and_read.assert_not_called()
                         native.cleanup.assert_not_called()
                     else:
-                        e.recovery(snapshot=snapshot, pd_down=True, follower_process_pause=True)
+                        e.recovery(snapshot=snapshot, pd_down=True, follower_process_pause=True,
+                                   post_recovery_prewrite=deferred)
+                        self.assertEqual(native.prepare.call_args.kwargs['defer_prewrite'], deferred)
+                        self.assertEqual(e.phase_name, 'log-recovery-new-write' if deferred else 'log-recovery')
                         options['isolate'].assert_called_once_with(1)
                         options['unisolate'].assert_not_called()
                         boundary = next(call for call in options['record'].call_args_list
@@ -235,6 +240,14 @@ class RecoveryObservationTests(unittest.TestCase):
                         self.assertEqual(boundary.kwargs['follower_pre_pause_log_index_bound'], 55)
                         native.cleanup.assert_called_once()
                     self.assertFalse(flags['frozen'] or flags['pd'] or flags['leader'])
+
+    def test_post_recovery_prewrite_rejects_live_pd_before_cluster_access(self):
+        with tempfile.TemporaryDirectory() as raw:
+            e = self.experiment(Path(raw))
+            with mock.patch.object(e, 'fault_preflight') as preflight, \
+                    self.assertRaisesRegex(ValueError, 'PD-down recovery'):
+                e.recovery(snapshot=False, pd_down=False, post_recovery_prewrite=True)
+            preflight.assert_not_called()
 
 
 if __name__ == '__main__':

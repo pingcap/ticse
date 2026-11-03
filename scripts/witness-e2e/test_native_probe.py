@@ -42,6 +42,8 @@ class Fixture:
         self.committed = False
         self.native_value = None
         self.lose_commit_reply = False
+        self.lose_prewrite_reply = False
+        self.min_commit_ts_override = None
         self.wrong_read = False
         self.extra_column = b""
 
@@ -105,12 +107,18 @@ class Fixture:
         self.events.append(kind)
         result = {"id": "native-write", "ok": True}
         if kind == "prewrite":
+            if self.stopped and "verified-stop" not in self.events:
+                raise AssertionError("Prewrite preceded verified stop")
             if self.current != self.original:
                 raise AssertionError("SQL fixture was not restored before native prewrite")
             self.locked = True
             self.native_value = base64.b64decode(request["value"])
             self.desired = self.native_value.removeprefix(b"encoded:").hex()
-            result["min_commit_ts"] = request["start_ts"] + 1
+            result["min_commit_ts"] = (self.min_commit_ts_override
+                                       if self.min_commit_ts_override is not None else request["start_ts"] + 1)
+            if self.lose_prewrite_reply:
+                self.lose_prewrite_reply = False
+                raise RuntimeError("Prewrite applied but transport reply was lost")
         elif kind == "commit":
             if self.stopped and (not self.suspended or "verified-stop" not in self.events):
                 raise AssertionError("Commit preceded verified stop")
@@ -147,8 +155,88 @@ class NativeProbeTests(unittest.TestCase):
         self.addCleanup(self.env.stop)
         self.probe = NativeWriteProbe(self.e, self.e.installation)
 
-    def prepare(self):
-        self.probe.prepare(region=self.e.region, table="probe", row=1, anchor_table="probe", anchor_row=100)
+    def prepare(self, **options):
+        self.probe.prepare(region=self.e.region, table="probe", row=1,
+                           anchor_table="probe", anchor_row=100, **options)
+
+    def test_deferred_prewrite_starts_after_verified_fault_without_pd_or_sql(self):
+        self.prepare(defer_prewrite=True)
+        self.assertEqual(self.probe.plan['phase'], 'prewrite-ready')
+        self.assertFalse(self.e.locked)
+        self.assertNotIn('prewrite', self.e.events)
+        self.e.stop()
+        boundary = len(self.e.events)
+        result = self.probe.commit_and_read(failed_store=11)
+        after = self.e.events[boundary:]
+        self.assertEqual(result['prewrite_timing'], 'after-verified-fault')
+        self.assertTrue(result['pd_down'])
+        self.assertLess(after.index('verified-stop'), after.index('prewrite'))
+        self.assertLess(after.index('prewrite'), after.index('commit'))
+        self.assertLess(after.index('commit'), after.index('get'))
+        self.assertFalse({'pd', 'sql', 'timestamp'} & set(after))
+        self.assertGreaterEqual(self.probe.plan['prewritten_at_unix_seconds'],
+                                self.probe.plan['prewrite_fault_gate_verified_at_unix_seconds'])
+        self.e.restore()
+        self.probe.cleanup()
+        self.assertEqual(self.e.current, self.e.original)
+
+    def test_deferred_prewrite_requires_stopped_full_and_pd_before_writing(self):
+        self.prepare(defer_prewrite=True)
+        with self.assertRaisesRegex(RuntimeError, 'journaled stopped'):
+            self.probe.commit_and_read(failed_store=11)
+        self.assertNotIn('prewrite', self.e.events)
+        self.assertNotIn('commit', self.e.events)
+
+    def test_lost_deferred_prewrite_reply_is_rolled_back_after_controller_restart(self):
+        self.prepare(defer_prewrite=True)
+        self.e.stop()
+        self.e.lose_prewrite_reply = True
+        with mock.patch('native_probe.time.sleep', side_effect=InterruptedError('controller crashed')):
+            with self.assertRaises(InterruptedError):
+                self.probe.commit_and_read(failed_store=11)
+        self.assertEqual(self.probe.plan['phase'], 'prewrite-pending')
+        self.assertTrue(self.e.locked)
+        self.e.restore()
+        resumed = NativeWriteProbe(self.e, self.e.installation, resume=True)
+        resumed.cleanup()
+        self.assertFalse(self.e.locked)
+        self.assertEqual(self.e.current, self.e.original)
+        self.assertNotIn('commit', self.e.events)
+
+    def test_deferred_prewrite_rejects_a_reserved_commit_below_the_server_minimum(self):
+        self.prepare(defer_prewrite=True)
+        self.e.min_commit_ts_override = self.probe.plan['commit_ts'] + 1
+        self.e.stop()
+        boundary = len(self.e.events)
+        with self.assertRaisesRegex(ValueError, 'below the recovered Prewrite minimum'):
+            self.probe.commit_and_read(failed_store=11)
+        self.assertNotIn('commit', self.e.events)
+        self.assertFalse({'pd', 'sql', 'timestamp'} & set(self.e.events[boundary:]))
+        self.e.restore()
+        self.probe.cleanup()
+        self.assertFalse(self.e.locked)
+
+    def test_deferred_prewrite_rejects_stale_timestamp_reservations_before_fault(self):
+        self.prepare(defer_prewrite=True)
+        self.probe.plan['prepared_at_unix_seconds'] -= 1790
+        with self.assertRaisesRegex(RuntimeError, 'remaining lifetime'):
+            self.probe.validate_commit_window(120)
+        self.assertNotIn('prewrite', self.e.events)
+
+    def test_prewrite_before_fault_cannot_be_relabeled_after_a_lost_commit_reply(self):
+        self.prepare(defer_prewrite=True)
+        self.e.lose_commit_reply = True
+        with mock.patch('native_probe.time.sleep', side_effect=InterruptedError('controller crashed')):
+            with self.assertRaises(InterruptedError):
+                self.probe.commit_and_read()
+        self.e.stop()
+        boundary = len(self.e.events)
+        resumed = NativeWriteProbe(self.e, self.e.installation, resume=True)
+        result = resumed.commit_and_read(failed_store=11)
+        self.assertEqual(result['prewrite_timing'], 'after-preparation')
+        self.assertNotIn('prewrite', self.e.events[boundary:])
+        self.e.restore()
+        resumed.cleanup()
 
     def test_prewrite_is_durable_before_commit_timestamp_reservation(self):
         self.prepare()
