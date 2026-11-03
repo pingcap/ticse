@@ -41,26 +41,31 @@ fn must_unlocked(client: &mut test_cloud_server::client::ClusterClient, key: &[u
 #[test]
 fn test_transfer_leader_admission_retry_finishes_fence_under_pressure() {
     test_util::init_log_for_test();
+    const LOAD_HINT: &[u8] = b"test source load";
 
     struct ToggleAdmission {
-        blocked: Arc<AtomicBool>,
-        checks: Arc<AtomicUsize>,
+        blocked: AtomicBool,
+        checks: AtomicUsize,
     }
     impl LeaderTransferAdmission for ToggleAdmission {
-        fn reject_reason(&self) -> Option<&'static str> {
+        fn reject_reason(&self, context: &[u8]) -> Option<&'static str> {
+            assert_eq!(context, LOAD_HINT);
             self.checks.fetch_add(1, Ordering::Relaxed);
             self.blocked
                 .load(Ordering::Relaxed)
                 .then_some("test backpressure")
         }
+
+        fn source_load(&self, _region_id: u64) -> Vec<u8> {
+            LOAD_HINT.to_vec()
+        }
     }
 
-    let blocked = Arc::new(AtomicBool::new(true));
-    let checks = Arc::new(AtomicUsize::new(0));
     let admission = Arc::new(ToggleAdmission {
-        blocked: blocked.clone(),
-        checks: checks.clone(),
+        blocked: AtomicBool::new(true),
+        checks: AtomicUsize::new(0),
     });
+    let hook = admission.clone();
     let nodes = alloc_node_id_vec(3);
     let cluster = ServerClusterBuilder::new(nodes, |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
@@ -68,7 +73,7 @@ fn test_transfer_leader_admission_retry_finishes_fence_under_pressure() {
     })
     .before_run_server(move |_, server| {
         server.test_export.leader_transfer_admission =
-            Some(admission.clone() as Arc<dyn LeaderTransferAdmission>);
+            Some(hook.clone() as Arc<dyn LeaderTransferAdmission>);
     })
     .build();
     cluster.wait_region_replicated(&[], 3);
@@ -76,57 +81,48 @@ fn test_transfer_leader_admission_retry_finishes_fence_under_pressure() {
     let mut client = cluster.new_client();
     let key = i_to_key(0);
     let region = client.get_region_by_key(&key);
-    let old_leader = cluster.leader_of_region(region.id).unwrap();
+    let source = cluster.leader_of_region(region.id).unwrap();
     let target = region
         .peers
         .iter()
-        .find(|peer| peer.get_id() != old_leader.get_id())
+        .find(|peer| peer.id != source.id)
         .cloned()
         .unwrap();
 
-    let lock = PessimisticLock {
-        primary: key.clone().into_boxed_slice(),
-        start_ts: 10.into(),
-        ttl: 3000,
-        for_update_ts: 20.into(),
-        min_commit_ts: 30.into(),
-        last_change_ts: 15.into(),
-        versions_to_last_change: 3,
-    };
-    cluster
-        .get_txn_ext(region.id)
-        .unwrap()
-        .pessimistic_locks
-        .write()
-        .insert(vec![(Key::from_raw(&key), lock)])
+    let start_ts = client.get_ts();
+    let (_, errors) = client
+        .kv_pessimistic_lock(
+            key.clone().into(),
+            vec![key.clone().into()],
+            start_ts,
+            3000,
+            start_ts,
+            None,
+        )
         .unwrap();
+    assert!(errors.is_empty());
 
     // Reject the ordinary pre-transfer before any lock-persistence fence starts.
     cluster
         .get_pd_client()
         .transfer_leader(region.id, target.clone(), vec![]);
     thread::sleep(Duration::from_millis(300));
-    assert_eq!(
-        cluster.leader_of_region(region.id),
-        Some(old_leader.clone())
-    );
-    assert!(checks.load(Ordering::Relaxed) > 0);
+    assert_eq!(cluster.leader_of_region(region.id), Some(source));
+    assert!(admission.checks.load(Ordering::Relaxed) > 0);
 
-    // Once the target ACKs a retry, restore pressure while the source prepares
-    // the lock log, before it proposes the fence. The admitted transfer must
-    // finish without consuming a second allowance at the fence ACK.
-    let pressure = blocked.clone();
+    // Restore pressure after the ordinary ACK; the lock fence must still finish.
+    let pressure = admission.clone();
     fail::cfg_callback("invalidate_locks_before_transfer_leader", move || {
-        pressure.store(true, Ordering::Relaxed);
+        pressure.blocked.store(true, Ordering::Relaxed);
     })
     .unwrap();
     defer!(fail::remove("invalidate_locks_before_transfer_leader"));
-    blocked.store(false, Ordering::Relaxed);
+    admission.blocked.store(false, Ordering::Relaxed);
     assert!(cluster.wait_leader(region.id, target, Duration::from_secs(10)));
-    assert!(blocked.load(Ordering::Relaxed));
+    assert!(admission.blocked.load(Ordering::Relaxed));
     let (storage_locks, has_remain) = scan_locks_from_storage(&cluster, &region, None, None, 10);
     assert!(!has_remain);
-    assert!(storage_locks.iter().any(|(_, lock)| lock.ts == 10.into()));
+    assert!(storage_locks.iter().any(|(_, lock)| lock.ts == start_ts));
 }
 
 #[test]

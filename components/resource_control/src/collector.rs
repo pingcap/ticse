@@ -1,6 +1,6 @@
 // Copyright 2025 PingCAP, Inc.
 
-use std::{collections::HashMap, time::Instant};
+use std::collections::HashMap;
 
 use tikv_util::{
     error,
@@ -66,6 +66,7 @@ impl DiskCollector {
     }
 }
 
+#[derive(Default)]
 pub struct ProcessCpuCollector;
 
 impl ProcessCpuCollector {
@@ -73,7 +74,8 @@ impl ProcessCpuCollector {
         Self
     }
 
-    pub(crate) fn collect_cpu_time(&self) -> Option<f64> {
+    /// Returns cumulative process CPU seconds, or `None` if collection fails.
+    pub fn collect_cpu_time(&self) -> Option<f64> {
         ProcessStat::cur_proc_stat()
             .ok()
             .map(|stat| stat.total_cpu_time().as_secs_f64())
@@ -123,27 +125,20 @@ impl ResourceCollector {
             return None;
         }
         let mut cpu_events = Vec::with_capacity(self.cpu.len() + 1);
-        let sampled_at = Instant::now();
         if let Some(cpu_time) = self.process.collect_cpu_time() {
             cpu_events.push(ResourceEvent::CollectMetric(Metric {
-                resource: Resource::CpuCounter {
+                resource: Resource::Cpu {
                     cpu_type: CpuType::Total,
                     cpu_time,
-                    sampled_at,
                 },
                 scope: Scope::Global,
                 severity: Severity::Normal,
             }));
         }
         for (&cpu_type, thread_collector) in &self.cpu {
-            let sampled_at = Instant::now();
             let cpu_time = thread_collector.collect_cpu_time();
             cpu_events.push(ResourceEvent::CollectMetric(Metric {
-                resource: Resource::CpuCounter {
-                    cpu_type,
-                    cpu_time,
-                    sampled_at,
-                },
+                resource: Resource::Cpu { cpu_type, cpu_time },
                 scope: Scope::Global,
                 severity: Severity::Normal,
             }))

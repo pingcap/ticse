@@ -9,7 +9,14 @@ pub trait LeaderTransferAdmission: Send + Sync {
     /// consume a Store-wide probe allowance; do not call this for diagnostics
     /// or recheck it while acknowledging the same transfer's persistence fence.
     /// A successful check does not guarantee that Raft completes the transfer.
-    fn reject_reason(&self) -> Option<&'static str>;
+    /// `context` carries the source's optional load hint from `source_load`.
+    fn reject_reason(&self, context: &[u8]) -> Option<&'static str>;
+
+    /// Encodes recent source load for an ordinary pre-transfer request.
+    /// Empty context identifies a source without load statistics.
+    fn source_load(&self, _region_id: u64) -> Vec<u8> {
+        Vec::new()
+    }
 }
 
 /// Admission source used by standalone rfstore users and tests.
@@ -17,9 +24,10 @@ pub trait LeaderTransferAdmission: Send + Sync {
 pub struct AllowLeaderTransfer;
 
 impl LeaderTransferAdmission for AllowLeaderTransfer {
-    fn reject_reason(&self) -> Option<&'static str> {
+    fn reject_reason(&self, _context: &[u8]) -> Option<&'static str> {
         None
     }
 }
 
+/// Shared Store-level admission used by all Region workers.
 pub type LeaderTransferAdmissionRef = Arc<dyn LeaderTransferAdmission>;

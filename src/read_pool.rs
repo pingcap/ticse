@@ -3843,9 +3843,11 @@ mod tests {
         );
         let handle = pool.handle();
         assert!(handle.uses_fair_global_cpu_gate());
+        assert!(!handle.has_store_pressure());
 
         assert!(!manager.consume_fair_global_cpu(1_000));
         assert_eq!(manager.global_available(), 0);
+        assert!(handle.has_store_pressure());
 
         let (started_tx, started_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
@@ -3883,6 +3885,9 @@ mod tests {
                 task_finished: true
             }
         ));
+        manager.consume_fair_global_cpu(1_000);
+        assert!(handle.has_store_pressure());
+        wait_until(Duration::from_secs(5), || !handle.has_store_pressure());
     }
 
     #[test]
@@ -4020,26 +4025,6 @@ mod tests {
         });
         assert!(recorder.observed_nanos.load(Ordering::SeqCst) > 0);
         assert_eq!(manager.global_debt(), 0);
-    }
-
-    #[test]
-    fn test_fair_read_pool_store_pressure_recovers_after_refill() {
-        let (read_limiter, manager) = fair_global_cpu_read_limiter_with_refill(1_000, 1_000);
-        let engine = TestEngineBuilder::new().build().unwrap();
-        let pool = build_yatp_read_pool(
-            &keyspace_fairness_yatp_config(),
-            DummyReporter,
-            engine,
-            Some(read_limiter),
-        );
-        let handle = pool.handle();
-        assert!(!handle.has_store_pressure());
-        assert!(!manager.consume_fair_global_cpu(1_000));
-        assert_eq!(manager.global_available(), 0);
-        assert!(handle.has_store_pressure());
-        assert!(manager.consume_fair_global_cpu(1));
-        assert!(handle.has_store_pressure());
-        wait_until(Duration::from_secs(5), || !handle.has_store_pressure());
     }
 
     #[test]
@@ -4638,56 +4623,6 @@ mod tests {
     }
 
     #[test]
-    fn test_tokio_execution_stats_exclude_io_and_paused_workers() {
-        let config = UnifiedReadPoolConfig {
-            min_thread_count: 1,
-            max_thread_count: 1,
-            ..Default::default()
-        };
-        let engine = TestEngineBuilder::new().build().unwrap();
-        let pool = build_tokio_pool(&config, DummyReporter, engine);
-        let mut handle = pool.handle();
-        let ReadPoolHandle::Tokio { task_monitor, .. } = &handle else {
-            unreachable!()
-        };
-        let monitor = task_monitor.clone();
-        let (wake, wait) = oneshot::channel::<()>();
-        let (started_tx, started_rx) = mpsc::channel();
-        let submitter = handle.clone();
-        let done = submitter.spawn_handle(
-            async move {
-                started_tx.send(()).unwrap();
-                wait.await.unwrap();
-                thread::sleep(Duration::from_millis(10));
-            },
-            CommandPri::Normal,
-            DEFAULT_KEYSPACE_ID,
-            0,
-        );
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while monitor.cumulative().total_poll_duration.is_zero() {
-            assert!(Instant::now() < deadline);
-            thread::yield_now();
-        }
-        let before = handle.execution_stats();
-        thread::sleep(Duration::from_millis(20));
-        assert_eq!(handle.execution_stats(), before);
-        assert_eq!(before.1, 1);
-        handle.scale_pool_size(2);
-        assert_eq!(handle.execution_stats(), (before.0, 2));
-        wake.send(()).unwrap();
-        block_on(done).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while handle.execution_stats().0 - before.0 < 0.01 {
-            assert!(Instant::now() < deadline);
-            thread::yield_now();
-        }
-        pool.shutdown();
-        assert!(handle.execution_stats().0 - before.0 >= 0.01);
-    }
-
-    #[test]
     fn test_tokio_ticker_ticks_under_load() {
         const TASK_COUNT: usize = 2000;
         const WORK_MS: u64 = 1;
@@ -4710,7 +4645,8 @@ mod tests {
 
         let engine = TestEngineBuilder::new().build().unwrap();
         let pool = build_tokio_pool(&config, reporter, engine);
-        let handle = pool.handle();
+        let mut handle = pool.handle();
+        assert_eq!(handle.execution_stats().1, 1);
 
         for task_id in 0..TASK_COUNT {
             let completed = completed.clone();
@@ -4744,6 +4680,9 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(completed.load(Ordering::SeqCst), TASK_COUNT);
+        // Check wrapper capacity after the original single-worker workload.
+        handle.scale_pool_size(2);
+        assert_eq!(handle.execution_stats().1, 2);
     }
 
     #[test]

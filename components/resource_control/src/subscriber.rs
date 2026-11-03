@@ -514,49 +514,13 @@ impl TotalCpuSubscriberData {
         let Usages::Global { usages } = usages else {
             return;
         };
-        let samples = &usages.usages.usages;
-        if samples.len() < 2 {
+        let interval = usages.usages.duration().as_secs_f64();
+        if interval <= 0.0 {
             self.monitor.clear();
             return;
         }
-        let Some(interval) = samples
-            .first()
-            .and_then(|first| {
-                samples
-                    .last()?
-                    .instant
-                    .checked_duration_since(first.instant)
-            })
-            .map(|duration| duration.as_secs_f64())
-        else {
-            self.monitor.clear();
-            return;
-        };
         let total_cpu_ratio = usages.cpu_time() / (self.cpu_cores * interval);
-        let recent = samples[samples.len() - 1].usage.cpu_time()
-            - samples[samples.len() - 2].usage.cpu_time();
-        let Some(recent_interval) = samples[samples.len() - 1]
-            .instant
-            .checked_duration_since(samples[samples.len() - 2].instant)
-            .map(|duration| duration.as_secs_f64())
-        else {
-            self.monitor.clear();
-            return;
-        };
-        if !total_cpu_ratio.is_finite()
-            || total_cpu_ratio < 0.0
-            || !recent.is_finite()
-            || recent < 0.0
-            || !recent_interval.is_finite()
-            || recent_interval <= 0.0
-        {
-            self.monitor.clear();
-            return;
-        }
-        self.monitor
-            .set_recent_ratio(recent / (self.cpu_cores * recent_interval));
-        self.monitor
-            .set_ratio(total_cpu_ratio, samples[samples.len() - 1].instant);
+        self.monitor.set_ratio(total_cpu_ratio);
     }
 }
 
@@ -620,18 +584,25 @@ mod tests {
         }
     }
 
-    fn build_global_cpu_usages(cpu_type: CpuType, samples: &[(Instant, f64)]) -> Usages {
+    fn build_global_cpu_usages(
+        cpu_type: CpuType,
+        first: (Instant, f64),
+        second: (Instant, f64),
+    ) -> Usages {
         Usages::Global {
             usages: GlobalInstantUsages {
                 resource_type: ResourceType::Cpu { cpu_type },
                 usages: InstantUsages {
-                    usages: samples
-                        .iter()
-                        .map(|(instant, value)| InstantUsage {
-                            instant: *instant,
-                            usage: ResourceValue::CpuTime { value: *value },
-                        })
-                        .collect(),
+                    usages: vec![
+                        InstantUsage {
+                            instant: first.0,
+                            usage: ResourceValue::CpuTime { value: first.1 },
+                        },
+                        InstantUsage {
+                            instant: second.0,
+                            usage: ResourceValue::CpuTime { value: second.1 },
+                        },
+                    ],
                 },
             },
         }
@@ -641,58 +612,30 @@ mod tests {
     fn test_total_cpu_subscriber_updates_monitor_ratio() {
         let monitor = Arc::new(TotalCpuMonitor::default());
         let mut subscriber = TotalCpuSubscriber::new(monitor.clone(), Config::default());
-        let end = Instant::now();
-        let middle = end - Duration::from_secs(1);
-        let start = middle - Duration::from_secs(1);
+        let start = Instant::now();
+        let end = start + Duration::from_secs(2);
         let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
         let expected_ratio = 0.5;
-        let expected_recent_ratio = 0.8;
+        let cpu_delta = cpu_cores * 2.0 * expected_ratio;
         subscriber.on_event(&ResourceEvent::DispatchUsages(build_global_cpu_usages(
             CpuType::Total,
-            &[
-                (start, 10.0),
-                (middle, 10.0 + cpu_cores * 0.2),
-                (end, 10.0 + cpu_cores * (0.2 + expected_recent_ratio)),
-            ],
+            (start, 10.0),
+            (end, 10.0 + cpu_delta),
         )));
         let ratio = monitor.ratio().unwrap();
         assert!(
             (ratio - expected_ratio).abs() < 1e-6,
             "expected ratio {expected_ratio}, got {ratio}"
         );
-        let recent_ratio = monitor.recent_ratio().unwrap();
-        assert!(
-            (recent_ratio - expected_recent_ratio).abs() < 1e-6,
-            "expected recent ratio {expected_recent_ratio}, got {recent_ratio}"
-        );
     }
 
     #[test]
-    fn test_total_cpu_subscriber_replayed_samples_stay_expired() {
-        let monitor = Arc::new(TotalCpuMonitor::default());
-        let mut subscriber = TotalCpuSubscriber::new(monitor.clone(), Config::default());
-        let sampled_at = Instant::now();
-        let usages = build_global_cpu_usages(
-            CpuType::Total,
-            &[
-                (sampled_at - Duration::from_secs(1), 1.0),
-                (sampled_at, 1.5),
-            ],
-        );
-        subscriber.on_event(&ResourceEvent::DispatchUsages(usages.clone()));
-        assert!(monitor.recent_ratio().is_some());
-        monitor.set_max_staleness(Duration::from_millis(20));
-        std::thread::sleep(Duration::from_millis(50));
-        subscriber.on_event(&ResourceEvent::DispatchUsages(usages));
+    fn test_total_cpu_monitor_returns_none_when_ratio_is_stale() {
+        let monitor = TotalCpuMonitor::default();
+        monitor.set_max_staleness(Duration::ZERO);
+        monitor.set_ratio(0.42);
+        std::thread::sleep(Duration::from_millis(1));
         assert!(monitor.ratio().is_none());
-        assert!(monitor.recent_ratio().is_none());
-        monitor.set_max_staleness(Duration::from_secs(2));
-        subscriber.on_event(&ResourceEvent::DispatchUsages(build_global_cpu_usages(
-            CpuType::Total,
-            &[(sampled_at, 1.5), (Instant::now(), 1.6)],
-        )));
-        assert!(monitor.ratio().is_some());
-        assert!(monitor.recent_ratio().is_some());
     }
 
     #[test]
@@ -901,7 +844,8 @@ mod tests {
         let start = Instant::now();
         let usages = build_global_cpu_usages(
             CpuType::UnifiedReadPool,
-            &[(start, 0.0), (start + Duration::from_secs(1), 0.0)],
+            (start, 0.0),
+            (start + Duration::from_secs(1), 0.0),
         );
         data.on_usages(&usages);
         assert_eq!(manager.fair_charge_scale(), 2.0);
@@ -923,7 +867,8 @@ mod tests {
         let start = Instant::now();
         data.on_usages(&build_global_cpu_usages(
             CpuType::UnifiedReadPool,
-            &[(start, 0.0), (start + Duration::from_secs(1), 0.0)],
+            (start, 0.0),
+            (start + Duration::from_secs(1), 0.0),
         ));
 
         let expected_max_cpu_time = startup_max_cpu_time / 3.0;

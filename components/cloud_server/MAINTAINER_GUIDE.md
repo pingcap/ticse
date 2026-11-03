@@ -576,23 +576,21 @@ Where it matters.
 
 ### Leader-transfer admission
 
-Incoming transfers share one target-Store budget; source Stores forward PD
-commands without a second rate limit. A periodic sampler owns capacity snapshots
-and publishes its limiting signal into the budget. Admission and rejection
-accounting use that budget's lock before the pre-transfer ACK; an admitted
-lock-persistence fence finishes without another admission check.
+One target-Store controller combines a hard rate ceiling, workload growth and resource
+headroom in one locked decision. Sources forward PD commands; admitted fences finish
+without another charge. Disabled admission skips new flow-stat iteration and allocation.
 
-Scheduler and read-pool pressure normalize task execution wall time by the
-sample interval and active worker count, using the existing exhausted-resource
-ratio. Queue latency, waiting for latches and suspended asynchronous I/O do not
-consume worker execution capacity. Merged scheduling uses the read-pool signal
-once; invalid intervals, including worker-count changes, stay unknown. CPU
-freshness follows the underlying sample time. Unknown or expired observations
-suspend adaptation and use the configured incoming ceiling as a fixed rate;
-valid pressure signals take priority and restrict new transfers to probes.
-Healthy samples scale the ceiling by the tightest CPU or worker-capacity headroom,
-without a timed startup or recovery ramp. Fair pools retain their enforced global
-CPU gate. Execution time is published after polling; no extra timers run.
+Each Tick reads process CPU counters directly with the current clock. Pool pressure
+uses poll execution divided by active workers, excluding suspended I/O and paused workers.
+Merged pools count once; resizing invalidates the interval. Fair reads retain the Store CPU gate.
+
+Flow reporters provide Region read requests, read bytes and writes before PD enqueueing;
+sampling windows span at least one second. Missing load and old source contexts share
+the unknown-work budget. Work estimates remain for the election timeout plus two windows.
+Recent approved work stays within twice observed work; idle ticks do not expand it. Unknown load starts with
+one settling batch and expands after the buffer. Pressure or unknown target resources
+restrict admission to one-per-minute probes. Expired estimates can overlap late transfers;
+ordinary request admission supplies backpressure.
 
 ### Coprocessor concurrency compatibility
 `server.end-point-max-concurrency` retains the pre-fairness concurrency bound

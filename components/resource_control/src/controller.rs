@@ -127,111 +127,15 @@ impl ResourceController {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::mpsc,
-        time::{Duration, Instant},
-    };
+    use std::time::Duration;
 
     use tikv_util::{
         config::{ReadableDuration, ReadableSize},
         info,
-        sys::SysQuota,
     };
 
     use super::*;
     use crate::*;
-
-    #[test]
-    fn test_delayed_cpu_events_preserve_sample_times() {
-        struct CpuSnapshot {
-            monitor: Arc<TotalCpuMonitor>,
-            sender: mpsc::Sender<(Option<f64>, Option<f64>)>,
-        }
-        impl ResourceSubscriber for CpuSnapshot {
-            fn on_event(&mut self, event: &ResourceEvent) {
-                if matches!(event, ResourceEvent::Tick) {
-                    self.sender
-                        .send((self.monitor.ratio(), self.monitor.recent_ratio()))
-                        .unwrap();
-                }
-            }
-        }
-
-        for expired in [false, true] {
-            let mut config = Config::default();
-            config.enabled = true;
-            if expired {
-                config.stats_interval = ReadableDuration::millis(10);
-            }
-            let controller = ResourceController::new(config.clone());
-            tikv_util::defer!(controller.stop());
-            let monitor = controller.total_cpu_monitor();
-            controller.register_subscriber(
-                ResourceType::Cpu {
-                    cpu_type: CpuType::Total,
-                },
-                Box::new(TotalCpuSubscriber::new(monitor.clone(), config)),
-            );
-            let (sender, receiver) = mpsc::channel();
-            controller.register_subscriber(
-                ResourceType::TransferLeader,
-                Box::new(CpuSnapshot {
-                    monitor: monitor.clone(),
-                    sender,
-                }),
-            );
-            let publisher = controller.publisher();
-            let publish_sample = |sampled_at, cpu_time| {
-                publisher.publish(ResourceEvent::CollectMetric(Metric {
-                    resource: Resource::CpuCounter {
-                        cpu_type: CpuType::Total,
-                        cpu_time,
-                        sampled_at,
-                    },
-                    scope: Scope::Global,
-                    severity: Severity::Normal,
-                }));
-            };
-
-            // Hold the consumer while samples arrive at their original interval.
-            let guard = controller.event_hub.data.write().unwrap();
-            let start = Instant::now();
-            publish_sample(start, 0.0);
-            thread::sleep(Duration::from_millis(20));
-            let end = Instant::now();
-            let cpu_rate = SysQuota::cpu_cores_quota().max(1.0) * 0.25;
-            publish_sample(end, cpu_rate * end.duration_since(start).as_secs_f64());
-            publisher.publish(ResourceEvent::Tick);
-            if expired {
-                thread::sleep(Duration::from_millis(40));
-            }
-            drop(guard);
-
-            let (ratio, recent) = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
-            if expired {
-                assert!(
-                    ratio.is_none(),
-                    "expired CPU counter was refreshed: {ratio:?}"
-                );
-                assert!(
-                    recent.is_none(),
-                    "expired CPU counter was refreshed: {recent:?}"
-                );
-
-                // A new source sample must restore a valid observation.
-                monitor.set_max_staleness(Duration::from_secs(2));
-                let now = Instant::now();
-                publish_sample(now, cpu_rate * now.duration_since(start).as_secs_f64());
-                publisher.publish(ResourceEvent::Tick);
-                let (ratio, recent) = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
-                assert!((ratio.unwrap() - 0.25).abs() < 1e-6);
-                assert!((recent.unwrap() - 0.25).abs() < 1e-6);
-            } else {
-                assert!((ratio.unwrap() - 0.25).abs() < 1e-6, "{ratio:?}");
-                assert!((recent.unwrap() - 0.25).abs() < 1e-6, "{recent:?}");
-            }
-        }
-    }
 
     #[tokio::test]
     async fn test_resource_controller() {
@@ -269,20 +173,18 @@ mod tests {
         let publisher = controller.publisher();
 
         publisher.publish(ResourceEvent::CollectMetric(Metric {
-            resource: Resource::CpuCounter {
+            resource: Resource::Cpu {
                 cpu_type: CpuType::UnifiedReadPool,
                 cpu_time: 10.0,
-                sampled_at: Instant::now(),
             },
             scope: Scope::Global,
             severity: Severity::Normal,
         }));
         tokio::time::sleep(config.stats_interval.0 * 2).await;
         publisher.publish(ResourceEvent::CollectMetric(Metric {
-            resource: Resource::CpuCounter {
+            resource: Resource::Cpu {
                 cpu_type: CpuType::UnifiedReadPool,
                 cpu_time: 1000.0,
-                sampled_at: Instant::now(),
             },
             scope: Scope::Global,
             severity: Severity::Normal,

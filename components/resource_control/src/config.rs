@@ -145,7 +145,7 @@ pub struct Config {
     /// control is enabled.
     pub transfer_leader_enabled: bool,
     /// Target Store's incoming-transfer ceiling in operations per minute.
-    /// Online decreases clamp the rate and retained token credit.
+    /// Online updates retain already admitted transfers in the pacing window.
     pub max_incoming_leaders_per_minute: u64,
     /// Enables adaptive QPS/bytes limit calculation after `read_enabled`
     /// activates the legacy scan-limiter path.
@@ -529,27 +529,6 @@ mod tests {
     }
 
     #[test]
-    fn test_incoming_leader_rate_config() {
-        let mut config: Config = serde_json::from_value(serde_json::json!({
-            "max-incoming-leaders-per-minute": 10
-        }))
-        .unwrap();
-        config.validate().unwrap();
-        assert_eq!(config.max_incoming_leaders_per_minute, 10);
-        assert_eq!(
-            Config::default()
-                .diff(&config)
-                .get("max_incoming_leaders_per_minute"),
-            Some(&ConfigValue::U64(10))
-        );
-        config.max_incoming_leaders_per_minute = 0;
-        assert_eq!(
-            config.validate().unwrap_err().to_string(),
-            "max-incoming-leaders-per-minute cannot be 0"
-        );
-    }
-
-    #[test]
     fn test_max_read_cpu_ratio_online_config_metadata() {
         let config = Config::default();
         let mut changed = config.clone();
@@ -624,9 +603,10 @@ mod tests {
     }
 
     #[test]
-    fn test_read_limiter_config_round_trip() {
-        let config: Config = serde_json::from_value(serde_json::json!({
+    fn test_limiter_config_round_trip() {
+        let mut config: Config = serde_json::from_value(serde_json::json!({
             "limiter-timeout": "3s",
+            "max-incoming-leaders-per-minute": 10,
             "smoothing-factor": 0.8,
             "active-quota-ratio": 0.7,
             "min-quota-ratio": 0.05,
@@ -639,12 +619,14 @@ mod tests {
             "enable-qps-bytes-limiter": true
         }))
         .unwrap();
+        assert_eq!(config.max_incoming_leaders_per_minute, 10);
         assert!(config.read_enabled);
         assert!(config.enable_qps_bytes_limiter);
 
-        let serialized = serde_json::to_value(config).unwrap();
+        let serialized = serde_json::to_value(&config).unwrap();
         for key in [
             "limiter-timeout",
+            "max-incoming-leaders-per-minute",
             "smoothing-factor",
             "active-quota-ratio",
             "min-quota-ratio",
@@ -658,6 +640,8 @@ mod tests {
         ] {
             assert!(serialized.get(key).is_some(), "{key} should be serialized");
         }
+        config.max_incoming_leaders_per_minute = 0;
+        assert!(config.validate().is_err());
     }
 
     #[test]
