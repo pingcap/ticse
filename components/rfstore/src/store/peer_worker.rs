@@ -6896,6 +6896,82 @@ mod tests {
     }
 
     #[test]
+    fn test_stale_witness_inbox_releases_replaced_peer_and_completes_callback() {
+        use trace_event::types::TraceContext;
+
+        for replacement_id in [None, Some(1), Some(4)] {
+            let (mut worker, original, _directory) = new_test_worker();
+            worker.ctx.cfg.store_capability = StoreCapability::LogOnly;
+            worker.ctx.global.engines.kv.remove_shard(1);
+            worker.ctx.remove_peer(1);
+            drop(original);
+            let mut region = initial_region(1, 1, 1);
+            region.mut_peers()[0].set_is_witness(true);
+            region.mut_peers().push(tikv_util::store::new_peer(2, 2));
+            region.mut_peers().push(tikv_util::store::new_peer(3, 3));
+            let make_peer = |region: &Region| {
+                let fsm = PeerFsm::create(
+                    1,
+                    &worker.ctx.cfg,
+                    worker.ctx.global.engines.clone(),
+                    region,
+                    worker.ctx.global.read_scheduler.clone(),
+                )
+                .unwrap();
+                PeerStates::new(Applier::new_from_peer(&fsm), fsm)
+            };
+            let old = make_peer(&region);
+            let weak = Arc::downgrade(&old.peer_fsm);
+            let replacement = replacement_id.map(|peer_id| {
+                let mut region = region.clone();
+                region.mut_peers()[0].set_id(peer_id);
+                region.mut_region_epoch().set_version(2);
+                make_peer(&region)
+            });
+            worker.ctx.insert_peer(1, old.clone());
+            worker.ctx.global.witness_drain_owner = Some(Arc::new(
+                StoreDrainOwner::load(&worker.ctx.global.engines.raft).unwrap(),
+            ));
+            worker
+                .local_witness_retry_at
+                .insert(1, StdInstant::now() + Duration::from_secs(60));
+            let (sender, receiver) = sync_channel(1);
+            let mut request = RaftCmdRequest::default();
+            request.mut_header().set_region_id(1);
+            request.mut_header().set_peer(region.get_peers()[0].clone());
+            worker.deferred_peer_inboxes.push_back(PeerInbox {
+                peer: old,
+                msgs: vec![Box::new(PeerMsg::RaftCommand(RaftCommand::new(
+                    request,
+                    TraceContext::default(),
+                    Callback::write(Box::new(move |response| {
+                        sender.send(response.response).unwrap();
+                    })),
+                )))],
+            });
+
+            // Split can replace an uninitialized placeholder with the same
+            // peer ID. Removing it or installing a different peer is stale too.
+            worker.ctx.remove_peer(1);
+            if let Some(replacement) = replacement {
+                worker.ctx.insert_peer(1, replacement);
+            }
+            worker.process_received_inboxes(vec![], &mut []);
+            assert_eq!(weak.strong_count(), 0, "replacement {:?}", replacement_id);
+            assert!(worker.deferred_peer_inboxes.is_empty());
+            assert!(
+                receiver
+                    .try_recv()
+                    .unwrap()
+                    .get_header()
+                    .get_error()
+                    .has_region_not_found()
+            );
+            assert!(!worker.witness_pre_step.is_blocked());
+        }
+    }
+
+    #[test]
     fn test_startup_peer_state_requires_activation_before_connected() {
         let state = StartupPeerState::default();
         assert!(!state.is_inactive());
