@@ -12,51 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use hyper::{Method, server::conn::AddrStream};
-use security::{SecurityConfig, TlsPeerIdentity, TlsStream, match_peer_names};
+use hyper::Method;
+use security::{SecurityConfig, TlsPeerIdentity, is_http_client_authorized};
 
-/// Captures peer identity before Hyper drives the lazy TLS handshake.
-pub trait ServerConnection {
-    /// Returns a shared TLS identity when per-request CN checks are enabled.
-    fn peer_identity(&self) -> Option<TlsPeerIdentity>;
-}
-
-impl ServerConnection for TlsStream<AddrStream> {
-    fn peer_identity(&self) -> Option<TlsPeerIdentity> {
-        TlsStream::peer_identity(self)
-    }
-}
-
-impl ServerConnection for AddrStream {
-    fn peer_identity(&self) -> Option<TlsPeerIdentity> {
-        None
-    }
-}
-
-/// Enforces the CN allowlist on protected routes when TLS is enabled.
+/// Requires a trusted client certificate and enforces the optional CN allowlist
+/// on protected routes when TLS is enabled.
 pub fn is_authorized(
     config: &SecurityConfig,
     peer_identity: Option<&TlsPeerIdentity>,
     method: &Method,
     path: &str,
 ) -> bool {
-    if config.ca_path.is_empty() || config.cert_allowed_cn.is_empty() {
-        return true;
-    }
-    // Keep the existing public GET routes available to probes and scrapers.
+    // Keep public GET routes available to probes and scrapers.
     // Other routes can change configuration or expose user data in region keys.
     if matches!(
         (method, path),
-        (&Method::GET, "/metrics")
-            | (&Method::GET, "/status")
-            | (&Method::GET, "/config")
-            | (&Method::GET, "/debug/pprof/profile")
+        (&Method::GET, "/metrics") | (&Method::GET, "/status")
     ) {
         return true;
     }
-    peer_identity
-        .and_then(TlsPeerIdentity::common_name)
-        .is_some_and(|cn| match_peer_names(&config.cert_allowed_cn, cn))
+    is_http_client_authorized(config, peer_identity)
 }
 
 #[cfg(test)]
@@ -79,7 +54,7 @@ mod tests {
         ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, PrintableString,
     };
     use rustls::{ClientConfig, RootCertStore, pki_types::PrivateKeyDer};
-    use security::SecurityManager;
+    use security::{HttpServerConnection, SecurityManager};
     use tikv_util::Either;
     use tokio::{
         io::{AsyncRead, AsyncWrite},
@@ -125,13 +100,14 @@ mod tests {
     fn serve<I, C>(incoming: I, config: SecurityConfig) -> (oneshot::Sender<()>, JoinHandle<()>)
     where
         I: Accept<Conn = C, Error = io::Error> + Send + 'static,
-        C: ServerConnection + AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        C: HttpServerConnection + AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let config = Arc::new(config);
         let server = Server::builder(incoming).serve(make_service_fn(move |conn: &C| {
             let peer_identity = conn.peer_identity();
             if let Some(identity) = &peer_identity {
                 // Hyper captures the handle before the lazy handshake runs.
+                assert!(!identity.is_authenticated());
                 assert!(identity.common_name().is_none());
             }
             let config = config.clone();
@@ -184,7 +160,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_tls_status_routes_require_allowed_cn_except_public_gets() {
+    async fn test_tls_status_routes_require_client_certificates_except_public_gets() {
         let ca = certificate(None, Some("test CA".into()));
         let allowed = certificate(Some(&ca), Some("allowed".into()));
         let wrong = certificate(Some(&ca), Some("other".into()));
@@ -299,7 +275,7 @@ mod tests {
                         continue;
                     }
                     let (mut sender, task) = connection.unwrap();
-                    let protected_status = if !enforce_cn || cn_matches {
+                    let protected_status = if client_cert.is_some() && (!enforce_cn || cn_matches) {
                         StatusCode::OK
                     } else {
                         StatusCode::FORBIDDEN
@@ -308,10 +284,18 @@ mod tests {
                     for (method, path, expected) in [
                         (Method::POST, "/config", protected_status),
                         (Method::GET, "/metrics", StatusCode::OK),
-                        (Method::GET, "/config?full=true", StatusCode::OK),
-                        (Method::GET, "/debug/pprof/profile", StatusCode::OK),
+                        (Method::GET, "/status?full=true", StatusCode::OK),
+                        (Method::GET, "/metrics?full=true", StatusCode::OK),
+                        (Method::GET, "/config?full=true", protected_status),
+                        (Method::GET, "/debug/pprof/profile", protected_status),
+                        (Method::GET, "/debug/pprof/heap", protected_status),
+                        (Method::GET, "/debug/pprof/cmdline", protected_status),
+                        (Method::GET, "/debug/pprof/symbol", protected_status),
+                        (Method::POST, "/debug/pprof/symbol", protected_status),
                         (Method::GET, "/region/1", protected_status),
                         (Method::POST, "/metrics", protected_status),
+                        (Method::POST, "/status", protected_status),
+                        (Method::HEAD, "/metrics", protected_status),
                         (Method::GET, "/status/", protected_status),
                         (Method::PUT, "/fail/test", protected_status),
                     ] {
@@ -331,7 +315,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_plain_status_routes_keep_allowlist_disabled() {
+    async fn test_plain_status_routes_allow_requests_without_client_certificates() {
         let config = SecurityConfig {
             cert_allowed_cn: ["allowed"].iter().map(|cn| (*cn).to_owned()).collect(),
             ..Default::default()
