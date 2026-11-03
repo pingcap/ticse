@@ -1332,7 +1332,9 @@ class GroupedProfileTests(unittest.TestCase):
     def test_all_region_node_fault_records_protocol_and_targeted_sql_rto(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,regions=self.grouped(Path(raw))
-            before={'region_count':2,'membership_sha256':'membership','regions':regions,'watermarks':{rid:[{'commit_index':100,'data_persisted_log_index':80,'is_witness':False}] for rid in [100,101]}}
+            # The other Full can serve the applied prefix from its own earlier
+            # checkpoint and memtables; it need not flush at this peer's index.
+            before={'region_count':2,'membership_sha256':'membership','regions':regions,'watermarks':{rid:[{'commit_index':100,'data_persisted_log_index':99,'is_witness':False}] for rid in [100,101]}}
             handle={'owned':'probe'}
             with mock.patch.object(exp,'fault_preflight',return_value=before),mock.patch.object(exp,'sql',return_value=[{'value':'canary'}]),mock.patch.object(exp,'capture_metrics'),mock.patch.object(exp,'capture_storage'),mock.patch.object(exp,'fault_probe_rows',return_value={100:0,101:8}),mock.patch.object(exp,'start_sql_rto_probe',return_value=handle),mock.patch.object(exp,'trigger_sql_rto_probe') as trigger,mock.patch.object(exp,'finish_sql_rto_probe',return_value=self.rto_evidence()) as finish,mock.patch.object(exp,'cancel_sql_rto_probe') as cancel,mock.patch.object(exp,'isolate'),mock.patch.object(exp,'suspend'),mock.patch.object(exp,'restore_faults') as restore,mock.patch.object(exp,'record'),mock.patch.object(exp,'remote',side_effect=lambda script,value:self.batch(value)),mock.patch.object(exp,'region_inventory',return_value=regions),mock.patch.object(exp,'census'):
                 exp.node_fault(1,pd_down=False,timeout=10)
@@ -1349,7 +1351,7 @@ class GroupedProfileTests(unittest.TestCase):
     def test_live_pd_replacement_accounts_for_every_affected_region(self):
         with tempfile.TemporaryDirectory() as raw:
             exp,regions=self.grouped(Path(raw))
-            before={'region_count':2,'membership_sha256':'membership','regions':regions,'watermarks':{rid:[{'commit_index':100,'data_persisted_log_index':80,'is_witness':False}] for rid in [100,101]}}
+            before={'region_count':2,'membership_sha256':'membership','regions':regions,'watermarks':{rid:[{'commit_index':100,'data_persisted_log_index':99,'is_witness':False}] for rid in [100,101]}}
             replacement=copy.deepcopy(regions)
             for region in replacement:
                 region['peers'][0].update(store_id=2,id=region['peers'][0]['id']+100000)
@@ -1451,6 +1453,41 @@ class GroupedProfileTests(unittest.TestCase):
                 self.assertLess(events.index(('prepare', rid)), events.index(('suspend', 'pod-1')))
                 self.assertLess(events.index(('commit-read', rid)), events.index(('restore', None)))
                 self.assertLess(events.index(('restore', None)), events.index(('cleanup', rid)))
+
+    def test_pd_down_full_readiness_uses_applied_prefix_with_its_own_checkpoint(self):
+        with tempfile.TemporaryDirectory() as raw, self.native_node_fault_case(Path(raw)) as case:
+            exp, before, _, _, _ = case
+            for values in before['watermarks'].values():
+                values[0]['data_persisted_log_index'] = 99
+            exp.node_fault(1, pd_down=True, timeout=10)
+            proof = json.loads((exp.directory / 'node-fault-pd-down.json').read_text())
+            self.assertEqual(proof['not_recovered'], [])
+            self.assertEqual(proof['native_read_write']['not_verified'], [])
+            self.assertEqual(proof['observed_max_data_persisted_before_fault'], {'100': 99, '101': 99})
+
+    def test_pd_down_waits_for_full_data_and_durable_applied_prefix_before_native_write(self):
+        for incomplete in ({'applied_index': 99}, {'applied_index': None}, {'persisted_index': 99},
+                           {'initialized': False}, {'applying_snapshot': True}, {'has_data_shard': False}):
+            with self.subTest(incomplete=incomplete), tempfile.TemporaryDirectory() as raw, \
+                    self.native_node_fault_case(Path(raw)) as case:
+                exp, _, _, _, handles = case
+                rounds = []
+
+                def sample(script, payload):
+                    values = json.loads(self.batch(payload))
+                    if not rounds:
+                        for value in values:
+                            if not value['state']['is_witness']:
+                                value['state'].update(incomplete)
+                    rounds.append(values)
+                    return json.dumps(values)
+
+                handles['remote'].side_effect = sample
+                with mock.patch.object(run.time, 'sleep'):
+                    exp.node_fault(1, pd_down=True, timeout=10)
+                self.assertGreaterEqual(len(rounds), 2)
+                proof = json.loads((exp.directory / 'node-fault-pd-down.json').read_text())
+                self.assertEqual(proof['native_read_write']['not_verified'], [])
 
     def test_native_prepare_failure_restores_every_partly_prepared_transaction(self):
         with tempfile.TemporaryDirectory() as raw, self.native_node_fault_case(Path(raw)) as case:

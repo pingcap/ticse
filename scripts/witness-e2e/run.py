@@ -2622,7 +2622,7 @@ done"""
             raise RuntimeError("selected Full Store has no inventoried Region peers")
         expected = {region_id: max(value["commit_index"] for value in before["watermarks"][region_id])
                     for region_id in affected}
-        expected_data = {region_id: max(value["data_persisted_log_index"] for value in before["watermarks"][region_id]
+        observed_data = {region_id: max(value["data_persisted_log_index"] for value in before["watermarks"][region_id]
                                         if not value["is_witness"]) for region_id in affected}
         self.phase_name = "all-region-node-fault"
         self.capture_metrics("before-node-fault")
@@ -2669,7 +2669,7 @@ done"""
                 before = prepared
                 expected = {region_id: max(value["commit_index"] for value in before["watermarks"][region_id])
                             for region_id in affected}
-                expected_data = {region_id: max(value["data_persisted_log_index"] for value in before["watermarks"][region_id]
+                observed_data = {region_id: max(value["data_persisted_log_index"] for value in before["watermarks"][region_id]
                                                 if not value["is_witness"]) for region_id in affected}
                 for probe in native_probes.values():
                     probe.validate_commit_window(timeout)
@@ -2703,12 +2703,15 @@ done"""
                         region_id = state["region_id"]
                         if state["is_witness"] and state["raft_role"] == "Leader":
                             witnessed.add(region_id)
+                        # Full replicas can have different local checkpoints.
+                        # Ordered apply plus the durable Raft prefix covers data
+                        # still in this Full's memtables; another peer's flush
+                        # or snapshot index is not its recovery requirement.
                         if (not state["is_witness"] and state["raft_role"] == "Leader"
                                 and state.get("initialized") and not state.get("applying_snapshot")
                                 and state["has_data_shard"] and state["applied_index"] is not None
                                 and state["applied_index"] >= expected[region_id]
-                                and state["persisted_index"] >= expected[region_id]
-                                and state["data_persisted_log_index"] >= expected_data[region_id]):
+                                and state["persisted_index"] >= expected[region_id]):
                             ready.setdefault(region_id, {"store_id": state["store_id"], "term": state["term"],
                                 "observed_upper_bound_seconds": time.monotonic() - started})
                 self.save("node-fault-" + mode + "-progress.json", {"at": utc(), "fault_store": store_id,
@@ -2754,9 +2757,10 @@ done"""
                         continue
                     states = self.peer_batch([(region_id, peer) for peer in region["peers"]])
                     if all(value["state"]["is_witness"] or
-                           (value["state"]["has_data_shard"] and value["state"]["applied_index"] is not None
+                           (value["state"].get("initialized") and not value["state"].get("applying_snapshot")
+                            and value["state"]["has_data_shard"] and value["state"]["applied_index"] is not None
                             and value["state"]["applied_index"] >= expected[region_id]
-                            and value["state"]["data_persisted_log_index"] >= expected_data[region_id]) for value in states):
+                            and value["state"]["persisted_index"] >= expected[region_id]) for value in states):
                         replacements[region_id] = {"observed_upper_bound_seconds": time.monotonic() - started,
                                                    "peer_ids": [peer["id"] for peer in region["peers"]]}
                 self.save("replacement-live-pd-progress.json", {"at": utc(), "replacement_full_ready": replacements,
@@ -2794,7 +2798,8 @@ done"""
                           "post_restore_verification_artifact": verification_name,
                           "before_membership_sha256": before.get("membership_sha256"),
                           "expected_commit_before_fault": expected,
-                          "expected_data_persisted_before_fault": expected_data,
+                          "observed_max_data_persisted_before_fault": observed_data,
+                          "data_checkpoint_scope": "per-peer checkpoint, not a cross-peer Full readiness requirement",
                           "affected_region_ids": sorted(affected), "protocol_full_ready": ready,
                           "not_recovered": sorted(set(affected) - set(ready)), "failure": failure,
                           "witness_leader_observed_region_ids": sorted(witnessed),

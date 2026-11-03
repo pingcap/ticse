@@ -146,6 +146,10 @@ Non-success HTTP responses retain their status and a bounded redacted body in
 private local artifacts; exception messages contain the artifact path only.
 Full peer balancing records each move before submission and drains existing
 operators before replanning, including after a lost mutation response.
+Node-fault readiness requires an initialized Full Shard with the required
+committed prefix both durably logged and applied, followed by native transaction
+or SQL checks. Per-peer data checkpoints remain diagnostic: a survivor need not
+flush at the failed peer's local checkpoint to serve its own applied memtables.
 
 TiKV's existing `.github/workflows/cd.yml` accepts `workflow_dispatch` on the
 feature branch and publishes
