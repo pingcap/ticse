@@ -1,176 +1,175 @@
-# PD 不可用时的 Raft 地址解析与重连
+# CSE LogOnly witness：PD 不可用恢复验证
 
-本轮 runtime 源码为 `54892931c6323ce9791dcf88fd6da186c4a8fb1e`；
-实现、测试和修正均先签名提交并推送 draft PR 6381，再执行验证。
-PD companion 为 `9bea49fbb650d3f5722b34037b2b5e10baa12345`，本轮未修改。
+当前真实集群运行 TiKV `4cf335e6497687ca06c05cb11fd1ab9234926b14`、
+PD `9bea49fbb650d3f5722b34037b2b5e10baa12345`。**保留日志恢复与真实截断后的
+W→F snapshot 恢复均通过**，原主和 PD 停止期间完成了普通预写事务的提交与读取。
+脚本 `24cb8995e61ef6055b6909734d099680653352d2` 的全 Region PD-down 用例也已
+通过，覆盖 71 个受影响 Region 与 8 个业务 Region 的事务。脚本 bf59f7cb1c 的
+PD 在线补 Full 正在继续，尚未计入通过。高密容量、较小 W CPU 和成本验收仍未完成。
 
-## 真实故障与修复边界
+所有实现与回归测试均先签名提交并推送
+[TiKV draft PR](https://github.com/tidbcloud/cloud-storage-engine/pull/6381)，再验证。
 
-唯一保留的 ksyun-benchbot 环境为
-[8215291](https://tcms.pingcap.net/dashboard/executions/plan/8215291)，
-shape `2:2:1`：四个 Full、一个 W，均为已授权的 4C/16GiB 回退规格；
-W data 请求 5GiB，data/Raft 使用不同设备，无 TiFlash 或固定 hostname。
+## 环境与镜像来源
 
-上一版 runtime `73a58bf33b` 已完成双架构构建、registry leaf 校验及原地升级，
-实际 binary source 与 digest 均核对一致。测试已进入真实 Full/PD 故障窗口，
-因此与更早停在 SQL fixture 准备阶段的失败不同。
-目标 Region 8829 原 Full leader 为 Store1，W 为 Store116，落后 F 为 Store4088。
-故障边界处 W 的 log/control index 为87，F 为76，term 均为15。
-两者随后持续处于 PreCandidate，120秒内未完成自动恢复；截断日志后的
-snapshot 用例未执行。这次结果保留为失败，没有计入恢复通过。
+只复用 [execution 8215291](https://tcms.pingcap.net/dashboard/executions/plan/8215291)，
+资源池为 ksyun-benchbot，布局为 `2:2:1`：两个组各两个 Full Store，另一个
+Log Store 只承载 W。Full/W 均为用户允许的 4C/16GiB fallback；W data PVC
+请求 5GiB，data 与 Raft 使用不同挂载设备，五个 TiKV 位于不同主机。没有 TiFlash。
 
-服务日志显示，暂停 F 导致 gRPC keepalive 超时；重连时地址缓存已超过60秒，
-解析任务进入单个 worker，并同步等待不可用的 PD。即使其他 Store 的地址已
-缓存，其解析回调也排在阻塞任务之后。投票回复直到 PD 恢复后才出现。
-本轮修复针对这一传输依赖，不修改 Raft 投票、priority、SafeMax 或 recovery
-transfer 的安全条件。
+2026-11-03 00:21 UTC 的全量 census 确认 142 个 Region 全部符合布局：W 承载
+142 个 peer，四个 Full 各 71 个；16 个业务 Region 的 Full peer 也各为 8 个。
+这证明当前放置达到 2 倍 peer 密度，尚不证明高密写压下的持续容量或 CPU 优势。
 
-已确认地址由调用方与解析 worker 共享：命中即返回，过期只调度后台刷新，
-同一 Store 同时最多一个刷新任务。成功刷新更新地址；临时 PD 错误保留地址并
-限制重试频率。PD 返回 Tombstone 或空地址会清除缓存。回调在锁外执行，允许
-重入。未知 Store 仍须从 PD 获取地址，缓存不授予成员身份或数据服务能力。
+[构建 41544444887](https://github.com/tidbcloud/cloud-storage-engine/actions/runs/41544444887)
+对应上述确切 TiKV 源码；双架构及合并 manifest 成功，未更新共享 daily 标签。
+2026-11-02 23:40:23 UTC，同一 testbed 完成原地升级。五个 TiKV 和 worker
+实际 binary source/digest、原 Store ID、固定 capability 及按 id 排序的逐行
+SHA256 基线均核对一致。AMD64 leaf 为
+`sha256:bbc5b10f4888ad44de00c6fd9b30302f9d05d58ed15e5e116a93a2bb46f4e1c0`。
+ARM64 仅核对构建与 registry，未在本环境运行。
 
-该实现保证已确认地址的重连不因 TTL 重新依赖 PD。尚未确认过的现有成员地址
-仍需单独补齐发现/预热机制；不能由本轮测试推导出任意首次联系均可脱离 PD。
+截图中的 8250122、8214217 已释放；2026-11-03 00:10 UTC 再次核对 TCMS 为
+RELEASED、RMS 为 404，只有 8215291 占用资源，没有额外待分配申请。
 
-## 本机验证
+## 恢复路径与安全边界
 
-| 范围 | 独立用例数 | 结果 |
+已确认地址的 Raft Store 在缓存过期后仍可重连，异步刷新合并到现有 worker；
+PD 临时不可用不会阻塞已知地址的发送回调。回调在缓存锁外执行。
+Tombstone/空地址会清除缓存，PD 刷新失败不能复活这些地址。
+未知 Store 的首次联系仍依赖 PD；当前结果不证明任意首次联系都能脱离 PD。
+
+snapshot 用例先隔离并重启落后 F，核对新 Pod、Full 身份、源码及新 Raft 连接
+确实被拒绝，清除旧 TCP 缓冲后再制造缺口。Full flush 推进共享 DFS 基线，W
+以 durable ShardMeta 与控制游标确定 SafeMax；测试临时降低在线 GC 水位来触发
+真实安全截断，恢复原水位并确认业务准入正常后才停止原主和 PD。恢复期间 W
+保持 LogOnly，不重建用户数据；它给 F 发送正常 Full snapshot、补日志后 typed
+transfer。单纯观察最终 Full leader 不足以证明该路径。
+
+在线 GC 时机与启动时业务压力水位分别配置，默认均为 90，GC 不得晚于压力
+水位。降低回收时机不会触发业务 critical 锁存；原有物理资源改善要求、SafeMax、
+拓扑/恢复 pin 和物理 IO 预算均保留。配置 POST 前记录原值，失败或重启后可以
+恢复；旧镜像缺少独立压力水位时，fixture 在改变配置前拒绝继续。
+
+测试进程包装器使用私有可写配置副本，原 ConfigMap 保持不变；它只替换启动
+脚本中唯一的配置路径，保留其他参数。配置更新必须完整成功。
+
+## 单 Region 真实恢复结果
+
+以下时间均为 UTC，观测来自同一 testbed 的不同 fixture，不能直接比较两种
+恢复路径的性能，也不是 RTO 分位数或 SLA。
+
+| 用例 | 保留日志恢复 | 已截断日志的 snapshot 恢复 |
+| --- | --- | --- |
+| 通过时间 | 2026-11-02 23:44:58 | 2026-11-02 23:47:43 |
+| Region / W Store | 8829 / 116 | 8829 / 116 |
+| 原主 Full / 恢复 Full | 1 / 4088 | 1 / 4088 |
+| 故障前要求的 committed index | 193 | 211 |
+| 落后 F 的 last index | 日志路径 fixture 校验 | 200 |
+| W 的实际截断位点 | 保留所需后缀 | 212，大于 F 的 200 |
+| W 控制游标 / durable data / SafeMax | 日志路径 fixture 校验 | 213 / 212 / 212 |
+| 原主隔离至 native commit/read 完成上界 | 31.06 秒 | 28.11 秒 |
+| 释放落后 F 至 Full 就绪 | 未在此表比较 | 4.79 秒 |
+| 原主隔离至 Full 就绪 | 未在此表比较 | 18.40 秒 |
+
+snapshot 的故障窗口日志逐项证明：
+
+- 23:47:17.589，Store 116 的 Region 8829 成为临时 Raft leader。
+- 23:47:17.591，W 向目标 Full peer 11528 发送 index 212 的 snapshot；该 peer
+  的 next index 为 201，W 的 truncated index 为 212，不能靠原有保留日志完成。
+- 23:47:18.260，W 在 term 45 对同一 Full peer 发起 typed transfer。
+- Full 4088 随后在 term 46 成为 leader，applied index 为 215，data persisted
+  与 truncated index 均为 214。
+
+原主和 PD 在 native commit/read 前后均被再次核对为停止状态。snapshot 用例
+提交并读回 1033 字节的独立值，SHA256 为
+`aee85af56836ebcbf616a792ee36984eed3e5cb78235de8ffd414964d3f6672d`。
+原 GC 水位 90 已在停止原主/PD 前恢复，业务资源状态正常且无 Store recovery
+owner。PD 和原主恢复后，SQL 校验为 6 行、`SUM(CRC32(v))=8620354419`，并通过
+后续 SQL 写入。故障、事务和策略均已清理；进程测试包装器为下一轮低密测试保留。
+
+两种用例验证的是**故障前已预写的普通事务，通过缓存路由完成提交与读取**。
+它们不证明 PD 停止期间新的 SQL 能获得 TSO，也未验证故障后新发起的 prewrite。
+本地原始证据分别保留于 `snapshot-gc-boundary.json`、
+`snapshot-recovery-log-window.json`、`snapshot-recovery-witness.log`、
+`snapshot-recovery-native-pd-down.json` 及对应日志路径文件，均绑定实际 runtime、
+namespace、目标 Region/peer 和日志字节窗口。
+
+## 全 Region PD 不可用恢复
+
+2026-11-03 00:42:55 UTC，脚本 24cb8995e6 的全 Region 用例完成：停止 Full
+Store 4088 与 PD 后，71/71 受影响 Region 均恢复可用 Full leader，8/8 个受影响
+业务 Region 的独立预写事务均提交、读回校验成功。检查期间原 Full 和 PD
+保持停止；恢复后 SQL canary、2048 行数据及 checksum 4371214782478 一致，
+事务全部清理，GC、调度与故障状态恢复。
+
+全 Region Full 就绪观测上界为 13.73～20.39 秒，各业务 Region 顺序验证的 native
+commit/read 上界为 24.45～59.22 秒。顺序验证包含探针调度开销，不能解释成
+每个 Region 实际恢复服务的时刻。单次进程故障不等于物理主机断电验收；该次
+Full 可以直接赢得选举，逐 Region 的 typed-transfer 不能由角色采样证明。
+单 Region 强制落后用例的精确 W→F 日志/snapshot 证据独立保留。
+
+PD 在线补 Full 的第一次尝试在注入故障前，被 SQL RTO signal shell 的未闭合
+引号中止，故障和临时 PD 策略已清理。bf59 修复引号，并增加真实执行三种 signal
+的 shell 回归。该回归最初因 fixture 缺少 client_pod 失败，cfdedd 补齐 fixture
+后完整 214 项通过；可执行脚本未再改变。当前只重测补 Full，用例不重复计算
+先前已通过的 PD-down 结果。
+
+## 源码对应的本机验证
+
+| 范围 | 独立用例数 | 源码与结果 |
 | --- | ---: | --- |
-| 地址解析、后台刷新、重入、失效和真实 gRPC 重连 | 11 | 通过 |
-| Raft 发送队列 | 2 | 通过 |
-| PD 不可用的日志、snapshot、父子和旧配置恢复 | 6 | 通过 |
-| 多 Region 故障恢复 | 1 | 通过 |
-| make clippy / make format | — | 通过，零 warning |
+| 配置管理 | 12 | 82e9db64dc 通过，其后产品配置代码未变 |
+| 其余 rfstore 单元测试 | 167 | c6fccfb417 通过 |
+| 本机恢复 E2E | 7 | c6fccfb417 通过 |
+| 完整离线脚本测试 | 214 | cfdedd2834 通过；可执行脚本与 bf59f7cb1c 相同 |
+| 完整 make clippy / make format | — | 4cf335e649 通过，零 warning |
+| 脚本更新后的 make format | — | cfdedd2834 通过，未修改 Rust |
 
-真实 gRPC 回归先建立 batch_raft stream，再令地址缓存过期，阻塞 PD 刷新，
-主动断开第一条 stream，要求新 stream 上的 PreVoteResponse 在 PD 释放前到达。
-另一个并发用例阻塞唯一 worker，验证两个已知 Store 的过期地址仍可用、刷新
-不会按重复请求无限排队，而未知 Store 不会凭空得到地址。Tombstone/空地址
-后的 PD 失败也不能复活已清除的地址。
+179 个 Rust 单元用例覆盖 GC/准入水位独立、非法配置发布前拒绝、原 critical
+解除条件、真实 rfengine 保留量、SafeMax/拓扑/恢复 pin、冻结 owner 期间只读
+诊断等。本机 7 个 E2E 覆盖 PD-down 日志/snapshot、旧配置、父子依赖及共享 W
+的多 Region 恢复，使用 MockTransport，不替代真实集群验收。
 
-合计13个独立单元测试、7个独立本机 E2E，全部门禁于2026-11-02 20:33:07 UTC结束。
+更早的 13 个 transport/resolver 单元测试独立通过，未重复算入 179：其中真实
+gRPC 回归建立 stream、使地址过期并阻塞 PD 刷新，主动断开 stream，要求新
+stream 在 PD 释放前送达 PreVoteResponse；另有 worker 阻塞、刷新合并、回调
+重入和地址失效验证。
 
-上述本机 Raft 恢复 E2E 使用 MockTransport；新增 gRPC 测试独立覆盖真实传输，
-二者均不能代替测试集群的整条恢复验收。
+214 个离线用例执行真实测试 shell，检查只读原配置、退出码、信号及缺失/重复
+配置路径；验证 GC 策略 journal 和恢复边界。新的 HTTP 失败处理只保存限长、
+脱敏、mode-600 的正文，异常仅给出状态和路径，不重放 POST/DELETE。
+Full peer 平衡先等待已有 operator 结束，再从实际成员组重新规划；回归测试
+覆盖 PD 已接受请求但响应丢失、Region 成员信息仍滞后的情况。
 
-## 真实集群日志恢复结果
+## 失败记录与后续验收
 
-[构建41520352750](https://github.com/tidbcloud/cloud-storage-engine/actions/runs/41520352750)
-的双架构及合并 manifest 均成功。8215291已原地升级到 runtime54892931c6，
-实际五个 TiKV 和 worker 的 binary source/digest、原 Store ID、固定 capability
-及5行基线 checksum均核对一致。AMD64 leaf为
-`sha256:29b259676008e28ca60fc32a6995dbcb5b26ef35b0764ee184b046e16161c576`。
+以下失败均保留，未改写为通过；后续通过属于明确的新源码/新尝试。
 
-2026-11-02 21:01:21 UTC，真实 retained-log PD-down 用例通过：Region8829
-原主为Full4088，落后Full为1，W为116。故障前已确认commit110，停止原主和
-PD后释放落后F；结构化日志证明W当选并对同一目标Full8830发起typed transfer，
-不是仅根据最终角色或集群级计数推测。采样观察到W在term23当选，Full1在term24
-恢复为leader、apply112，随后完成预写事务的commit/read并推进至113。
+| 源码或阶段 | 已观察失败 | 处理 |
+| --- | --- | --- |
+| runtime 54892931c6 | snapshot 前置全 Region 收敛超时；另一尝试 W checkpoint 131、control 132，但 truncated 仍为 5 | 清理故障和事务；flush 不等于已发生 GC |
+| runtime 310e386142 | 配置内存更新后写回只读目录返回 500；降低 GC 水位连带触发业务 critical 锁存 | 核对原 Store/数据后逐个 Full 重启，普通 rollback 清理事务；后续独立 GC/压力水位与可写配置修复在 4cf 验证 |
+| 4cf 的早期本机修复验证 | GC 测试 helper 没有 usage，新增 Normal 断言失败；条件子 shell 的 set -e 未传播 awk 失败 | 使用真实 rfengine usage；显式检查 shell 返回值。Unknown 与物理安全规则未放宽 |
+| 全 Region 准备的首次尝试 | 2026-11-03 00:00，PD 的 transfer-peer POST 返回 500，无错误正文 | 未注入故障；同组 Full→Full 的单次诊断请求成功；具体原始拒绝原因未证实，新增错误留存与 pending-operator 防重放后继续 |
 
-| 观测范围 | 秒数 |
-| --- | ---: |
-| 原主隔离开始至Full就绪 | 32.15 |
-| 释放落后F至Full就绪 | 18.47 |
-| 原主隔离开始至预写事务commit/read完成的上界 | 37.06 |
+全部受影响 Region 的 PD-down 进程故障恢复已通过；PD 在线补 Full 正在验证。
 
-这些是本次fixture的单次观测，包含主动停止/检查PD的准备耗时，不是延迟分位数。
-PD停止期间验证的是已预写普通事务的完成及缓存路由读取，没有将其表述成新SQL
-能够取得TSO。PD恢复后的SQL checksum与预期一致，故障、调度和事务均已清理。
+9b1 脚本的一次测试在超时后清理，记录为失败：65/71 达到原脚本门槛，另 6 个
+已是 Full leader 且 apply 完成，但其本地 checkpoint 小于故障副本。旧门槛错误地
+比较了不同 Full 的 checkpoint。24cb 改为要求本地 Shard 已初始化、没有安装
+snapshot、日志已持久化且完整 apply 要求的 committed prefix；实际事务检查保留。
+补 Full 同样要求本地日志与 apply 前缀，并加强初始化/snapshot 状态检查。回归
+覆盖不同本地 checkpoint，以及 apply/持久化/Shard/初始化尚未就绪时继续等待。
+旧失败未改写为通过。
 
-原driver随后在snapshot用例的全Region前置收敛检查处停止；该失败保留。
-后续只读复查确认126/126 Region收敛，不把整个被中断driver改写成通过。
+Full8C/W4C 的新布局只读原生模拟仍因 CPU/fast-disk 不足未通过，未改变实际
+资源或创建新环境；该模拟也不等于已证明所有原地升级方式均不可行。
+高密仅运行无故障写压，后续仍须校准 Full 的工作上限、保持匹配逻辑数据量，
+比较 `2:2:1`/`3:3:1` 与匹配 3F 的 CPU、RSS、data/Raft 与增量 DFS 引用副本成本。
+当前均为同类 72 核物理主机；相同 Pod 请求不证明较小 W 硬件 SKU，约 3.6TiB
+共享文件系统也不构成 5GiB 的硬 quota。尚不声明 W CPU 更低或已实现货币降本。
 
-## Snapshot测试前提与当前结果
-
-检查发现，SIGSTOP无法清除TCP中缓冲的Append；暂停前读取的leader位点只能
-约束预先存在的日志，不能充当全部在途消息的上界。snapshot用例现默认先安装
-Raft隔离，保留同namespace的PD/MinIO启动访问，重启F清除旧连接，核对新的
-Pod身份、Full身份/源码和来自另一Pod的新20160连接被拒绝，再制造日志缺口。
-纯process-pause模式只用于日志恢复，其暂停前位点不再导出为snapshot上界。
-
-上述测试修改和防误判用例先推送draft PR。脚本源码
-`861e8d38713b3735856b4b901e01353c5b0a3ec1`的完整**205项离线测试通过**。
-新脚本以明确的harness来源复用同一testbed和runtime54892931c6；旧部署、
-日志恢复通过及前置检查失败的目录均保留。没有重新创建或adopt资源。
-
-新snapshot尝试已验证Full4088重启后保持last117，且新Raft连接被拒绝。
-Full flush后，W的持久化基线到131、control到132，但物理truncated仍为5。
-等待180秒未形成日志缺口，用例在原主和PD仍运行时失败；隔离和预写事务均清理。
-因此**尚未完成真实W→F snapshot恢复验收**。
-
-代码把可回收安全位点与回收触发条件分开：flush推进基线不等于强制删除可选
-历史。runtime548的Raft盘回收水位默认90且为启动参数；该次失败说明测试必须
-显式触发安全GC，并核对相关拓扑/恢复pin，再用实际截断位点及snapshot安装
-证据完成验证。不得将仍能从保留日志恢复的场景计入snapshot通过，也不放宽
-SafeMax或暂停namespace GC。
-
-## 在线GC策略与新一轮验证准备
-
-runtime源码`310e3861420cdfec96457f0966a8e8d7c710f3b6`已先推送draft PR，
-随后通过178个独立单元测试、7个本机恢复E2E、完整clippy零warning和格式检查。
-`witness-raft-disk-gc-high-watermark`现允许在线调整，默认仍为90、范围1..99。
-Legacy、Full和LogOnly均在发布配置、调整线程池前拒绝非法值；已有数据/控制
-边界及恢复、拓扑pin不随策略更新变化。只读诊断增加SafeMax、压力触发、资源
-状态、parent/dependent和Store recovery owner证据。
-
-测试控制器源码`5b0e4c4ec2e001a251b0f57f6ba0ae9d285ff962`也已先推送，
-完整207项离线测试通过。snapshot fixture在SQL、native prewrite及Full flush
-完成后，等待未被pin的checkpoint，再将水位暂时降为1以回收真实安全前缀。
-原值在POST前写入journal；响应丢失或控制器重启仍可恢复。发生恢复失败时，
-后续fault preflight拒绝继续，须用`restore-gc-policy`恢复原配置。测试在停止
-原主/PD前恢复原水位，并等待资源恢复正常且Store owner清空；不把GC触发水位
-同时降低业务准入的影响带入故障窗口。
-
-[构建41534499788](https://github.com/tidbcloud/cloud-storage-engine/actions/runs/41534499788)
-用于该确切runtime源码，未更新共享daily标签。原环境已恢复测试包装器及
-Operator reconciliation，恢复前后6行基线checksum均为4239927；随后原地滚动
-升级仍须校验registry leaf及每个TiKV/worker的实际binary source。
-该镜像已构建成功，并于2026-11-02 22:29:05 UTC完成原地升级；五个TiKV及
-worker的实际binary source/digest、原Store ID、capability和基线均核对通过。
-AMD64 leaf为`sha256:91f93b2e103db300cd9855c81b8bdf9d16232bb7e28d4e0c590698acb64a7f73`。
-新runtime的retained-log PD-down用例也再次通过。
-
-### 本轮snapshot准备失败与修复
-
-新用例在原主和PD停止前失败。Full重启隔离后的last index为159，W checkpoint
-为171、control为172、truncated仍为5。配置POST返回500：Operator挂载的原始
-配置目录只读，而现有ConfigController先发布内存配置，再尝试写文件。因此不能
-把该POST视为完整成功，也未形成真实日志缺口。
-
-将GC水位恢复为90后，Full仍以`witness retained-log pressure`拒绝预写事务的
-rollback。原有critical解除规则要求真实资源改善，恢复策略值本身不构成改善。
-常规Full flush未解除该锁存；随后逐个滚动重启准确的两个Full，核对原Store及
-已应用数据，再完成普通rollback。事务journal已为cleaned，GC策略已恢复90，
-没有遗留进程停止或网络隔离。该次driver仍保留失败，未改写为通过。
-
-后续修复将在线GC时机与启动时业务压力水位分开，两者默认仍为90，且GC水位
-不能晚于压力水位；不放宽原critical解除规则或物理预算。测试包装器使用私有
-mode-600可写配置副本，仅替换原启动脚本中唯一的配置路径。原ConfigMap、
-其他启动参数和服务源码保持原值；HTTP配置更新仍必须完整成功。
-修复源码`4cf335e6497687ca06c05cb11fd1ab9234926b14`已先推送draft PR。
-相关179个独立Rust单元测试和7个本地恢复E2E通过：配置管理12项在82e9db64dc
-验证，其后产品配置代码未变；其余167项及7个E2E在c6fccfb417验证。一个GC用例
-新增Normal断言后发现原helper刻意缺少usage，现改为读取rfengine实际保留量；
-Unknown判断未放宽，失败记录仍保留。
-
-完整209项离线测试在a676d0749f通过。负向测试曾抓到条件子shell中的set -e
-未传播awk失败，已改为显式返回值检查；缺失/重复配置路径必须拒绝启动。
-4cf335e649相对该源码仅为Rust格式化，harness可执行文件相同。最终源码的完整
-clippy零warning、make format及clean worktree检查通过。
-
-[构建41544444887](https://github.com/tidbcloud/cloud-storage-engine/actions/runs/41544444887)
-已提交，用于该确切修复源码的同环境升级。新一轮升级同时校验按id排序的
-逐行SHA256基线。真实snapshot复测尚未计入通过，也尚未进入全部Region故障、
-高密容量或成本验收。
-
-## 环境与剩余验收
-
-截图中的8250122、8214217经TCMS/RMS确认均已释放，RMS返回404。
-只保留8215291，无额外待分配请求。全部Region进程故障、PD在线补Full、
-高密无故障写压、Full容量及匹配3F的资源/成本比较尚未执行本轮验收。
-
-完整方案仍需完成首次联系地址发现、压力下 fresh-peer/snapshot 准入、
-Full-drain 跨 Region 清理报价、历史 orphan roots、外围组件/mixed-version 验收，
-以及高密无故障写压、Full 极限校准、匹配3F的 CPU/RSS/磁盘与成本比较。
-相同规格的 Full/W 及5GiB PVC请求不证明较小硬件 SKU 或底层硬 quota。
+完整方案仍有首次联系地址发现、压力下 fresh-peer/snapshot 准入、跨 Region
+Full-drain 清理报价、历史 orphan roots、外围组件及 mixed-version 等未完成项。
+PR 保持 draft。

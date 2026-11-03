@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "name": "ksyun-4c16g-sql-density-20261103",
+  "min_steady_seconds": 360,
+  "min_samples": 15,
+  "min_throughput_ops_per_second": 1000,
+  "max_read_p99_microseconds": 100000,
+  "max_write_p99_microseconds": 100000,
+  "max_full_store_average_cpu_cores": 3.2,
+  "max_full_store_peak_rss_bytes": 13958643712,
+  "max_witness_pressure_write_rejections_delta": 0,
+  "max_witness_pressure_flush_requests_delta": 0,
+  "require_failure_bracket": true
+}

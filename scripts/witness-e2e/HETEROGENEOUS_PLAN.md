@@ -155,6 +155,19 @@ KCI 渠道；不能据此推断本次 KCE/benchbot/local-path 的实际 SKU、�
 
 ## 两种密度阶段
 
+2026-11-03 的同环境新镜像重测先使用
+[`ksyun-4c16g-density.json`](policies/ksyun-4c16g-density.json) 冻结判定条件，
+不在看到结果后调整。全局数据固定为 65536 行、每行 8192 字节，即 512MiB；
+闭环负载固定 16 个连接、50% 写，每级先只读预热 60 秒，再测 360 秒，每 10 秒
+采样。表 Region 依次为 512、2048、4096、8192，保持逻辑数据和负载一致。
+该策略的 SQL 端到端 P99 上限为 100ms、吞吐下限为 1000ops/s，Full 平均 CPU
+上限为 3.2 core、采样 RSS 上限为 13GiB，W pressure rejection/flush request
+增量均要求为零。这是此配置下的实验判定条件，不是产品 KV SLA；只有出现
+有效的通过/失败 bracket 才填写容量 K，否则只报告实测下界。现有 TiDB 请求
+为 1 core，若它或其他共享服务先饱和，不能把该瓶颈表述为 Full 的硬件极限。
+此阶段沿用已授权的全 4C/16GiB fallback，不注入故障；未测得的较小硬件 SKU
+和账单成本继续单独标明。
+
 **高密：仅稳态与极限，不注入故障。** 用 `--density-mode high`，并在 render 时用 `--slo-policy` 冻结严格校验后的策略文件 SHA；逐级增加 R，观察 Full 的 RSS/CPU/IO/心跳与前台 P99 是否达到预先定义 SLO。当前没有已证明的 Store max-Region 硬 cap；`K` 是本次相同 source/spec/workload 下的可持续每 Full peer 数，不是 split 请求 key 数或一个 owner 的数量。先固定总数据 D 与全局负载、只改变逻辑 Region 分区数以隔离 metadata 密度；若另做固定每 Region 数据/负载的联合扩展，必须独立标明两个轴都在增加。每级 warmup/观察时长一致，记录 sampled peak 的采样间隔和漏峰风险。优先复用同一 testbed，逐级冻结不同 density/steady label，以 `calibrate.py --stage RUN DENSITY_LABEL STEADY_LABEL` 选择各级；校验 namespace/owner UID、Pod/container 和进程身份保持一致，窗口不重叠且按密度递增，并明确标注为相关样本。不同 run 仍要求独立 DFS namespace。`calibrate.py` 仅在一个通过级和严格更高的失败级共同形成 bracket 时输出 `calibrated_full_region_limit`。没有失败级只记 lower bound，失败后更高一级又通过则拒绝非单调证据。失败级也保留原始证据，不再自动增资源。
 
 **低密：满足 N−1 后才故障。** 组内补 Full 要求 `R <= (n-1)*K`，即故障前每 Full 平均至多 `(n-1)*K/n`：n=2 为 50%K，n=3 为 2/3K；实际每 Full 也不能超 K。render 必须传入 `--full-region-calibration` 指向同 shape 独立高密测试产生的 bracketed artifact；工具校验并冻结 artifact/source/image/pool/policy SHA、render/run/calibrate/compare 等可执行 harness 源码的联合 SHA，以及校准时的 runtime TiKV digest 后从中导出 K，拒绝手填 `--full-region-limit`。低密 discovery 的实际 TiKV digest 必须等于该校准 digest。低密配置 `max-store-down-time=1s`、`max-peer-down-duration=1s` 以加速故障判定；高密分别为 1h 和 10s，避免正常 heartbeat 抖动被持续误判为 down peer。两臂同阶段保持相同调度参数。
