@@ -155,8 +155,44 @@ profile：client 2C/2GiB、user TiDB 4C/8GiB，SYSTEM TiDB 仍为 1C/2GiB，Full
 
 新窗口配置 1 秒采样，数据、连接数、写入比例、360 秒及 SLO 门槛保持原值。
 新旧 workload profile、Pod 代际和 harness 来源分开保存，不能混合成容量 bracket
-或匹配成本对照。该轮使用源码 a3747aebf7，正在同一 allocation/DFS namespace
-进行无故障测试；仍须完成更高密度、W 内存来源与增长、Full 工作上限及匹配 3F。
+或匹配成本对照。该轮使用源码 a3747aebf7，在同一 allocation/DFS namespace
+进行无故障测试。
+
+## benchmark profile 首级合格观测
+
+2026-11-03 02:48:32 UTC 完成的新窗口通过事前冻结的观察质量与 SLO 门槛：
+360 秒、20 个资源样本，逻辑数据仍为 512MiB、16 连接、50% 写。实际采样包含
+采集开销，配置的 1 秒间隔不等于 1Hz 实测采样频率。总计 654 个 Region，W
+承载 654 peer、四个 Full 各 327 peer。吞吐为 4075.53ops/s，读/写 P99 上界为
+3.36/59.58ms，Full 的 W pressure rejection/flush request 增量均为零。
+
+| 单节点观测 | W | Full 四节点平均 |
+| --- | ---: | ---: |
+| 平均 CPU（core） | 0.532 | 0.683 |
+| 采样峰值 RSS（GiB） | 8.73 | 4.24 |
+| peer 数 | 654 | 327 |
+
+W 承载 2 倍 peer 时单节点 CPU 低约 22.1%，但 RSS 峰值约为 Full 平均的
+2.06 倍，不能据此宣称总体资源或费用更低。窗口前后 client 2C 与 user TiDB 4C
+的 CFS `nr_throttled` 均为零。该结果只支持这一观察窗口，不构成 CPU/内存
+长期上界；只有一个合格密度级，尚不能给出 Full 容量 K。
+
+窗口末尾 W 的 rfengine 内存日志指标为 7090181655 字节（6.60GiB），用户
+memtable 为零。实时配置为 512MiB WAL、2GiB rlog soft limit、8KiB 压缩门槛；
+现有实现按压缩后的 WAL epoch 数选择卸载边界，2GiB 是软限制，不是未压缩
+日志的硬内存上限。03:01 UTC 的下一密度准备阶段，W RSS 降至 825221120
+字节，内存日志降至 337203700 字节；03:03 核对 Pod UID、container ID、零
+重启计数及相同 process_start_time，排除了这次下降由进程重启造成。内存回落
+不证明持续写入峰值已有界，较高密度仍须继续观察。
+
+原硬件摘要误把同类 72 核宿主机约 25MiB 的可见内存差异标成“W 更小”。
+0db4c58092 修正判定：已知相同 instance type 不能证明异构硬件；容量比较
+要求 CPU/RAM 均不更大，并且 CPU 核数更少或 RAM 至少少 1%，排除微小的
+固件/内核保留差异。原始采样文件保持不变；当前集群的较小物理 W 规格仍为
+**未证明**。这不改变本窗口负载和 SLO 的观察事实。
+
+下一目标为 2048 个业务 Region。所有密度级均不注入故障，仍须完成 Full
+工作上限、W 持续写入内存开销、较小规格及独立匹配 3F 的成本验证。
 
 ## 源码对应的本机验证
 
@@ -165,9 +201,9 @@ profile：client 2C/2GiB、user TiDB 4C/8GiB，SYSTEM TiDB 仍为 1C/2GiB，Full
 | 配置管理 | 12 | 82e9db64dc 通过，其后产品配置代码未变 |
 | 其余 rfstore 单元测试 | 167 | c6fccfb417 通过 |
 | 本机恢复 E2E | 7 | c6fccfb417 通过 |
-| 完整离线脚本测试 | 218 | a3747aebf7 通过 |
+| 完整离线脚本测试 | 220 | 0db4c58092 通过（主套件 143、其余 77） |
 | 完整 make clippy / make format | — | 4cf335e649 通过，零 warning |
-| 脚本更新后的 make format | — | a3747aebf7 通过，未修改 Rust |
+| 脚本更新后的 make format | — | 0db4c58092 通过，未修改 Rust |
 
 179 个 Rust 单元用例覆盖 GC/准入水位独立、非法配置发布前拒绝、原 critical
 解除条件、真实 rfengine 保留量、SafeMax/拓扑/恢复 pin、冻结 owner 期间只读
@@ -179,7 +215,7 @@ gRPC 回归建立 stream、使地址过期并阻塞 PD 刷新，主动断开 str
 stream 在 PD 释放前送达 PreVoteResponse；另有 worker 阻塞、刷新合并、回调
 重入和地址失效验证。
 
-218 个离线用例执行真实测试 shell，检查只读原配置、退出码、信号及缺失/重复
+220 个离线用例执行真实测试 shell，检查只读原配置、退出码、信号及缺失/重复
 配置路径；验证 GC 策略 journal 和恢复边界。新的 HTTP 失败处理只保存限长、
 脱敏、mode-600 的正文，异常仅给出状态和路径，不重放 POST/DELETE。
 workload profile 在 renderer、校准来源和匹配对照中冻结，并绑定实际 Pod UID/资源；
