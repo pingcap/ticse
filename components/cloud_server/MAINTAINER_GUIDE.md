@@ -1053,11 +1053,14 @@ These are started during register_services.
 
 ### Backup service
 Backup is handled by the backup crate.
-It uses a background worker and a dedicated endpoint.
+The legacy BR gRPC service and its endpoint worker are created only when
+`backup.enable` is set at startup (default false). This does not control CSE
+native backups through `native_br` and the status server.
 
 Key points.
 - The endpoint uses RaftKv and region info accessor.
-- Config is registered for online updates.
+- When enabled, endpoint tuning is registered for online updates; enabling or
+  disabling the service requires a restart.
 - The service is registered before server start.
 
 ### Diagnostics service

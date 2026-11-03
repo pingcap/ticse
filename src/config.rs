@@ -2012,6 +2012,9 @@ pub struct HadoopConfig {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct BackupConfig {
+    /// Enables the legacy BR Backup gRPC service. Requires a restart.
+    #[online_config(skip)]
+    pub enable: bool,
     pub num_threads: usize,
     pub batch_size: usize,
     pub sst_max_size: ReadableSize,
@@ -2060,6 +2063,7 @@ impl Default for BackupConfig {
     fn default() -> Self {
         let cpu_num = SysQuota::cpu_cores_quota();
         Self {
+            enable: false,
             // use at most 50% of vCPU by default
             num_threads: (cpu_num * 0.5).clamp(1.0, 8.0) as usize,
             batch_size: 8,
@@ -4378,6 +4382,7 @@ mod tests {
             ("rocksdb.xxx.block-cache-size".to_owned(), "50MB".to_owned()),
             ("rocksdb.block-cache-size".to_owned(), "50MB".to_owned()),
             // not support change config
+            ("backup.enable".to_owned(), "true".to_owned()),
             (
                 "raftstore.raft-heartbeat-ticks".to_owned(),
                 "100".to_owned(),
@@ -5526,6 +5531,17 @@ mod tests {
             partial_raftstore.raft_store.apply_batch_system.pool_size,
             default_pool_size
         );
+    }
+
+    #[test]
+    fn test_backup_rpc_disabled_by_default() {
+        for content in ["", "[backup]", "[backup]\nbatch-size = 4"] {
+            let cfg: TikvConfig = toml::from_str(content).unwrap();
+            assert!(!cfg.backup.enable);
+        }
+
+        let cfg: TikvConfig = toml::from_str("[backup]\nenable = true").unwrap();
+        assert!(cfg.backup.enable);
     }
 
     #[test]

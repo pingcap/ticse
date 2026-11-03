@@ -1347,16 +1347,33 @@ impl TikvServer {
         }
 
         // Backup service.
-        let mut backup_worker = Box::new(self.background_worker.lazy_build("backup-endpoint"));
-        let backup_scheduler = backup_worker.scheduler();
-        let backup_service = backup::Service::new(backup_scheduler);
-        if servers
-            .server
-            .register_service(create_backup(backup_service))
-            .is_some()
-        {
-            fatal!("failed to register backup service");
+        if self.config.backup.enable {
+            let mut backup_worker = Box::new(self.background_worker.lazy_build("backup-endpoint"));
+            let backup_scheduler = backup_worker.scheduler();
+            let backup_service = backup::Service::new(backup_scheduler);
+            if servers
+                .server
+                .register_service(create_backup(backup_service))
+                .is_some()
+            {
+                fatal!("failed to register backup service");
+            }
+
+            let backup_endpoint = backup::Endpoint::new(
+                servers.node.id(),
+                raft_kv.clone(),
+                self.region_info_accessor.clone(),
+                self.config.backup.clone(),
+                self.concurrency_manager.clone(),
+                self.config.storage.api_version(),
+            );
+            self.cfg_controller.as_mut().unwrap().register(
+                tikv::config::Module::Backup,
+                Box::new(backup_endpoint.get_config_manager()),
+            );
+            backup_worker.start(backup_endpoint);
         }
+
         // register cdc service only when it's enabled.
         if let Some(cdc_scheduler) = &servers.cdc_scheduler {
             let cdc_service = cdc::Service::new(
@@ -1372,20 +1389,6 @@ impl TikvServer {
                 fatal!("failed to register cdc service");
             }
         }
-
-        let backup_endpoint = backup::Endpoint::new(
-            servers.node.id(),
-            raft_kv.clone(),
-            self.region_info_accessor.clone(),
-            self.config.backup.clone(),
-            self.concurrency_manager.clone(),
-            self.config.storage.api_version(),
-        );
-        self.cfg_controller.as_mut().unwrap().register(
-            tikv::config::Module::Backup,
-            Box::new(backup_endpoint.get_config_manager()),
-        );
-        backup_worker.start(backup_endpoint);
 
         let diag_service = DiagnosticsService::new(
             servers.server.get_debug_thread_pool().clone(),
