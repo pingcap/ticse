@@ -161,8 +161,12 @@ fn test_load_data(#[case] encryption_mode: TestEncryptionMode) {
             .block_on(request_major_compact_on_store(store, query.as_str(), false))
     }
 
-    let (scheduler, worker_handle) =
-        init_task(load_data_config, load_data_ctx, start_ts, commit_ts);
+    let (scheduler, worker_handle) = init_task(
+        load_data_config.clone(),
+        load_data_ctx.clone(),
+        start_ts,
+        commit_ts,
+    );
 
     // Put chunks.
     let keyspace_prefix = table_key_prefix(5);
@@ -186,9 +190,34 @@ fn test_load_data(#[case] encryption_mode: TestEncryptionMode) {
         DEFAULT_TIMEOUT,
         dup_count_fn,
     );
+    let raw_kvs = DATA_COUNT + 2 * (0..DATA_COUNT).map(dup_count_fn).sum::<usize>();
+    let uploaded = scheduler.kv_statistics();
+    assert_eq!(uploaded.version, 1);
+    assert_eq!(uploaded.senders.len(), WRITER_COUNT);
+    assert_eq!(
+        uploaded
+            .senders
+            .values()
+            .map(|s| s.received_kvs.unwrap())
+            .sum::<usize>(),
+        raw_kvs
+    );
 
     // Build.
     build(&scheduler, COMPRESSION_TYPE, DEFAULT_TIMEOUT).unwrap();
+    let statistics = scheduler.kv_statistics();
+    let sort_dropped: usize = statistics
+        .sort_dropped_kvs
+        .values()
+        .map(|n| n.unwrap())
+        .sum();
+    let build_dropped: usize = statistics
+        .build_dropped_kvs
+        .values()
+        .map(|n| n.unwrap())
+        .sum();
+    assert_eq!(raw_kvs, DATA_COUNT + sort_dropped + build_dropped);
+    assert_eq!(statistics.senders, uploaded.senders);
     let states = scheduler.states();
     assert_eq!(
         states.duplicated_entries.len(),
@@ -222,6 +251,52 @@ fn test_load_data(#[case] encryption_mode: TestEncryptionMode) {
 
     // Verify that a `table create` contains only one table id
     verify_table_creates(&cluster);
+
+    // Empty tasks and a single KV leave builders unused in the real dispatcher.
+    for data_count in [0, 1] {
+        let start_ts = block_on(load_data_ctx.pd.get_tso()).unwrap().into_inner();
+        let commit_ts = block_on(load_data_ctx.pd.get_tso()).unwrap().into_inner();
+        let (scheduler, worker_handle) = init_task(
+            LoadDataConfig {
+                kvpairs_worker_num: 1,
+                ..load_data_config.clone()
+            },
+            load_data_ctx.clone(),
+            start_ts,
+            commit_ts,
+        );
+        assert_eq!(
+            scheduler.kv_statistics().build_dropped_kvs,
+            HashMap::from([(0, None), (1, None)])
+        );
+        if data_count > 0 {
+            put_chunks(
+                &scheduler,
+                1,
+                data_count,
+                1,
+                |i| i_to_key_with_prefix(&table_key_prefix(6), i),
+                i_to_val,
+                |i| i.to_be_bytes().to_vec(),
+                DEFAULT_TIMEOUT,
+                |_| 0,
+            );
+        }
+        build(&scheduler, COMPRESSION_TYPE, DEFAULT_TIMEOUT).unwrap();
+        let statistics = scheduler.kv_statistics();
+        assert_eq!(
+            statistics.build_dropped_kvs,
+            HashMap::from([(0, Some(0)), (1, Some(0))])
+        );
+        assert_eq!(scheduler.states().total_kvs, data_count);
+        let recovered = scheduler
+            .checkpoint_store
+            .lock()
+            .unwrap()
+            .load_checkpoint_ctx();
+        assert_eq!(recovered.kv_statistics(), statistics);
+        cleanup(&scheduler, worker_handle);
+    }
 
     cluster.stop();
 }

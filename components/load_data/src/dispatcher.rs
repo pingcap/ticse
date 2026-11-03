@@ -259,6 +259,7 @@ impl Dispatcher {
                     if self.scheduler.is_canceled() || self.scheduler.is_finished() {
                         let flush_result = FlushResult {
                             flushed_chunk_ids: HashMap::default(),
+                            received_kvs: None,
                             canceled: self.scheduler.is_canceled(),
                             finished: self.scheduler.is_finished(),
                             error: self.scheduler.error_msg(),
@@ -503,12 +504,23 @@ impl Dispatcher {
             dup_entries.push(dup_entry);
         }
 
+        let unused_building_workers: Vec<_> = (0..self.building_worker_num)
+            .filter(|id| !self.building_worker_senders.contains_key(id))
+            .collect();
         let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
-        if let Err(err) = checkpoint_guard.set_ingested(dup_entries.clone()) {
+        if let Err(err) =
+            checkpoint_guard.set_ingested(dup_entries.clone(), &unused_building_workers)
+        {
             error!(
                 "{} dispatcher failed to update checkpoint state, error: {:?}",
                 self.task_ctx.task_id, err
             );
+            drop(checkpoint_guard);
+            self.scheduler.cancel(format!(
+                "{} dispatcher error: {:?}",
+                self.task_ctx.task_id, err
+            ));
+            return;
         }
         drop(checkpoint_guard);
         info!(

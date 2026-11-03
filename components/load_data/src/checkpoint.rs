@@ -17,6 +17,7 @@ use std::{
     fs,
     fs::OpenOptions,
     io::Write,
+    mem,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -33,7 +34,10 @@ use crate::{
     Error,
     kv::{DuplicateEntry, SstMeta},
     metrics::{LOAD_DATA_TASK_STATE, set_running_tasks_gauge},
-    task::{LoadTaskMsg, LoadTaskScheduler, LoadTaskStates, TaskContext},
+    task::{
+        LoadDataKvStatistics, LoadTaskMsg, LoadTaskScheduler, LoadTaskStates, SenderKvStatistics,
+        TaskContext,
+    },
 };
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -137,6 +141,11 @@ pub struct KvPairsWorkerCtx {
     pub l0_file_metas: Vec<FileMeta>,
     pub l1_file_metas: Vec<FileMeta>,
     pub duplicated_entries: Vec<DuplicateEntry>,
+    /// Cumulative raw KV counts at `flushed_chunk_ids`; absent for legacy
+    /// inputs.
+    pub received_kvs: Option<HashMap<u64, usize>>,
+    /// KVs actually discarded while producing the checkpointed L1 output.
+    pub sort_dropped_kvs: Option<usize>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
@@ -145,6 +154,8 @@ pub struct BuildingWorkerCtx {
     pub sst_metas: Vec<SstMeta>,
     pub duplicated_entries: Vec<DuplicateEntry>,
     pub ingested: bool,
+    /// KVs actually discarded by the final merge that produced `sst_metas`.
+    pub build_dropped_kvs: Option<usize>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
@@ -159,6 +170,10 @@ pub struct LoadDataCheckpointCtx {
     // KVPairsWorker & BuildingWorker
     kvpairs_workers_ctx: HashMap<u64 /* worker_id */, KvPairsWorkerCtx>,
     building_workers_ctx: HashMap<u64 /* worker_id */, BuildingWorkerCtx>,
+
+    // Fixed at task creation. Legacy checkpoints must not acquire partial counts
+    // after an upgrade and expose them as complete input statistics.
+    kv_statistics_version: u32,
 
     // common
     compression: u8,
@@ -190,6 +205,7 @@ impl LoadDataCheckpointCtx {
             error: "".to_string(),
             kvpairs_workers_ctx: HashMap::default(),
             building_workers_ctx: HashMap::default(),
+            kv_statistics_version: 1,
         }
     }
 
@@ -230,11 +246,56 @@ impl LoadDataCheckpointCtx {
     }
 
     pub fn get_kvpairs_worker_ctx(&mut self, worker_id: u64) -> &KvPairsWorkerCtx {
-        self.kvpairs_workers_ctx.entry(worker_id).or_default()
+        let enabled = self.kv_statistics_enabled();
+        self.kvpairs_workers_ctx
+            .entry(worker_id)
+            .or_insert_with(|| KvPairsWorkerCtx {
+                received_kvs: enabled.then(HashMap::new),
+                ..Default::default()
+            })
     }
 
     pub fn get_building_worker_ctx(&mut self, worker_id: u64) -> &BuildingWorkerCtx {
         self.building_workers_ctx.entry(worker_id).or_default()
+    }
+
+    /// Whether this task was created with input and deduplication statistics.
+    pub fn kv_statistics_enabled(&self) -> bool {
+        self.kv_statistics_version == 1
+    }
+
+    /// Returns a snapshot without creating missing worker or sender records.
+    pub fn kv_statistics(&self) -> LoadDataKvStatistics {
+        let mut senders = HashMap::new();
+        let mut sort_dropped_kvs = HashMap::new();
+        for (&worker_id, worker) in &self.kvpairs_workers_ctx {
+            for (&writer_id, &flushed_chunk_id) in &worker.flushed_chunk_ids {
+                let received_kvs = worker.received_kvs.as_ref().and_then(|counts| {
+                    counts
+                        .get(&writer_id)
+                        .copied()
+                        .or_else(|| (flushed_chunk_id == 0).then_some(0))
+                });
+                senders.insert(
+                    writer_id,
+                    SenderKvStatistics {
+                        flushed_chunk_id,
+                        received_kvs,
+                    },
+                );
+            }
+            sort_dropped_kvs.insert(worker_id, worker.sort_dropped_kvs);
+        }
+        LoadDataKvStatistics {
+            version: self.kv_statistics_version,
+            senders,
+            sort_dropped_kvs,
+            build_dropped_kvs: self
+                .building_workers_ctx
+                .iter()
+                .map(|(&id, worker)| (id, worker.build_dropped_kvs))
+                .collect(),
+        }
     }
 }
 
@@ -336,9 +397,40 @@ impl LocalFileCheckpointStorage {
         is_succ
     }
 
+    /// Persists the build boundary and known zero sort counts for unused
+    /// workers.
     pub fn update_build_msg(&mut self, compression_type: u8) -> Result<()> {
+        let previous_compression = self.checkpoint_ctx.compression;
+        let previous_state = self.checkpoint_ctx.state;
+        let mut empty_workers = vec![];
+        if self.checkpoint_ctx.kv_statistics_enabled() {
+            // Workers with no persisted input never receive a sort request. Save
+            // their known zero with the build boundary, including an empty task.
+            for (&id, worker) in &mut self.checkpoint_ctx.kvpairs_workers_ctx {
+                if worker.received_kvs.as_ref().is_some_and(HashMap::is_empty)
+                    && worker.flushed_chunk_ids.values().all(|&id| id == 0)
+                    && worker.l0_file_metas.is_empty()
+                    && worker.l1_file_metas.is_empty()
+                    && worker.sort_dropped_kvs.is_none()
+                {
+                    worker.sort_dropped_kvs = Some(0);
+                    empty_workers.push(id);
+                }
+            }
+        }
         self.checkpoint_ctx.compression = compression_type;
-        self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::BuildingSst)?;
+        if let Err(err) = self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::BuildingSst) {
+            self.checkpoint_ctx.compression = previous_compression;
+            self.checkpoint_ctx.state = previous_state;
+            for id in empty_workers {
+                self.checkpoint_ctx
+                    .kvpairs_workers_ctx
+                    .get_mut(&id)
+                    .unwrap()
+                    .sort_dropped_kvs = None;
+            }
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -388,57 +480,108 @@ impl LocalFileCheckpointStorage {
         self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::AddingChunks)
     }
 
+    /// Commits received counts with the matching chunk watermarks and L0 files.
     pub fn update_l0_flushed_info(
         &mut self,
         worker_id: u64,
         handled_chunk_ids: HashMap<u64, u64>,
+        received_kvs: Option<HashMap<u64, usize>>,
         mut l0_file_metas: Vec<FileMeta>,
         key_comm_prefix: Vec<u8>,
     ) -> Result<()> {
+        let previous_state = self.checkpoint_ctx.state;
         let worker_ctx = self
             .checkpoint_ctx
             .kvpairs_workers_ctx
             .get_mut(&worker_id)
             .unwrap();
-        worker_ctx.flushed_chunk_ids = handled_chunk_ids;
-        worker_ctx.key_comm_prefix = key_comm_prefix;
+        let previous_chunks = mem::replace(&mut worker_ctx.flushed_chunk_ids, handled_chunk_ids);
+        let previous_counts = mem::replace(&mut worker_ctx.received_kvs, received_kvs);
+        let previous_prefix = mem::replace(&mut worker_ctx.key_comm_prefix, key_comm_prefix);
+        let previous_file_count = worker_ctx.l0_file_metas.len();
         worker_ctx.l0_file_metas.append(&mut l0_file_metas);
 
-        self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::AddingChunks)
+        if let Err(err) = self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::AddingChunks) {
+            let worker = self
+                .checkpoint_ctx
+                .kvpairs_workers_ctx
+                .get_mut(&worker_id)
+                .unwrap();
+            worker.flushed_chunk_ids = previous_chunks;
+            worker.received_kvs = previous_counts;
+            worker.key_comm_prefix = previous_prefix;
+            worker.l0_file_metas.truncate(previous_file_count);
+            self.checkpoint_ctx.state = previous_state;
+            return Err(err);
+        }
+        Ok(())
     }
 
+    /// Commits the actual deduplication count with its L1 output, including
+    /// zero.
     pub fn update_l1_flushed_info(
         &mut self,
         worker_id: u64,
         l1_file_metas: Vec<FileMeta>,
         duplicated_entries: Vec<DuplicateEntry>,
+        sort_dropped_kvs: Option<usize>,
     ) -> Result<()> {
+        let previous_state = self.checkpoint_ctx.state;
         let worker_ctx = self
             .checkpoint_ctx
             .kvpairs_workers_ctx
             .get_mut(&worker_id)
             .unwrap();
-        worker_ctx.l1_file_metas = l1_file_metas;
-        worker_ctx.duplicated_entries = duplicated_entries;
+        let previous_files = mem::replace(&mut worker_ctx.l1_file_metas, l1_file_metas);
+        let previous_entries = mem::replace(&mut worker_ctx.duplicated_entries, duplicated_entries);
+        let previous_count = mem::replace(&mut worker_ctx.sort_dropped_kvs, sort_dropped_kvs);
 
-        self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::BuildingSst)
+        if let Err(err) = self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::BuildingSst) {
+            let worker = self
+                .checkpoint_ctx
+                .kvpairs_workers_ctx
+                .get_mut(&worker_id)
+                .unwrap();
+            worker.l1_file_metas = previous_files;
+            worker.duplicated_entries = previous_entries;
+            worker.sort_dropped_kvs = previous_count;
+            self.checkpoint_ctx.state = previous_state;
+            return Err(err);
+        }
+        Ok(())
     }
 
+    /// Commits the final merge's deduplication count with its SST output.
     pub fn update_sst_metas(
         &mut self,
         worker_id: u64,
         sst_metas: Vec<SstMeta>,
         duplicated_entries: Vec<DuplicateEntry>,
+        build_dropped_kvs: Option<usize>,
     ) -> Result<()> {
+        let previous_state = self.checkpoint_ctx.state;
         let worker_ctx = self
             .checkpoint_ctx
             .building_workers_ctx
             .get_mut(&worker_id)
             .unwrap();
 
-        worker_ctx.sst_metas = sst_metas;
-        worker_ctx.duplicated_entries = duplicated_entries;
-        self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::BuildingSst)
+        let previous_files = mem::replace(&mut worker_ctx.sst_metas, sst_metas);
+        let previous_entries = mem::replace(&mut worker_ctx.duplicated_entries, duplicated_entries);
+        let previous_count = mem::replace(&mut worker_ctx.build_dropped_kvs, build_dropped_kvs);
+        if let Err(err) = self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::BuildingSst) {
+            let worker = self
+                .checkpoint_ctx
+                .building_workers_ctx
+                .get_mut(&worker_id)
+                .unwrap();
+            worker.sst_metas = previous_files;
+            worker.duplicated_entries = previous_entries;
+            worker.build_dropped_kvs = previous_count;
+            self.checkpoint_ctx.state = previous_state;
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn set_worker_ingested(&mut self, worker_id: u64) -> Result<()> {
@@ -451,9 +594,48 @@ impl LocalFileCheckpointStorage {
         self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::IngestingSst)
     }
 
-    pub fn set_ingested(&mut self, duplicated_entries: Vec<DuplicateEntry>) -> Result<()> {
-        self.checkpoint_ctx.duplicated_entries = duplicated_entries;
-        self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::IngestedSst)
+    /// Commits task completion and known zero counts for unused builders with
+    /// no previously checkpointed output.
+    pub fn set_ingested(
+        &mut self,
+        duplicated_entries: Vec<DuplicateEntry>,
+        unused_building_workers: &[u64],
+    ) -> Result<()> {
+        let previous_state = self.checkpoint_ctx.state;
+        let previous_entries = mem::replace(
+            &mut self.checkpoint_ctx.duplicated_entries,
+            duplicated_entries,
+        );
+        let mut empty_workers = vec![];
+        if self.checkpoint_ctx.kv_statistics_enabled() {
+            for worker_id in unused_building_workers {
+                let worker = self
+                    .checkpoint_ctx
+                    .building_workers_ctx
+                    .get_mut(worker_id)
+                    .unwrap();
+                if !worker.ingested
+                    && worker.sst_metas.is_empty()
+                    && worker.build_dropped_kvs.is_none()
+                {
+                    worker.build_dropped_kvs = Some(0);
+                    empty_workers.push(*worker_id);
+                }
+            }
+        }
+        if let Err(err) = self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::IngestedSst) {
+            self.checkpoint_ctx.state = previous_state;
+            self.checkpoint_ctx.duplicated_entries = previous_entries;
+            for worker_id in empty_workers {
+                self.checkpoint_ctx
+                    .building_workers_ctx
+                    .get_mut(&worker_id)
+                    .unwrap()
+                    .build_dropped_kvs = None;
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -658,6 +840,7 @@ mod tests {
             .update_l0_flushed_info(
                 0,
                 handled_chunk_ids,
+                Some(HashMap::from([(1, 10), (2, 20), (3, 30)])),
                 l0_file_metas.clone(),
                 key_comm_prefix.clone(),
             )
@@ -682,7 +865,7 @@ mod tests {
             values: vec![],
         }];
         store
-            .update_l1_flushed_info(0, l1_file_metas.clone(), dup_entries.clone())
+            .update_l1_flushed_info(0, l1_file_metas.clone(), dup_entries.clone(), Some(0))
             .unwrap();
         let mut checkpoint_ctx = store.load_checkpoint_ctx();
         let worker_ctx = checkpoint_ctx.get_kvpairs_worker_ctx(0);
@@ -701,7 +884,7 @@ mod tests {
             keys: 3,
         }];
         store
-            .update_sst_metas(0, sst_metas.clone(), dup_entries.clone())
+            .update_sst_metas(0, sst_metas.clone(), dup_entries.clone(), Some(0))
             .unwrap();
         let mut checkpoint_ctx = store.load_checkpoint_ctx();
         let worker_ctx = checkpoint_ctx.get_building_worker_ctx(0);
@@ -715,10 +898,227 @@ mod tests {
         assert!(worker_ctx.ingested);
 
         // set_ingested
-        store.set_ingested(dup_entries.clone()).unwrap();
+        store.set_ingested(dup_entries.clone(), &[]).unwrap();
         let checkpoint_ctx = store.load_checkpoint_ctx();
         assert_eq!(LoadDataWorkerState::IngestedSst, checkpoint_ctx.get_state());
         assert_eq!(dup_entries, checkpoint_ctx.get_duplicated_entries());
+    }
+
+    #[test]
+    fn test_kv_statistics_checkpoint_failures_keep_committed_counts() {
+        let dir = TempDir::new().unwrap();
+        let mut checkpoint = LoadDataCheckpointCtx::new(TaskContext::default());
+        checkpoint.get_kvpairs_worker_ctx(0);
+        checkpoint.get_building_worker_ctx(0);
+        let mut store = LocalFileCheckpointStorage::new(checkpoint, dir.path().to_owned()).unwrap();
+        store.flush_checkpoint_ctx().unwrap();
+        let tmp = dir
+            .path()
+            .join(store.file_name.clone() + CHECKPOINT_TMP_FILE_SUFFIX);
+        let files = vec![FileMeta {
+            kv_count: 2,
+            ..Default::default()
+        }];
+
+        fs::create_dir(&tmp).unwrap();
+        let before = store.checkpoint_ctx.kv_statistics();
+        store
+            .update_l0_flushed_info(
+                0,
+                HashMap::from([(7, 1)]),
+                Some(HashMap::from([(7, 2)])),
+                files.clone(),
+                vec![],
+            )
+            .unwrap_err();
+        assert_eq!(store.checkpoint_ctx.kv_statistics(), before);
+        assert_eq!(store.load_checkpoint_ctx().kv_statistics(), before);
+        assert!(
+            store
+                .checkpoint_ctx
+                .get_kvpairs_worker_ctx(0)
+                .l0_file_metas
+                .is_empty()
+        );
+        assert_eq!(store.get_state(), LoadDataWorkerState::InitTask);
+        fs::remove_dir(&tmp).unwrap();
+        store
+            .update_l0_flushed_info(
+                0,
+                HashMap::from([(7, 1)]),
+                Some(HashMap::from([(7, 2)])),
+                files.clone(),
+                vec![],
+            )
+            .unwrap();
+
+        fs::create_dir(&tmp).unwrap();
+        let before = store.checkpoint_ctx.kv_statistics();
+        store
+            .update_l1_flushed_info(0, files.clone(), vec![], Some(1))
+            .unwrap_err();
+        assert_eq!(store.checkpoint_ctx.kv_statistics(), before);
+        assert_eq!(store.load_checkpoint_ctx().kv_statistics(), before);
+        assert!(
+            store
+                .checkpoint_ctx
+                .get_kvpairs_worker_ctx(0)
+                .l1_file_metas
+                .is_empty()
+        );
+        assert_eq!(store.get_state(), LoadDataWorkerState::AddingChunks);
+        fs::remove_dir(&tmp).unwrap();
+        store
+            .update_l1_flushed_info(0, files, vec![], Some(1))
+            .unwrap();
+
+        fs::create_dir(&tmp).unwrap();
+        let before = store.checkpoint_ctx.kv_statistics();
+        store
+            .update_sst_metas(0, vec![SstMeta::default()], vec![], Some(0))
+            .unwrap_err();
+        assert_eq!(store.checkpoint_ctx.kv_statistics(), before);
+        assert_eq!(store.load_checkpoint_ctx().kv_statistics(), before);
+        assert!(
+            store
+                .checkpoint_ctx
+                .get_building_worker_ctx(0)
+                .sst_metas
+                .is_empty()
+        );
+        fs::remove_dir(&tmp).unwrap();
+        store
+            .update_sst_metas(0, vec![SstMeta::default()], vec![], Some(0))
+            .unwrap();
+        let recovered = store.load_checkpoint_ctx().kv_statistics();
+        assert_eq!(recovered.senders[&7].received_kvs, Some(2));
+        assert_eq!(recovered.senders[&7].flushed_chunk_id, 1);
+        assert_eq!(recovered.sort_dropped_kvs[&0], Some(1));
+        assert_eq!(recovered.build_dropped_kvs[&0], Some(0));
+    }
+
+    #[test]
+    fn test_build_boundary_records_zero_for_workers_without_persisted_input() {
+        let dir = TempDir::new().unwrap();
+        let mut checkpoint = LoadDataCheckpointCtx::new(TaskContext::default());
+        checkpoint.get_kvpairs_worker_ctx(0);
+        checkpoint
+            .kvpairs_workers_ctx
+            .insert(1, KvPairsWorkerCtx::default());
+        checkpoint.kvpairs_workers_ctx.insert(
+            2,
+            KvPairsWorkerCtx {
+                received_kvs: Some(HashMap::new()),
+                flushed_chunk_ids: HashMap::from([(7, 1)]),
+                ..Default::default()
+            },
+        );
+        let mut store = LocalFileCheckpointStorage::new(checkpoint, dir.path().to_owned()).unwrap();
+        store.flush_checkpoint_ctx().unwrap();
+        let before = store.checkpoint_ctx.kv_statistics();
+        let tmp = dir
+            .path()
+            .join(store.file_name.clone() + CHECKPOINT_TMP_FILE_SUFFIX);
+        fs::create_dir(&tmp).unwrap();
+        store.update_build_msg(0).unwrap_err();
+        assert_eq!(store.checkpoint_ctx.kv_statistics(), before);
+        fs::remove_dir(&tmp).unwrap();
+        store.update_build_msg(0).unwrap();
+        let counts = store.load_checkpoint_ctx().kv_statistics().sort_dropped_kvs;
+        assert_eq!(counts[&0], Some(0));
+        assert_eq!(counts[&1], None);
+        assert_eq!(counts[&2], None);
+    }
+
+    #[test]
+    fn test_completion_commits_unused_builder_counts_and_rolls_back_on_failure() {
+        for version in [0, 1] {
+            let dir = TempDir::new().unwrap();
+            let mut checkpoint = LoadDataCheckpointCtx::new(TaskContext::default());
+            checkpoint.kv_statistics_version = version;
+            checkpoint.building_workers_ctx = HashMap::from([
+                (
+                    0,
+                    BuildingWorkerCtx {
+                        ingested: true,
+                        build_dropped_kvs: (version == 1).then_some(3),
+                        ..Default::default()
+                    },
+                ),
+                (1, BuildingWorkerCtx::default()),
+                (2, BuildingWorkerCtx::default()),
+                (
+                    3,
+                    BuildingWorkerCtx {
+                        sst_metas: vec![SstMeta::default()],
+                        ..Default::default()
+                    },
+                ),
+            ]);
+            let mut store =
+                LocalFileCheckpointStorage::new(checkpoint, dir.path().to_owned()).unwrap();
+            store.update_build_msg(0).unwrap();
+            let before = store.checkpoint_ctx.kv_statistics();
+            let entries = vec![DuplicateEntry {
+                key: "duplicate".to_owned(),
+                values: vec![],
+            }];
+
+            // A failed completion must keep both memory and disk at the build boundary.
+            let tmp = dir
+                .path()
+                .join(store.file_name.clone() + CHECKPOINT_TMP_FILE_SUFFIX);
+            fs::create_dir(&tmp).unwrap();
+            store.set_ingested(entries.clone(), &[1, 3]).unwrap_err();
+            assert_eq!(store.get_state(), LoadDataWorkerState::BuildingSst);
+            assert!(store.checkpoint_ctx.duplicated_entries.is_empty());
+            assert_eq!(store.checkpoint_ctx.kv_statistics(), before);
+            assert_eq!(store.load_checkpoint_ctx().kv_statistics(), before);
+
+            // Only a new-mode, unused builder without prior output becomes known zero.
+            fs::remove_dir(&tmp).unwrap();
+            store.set_ingested(entries.clone(), &[1, 3]).unwrap();
+            let recovered = store.load_checkpoint_ctx();
+            assert_eq!(recovered.get_state(), LoadDataWorkerState::IngestedSst);
+            assert_eq!(recovered.get_duplicated_entries(), entries);
+            let stats = recovered.kv_statistics();
+            assert_eq!(stats, store.checkpoint_ctx.kv_statistics());
+            assert_eq!(stats.build_dropped_kvs[&0], (version == 1).then_some(3));
+            assert_eq!(stats.build_dropped_kvs[&1], (version == 1).then_some(0));
+            assert_eq!(stats.build_dropped_kvs[&2], None);
+            assert_eq!(stats.build_dropped_kvs[&3], None);
+        }
+    }
+
+    #[test]
+    fn test_legacy_and_missing_kv_statistics_remain_unknown() {
+        let mut legacy = LocalFileCheckpointStorage::binary_to_checkpoint(
+            r#"{"kvpairs_workers_ctx":{"0":{"flushed_chunk_ids":{"7":1}}},
+            "building_workers_ctx":{"0":{"ingested":true}}}"#,
+        );
+        assert!(!legacy.kv_statistics_enabled());
+        assert_eq!(legacy.kv_statistics().senders[&7].received_kvs, None);
+        assert_eq!(legacy.kv_statistics().sort_dropped_kvs[&0], None);
+        assert_eq!(legacy.kv_statistics().build_dropped_kvs[&0], None);
+        assert_eq!(legacy.get_kvpairs_worker_ctx(1).received_kvs, None);
+        let roundtrip: LoadDataCheckpointCtx =
+            serde_json::from_slice(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(roundtrip.kv_statistics(), legacy.kv_statistics());
+
+        // Even a new-mode record with missing counts must not become known zero.
+        let mut current = LoadDataCheckpointCtx::new(TaskContext::default());
+        current.kvpairs_workers_ctx.insert(
+            0,
+            KvPairsWorkerCtx {
+                flushed_chunk_ids: HashMap::from([(7, 1)]),
+                ..Default::default()
+            },
+        );
+        current.get_kvpairs_worker_ctx(0);
+        assert_eq!(current.kv_statistics().senders[&7].received_kvs, None);
+        let old_flush: crate::task::FlushResult =
+            serde_json::from_str(r#"{"flushed-chunk-ids":{"7":1}}"#).unwrap();
+        assert_eq!(old_flush.received_kvs, None);
     }
 
     #[test]
