@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{cmp, collections::HashMap, sync::Arc};
+use std::{cmp, collections::HashMap, convert::TryFrom, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
@@ -38,7 +38,7 @@ fn verify_blob_checksum(checksum_type: u8, meta_slice: &[u8], data_slice: &[u8])
     }
 
     let checksum = LittleEndian::read_u32(meta_slice);
-    let got_checksum = ChecksumType::from(checksum_type).checksum(data_slice);
+    let got_checksum = ChecksumType::try_from(checksum_type)?.checksum(data_slice);
     if checksum != got_checksum {
         Err(Error::InvalidChecksum("blob checksum mismatch".to_owned()))
     } else {
@@ -1141,7 +1141,8 @@ mod tests {
             data[off..off + 4].copy_from_slice(&block_offset.to_le_bytes());
             if fix_checksum {
                 let index_end = footer.properties_offset as usize;
-                let checksum = ChecksumType::from(footer.checksum_type)
+                let checksum = ChecksumType::try_from(footer.checksum_type)
+                    .unwrap()
                     .checksum(&data[index_off + 4..index_end]);
                 data[index_off..index_off + 4].copy_from_slice(&checksum.to_le_bytes());
             }

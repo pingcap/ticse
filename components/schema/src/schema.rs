@@ -521,10 +521,7 @@ impl TryFrom<u8> for StorageClass {
             0 => Ok(StorageClass::Unspecified),
             1 => Ok(StorageClass::Standard),
             2 => Ok(StorageClass::Ia),
-            _ => {
-                debug_assert!(false, "Unknown storage class: {}", value);
-                Err(format!("Unknown storage class: {}", value))
-            }
+            _ => Err(format!("Unknown storage class: {}", value)),
         }
     }
 }
@@ -619,7 +616,13 @@ impl StorageClassSpec {
         if ver != STORAGE_CLASS_SPEC_FORMAT_VER {
             return Err(box_err!("invalid version: {}", ver));
         }
+        if buf.len() < U32_SIZE {
+            return Err(box_err!("truncated storage class rule count"));
+        }
         let len = buf.get_u32_le() as usize;
+        if len > buf.len() / (U8_SIZE + U64_SIZE) {
+            return Err(box_err!("truncated storage class rules"));
+        }
         let mut rules = Vec::with_capacity(len);
         for _ in 0..len {
             let tier = StorageClass::try_from(buf.get_u8())
@@ -731,17 +734,21 @@ impl StorageClassSpec {
         (tier, transitions)
     }
 
-    pub fn from_schema_pb(schema: &kvenginepb::Schema) -> Self {
-        let keys = schema.get_keys();
-        let vals = schema.get_values();
-        for i in 0..keys.len() {
-            let key = &keys[i];
-            let val = &vals[i];
+    /// Decodes schema properties, rejecting malformed storage class metadata.
+    pub fn from_schema_pb(schema: &kvenginepb::Schema) -> Result<Self> {
+        Self::from_properties(schema.get_keys(), schema.get_values())
+    }
+
+    fn from_properties(keys: &[String], values: &[Vec<u8>]) -> Result<Self> {
+        if keys.len() != values.len() {
+            return Err(box_err!("schema property keys and values differ in length"));
+        }
+        for (key, value) in keys.iter().zip(values) {
             if key == STORAGE_CLASS_KEY {
-                return Self::unmarshal(Some(val.as_slice()));
+                return Self::try_unmarshal(Some(value));
             }
         }
-        Self::default()
+        Ok(Self::default())
     }
 
     pub fn apply_to_schema_pb(&self, schema: &mut kvenginepb::Schema) {
@@ -749,17 +756,10 @@ impl StorageClassSpec {
         schema.mut_values().push(self.marshal());
     }
 
-    pub fn from_partition_pb(partition: &kvenginepb::Partition) -> Self {
-        let keys = partition.get_keys();
-        let vals = partition.get_values();
-        for i in 0..keys.len() {
-            let key = &keys[i];
-            let val = &vals[i];
-            if key == STORAGE_CLASS_KEY {
-                return Self::unmarshal(Some(val.as_slice()));
-            }
-        }
-        Self::default()
+    /// Decodes partition properties, rejecting malformed storage class
+    /// metadata.
+    pub fn from_partition_pb(partition: &kvenginepb::Partition) -> Result<Self> {
+        Self::from_properties(partition.get_keys(), partition.get_values())
     }
 
     pub fn apply_to_partition_pb(&self, partition: &mut kvenginepb::Partition) {
