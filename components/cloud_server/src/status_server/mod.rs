@@ -17,7 +17,10 @@ use std::{
     time::Duration,
 };
 
-use api_version::{ApiV2, api_v2::TXN_KEY_PREFIX};
+use api_version::{
+    ApiV2,
+    api_v2::{MAX_KEYSPACE_ID, TXN_KEY_PREFIX},
+};
 use builtin_dfs::BuiltinDfsFileMeta;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use collections::{HashMap, HashMapExt, HashSet};
@@ -3562,9 +3565,11 @@ impl StatusServer {
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
         let keyspace_id = match get_uint_param(&query_pairs, "keyspace_id") {
-            Some(keyspace_id) => keyspace_id,
-            None => {
-                return Ok(bad_request_resp("keyspace_id not found"));
+            Some(keyspace_id) if keyspace_id <= u64::from(MAX_KEYSPACE_ID) => keyspace_id as u32,
+            _ => {
+                return Ok(bad_request_resp(&format!(
+                    "keyspace_id must be between 0 and {MAX_KEYSPACE_ID}",
+                )));
             }
         };
         let file_id = match get_uint_param(&query_pairs, "file_id") {
@@ -3580,7 +3585,12 @@ impl StatusServer {
                 return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, msg));
             }
         };
-        let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id as u32);
+        if schema_file.get_keyspace_id() != keyspace_id {
+            return Ok(bad_request_resp(
+                "schema file keyspace_id does not match request",
+            ));
+        }
+        let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
         let (callback, future) = paired_future_callback();
         router.send_store_msg(StoreMsg::GetRegionsInRange {
             start,
