@@ -607,23 +607,25 @@ class GroupedProfileTests(unittest.TestCase):
                                {'id':rid*10+5,'store_id':5,'is_witness':True}]}
                      for rid in range(100,106)]
             accepted=[]
-            pending=[False]
+            pending=[]
+            observed_pending=[]
 
             def pd(path,method='GET',body=None):
                 self.assertEqual(path,'/pd/api/v1/operators')
                 if method=='GET':
-                    if pending[0]:
-                        pending[0]=False
+                    if pending:
+                        body=pending.pop(0)
+                        region=next(r for r in regions if r['id']==body['region_id'])
+                        peer=next(p for p in region['peers'] if p['store_id']==body['from_store_id'])
+                        peer['store_id']=body['to_store_id']
+                        observed_pending.append(body)
                         return [{'region_id':accepted[-1]['region_id']}]
                     return []
                 self.assertEqual(method,'POST')
                 self.assertEqual(body['name'],'transfer-peer')
                 self.assertEqual(set(body),{'name','region_id','from_store_id','to_store_id'})
-                region=next(r for r in regions if r['id']==body['region_id'])
-                peer=next(p for p in region['peers'] if p['store_id']==body['from_store_id'])
-                peer['store_id']=body['to_store_id']
                 accepted.append(body)
-                pending[0]=True
+                pending.append(body)
                 if len(accepted)==1:
                     raise RuntimeError('response lost after PD accepted operator')
                 return None
@@ -648,6 +650,7 @@ class GroupedProfileTests(unittest.TestCase):
                 result=exp.balance_full_peer_density('balanced',range(100,106))
             self.assertEqual(result['peer_counts'],{'1':3,'2':3,'3':3,'4':3,'5':6})
             self.assertEqual(len(accepted),6)
+            self.assertEqual(len(observed_pending),6)
             self.assertEqual(len({(body['region_id'],body['from_store_id'])
                                   for body in accepted}),6)
             self.assertEqual(accepted.count(accepted[0]),1)

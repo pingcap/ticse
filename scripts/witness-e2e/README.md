@@ -142,6 +142,10 @@ Only empty successful JSON GET transport replies have bounded observation
 retries; mutations are never automatically replayed. A failed recovery captures
 a bounded redacted W log tail before restoring faults. Missing diagnostics never
 turn a failed recovery into a pass.
+Non-success HTTP responses retain their status and a bounded redacted body in
+private local artifacts; exception messages contain the artifact path only.
+Full peer balancing records each move before submission and drains existing
+operators before replanning, including after a lost mutation response.
 
 TiKV's existing `.github/workflows/cd.yml` accepts `workflow_dispatch` on the
 feature branch and publishes

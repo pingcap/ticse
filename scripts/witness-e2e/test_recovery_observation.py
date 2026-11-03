@@ -3,11 +3,14 @@
 """Keep outage observations and follower-lag premises independently verifiable."""
 
 import contextlib
+import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
+from urllib.error import HTTPError
 
 import test_harness as fixtures
 
@@ -50,6 +53,44 @@ class RecoveryObservationTests(unittest.TestCase):
             with mock.patch.object(e, 'remote', return_value='') as remote:
                 self.assertEqual(e.http('http://owned/metrics', json_response=False), '')
             remote.assert_called_once()
+
+    def test_http_error_is_retained_privately_without_replaying_the_request(self):
+        for method in ('GET', 'POST', 'DELETE'):
+            with self.subTest(method=method), tempfile.TemporaryDirectory() as raw:
+                e = self.experiment(Path(raw))
+                response = fixtures.run.HTTP_ERROR_PREFIX + json.dumps({
+                    'status': 500, 'body': 'operator rejected test-secret', 'truncated': False})
+                with mock.patch.object(e, 'remote', return_value=response) as remote, \
+                        mock.patch.dict(os.environ, {'WITNESS_SQL_PASSWORD': 'test-secret'}), \
+                        self.assertRaisesRegex(RuntimeError, f'HTTP 500 {method} /operators; response saved') as error:
+                    e.http('http://owned/operators?token=private-query', method, {'password': 'private-request'})
+                remote.assert_called_once()
+                artifacts = list((e.directory / 'artifacts/http-errors').glob('*.json'))
+                self.assertEqual(len(artifacts), 1)
+                artifact = artifacts[0]
+                self.assertEqual(artifact.stat().st_mode & 0o777, 0o600)
+                proof = json.loads(artifact.read_text())
+                self.assertEqual(proof['status'], 500)
+                self.assertEqual(proof['path'], '/operators')
+                self.assertEqual(proof['body'], 'operator rejected [redacted]')
+                for secret in ('test-secret', 'private-query', 'private-request'):
+                    self.assertNotIn(secret, artifact.read_text())
+                    self.assertNotIn(secret, str(error.exception))
+
+    def test_remote_http_error_capture_is_bounded_and_reports_truncation(self):
+        payload = {'url': 'http://owned/operators', 'method': 'POST', 'body': {},
+                   'timeout': 10, 'error_prefix': fixtures.run.HTTP_ERROR_PREFIX}
+        failure = HTTPError(payload['url'], 500, 'rejected', {}, io.BytesIO(b'x' * 9000))
+        output = io.StringIO()
+        with mock.patch('sys.stdin', io.StringIO(json.dumps(payload))), \
+                contextlib.redirect_stdout(output), \
+                mock.patch('urllib.request.urlopen', side_effect=failure) as request:
+            exec(compile(fixtures.run.HTTP_SCRIPT, '<HTTP_SCRIPT>', 'exec'), {})
+        request.assert_called_once()
+        text = output.getvalue()
+        self.assertTrue(text.startswith(fixtures.run.HTTP_ERROR_PREFIX))
+        proof = json.loads(text[len(fixtures.run.HTTP_ERROR_PREFIX):])
+        self.assertEqual(proof, {'status': 500, 'body': 'x' * 8192, 'truncated': True})
 
     def test_failed_diagnostic_collection_preserves_the_original_failure(self):
         with tempfile.TemporaryDirectory() as raw:

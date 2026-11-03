@@ -43,13 +43,18 @@ NODE_TOPOLOGY_LABELS = ("topology.kubernetes.io/region", "topology.kubernetes.io
                         "failure-domain.beta.kubernetes.io/region",
                         "failure-domain.beta.kubernetes.io/zone")
 NODE_RESOURCE_FIELDS = ("cpu", "memory", "ephemeral-storage", "pods")
+HTTP_ERROR_PREFIX = "witness-http-error:"
 HTTP_SCRIPT = r'''
-import json,sys,urllib.request
+import json,sys,urllib.error,urllib.request
 p=json.load(sys.stdin)
 body=p.get('body')
 q=urllib.request.Request(p['url'],data=None if body is None else json.dumps(body).encode(),method=p['method'],headers={'Content-Type':'application/json'})
-with urllib.request.urlopen(q,timeout=p['timeout']) as r:
- print(r.read().decode() or 'null')
+try:
+ with urllib.request.urlopen(q,timeout=p['timeout']) as r:
+  print(r.read().decode() or 'null')
+except urllib.error.HTTPError as error:
+ body=error.read(8193)
+ print(p['error_prefix']+json.dumps({'status':error.code,'body':body[:8192].decode(errors='replace'),'truncated':len(body)>8192}))
 '''
 REGION_INVENTORY_SCRIPT = r'''
 import gzip,json,sys,urllib.request
@@ -1114,7 +1119,17 @@ class Experiment:
         attempts = 3 if method == "GET" and json_response else 1
         for attempt in range(attempts):
             text = self.remote(HTTP_SCRIPT, {"url": url, "method": method,
-                                             "body": body, "timeout": timeout})
+                                             "body": body, "timeout": timeout,
+                                             "error_prefix": HTTP_ERROR_PREFIX})
+            if text.startswith(HTTP_ERROR_PREFIX):
+                error = json.loads(text[len(HTTP_ERROR_PREFIX):])
+                path = urllib.parse.urlsplit(url).path
+                artifact = f"artifacts/http-errors/{time.time_ns()}.json"
+                self.save(artifact, {"at": utc(), "method": method, "path": path,
+                                     "status": error["status"],
+                                     "body": self.redact_text(error["body"]),
+                                     "truncated": error["truncated"]})
+                raise RuntimeError(f"HTTP {error['status']} {method} {path}; response saved in {artifact}")
             if text.strip() or attempts == 1:
                 return json.loads(text) if json_response else text
             if attempt + 1 < attempts:
@@ -1896,6 +1911,13 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
         try:
             while True:
                 def complete_layout():
+                    operators = self.pd("/pd/api/v1/operators")
+                    if not isinstance(operators, list):
+                        raise RuntimeError("PD returned an invalid operator inventory")
+                    # An accepted move can still be absent from membership
+                    # after its response was lost. Drain it before replanning.
+                    if operators:
+                        return None
                     regions = self.region_inventory()
                     return regions if all(self.compatible(region) for region in regions) else None
 
@@ -1909,6 +1931,8 @@ if test -f "/tmp/witness-rto-$1-ready"; then echo ready; else echo waiting; fi""
                         raise RuntimeError("Full peer counts changed during balanced census")
                     return census
                 for move in moves:
+                    self.record("density-full-peer-move-intent", density_label=density_label,
+                                **move)
                     self.pd("/pd/api/v1/operators", "POST", {
                         "name": "transfer-peer", "region_id": move["region_id"],
                         "from_store_id": move["from_store_id"],
