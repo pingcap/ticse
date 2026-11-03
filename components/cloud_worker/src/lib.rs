@@ -1134,10 +1134,6 @@ pub struct Config {
     /// remaining budget.
     pub memory_upper_threshold: AbsoluteOrPercentSize,
 
-    /// Absolute time limit for admitting and receiving one HTTP coprocessor
-    /// body.
-    pub cop_request_body_timeout: ReadableDuration,
-
     /// Hard upper bound on heap-resident SST `Bytes` flowing through the
     /// cop-worker IA-disabled read path. When this budget is reached, new
     /// downloads wait with backoff; if the wait budget is exhausted, the
@@ -1254,7 +1250,6 @@ impl Default for Config {
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,
             memory_upper_threshold: AbsoluteOrPercentSize::Percent(80.0),
-            cop_request_body_timeout: ReadableDuration::secs(60),
             // Only the IA-disabled tikv-worker honors this quota; it never fills
             // the cop block cache, so 80% is a safe bound that keeps memory
             // utilization high.
@@ -1325,9 +1320,6 @@ impl Config {
     }
 
     pub fn validate(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        if self.cop_request_body_timeout.0.is_zero() {
-            return Err("cop-request-body-timeout must be positive".into());
-        }
         coprocessor_pool::pool_config(
             self.coprocessor_fairness,
             1,

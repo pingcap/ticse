@@ -875,8 +875,8 @@ mod tests {
         });
     }
 
-    #[tokio::test]
-    async fn test_remote_batch_response_size_includes_unmerged_children() {
+    #[test]
+    fn test_remote_batch_response_size_includes_unmerged_children() {
         let mut response = kvproto::coprocessor::Response::default();
         response.set_data(vec![1, 2]);
         let mut child = kvproto::coprocessor::StoreBatchTaskResponse::default();
@@ -884,14 +884,6 @@ mod tests {
         response.set_batch_responses(vec![child].into());
 
         assert_eq!(remote_batch_response_data_bytes(&response), 5);
-        let expected = response.write_to_bytes().unwrap();
-        let limiter = MemoryLimiter::new(1, None);
-        let response = make_coprocessor_response(&response, &limiter).unwrap();
-        assert_eq!(limiter.used(), expected.len() as u64);
-        let data = hyper::body::to_bytes(response.into_body()).await.unwrap();
-        assert_eq!(data.as_ref(), expected);
-        drop(data);
-        assert_eq!(limiter.used(), 0);
     }
 
     fn run_batch_execution_branch(execute_serially: bool) -> usize {

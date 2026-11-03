@@ -709,7 +709,6 @@ async fn read_coprocessor_body(
     mut body: Body,
     limiter: &MemoryLimiter,
     ia_ctx: &IaCtx,
-    timeout: Duration,
 ) -> Result<Bytes, Response<Body>> {
     let receive = async {
         let (received, length) = match body.size_hint().exact() {
@@ -717,7 +716,7 @@ async fn read_coprocessor_body(
             None => {
                 // Older HTTPS clients lose the size hint in their body bridge.
                 // Bound reception, then charge before decoding or queuing.
-                let data = collect_coprocessor_body(&mut body, None, limiter.capacity()).await?;
+                let data = collect_coprocessor_body(&mut body, limiter.capacity()).await?;
                 let length = data.len() as u64;
                 (Some(data), length)
             }
@@ -742,34 +741,32 @@ async fn read_coprocessor_body(
         })?;
         let data = match received {
             Some(data) => data,
-            None => collect_coprocessor_body(&mut body, Some(length), length).await?,
+            None => collect_coprocessor_body(&mut body, length).await?,
         };
         Ok(Bytes::from_owner(CoprocessorBuffer {
             data,
             _memory_guard: memory_guard,
         }))
     };
-    tokio::time::timeout(timeout, receive).await.map_err(|_| {
-        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
-            .body_read_timeout
-            .inc();
-        crate::common::make_response(StatusCode::SERVICE_UNAVAILABLE, "body read timeout")
-    })?
+    tokio::time::timeout(DEFAULT_COP_TIMEOUT, receive)
+        .await
+        .map_err(|_| {
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
+                .body_read_timeout
+                .inc();
+            crate::common::make_response(StatusCode::SERVICE_UNAVAILABLE, "body read timeout")
+        })?
 }
 
-async fn collect_coprocessor_body(
-    body: &mut Body,
-    length: Option<u64>,
-    limit: u64,
-) -> Result<Bytes, Response<Body>> {
+async fn collect_coprocessor_body(body: &mut Body, limit: u64) -> Result<Bytes, Response<Body>> {
+    let length = body.size_hint().exact();
     let mut first = Bytes::new();
-    let mut buffer: Option<Vec<u8>> = None;
-    let mut received = 0;
+    let mut buffer = Vec::new();
     while let Some(chunk) = body.data().await {
         let chunk = chunk.map_err(|_| {
             crate::common::make_response(StatusCode::BAD_REQUEST, "failed to read request body")
         })?;
-        if chunk.len() as u64 > limit - received {
+        if chunk.len() as u64 > limit - (first.len() + buffer.len()) as u64 {
             let status = if length.is_some() {
                 StatusCode::BAD_REQUEST
             } else {
@@ -781,15 +778,13 @@ async fn collect_coprocessor_body(
                 "request body exceeds length limit",
             ));
         }
-        received += chunk.len() as u64;
         if chunk.is_empty() {
             continue;
         }
-        if buffer.is_none() && first.is_empty() {
+        if buffer.is_empty() && first.is_empty() {
             first = chunk;
             continue;
         }
-        let buffer = buffer.get_or_insert_with(Vec::new);
         let reservation = if let Some(length) = length {
             let capacity = usize::try_from(length).unwrap_or(usize::MAX);
             buffer.try_reserve_exact(capacity - buffer.len())
@@ -809,13 +804,18 @@ async fn collect_coprocessor_body(
         first = Bytes::new();
         buffer.extend_from_slice(&chunk);
     }
-    if length.is_some_and(|length| received != length) {
+    let data = if buffer.is_empty() {
+        first
+    } else {
+        buffer.into()
+    };
+    if length.is_some_and(|length| data.len() as u64 != length) {
         return Err(crate::common::make_response(
             StatusCode::BAD_REQUEST,
             "body length mismatch",
         ));
     }
-    Ok(buffer.map(Bytes::from).unwrap_or(first))
+    Ok(data)
 }
 
 async fn handle_coprocessor(
@@ -828,14 +828,7 @@ async fn handle_coprocessor(
         REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
         return Ok(memory_pressure_response());
     }
-    let body = match read_coprocessor_body(
-        body,
-        &ctx.memory_limiter,
-        &ctx.ia_ctx,
-        ctx.config.cop_request_body_timeout.0,
-    )
-    .await
-    {
+    let body = match read_coprocessor_body(body, &ctx.memory_limiter, &ctx.ia_ctx).await {
         Ok(body) => body,
         Err(response) => {
             if response.status().is_server_error() {
@@ -1673,44 +1666,12 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn test_coprocessor_chunked_body_is_bounded_and_charged() {
-        for capacity in [5, 6] {
-            let limiter = MemoryLimiter::new(capacity, None);
-            let body = Body::wrap_stream(futures::stream::iter([
-                Ok::<_, std::io::Error>(Bytes::from_static(b"ab")),
-                Ok(Bytes::from_static(b"cdef")),
-            ]));
-            let result = read_coprocessor_body(
-                body,
-                &limiter,
-                &IaCtx::disabled(&Default::default()),
-                Duration::from_secs(5),
-            )
-            .await;
-            if capacity == 6 {
-                let body = result.unwrap();
-                assert_eq!(body.as_ref(), b"abcdef");
-                assert_eq!(limiter.used(), 6);
-                drop(body);
-            } else {
-                assert_eq!(
-                    result.unwrap_err().status(),
-                    StatusCode::SERVICE_UNAVAILABLE
-                );
-            }
-            assert_eq!(limiter.used(), 0);
-        }
-    }
-
     #[test]
     fn test_coprocessor_body_reclaims_cache_but_preserves_reader_charges() {
         use kvengine::{
             dfs::{FileType, InMemFs, Options},
             ia::{types::FileSegmentIdent, util::IaConfig},
         };
-        use tikv_util::config::ReadableSize;
-
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let timeout = Duration::from_secs(5);
         for (pinned, chunked) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -1749,12 +1710,7 @@ mod tests {
                     .await
                     .unwrap();
                 manager.flush_tasks(timeout).await.unwrap();
-                let reader = if pinned {
-                    Some(reader)
-                } else {
-                    drop(reader);
-                    None
-                };
+                let reader = pinned.then_some(reader);
                 assert_eq!(limiter.used(), 8);
 
                 // The body needs four bytes beyond the idle headroom. Cache
@@ -1765,7 +1721,7 @@ mod tests {
                 } else {
                     body
                 };
-                let result = read_coprocessor_body(body, &limiter, &ia_ctx, timeout).await;
+                let result = read_coprocessor_body(body, &limiter, &ia_ctx).await;
                 if pinned {
                     assert_eq!(
                         result.unwrap_err().status(),
@@ -1795,6 +1751,11 @@ mod tests {
             let limiter = MemoryLimiter::new(1, None);
             let mut message = kvproto::coprocessor::Response::default();
             message.set_data((0..size).map(|i| (i % 251) as u8).collect());
+            if size == 128 {
+                let mut child = kvproto::coprocessor::StoreBatchTaskResponse::default();
+                child.set_data(vec![1, 2, 3]);
+                message.mut_batch_responses().push(child);
+            }
             let expected = message.write_to_bytes().unwrap();
             let length = expected.len();
             // Completed work is delivered even above capacity. New work is

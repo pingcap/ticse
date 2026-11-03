@@ -726,6 +726,20 @@ impl WorkerHttpFixture {
         )
     }
 
+    fn worker_config(&self) -> &cloud_worker::Config {
+        self.cluster.tikv_worker_configs().values().next().unwrap()
+    }
+
+    fn restart_with_memory_limit(&mut self, capacity: u64) -> cloud_worker::CloudWorker {
+        let mut config = self.worker_config().clone();
+        self.cluster.stop_tikv_workers();
+        config.memory_upper_threshold = ReadableSize(capacity).into();
+        let mut worker =
+            cloud_worker::CloudWorker::new(config, None, 4, self.cluster.get_pure_pd_client());
+        worker.start();
+        worker
+    }
+
     fn send(&self, keyspace: u32) -> tokio::task::JoinHandle<(http::StatusCode, bytes::Bytes)> {
         self.send_with_accept(keyspace, false)
     }
@@ -735,11 +749,15 @@ impl WorkerHttpFixture {
         keyspace: u32,
         accept_pb: bool,
     ) -> tokio::task::JoinHandle<(http::StatusCode, bytes::Bytes)> {
-        let body = self.body(keyspace);
-        let url = format!(
-            "http://{}/coprocessor",
-            self.cluster.tikv_worker_endpoints()[0]
-        );
+        self.send_body(hyper::Body::from(self.body(keyspace)), accept_pb)
+    }
+
+    fn send_body(
+        &self,
+        body: hyper::Body,
+        accept_pb: bool,
+    ) -> tokio::task::JoinHandle<(http::StatusCode, bytes::Bytes)> {
+        let url = format!("http://{}/coprocessor", self.worker_config().addr);
         self.runtime.spawn(async move {
             let mut request = http::Request::post(url);
             if accept_pb {
@@ -747,7 +765,7 @@ impl WorkerHttpFixture {
                     request.header(http::header::ACCEPT, tikv_util::http::CONTENT_TYPE_PROTOBUF);
             }
             let response = hyper::Client::new()
-                .request(request.body(hyper::Body::from(body)).unwrap())
+                .request(request.body(body).unwrap())
                 .await
                 .unwrap();
             let status = response.status();
@@ -760,10 +778,13 @@ impl WorkerHttpFixture {
 
     fn connect(&self, keyspace: u32) -> tokio::net::TcpStream {
         let body = self.body(keyspace);
-        let addr = self.cluster.tikv_worker_endpoints()[0].clone();
+        let addr = self.worker_config().addr.clone();
         self.runtime.block_on(async move {
             use tokio::io::AsyncWriteExt;
-            let mut stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            // Keep large responses pending when the test stops reading.
+            socket.set_recv_buffer_size(32 * 1024).unwrap();
+            let mut stream = socket.connect(addr.parse().unwrap()).await.unwrap();
             let headers = format!(
                 "POST /coprocessor HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\n\r\n",
                 addr,
@@ -999,58 +1020,51 @@ fn test_http_worker_idle_pool_runs_queue_maintenance() {
 fn test_http_worker_body_and_snapshot_share_memory_budget() {
     for fairness in [false, true] {
         let mut fixture = WorkerHttpFixture::new(fairness, WorkerSnapshot::Memtable, 2);
-        let mut config = fixture
-            .cluster
-            .tikv_worker_configs()
-            .values()
-            .next()
-            .unwrap()
-            .clone();
-        fixture.cluster.stop_tikv_workers();
         let body_size = fixture.body(1).len() as u64;
         let memtable_size = fixture.requests[0].1.len() as u64;
         assert!(memtable_size > 0);
 
-        // The body fits, but snapshot admission must fail without waiting for
-        // the body to release its reservation. Cover old clients' chunked
-        // framing as well as known lengths in both fairness modes.
+        // Reject oversized bodies, then verify that a body which fits still
+        // leaves its reservation charged during snapshot admission. Cover
+        // both known lengths and old clients' chunked framing.
         for (capacity, expected, chunked) in [
+            (body_size - 1, http::StatusCode::SERVICE_UNAVAILABLE, false),
             (body_size, http::StatusCode::SERVICE_UNAVAILABLE, false),
             (body_size + memtable_size, http::StatusCode::OK, false),
+            (body_size - 1, http::StatusCode::SERVICE_UNAVAILABLE, true),
             (body_size, http::StatusCode::SERVICE_UNAVAILABLE, true),
             (body_size + memtable_size, http::StatusCode::OK, true),
         ] {
-            config.memory_upper_threshold = ReadableSize(capacity).into();
-            let mut worker = cloud_worker::CloudWorker::new(
-                config.clone(),
-                None,
-                4,
-                fixture.cluster.get_pure_pd_client(),
-            );
-            worker.start();
-            let url = format!("http://{}/coprocessor", worker.addr());
-            let body = fixture.body(1);
+            let worker = fixture.restart_with_memory_limit(capacity);
+            let mut body = fixture.body(1);
             let body = if chunked {
-                hyper::Body::wrap_stream(futures::stream::iter([Ok::<_, std::io::Error>(body)]))
+                let tail = body.split_off(body.len() / 2);
+                hyper::Body::wrap_stream(futures::stream::iter([
+                    Ok::<_, std::io::Error>(body),
+                    Ok(tail),
+                ]))
             } else {
                 hyper::Body::from(body)
             };
+            let failures = remote_cop_outcomes("dag", "failure");
             let response = fixture.runtime.block_on(async {
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    let response = hyper::Client::new()
-                        .request(http::Request::post(url).body(body).unwrap())
-                        .await
-                        .unwrap();
-                    let status = response.status();
-                    hyper::body::to_bytes(response.into_body()).await.unwrap();
-                    status
-                })
-                .await
+                tokio::time::timeout(Duration::from_secs(5), fixture.send_body(body, false))
+                    .await
+                    .unwrap()
+                    .unwrap()
             });
             let used = worker_gauge("tikv_worker_memory_limiter_current_used");
             worker.shutdown();
-            assert_eq!(response.unwrap(), expected, "fairness={fairness}");
+            assert_eq!(
+                response.0, expected,
+                "fairness={fairness}, chunked={chunked}"
+            );
             assert_eq!(used, 0.0, "reservation retained after response");
+            assert_eq!(
+                remote_cop_outcomes("dag", "failure") - failures,
+                if capacity == body_size { 1.0 } else { 0.0 },
+                "an exactly fitting body must reach snapshot admission"
+            );
         }
     }
 }
@@ -1219,37 +1233,17 @@ fn test_http_worker_slow_responses_charge_memory_without_holding_permits() {
         mpsc,
     };
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
 
     for fairness in [false, true] {
         let mut fixture = WorkerHttpFixture::new(fairness, WorkerSnapshot::Memtable, 2);
-        let configs = fixture.cluster.tikv_worker_configs();
-        let mut config = configs.values().next().unwrap().clone();
-        fixture.cluster.stop_tikv_workers();
         let request = &mut fixture.requests[0].0;
         let mut dag = tipb::DagRequest::default();
         dag.merge_from_bytes(request.get_data()).unwrap();
         dag.set_output_offsets(vec![1; 50_000]);
         request.set_data(dag.write_to_bytes().unwrap());
-        let body = fixture.body(1);
-        let capacity = body.len() as u64 * 4;
-        config.memory_upper_threshold = ReadableSize(capacity).into();
-        let mut worker =
-            cloud_worker::CloudWorker::new(config, None, 4, fixture.cluster.get_pure_pd_client());
-        worker.start();
-        let addr = worker.addr().to_owned();
-        let post = |body: Vec<u8>| {
-            let url = format!("http://{addr}/coprocessor");
-            fixture.runtime.spawn(async move {
-                let request = http::Request::post(url)
-                    .body(hyper::Body::from(body))
-                    .unwrap();
-                let response = hyper::Client::new().request(request).await.unwrap();
-                let status = response.status();
-                hyper::body::to_bytes(response.into_body()).await.unwrap();
-                status
-            })
-        };
+        let capacity = fixture.body(1).len() as u64 * 4;
+        let worker = fixture.restart_with_memory_limit(capacity);
         let gate = OperationGate::new();
         let paused = gate.0.clone();
         let encoders = Arc::new(AtomicUsize::new(0));
@@ -1266,22 +1260,10 @@ fn test_http_worker_slow_responses_charge_memory_without_holding_permits() {
         // Admit a waiter while both execution slots are still encoding.
         let mut held = Vec::new();
         for _ in 0..2 {
-            let stream = fixture.runtime.block_on(async {
-                let socket = tokio::net::TcpSocket::new_v4().unwrap();
-                socket.set_recv_buffer_size(32 * 1024).unwrap();
-                let mut stream = socket.connect(addr.parse().unwrap()).await.unwrap();
-                let headers = format!(
-                    "POST /coprocessor HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n",
-                    body.len(),
-                );
-                stream.write_all(headers.as_bytes()).await.unwrap();
-                stream.write_all(&body).await.unwrap();
-                stream
-            });
-            held.push(stream);
+            held.push(fixture.connect(1));
             entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         }
-        let waiting = post(fixture.body(2));
+        let waiting = fixture.send(2);
         must_wait(
             || worker_gauge("tikv_worker_limiter_waiting_requests_counter") == 1.0,
             5,
@@ -1301,7 +1283,7 @@ fn test_http_worker_slow_responses_charge_memory_without_holding_permits() {
                 assert!(headers.starts_with(b"HTTP/1.1 200"));
             }
         });
-        let status = fixture.runtime.block_on(async {
+        let (status, _) = fixture.runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(10), waiting)
                 .await
                 .unwrap()
@@ -1318,7 +1300,7 @@ fn test_http_worker_slow_responses_charge_memory_without_holding_permits() {
         let failures = remote_cop_outcomes("dag", "failure");
         let successes = remote_cop_outcomes("dag", "success");
         let memory_failures = remote_cop_failures("memory_limiter");
-        let status = fixture.runtime.block_on(post(fixture.body(2))).unwrap();
+        let (status, _) = fixture.runtime.block_on(fixture.send(2)).unwrap();
         assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             remote_cop_outcomes("unknown", "failure"),
@@ -1334,8 +1316,7 @@ fn test_http_worker_slow_responses_charge_memory_without_holding_permits() {
             10,
             || "disconnected response retained its memory charge".to_owned(),
         );
-        let status = fixture.runtime.block_on(post(fixture.body(2))).unwrap();
-        assert_eq!(status, http::StatusCode::OK);
+        fixture.finish(fixture.send(2));
         assert_eq!(remote_cop_outcomes("dag", "success"), successes + 1.0);
         assert_eq!(
             remote_cop_outcomes("unknown", "failure"),
