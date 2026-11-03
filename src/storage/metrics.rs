@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use pd_client::BucketMeta;
 use prometheus::*;
 use prometheus_static_metric::*;
-use raftstore::store::{ReadStats, util::build_key_range};
+use raftstore::store::{ReadStats, get_sample_num, util::build_key_range};
 use tikv_util::worker::Worker;
 use txn_types::Key;
 
@@ -234,10 +234,11 @@ impl ThreadBuffers {
             .retain(|_, cached| cached.owner.strong_count() != 0);
         let id = Arc::as_ptr(collector) as usize;
         let cached = self.others.remove(&id).unwrap_or_else(|| {
+            let sample_num = get_sample_num();
             let mut registry = collector.registry.lock();
             // Include the current collector window even when this execution
             // thread first reports just before the next tick.
-            let buffer = Arc::new(Mutex::new(ReadWindow::new(registry.start)));
+            let buffer = Arc::new(Mutex::new(ReadWindow::new(registry.start, sample_num)));
             registry.buffers.push(buffer.clone());
             CachedBuffer {
                 owner: Arc::downgrade(collector),
@@ -254,14 +255,14 @@ struct ReadWindow {
 }
 
 impl ReadWindow {
-    fn new(start: Instant) -> Self {
+    fn new(start: Instant, sample_num: usize) -> Self {
         Self {
-            stats: ReadStats::default(),
+            stats: ReadStats::with_sample_num(sample_num),
             start,
         }
     }
 
-    fn take(&mut self, now: Instant) -> Option<(ReadStats, Duration)> {
+    fn take(&mut self, now: Instant, sample_num: usize) -> Option<(ReadStats, Duration)> {
         let interval = now.saturating_duration_since(self.start);
         if interval.is_zero() {
             return None;
@@ -272,7 +273,10 @@ impl ReadWindow {
         if self.stats.is_empty() {
             return None;
         }
-        Some((mem::take(&mut self.stats), interval))
+        Some((
+            mem::replace(&mut self.stats, ReadStats::with_sample_num(sample_num)),
+            interval,
+        ))
     }
 }
 
@@ -288,6 +292,9 @@ struct Collector {
 
 impl Collector {
     fn flush(&self) {
+        // Read the next window's sampling configuration before taking producer
+        // locks. ReadStats::default() would acquire the configuration lock.
+        let sample_num = get_sample_num();
         let mut reports = Vec::new();
         {
             let mut registry = self.registry.lock();
@@ -296,7 +303,7 @@ impl Collector {
                 // producer. Rate normalization and reporting happen below.
                 let (report, retain) = {
                     let mut window = buffer.lock();
-                    let report = window.take(Instant::now());
+                    let report = window.take(Instant::now(), sample_num);
                     // The registry is the sole owner after the producer thread
                     // exits. Drain its final observations before removing it.
                     let retain = Arc::strong_count(buffer) > 1 || !window.stats.is_empty();
@@ -566,17 +573,52 @@ mod tests {
 
     #[test]
     fn test_empty_and_zero_length_windows() {
-        let mut window = ReadWindow::new(Instant::now());
+        let mut window = ReadWindow::new(Instant::now(), 1);
         let start = window.start;
         window.stats.add_query_count(42, QueryKind::Get, 1);
-        assert!(window.take(start).is_none());
-        let (stats, interval) = window.take(start + Duration::from_secs(1)).unwrap();
+        assert!(window.take(start, 2).is_none());
+        assert_eq!(window.stats.sample_num, 1);
+        let (stats, interval) = window.take(start + Duration::from_secs(1), 2).unwrap();
         assert_eq!(stats.region_infos[&42].query_stats.get_read_query_num(), 1);
         assert_eq!(interval, Duration::from_secs(1));
-        assert!(window.take(start + Duration::from_secs(10)).is_none());
+        assert_eq!(window.stats.sample_num, 2);
+        assert!(window.take(start + Duration::from_secs(10), 3).is_none());
+        assert_eq!(window.stats.sample_num, 2);
         window.stats.add_query_count(42, QueryKind::Get, 1);
-        let (_, interval) = window.take(start + Duration::from_secs(11)).unwrap();
+        let (_, interval) = window.take(start + Duration::from_secs(11), 3).unwrap();
         assert_eq!(interval, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_window_rotation_preserves_observations_and_updates_sampling() {
+        let start = Instant::now();
+        let mut window = ReadWindow::new(start, 1);
+        let statistics = statistics();
+        let flow = Some((&statistics.write.flow_stats, &statistics.data.flow_stats));
+        for _ in 0..2 {
+            window.stats.add_get(42, Some(b"key"), flow);
+        }
+
+        let (stats, interval) = window.take(start + Duration::from_secs(1), 0).unwrap();
+        let region = &stats.region_infos[&42];
+        assert_eq!(interval, Duration::from_secs(1));
+        assert_eq!(stats.sample_num, 1);
+        assert_eq!(region.key_ranges.len(), 1);
+        assert_eq!(region.query_stats.get_read_query_num(), 2);
+        assert_eq!(region.flow.read_keys, 6);
+        assert_eq!(region.flow.read_bytes, 768);
+        assert!(window.stats.is_empty());
+
+        window.stats.add_get(42, Some(b"key"), flow);
+        let (stats, interval) = window.take(start + Duration::from_secs(2), 2).unwrap();
+        let region = &stats.region_infos[&42];
+        assert_eq!(interval, Duration::from_secs(1));
+        assert_eq!(stats.sample_num, 0);
+        assert!(region.key_ranges.is_empty());
+        assert_eq!(region.query_stats.get_read_query_num(), 1);
+        assert_eq!(region.flow.read_keys, 3);
+        assert_eq!(region.flow.read_bytes, 384);
+        assert_eq!(window.stats.sample_num, 2);
     }
 
     #[test]
