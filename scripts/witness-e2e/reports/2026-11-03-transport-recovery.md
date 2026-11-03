@@ -125,6 +125,39 @@ non-witness 转换意图；最终 142 个 Region 的 W 均保持在 Store 116，
 capability 仍为 log-only。此核对范围不扩大为所有未来调度路径的证明。
 原 Full、网络和调度已恢复，临时 max-store-down-time 恢复为原来的 1h。
 
+## 首级高密预备观测与采集修正
+
+light profile 的首级完整窗口于 2026-11-03 01:43:41 UTC 完成：512 个业务
+Region、654 个总 Region，W 承载 654 peer、四个 Full 各 327 peer。逻辑数据为
+512MiB，16 个连接、50% 写，持续 360 秒；吞吐 1571.65ops/s，SQL 读/写 P99
+上界为 34.13/74.16ms，W pressure rejection/flush request 增量均为零。
+
+| 单节点观测 | W | Full 四节点平均 |
+| --- | ---: | ---: |
+| 平均 CPU（core） | 0.319 | 0.329 |
+| 采样峰值 RSS（GiB） | 3.70 | 2.13 |
+| peer 数 | 654 | 327 |
+
+W 的单节点 CPU 仅低约 3.2%，RSS 高约 73.2%，当前观察不能证明明确资源优势。
+该窗口只有 13 个样本，低于事前冻结的 15 个门槛，**不具备容量校准资格**。
+它的数值保留用于描述，不能当作 Full 容量失败级；尚无 K 或匹配 3F 成本结论。
+
+原编排器完成窗口后，误在只有一级时调用要求至少两级的 calibrate_stages，
+随后退出。窗口结果保持完整，编排失败单独保留。新的编排器先用单级接口验证
+观察质量与 SLO，只在至少两级合格观察存在时调用多级校准。校准器也已修正：
+观察时长/样本不足直接拒绝校准，避免生成虚假的硬件容量 bracket。
+
+另一个 60 秒只读诊断观察到 client 的 CPU 配额为 0.25 core，371/587 个调度
+周期受到限流；同期 user TiDB 没有 CPU 限流。新一轮采用已发布的 benchmark
+profile：client 2C/2GiB、user TiDB 4C/8GiB，SYSTEM TiDB 仍为 1C/2GiB，Full/W
+仍为 4C/16GiB。仅这两个服务原地滚动，TiKV/PD 没有重启，前后数据校验一致；
+实际新 Pod UID、container 和 requests/limits 均通过 discovery 验证。
+
+新窗口配置 1 秒采样，数据、连接数、写入比例、360 秒及 SLO 门槛保持原值。
+新旧 workload profile、Pod 代际和 harness 来源分开保存，不能混合成容量 bracket
+或匹配成本对照。该轮使用源码 a3747aebf7，正在同一 allocation/DFS namespace
+进行无故障测试；仍须完成更高密度、W 内存来源与增长、Full 工作上限及匹配 3F。
+
 ## 源码对应的本机验证
 
 | 范围 | 独立用例数 | 源码与结果 |
@@ -132,9 +165,9 @@ capability 仍为 log-only。此核对范围不扩大为所有未来调度路径
 | 配置管理 | 12 | 82e9db64dc 通过，其后产品配置代码未变 |
 | 其余 rfstore 单元测试 | 167 | c6fccfb417 通过 |
 | 本机恢复 E2E | 7 | c6fccfb417 通过 |
-| 完整离线脚本测试 | 214 | cfdedd2834 通过；可执行脚本与 bf59f7cb1c 相同 |
+| 完整离线脚本测试 | 218 | a3747aebf7 通过 |
 | 完整 make clippy / make format | — | 4cf335e649 通过，零 warning |
-| 脚本更新后的 make format | — | cfdedd2834 通过，未修改 Rust |
+| 脚本更新后的 make format | — | a3747aebf7 通过，未修改 Rust |
 
 179 个 Rust 单元用例覆盖 GC/准入水位独立、非法配置发布前拒绝、原 critical
 解除条件、真实 rfengine 保留量、SafeMax/拓扑/恢复 pin、冻结 owner 期间只读
@@ -146,9 +179,11 @@ gRPC 回归建立 stream、使地址过期并阻塞 PD 刷新，主动断开 str
 stream 在 PD 释放前送达 PreVoteResponse；另有 worker 阻塞、刷新合并、回调
 重入和地址失效验证。
 
-214 个离线用例执行真实测试 shell，检查只读原配置、退出码、信号及缺失/重复
+218 个离线用例执行真实测试 shell，检查只读原配置、退出码、信号及缺失/重复
 配置路径；验证 GC 策略 journal 和恢复边界。新的 HTTP 失败处理只保存限长、
 脱敏、mode-600 的正文，异常仅给出状态和路径，不重放 POST/DELETE。
+workload profile 在 renderer、校准来源和匹配对照中冻结，并绑定实际 Pod UID/资源；
+SYS TiDB 的资源复制问题由回归捕获，a374 保留其原预算。
 Full peer 平衡先等待已有 operator 结束，再从实际成员组重新规划；回归测试
 覆盖 PD 已接受请求但响应丢失、Region 成员信息仍滞后的情况。
 
