@@ -41,23 +41,16 @@ fn must_unlocked(client: &mut test_cloud_server::client::ClusterClient, key: &[u
 #[test]
 fn test_transfer_leader_admission_retry_finishes_fence_under_pressure() {
     test_util::init_log_for_test();
-    const LOAD_HINT: &[u8] = b"test source load";
-
     struct ToggleAdmission {
         blocked: AtomicBool,
         checks: AtomicUsize,
     }
     impl LeaderTransferAdmission for ToggleAdmission {
-        fn reject_reason(&self, context: &[u8]) -> Option<&'static str> {
-            assert_eq!(context, LOAD_HINT);
+        fn reject_reason(&self) -> Option<&'static str> {
             self.checks.fetch_add(1, Ordering::Relaxed);
             self.blocked
                 .load(Ordering::Relaxed)
                 .then_some("test backpressure")
-        }
-
-        fn source_load(&self, _region_id: u64) -> Vec<u8> {
-            LOAD_HINT.to_vec()
         }
     }
 

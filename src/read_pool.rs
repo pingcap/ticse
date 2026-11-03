@@ -23,7 +23,7 @@ use futures::{channel::oneshot, future::TryFutureExt};
 use kvproto::kvrpcpb::CommandPri;
 use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult};
 use pin_project::pin_project;
-use prometheus::{Counter, IntCounter, IntGauge};
+use prometheus::{IntCounter, IntGauge};
 use resource_control::{CpuThrottleManager, ReadLimiter};
 use thiserror::Error;
 use tikv_util::{
@@ -274,7 +274,7 @@ pub enum ReadPool {
     },
     Yatp {
         pool: yatp::ThreadPool<TaskCell>,
-        execution_seconds: Counter,
+        execution_stats: yatp_pool::PoolExecutionStats,
         keyspace_fair_queue: Option<Arc<YatpKeyspaceFairQueue>>,
         fair_global_cpu_admission_controller: Option<Arc<FairGlobalCpuAdmissionController>>,
         fairness_use_wall_time: Arc<AtomicBool>,
@@ -293,6 +293,7 @@ pub enum ReadPool {
         max_tasks: Arc<AtomicUsize>,
         pool_size: Arc<AtomicUsize>,
         task_monitor: tokio_metrics::TaskMonitor,
+        execution_stats: yatp_pool::PoolExecutionStats,
         pool_name: String,
     },
 }
@@ -1084,7 +1085,7 @@ impl ReadPool {
             },
             ReadPool::Yatp {
                 pool,
-                execution_seconds,
+                execution_stats,
                 keyspace_fair_queue,
                 fair_global_cpu_admission_controller,
                 fairness_use_wall_time,
@@ -1098,7 +1099,7 @@ impl ReadPool {
                 pool_size,
             } => ReadPoolHandle::Yatp {
                 remote: pool.remote().clone(),
-                execution_seconds: execution_seconds.clone(),
+                execution_stats: execution_stats.clone(),
                 keyspace_fair_queue: keyspace_fair_queue.clone(),
                 fair_global_cpu_admission_enabled: fair_global_cpu_admission_controller.is_some(),
                 fair_global_cpu_admission_controller: fair_global_cpu_admission_controller.clone(),
@@ -1118,6 +1119,7 @@ impl ReadPool {
                 max_tasks,
                 pool_size,
                 task_monitor,
+                execution_stats,
                 pool_name,
             } => ReadPoolHandle::Tokio {
                 // here, the runtime must not be stop or dropped, so it safe
@@ -1127,6 +1129,7 @@ impl ReadPool {
                 max_tasks: max_tasks.clone(),
                 pool_size: pool_size.clone(),
                 task_monitor: task_monitor.clone(),
+                execution_stats: execution_stats.clone(),
                 pool_name: pool_name.clone(),
             },
         }
@@ -1148,7 +1151,7 @@ pub enum ReadPoolHandle {
     },
     Yatp {
         remote: Remote<TaskCell>,
-        execution_seconds: Counter,
+        execution_stats: yatp_pool::PoolExecutionStats,
         keyspace_fair_queue: Option<Arc<YatpKeyspaceFairQueue>>,
         fair_global_cpu_admission_enabled: bool,
         fair_global_cpu_admission_controller: Option<Arc<FairGlobalCpuAdmissionController>>,
@@ -1168,6 +1171,7 @@ pub enum ReadPoolHandle {
         max_tasks: Arc<AtomicUsize>,
         pool_size: Arc<AtomicUsize>,
         task_monitor: tokio_metrics::TaskMonitor,
+        execution_stats: yatp_pool::PoolExecutionStats,
         pool_name: String,
     },
 }
@@ -1181,11 +1185,11 @@ impl ReadPoolHandle {
                 read_pool_normal, ..
             } => return read_pool_normal.execution_stats(),
             Self::Yatp {
-                execution_seconds, ..
-            } => execution_seconds.get(),
-            Self::Tokio { task_monitor, .. } => {
-                task_monitor.cumulative().total_poll_duration.as_secs_f64()
-            }
+                execution_stats, ..
+            } => execution_stats.seconds(),
+            Self::Tokio {
+                execution_stats, ..
+            } => execution_stats.seconds(),
         };
         (seconds, self.get_normal_pool_size())
     }
@@ -1403,7 +1407,7 @@ impl ReadPoolHandle {
                     running_tasks.dec();
                 });
                 // Instrument with tokio-metrics to track schedule wait time
-                let instrumented = task_monitor.instrument(tracked);
+                let instrumented = task_monitor.instrument(yatp_pool::track_pool_future(tracked));
                 handle.spawn(instrumented);
             }
         }
@@ -1727,8 +1731,7 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
         .saturating_mul(config.max_thread_count);
     ReadPool::Yatp {
         pool,
-        execution_seconds: yatp_pool::YATP_POOL_EXECUTION_SECONDS
-            .with_label_values(&[&unified_read_pool_name]),
+        execution_stats: builder.execution_stats(),
         keyspace_fair_queue,
         fair_global_cpu_admission_controller,
         fairness_use_wall_time: Arc::new(AtomicBool::new(config.keyspace_fairness.use_wall_time)),
@@ -1770,6 +1773,8 @@ pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
         SysQuota::cpu_cores_quota().ceil() as usize,
         UNIFIED_READPOOL_MIN_CONCURRENCY,
     );
+    let execution_stats = yatp_pool::PoolExecutionStats::default();
+    let worker_execution_stats = execution_stats.clone();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_name_fn(move || {
             static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);
@@ -1778,6 +1783,7 @@ pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
         })
         .worker_threads(total_thread_count)
         .after_start_wrapper(move || {
+            worker_execution_stats.register_current_thread();
             let engine = raftkv.lock().unwrap().clone();
             set_tls_engine(engine);
             set_reporter_ticker(ticker.clone());
@@ -1840,6 +1846,7 @@ pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
         max_tasks: Arc::new(AtomicUsize::new(max_tasks)),
         pool_size: Arc::new(AtomicUsize::new(config.max_thread_count)),
         task_monitor,
+        execution_stats,
         pool_name: unified_read_pool_name,
     }
 }
@@ -4620,6 +4627,59 @@ mod tests {
         // verifies that spawn propagated each keyspace ID into task metadata.
         assert_eq!(order_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
         assert_eq!(order_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_tokio_execution_stats_include_blocking_and_exclude_pausers() {
+        let config = UnifiedReadPoolConfig {
+            min_thread_count: 1,
+            max_thread_count: 2,
+            ..Default::default()
+        };
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pool = build_tokio_pool(&config, DummyReporter, engine);
+        let mut handle = pool.handle();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (wake, wait) = oneshot::channel::<()>();
+        let (blocked_tx, blocked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        handle
+            .spawn(
+                async move {
+                    started_tx.send(()).unwrap();
+                    wait.await.unwrap();
+                    blocked_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                },
+                CommandPri::Normal,
+                0,
+                0,
+            )
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Both asynchronous suspension and runtime scaling pausers release
+        // business execution capacity, so neither contributes occupied time.
+        thread::sleep(Duration::from_millis(50));
+        let idle = handle.execution_stats().0;
+        handle.scale_pool_size(1);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(handle.execution_stats(), (idle, 1));
+        wake.send(()).unwrap();
+        blocked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let before = handle.execution_stats().0;
+        thread::sleep(Duration::from_millis(50));
+        let sampled_at = std::time::Instant::now();
+        let during = handle.execution_stats().0;
+        release_tx.send(()).unwrap();
+        wait_until(
+            Duration::from_secs(5),
+            || matches!(&handle, ReadPoolHandle::Tokio { running_tasks, .. } if running_tasks.get() == 0),
+        );
+        pool.shutdown();
+        assert!(during - before >= 0.05);
+        let finished = handle.execution_stats().0;
+        assert!(finished >= during);
+        assert!(finished - during <= sampled_at.elapsed().as_secs_f64() + 0.001);
     }
 
     #[test]

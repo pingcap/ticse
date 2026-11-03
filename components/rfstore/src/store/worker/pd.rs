@@ -74,7 +74,6 @@ use raftstore::store::{
     util::{self, ConfChangeKind},
 };
 use rand::Rng;
-use resource_control::{LeaderTransferWork, TargetTransferLeaderLimiter};
 use resource_metering::{
     Collector, CollectorGuard, CollectorRegHandle, RawRecords, RegionCpuRecord,
 };
@@ -120,58 +119,22 @@ type RecordPairVec = Vec<pdpb::RecordPair>;
 #[derive(Clone)]
 pub struct FlowStatsReporter {
     scheduler: Scheduler<PdTask>,
-    leader_transfer_stats: Option<TargetTransferLeaderLimiter>,
 }
 
 impl FlowStatsReporter {
     pub fn new(scheduler: Scheduler<PdTask>) -> Self {
-        Self {
-            scheduler,
-            leader_transfer_stats: None,
-        }
-    }
-
-    /// Shares observed workload with leader-transfer admission before PD
-    /// enqueueing.
-    pub fn with_leader_transfer_stats(mut self, stats: TargetTransferLeaderLimiter) -> Self {
-        self.leader_transfer_stats = Some(stats);
-        self
+        Self { scheduler }
     }
 }
 
 impl raftstore::store::FlowStatsReporter for FlowStatsReporter {
     fn report_read_stats(&self, read_stats: ReadStats) {
-        if let Some(stats) = &self.leader_transfer_stats {
-            stats.record_batch(read_stats.region_infos.iter().map(|(&region_id, info)| {
-                (
-                    region_id,
-                    LeaderTransferWork::new(
-                        info.query_stats.get_read_query_num() as f64,
-                        info.flow.read_bytes as f64,
-                        0.0,
-                    ),
-                )
-            }));
-        }
         if let Err(e) = self.scheduler.schedule(PdTask::ReadStats { read_stats }) {
             error!("Failed to send read flow statistics"; "err" => ?e);
         }
     }
 
     fn report_write_stats(&self, write_stats: WriteStats) {
-        if let Some(stats) = &self.leader_transfer_stats {
-            stats.record_batch(write_stats.region_infos.iter().map(|(&region_id, info)| {
-                let queries = &info.0;
-                let write_queries = queries.get_put() as f64
-                    + queries.get_delete() as f64
-                    + queries.get_delete_range() as f64
-                    + queries.get_prewrite() as f64
-                    + queries.get_commit() as f64
-                    + queries.get_rollback() as f64
-                    + queries.get_acquire_pessimistic_lock() as f64;
-                (region_id, LeaderTransferWork::new(0.0, 0.0, write_queries))
-            }));
-        }
         if let Err(e) = self.scheduler.schedule(PdTask::WriteStats { write_stats }) {
             error!("Failed to send write flow statistics"; "err" => ?e);
         }

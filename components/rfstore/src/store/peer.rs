@@ -4248,7 +4248,7 @@ impl Peer {
         self.raft_group.raft.msgs.push(msg);
     }
 
-    fn pre_transfer_leader(&mut self, ctx: &RaftContext, peer: &metapb::Peer) -> bool {
+    fn pre_transfer_leader(&mut self, peer: &metapb::Peer) -> bool {
         // Checks if safe to transfer leader.
         if self.raft_group.raft.has_pending_conf() {
             let pending_conf_index = self.raft_group.raft.pending_conf_index;
@@ -4275,11 +4275,6 @@ impl Peer {
         // log is always its current term. Not just set term because raft library
         // forbids setting it for MsgTransferLeader messages.
         msg.set_log_term(self.term());
-        msg.set_context(bytes::Bytes::from(
-            ctx.global
-                .leader_transfer_admission
-                .source_load(self.region_id),
-        ));
         self.raft_group.raft.msgs.push(msg);
         true
     }
@@ -4895,9 +4890,7 @@ impl Peer {
             self.get_store().is_applying_snapshot() || self.has_pending_snapshot();
         // Invalid attempts must not consume the Store's progress allowance.
         let admission_reason = if !pending_snapshot && msg.get_from() == self.leader_id() {
-            ctx.global
-                .leader_transfer_admission
-                .reject_reason(msg.get_context())
+            ctx.global.leader_transfer_admission.reject_reason()
         } else {
             None
         };
@@ -4949,7 +4942,7 @@ impl Peer {
         let transfer_leader = get_transfer_leader_cmd(&req).unwrap();
         let peer = transfer_leader.get_peer();
 
-        let transferred = self.pre_transfer_leader(ctx, peer);
+        let transferred = self.pre_transfer_leader(peer);
 
         // transfer leader command doesn't need to replicate log and apply, so we
         // return immediately. Note that this command may fail, we can view it just as

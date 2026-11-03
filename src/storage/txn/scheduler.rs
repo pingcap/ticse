@@ -379,7 +379,7 @@ struct SchedulerInner<L: LockManager> {
     background_pool: Arc<tikv_util::worker_pool::WorkerPool>,
 
     // used to control write flow
-    running_write_bytes: CachePadded<AtomicUsize>,
+    running_write_bytes: Arc<CachePadded<AtomicUsize>>,
     running_write_bytes_by_keyspace: PapayaHashMap<u32, CachePadded<AtomicUsize>>,
 
     flow_controller: Arc<FlowController>,
@@ -618,6 +618,23 @@ impl<L: LockManager> SchedulerInner<L> {
     }
 }
 
+/// Read-only view of the scheduler's existing Store-wide write-byte limit.
+///
+/// Bytes remain charged while their task context exists, including asynchronous
+/// waits. This is the global capacity guard, not a per-keyspace or latch limit.
+#[derive(Clone)]
+pub struct PendingWriteBytes {
+    running_bytes: Arc<CachePadded<AtomicUsize>>,
+    threshold: usize,
+}
+
+impl PendingWriteBytes {
+    /// Returns whether the scheduler's global write-byte guard is exhausted.
+    pub fn is_full(&self) -> bool {
+        self.running_bytes.load(Ordering::Acquire) >= self.threshold
+    }
+}
+
 /// Scheduler which schedules the execution of `storage::Command`s.
 #[derive(Clone)]
 pub struct Scheduler<E: Engine, L: LockManager> {
@@ -630,6 +647,14 @@ pub struct Scheduler<E: Engine, L: LockManager> {
 unsafe impl<E: Engine, L: LockManager> Send for Scheduler<E, L> {}
 
 impl<E: Engine, L: LockManager> Scheduler<E, L> {
+    /// Shares the existing global write-byte guard without changing its limit.
+    pub fn pending_write_bytes(&self) -> PendingWriteBytes {
+        PendingWriteBytes {
+            running_bytes: self.inner.running_write_bytes.clone(),
+            threshold: self.inner.sched_pending_write_threshold,
+        }
+    }
+
     fn mark_txn_file_pessimistic_locks_deleted(
         start_ts: TimeStamp,
         pessimistic_locks: &mut raftstore::store::PeerPessimisticLocks,
@@ -699,7 +724,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             task_slots,
             latches: GlobalLatches::new(config.scheduler_concurrency),
             engine: engine.get_kvengine(),
-            running_write_bytes: AtomicUsize::new(0).into(),
+            running_write_bytes: Arc::new(AtomicUsize::new(0).into()),
             running_write_bytes_by_keyspace: PapayaHashMap::new(),
             sched_pending_write_threshold,
             sched_pending_write_threshold_per_keyspace,
@@ -2911,6 +2936,35 @@ mod tests {
         let mut ctx = Context::default();
         ctx.set_keyspace_id(keyspace_id);
         ctx
+    }
+
+    #[test]
+    fn test_pending_write_bytes_tracks_waiting_task_context() {
+        let key = Key::from_raw(b"pending-write-byte-guard");
+        let (scheduler, _engine) =
+            new_test_scheduler_with_pending_write_threshold(key.as_encoded().len(), 1);
+        let pressure = scheduler.pending_write_bytes();
+        assert!(!pressure.is_full());
+
+        // A task is charged before execution starts, so asynchronous or latch
+        // waits remain visible through the same global capacity view.
+        let cid = scheduler.inner.gen_id();
+        let tctx = scheduler.inner.new_task_context(
+            Task::new(
+                cid,
+                TrackerToken::default(),
+                TraceContext::default(),
+                commands::Pause::new(vec![key], 0, Context::default()).cmd,
+            ),
+            SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Boolean(Box::new(
+                |_| {},
+            ))),
+            None,
+        );
+        scheduler.inner.get_task_slot(cid).insert(cid, tctx);
+        assert!(pressure.clone().is_full());
+        scheduler.inner.dequeue_task_context(cid);
+        assert!(!pressure.is_full());
     }
 
     fn keyspace_key(keyspace_id: u32, payload_len: usize, fill: u8) -> Key {

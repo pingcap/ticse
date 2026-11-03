@@ -8434,7 +8434,6 @@ dependencies = [
  "raft-proto",
  "raftstore",
  "rand 0.8.5",
- "resource_control",
  "resource_metering",
  "rfengine",
  "rstest",

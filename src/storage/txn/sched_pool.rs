@@ -72,6 +72,7 @@ pub enum SchedPool {
     Tokio {
         handle: ScalableTokioHandle,
         task_monitor: tokio_metrics::TaskMonitor,
+        execution_stats: yatp_pool::PoolExecutionStats,
     },
 }
 
@@ -154,11 +155,9 @@ impl SchedPool {
             Self::Yatp { pool, .. } => pool.execution_stats(),
             Self::Tokio {
                 handle,
-                task_monitor,
-            } => (
-                task_monitor.cumulative().total_poll_duration.as_secs_f64(),
-                handle.get_pool_size(),
-            ),
+                execution_stats,
+                ..
+            } => (execution_stats.seconds(), handle.get_pool_size()),
         }
     }
 
@@ -204,7 +203,13 @@ impl SchedPool {
             // per-keyspace task cap. Internal force_spawn must remain accepted.
             let (pool, queue) = builder.build_keyspace_fair_pool(None);
             (
-                FuturePool::from_pool(pool, name_prefix, pool_size, usize::MAX),
+                FuturePool::from_pool(
+                    pool,
+                    name_prefix,
+                    pool_size,
+                    usize::MAX,
+                    builder.execution_stats(),
+                ),
                 Some(queue),
             )
         } else {
@@ -238,6 +243,8 @@ impl SchedPool {
             SysQuota::cpu_cores_quota().ceil() as usize,
         );
         let ticker = yatp_pool::TickerWrapper::new(SchedTicker { reporter });
+        let execution_stats = yatp_pool::PoolExecutionStats::default();
+        let worker_execution_stats = execution_stats.clone();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .thread_name_fn(move || {
                 static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);
@@ -246,6 +253,7 @@ impl SchedPool {
             })
             .worker_threads(max_pool_size)
             .after_start_wrapper(move || {
+                worker_execution_stats.register_current_thread();
                 let engine = engine.lock().unwrap().clone();
                 set_tls_engine(engine);
                 set_io_type(IoType::ForegroundWrite);
@@ -298,6 +306,7 @@ impl SchedPool {
             SchedPool::Tokio {
                 handle,
                 task_monitor,
+                execution_stats,
             },
             scalable_runtime,
         )
@@ -375,13 +384,14 @@ impl SchedPool {
             SchedPool::Tokio {
                 handle,
                 task_monitor,
+                ..
             } => {
                 let future = TrackedFuture::new(async move {
                     tikv_util::init_task_local(tracked_future).await;
                     try_tick_sched_ticker();
                 });
                 // Instrument with tokio-metrics to track schedule wait time
-                let instrumented = task_monitor.instrument(future);
+                let instrumented = task_monitor.instrument(yatp_pool::track_pool_future(future));
                 handle.spawn(instrumented);
                 Ok(())
             }
@@ -520,14 +530,13 @@ mod tests {
     fn new_fair_pool(name: &str, max_time_slice_us: u64) -> SchedPool {
         // Fix max as well as core workers: a scalable YATP pool starts all
         // workers before surplus workers reach their first pause boundary.
-        let (pool, queue) = YatpPoolBuilder::new(SchedTicker {
+        let mut builder = YatpPoolBuilder::new(SchedTicker {
             reporter: TestReporter::default(),
-        })
-        .thread_count(1, 1, 1)
-        .name_prefix(name)
-        .build_keyspace_fair_pool(None);
+        });
+        builder.thread_count(1, 1, 1).name_prefix(name);
+        let (pool, queue) = builder.build_keyspace_fair_pool(None);
         SchedPool::Yatp {
-            pool: FuturePool::from_pool(pool, name, 1, usize::MAX),
+            pool: FuturePool::from_pool(pool, name, 1, usize::MAX, builder.execution_stats()),
             fair_queue: Some(queue),
             keyspace_metrics: None,
             fairness_config: SchedulerKeyspaceFairnessConfig {
@@ -956,6 +965,7 @@ mod tests {
         let scan_counter = KV_COMMAND_SCAN_DETAILS.with_label_values(&[TEST_CMD, CF_LOCK, "get"]);
         let scan_count_before = scan_counter.get();
         let (tx, rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
         pool.spawn(
             async move {
                 let mut stats = Statistics::default();
@@ -963,6 +973,7 @@ mod tests {
                 tls_collect_scan_details(TEST_CMD, &stats);
                 tls_collect_query(1, QueryKind::Commit);
                 tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             },
             CommandPri::Normal,
             0,
@@ -970,6 +981,14 @@ mod tests {
         )
         .unwrap();
         rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let before = pool.execution_stats().0;
+        thread::sleep(Duration::from_millis(50));
+        let during = pool.execution_stats().0;
+        release_tx.send(()).unwrap();
+        assert!(
+            during - before >= 0.05,
+            "blocked scheduler worker was invisible"
+        );
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while scan_counter.get() == scan_count_before && Instant::now() < deadline {

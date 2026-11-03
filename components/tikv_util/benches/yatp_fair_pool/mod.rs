@@ -104,8 +104,7 @@ impl BenchPool {
         };
         let read_pool = ReadPool::Yatp {
             pool,
-            execution_seconds: tikv_util::yatp_pool::YATP_POOL_EXECUTION_SECONDS
-                .with_label_values(&["bench-yatp-fair-pool"]),
+            execution_stats: builder.execution_stats(),
             keyspace_fair_queue,
             fair_global_cpu_admission_controller: None,
             fairness_use_wall_time: Arc::new(AtomicBool::new(true)),

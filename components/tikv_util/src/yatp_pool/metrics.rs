@@ -9,12 +9,6 @@ use prometheus::*;
 use super::{KeyspaceInnerMetrics, KeyspaceMetrics};
 
 lazy_static! {
-    pub static ref YATP_POOL_EXECUTION_SECONDS: CounterVec = register_counter_vec!(
-        "tikv_yatp_pool_execution_seconds_total",
-        "Wall time executing task polls, excluding queued and suspended time.",
-        &["name"]
-    )
-    .unwrap();
     pub static ref FUTUREPOOL_RUNNING_TASK_VEC: IntGaugeVec = register_int_gauge_vec!(
         "tikv_futurepool_pending_task_total",
         "Current future_pool pending + running tasks.",

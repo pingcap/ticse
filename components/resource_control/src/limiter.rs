@@ -1,7 +1,6 @@
 // Copyright 2025 PingCAP, Inc.
 
 use std::{
-    collections::{HashMap, VecDeque},
     ops::{Add, Deref, Sub},
     sync::{
         Arc, Mutex, RwLock,
@@ -722,305 +721,246 @@ impl KeyspaceReadLimiter {
     }
 }
 
-const LOAD_CONTEXT: &[u8] = b"tikv-transfer-load-v1";
-const FLOW_INTERVAL: Duration = Duration::from_secs(1);
-const PROBE_INTERVAL: Duration = Duration::from_secs(60);
+const TRANSFER_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+const TRANSFER_PROBE_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Observed read requests, read bytes and write requests, kept in separate
-/// units.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct LeaderTransferWork([f64; 3]);
-
-impl LeaderTransferWork {
-    /// Creates a raw flow delta or a per-second workload estimate.
-    pub fn new(read_queries: f64, read_bytes: f64, write_queries: f64) -> Self {
-        Self([read_queries, read_bytes, write_queries])
-    }
-    fn add(&mut self, other: Self) {
-        for (value, delta) in self.0.iter_mut().zip(other.0) {
-            *value += delta;
-        }
-    }
-    fn scale(self, factor: f64) -> Self {
-        Self(self.0.map(|v| v * factor))
-    }
-    // The largest relative increase covers any nonnegative linear cost mixture.
-    // A dimension without local observations needs a probe before it can be priced.
-    fn ratio(self, observed: Self) -> Option<f64> {
-        let mut ratio = 0.0_f64;
-        for (incoming, local) in self.0.into_iter().zip(observed.0) {
-            if incoming > 0.0 {
-                if local <= 0.0 {
-                    return None;
-                }
-                ratio = ratio.max(incoming / local);
-            }
-        }
-        Some(ratio)
-    }
-    fn decode(context: &[u8]) -> Option<Self> {
-        let payload = context.strip_prefix(LOAD_CONTEXT)?;
-        if payload.len() != 24 {
-            return None;
-        }
-        let values = std::array::from_fn(|i| {
-            f64::from_le_bytes(payload[i * 8..(i + 1) * 8].try_into().unwrap())
-        });
-        (values.iter().all(|v| v.is_finite() && *v >= 0.0) && values.iter().any(|v| *v > 0.0))
-            .then_some(Self(values))
-    }
-}
-
-/// Store-wide pacing, resource headroom and recent incoming work share one
-/// budget. Admission is consumed before the ordinary ACK; persistence fences
-/// finish freely.
+/// Store-wide incoming-Leader pacing driven by resource pressure. Successful
+/// grants enable healthy acceleration; retries and idle samples add no credit.
+/// Already admitted persistence fences finish without another allowance.
 #[derive(Clone)]
 pub struct TargetTransferLeaderLimiter(Arc<Mutex<LeaderTransferState>>);
-struct Incoming {
-    first: Instant,
-    last: Instant,
-    work: LeaderTransferWork,
-    unpriced: usize,
-    count: usize,
-}
+
 struct LeaderTransferState {
     config: Config,
     transfer_timeout: Duration,
     last_sample: Instant,
+    last_refill: Instant,
+    last_admission: Option<Instant>,
     reason: Option<&'static str>,
-    headroom: f64,
-    flow_at: Instant,
-    pending: HashMap<u64, LeaderTransferWork>,
-    profiles: HashMap<u64, (LeaderTransferWork, Instant)>,
-    observed: LeaderTransferWork,
-    recent: VecDeque<Incoming>,
-    unknown_window: usize,
-    last_probe: Option<Instant>,
+    rate: f64,
+    tokens: f64,
+    admitted_since_sample: bool,
+    healthy_samples: u8,
 }
 
 impl LeaderTransferState {
     fn new(config: Config, transfer_timeout: Duration, now: Instant) -> Self {
-        Self {
+        let mut state = Self {
             config,
             transfer_timeout,
             last_sample: now,
+            last_refill: now,
+            last_admission: None,
             reason: Some("unknown"),
-            headroom: 0.0,
-            flow_at: now,
-            pending: HashMap::new(),
-            profiles: HashMap::new(),
-            observed: LeaderTransferWork::default(),
-            recent: VecDeque::new(),
-            unknown_window: 1,
-            last_probe: None,
-        }
-    }
-    fn interval(&self) -> Duration {
-        self.config.stats_interval.0.max(FLOW_INTERVAL)
-    }
-    fn observe(&mut self, reason: Option<&'static str>, headroom: f64, now: Instant) {
-        self.reason = reason.or_else(|| {
-            (!headroom.is_finite()
-                || now.saturating_duration_since(self.last_sample)
-                    > self.interval().saturating_mul(2))
-            .then_some("unknown")
-        });
-        self.last_sample = now;
-        self.headroom = headroom.clamp(0.0, 1.0);
-        let elapsed = now.saturating_duration_since(self.flow_at);
-        if elapsed >= self.interval() {
-            self.flow_at = now;
-            self.observed = LeaderTransferWork::default();
-            let max_age = self.interval().saturating_mul(2);
-            if elapsed > max_age {
-                self.pending.clear();
-                self.profiles.clear();
-            }
-            for (region, work) in self.pending.drain() {
-                let work = work.scale(1.0 / elapsed.as_secs_f64());
-                self.observed.add(work);
-                self.profiles.insert(region, (work, now));
-            }
-            self.profiles
-                .retain(|_, (_, at)| now.saturating_duration_since(*at) < max_age);
-        }
-        if self.reason.is_some() {
-            self.unknown_window = 1;
-        }
-    }
-    fn admit(
-        &mut self,
-        work: Option<LeaderTransferWork>,
-        now: Instant,
-    ) -> Result<(), &'static str> {
-        if now.saturating_duration_since(self.last_sample) > self.interval().saturating_mul(2) {
-            self.reason = Some("unknown");
-            self.unknown_window = 1;
-        }
-        let retention = self
-            .transfer_timeout
-            .saturating_add(self.interval().saturating_mul(2));
-        let max_rate = self.config.max_incoming_leaders_per_minute.max(1) as f64;
-        let rate_window = self
-            .interval()
-            .saturating_mul(2)
-            .max(Duration::from_secs_f64(60.0 / max_rate));
-        let idle = self.recent.back().is_none_or(|entry| {
-            now.saturating_duration_since(entry.last)
-                > retention.saturating_add(self.interval().saturating_mul(2))
-        });
-        let mut settled = false;
-        while self.recent.front().is_some_and(|entry| {
-            now.saturating_duration_since(entry.last) >= retention.max(rate_window)
-        }) {
-            settled |= self.recent.pop_front().unwrap().unpriced > 0;
-        }
-        if idle {
-            self.unknown_window = 1;
-        } else if settled && self.reason.is_none() {
-            let ceiling = (max_rate * retention.as_secs_f64() / 60.0).ceil().max(1.0) as usize;
-            self.unknown_window = self.unknown_window.saturating_mul(2).min(ceiling);
-        }
-        let admitted: usize = self
-            .recent
-            .iter()
-            .filter(|entry| now.saturating_duration_since(entry.last) < rate_window)
-            .map(|entry| entry.count)
-            .sum();
-        if admitted
-            >= (max_rate * rate_window.as_secs_f64() / 60.0)
-                .floor()
-                .max(1.0) as usize
-        {
-            return Err("rate_limit");
-        }
-        let probe_due = self
-            .last_probe
-            .is_none_or(|last| now.saturating_duration_since(last) >= PROBE_INTERVAL);
-        let unpriced = work.and_then(|work| work.ratio(self.observed)).is_none();
-        let (allowed, probe) = if self.reason.is_some() {
-            (probe_due, true)
-        } else if unpriced {
-            (
-                self.headroom > 0.0
-                    && self
-                        .recent
-                        .iter()
-                        .map(|entry| entry.unpriced)
-                        .sum::<usize>()
-                        < self.unknown_window,
-                true,
-            )
-        } else {
-            let work = work.unwrap();
-            let mut forecast = work;
-            for entry in self
-                .recent
-                .iter()
-                .filter(|entry| now.saturating_duration_since(entry.last) < retention)
-            {
-                forecast.add(entry.work);
-            }
-            let fits = forecast.ratio(self.observed).is_some_and(|ratio| {
-                // At most double the observed work while earlier arrivals settle.
-                ratio <= 2.0 && ratio * (1.0 - self.headroom) <= self.headroom
-            });
-            (fits || probe_due, !fits)
+            rate: 0.0,
+            tokens: 1.0,
+            admitted_since_sample: false,
+            healthy_samples: 0,
         };
-        if !allowed {
-            return Err(self.reason.unwrap_or("load_forecast"));
-        }
-        if probe {
-            self.last_probe = Some(now);
-        }
-        let work = work.unwrap_or_default();
-        let unpriced = usize::from(unpriced);
-        let interval = self.interval();
-        if let Some(bucket) = self
-            .recent
-            .back_mut()
-            .filter(|bucket| now.saturating_duration_since(bucket.first) < interval)
-        {
-            bucket.work.add(work);
-            bucket.unpriced += unpriced;
-            bucket.count += 1;
-            bucket.last = now;
-        } else {
-            self.recent.push_back(Incoming {
-                first: now,
-                last: now,
-                work,
-                unpriced,
-                count: 1,
-            });
-        }
-        Ok(())
+        state.rate = state.starting_rate();
+        state
     }
-    fn publish(&self) {
-        let ceiling = self.config.max_incoming_leaders_per_minute.max(1) as f64;
-        TARGET_TRANSFER_LEADER_RATE_PER_MINUTE.set(if self.reason.is_some() {
+
+    fn interval(&self) -> Duration {
+        self.config.stats_interval.0.max(TRANSFER_SAMPLE_INTERVAL)
+    }
+
+    fn max_rate(&self) -> f64 {
+        self.config.max_incoming_leaders_per_minute.max(1) as f64 / 60.0
+    }
+
+    fn starting_rate(&self) -> f64 {
+        self.max_rate().min(1.0 / self.interval().as_secs_f64())
+    }
+
+    fn probe_rate(&self) -> f64 {
+        self.max_rate()
+            .min(1.0 / TRANSFER_PROBE_INTERVAL.as_secs_f64())
+    }
+
+    fn pressured(&self) -> bool {
+        self.reason.is_some_and(|reason| reason != "unknown")
+    }
+
+    fn capacity(&self) -> f64 {
+        if self.pressured() {
             1.0
         } else {
-            ceiling
+            // A fractional allowance preserves progress at low configured rates.
+            1.0 + self.rate * self.interval().as_secs_f64()
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        self.tokens = (self.tokens
+            + now
+                .saturating_duration_since(self.last_refill)
+                .as_secs_f64()
+                * self.rate)
+            .min(self.capacity());
+        self.last_refill = now;
+    }
+
+    fn trim_credit(&mut self) {
+        self.tokens = self.tokens.min(self.capacity());
+    }
+
+    // Missing observations never increase the rate or release a pressure latch.
+    fn missing_sample(&mut self) {
+        self.healthy_samples = 0;
+        if !self.pressured() {
+            self.reason = Some("unknown");
+            self.rate = self.rate.min(self.starting_rate());
+        }
+        self.trim_credit();
+    }
+
+    fn set_pressure(&mut self, reason: &'static str) {
+        if !self.pressured() {
+            // Discard the normal burst once, while preserving later probe refill.
+            self.tokens = 0.0;
+        }
+        self.reason = Some(reason);
+        self.rate = self.probe_rate();
+        self.healthy_samples = 0;
+        self.admitted_since_sample = false;
+        self.trim_credit();
+    }
+
+    fn reset_idle(&mut self, now: Instant) {
+        if self.pressured() {
+            return;
+        }
+        let idle_timeout = self.transfer_timeout.max(self.interval().saturating_mul(2));
+        if self
+            .last_admission
+            .is_none_or(|last| now.saturating_duration_since(last) >= idle_timeout)
+        {
+            self.rate = self.rate.min(self.starting_rate());
+            // Do not gift a new starting allowance on repeated idle resets.
+            self.tokens = self.tokens.min(1.0);
+        }
+    }
+
+    fn observe(&mut self, reason: Option<&'static str>, headroom: f64, now: Instant) {
+        self.refill(now);
+        let elapsed = now.saturating_duration_since(self.last_sample);
+        if let Some(reason) = reason.filter(|reason| *reason != "unknown") {
+            self.set_pressure(reason);
+            if elapsed >= self.interval() {
+                self.last_sample = now;
+            }
+            return;
+        }
+        // Repeated or queued short ticks cannot advance growth or recovery.
+        if elapsed < self.interval() {
+            return;
+        }
+        self.last_sample = now;
+        let had_admission = std::mem::take(&mut self.admitted_since_sample);
+        if reason.is_some() || !headroom.is_finite() || elapsed > self.interval().saturating_mul(2)
+        {
+            self.missing_sample();
+            return;
+        }
+        let headroom = headroom.clamp(0.0, 1.0);
+        let ceiling = (self.max_rate() * headroom).max(self.probe_rate());
+        if self.pressured() {
+            self.healthy_samples += 1;
+            if self.healthy_samples < 2 {
+                return;
+            }
+            self.reason = None;
+            self.healthy_samples = 0;
+            self.rate = self.starting_rate().min(ceiling);
+        } else if self.reason.take().is_some() {
+            self.rate = self.starting_rate().min(ceiling);
+        } else if self.rate > ceiling {
+            self.rate = ceiling;
+        } else if had_admission {
+            self.rate = (self.rate * (1.0 + headroom)).min(ceiling);
+        }
+        self.reset_idle(now);
+        self.trim_credit();
+    }
+
+    fn admit(&mut self, pressure: Option<&'static str>, now: Instant) -> Result<(), &'static str> {
+        self.refill(now);
+        if let Some(reason) = pressure.filter(|reason| *reason != "unknown") {
+            // A fast request-path veto is not a new CPU/execution observation.
+            self.set_pressure(reason);
+        } else if pressure.is_some()
+            || now.saturating_duration_since(self.last_sample) > self.interval().saturating_mul(2)
+        {
+            self.missing_sample();
+        }
+        self.reset_idle(now);
+        if self.tokens < 1.0 {
+            return Err(self.reason.unwrap_or("rate_limit"));
+        }
+        self.tokens -= 1.0;
+        self.last_admission = Some(now);
+        self.admitted_since_sample = true;
+        Ok(())
+    }
+
+    fn update_config(&mut self, config: &Config, now: Instant) {
+        let enabled = config.get_transfer_leader_enabled();
+        if enabled != self.config.get_transfer_leader_enabled() {
+            *self = Self::new(config.clone(), self.transfer_timeout, now);
+            if !enabled {
+                self.tokens = 0.0;
+            }
+        } else {
+            // Settle elapsed time under the old rate and old burst capacity.
+            self.refill(now);
+            self.config = config.clone();
+            self.rate = self.rate.min(self.max_rate());
+            if self.reason == Some("unknown") {
+                self.rate = self.rate.min(self.starting_rate());
+            }
+            self.trim_credit();
+        }
+    }
+
+    fn publish(&self) {
+        TARGET_TRANSFER_LEADER_RATE_PER_MINUTE.set(if self.config.get_transfer_leader_enabled() {
+            self.rate * 60.0
+        } else {
+            0.0
         });
         TARGET_TRANSFER_LEADER_ADMISSION_PRESSURE
             .with_label_values(&["unknown"])
-            .set(i64::from(self.reason == Some("unknown")));
+            .set(i64::from(
+                self.config.get_transfer_leader_enabled() && self.reason == Some("unknown"),
+            ));
     }
 }
 
 impl TargetTransferLeaderLimiter {
-    /// Starts with one probe; the Raft timeout determines the settling buffer.
+    /// Starts at one transfer per sample, capped by the configured maximum.
+    /// The existing Raft transfer timeout also bounds idle rate history.
     pub fn new(config: Config, transfer_timeout: Duration) -> Self {
-        Self(Arc::new(Mutex::new(LeaderTransferState::new(
+        let limiter = Self(Arc::new(Mutex::new(LeaderTransferState::new(
             config,
             transfer_timeout,
             Instant::now(),
-        ))))
+        ))));
+        limiter.0.lock().unwrap().publish();
+        limiter
     }
-    /// Returns the cadence shared by flow and resource observations.
+
+    /// Returns the minimum cadence for complete resource observations.
     pub fn sampling_interval(&self) -> Duration {
         self.0.lock().unwrap().interval()
     }
-    /// Records one existing flow batch; disabled admission skips iteration.
-    pub fn record_batch(&self, observations: impl IntoIterator<Item = (u64, LeaderTransferWork)>) {
-        let mut state = self.0.lock().unwrap();
-        if !state.config.get_transfer_leader_enabled() {
-            return;
-        }
-        for (region, work) in observations {
-            if work.0.iter().any(|v| *v > 0.0) {
-                state.pending.entry(region).or_default().add(work);
-            }
-        }
-    }
-    /// Returns the Region's recent load hint. Missing or stale observations
-    /// stay unknown.
-    pub fn source_load(&self, region: u64) -> Vec<u8> {
-        let state = self.0.lock().unwrap();
-        if !state.config.get_transfer_leader_enabled() {
-            return Vec::new();
-        }
-        let mut context = LOAD_CONTEXT.to_vec();
-        if let Some((work, _)) = state
-            .profiles
-            .get(&region)
-            .filter(|(_, at)| at.elapsed() < state.interval().saturating_mul(2))
-        {
-            for value in work.0 {
-                context.extend_from_slice(&value.to_le_bytes());
-            }
-        }
-        context
-    }
-    /// Admits an ordinary transfer using shared pacing and workload limits.
-    /// Missing load stays unknown; fence ACKs bypass admission.
-    pub fn allow(&self, context: &[u8]) -> bool {
+
+    fn admit(&self, pressure: Option<&'static str>) -> bool {
         let mut state = self.0.lock().unwrap();
         if !state.config.get_transfer_leader_enabled() {
             return true;
         }
-        let result = state.admit(LeaderTransferWork::decode(context), Instant::now());
+        let result = state.admit(pressure, Instant::now());
         state.publish();
         if let Err(reason) = result {
             TARGET_TRANSFER_LEADER_ADMISSION_REJECTED_TOTAL
@@ -1029,7 +969,20 @@ impl TargetTransferLeaderLimiter {
         }
         result.is_ok()
     }
-    /// Samples resources; throughput changes only on a new flow window.
+
+    /// Consumes one allowance shared by all ordinary incoming transfers.
+    pub fn allow(&self) -> bool {
+        self.admit(None)
+    }
+
+    /// Applies an existing Store-wide hard-pressure guard before admission.
+    /// Rechecks preserve probe progress and never refresh resource timestamps.
+    pub fn allow_when_pressured(&self, reason: &'static str) -> bool {
+        self.admit(Some(reason))
+    }
+
+    /// Updates pacing from a complete resource observation. Real pressure
+    /// acts immediately; growth and recovery require distinct full samples.
     pub fn observe_pressure(&self, reason: Option<&'static str>, headroom: f64) {
         let mut state = self.0.lock().unwrap();
         if !state.config.get_transfer_leader_enabled() {
@@ -1038,16 +991,12 @@ impl TargetTransferLeaderLimiter {
         state.observe(reason, headroom, Instant::now());
         state.publish();
     }
-    /// Updates settings without adding allowances; re-enabling starts small.
+
+    /// Updates the ceiling without minting credit. Explicit re-enabling starts
+    /// a new small pacing budget; pressure otherwise survives configuration.
     pub fn update_config(&self, config: &Config) {
         let mut state = self.0.lock().unwrap();
-        let enabled = config.get_transfer_leader_enabled();
-        let now = Instant::now();
-        if enabled != state.config.get_transfer_leader_enabled() {
-            *state = LeaderTransferState::new(config.clone(), state.transfer_timeout, now);
-        } else {
-            state.config = config.clone();
-        }
+        state.update_config(config, Instant::now());
         state.publish();
     }
 }
@@ -1065,130 +1014,193 @@ mod tests {
             ..Config::default()
         }
     }
-    fn work(weight: f64) -> LeaderTransferWork {
-        LeaderTransferWork::new(weight, weight * 100.0, 0.0)
+    fn target_state(config: Config, now: Instant) -> LeaderTransferState {
+        LeaderTransferState::new(config, Duration::from_secs(10), now)
     }
-    fn hint(work: LeaderTransferWork) -> Vec<u8> {
-        let mut context = LOAD_CONTEXT.to_vec();
-        for value in work.0 {
-            context.extend_from_slice(&value.to_le_bytes());
-        }
-        context
+
+    fn admit_all(state: &mut LeaderTransferState, now: Instant) -> usize {
+        (0..256)
+            .take_while(|_| state.admit(None, now).is_ok())
+            .count()
     }
 
     #[test]
-    fn test_flow_windows_and_codec_preserve_observed_capacity() {
-        let limiter = TargetTransferLeaderLimiter::new(config(), Duration::from_secs(10));
-        limiter.record_batch([(1, work(100.0))]);
-        let mut state = limiter.0.lock().unwrap();
-        let base = state.flow_at;
-        state.observe(None, 1.0, base + Duration::from_millis(100));
-        assert!(state.profiles.is_empty());
-        state.observe(None, 1.0, base + FLOW_INTERVAL);
-        assert_eq!(state.observed, work(100.0));
-        state.observe(None, 1.0, base + Duration::from_millis(1100));
-        assert_eq!(state.observed, work(100.0));
-        state.pending.insert(1, work(50.0));
-        state.observe(None, 1.0, base + FLOW_INTERVAL * 2);
-        assert_eq!(state.observed, work(50.0));
-        drop(state);
-        let received = LeaderTransferWork::decode(&limiter.source_load(1));
-        assert_eq!(received, Some(work(50.0)));
-        let mut state = limiter.0.lock().unwrap();
-        state.observe(None, 1.0, base + FLOW_INTERVAL * 5);
-        drop(state);
-        assert_eq!(LeaderTransferWork::decode(&limiter.source_load(1)), None);
-        for invalid in [0.0, -1.0, f64::NAN].map(|value| hint(work(value))) {
-            assert_eq!(LeaderTransferWork::decode(&invalid), None);
+    fn test_target_transfer_leader_ramp_requires_grants_and_respects_headroom() {
+        let base = Instant::now();
+        let mut idle = target_state(config(), base);
+        for second in 1..=20 {
+            idle.observe(None, 1.0, base + Duration::from_secs(second));
         }
+        assert_eq!(idle.rate, 1.0);
+        assert_eq!(idle.tokens, 1.0);
+
+        let mut state = target_state(config(), base);
+        state.admit(None, base).unwrap();
+        for (second, expected) in (1..=7).zip([1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0]) {
+            let now = base + Duration::from_secs(second);
+            state.observe(None, 1.0, now);
+            assert_eq!(state.rate, expected);
+            state.admit(None, now).unwrap();
+        }
+        state.observe(None, 0.1, base + Duration::from_secs(8));
+        assert!((state.rate - 6.4).abs() < f64::EPSILON * 8.0);
+        // No grant in the previous sample means no upward step.
+        state.observe(None, 1.0, base + Duration::from_secs(9));
+        assert!((state.rate - 6.4).abs() < f64::EPSILON * 8.0);
     }
 
     #[test]
-    fn test_shared_buffer_grows_only_with_observed_work() {
+    fn test_target_transfer_leader_rate_changes_and_idle_do_not_mint_credit() {
+        let base = Instant::now();
+        let mut state = target_state(config(), base);
+        state.reason = None;
+        state.admit(None, base).unwrap();
+        let first = base + TRANSFER_SAMPLE_INTERVAL;
+        state.observe(None, 1.0, first);
+        assert_eq!(state.rate, 2.0);
+        assert_eq!(admit_all(&mut state, first), 1);
+        state.observe(None, 1.0, first);
+        assert_eq!(state.rate, 2.0);
+        assert_eq!(admit_all(&mut state, first), 0);
+        let second = first + TRANSFER_SAMPLE_INTERVAL;
+        state.observe(None, 1.0, second);
+        assert_eq!(state.rate, 4.0);
+        assert_eq!(admit_all(&mut state, second), 2);
+        for second in 3..=20 {
+            state.observe(None, 1.0, base + Duration::from_secs(second));
+        }
+        assert_eq!(state.rate, 1.0);
+        let now = base + Duration::from_secs(20);
+        assert_eq!(admit_all(&mut state, now), 1);
+        assert_eq!(admit_all(&mut state, now), 0);
+    }
+
+    #[test]
+    fn test_target_transfer_leader_fast_pressure_preserves_probe_and_recovery() {
+        let base = Instant::now();
+        let mut state = target_state(config(), base);
+        state.reason = None;
+        state.rate = 64.0;
+        state.tokens = 64.0;
+        assert_eq!(state.admit(Some("cpu"), base), Err("cpu"));
+        assert_eq!(state.tokens, 0.0);
+        for second in 1..=120 {
+            let now = base + Duration::from_secs(second);
+            let last_sample = state.last_sample;
+            assert_eq!(state.admit(Some("flow"), now).is_ok(), second % 60 == 0);
+            assert_eq!(state.last_sample, last_sample);
+            // Missing resource data cannot release a known-pressure latch.
+            state.observe(Some("unknown"), 0.5, now);
+            assert!(state.pressured());
+            assert_eq!(state.healthy_samples, 0);
+        }
+        let first = base + Duration::from_secs(121);
+        state.observe(None, 0.5, first);
+        state.observe(None, 0.5, first);
+        state.observe(None, 0.5, first + Duration::from_millis(500));
+        assert!(state.pressured());
+        assert_eq!(state.healthy_samples, 1);
+        let recovered = base + Duration::from_secs(122);
+        state.observe(None, 0.5, recovered);
+        assert_eq!(state.reason, None);
+        assert_eq!(state.rate, 1.0);
+        assert_eq!(state.admit(None, recovered), Err("rate_limit"));
+        state
+            .admit(None, recovered + TRANSFER_SAMPLE_INTERVAL)
+            .unwrap();
+    }
+
+    #[test]
+    fn test_target_transfer_leader_missing_data_never_speeds_up() {
+        let base = Instant::now();
+        for rate in [0.05_f64, 64.0] {
+            let mut state = target_state(config(), base);
+            state.reason = None;
+            state.rate = rate;
+            state.tokens = 0.0;
+            let stale = base + Duration::from_secs(3);
+            let _ = state.admit(None, stale);
+            assert_eq!(state.reason, Some("unknown"));
+            assert_eq!(state.rate, rate.min(1.0));
+            assert_eq!(state.last_sample, base);
+            state.observe(None, 1.0, stale + TRANSFER_SAMPLE_INTERVAL);
+            assert_eq!(state.reason, Some("unknown"));
+            state.observe(None, 1.0, stale + TRANSFER_SAMPLE_INTERVAL * 2);
+            assert_eq!(state.reason, None);
+            assert_eq!(state.rate, 1.0);
+        }
+
+        let mut state = target_state(config(), base);
+        state.observe(Some("read_pool"), 0.0, base);
+        state.observe(None, 1.0, base + TRANSFER_SAMPLE_INTERVAL);
+        assert_eq!(state.healthy_samples, 1);
+        state.observe(None, 1.0, base + TRANSFER_SAMPLE_INTERVAL * 4);
+        assert!(state.pressured());
+        assert_eq!(state.healthy_samples, 0);
+        for second in [5, 6] {
+            state.observe(None, 1.0, base + TRANSFER_SAMPLE_INTERVAL * second);
+        }
+        assert_eq!(state.reason, None);
+    }
+
+    #[test]
+    fn test_target_transfer_leader_low_ceiling_survives_idle_and_config_refresh() {
         let base = Instant::now();
         let mut cfg = config();
-        cfg.stats_interval.0 = Duration::from_millis(10);
-        let mut state = LeaderTransferState::new(cfg, Duration::from_secs(10), base);
-        let request = Some(work(100.0));
-        state.observe(None, 1.0, base);
-        state.admit(request, base).unwrap();
-        for second in 0..=5 {
-            let now = base + FLOW_INTERVAL * second;
-            state.observe(None, 1.0, now);
-            for context in [vec![], hint(work(100.0)), b"old-version".to_vec()] {
-                let request = LeaderTransferWork::decode(&context);
-                assert!(state.admit(request, now).is_err());
-            }
-        }
-        let now = base + FLOW_INTERVAL * 6;
-        state.pending.insert(1, work(100.0));
-        state.observe(None, 0.8, now);
-        state.admit(request, now).unwrap();
-        assert!(state.admit(request, now).is_err());
-        let now = now + FLOW_INTERVAL;
-        state.pending.insert(1, work(300.0));
-        state.observe(None, 0.2, now);
-        assert!(state.admit(request, now).is_err());
-    }
-
-    #[test]
-    fn test_pressure_staleness_and_large_work_share_probe_budget() {
-        let base = Instant::now();
-        for reason in [Some("cpu"), Some("unknown"), None] {
-            let mut state = LeaderTransferState::new(config(), Duration::from_secs(10), base);
-            state.admit(None, base).unwrap();
-            for second in 1..=60 {
-                let now = base + FLOW_INTERVAL * second;
-                if reason.is_some() {
-                    state.observe(reason, 0.0, now);
-                }
-                assert_eq!(state.admit(None, now).is_ok(), second == 60);
-            }
-            for second in [61, 62] {
-                state.pending.insert(1, work(100.0));
-                state.observe(None, 0.8, base + FLOW_INTERVAL * second);
-            }
-            state
-                .admit(Some(work(100.0)), base + FLOW_INTERVAL * 62)
-                .unwrap();
-        }
-        let mut state = LeaderTransferState::new(config(), Duration::from_secs(10), base);
-        let first = base + FLOW_INTERVAL;
-        let write = Some(LeaderTransferWork::new(0.0, 0.0, 1.0));
-        state.pending.insert(1, work(10.0));
-        state.observe(None, 0.5, first);
-        state.admit(write, first).unwrap();
-        for second in 2..=60 {
-            let now = base + FLOW_INTERVAL * second;
-            state.pending.insert(1, work(10.0));
-            state.observe(None, 0.5, now);
-            if second == 59 {
-                state.admit(Some(work(10.0)), now).unwrap();
-            }
-        }
-        let now = base + FLOW_INTERVAL * 61;
-        state.admit(Some(work(10_000.0)), now).unwrap();
-    }
-
-    #[test]
-    fn test_unknown_batches_settle_and_idle_does_not_bank_growth() {
-        let base = Instant::now();
-        let mut state = LeaderTransferState::new(config(), Duration::from_secs(10), base);
-        state.observe(None, 1.0, base);
+        cfg.max_incoming_leaders_per_minute = 1;
+        let mut state = target_state(cfg.clone(), base);
         state.admit(None, base).unwrap();
-        for second in 1..=100 {
-            let now = base + FLOW_INTERVAL * second;
+        for second in 1..=180 {
+            let now = base + Duration::from_secs(second);
             state.observe(None, 1.0, now);
-            if second == 12 || second == 100 {
-                state.admit(None, now).unwrap();
-                assert_eq!(state.admit(None, now).is_ok(), second == 12);
-                assert!(state.admit(None, now).is_err());
-            }
+            state.update_config(&cfg, now);
+            assert_eq!(admit_all(&mut state, now), usize::from(second % 60 == 0));
+            assert_eq!(state.rate, 1.0 / 60.0);
         }
+        // A long sampling interval must not stretch the pressure probe clock.
+        cfg.stats_interval.0 = Duration::from_secs(120);
+        let mut state = target_state(cfg, base);
+        assert_eq!(state.admit(Some("cpu"), base), Err("cpu"));
+        state
+            .admit(Some("cpu"), base + TRANSFER_PROBE_INTERVAL)
+            .unwrap();
     }
 
     #[test]
-    fn test_concurrent_admission_and_online_updates_keep_one_budget() {
+    fn test_target_transfer_leader_config_changes_keep_credit_and_sample_age() {
+        let base = Instant::now();
+        let mut cfg = config();
+        let mut state = target_state(cfg.clone(), base);
+        state.reason = None;
+        state.rate = 8.0;
+        state.tokens = 0.0;
+        let now = base + Duration::from_millis(500);
+        cfg.max_incoming_leaders_per_minute = 60;
+        state.update_config(&cfg, now);
+        assert_eq!(state.rate, 1.0);
+        assert_eq!(state.tokens, 2.0);
+        assert_eq!(state.last_sample, base);
+        cfg.max_incoming_leaders_per_minute = 3840;
+        cfg.stats_interval.0 = Duration::from_millis(10);
+        state.update_config(&cfg, now);
+        assert_eq!(state.interval(), TRANSFER_SAMPLE_INTERVAL);
+        assert_eq!(state.rate, 1.0);
+        assert_eq!(state.tokens, 2.0);
+        state.set_pressure("memory");
+        state.update_config(&cfg, now);
+        assert_eq!(state.reason, Some("memory"));
+        assert_eq!(state.tokens, 0.0);
+        cfg.transfer_leader_enabled = false;
+        state.update_config(&cfg, now);
+        assert_eq!(state.tokens, 0.0);
+        cfg.transfer_leader_enabled = true;
+        state.update_config(&cfg, now);
+        assert_eq!(state.tokens, 1.0);
+        assert_eq!(state.reason, Some("unknown"));
+    }
+
+    #[test]
+    fn test_target_transfer_leader_concurrent_sources_share_one_allowance() {
         let mut cfg = config();
         let limiter = TargetTransferLeaderLimiter::new(cfg.clone(), Duration::from_secs(10));
         let barrier = Barrier::new(8);
@@ -1197,63 +1209,51 @@ mod tests {
             for _ in 0..8 {
                 scope.spawn(|| {
                     barrier.wait();
-                    allowed.fetch_add(usize::from(limiter.allow(&[])), Relaxed);
+                    allowed.fetch_add(usize::from(limiter.allow()), Relaxed);
                 });
             }
         });
         assert_eq!(allowed.load(Relaxed), 1);
         cfg.max_incoming_leaders_per_minute = 1;
-        for (enabled, expected) in [(true, false), (false, true), (true, true), (true, false)] {
-            cfg.transfer_leader_enabled = enabled;
-            limiter.update_config(&cfg);
-            if !enabled {
-                limiter.record_batch(std::iter::once_with(|| panic!("disabled meter")));
-            }
-            assert_eq!(limiter.allow(&[]), expected);
-        }
+        limiter.update_config(&cfg);
+        assert!(!limiter.allow());
+        cfg.transfer_leader_enabled = false;
+        limiter.update_config(&cfg);
+        assert!(limiter.allow());
+        cfg.transfer_leader_enabled = true;
+        limiter.update_config(&cfg);
+        assert!(limiter.allow());
+        assert!(!limiter.allow());
     }
 
     #[test]
-    fn test_delayed_feedback_bounds_overload_and_allows_healthy_recovery() {
-        for (regions, delay) in [(109, 0), (109, 5), (768, 0), (768, 5)] {
-            let weight = |id| if id % 8 == 0 { 4.0 } else { 1.0 };
-            let total: f64 = (0..regions).map(weight).sum();
-            for load in [0.3, 1.2] {
-                let base = Instant::now();
-                let mut state = LeaderTransferState::new(config(), Duration::from_secs(10), base);
-                let mut admitted: Vec<(u32, f64)> = Vec::new();
-                let (mut completed, mut first_pressure) = (None, None);
-                // Roles become visible after three seconds; PD retries every two.
-                for second in 0..=180 {
-                    let now = base + FLOW_INTERVAL * second;
-                    let visible: f64 = admitted
-                        .iter()
-                        .filter_map(|(at, w)| (second >= at + 3 + delay).then_some(*w))
-                        .sum();
-                    state.pending.insert(1, work(visible));
-                    let occupancy = 0.05 + load * visible / total;
-                    let reason = (occupancy >= 0.9).then_some("cpu");
-                    state.observe(reason, (1.0 - occupancy / 0.9).clamp(0.0, 1.0), now);
-                    first_pressure = first_pressure.or_else(|| reason.map(|_| admitted.len()));
-                    if second % 2 == 0 {
-                        while admitted.len() < regions {
-                            let next = weight(admitted.len());
-                            if state.admit(Some(work(next)), now).is_err() {
-                                break;
-                            }
-                            admitted.push((second, next));
-                        }
-                    }
-                    completed = completed.or((admitted.len() == regions).then_some(second));
+    fn test_target_transfer_leader_idle_regions_progress_and_late_pressure_stops_grants() {
+        let base = Instant::now();
+        let mut cfg = config();
+        cfg.stats_interval.0 = Duration::from_millis(10);
+        let mut state = target_state(cfg, base);
+        let mut admitted = 0;
+        let mut completed = None;
+        // A batch retries every two seconds without any business-load feedback.
+        for second in 0..=60 {
+            let now = base + Duration::from_secs(second);
+            state.observe(None, 0.8, now);
+            if second % 2 == 0 {
+                while admitted < 768 && state.admit(None, now).is_ok() {
+                    admitted += 1;
                 }
-                if load < 0.9 {
-                    assert!(completed.is_some());
-                    assert_eq!(first_pressure, None);
-                } else {
-                    assert!(first_pressure.is_some_and(|count| count < regions));
-                }
-                eprintln!("{regions}/{delay}/{load}: {completed:?} {first_pressure:?}");
             }
+            completed = completed.or((admitted == 768).then_some(second));
+        }
+        assert!(completed.is_some_and(|second| second < 60));
+        // A later business burst closes new grants after the whole batch was approved.
+        let now = base + Duration::from_secs(60);
+        state.observe(Some("cpu"), 0.0, now);
+        assert_eq!(admit_all(&mut state, now), 0);
+        for second in 61..=120 {
+            let now = base + Duration::from_secs(second);
+            state.observe(Some("cpu"), 0.0, now);
+            assert_eq!(admit_all(&mut state, now), usize::from(second == 120));
         }
     }
 
