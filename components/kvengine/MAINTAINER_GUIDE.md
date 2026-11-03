@@ -1113,9 +1113,9 @@ Why:
 - Standalone file with checksum and format version; opening validates framing,
   nested protobufs, storage-class properties, and vector references and returns
   errors for malformed data instead of panicking.
-- Status cache uploads validate schema files before writing. A repeated schema
-  file id must have identical bytes; matching lengths alone do not establish an
-  immutable-file retry.
+- Status cache uploads validate schema files before writing. For an existing
+  file id, uploads check the file size and retain the cached file without
+  rereading or comparing its contents.
 - SchemaFile includes per-table and per-partition storage class specs.
 - `schema_from_table_info` is the shared TiDB `TableInfo` conversion path for
   schema manager updates and restore-time schema reconstruction.

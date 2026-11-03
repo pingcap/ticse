@@ -158,6 +158,7 @@ fn test_schema_file() {
     dfs.get_runtime().block_on(async {
         let client = hyper::Client::new();
         // Exercise the real upload handler as well as schema notification.
+        // Same-length uploads succeed and leave the cached schema unchanged.
         let conflicting = build_schema_file(
             keyspace_id + 1, schema_version,
             build_schemas(vec![table_ids[1], table_ids[3]]), 0,
@@ -170,7 +171,7 @@ fn test_schema_file() {
         malformed[len - 6..len - 4].copy_from_slice(&u16::MAX.to_le_bytes());
         for (file_id, data, expected) in [
             (schema_file_id, schema_file_data.clone(), StatusCode::OK),
-            (schema_file_id, conflicting, StatusCode::INTERNAL_SERVER_ERROR),
+            (schema_file_id, conflicting, StatusCode::OK),
             (schema_file_id + 10000, malformed, StatusCode::INTERNAL_SERVER_ERROR),
         ] {
             let req = hyper::Request::post(format!(

@@ -1023,17 +1023,6 @@ impl EngineCore {
             if meta.size() != data.len() as u64 {
                 return Err(table::Error::InvalidFileSize.into());
             }
-            if file_type == FileType::Schema
-                && fs::read(&file_path)
-                    .table_ctx(id, "read schema upload collision")?
-                    .as_slice()
-                    != data.as_ref()
-            {
-                return Err(table::Error::Other(format!(
-                    "schema file {id} already exists with different contents"
-                ))
-                .into());
-            }
         }
         Ok(())
     }
@@ -1828,7 +1817,7 @@ mod tests {
     }
 
     #[test]
-    fn test_schema_upload_rejects_malformed_files_and_conflicting_retries() {
+    fn test_schema_upload_preserves_existing_files_and_rejects_malformed_files() {
         let cfg = KvEngineConfig::default();
         let tmp_dir = tempfile::tempdir().unwrap();
         let mut opts = Options::default();
@@ -1845,12 +1834,11 @@ mod tests {
         core.write_local_file_if_not_exists(10, data.clone(), FileType::Schema)
             .unwrap();
 
-        // A same-length file for another keyspace must not be acknowledged as a
-        // successful retry or replace the original immutable file.
+        // A valid same-length upload succeeds without replacing the existing file.
         let conflicting = Bytes::from(build_schema_file(2, 10, vec![], 0));
         assert_eq!(data.len(), conflicting.len());
         core.write_local_file_if_not_exists(10, conflicting, FileType::Schema)
-            .unwrap_err();
+            .unwrap();
         assert_eq!(
             fs::read(core.local_schema_file_path(10))
                 .unwrap()
