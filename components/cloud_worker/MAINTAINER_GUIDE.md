@@ -297,8 +297,9 @@ based on size or policy.
 ### Request Flow Summary
 
 1. Hyper receives `/coprocessor` request.
-2. Body bytes reserve shared memory before reading and retain that reservation
-   through their last slice. Admission reclaims idle IA cache once before rejecting;
+2. Known-length bodies reserve shared memory before reading. Legacy chunked
+   bodies are bounded by total capacity and charged after reception. Both retain
+   the charge through their last slice and reclaim idle IA cache once if needed;
    reclamation and reception share the body timeout.
 3. Request is decoded into three parts:
    - coprocessor request protobuf.

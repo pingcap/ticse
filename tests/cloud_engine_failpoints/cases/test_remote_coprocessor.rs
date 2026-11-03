@@ -1000,10 +1000,13 @@ fn test_http_worker_body_and_snapshot_share_memory_budget() {
         assert!(memtable_size > 0);
 
         // The body fits, but snapshot admission must fail without waiting for
-        // the body to release its reservation. Both fairness modes release it.
-        for (capacity, expected) in [
-            (body_size, http::StatusCode::SERVICE_UNAVAILABLE),
-            (body_size + memtable_size, http::StatusCode::OK),
+        // the body to release its reservation. Cover old clients' chunked
+        // framing as well as known lengths in both fairness modes.
+        for (capacity, expected, chunked) in [
+            (body_size, http::StatusCode::SERVICE_UNAVAILABLE, false),
+            (body_size + memtable_size, http::StatusCode::OK, false),
+            (body_size, http::StatusCode::SERVICE_UNAVAILABLE, true),
+            (body_size + memtable_size, http::StatusCode::OK, true),
         ] {
             config.memory_upper_threshold = ReadableSize(capacity).into();
             let mut worker = cloud_worker::CloudWorker::new(
@@ -1015,14 +1018,15 @@ fn test_http_worker_body_and_snapshot_share_memory_budget() {
             worker.start();
             let url = format!("http://{}/coprocessor", worker.addr());
             let body = fixture.body(1);
+            let body = if chunked {
+                hyper::Body::wrap_stream(futures::stream::iter([Ok::<_, std::io::Error>(body)]))
+            } else {
+                hyper::Body::from(body)
+            };
             let response = fixture.runtime.block_on(async {
                 tokio::time::timeout(Duration::from_secs(5), async {
                     let response = hyper::Client::new()
-                        .request(
-                            http::Request::post(url)
-                                .body(hyper::Body::from(body))
-                                .unwrap(),
-                        )
+                        .request(http::Request::post(url).body(body).unwrap())
                         .await
                         .unwrap();
                     let status = response.status();

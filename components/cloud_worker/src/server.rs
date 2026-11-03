@@ -680,15 +680,22 @@ impl AsRef<[u8]> for CoprocessorBody {
 }
 
 async fn read_coprocessor_body(
-    body: Body,
+    mut body: Body,
     limiter: &MemoryLimiter,
     ia_ctx: &IaCtx,
     timeout: Duration,
 ) -> Result<Bytes, Response<Body>> {
-    let length = body.size_hint().exact().ok_or_else(|| {
-        crate::common::make_response(StatusCode::LENGTH_REQUIRED, "body length required")
-    })?;
     let receive = async {
+        let (received, length) = match body.size_hint().exact() {
+            Some(length) => (None, length),
+            None => {
+                // Older HTTPS clients lose the size hint in their body bridge.
+                // Bound reception, then charge before decoding or queuing.
+                let data = collect_coprocessor_body(&mut body, None, limiter.capacity()).await?;
+                let length = data.len() as u64;
+                (Some(data), length)
+            }
+        };
         let mut admission = limiter.acquire(length);
         if let (Err(exceeded), IaCtx::Enabled(manager, _)) = (&admission, ia_ctx) {
             if length <= limiter.capacity() {
@@ -707,7 +714,10 @@ async fn read_coprocessor_body(
                 "worker memory budget exhausted by request body",
             )
         })?;
-        let data = collect_coprocessor_body(body, length).await?;
+        let data = match received {
+            Some(data) => data,
+            None => collect_coprocessor_body(&mut body, Some(length), length).await?,
+        };
         Ok(Bytes::from_owner(CoprocessorBody {
             data,
             _memory_guard: memory_guard,
@@ -721,7 +731,11 @@ async fn read_coprocessor_body(
     })?
 }
 
-async fn collect_coprocessor_body(mut body: Body, length: u64) -> Result<Bytes, Response<Body>> {
+async fn collect_coprocessor_body(
+    body: &mut Body,
+    length: Option<u64>,
+    limit: u64,
+) -> Result<Bytes, Response<Body>> {
     let mut first = Bytes::new();
     let mut buffer: Option<Vec<u8>> = None;
     let mut received = 0;
@@ -729,39 +743,47 @@ async fn collect_coprocessor_body(mut body: Body, length: u64) -> Result<Bytes, 
         let chunk = chunk.map_err(|_| {
             crate::common::make_response(StatusCode::BAD_REQUEST, "failed to read request body")
         })?;
-        if chunk.len() as u64 > length - received {
+        if chunk.len() as u64 > limit - received {
+            let status = if length.is_some() {
+                StatusCode::BAD_REQUEST
+            } else {
+                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
+                StatusCode::SERVICE_UNAVAILABLE
+            };
             return Err(crate::common::make_response(
-                StatusCode::BAD_REQUEST,
-                "body length mismatch",
+                status,
+                "request body exceeds length limit",
             ));
         }
         received += chunk.len() as u64;
         if chunk.is_empty() {
             continue;
         }
-        if let Some(buffer) = &mut buffer {
-            buffer.extend_from_slice(&chunk);
-        } else if first.is_empty() {
+        if buffer.is_none() && first.is_empty() {
             first = chunk;
-        } else {
-            let mut joined = Vec::new();
-            let capacity = usize::try_from(length).unwrap_or(usize::MAX);
-            joined.try_reserve_exact(capacity).map_err(|_| {
-                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
-                    .body_allocation_failure
-                    .inc();
-                crate::common::make_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "failed to allocate request body",
-                )
-            })?;
-            joined.extend_from_slice(&first);
-            joined.extend_from_slice(&chunk);
-            first = Bytes::new();
-            buffer = Some(joined);
+            continue;
         }
+        let buffer = buffer.get_or_insert_with(Vec::new);
+        let reservation = if let Some(length) = length {
+            let capacity = usize::try_from(length).unwrap_or(usize::MAX);
+            buffer.try_reserve_exact(capacity - buffer.len())
+        } else {
+            buffer.try_reserve(first.len() + chunk.len())
+        };
+        reservation.map_err(|_| {
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
+                .body_allocation_failure
+                .inc();
+            crate::common::make_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "failed to allocate request body",
+            )
+        })?;
+        buffer.extend_from_slice(&first);
+        first = Bytes::new();
+        buffer.extend_from_slice(&chunk);
     }
-    if received != length {
+    if length.is_some_and(|length| received != length) {
         return Err(crate::common::make_response(
             StatusCode::BAD_REQUEST,
             "body length mismatch",
@@ -1599,6 +1621,36 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn test_coprocessor_chunked_body_is_bounded_and_charged() {
+        for capacity in [5, 6] {
+            let limiter = MemoryLimiter::new(capacity, None);
+            let body = Body::wrap_stream(futures::stream::iter([
+                Ok::<_, std::io::Error>(Bytes::from_static(b"ab")),
+                Ok(Bytes::from_static(b"cdef")),
+            ]));
+            let result = read_coprocessor_body(
+                body,
+                &limiter,
+                &IaCtx::disabled(&Default::default()),
+                Duration::from_secs(5),
+            )
+            .await;
+            if capacity == 6 {
+                let body = result.unwrap();
+                assert_eq!(body.as_ref(), b"abcdef");
+                assert_eq!(limiter.used(), 6);
+                drop(body);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().status(),
+                    StatusCode::SERVICE_UNAVAILABLE
+                );
+            }
+            assert_eq!(limiter.used(), 0);
+        }
+    }
+
     #[test]
     fn test_coprocessor_body_reclaims_cache_but_preserves_reader_charges() {
         use kvengine::{
@@ -1609,7 +1661,7 @@ mod tests {
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let timeout = Duration::from_secs(5);
-        for pinned in [false, true] {
+        for (pinned, chunked) in [(false, false), (true, false), (false, true), (true, true)] {
             let dir = tempfile::TempDir::new().unwrap();
             let config = Config {
                 addr: "127.0.0.1:0".into(),
@@ -1655,9 +1707,13 @@ mod tests {
 
                 // The body needs four bytes beyond the idle headroom. Cache
                 // backing is reclaimable only when no reader still holds it.
-                let result =
-                    read_coprocessor_body(Body::from(vec![0; 28]), &limiter, &ia_ctx, timeout)
-                        .await;
+                let body = Body::from(vec![0; 28]);
+                let body = if chunked {
+                    Body::wrap_stream(body)
+                } else {
+                    body
+                };
+                let result = read_coprocessor_body(body, &limiter, &ia_ctx, timeout).await;
                 if pinned {
                     assert_eq!(
                         result.unwrap_err().status(),
