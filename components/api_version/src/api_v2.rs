@@ -23,6 +23,8 @@ pub const DEFAULT_KEY_SPACE_ID_END: [u8; 3] = [0, 0, 1];
 pub const KEYSPACE_ID_LEN: usize = DEFAULT_KEY_SPACE_ID.len();
 pub const KEYSPACE_PREFIX_LEN: usize = KEYSPACE_ID_LEN + 1;
 pub const UNKNOWN_KEYSPACE_ID: [u8; 3] = [0xFF, 0xFF, 0xFF];
+/// Largest usable 24-bit keyspace ID; the all-ones ID is reserved.
+pub const MAX_KEYSPACE_ID: u32 = (1 << (KEYSPACE_ID_LEN * 8)) - 2;
 
 pub const TIDB_RANGES: &[(&[u8], &[u8])] = &[
     (&[TIDB_META_KEY_PREFIX], &[TIDB_META_KEY_PREFIX + 1]),
