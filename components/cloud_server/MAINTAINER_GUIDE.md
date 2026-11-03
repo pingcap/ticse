@@ -1020,9 +1020,10 @@ The status server accepts either plain or TLS connections.
 It uses the PD security manager to build the acceptor.
 
 Certificate gating.
-- With TLS and a nonempty CN allowlist, protected endpoints require a trusted
-  client certificate with an exactly matching subject CN. Missing or unsupported
-  CNs return HTTP 403. Without TLS or with an empty allowlist, this gate is skipped.
+- With TLS, protected endpoints require a trusted client certificate. A nonempty
+  CN allowlist additionally requires an exactly matching subject CN; an empty
+  allowlist skips only the CN check. Missing certificates or disallowed CNs return
+  HTTP 403. Without TLS, this gate is skipped.
 - TLS handshakes stay optional for client certificates so public GET endpoints
   remain accessible. Hyper captures a shared peer identity before the lazy
   handshake; the TLS stream fills it before processing the first HTTP request.
@@ -1030,14 +1031,13 @@ Certificate gating.
   failpoint dispatch. See [authorization.rs](src/status_server/authorization.rs).
 
 Allowlist behavior.
-- Supported certificates and renewal templates use UTF8String or PrintableString
-  CNs; legacy DirectoryString encodings are rejected on protected endpoints.
+- With a nonempty allowlist, supported certificates and renewal templates use
+  UTF8String or PrintableString CNs; legacy DirectoryString encodings are rejected
+  on protected endpoints.
 
-Endpoints allowed without cert.
+Endpoints allowed without cert (GET only).
 - /metrics
 - /status
-- /config (GET)
-- /debug/pprof/profile
 
 Why gating exists.
 - Status endpoints can mutate config or expose key ranges.
@@ -1174,7 +1174,7 @@ This is the typical control plane request flow.
 Sequence.
 1. Hyper accepts connection with or without TLS.
 2. The service_fn builds a handler with StatusContext.
-3. Certificate gating checks cert_allowed_cn when required.
+3. Certificate gating requires authentication and checks cert_allowed_cn when set.
 4. Path and method dispatch select a handler.
 5. Handler runs, often via spawn_blocking for heavy IO.
 6. Response is returned and latency is recorded in histogram.
@@ -1283,8 +1283,8 @@ Understanding them is key to safe changes.
 - Paused stores return DiscardReason::Paused and do not reconnect.
 
 ### Status server failure modes
-- With TLS and a nonempty CN allowlist, absent or disallowed client identities
-  return 403 for protected endpoints; untrusted certificates fail the handshake.
+- With TLS, absent certificates or disallowed client CNs return 403 for protected
+  endpoints; untrusted certificates fail the handshake even on public endpoints.
 - DFS file reads can fail with too many concurrent requests.
 - PD stats failures return stale data until max TTL expires.
 
