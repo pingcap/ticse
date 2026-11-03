@@ -747,30 +747,38 @@ impl Policy {
                 headroom < old.reuse_headroom() || wal.compacted_epoch_id <= old.compacted_epoch_id
             });
             if self.wal_rate_limit.is_infinite() || (changed && (headroom <= 1 || approaching)) {
-                // Reuse the five-second actual-grant window. During startup,
-                // normalize by the available history (at least one second),
-                // rather than treating unobserved startup time as zero load.
-                let seconds = now
-                    .saturating_duration_since(self.origin)
-                    .as_secs_f64()
-                    .clamp(1.0, HEALTHY_WINDOW.as_secs_f64());
-                let granted = self
-                    .tenants
-                    .values()
-                    .map(|tenant| tenant.rates(tick).granted_long)
-                    .sum::<f64>()
-                    * HEALTHY_WINDOW.as_secs_f64()
-                    / seconds;
-                if granted > 0.0 {
-                    let next =
-                        (self.wal_rate_limit.min(granted) * WAL_RATE_FACTOR).max(pressure.min_rate);
-                    if next < self.wal_rate_limit {
-                        self.wal_rate_limit = next;
-                        self.wal_cut_epoch = Some(wal.compacted_epoch_id);
-                        self.wal_recovery_epoch = Some(wal.compacted_epoch_id);
-                        self.wal_last_recovery = now;
-                        self.wal_cuts += 1;
+                let base = if self.wal_rate_limit.is_infinite() {
+                    // Normalize the five-second actual-grant window by the
+                    // available startup history (at least one second).
+                    let seconds = now
+                        .saturating_duration_since(self.origin)
+                        .as_secs_f64()
+                        .clamp(1.0, HEALTHY_WINDOW.as_secs_f64());
+                    let granted = self
+                        .tenants
+                        .values()
+                        .map(|tenant| tenant.rates(tick).granted_long)
+                        .sum::<f64>()
+                        * HEALTHY_WINDOW.as_secs_f64()
+                        / seconds;
+                    // Low demand cannot establish capacity. In particular,
+                    // clamping it to the minimum would constrain later demand.
+                    if granted <= pressure.min_rate {
+                        return;
                     }
+                    granted
+                } else {
+                    // The cap itself may have reduced recent grants. Do not
+                    // mistake that restricted traffic for a new capacity seed.
+                    self.wal_rate_limit
+                };
+                let next = (base * WAL_RATE_FACTOR).max(pressure.min_rate);
+                if next < self.wal_rate_limit {
+                    self.wal_rate_limit = next;
+                    self.wal_cut_epoch = Some(wal.compacted_epoch_id);
+                    self.wal_recovery_epoch = Some(wal.compacted_epoch_id);
+                    self.wal_last_recovery = now;
+                    self.wal_cuts += 1;
                 }
             }
             return;
@@ -804,18 +812,34 @@ impl Policy {
         {
             self.wal_rate_limit = f64::INFINITY;
             self.wal_recoveries += 1;
-        } else if self
-            .wal_recovery_epoch
-            .is_some_and(|epoch| wal.compacted_epoch_id > epoch)
-            && now.saturating_duration_since(self.wal_last_recovery) >= WAL_RECOVERY_INTERVAL
-        {
-            // Waiting requests or debt do not prohibit safe, gradual recovery.
-            // Each step consumes new compaction progress, so a stalled source
-            // cannot raise the cap repeatedly just because memory is healthy.
-            self.wal_rate_limit = (self.wal_rate_limit / WAL_RATE_FACTOR).min(f64::MAX);
-            self.wal_recovery_epoch = Some(wal.compacted_epoch_id);
-            self.wal_last_recovery = now;
-            self.wal_recoveries += 1;
+        } else {
+            let compaction_credit = self
+                .wal_recovery_epoch
+                .is_some_and(|epoch| wal.compacted_epoch_id > epoch);
+            let wal_is_binding = self.wal_rate_limit <= self.memory_rate
+                && self.wal_rate_limit <= pressure.rate.min(self.growth_rate_limit);
+            // Once closed WALs are compacted, waiting for new compaction
+            // progress ties recovery to a future rotation. Limited demand may
+            // probe without that new epoch, but memory protection must not be
+            // the reason those requests are queued.
+            let caught_up_probe = wal.pending_compaction_wals() == 0
+                && self
+                    .tenants
+                    .values()
+                    .any(|tenant| tenant.limited && !tenant.queue.is_empty())
+                && wal_is_binding
+                && !self.global_fallback
+                && self.emergency_reason(pressure, now).is_none();
+            if (compaction_credit || caught_up_probe)
+                && now.saturating_duration_since(self.wal_last_recovery) >= WAL_RECOVERY_INTERVAL
+            {
+                // One bounded step consumes any new compaction credit and the
+                // probe opportunity together, retaining receipts and debt.
+                self.wal_rate_limit = (self.wal_rate_limit / WAL_RATE_FACTOR).min(f64::MAX);
+                self.wal_recovery_epoch = Some(wal.compacted_epoch_id);
+                self.wal_last_recovery = now;
+                self.wal_recoveries += 1;
+            }
         }
     }
 
@@ -1309,6 +1333,20 @@ mod wal_tests {
         (policy, origin + HEALTHY_WINDOW)
     }
 
+    fn caught_up_with_pending(origin: Instant) -> (Policy, Instant) {
+        let (mut policy, now) = seeded(origin);
+        policy.enqueue(1, 100_000, now).unwrap();
+        policy.set_wal_pressure(Some(wal(12, 9)));
+        policy.tick(now, pressure(now, f64::INFINITY, 500), false);
+        policy.set_wal_pressure(Some(wal(13, 12)));
+        for second in 1..=6 {
+            let time = now + Duration::from_secs(second);
+            policy.tick(time, pressure(time, f64::INFINITY, 500), false);
+        }
+        assert_eq!(policy.snapshot().wal_recoveries, 1);
+        (policy, now + Duration::from_secs(6))
+    }
+
     #[test]
     fn test_wal_none_keeps_memory_only_grants_and_recovery() {
         let origin = Instant::now();
@@ -1380,7 +1418,7 @@ mod wal_tests {
     }
 
     #[test]
-    fn test_wal_guard_boundary_retightens_from_current_actual_grants() {
+    fn test_wal_guard_boundary_retightens_without_reseeding_restricted_grants() {
         let (mut policy, now) = seeded(Instant::now());
         policy.set_wal_pressure(Some(wal(12, 9)));
         policy.tick(now, pressure(now, f64::INFINITY, 500), false);
@@ -1390,14 +1428,69 @@ mod wal_tests {
         assert_eq!(policy.snapshot().wal_cuts, 2);
         assert_eq!(policy.snapshot().wal_rate_limit, 950.0 * WAL_RATE_FACTOR);
 
-        // The old seed exceeds current demand. A new unsafe pair must learn
-        // the lower grant rate, instead of leaving that seed ineffective.
+        // Restricted grants must not become a new, lower capacity seed.
         let time = now + Duration::from_secs(6);
         record(&mut policy, 1, 2500, time);
         policy.set_wal_pressure(Some(wal(14, 11)));
         policy.tick(time, pressure(time, f64::INFINITY, 500), false);
         assert_eq!(policy.snapshot().wal_cuts, 3);
-        assert_eq!(policy.snapshot().wal_rate_limit, 475.0);
+        assert_eq!(
+            policy.snapshot().wal_rate_limit,
+            950.0 * WAL_RATE_FACTOR * WAL_RATE_FACTOR
+        );
+    }
+
+    #[test]
+    fn test_wal_low_demand_does_not_seed_a_floor_cap_before_heavy_writes() {
+        const MIB: usize = 1024 * 1024;
+        let origin = Instant::now();
+        let mut policy = Policy::new(Duration::from_millis(20), 128 * MIB, origin);
+        for second in 1..=90 {
+            let time = origin + Duration::from_secs(second);
+            record(&mut policy, 3, 37_000, time);
+            policy.set_wal_pressure(Some(if second < 70 {
+                wal(228, 226)
+            } else {
+                wal(228, 227)
+            }));
+            let mut source = pressure(time, f64::INFINITY, 500);
+            source.min_rate = MIB as f64;
+            policy.tick(time, source, true);
+            assert!(policy.snapshot().wal_rate_limit.is_infinite());
+            assert_eq!(policy.snapshot().wal_cuts, 0);
+            assert_eq!(policy.snapshot().wal_recoveries, 0);
+            assert_eq!(policy.wal_cut_epoch, None);
+            assert_eq!(policy.wal_recovery_epoch, None);
+        }
+
+        let time = origin + Duration::from_secs(91);
+        record(&mut policy, 4, 64 * MIB, time);
+        policy.set_wal_pressure(Some(wal(229, 227)));
+        let mut source = pressure(time, f64::INFINITY, 500);
+        source.min_rate = MIB as f64;
+        policy.tick(time, source, true);
+        assert_eq!(policy.snapshot().wal_cuts, 1);
+        assert!(policy.snapshot().wal_rate_limit > source.min_rate);
+        assert_eq!(policy.wal_cut_epoch, Some(227));
+        assert_eq!(policy.wal_recovery_epoch, Some(227));
+    }
+
+    #[test]
+    fn test_wal_first_seed_requires_grants_above_the_minimum() {
+        let now = Instant::now();
+        let mut policy = Policy::new(Duration::from_millis(20), 1 << 20, now);
+        record(&mut policy, 1, 100, now);
+        policy.set_wal_pressure(Some(wal(12, 10)));
+        policy.tick(now, pressure(now, f64::INFINITY, 500), false);
+        assert!(policy.snapshot().wal_rate_limit.is_infinite());
+        assert_eq!(policy.wal_cut_epoch, None);
+        assert_eq!(policy.wal_recovery_epoch, None);
+
+        let time = now + CONTROL_INTERVAL;
+        record(&mut policy, 1, 1, time);
+        policy.tick(time, pressure(time, f64::INFINITY, 500), false);
+        assert_eq!(policy.snapshot().wal_cuts, 1);
+        assert_eq!(policy.snapshot().wal_rate_limit, 100.0);
     }
 
     #[test]
@@ -1433,9 +1526,15 @@ mod wal_tests {
     fn test_wal_recovery_requires_safe_window_and_new_compaction_progress() {
         let (mut policy, now) = seeded(Instant::now());
         policy.enqueue(1, 100_000, now).unwrap();
-        policy.set_wal_pressure(Some(wal(12, 9)));
+        let mut snapshot = wal(13, 9);
+        snapshot.epoch_rotate_len = 5;
+        policy.set_wal_pressure(Some(snapshot));
         policy.tick(now, pressure(now, f64::INFINITY, 500), false);
-        policy.set_wal_pressure(Some(wal(13, 12)));
+        snapshot.current_epoch_id = 14;
+        snapshot.compacted_epoch_id = 12;
+        assert_eq!(snapshot.reuse_headroom(), 3);
+        assert_eq!(snapshot.pending_compaction_wals(), 1);
+        policy.set_wal_pressure(Some(snapshot));
         for second in 1..=20 {
             let time = now + Duration::from_secs(second);
             // Reusing a memory timestamp cannot prevent WAL-clock recovery.
@@ -1449,12 +1548,148 @@ mod wal_tests {
         }
         assert_eq!(policy.snapshot().pending_requests, 1);
         assert_eq!(policy.snapshot().balance, 0.0);
-        policy.set_wal_pressure(Some(wal(14, 13)));
+        snapshot.current_epoch_id = 15;
+        snapshot.compacted_epoch_id = 13;
+        policy.set_wal_pressure(Some(snapshot));
         let time = now + Duration::from_secs(21);
         policy.tick(time, pressure(now, f64::INFINITY, 500), false);
         assert_eq!(policy.snapshot().wal_recoveries, 2);
         assert!(policy.snapshot().wal_rate_limit > 1000.0);
         assert_eq!(policy.snapshot().pending_requests, 1);
+    }
+
+    #[test]
+    fn test_wal_caught_up_clock_probe_preserves_debt_and_uses_one_recovery_step() {
+        let (mut policy, now) = seeded(Instant::now());
+        let first = policy.enqueue(1, 100_000, now).unwrap();
+        let second = policy.enqueue(1, 100_000, now).unwrap();
+        policy.set_wal_pressure(Some(wal(12, 9)));
+        let grant = policy
+            .tick(now, pressure(now, f64::INFINITY, 500), true)
+            .pop()
+            .unwrap();
+        assert_eq!(grant.id, first);
+        assert_eq!(policy.snapshot().balance, -100_000.0);
+        policy.set_wal_pressure(Some(wal(13, 12)));
+
+        for second in 1..=8 {
+            let time = now + Duration::from_secs(second);
+            let expected_balance = policy.balance
+                + time
+                    .saturating_duration_since(policy.last_refill)
+                    .as_secs_f64()
+                    * policy.limited_rate;
+            assert!(
+                policy
+                    .tick(time, pressure(time, f64::INFINITY, 500), true)
+                    .is_empty()
+            );
+            assert_eq!(policy.snapshot().balance, expected_balance);
+            assert!(policy.snapshot().balance < 0.0);
+            assert_eq!(policy.snapshot().inflight_requests, 1);
+            assert_eq!(policy.snapshot().pending_requests, 1);
+            assert_eq!(policy.snapshot().wal_recoveries, second.saturating_sub(5));
+            if second == 6 {
+                // Both a new C and the caught-up probe are eligible, but only
+                // one step is awarded. The cooldown also covers later ticks.
+                assert_eq!(policy.snapshot().wal_rate_limit, 1000.0);
+                policy.tick(time, pressure(time, f64::INFINITY, 500), true);
+                let later = time + Duration::from_millis(500);
+                policy.tick(later, pressure(later, f64::INFINITY, 500), true);
+                assert_eq!(policy.snapshot().wal_recoveries, 1);
+            }
+        }
+        let time = now + Duration::from_secs(8);
+        let debt = policy.snapshot().balance;
+        policy.complete(grant, time);
+        assert!(policy.cancel_pending(second, time));
+        assert_eq!(policy.snapshot().balance, debt);
+        assert!(!policy.drained());
+    }
+
+    #[test]
+    fn test_wal_clock_probe_stops_at_headroom_two_and_restarts_the_safe_window() {
+        let (mut policy, now) = caught_up_with_pending(Instant::now());
+        let time = now + Duration::from_secs(1);
+        policy.tick(time, pressure(time, f64::INFINITY, 500), false);
+        assert_eq!(policy.snapshot().wal_recoveries, 2);
+
+        let time = now + Duration::from_secs(2);
+        policy.set_wal_pressure(Some(wal(14, 12)));
+        policy.tick(time, pressure(time, f64::INFINITY, 500), false);
+        assert_eq!(policy.snapshot().wal_cuts, 2);
+        assert_eq!(policy.snapshot().wal_recoveries, 2);
+        let cap = policy.snapshot().wal_rate_limit;
+        policy.set_wal_pressure(Some(wal(14, 13)));
+        for second in 3..=7 {
+            let time = now + Duration::from_secs(second);
+            policy.tick(time, pressure(time, f64::INFINITY, 500), false);
+            assert_eq!(policy.snapshot().wal_rate_limit, cap);
+        }
+        let time = now + Duration::from_secs(8);
+        policy.tick(time, pressure(time, f64::INFINITY, 500), false);
+        assert_eq!(policy.snapshot().wal_recoveries, 3);
+        assert_eq!(policy.snapshot().wal_rate_limit, cap / WAL_RATE_FACTOR);
+    }
+
+    #[test]
+    fn test_wal_clock_probe_requires_wal_binding_without_memory_protection() {
+        for (source_rate, growth_cap, memory_rate, fallback, process, stale, allowed) in [
+            (500.0, f64::INFINITY, 10_000.0, false, false, false, false),
+            (f64::INFINITY, 500.0, 10_000.0, false, false, false, false),
+            (
+                f64::INFINITY,
+                f64::INFINITY,
+                500.0,
+                false,
+                false,
+                false,
+                false,
+            ),
+            (
+                f64::INFINITY,
+                f64::INFINITY,
+                10_000.0,
+                true,
+                false,
+                false,
+                false,
+            ),
+            (
+                f64::INFINITY,
+                f64::INFINITY,
+                10_000.0,
+                false,
+                true,
+                false,
+                false,
+            ),
+            (
+                f64::INFINITY,
+                f64::INFINITY,
+                10_000.0,
+                false,
+                false,
+                true,
+                false,
+            ),
+            (10_000.0, f64::INFINITY, 10_000.0, false, false, false, true),
+        ] {
+            let (mut policy, now) = caught_up_with_pending(Instant::now());
+            policy.memory_rate = memory_rate;
+            policy.growth_rate_limit = growth_cap;
+            policy.global_fallback = fallback;
+            policy.fallback_until = now + HEALTHY_WINDOW;
+            let time = now + WAL_RECOVERY_INTERVAL;
+            let mut source = pressure(time, source_rate, 500);
+            source.process_pressure = process;
+            if stale {
+                source.age = STALE_AFTER + Duration::from_secs(1);
+            }
+            policy.tick(time, source, false);
+            assert_eq!(policy.snapshot().wal_recoveries, 1 + u64::from(allowed));
+            assert_eq!(policy.snapshot().pending_requests, 1);
+        }
     }
 
     #[test]

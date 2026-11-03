@@ -138,27 +138,40 @@ or engine liveness. The WAL writer's existing safety checks remain authoritative
 
 At `H <= 2`, the controller can start limiting high-load tenants one epoch before
 the usual `H = 1` write-throttle boundary. The first cap is 95% of actual local
-grants averaged over the last five seconds, with the existing Store minimum rate
-as a floor. Startup uses the available history, with a minimum one-second
-denominator. Offered work or SQL completion throughput cannot seed this cap.
-Without actual grant history, learning waits; it does not invent a capacity.
+grants averaged over the last five seconds, but only when that observed grant
+rate exceeds the existing Store minimum rate. Lower demand is not evidence of
+capacity: learning waits instead of creating a floor-sized cap that would later
+constrain a larger workload. Startup uses the available history, with a minimum
+one-second denominator. Offered work or SQL completion throughput cannot seed
+this cap. Once a valid cap exists, the Store minimum remains its lower bound.
 
-Each changed epoch pair can lower the cap by 5%, starting from the lower of the
-current cap and the recent grant average. Repeated reads of the same pair do not
-multiply the cap every 100 ms. At `H = 2`, epochs and compaction advancing together
-without losing headroom are normal and do not cause another cut. At `H <= 1`,
-each new pair may tighten again even when both advance: compaction has not yet
-restored safe margin, and an old seed above current demand must not leave the
-limiter ineffective. Cuts retain the configured minimum rate.
+Each changed epoch pair can lower an existing cap by 5%, starting from that cap.
+Recent grants may already be restricted by the cap, so they do not become a new
+capacity seed. Repeated reads of the same pair do not multiply the cap every
+100 ms. At `H = 2`, epochs and compaction advancing together without losing
+headroom are normal and do not cause another cut. At `H <= 1`, each new pair may
+tighten again even when both advance: compaction has not yet restored safe
+margin. Cuts retain the configured minimum rate.
 
 Recovery uses the control clock, independently of memory observation timestamps.
 It requires `H >= 3` continuously for five seconds and real compaction progress
-since the last cut. Each new compacted epoch can undo one 5% cut, at most once per
-second. Pending work and debt do not prevent these bounded increases. Repeated
-safe-looking samples without new compaction progress cannot repeatedly raise the
-cap. Removing the cap requires an additional sustained low-demand condition:
-five seconds below half the cap, no pending or inflight requests, and no debt or
-recent limited wait. A memory flush alone cannot remove it.
+since the last cut. A new compacted epoch can undo one 5% cut, at most once per
+second. A second recovery path avoids tying recovery to a future WAL rotation
+when `max(0, E - C - 1) = 0`: all closed WALs have already been compacted. If a
+limited tenant has queued requests, the controller may take the same bounded
+recovery step on the clock without requiring another compacted epoch. This probe
+is allowed only when the WAL cap is the binding budget, with no global fallback,
+stale source or
+current memory emergency. A tighter memory budget must not drive WAL probes.
+
+New compaction credit and a clock probe together still permit only one step per
+second. The cap remains finite, and pending requests, receipts and debt retain
+their original accounting. Reaching `H <= 2` stops probes immediately and resets
+the five-second healthy window. If closed WALs remain pending, recovery still
+requires new compaction progress. Removing the cap requires an additional
+sustained low-demand condition: five seconds below half the cap, no pending or
+inflight requests, and no debt or recent limited wait. A memory flush alone cannot
+remove it.
 
 The resulting `B` uses the existing contributor selection, `U/L` partition, FIFO,
 byte virtual time, burst window and large-request debt. WAL pressure does not
