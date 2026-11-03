@@ -1039,6 +1039,12 @@ Endpoints allowed without cert.
 - /config (GET)
 - /debug/pprof/profile
 
+Because GET /config is public, both its default and `full=true` views go
+through `redacted_config` in [tikv_server.rs](src/tikv_server.rs), the same
+redaction as the startup config log. The online config encoder only drops
+`hidden` fields, so skipped submodules such as `dfs` and `security` would
+otherwise be returned verbatim.
+
 Why gating exists.
 - Status endpoints can mutate config or expose key ranges.
 - Certificate checks prevent unintended access.
