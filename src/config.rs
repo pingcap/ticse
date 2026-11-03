@@ -2018,7 +2018,7 @@ mod readpool_tests {
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct HadoopConfig {
@@ -2040,7 +2040,9 @@ pub struct BackupConfig {
     // Do not expose this config to user.
     // It used to debug s3 503 error.
     pub s3_multi_part_size: ReadableSize,
-    #[online_config(submodule)]
+    // Deploy-time only: HDFS backups execute `{home}/bin/hdfs` (optionally via
+    // `sudo -u {linux_user}`), so these paths must not be changeable online.
+    #[online_config(skip)]
     pub hadoop: HadoopConfig,
 }
 
@@ -4645,6 +4647,33 @@ mod tests {
             .unwrap();
         assert!(!txn_info_logging_enabled());
         assert!(!cfg_controller.get_current().log.txn_info_logging);
+    }
+
+    #[test]
+    fn test_backup_hadoop_config_cannot_be_changed_online() {
+        let (cfg, dir) = TikvConfig::with_tmp().unwrap();
+        let cfg_controller = ConfigController::new(cfg);
+        cfg_controller.register(Module::Backup, Box::new(DummyCfgMgr));
+
+        for (name, value) in [
+            ("backup.hadoop.home", "/tmp/attacker"),
+            ("backup.hadoop.linux-user", "root"),
+        ] {
+            let err = cfg_controller.update_config(name, value).unwrap_err();
+            assert_eq!(err.to_string(), "config hadoop can not be changed");
+        }
+        assert_eq!(
+            cfg_controller.get_current().backup.hadoop,
+            HadoopConfig::default()
+        );
+        // A rejected change must not be persisted for the next restart.
+        assert!(!dir.path().join(LAST_CONFIG_FILE).exists());
+
+        // Other backup configs remain online-changeable.
+        cfg_controller
+            .update_config("backup.batch-size", "16")
+            .unwrap();
+        assert_eq!(cfg_controller.get_current().backup.batch_size, 16);
     }
 
     #[test]
