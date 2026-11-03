@@ -47,6 +47,7 @@ mod rfstore;
 mod scheduler_keyspace_fairness;
 mod small_keyspace_memory;
 mod split;
+mod status_server;
 mod storage_class;
 mod transaction;
 mod unsafe_recover;
