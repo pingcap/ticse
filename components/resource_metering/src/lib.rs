@@ -97,6 +97,7 @@ impl ResourceMeteringTag {
             let prev_tag = ls.attached_tag.swap(Some(self.infos.clone()));
             debug_assert!(prev_tag.is_none());
             ls.is_set = true;
+            ls.cpu_time.attach(self.infos.clone());
             ls.summary_cur_record.reset();
 
             let collect_kv_engine_block_reads =
@@ -178,6 +179,7 @@ impl Drop for Guard {
                 return;
             }
             ls.is_set = false;
+            ls.cpu_time.detach();
 
             // If the shared tag is occupied by the recorder thread
             // with `SharedTagInfos::load_full`, spin wait for releasing.

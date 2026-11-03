@@ -20,6 +20,7 @@ use crate::{
     Config, RawRecords, ResourceTagFactory, collector::Collector, config::set_io_collection_config,
 };
 mod collector_reg;
+mod cpu_time;
 mod localstorage;
 mod sub_recorder;
 

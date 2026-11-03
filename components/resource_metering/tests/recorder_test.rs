@@ -219,6 +219,46 @@ mod tests {
     }
 
     #[test]
+    fn test_cpu_recorder_short_requests_separated_by_sleep() {
+        let (_, collector_reg_handle, resource_tag_factory, worker) =
+            init_recorder(1000, false, false);
+        let collector = DummyCollector::default();
+        let _handle = collector_reg_handle.register(Box::new(collector.clone()), false);
+
+        let actual_ms = std::thread::spawn(move || {
+            let mut ctx = kvproto::kvrpcpb::Context::default();
+            ctx.mut_resource_group_tag()
+                .extend_from_slice(b"short-requests");
+            let tag = resource_tag_factory.new_tag(&ctx);
+            let before = thread::current_thread_stat().unwrap().total_cpu_time();
+            // Short polls separated by idle ticks must still contribute CPU.
+            for _ in 0..200 {
+                let guard = tag.attach();
+                let start = std::time::Instant::now();
+                while start.elapsed() < Duration::from_millis(2) {
+                    std::hint::black_box(Operations::heavy_job());
+                }
+                drop(guard);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            ((thread::current_thread_stat().unwrap().total_cpu_time() - before) * 1_000.) as u32
+        })
+        .join()
+        .unwrap();
+
+        let mut expected = HashMap::default();
+        expected.insert(
+            b"short-requests".to_vec(),
+            RawRecord {
+                cpu_time: actual_ms,
+                ..Default::default()
+            },
+        );
+        collector.check(expected);
+        worker.stop_worker();
+    }
+
+    #[test]
     fn test_cpu_recorder_hybrid_single_thread() {
         let (_, collector_reg_handle, resource_tag_factory, worker) =
             init_recorder(1000, false, false);
