@@ -19,7 +19,10 @@ use std::{
     time::Duration,
 };
 
-use api_version::{ApiV2, api_v2::TXN_KEY_PREFIX};
+use api_version::{
+    ApiV2,
+    api_v2::{MAX_KEYSPACE_ID, TXN_KEY_PREFIX},
+};
 use builtin_dfs::BuiltinDfsFileMeta;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use collections::{HashMap, HashMapExt, HashSet};
@@ -3631,11 +3634,11 @@ impl StatusServer {
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
         let keyspace_id = match get_uint_param(&query_pairs, "keyspace_id") {
-            Some(keyspace_id) if keyspace_id < (1 << 24) - 1 => keyspace_id as u32,
+            Some(keyspace_id) if keyspace_id <= u64::from(MAX_KEYSPACE_ID) => keyspace_id as u32,
             _ => {
-                return Ok(bad_request_resp(
-                    "keyspace_id must be between 0 and 16777214",
-                ));
+                return Ok(bad_request_resp(&format!(
+                    "keyspace_id must be between 0 and {MAX_KEYSPACE_ID}",
+                )));
             }
         };
         let file_id = match get_uint_param(&query_pairs, "file_id") {

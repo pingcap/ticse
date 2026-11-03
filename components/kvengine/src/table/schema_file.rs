@@ -153,16 +153,7 @@ impl SchemaFile {
                 footer.compression_type
             )));
         }
-        let checksum_type = match footer.checksum_type {
-            0 => ChecksumType::None,
-            1 => ChecksumType::Crc32c,
-            2 => ChecksumType::Crc32,
-            other => {
-                return Err(table::Error::Other(format!(
-                    "unknown schema checksum type {other}"
-                )));
-            }
-        };
+        let checksum_type = ChecksumType::try_from(footer.checksum_type)?;
         let got_checksum = checksum_type.checksum(data);
         if got_checksum != footer.checksum {
             return Err(table::Error::InvalidChecksum(format!(
