@@ -981,6 +981,12 @@ Additional notes.
 - Import threads use IO type tagging to isolate IO metrics.
 - A periodic tick shrinks importer state to control memory usage.
 
+Cleanup trust boundary.
+- `ClearFiles.prefix` is RPC input; only the import root is derived from Store
+  configuration. Filesystem confinement belongs in `SstImporter::remove_dir`,
+  so direct RPC callers and restore clients share the same boundary. Cleanup
+  must preserve the import root and every path outside it.
+
 ## Backup and diagnostics services
 cloud_server registers several additional gRPC services.
 These are started during register_services.
@@ -1090,6 +1096,9 @@ Storage engine operations.
 - Online snapshot Store prepare and full-CF Region capture.
 - Metadata-only typed Region file-reference dumps.
 - DFS file read and write helpers.
+- Schema notifications validate the 24-bit keyspace id (excluding the reserved
+  unknown id) and require it to match the file header before querying Regions
+  or sending updates.
 - Columnar build and cleanup.
 - Storage-class status counts local replicas whose immediate tier matches the
   target and which have no pending or transiting entry in the schema worker.

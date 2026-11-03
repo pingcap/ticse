@@ -1110,7 +1110,12 @@ Why:
 ### 17.1 SchemaFile Role
 
 - SchemaFile stores table schemas used for columnar and vector building.
-- Standalone file with checksum and format version.
+- Standalone file with checksum and format version; opening validates framing,
+  nested protobufs, storage-class properties, and vector references and returns
+  errors for malformed data instead of panicking.
+- Status cache uploads validate schema files before writing. For an existing
+  file id, uploads check the file size and retain the cached file without
+  rereading or comparing its contents.
 - SchemaFile includes per-table and per-partition storage class specs.
 - `schema_from_table_info` is the shared TiDB `TableInfo` conversion path for
   schema manager updates and restore-time schema reconstruction.
@@ -1870,9 +1875,10 @@ Why:
 - `Engine::get_all_shard_stats()` is a full diagnostic walk: it clones shard
   state and recomputes per-file/per-level stats on demand. Do not use it in
   periodic heartbeat or metrics paths.
-- Periodic store-usage collection should use the lightweight cached stats path
-  (`collect_store_usage_stats`), which reuses summaries refreshed by
-  `Shard::refresh_states()` and only reads live memtable state on demand.
+- Periodic store-usage and engine-metrics collection must use the lightweight
+  cached stats path (`collect_store_usage_stats`), which reuses summaries
+  refreshed by `Shard::refresh_states()` and only reads lightweight live shard
+  state on demand.
 
 ### 26.2 Debug Features
 
