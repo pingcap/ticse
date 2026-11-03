@@ -164,8 +164,11 @@ is allowed only when the WAL cap is the binding budget, with no global fallback,
 stale source or
 current memory emergency. A tighter memory budget must not drive WAL probes.
 
-New compaction credit and a clock probe together still permit only one step per
-second. The cap remains finite, and pending requests, receipts and debt retain
+New compaction credit permits at most one step per second. Without new compaction
+progress, a clock probe waits five seconds after the last recovery of either
+kind. A short caught-up interval must not reverse several earlier cuts before
+the next rotation exposes pressure again. The cap remains finite, and pending
+requests, receipts and debt retain
 their original accounting. Reaching `H <= 2` stops probes immediately and resets
 the five-second healthy window. If closed WALs remain pending, recovery still
 requires new compaction progress. Removing the cap requires an additional
@@ -192,7 +195,9 @@ separately reports a currently unsafe observation, and `fallback_hold_seconds`
 shows remaining hold time. These fields distinguish persistent pressure from
 conservative recovery. `growth_cuts` counts reductions of the learned cap.
 WAL fields expose source availability, current/compacted epochs, effective ring
-length, reuse headroom, the byte cap and its cut/recovery counts. An unavailable
+length, reuse headroom, the byte cap and its cut/recovery counts.
+`wal_probe_recoveries` counts steps without new compaction progress, excluding
+compaction-credit steps and idle cap removal. An unavailable
 source is distinct from zero headroom. `wal_compaction` identifies a WAL cap that
 currently limits `B`; a memory emergency retains its own reason. These epochs and
 caps are local feedback observations, not per-tenant or physical-batch IO timings.

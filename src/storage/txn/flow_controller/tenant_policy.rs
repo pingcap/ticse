@@ -109,6 +109,8 @@ pub struct Snapshot {
     pub wal_rate_limit: f64,
     pub wal_cuts: u64,
     pub wal_recoveries: u64,
+    /// Recovery steps taken without new compaction progress.
+    pub wal_probe_recoveries: u64,
 }
 
 /// An on-demand view for a bounded keyspace metrics allowlist.
@@ -285,6 +287,7 @@ pub struct Policy {
     wal_last_recovery: Instant,
     wal_cuts: u64,
     wal_recoveries: u64,
+    wal_probe_recoveries: u64,
     last_limited_wait: Instant,
     emergency_active: bool,
     // Cached once per classification, keeping allowlisted diagnostics O(1).
@@ -349,6 +352,7 @@ impl Policy {
             wal_last_recovery: now,
             wal_cuts: 0,
             wal_recoveries: 0,
+            wal_probe_recoveries: 0,
             last_limited_wait: now,
             emergency_active: false,
             exit_average_share: 0.0,
@@ -830,8 +834,16 @@ impl Policy {
                 && wal_is_binding
                 && !self.global_fallback
                 && self.emergency_reason(pressure, now).is_none();
+            // Compaction progress can justify a step sooner. A clock-only
+            // probe must observe the previous step for a full healthy window;
+            // a briefly caught-up WAL must not undo several cuts in seconds.
+            let recovery_interval = if compaction_credit {
+                WAL_RECOVERY_INTERVAL
+            } else {
+                HEALTHY_WINDOW
+            };
             if (compaction_credit || caught_up_probe)
-                && now.saturating_duration_since(self.wal_last_recovery) >= WAL_RECOVERY_INTERVAL
+                && now.saturating_duration_since(self.wal_last_recovery) >= recovery_interval
             {
                 // One bounded step consumes any new compaction credit and the
                 // probe opportunity together, retaining receipts and debt.
@@ -839,6 +851,7 @@ impl Policy {
                 self.wal_recovery_epoch = Some(wal.compacted_epoch_id);
                 self.wal_last_recovery = now;
                 self.wal_recoveries += 1;
+                self.wal_probe_recoveries += u64::from(!compaction_credit);
             }
         }
     }
@@ -1225,6 +1238,7 @@ impl Policy {
             wal_rate_limit: self.wal_rate_limit,
             wal_cuts: self.wal_cuts,
             wal_recoveries: self.wal_recoveries,
+            wal_probe_recoveries: self.wal_probe_recoveries,
         }
     }
 
@@ -1572,7 +1586,7 @@ mod wal_tests {
         assert_eq!(policy.snapshot().balance, -100_000.0);
         policy.set_wal_pressure(Some(wal(13, 12)));
 
-        for second in 1..=8 {
+        for second in 1..=16 {
             let time = now + Duration::from_secs(second);
             let expected_balance = policy.balance
                 + time
@@ -1588,7 +1602,12 @@ mod wal_tests {
             assert!(policy.snapshot().balance < 0.0);
             assert_eq!(policy.snapshot().inflight_requests, 1);
             assert_eq!(policy.snapshot().pending_requests, 1);
-            assert_eq!(policy.snapshot().wal_recoveries, second.saturating_sub(5));
+            let recoveries = if second < 6 { 0 } else { 1 + (second - 6) / 5 };
+            assert_eq!(policy.snapshot().wal_recoveries, recoveries);
+            assert_eq!(
+                policy.snapshot().wal_probe_recoveries,
+                recoveries.saturating_sub(1)
+            );
             if second == 6 {
                 // Both a new C and the caught-up probe are eligible, but only
                 // one step is awarded. The cooldown also covers later ticks.
@@ -1599,7 +1618,7 @@ mod wal_tests {
                 assert_eq!(policy.snapshot().wal_recoveries, 1);
             }
         }
-        let time = now + Duration::from_secs(8);
+        let time = now + Duration::from_secs(16);
         let debt = policy.snapshot().balance;
         policy.complete(grant, time);
         assert!(policy.cancel_pending(second, time));
@@ -1610,26 +1629,72 @@ mod wal_tests {
     #[test]
     fn test_wal_clock_probe_stops_at_headroom_two_and_restarts_the_safe_window() {
         let (mut policy, now) = caught_up_with_pending(Instant::now());
-        let time = now + Duration::from_secs(1);
+        let time = now + HEALTHY_WINDOW;
         policy.tick(time, pressure(time, f64::INFINITY, 500), false);
         assert_eq!(policy.snapshot().wal_recoveries, 2);
+        assert_eq!(policy.snapshot().wal_probe_recoveries, 1);
 
-        let time = now + Duration::from_secs(2);
+        let time = now + Duration::from_secs(6);
         policy.set_wal_pressure(Some(wal(14, 12)));
         policy.tick(time, pressure(time, f64::INFINITY, 500), false);
         assert_eq!(policy.snapshot().wal_cuts, 2);
         assert_eq!(policy.snapshot().wal_recoveries, 2);
         let cap = policy.snapshot().wal_rate_limit;
         policy.set_wal_pressure(Some(wal(14, 13)));
-        for second in 3..=7 {
+        for second in 7..=11 {
             let time = now + Duration::from_secs(second);
             policy.tick(time, pressure(time, f64::INFINITY, 500), false);
             assert_eq!(policy.snapshot().wal_rate_limit, cap);
         }
-        let time = now + Duration::from_secs(8);
+        let time = now + Duration::from_secs(12);
         policy.tick(time, pressure(time, f64::INFINITY, 500), false);
         assert_eq!(policy.snapshot().wal_recoveries, 3);
         assert_eq!(policy.snapshot().wal_rate_limit, cap / WAL_RATE_FACTOR);
+    }
+
+    #[test]
+    fn test_wal_short_caught_up_windows_do_not_accumulate_clock_recoveries() {
+        let (mut policy, now) = seeded(Instant::now());
+        policy.enqueue(1, 100_000, now).unwrap();
+        policy.set_wal_pressure(Some(wal(12, 10)));
+        policy.tick(now, pressure(now, f64::INFINITY, 500), false);
+        assert_eq!(policy.snapshot().wal_rate_limit, 950.0);
+
+        // Repeated short caught-up intervals must not reverse several cuts
+        // before the next rotation reveals pressure again.
+        for cycle in 0..4 {
+            policy.set_wal_pressure(Some(wal(12 + cycle, 11 + cycle)));
+            for second in 1..=7 {
+                let time = now + Duration::from_secs(u64::from(cycle) * 8 + second);
+                policy.tick(time, pressure(time, f64::INFINITY, 500), false);
+                assert!(policy.snapshot().wal_rate_limit <= 1000.0);
+            }
+            assert_eq!(policy.snapshot().wal_rate_limit, 1000.0);
+            assert_eq!(policy.snapshot().wal_recoveries, u64::from(cycle) + 1);
+            assert_eq!(policy.snapshot().wal_probe_recoveries, 0);
+
+            policy.set_wal_pressure(Some(wal(13 + cycle, 11 + cycle)));
+            let time = now + Duration::from_secs((u64::from(cycle) + 1) * 8);
+            policy.tick(time, pressure(time, f64::INFINITY, 500), false);
+            assert_eq!(policy.snapshot().wal_rate_limit, 950.0);
+            assert_eq!(policy.snapshot().pending_requests, 1);
+        }
+    }
+
+    #[test]
+    fn test_wal_new_compaction_credit_does_not_wait_for_the_probe_interval() {
+        let (mut policy, now) = caught_up_with_pending(Instant::now());
+        policy.set_wal_pressure(Some(wal(14, 13)));
+        let time = now + WAL_RECOVERY_INTERVAL;
+        policy.tick(time, pressure(time, f64::INFINITY, 500), false);
+        assert_eq!(policy.snapshot().wal_recoveries, 2);
+        assert_eq!(policy.snapshot().wal_probe_recoveries, 0);
+        let cap = policy.snapshot().wal_rate_limit;
+
+        let time = time + WAL_RECOVERY_INTERVAL;
+        policy.tick(time, pressure(time, f64::INFINITY, 500), false);
+        assert_eq!(policy.snapshot().wal_rate_limit, cap);
+        assert_eq!(policy.snapshot().wal_recoveries, 2);
     }
 
     #[test]
@@ -1680,7 +1745,7 @@ mod wal_tests {
             policy.growth_rate_limit = growth_cap;
             policy.global_fallback = fallback;
             policy.fallback_until = now + HEALTHY_WINDOW;
-            let time = now + WAL_RECOVERY_INTERVAL;
+            let time = now + HEALTHY_WINDOW;
             let mut source = pressure(time, source_rate, 500);
             source.process_pressure = process;
             if stale {

@@ -438,6 +438,7 @@ impl TenantStoreLimiter {
             ("wal_rate_limit_bytes", snapshot.wal_rate_limit),
             ("wal_cuts", snapshot.wal_cuts as f64),
             ("wal_recoveries", snapshot.wal_recoveries as f64),
+            ("wal_probe_recoveries", snapshot.wal_probe_recoveries as f64),
             ("global_fallback", f64::from(snapshot.global_fallback)),
             ("emergency_active", f64::from(snapshot.emergency_active)),
             ("fallback_hold_seconds", snapshot.fallback_hold_seconds),
