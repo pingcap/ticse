@@ -97,6 +97,7 @@ class RecoveryObservationTests(unittest.TestCase):
     def test_sql_rto_signals_execute_the_actual_shell_payload(self):
         with tempfile.TemporaryDirectory() as raw:
             e = self.experiment(Path(raw))
+            e.state['client_pod'] = 'owned-client'
             token = secrets.token_hex(12)
             paths = [Path('/tmp') / f'witness-rto-{token}-{name}' for name in ('trigger', 'stop', 'cancel')]
             self.assertFalse(any(path.exists() for path in paths))
