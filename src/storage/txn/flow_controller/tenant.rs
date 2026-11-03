@@ -19,6 +19,7 @@ use prometheus::{
     GaugeVec, HistogramVec, IntCounterVec, exponential_buckets, register_gauge_vec,
     register_histogram_vec, register_int_counter_vec,
 };
+use rfengine::WalPressureObserver;
 use tikv_util::{
     deadline::{Deadline, timeout_at},
     time::Instant as TiInstant,
@@ -106,6 +107,7 @@ struct Waiting {
 
 struct State {
     policy: Policy,
+    wal_pressure_source: Option<WalPressureObserver>,
     desired: Mode,
     managed: bool,
     legacy_active: usize,
@@ -153,6 +155,7 @@ impl TenantStoreLimiter {
             store,
             state: Mutex::new(State {
                 policy: Policy::new(burst, max_pending_bytes, now),
+                wal_pressure_source: None,
                 desired: mode,
                 managed: mode == Mode::Enforce,
                 legacy_active: 0,
@@ -185,6 +188,20 @@ impl TenantStoreLimiter {
         BYTES
             .with_label_values(&[event, self.label(keyspace)])
             .inc_by(bytes as u64);
+    }
+
+    /// Binds this Store's WAL observation before serving requests. The source
+    /// cannot be replaced online and retains no engine resources. Without a
+    /// source, the policy preserves its memory-only behavior.
+    pub fn bind_wal_pressure_source(&self, source: WalPressureObserver) -> Result<(), String> {
+        let mut state = self.state.lock();
+        if state.wal_pressure_source.is_some() {
+            return Err("Store WAL pressure source is already bound".to_owned());
+        }
+        state.wal_pressure_source = Some(source);
+        drop(state);
+        self.work.notify_one();
+        Ok(())
     }
 
     /// Publishes intent. New requests wait during ledger handoff; old receipts
@@ -259,6 +276,11 @@ impl TenantStoreLimiter {
         if !state.managed && state.desired == Mode::Legacy {
             return;
         }
+        let wal_pressure = state
+            .wal_pressure_source
+            .as_ref()
+            .map(|source| source.snapshot());
+        state.policy.set_wal_pressure(wal_pressure);
         let pressure = self.pressure();
         let grants = state.policy.tick(now, pressure, state.managed);
         for grant in grants {
@@ -403,6 +425,19 @@ impl TenantStoreLimiter {
             ("growth_rate_bytes_per_second", snapshot.growth_rate),
             ("growth_rate_limit_bytes", snapshot.growth_rate_limit),
             ("growth_cuts", snapshot.growth_cuts as f64),
+            // Missing sources publish zero epoch fields and an infinite cap.
+            // A present source with an infinite cap has no active WAL limit.
+            (
+                "wal_source_available",
+                f64::from(snapshot.wal_source_available),
+            ),
+            ("wal_current_epoch", snapshot.wal_current_epoch as f64),
+            ("wal_compacted_epoch", snapshot.wal_compacted_epoch as f64),
+            ("wal_ring_len", snapshot.wal_ring_len as f64),
+            ("wal_reuse_headroom", snapshot.wal_reuse_headroom as f64),
+            ("wal_rate_limit_bytes", snapshot.wal_rate_limit),
+            ("wal_cuts", snapshot.wal_cuts as f64),
+            ("wal_recoveries", snapshot.wal_recoveries as f64),
             ("global_fallback", f64::from(snapshot.global_fallback)),
             ("emergency_active", f64::from(snapshot.emergency_active)),
             ("fallback_hold_seconds", snapshot.fallback_hold_seconds),

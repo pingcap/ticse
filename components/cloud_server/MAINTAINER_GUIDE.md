@@ -500,6 +500,11 @@ Key design points.
 - The min speed is clamped to `CLOUD_MIN_THROTTLE_SPEED`.
 - Flow control is enabled via storage config.
 
+Tenant-aware Store control binds a lightweight local WAL observer after Storage
+creation and before serving requests. It retains no engine resources and cannot
+be replaced online. Its feedback affects managed or shadow policy only; legacy
+StoreLimiter rates and the WAL writer's safety checks retain their own authority.
+
 ### Resource controller
 `ResourceController` coordinates resource control subscriptions.
 It registers subscribers for read and transfer leader tasks.

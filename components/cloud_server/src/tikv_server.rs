@@ -1057,6 +1057,10 @@ impl TikvServer {
             Some(self.region_info_accessor.clone()),
         )
         .unwrap_or_else(|e| fatal!("failed to create raft storage: {}", e));
+        storage
+            .get_scheduler()
+            .bind_store_wal_pressure_source(self.raw_engines.raft.wal_pressure_observer())
+            .unwrap_or_else(|e| fatal!("failed to bind Store WAL pressure source: {}", e));
 
         ReplicaReadLockChecker::new(self.concurrency_manager.clone())
             .register(self.coprocessor_host.as_mut().unwrap());

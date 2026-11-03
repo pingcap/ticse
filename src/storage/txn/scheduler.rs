@@ -800,6 +800,19 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .map_or("legacy", |controller| controller.mode())
     }
 
+    /// Binds the local Store's WAL observation before serving requests.
+    /// Rebinding is rejected. Schedulers without an enabled StoreLimiter keep
+    /// no source and preserve their existing flow-control behavior.
+    pub fn bind_store_wal_pressure_source(
+        &self,
+        source: rfengine::WalPressureObserver,
+    ) -> Result<(), String> {
+        match self.inner.tenant_store_limiter.as_ref() {
+            Some(controller) => controller.bind_wal_pressure_source(source),
+            None => Ok(()),
+        }
+    }
+
     /// Changes the tenant-aware policy without replacing the request ledger.
     /// The controller drains existing accounting before switching enforcement.
     pub fn set_tenant_store_limiter_mode(&self, mode: &str) -> Result<(), String> {
@@ -2999,6 +3012,17 @@ mod tests {
         let (scheduler, engine) =
             new_test_scheduler_with_flow_controller(Arc::new(FlowController::Cloud(store)));
         let (other_scheduler, _other_engine) = new_test_scheduler();
+        let raft_directory = tempfile::tempdir().unwrap();
+        let mut raft_config = rfengine::RfEngineConfig::default();
+        raft_config.disable_compaction = true;
+        let raft_engine =
+            rfengine::RfEngine::open(raft_directory.path(), &raft_config, None, None).unwrap();
+        scheduler
+            .bind_store_wal_pressure_source(raft_engine.wal_pressure_observer())
+            .unwrap();
+        scheduler
+            .bind_store_wal_pressure_source(raft_engine.wal_pressure_observer())
+            .unwrap_err();
         let (mut config, _directory) = TikvConfig::with_tmp().unwrap();
         config.storage.flow_control.soft_store_mem_limit = Some(ReadableSize(100));
         config.storage.flow_control.hard_store_mem_limit = Some(ReadableSize(200));
@@ -3046,6 +3070,14 @@ mod tests {
     #[test]
     fn test_tenant_store_limiter_requires_an_enabled_store() {
         let (scheduler, _engine) = new_test_scheduler();
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = rfengine::RfEngineConfig::default();
+        config.disable_compaction = true;
+        let raft_engine = rfengine::RfEngine::open(directory.path(), &config, None, None).unwrap();
+        scheduler
+            .bind_store_wal_pressure_source(raft_engine.wal_pressure_observer())
+            .unwrap();
+        assert!(scheduler.inner.tenant_store_limiter.is_none());
         scheduler
             .set_tenant_store_limiter_mode("observe")
             .unwrap_err();

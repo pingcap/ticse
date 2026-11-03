@@ -3,8 +3,8 @@
 This prototype changes who waits for the Store memory limiter. Under selective
 pressure it throttles high-load keyspaces first, leaving lower-load keyspaces
 outside that byte bucket. It combines the existing Store memory pressure curve
-with feedback from sustained memtable growth; it does not implement the separate
-admission-control cost model.
+with sustained memtable-growth feedback and a separate WAL-compaction byte cap;
+it does not implement the separate admission-control cost model.
 The [Chinese design](https://pingcap.feishu.cn/wiki/UYgowKQwGiQ87Ok7Q63cWeE8nOe)
 describes the motivation and acceptance criteria. Performance claims require a
 same-version workload comparison, with scheduler and Raft IO fairness enabled.
@@ -75,8 +75,10 @@ compressed L0 growth, Raft bytes or disk bandwidth. There is no calibrated
 conversion coefficient. Store usage is a real memory observation, while tenant
 attribution is explicitly a proxy; those two measurements must not be confused.
 
-With fresh observations, the managed rate `B` is the lower of the legacy curve
-and an internal growth cap.
+With fresh observations, the memory-derived budget is the lower of the legacy
+curve and an internal growth cap. The managed rate `B` is the lower of that
+memory budget and the independent WAL cap described below. Memory recovery
+cannot erase a finite WAL cap, and WAL recovery cannot override memory safety.
 Sustained growth above the soft memory limit, with shrinking headroom, lowers this
 cap using recent local grants as its starting point. Each sufficiently spaced new
 sample can lower it once, with the existing minimum rate as a floor. This can
@@ -124,6 +126,47 @@ memory window; the finite rate then grows gradually, and unlimited operation is
 restored only after pending work and debt drain. This is feedback protection,
 not a hard memory reservation or an OOM guarantee.
 
+## WAL-compaction feedback
+
+The rfengine observer supplies published current epoch `E`, compacted epoch `C`
+and the opened engine's effective ring length `N`. The controller uses reuse
+headroom `H = max(0, C + N - E)`, without converting compressed WAL bytes into
+prepared write bytes. The observer retains two atomic counters, rather than the
+engine or its file lock. Its samples are not atomic pairs; current progress can
+lag an in-progress rotating write. They describe pressure, not overwrite safety
+or engine liveness. The WAL writer's existing safety checks remain authoritative.
+
+At `H <= 2`, the controller can start limiting high-load tenants one epoch before
+the usual `H = 1` write-throttle boundary. The first cap is 95% of actual local
+grants averaged over the last five seconds, with the existing Store minimum rate
+as a floor. Startup uses the available history, with a minimum one-second
+denominator. Offered work or SQL completion throughput cannot seed this cap.
+Without actual grant history, learning waits; it does not invent a capacity.
+
+Each changed epoch pair can lower the cap by 5%, starting from the lower of the
+current cap and the recent grant average. Repeated reads of the same pair do not
+multiply the cap every 100 ms. At `H = 2`, epochs and compaction advancing together
+without losing headroom are normal and do not cause another cut. At `H <= 1`,
+each new pair may tighten again even when both advance: compaction has not yet
+restored safe margin, and an old seed above current demand must not leave the
+limiter ineffective. Cuts retain the configured minimum rate.
+
+Recovery uses the control clock, independently of memory observation timestamps.
+It requires `H >= 3` continuously for five seconds and real compaction progress
+since the last cut. Each new compacted epoch can undo one 5% cut, at most once per
+second. Pending work and debt do not prevent these bounded increases. Repeated
+safe-looking samples without new compaction progress cannot repeatedly raise the
+cap. Removing the cap requires an additional sustained low-demand condition:
+five seconds below half the cap, no pending or inflight requests, and no debt or
+recent limited wait. A memory flush alone cannot remove it.
+
+The resulting `B` uses the existing contributor selection, `U/L` partition, FIFO,
+byte virtual time, burst window and large-request debt. WAL pressure does not
+force all tenants into the limited set or reserve a second bucket. Without an
+rfengine source, the memory-only behavior remains unchanged. Observe mode only
+computes this feedback; it does not change the legacy StoreLimiter's real rate.
+No WAL guard, RegionLimiter, persistent format or admission cost model changes.
+
 ## Bounds, observability and limitations
 
 Policy metadata is capped at 4096 keyspaces. Pending request counts and bytes are
@@ -135,6 +178,11 @@ handoff state. `global_fallback` includes the protection hold; `emergency_active
 separately reports a currently unsafe observation, and `fallback_hold_seconds`
 shows remaining hold time. These fields distinguish persistent pressure from
 conservative recovery. `growth_cuts` counts reductions of the learned cap.
+WAL fields expose source availability, current/compacted epochs, effective ring
+length, reuse headroom, the byte cap and its cut/recovery counts. An unavailable
+source is distinct from zero headroom. `wal_compaction` identifies a WAL cap that
+currently limits `B`; a memory emergency retains its own reason. These epochs and
+caps are local feedback observations, not per-tenant or physical-batch IO timings.
 
 Allowlisted tenant metrics include pending and inflight bytes/requests, demand,
 membership, residency and time since the last wait. The bounded
@@ -158,6 +206,7 @@ use the new `granted` byte counter for enforce-mode grant rates.
 The controller only covers local foreground writes through this control point.
 It cannot directly throttle replicated follower traffic, background work or writes
 already admitted downstream. RegionLimiter may still delay victims independently.
-When memory is healthy, IO-only congestion does not activate a new IO feedback
-loop. Backend fairness cannot preempt an already formed persist batch, and this
-limiter cannot guarantee victim bandwidth or latency when all tenants must limit.
+The new feedback covers local WAL reuse/compaction pressure; general disk or
+follower congestion without that signal remains outside its scope. Backend
+fairness cannot preempt an already formed persist batch, and this limiter cannot
+guarantee victim bandwidth or latency when all tenants must limit.

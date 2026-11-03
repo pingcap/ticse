@@ -28,6 +28,16 @@ fn deadline() -> TiInstant {
     Deadline::from_now(Duration::from_secs(60)).inner()
 }
 
+fn new_wal_engine() -> (tempfile::TempDir, rfengine::RfEngine) {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = rfengine::RfEngineConfig::default();
+    config.target_file_size = tikv_util::config::ReadableSize(16 << 10);
+    config.batch_compression_threshold = tikv_util::config::ReadableSize(1 << 20);
+    config.disable_compaction = true;
+    let engine = rfengine::RfEngine::open(directory.path(), &config, None, None).unwrap();
+    (directory, engine)
+}
+
 fn helper(
     controller: &Arc<TenantStoreLimiter>,
     bytes: usize,
@@ -40,6 +50,127 @@ fn helper(
         region,
     )
     .with_tenant_limiter(1, Some(controller.clone()))
+}
+
+#[test]
+fn test_wal_source_binds_once_and_is_controller_local() {
+    let (directory, engine) = new_wal_engine();
+    let controller = new_controller("observe", 0);
+    let other = new_controller("observe", 0);
+    controller
+        .bind_wal_pressure_source(engine.wal_pressure_observer())
+        .unwrap();
+    controller
+        .bind_wal_pressure_source(engine.wal_pressure_observer())
+        .unwrap_err();
+    controller.tick();
+    other.tick();
+
+    let source = engine.wal_pressure_snapshot();
+    let snapshot = controller.state.lock().policy.snapshot();
+    assert!(snapshot.wal_source_available);
+    assert_eq!(snapshot.wal_current_epoch, source.current_epoch_id);
+    assert_eq!(snapshot.wal_compacted_epoch, source.compacted_epoch_id);
+    assert_eq!(snapshot.wal_ring_len, source.epoch_rotate_len);
+    assert_eq!(snapshot.wal_reuse_headroom, source.reuse_headroom());
+    assert!(snapshot.wal_rate_limit.is_infinite());
+
+    let unsupported = other.state.lock().policy.snapshot();
+    assert!(!unsupported.wal_source_available);
+    assert_eq!(unsupported.wal_ring_len, 0);
+    assert_eq!(unsupported.wal_reuse_headroom, 0);
+    assert!(unsupported.wal_rate_limit.is_infinite());
+
+    // A retained controller must not keep the engine's directory lock alive.
+    drop(engine);
+    let mut config = rfengine::RfEngineConfig::default();
+    config.disable_compaction = true;
+    let reopened = rfengine::RfEngine::open(directory.path(), &config, None, None).unwrap();
+    assert_eq!(reopened.wal_pressure_snapshot().current_epoch_id, 1);
+}
+
+#[tokio::test]
+async fn test_wal_shadow_budget_preserves_legacy_rate_and_receipt_owner() {
+    let (_directory, engine) = new_wal_engine();
+    let controller = new_controller("observe", 0);
+    controller
+        .bind_wal_pressure_source(engine.wal_pressure_observer())
+        .unwrap();
+    let mut legacy = controller
+        .acquire(1, 4096, Instant::now(), deadline())
+        .await
+        .unwrap();
+    legacy.mark_submitted();
+
+    // Publish an actual rotation while compaction remains behind. The shadow
+    // policy learns from the legacy grant but cannot change its bucket.
+    let mut entry = raft::eraftpb::Entry::default();
+    entry.set_index(1);
+    entry.set_term(1);
+    entry.set_data(vec![0; 20 << 10].into());
+    let mut batch = rfengine::WriteBatch::new();
+    batch.append_raft_log(1, 1, 1, &entry);
+    engine.write(batch).unwrap();
+    assert_eq!(engine.wal_pressure_snapshot().reuse_headroom(), 2);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            controller.tick();
+            if controller
+                .state
+                .lock()
+                .policy
+                .snapshot()
+                .wal_rate_limit
+                .is_finite()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("WAL shadow budget did not observe compaction pressure");
+    {
+        let state = controller.state.lock();
+        let snapshot = state.policy.snapshot();
+        assert!(snapshot.wal_source_available);
+        assert!(snapshot.wal_rate_limit.is_finite());
+        assert!(snapshot.wal_rate_limit > 10.0);
+        assert_eq!(snapshot.wal_cuts, 1);
+        assert_eq!(snapshot.inflight_bytes, 0);
+        assert_eq!(snapshot.balance, 0.0);
+        assert_eq!(state.legacy_active, 1);
+        assert!(!state.managed);
+    }
+    assert_eq!(controller.store.speed_limit(), f64::INFINITY);
+    assert_eq!(controller.store.total_bytes_consumed(0), 4096);
+
+    controller.set_mode("enforce").unwrap();
+    let mut victim = Box::pin(controller.acquire(2, 1, Instant::now(), deadline()));
+    assert!(poll!(victim.as_mut()).is_pending());
+    assert_eq!(controller.state.lock().legacy_active, 1);
+    legacy.finish(true);
+    controller.tick();
+    let mut victim = victim.await.unwrap();
+    assert!(matches!(&victim.owner, Some(Owner::Managed(_))));
+    assert_eq!(controller.state.lock().policy.snapshot().inflight_bytes, 1);
+    assert_eq!(controller.store.total_bytes_consumed(0), 4096);
+    victim.mark_submitted();
+    victim.finish(true);
+    victim.finish(true);
+
+    controller.set_mode("legacy").unwrap();
+    controller.tick();
+    let next = controller
+        .acquire(2, 8, Instant::now(), deadline())
+        .await
+        .unwrap();
+    assert!(matches!(&next.owner, Some(Owner::Legacy)));
+    assert_eq!(controller.store.total_bytes_consumed(0), 4104);
+    drop(next);
+    assert_eq!(controller.store.total_bytes_consumed(0), 4096);
+    assert_eq!(controller.store.speed_limit(), f64::INFINITY);
+    assert!(controller.state.lock().policy.drained());
 }
 
 #[tokio::test]
@@ -305,8 +436,19 @@ async fn test_deadline_after_selection_refunds_unclaimed_receipt() {
 
 #[tokio::test]
 async fn test_unknown_submitted_result_retains_charge_and_blocks_handoff() {
-    for mode in ["legacy", "enforce"] {
+    let (_directory, engine) = new_wal_engine();
+    for (mode, with_wal_source) in [
+        ("legacy", false),
+        ("enforce", false),
+        ("legacy", true),
+        ("enforce", true),
+    ] {
         let controller = new_controller(mode, 0);
+        if with_wal_source {
+            controller
+                .bind_wal_pressure_source(engine.wal_pressure_observer())
+                .unwrap();
+        }
         let mut permit = controller
             .acquire(1, 64, Instant::now(), deadline())
             .await
