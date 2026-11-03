@@ -1,6 +1,7 @@
 // Copyright 2026 PingCAP, Inc.
 
 use std::{
+    convert::TryFrom,
     fmt::Debug,
     sync::{Arc, RwLock},
 };
@@ -100,7 +101,7 @@ impl PackedFileFooter {
 
         let format = data.get_u8();
         let checksum_type_value = data.get_u8();
-        let checksum_type = ChecksumType::from(checksum_type_value);
+        let checksum_type = ChecksumType::try_from(checksum_type_value)?;
         data.advance(6);
         let checksum_footer = data.get_u32_le();
         let checksum_other_meta = data.get_u32_le();

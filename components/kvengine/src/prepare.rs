@@ -1016,6 +1016,10 @@ impl EngineCore {
         data: Bytes,
         file_type: FileType,
     ) -> Result<()> {
+        // Schema uploads must be parseable before they can seed the local cache.
+        if file_type == FileType::Schema {
+            SchemaFile::open(Arc::new(InMemFile::new(id, data.clone())))?;
+        }
         let file_path = self.local_file_path(id, file_type);
         let _guard = self.lock_file(id);
         if !file_path.exists() {
