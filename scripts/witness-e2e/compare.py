@@ -386,17 +386,23 @@ def summarize_node_hardware(identity, environment, stores):
     if not witness:
         smaller = {"status": "not-applicable", "smaller_than_every_full": None,
                    "instance_type_distinct": None}
-    elif (evidence.get("status") != "complete"
+    elif (not full or evidence.get("status") != "complete"
           or any(row["capacity_cpu_cores"] is None or row["capacity_memory_bytes"] is None
                  for row in full + witness)):
         smaller = {"status": "unverified", "smaller_than_every_full": None,
                    "instance_type_distinct": None}
     else:
         is_smaller = all(
-            candidate["capacity_cpu_cores"] <= baseline["capacity_cpu_cores"]
+            # Node capacity includes firmware/kernel reservations. A tiny RAM
+            # difference cannot prove another hardware size; identical known
+            # instance types cannot establish heterogeneous hardware either.
+            not (candidate["instance_type"]
+                 and candidate["instance_type"] == baseline["instance_type"])
+            and candidate["capacity_cpu_cores"] <= baseline["capacity_cpu_cores"]
             and candidate["capacity_memory_bytes"] <= baseline["capacity_memory_bytes"]
             and (candidate["capacity_cpu_cores"] < baseline["capacity_cpu_cores"]
-                 or candidate["capacity_memory_bytes"] < baseline["capacity_memory_bytes"])
+                 or candidate["capacity_memory_bytes"] * 100
+                 <= baseline["capacity_memory_bytes"] * 99)
             for candidate in witness for baseline in full
         )
         full_types = {row["instance_type"] for row in full if row["instance_type"]}

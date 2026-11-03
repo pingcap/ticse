@@ -30,6 +30,10 @@ Discovery also binds every Store role to its scheduled Kubernetes node and recor
 the node's instance-type labels, CPU/RAM capacity and a hashed provider identity.
 The comparison reports `verified`, `not-demonstrated`, or `unverified` for a
 smaller W host; smaller Pod requests alone can never produce `verified`.
+Known identical instance types cannot prove heterogeneous hardware. Capacity
+evidence must show no larger CPU/RAM and either fewer CPU cores or at least 1%
+less RAM on every W host than every Full host. Smaller RAM differences can be
+firmware/kernel reservation noise and do not establish a smaller hardware size.
 
 ## Verified infrastructure entry points
 

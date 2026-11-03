@@ -2232,6 +2232,49 @@ class ComparisonTests(unittest.TestCase):
             self.assertAlmostEqual(result['runtime_process_usage']['comparison'][
                 'total_average_cpu_cores']['control'],.6)
 
+    def test_smaller_host_requires_more_than_node_memory_reservation_noise(self):
+        for full_type, witness_type in [(None, None), ('large', 'small'), ('same', 'same')]:
+            with self.subTest(types=(full_type, witness_type)), tempfile.TemporaryDirectory() as raw:
+                witness = self.create_arm(Path(raw), 'witness-arm', '2:2:1')
+                identity = compare.load(witness, 'identity.json')
+                environment = compare.load(witness, 'environment.json')
+                identity['node_selection'] = {'full': {}, 'witness': {}}
+                hardware = environment['node_hardware']
+                hardware.update(requested_selectors=identity['node_selection'],
+                                selector_status='not-requested')
+                for store_id, store in environment['stores'].items():
+                    node = hardware['nodes'][environment['pods'][store['pod']]['node']]
+                    is_witness = store['capability'] == 'log-only-v1'
+                    node['instance_type'] = witness_type if is_witness else full_type
+                    node['capacity'] = {'cpu': '72', 'memory': str(
+                        403755778048 if is_witness else 403782107136)}
+                result = compare.summarize_node_hardware(identity, environment, environment['stores'])
+                self.assertEqual(result['witness_host_comparison']['status'], 'not-demonstrated')
+                self.assertFalse(result['witness_host_comparison']['smaller_than_every_full'])
+
+    def test_smaller_host_requires_distinct_capacity_and_rejects_same_instance_type(self):
+        cases = [
+            ('log.small', '4', '16Gi', True),
+            ('log.small', '8', '8Gi', True),
+            ('log.small', '8', '16Gi', False),
+            ('log.small', '8', '17Gi', False),
+            ('full.large', '4', '8Gi', False),
+        ]
+        for instance_type, cpu, memory, expected in cases:
+            with self.subTest(cpu=cpu, memory=memory, instance_type=instance_type), \
+                    tempfile.TemporaryDirectory() as raw:
+                witness = self.create_arm(Path(raw), 'witness-arm', '2:2:1')
+                identity = compare.load(witness, 'identity.json')
+                environment = compare.load(witness, 'environment.json')
+                for store in environment['stores'].values():
+                    if store['capability'] == 'log-only-v1':
+                        node = environment['node_hardware']['nodes'][
+                            environment['pods'][store['pod']]['node']]
+                        node.update(instance_type=instance_type,
+                                    capacity={'cpu': cpu, 'memory': memory})
+                result = compare.summarize_node_hardware(identity, environment, environment['stores'])
+                self.assertEqual(result['witness_host_comparison']['smaller_than_every_full'], expected)
+
     def test_fault_comparison_rejects_failed_cleanup_even_after_protocol_recovery(self):
         for mutation in [{'cleanup_verified': False}, {'cleanup_failure': 'unresolved transaction'},
                          {'fault_started': False}]:
