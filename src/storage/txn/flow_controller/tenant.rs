@@ -439,6 +439,15 @@ impl TenantStoreLimiter {
             ("wal_cuts", snapshot.wal_cuts as f64),
             ("wal_recoveries", snapshot.wal_recoveries as f64),
             ("wal_probe_recoveries", snapshot.wal_probe_recoveries as f64),
+            ("wal_steady_rotations", snapshot.wal_steady_rotations as f64),
+            (
+                "wal_headroom_two_cuts",
+                snapshot.wal_headroom_two_cuts as f64,
+            ),
+            (
+                "wal_low_headroom_cuts",
+                snapshot.wal_low_headroom_cuts as f64,
+            ),
             ("global_fallback", f64::from(snapshot.global_fallback)),
             ("emergency_active", f64::from(snapshot.emergency_active)),
             ("fallback_hold_seconds", snapshot.fallback_hold_seconds),

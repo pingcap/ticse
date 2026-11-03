@@ -148,8 +148,13 @@ this cap. Once a valid cap exists, the Store minimum remains its lower bound.
 Each changed epoch pair can lower an existing cap by 5%, starting from that cap.
 Recent grants may already be restricted by the cap, so they do not become a new
 capacity seed. Repeated reads of the same pair do not multiply the cap every
-100 ms. At `H = 2`, epochs and compaction advancing together without losing
-headroom are normal and do not cause another cut. At `H <= 1`, each new pair may
+100 ms. At `H = 2`, compare compaction progress with epoch progress since the
+previous observation of an epoch advance. Keep that pair on every epoch advance,
+including at healthy headroom; C-only observations must not replace it. If C
+covered the observed E advance, the rotation is steady and retains the cap.
+Otherwise it can tighten by 5%. Comparing only to the previous poll would
+repeatedly cut a healthy sequence where C advances first and E follows. At
+`H <= 1`, each new pair may
 tighten again even when both advance: compaction has not yet restored safe
 margin. Cuts retain the configured minimum rate.
 
@@ -197,7 +202,13 @@ conservative recovery. `growth_cuts` counts reductions of the learned cap.
 WAL fields expose source availability, current/compacted epochs, effective ring
 length, reuse headroom, the byte cap and its cut/recovery counts.
 `wal_probe_recoveries` counts steps without new compaction progress, excluding
-compaction-credit steps and idle cap removal. An unavailable
+compaction-credit steps and idle cap removal. `wal_steady_rotations` counts
+headroom-two epoch-advance observations retaining a finite cap because compaction
+kept pace. Each observation counts once, including jumps over several epochs.
+`wal_headroom_two_cuts` and `wal_low_headroom_cuts` split actual cap reductions by
+their published headroom at the decision, not by measured writer sleeps. These
+remain pressure heuristics; rotation samples are not phase-independent capacity
+or safety proofs. An unavailable
 source is distinct from zero headroom. `wal_compaction` identifies a WAL cap that
 currently limits `B`; a memory emergency retains its own reason. These epochs and
 caps are local feedback observations, not per-tenant or physical-batch IO timings.
