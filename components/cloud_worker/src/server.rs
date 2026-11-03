@@ -287,8 +287,7 @@ fn is_authorized(
     matches!(
         (method, path),
         (&Method::GET, "/healthz") | (&Method::GET, "/metrics")
-    ) || path.starts_with("/debug/pprof/")
-        || is_http_client_authorized(config, peer_identity)
+    ) || is_http_client_authorized(config, peer_identity)
 }
 
 // Helper function to spawn a task on the thread pool and await its result
@@ -1486,9 +1485,11 @@ mod tests {
             for (method, path, allowed) in [
                 (Method::GET, "/healthz", true),
                 (Method::GET, "/metrics", true),
-                (Method::GET, "/debug/pprof/profile", true),
-                (Method::GET, "/debug/pprof/heap", true),
-                (Method::POST, "/debug/pprof/symbol", true),
+                (Method::GET, "/debug/pprof/profile", false),
+                (Method::GET, "/debug/pprof/heap", false),
+                (Method::GET, "/debug/pprof/cmdline", false),
+                (Method::GET, "/debug/pprof/symbol", false),
+                (Method::POST, "/debug/pprof/symbol", false),
                 (Method::POST, "/healthz", false),
                 (Method::HEAD, "/metrics", false),
                 (Method::POST, "/metrics", false),
