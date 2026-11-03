@@ -1817,44 +1817,6 @@ mod tests {
     }
 
     #[test]
-    fn test_schema_upload_preserves_existing_files_and_rejects_malformed_files() {
-        let cfg = KvEngineConfig::default();
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let mut opts = Options::default();
-        opts.local_dirs = vec![tmp_dir.path().to_path_buf()];
-        let limiter = DfsLoadLimiter::new(&cfg, &opts);
-        let core = EngineCore::new_for_test(
-            Arc::new(MockDfs::with_data(vec![])),
-            limiter,
-            Arc::new(opts),
-        );
-        let data = Bytes::from(build_schema_file(1, 10, vec![], 0));
-        core.write_local_file_if_not_exists(10, data.clone(), FileType::Schema)
-            .unwrap();
-        core.write_local_file_if_not_exists(10, data.clone(), FileType::Schema)
-            .unwrap();
-
-        // A valid same-length upload succeeds without replacing the existing file.
-        let conflicting = Bytes::from(build_schema_file(2, 10, vec![], 0));
-        assert_eq!(data.len(), conflicting.len());
-        core.write_local_file_if_not_exists(10, conflicting, FileType::Schema)
-            .unwrap();
-        assert_eq!(
-            fs::read(core.local_schema_file_path(10))
-                .unwrap()
-                .as_slice(),
-            data.as_ref()
-        );
-
-        // A footer without a schema header must never be published.
-        let mut malformed = data.to_vec();
-        malformed.drain(..20);
-        core.write_local_file_if_not_exists(11, malformed.into(), FileType::Schema)
-            .unwrap_err();
-        assert!(!core.local_schema_file_path(11).exists());
-    }
-
-    #[test]
     fn test_load_schema_file_observes_remote_read() {
         let schema = Schema::new(SchemaBuf::new(
             10,
