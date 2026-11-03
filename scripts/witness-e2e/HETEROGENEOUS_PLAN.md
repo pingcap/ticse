@@ -167,6 +167,9 @@ KCI 渠道；不能据此推断本次 KCE/benchbot/local-path 的实际 SKU、�
 为 1 core，若它或其他共享服务先饱和，不能把该瓶颈表述为 Full 的硬件极限。
 此阶段沿用已授权的全 4C/16GiB fallback，不注入故障；未测得的较小硬件 SKU
 和账单成本继续单独标明。
+测量时长或样本数不足会使观察失去校准资格，不能被当作容量失败级，也不能
+与较低密度的通过级合成 K。保留该观察供描述性分析，补足采集条件后另做一个
+完整窗口；原 SLO 门槛不变。
 
 **高密：仅稳态与极限，不注入故障。** 用 `--density-mode high`，并在 render 时用 `--slo-policy` 冻结严格校验后的策略文件 SHA；逐级增加 R，观察 Full 的 RSS/CPU/IO/心跳与前台 P99 是否达到预先定义 SLO。当前没有已证明的 Store max-Region 硬 cap；`K` 是本次相同 source/spec/workload 下的可持续每 Full peer 数，不是 split 请求 key 数或一个 owner 的数量。先固定总数据 D 与全局负载、只改变逻辑 Region 分区数以隔离 metadata 密度；若另做固定每 Region 数据/负载的联合扩展，必须独立标明两个轴都在增加。每级 warmup/观察时长一致，记录 sampled peak 的采样间隔和漏峰风险。优先复用同一 testbed，逐级冻结不同 density/steady label，以 `calibrate.py --stage RUN DENSITY_LABEL STEADY_LABEL` 选择各级；校验 namespace/owner UID、Pod/container 和进程身份保持一致，窗口不重叠且按密度递增，并明确标注为相关样本。不同 run 仍要求独立 DFS namespace。`calibrate.py` 仅在一个通过级和严格更高的失败级共同形成 bracket 时输出 `calibrated_full_region_limit`。没有失败级只记 lower bound，失败后更高一级又通过则拒绝非单调证据。失败级也保留原始证据，不再自动增资源。
 

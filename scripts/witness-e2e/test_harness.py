@@ -1986,6 +1986,26 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(result['stages'][0]['mounted_filesystems_by_role']['witness'][
                 'data']['capacity_bytes'],8*1024**3)
 
+    def test_calibration_refuses_observation_quality_failures_as_capacity_evidence(self):
+        for field, value, error in (('min_samples', 100, 'too few metric samples'),
+                                    ('min_steady_seconds', 120, 'shorter than the frozen policy')):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                low = self.calibration_stage(root, 'density-low', 4, 100)
+                high = self.calibration_stage(root, 'density-high', 12, 50)
+                policy_path = root / 'high-density-slo.json'
+                policy = json.loads(policy_path.read_text())
+                policy[field] = value
+                policy_path.write_text(json.dumps(policy, sort_keys=True))
+                policy_sha = hashlib.sha256(policy_path.read_bytes()).hexdigest()
+                for directory in (low, high):
+                    path = directory / 'identity.json'
+                    identity = json.loads(path.read_text())
+                    identity['slo_policy_sha256'] = policy_sha
+                    path.write_text(json.dumps(identity))
+                with self.assertRaisesRegex(RuntimeError, error):
+                    calibrate.calibrate([low, high], policy_path)
+
     def reused_calibration_stages(self, root):
         low=self.calibration_stage(root,'density-reused',4,100)
         high=self.calibration_stage(root,'density-high',12,50)

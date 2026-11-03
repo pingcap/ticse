@@ -62,12 +62,14 @@ def stage(directory: Path, policy, policy_sha, *, density_label="default",
     runtime = summarize_runtime_usage(steady, stores)
     validate_volumes(directory, stores)
 
+    # Observation quality cannot establish a hardware-capacity failure. An
+    # undersampled higher stage must never manufacture a passing/failing bracket.
+    if steady_intent["seconds"] < policy["min_steady_seconds"]:
+        raise RuntimeError("calibration observation is shorter than the frozen policy requires")
+    if steady["samples"] < policy["min_samples"]:
+        raise RuntimeError("calibration observation has too few metric samples for the frozen policy")
     violations = []
     workload = steady["workload"]
-    if steady_intent["seconds"] < policy["min_steady_seconds"]:
-        violations.append("steady duration below policy")
-    if steady["samples"] < policy["min_samples"]:
-        violations.append("metric sample count below policy")
     if workload["throughput_ops_per_second"] < policy["min_throughput_ops_per_second"]:
         violations.append("throughput below policy")
     for kind in ("read", "write"):
