@@ -382,6 +382,8 @@ def render(args) -> tuple[dict, dict]:
     # bootstrapped. Run the corresponding SYSTEM service against the same PD;
     # it is a SQL/control-plane dependency and adds no TiKV data replica.
     system_tidb = copy.deepcopy(tidb)
+    for field in ("requests", "limits"):
+        system_tidb[field].update(cpu="1", memory="2Gi")
     system_tidb["config"] = {"keyspace-name": "SYSTEM"}
     items.append({"name": "system", "type": "TIDB_CLUSTER", "spec": {
         "cluster": {"name": "tc"}, "version": tikv_tag,
