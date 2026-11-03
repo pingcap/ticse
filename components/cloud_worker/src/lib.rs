@@ -9,6 +9,7 @@ mod load_data;
 pub mod local_gc;
 mod metrics;
 pub mod native_br; // pub for tests.
+pub mod raft_group_backup;
 mod remote_cop;
 mod schema_manager;
 mod server;
@@ -55,6 +56,7 @@ pub use metrics::REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM;
 use metrics::WORKER_MEMORY_LIMITER_CURRENT_USED;
 use pd_client::{PdClient, keyspace::init_keyspace_manager};
 use prometheus::labels;
+use raft_group_backup::RaftGroupBackup;
 use replication_worker::{CdcMsg, ReplicationWorker, ReplicationWorkerConfig};
 #[cfg(feature = "testexport")]
 pub use schema_manager::get_keyspace_stats_from_store;
@@ -837,7 +839,11 @@ fn spawn_br_background_worker(
 
                 br_manager.cleanup_expired_restores();
 
-                sleep_with_running(&running, BACKGROUND_WORKER_INTERVAL);
+                let interval = fail::eval("br_background_worker_interval", |value| {
+                    Duration::from_millis(value.unwrap().parse().unwrap())
+                })
+                .unwrap_or(BACKGROUND_WORKER_INTERVAL);
+                sleep_with_running(&running, interval);
             }
         })
         .unwrap();
@@ -846,7 +852,11 @@ fn spawn_br_background_worker(
 fn update_native_br_config(br_manager: Arc<NativeBrManager>, path: &Path) {
     match std::fs::read(path) {
         Ok(data) => match toml::from_slice::<Config>(&data) {
-            Ok(config) => br_manager.update_native_br_config(config.native_br),
+            Ok(config) => {
+                if let Err(err) = br_manager.update_config(config) {
+                    error!("invalid raft-group backup config"; "err" => err);
+                }
+            }
             Err(e) => error!("failed to parse config file {:?}", e),
         },
         Err(e) => error!("failed to read config file {:?}", e),
@@ -1089,6 +1099,10 @@ pub struct Config {
     /// default because each active worker/keyspace pair adds histogram series.
     pub coprocessor_keyspace_metrics: bool,
 
+    /// Keyspaces managed by this worker. Removal relinquishes management;
+    /// a zero interval keeps the keyspace managed with export disabled.
+    pub raft_group_backup: Vec<RaftGroupBackup>,
+
     // Embedded configurations must be placed at the end of the struct.
     // Otherwise, it will fail to serialize to toml.
     pub pd: pd_client::Config,
@@ -1139,6 +1153,7 @@ impl Default for Config {
             data_dir: String::default(),
             register: false,
             native_br: NativeBrConfig::default(),
+            raft_group_backup: Vec::new(),
             cop_addr: String::from("0.0.0.0:9500"),
             cop_block_cache_size: ReadableSize(block_cache_size),
             cop_block_size: ReadableSize::kb(32),
@@ -1233,6 +1248,7 @@ impl Config {
     }
 
     pub fn validate(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        RaftGroupBackup::intervals(&self.raft_group_backup)?;
         coprocessor_pool::pool_config(
             self.coprocessor_fairness,
             1,

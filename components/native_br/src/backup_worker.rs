@@ -124,7 +124,7 @@ impl fmt::Display for BackupTask {
 
 pub struct BackupWorker {
     worker: LazyWorker<BackupTask>,
-    scheduler: Scheduler<BackupTask>,
+    handle: BackupWorkerHandle,
 }
 
 impl BackupWorker {
@@ -172,7 +172,10 @@ impl BackupWorker {
         runner.init();
         let ok = worker.start_with_timer(runner);
         assert!(ok);
-        Self { worker, scheduler }
+        Self {
+            worker,
+            handle: BackupWorkerHandle { scheduler },
+        }
     }
 
     pub fn stop(&mut self) {
@@ -181,28 +184,13 @@ impl BackupWorker {
     }
 
     pub async fn instant_backup(&self) -> Result<Arc<InstantBackupResult>> {
-        self.request_backup(InstantBackupType::Normal)
-            .await
-            .map(BackupOutput::into_normal)
+        self.handle.instant_backup().await
     }
 
     /// Creates one self-contained raft-group backup for `keyspace_id` and
     /// returns its manifest name.
     pub async fn instant_raft_group_backup(&self, keyspace_id: u32) -> Result<Arc<String>> {
-        self.request_backup(InstantBackupType::RaftGroup { keyspace_id })
-            .await
-            .map(BackupOutput::into_raft_group)
-    }
-
-    async fn request_backup(&self, backup_type: InstantBackupType) -> Result<BackupOutput> {
-        let (cb, fut) = paired_future_callback();
-        self.scheduler
-            .schedule(BackupTask::InstantBackup { backup_type, cb })
-            .unwrap();
-        fut.await.unwrap().map_err(|e| {
-            warn!("instant backup failed"; "backup_type" => ?backup_type, "error" => ?e);
-            e.into()
-        })
+        self.handle.instant_raft_group_backup(keyspace_id).await
     }
 
     fn is_err_retryable(e: &Error) -> bool {
@@ -230,7 +218,7 @@ impl BackupWorker {
         let mut last_err = None;
         let start_time = Instant::now_coarse();
         while start_time.saturating_elapsed() < timeout {
-            match self.request_backup(backup_type).await {
+            match self.handle.request_backup(backup_type).await {
                 Ok(res) => return Ok(res),
                 Err(e) => {
                     if Self::is_err_retryable(&e) {
@@ -247,40 +235,48 @@ impl BackupWorker {
 
     fn cancel_pending_requests(&self) {
         let (cb, rx) = paired_callback();
-        self.scheduler.schedule(BackupTask::Stop { cb }).unwrap();
+        self.handle
+            .scheduler
+            .schedule(BackupTask::Stop { cb })
+            .unwrap();
         let _ = rx.recv();
+    }
+
+    /// Returns a cloneable request handle without transferring worker
+    /// ownership.
+    pub fn handle(&self) -> BackupWorkerHandle {
+        self.handle.clone()
     }
 }
 
-#[cfg(feature = "testexport")]
+/// Submits backups to a shared worker, preserving its batching and timestamp
+/// ordering. Requests fail with `Stopped` after the owner stops the worker.
 #[derive(Clone)]
 pub struct BackupWorkerHandle {
     scheduler: Scheduler<BackupTask>,
 }
 
-#[cfg(feature = "testexport")]
 impl BackupWorkerHandle {
+    /// Creates a lightweight cluster backup.
     pub async fn instant_backup(&self) -> Result<Arc<InstantBackupResult>> {
+        self.request_backup(InstantBackupType::Normal)
+            .await
+            .map(BackupOutput::into_normal)
+    }
+
+    /// Creates a self-contained Raft-group backup for one keyspace.
+    pub async fn instant_raft_group_backup(&self, keyspace_id: u32) -> Result<Arc<String>> {
+        self.request_backup(InstantBackupType::RaftGroup { keyspace_id })
+            .await
+            .map(BackupOutput::into_raft_group)
+    }
+
+    async fn request_backup(&self, backup_type: InstantBackupType) -> Result<BackupOutput> {
         let (cb, fut) = paired_future_callback();
         self.scheduler
-            .schedule(BackupTask::InstantBackup {
-                backup_type: InstantBackupType::Normal,
-                cb,
-            })
+            .schedule(BackupTask::InstantBackup { backup_type, cb })
             .map_err(|_| Error::Stopped)?;
-        fut.await
-            .unwrap()
-            .map(BackupOutput::into_normal)
-            .map_err(Into::into)
-    }
-}
-
-#[cfg(feature = "testexport")]
-impl BackupWorker {
-    pub fn handle(&self) -> BackupWorkerHandle {
-        BackupWorkerHandle {
-            scheduler: self.scheduler.clone(),
-        }
+        fut.await.map_err(|_| Error::Stopped)?.map_err(Into::into)
     }
 }
 

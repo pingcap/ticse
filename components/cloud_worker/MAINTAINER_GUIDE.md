@@ -178,7 +178,8 @@ Key categories and why they exist:
   - Each subsystem has its own config block.
 
 Dynamic reloading:
-- Only native BR configuration is reloaded by the background worker.
+- Native BR configuration and managed Raft-group backup policies are reloaded
+  by the background worker.
 - Security config and the startup-resolved master key are not hot-reloaded.
 - Other config fields require restart to take effect.
 
@@ -814,6 +815,15 @@ model: cluster backup requests are routed to one designated cloud worker. Its
 `BackupWorker` owns periodic and instant backups, including instant requests
 made while a client temporarily enables DFS workers.
 
+[Raft-group backup policies](src/raft_group_backup.rs) define ownership of
+keyspaces on one designated worker. A zero interval means managed and disabled;
+removal relinquishes ownership and cancels future backups without changing TiKV
+mode. Startup and configuration diffs enqueue work, with per-keyspace
+serialization and bounded concurrency. Positive interval changes only reschedule
+backups. This deliberately provides no full reconciliation: unchanged policies
+do not repair out-of-band TiKV mode changes. Failed requests retry with backoff;
+backup execution reuses the existing worker's batching and timestamp ordering.
+
 ### API surface (conceptual)
 
 - `GET /api/v1/backups`: list backups after a timestamp.
@@ -846,6 +856,9 @@ The key correctness points are in the restore state machine.
   keyspace. It is selected only by the explicit
   `restore_mode=online_snapshot` query parameter and rejects backup/PiTR
   parameters.
+- **RaftGroupBackup**: restore a managed export's manifest through the v1x
+  task API. The source keyspace is selected by ID because these
+  manifests retain Region identities rather than PD keyspace-name metadata.
 
 A PiTR request can select:
 - An existing incremental backup after the target time.

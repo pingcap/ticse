@@ -27,13 +27,14 @@ use native_br::{
     backup_worker::BackupWorker,
     common::get_all_incremental_backups,
     online_snapshot::restore_keyspace_from_online_snapshot_with_cfg,
+    raft_group_backup::{RaftGroupBackupClient, RaftGroupBackupClientConfig},
     restore, restore_keyspace,
     restore_keyspace::{
         ObjectCache, ReportRestoreStepTrait, RestoreStep, RestoredKeyspace,
         restore_keyspace_with_cfg,
     },
 };
-use pd_client::{PdClient, pd_control::PdControl};
+use pd_client::PdClient;
 use serde::Deserialize;
 use tikv::storage::mvcc::TimeStamp;
 use tikv_util::{
@@ -52,6 +53,7 @@ use crate::{
     common::{get_param, make_json_response, make_response},
     error::{Error, Result},
     metrics::{NATIVE_BR_COUNTER_VEC, NATIVE_BR_HISTOGRAM_VEC},
+    raft_group_backup::RaftGroupBackupController,
 };
 
 const MIN_PITR_INTERVAL_GAP_SECONDS: i64 = 1; // 1s
@@ -1401,6 +1403,7 @@ impl NativeBrConfig {
 pub(crate) struct NativeBrManager {
     pub context: Arc<BrContext>,
     pub config: RwLock<Config>,
+    raft_group_backup: RaftGroupBackupController,
 }
 
 impl NativeBrManager {
@@ -1419,6 +1422,15 @@ impl NativeBrManager {
             config.native_br.backup_interval.0,
             config.native_br.backup_batch_interval.0,
         );
+        let raft_group_backup = RaftGroupBackupController::new(
+            runtime.handle(),
+            RaftGroupBackupClient::new(pd_client.clone(), RaftGroupBackupClientConfig::default())
+                .expect("create Raft-group backup client"),
+            backup_worker.handle(),
+        );
+        raft_group_backup
+            .update(&config.raft_group_backup)
+            .expect("invalid Raft-group backup config");
         let restore_concurrency = cmp::max(
             (SysQuota::cpu_cores_quota() * config.native_br.restore_concurrency_per_core) as usize,
             2,
@@ -1473,11 +1485,15 @@ impl NativeBrManager {
         Self {
             context: Arc::new(context),
             config: RwLock::new(config),
+            raft_group_backup,
         }
     }
 
-    pub(crate) fn update_native_br_config(&self, config: NativeBrConfig) {
+    pub(crate) fn update_config(&self, config: Config) -> std::result::Result<(), String> {
+        self.raft_group_backup.update(&config.raft_group_backup)?;
         let mut ori_config = self.config.write().unwrap();
+        ori_config.raft_group_backup = config.raft_group_backup;
+        let config = config.native_br;
         if ori_config.native_br != config {
             info!(
                 "Update native br config from {:?} to {:?}",
@@ -1487,6 +1503,7 @@ impl NativeBrManager {
                 .update_global_limiter(&config.restore_rate_limit);
             ori_config.native_br = config;
         }
+        Ok(())
     }
 
     async fn list_backups(
@@ -1635,14 +1652,6 @@ impl NativeBrManager {
         let (backup_files, _) = self.list_backups(ts, 1).await?;
         Ok(backup_files.first().cloned())
     }
-
-    #[allow(dead_code)]
-    pub fn get_pd_ctl(&self) -> Result<PdControl> {
-        let cfg = self.config.rl().pd.clone();
-        let sec_mgr = self.context.pd_client.get_security_mgr();
-        let pd_ctl = PdControl::new(cfg, sec_mgr)?;
-        Ok(pd_ctl)
-    }
 }
 
 fn check_task(
@@ -1705,6 +1714,7 @@ pub mod v1x {
             ReportCopyStepTrait, ReportPackBackupStepTrait, ReportUnpackStepTrait, UnpackRun,
             UnpackStep, offline_pd::OfflinePd,
         },
+        raft_group_backup,
         restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
     };
     use pd_client::{PdClient, pd_control::PdControl};
@@ -2124,6 +2134,7 @@ pub mod v1x {
         PackBackup(CreatePackBackupRequest),
         RestorePacked(CreateRestorePackedBackupRequest),
         CopyPacked(CreateCopyBackupRequest),
+        RestoreRaftGroupBackup(CreateRestoreRaftGroupBackupRequest),
     }
 
     impl TaskRequest {
@@ -2132,6 +2143,7 @@ pub mod v1x {
                 TaskRequest::PackBackup(r) => r.id,
                 TaskRequest::RestorePacked(r) => r.id,
                 TaskRequest::CopyPacked(r) => r.id,
+                TaskRequest::RestoreRaftGroupBackup(r) => r.id,
             }
         }
 
@@ -2140,6 +2152,7 @@ pub mod v1x {
                 TaskRequest::PackBackup(_) => "pack_backup",
                 TaskRequest::RestorePacked(_) => "restore_packed",
                 TaskRequest::CopyPacked(_) => "copy_packed",
+                TaskRequest::RestoreRaftGroupBackup(_) => "restore_raft_group_backup",
             }
         }
 
@@ -2151,6 +2164,9 @@ pub mod v1x {
                 TaskRequest::PackBackup(req) => Self::run_create_pack_backup(br_mgr, req).await,
                 TaskRequest::RestorePacked(req) => Self::run_restore_packed(br_mgr, req).await,
                 TaskRequest::CopyPacked(req) => Self::run_copy_packed(br_mgr, req).await,
+                TaskRequest::RestoreRaftGroupBackup(req) => {
+                    Self::run_restore_raft_group_backup(br_mgr, req).await
+                }
             }
         }
 
@@ -2291,6 +2307,71 @@ pub mod v1x {
                 Result::Ok(user_view)
             };
 
+            br_cx.finish_task(req.id, exec.await);
+        }
+
+        async fn run_restore_raft_group_backup(
+            br: Arc<NativeBrManager>,
+            req: CreateRestoreRaftGroupBackupRequest,
+        ) {
+            let cfg = br.config.rl().clone();
+            let br_cx = &br.context;
+            let exec = async {
+                let reporter = Arc::new(ApiV1xReporter {
+                    cx: br_cx.clone(),
+                    id: req.id,
+                });
+                let restore_cfg = cfg.to_restore_config();
+                let mut pd_control =
+                    PdControl::new(restore_cfg.pd.clone(), br_cx.pd_client.get_security_mgr())?;
+                pd_control.set_timeout(restore_cfg.timeout_pd_control.0);
+                let target = pd_control.get_keyspace_by_name(&req.keyspace).await?;
+                let limiter = br_cx.make_throughput_limiter(
+                    &cfg.native_br.restore_rate_limit,
+                    req.max_throughput,
+                    req.id,
+                );
+                Self::instant_backup_before_restore(
+                    br_cx,
+                    cfg.native_br.instant_backup_timeout.0,
+                    reporter.as_ref(),
+                )
+                .await?;
+
+                let working_path = br_cx.working_path(req.id);
+                let context = br_cx.clone();
+                let backup_name = req.backup_name.clone();
+                let source_keyspace_id = req.source_keyspace_id;
+                let restored = spawn_blocking(move || {
+                    raft_group_backup::restore_keyspace(
+                        source_keyspace_id,
+                        target.id,
+                        &backup_name,
+                        Some(working_path),
+                        raft_group_backup::RestoreContext {
+                            dfs: context.dfs.clone(),
+                            config: restore_cfg,
+                            pd_client: context.pd_client.clone(),
+                            pd_control: Some(pd_control),
+                            master_key: Some(context.master_key.clone()),
+                            limiter,
+                        },
+                        &context.runtime,
+                        reporter,
+                    )
+                })
+                .await
+                .unwrap()?;
+                Result::Ok(RestoredRaftGroupBackupView {
+                    source_keyspace_id: restored.keyspace_id,
+                    target_keyspace_id: restored.target_keyspace_id,
+                    target_cluster_id: req.cluster_id,
+                    target_keyspace_name: req.keyspace.clone(),
+                    point_in_time: ts_to_datetime(restored.ts),
+                    restore_bytes: restored.restore_bytes,
+                    tolerated_err: restored.tolerated_err,
+                })
+            };
             br_cx.finish_task(req.id, exec.await);
         }
 
@@ -2442,6 +2523,24 @@ pub mod v1x {
         max_throughput: ReadableSize,
     }
 
+    /// Restores a manifest using source Region identities and a target keyspace
+    /// name.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct CreateRestoreRaftGroupBackupRequest {
+        #[serde(with = "serde_with::rust::display_fromstr")]
+        id: u64,
+        #[serde(with = "serde_with::rust::display_fromstr")]
+        cluster_id: u64,
+        #[serde(with = "serde_with::rust::display_fromstr")]
+        source_keyspace_id: u32,
+        backup_name: String,
+        keyspace: String,
+        /// Zero follows the global restore rate limit; a positive value sets
+        /// an independent per-request limit.
+        #[serde(default)]
+        max_throughput: ReadableSize,
+    }
+
     #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
     pub struct CreateCopyBackupRequest {
         #[serde(with = "serde_with::rust::display_fromstr")]
@@ -2498,6 +2597,18 @@ pub mod v1x {
         pub point_in_time: DateTime<Utc>,
         pub restore_bytes: u64,
 
+        pub tolerated_err: usize,
+    }
+
+    /// Result published by a completed Raft-group restore task.
+    #[derive(Serialize, Debug, Deserialize)]
+    pub struct RestoredRaftGroupBackupView {
+        pub source_keyspace_id: u32,
+        pub target_cluster_id: u64,
+        pub target_keyspace_id: u32,
+        pub target_keyspace_name: String,
+        pub point_in_time: DateTime<Utc>,
+        pub restore_bytes: u64,
         pub tolerated_err: usize,
     }
 
@@ -2897,6 +3008,16 @@ pub mod v1x {
                     _ => method_not_allowed(&ctx),
                 }
             }
+            [.., "task", "restore_raft_group_backup", id] => match method {
+                Method::PUT => {
+                    ctx.request_params.insert("id".to_owned(), id.to_string());
+                    let res = handle_restore_raft_group_backup(ctx)
+                        .await
+                        .json_with_status(StatusCode::CREATED);
+                    (res, "x_restore_raft_group_backup")
+                }
+                _ => method_not_allowed(&ctx),
+            },
             [.., "task", id] => {
                 ctx.request_params.insert("id".to_string(), id.to_string());
                 match method {
@@ -3066,6 +3187,26 @@ pub mod v1x {
 
         let task = ctx.br.spawn_task(TaskRequest::RestorePacked(req.clone()))?;
         Ok(task)
+    }
+
+    async fn handle_restore_raft_group_backup(ctx: HttpRequestContext) -> HttpResult<Task> {
+        let req: CreateRestoreRaftGroupBackupRequest = ctx.query_params()?;
+        let cluster_id = ctx.br.get_cluster_id()?;
+        if req.cluster_id != cluster_id {
+            return Err(Error::CheckError(format!(
+                "our cluster is {cluster_id} but you want to restore {}",
+                req.cluster_id,
+            ))
+            .into());
+        }
+        if req.backup_name.is_empty() || req.keyspace.is_empty() {
+            return Err(
+                Error::CheckError("Backup name and target keyspace are required".into()).into(),
+            );
+        }
+        ctx.br
+            .spawn_task(TaskRequest::RestoreRaftGroupBackup(req))
+            .map_err(Into::into)
     }
 
     async fn handle_get_backup(ctx: HttpRequestContext) -> HttpResult<Backup> {
@@ -4218,6 +4359,30 @@ pub mod test_utils {
             self.inner
                 .put(
                     format!("api/v1/restore_keyspace/{restore_id}?{query}"),
+                    &DummyRequest {},
+                )
+                .await
+        }
+
+        /// Restores a managed export's manifest through the v1x task API.
+        pub async fn restore_raft_group_backup(
+            &self,
+            restore_id: u64,
+            source_keyspace_id: u32,
+            target_keyspace: &str,
+            backup_name: &str,
+        ) -> HttpResult<super::v1x::Task> {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs([
+                    ("cluster_id", self.cluster_id.to_string()),
+                    ("keyspace", target_keyspace.to_owned()),
+                    ("source_keyspace_id", source_keyspace_id.to_string()),
+                    ("backup_name", backup_name.to_owned()),
+                ])
+                .finish();
+            self.inner
+                .put(
+                    format!("api/v1/x/task/restore_raft_group_backup/{restore_id}?{query}"),
                     &DummyRequest {},
                 )
                 .await

@@ -1120,6 +1120,228 @@ fn test_native_br_service_x(
 }
 
 #[test]
+fn test_worker_reconciles_raft_group_backup_config() {
+    use cloud_worker::{
+        CloudWorker, native_br::v1x::RestoredRaftGroupBackupView,
+        raft_group_backup::RaftGroupBackup,
+    };
+    use rfstore::store::raft_group_backup::exporting::Control;
+
+    let runtime = Runtime::new().unwrap();
+    let _enter = runtime.enter();
+    let (temp_dir, _oss, dfs_config) = prepare_dfs("raft_group_backup_config_");
+    let nodes = alloc_node_id_vec(3);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(nodes.clone(), |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.rfengine.lightweight_backup = true;
+        conf.raft_store.enable_inner_key_offset = true;
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.wait_region_replicated(&[], 3);
+    let pd_client = cluster.get_pd_client();
+    pd_client.disable_default_operator();
+    let mut client = cluster.new_client();
+    let mut replicas = HashMap::default();
+    for keyspace in 1..=5 {
+        runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+            keyspace,
+            format!("ks{keyspace}"),
+            &Default::default(),
+            false,
+        ));
+        client.split_keyspace(keyspace);
+        client.put_kv(0..10, i_to_keyspace_key(keyspace), |_| {
+            vec![keyspace as u8; 64]
+        });
+        let region = client.get_region_by_key(&i_to_keyspace_key(keyspace)(0));
+        let peers = nodes
+            .iter()
+            .map(|node| {
+                let store = cluster.get_store_id(*node);
+                let peer = region
+                    .peers
+                    .iter()
+                    .find(|peer| peer.store_id == store)
+                    .unwrap();
+                (cluster.get_rfengine(*node), peer.id)
+            })
+            .collect::<Vec<_>>();
+        replicas.insert(keyspace, peers);
+    }
+    let has_mode = |keyspace, enabled| {
+        replicas[&keyspace]
+            .iter()
+            .all(|(raft, peer)| Control::load(raft, *peer).is_running() == enabled)
+    };
+    let backup_client = RaftGroupBackupClient::new(pd_client, Default::default()).unwrap();
+    for keyspace in 2..=4 {
+        runtime
+            .block_on(backup_client.set_export_enabled(keyspace, true))
+            .unwrap();
+    }
+
+    let dfs = new_dfs_from_config(dfs_config);
+    let manifest_prefix = format!("{}/raft_group_backup/", dfs.get_prefix());
+    let backups = |keyspace: u32| {
+        let suffix = format!("_{keyspace:016X}.meta");
+        dfs.list_objects("", Some("raft_group_backup/"), None)
+            .unwrap()
+            .0
+            .into_iter()
+            .filter(|object| object.key.ends_with(&suffix))
+            .map(|object| {
+                object
+                    .key
+                    .strip_prefix(&manifest_prefix)
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let policy = |keyspace, seconds| RaftGroupBackup {
+        keyspace,
+        interval: ReadableDuration::secs(seconds),
+    };
+    let worker_id = alloc_node_id();
+    let keyspace_manager = cluster.keyspace_manager().clone();
+    let pd_control = TestPdControlServer::start(&runtime, cluster.get_pd_client(), move |name| {
+        keyspace_manager
+            .get_all_keyspaces()
+            .into_iter()
+            .find_map(|id| {
+                let keyspace = keyspace_manager.get_keyspace_meta(id)?;
+                (keyspace.name() == name).then_some(id)
+            })
+    });
+    cluster.generate_tikv_worker_configs(
+        vec![worker_id],
+        TikvWorkerOptions {
+            pd_control_endpoints: Some(vec![pd_control.endpoint().to_owned()]),
+            ..Default::default()
+        },
+    );
+    let mut config = cluster.tikv_worker_configs()[&worker_id].clone();
+    config.raft_group_backup = vec![policy(1, 2), policy(2, 0)];
+    let path = temp_dir.path().join("worker.toml");
+    let write_config = |config: &cloud_worker::Config| {
+        let next = path.with_extension("next");
+        std::fs::write(&next, toml::to_string(config).unwrap()).unwrap();
+        std::fs::rename(next, &path).unwrap();
+    };
+    write_config(&config);
+    let _reload_interval =
+        FailpointGuard::new().cfg("br_background_worker_interval", "return(100)");
+
+    // Startup applies only the managed policies and publishes a real backup.
+    let mut worker = CloudWorker::new(
+        config.clone(),
+        Some(path.clone()),
+        2,
+        cluster.get_pure_pd_client(),
+    );
+    worker.start();
+    let wait = TryWaiter::timeout(40).interval_dur(Duration::from_millis(100));
+    wait.must_wait(
+        || has_mode(1, true) && has_mode(2, false) && !backups(1).is_empty(),
+        || "startup export policies and backup were not applied".into(),
+    );
+    assert!(has_mode(3, true));
+    let backup_name = backups(1)[0].clone();
+    let mut expected = client.dump_ref_store();
+    expected.retain(|key, _| ApiV2::get_u32_keyspace_id_by_key(key) == Some(1));
+    expected.rewrite_keyspace_prefix(5);
+
+    // Removal relinquishes ownership while another managed keyspace keeps backing
+    // up.
+    config.raft_group_backup = vec![policy(2, 2)];
+    write_config(&config);
+    wait.must_wait(
+        || has_mode(2, true) && !backups(2).is_empty(),
+        || "added schedule did not publish a backup".into(),
+    );
+    let removed_backups = backups(1);
+    let backup_count = backups(2).len();
+    wait.must_wait(
+        || backups(2).len() > backup_count,
+        || "periodic backup did not repeat".into(),
+    );
+    assert_eq!(backups(1), removed_backups);
+    assert!(has_mode(1, true));
+
+    // Adding a disabled policy stops a previously unmanaged, running keyspace.
+    config.raft_group_backup = vec![policy(2, 3600), policy(4, 0)];
+    write_config(&config);
+    wait.must_wait(
+        || has_mode(4, false),
+        || "new disabled policy was not applied".into(),
+    );
+
+    // An interval-only diff does not reassert TiKV mode changed by another caller.
+    runtime
+        .block_on(backup_client.set_export_enabled(2, false))
+        .unwrap();
+    config.raft_group_backup = vec![policy(2, 7200), policy(4, 3600)];
+    write_config(&config);
+    wait.must_wait(
+        || has_mode(4, true),
+        || "updated export policy was not applied".into(),
+    );
+    assert!(has_mode(2, false));
+    assert!(has_mode(3, true));
+
+    // Zero disables managed exports, including a keyspace that was removed earlier.
+    config.raft_group_backup = vec![policy(1, 0), policy(2, 0), policy(4, 0)];
+    write_config(&config);
+    wait.must_wait(
+        || has_mode(1, false) && has_mode(2, false) && has_mode(4, false),
+        || "zero intervals did not disable export".into(),
+    );
+
+    // Restore the earlier backup through the same worker and verify exact data.
+    client.put_kv(0..10, i_to_keyspace_key(1), |_| vec![9; 64]);
+    client.put_kv(10..15, i_to_keyspace_key(5), |_| vec![5; 64]);
+    let br_client = NativeBrSvcClient::new(
+        cluster.get_pd_client().get_cluster_id().unwrap(),
+        vec![worker.addr().to_owned()],
+        cluster.get_pd_client().get_security_mgr(),
+    )
+    .unwrap();
+    runtime
+        .block_on(br_client.restore_raft_group_backup(1, 1, "ks5", &backup_name))
+        .unwrap();
+    let restored = TryWaiter::timeout(100).must_wait_result(
+        || {
+            let task = runtime.block_on(br_client.get_task_status(1)).unwrap();
+            assert!(
+                !matches!(task.state(), TaskState::Error { .. }),
+                "{:?}",
+                task
+            );
+            let TaskState::Done { info } = task.state() else {
+                return Err(task.state().state_string());
+            };
+            Ok(serde_json::from_value::<RestoredRaftGroupBackupView>(info.clone()).unwrap())
+        },
+        || "worker restore did not finish".into(),
+    );
+    assert_eq!(restored.tolerated_err, 0);
+    assert_eq!(restored.source_keyspace_id, 1);
+    assert_eq!(restored.target_keyspace_id, 5);
+    let mut scan_client = runtime.block_on(cluster.new_txn_client());
+    let start = ApiV2::get_keyspace_prefix_by_id(5);
+    let end = ApiV2::get_keyspace_prefix_by_id(6);
+    assert_eq!(
+        runtime
+            .block_on(scan_client.verify_data_by_scan(&expected, Some((&start, &end))))
+            .unwrap(),
+        10
+    );
+    worker.shutdown();
+}
+
+#[test]
 fn test_raft_group_backup_publishes_once_per_store_for_all_regions() {
     const SOURCE_KEYSPACE_ID: u32 = 1;
     const TARGET_KEYSPACE_ID: u32 = 2;
