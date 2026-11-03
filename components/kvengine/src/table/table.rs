@@ -3,6 +3,7 @@
 
 use std::{
     cmp::Ordering,
+    convert::TryFrom,
     fmt,
     fmt::{Debug, Display, Formatter},
     iter::Iterator as StdIterator,
@@ -316,17 +317,15 @@ impl ChecksumType {
     }
 }
 
-impl From<u8> for ChecksumType {
-    fn from(v: u8) -> Self {
-        match v {
-            0 => ChecksumType::None,
-            1 => ChecksumType::Crc32c,
-            2 => ChecksumType::Crc32,
-            _ => {
-                error!("unknown checksum type {}", v);
-                debug_assert!(false, "unknown checksum type {}", v);
-                ChecksumType::None
-            }
+impl TryFrom<u8> for ChecksumType {
+    type Error = Error;
+
+    fn try_from(value: u8) -> Result<Self> {
+        match value {
+            0 => Ok(ChecksumType::None),
+            1 => Ok(ChecksumType::Crc32c),
+            2 => Ok(ChecksumType::Crc32),
+            _ => Err(Error::Other(format!("unknown checksum type {value}"))),
         }
     }
 }
