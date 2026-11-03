@@ -5,8 +5,8 @@ PD `9bea49fbb650d3f5722b34037b2b5e10baa12345`。**保留日志恢复与真实截
 W→F snapshot 恢复均通过**，原主和 PD 停止期间完成了普通预写事务的提交与读取。
 脚本 `24cb8995e61ef6055b6909734d099680653352d2` 的全 Region PD-down 用例也已
 通过，覆盖 71 个受影响 Region 与 8 个业务 Region 的事务。脚本 bf59f7cb1c 的
-PD 在线补 Full 也已通过。无故障高密写压正在同一 testbed 执行；容量、较小 W
-CPU 和成本验收仍未完成。
+PD 在线补 Full 也已通过。无故障高密写压首级通过，2048 级因 W peer 指标与
+census 相差一个而停止；容量、较小 W 规格和成本验收仍未完成。
 
 所有实现与回归测试均先签名提交并推送
 [TiKV draft PR](https://github.com/tidbcloud/cloud-storage-engine/pull/6381)，再验证。
@@ -191,8 +191,31 @@ memtable 为零。实时配置为 512MiB WAL、2GiB rlog soft limit、8KiB 压�
 固件/内核保留差异。原始采样文件保持不变；当前集群的较小物理 W 规格仍为
 **未证明**。这不改变本窗口负载和 SLO 的观察事实。
 
-下一目标为 2048 个业务 Region。所有密度级均不注入故障，仍须完成 Full
-工作上限、W 持续写入内存开销、较小规格及独立匹配 3F 的成本验证。
+2048 个业务 Region 于 03:04:16 UTC 准备完成，总计 2190 个 Region、四个
+Full 各 1095 peer。03:13:38 UTC，测量后的验收拒绝了这一级：W 的 20 个样本
+均上报 2191 peer，与 census 的 2190 不同。控制器退出并恢复调度，原始失败
+保留；这既不是容量通过，也不能作为 Full 容量失败级生成 K。03:17 再次确认
+2190 个 Region 全部符合放置规则、W 没有重启、没有活动故障或临时策略。
+完整过滤日志中，构造过的 Region ID 都属于当前 PD inventory；尚不能据此
+确定多出的指标来自哪个 peer 实例，也未放宽精确计数门槛。
+
+所有密度级均不注入故障，仍须完成计数差异定位、Full 工作上限、W 持续写入
+内存开销、较小规格及独立匹配 3F 的成本验证。
+
+## 恢复后发起 Prewrite 的新用例
+
+174b54ea08 新增 `--post-recovery-prewrite`，只允许用于 PD-down 的日志或
+snapshot 恢复。先在健康阶段准备编码行、预留 start/commit/read TSO 与 Full
+路由；恢复后的 Full 就绪且确认原 Full/PD 仍停止后，才发出普通 2PC Prewrite、
+Commit 与 Get。该用例不依赖故障期间的新 TSO，也不扩大为新 SQL 可用性证明。
+
+独立的 `*-new-write` artifact/journal 保留第一次 Prewrite 尝试的时机，丢失响应
+后重试不能把故障前的写入重新标成故障后的写入。若服务器返回的 min_commit_ts
+超过预留 Commit TSO，测试直接失败，恢复后 rollback；不临时请求 PD。崩溃于
+未确认 Prewrite 后同样通过 durable journal 清理锁并恢复原始行。
+
+该变更已先推送 draft，再通过 227 项离线测试及 make format。**真实集群新用例
+尚未执行**：当前 2190 Region 环境仍属于高密阶段，不能在该阶段注入故障。
 
 ## 源码对应的本机验证
 
@@ -201,9 +224,9 @@ memtable 为零。实时配置为 512MiB WAL、2GiB rlog soft limit、8KiB 压�
 | 配置管理 | 12 | 82e9db64dc 通过，其后产品配置代码未变 |
 | 其余 rfstore 单元测试 | 167 | c6fccfb417 通过 |
 | 本机恢复 E2E | 7 | c6fccfb417 通过 |
-| 完整离线脚本测试 | 220 | 0db4c58092 通过（主套件 143、其余 77） |
+| 完整离线脚本测试 | 227 | 174b54ea08 通过；包含硬件误判与恢复后 Prewrite 回归 |
 | 完整 make clippy / make format | — | 4cf335e649 通过，零 warning |
-| 脚本更新后的 make format | — | 0db4c58092 通过，未修改 Rust |
+| 脚本更新后的 make format | — | 174b54ea08 通过，未修改 Rust |
 
 179 个 Rust 单元用例覆盖 GC/准入水位独立、非法配置发布前拒绝、原 critical
 解除条件、真实 rfengine 保留量、SafeMax/拓扑/恢复 pin、冻结 owner 期间只读
@@ -215,7 +238,7 @@ gRPC 回归建立 stream、使地址过期并阻塞 PD 刷新，主动断开 str
 stream 在 PD 释放前送达 PreVoteResponse；另有 worker 阻塞、刷新合并、回调
 重入和地址失效验证。
 
-220 个离线用例执行真实测试 shell，检查只读原配置、退出码、信号及缺失/重复
+227 个离线用例执行真实测试 shell，检查只读原配置、退出码、信号及缺失/重复
 配置路径；验证 GC 策略 journal 和恢复边界。新的 HTTP 失败处理只保存限长、
 脱敏、mode-600 的正文，异常仅给出状态和路径，不重放 POST/DELETE。
 workload profile 在 renderer、校准来源和匹配对照中冻结，并绑定实际 Pod UID/资源；
