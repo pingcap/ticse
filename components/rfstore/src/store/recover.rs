@@ -247,7 +247,7 @@ impl RecoverHandler {
         meta: &ShardMeta,
         is_parent: bool,
     ) -> kvengine::Result<()> {
-        let kms_mode = if !self.merged_engine && !ctx.engine.opts.for_restore {
+        let kms_mode = if !is_parent && !self.merged_engine && !ctx.engine.opts.for_restore {
             KmsRequestMode::Background
         } else {
             KmsRequestMode::Blocking
