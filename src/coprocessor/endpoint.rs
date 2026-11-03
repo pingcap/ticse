@@ -90,12 +90,12 @@ use crate::{
         keyspace_cpu::report_keyspace_cpu_time,
         metrics::*,
         remote_dispatcher::{
-            FallbackAdmission, FallbackAdmissionFuture, FallbackLocalAdmission,
-            RemoteAnalyzeHandler, RemoteAnalyzeRequest, RemoteContext, RemoteRequest,
-            RemoteThenLocalFallbackDagHandler, estimate_remote_dag_dispatch_extra_bytes,
-            estimate_remote_db9_dispatch_extra_bytes, remote_cop_request_tag,
-            run_on_remote_runtime, try_remote_analyze_batch, try_remote_dag_handler,
-            try_remote_db9_handler, unsupported_remote_db9_request_reason,
+            AnalyzeBatchFallback, FallbackAdmission, FallbackAdmissionFuture,
+            FallbackLocalAdmission, RemoteAnalyzeHandler, RemoteAnalyzeRequest, RemoteContext,
+            RemoteRequest, RemoteThenLocalFallbackDagHandler,
+            estimate_remote_dag_dispatch_extra_bytes, estimate_remote_db9_dispatch_extra_bytes,
+            remote_cop_request_tag, run_on_remote_runtime, try_remote_analyze_batch,
+            try_remote_dag_handler, try_remote_db9_handler, unsupported_remote_db9_request_reason,
         },
         runtime_budget::CpuTokenRuntimeBudget,
         tracker::Tracker,
@@ -9231,10 +9231,14 @@ mod tests {
             top_request.compute_size() as u64
         };
 
+        let v2_batches = COPR_REMOTE_ANALYZE_BATCH_TOTAL.with_label_values(&["v2", ""]);
+        let v2_batches_before = v2_batches.get();
         let response =
             remote_runtime.block_on(endpoint.parse_and_handle_unary_request(request.clone(), None));
         assert_eq!(response.get_data(), expected.get_data());
         assert!(response.get_batch_responses()[0].get_data_merged_into_response());
+        // Another test also sends V2 and may run concurrently.
+        assert!(v2_batches.get() > v2_batches_before);
         let bodies = worker.bodies("/coprocessor/batch");
         let decoded = decode_remote_analyze_batch(&bodies[0]).unwrap();
         assert!(decoded.execute_serially);
@@ -9275,8 +9279,12 @@ mod tests {
         // the request returns the error.
         let mut exhausted = remote_analyze_batch_test_endpoint(worker.url.clone());
         exhausted.max_handle_duration = Duration::ZERO;
+        let unprepared =
+            COPR_REMOTE_ANALYZE_BATCH_TOTAL.with_label_values(&["v1", "task_not_prepared"]);
+        let unprepared_before = unprepared.get();
         let response = block_on(exhausted.parse_and_handle_unary_request(request, None));
         assert!(!response.get_other_error().is_empty() || response.has_region_error());
+        assert_eq!(unprepared.get(), unprepared_before + 1);
 
         // V1 fallback must not account again for ingress owned by V2 routing.
         let mut fallback_request = remote_analyze_batch_test_request();
@@ -9333,10 +9341,12 @@ mod tests {
 
     #[test]
     fn test_remote_analyze_batch_downgrade_falls_back_to_v1() {
+        let fallbacks = COPR_REMOTE_ANALYZE_BATCH_TOTAL.with_label_values(&["v1", "unsupported"]);
         for status in [
             http::StatusCode::NOT_FOUND,
             http::StatusCode::UNPROCESSABLE_ENTITY,
         ] {
+            let fallbacks_before = fallbacks.get();
             let mut unary_response = coppb::Response::default();
             unary_response.set_data(vec![9]);
             let worker = ScriptedWorker::start(
@@ -9358,6 +9368,8 @@ mod tests {
             );
             assert_eq!(worker.bodies("/coprocessor/batch").len(), 1, "{status}");
             assert_eq!(worker.bodies("/coprocessor").len(), 2, "{status}");
+            // Another test also falls back on 404 and may run concurrently.
+            assert!(fallbacks.get() > fallbacks_before, "{}", status);
         }
     }
 

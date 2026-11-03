@@ -58,11 +58,19 @@ impl<E: Engine> Endpoint<E> {
                 (Some(top_request), Some(requests)) => {
                     try_remote_analyze_batch(execute_serially, &top_request, &requests).await
                 }
-                _ => Ok(None),
+                _ => Ok(Err(AnalyzeBatchFallback::TaskNotPrepared)),
             };
+            let (result, reason) = match &outcome {
+                Ok(Ok(_)) => ("v2", ""),
+                Ok(Err(fallback)) => ("v1", fallback.as_str()),
+                Err(_) => ("error", ""),
+            };
+            COPR_REMOTE_ANALYZE_BATCH_TOTAL
+                .with_label_values(&[result, reason])
+                .inc();
             let response = match outcome {
-                Ok(Some(response)) => Self::complete_analyze_batch(top, children, response).await,
-                Ok(None) => {
+                Ok(Ok(response)) => Self::complete_analyze_batch(top, children, response).await,
+                Ok(Err(_)) => {
                     let top = top.send_unbatched();
                     let children = children
                         .into_iter()

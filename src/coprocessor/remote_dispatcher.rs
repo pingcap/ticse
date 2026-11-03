@@ -1781,16 +1781,14 @@ impl<Snap: Snapshot + 'static> RemoteAnalyzeRequest<Snap> {
 
 /// Tries the worker's V2 Analyze route and decodes its combined response.
 ///
-/// `None` means no worker is active or its address does not end in
-/// `/coprocessor`, the request quota cannot hold the first envelope, or the
-/// worker returned 404 or 422. The caller uses V1 for these cases. Network or
-/// service failures, response quota exhaustion, and undecodable responses
-/// remain request errors.
+/// An inner `Err` tells the caller to use V1, and why. Network or service
+/// failures, response quota exhaustion, and undecodable responses remain
+/// request errors.
 pub(super) async fn try_remote_analyze_batch<Snap: Snapshot + 'static>(
     execute_serially: bool,
     top: &RemoteAnalyzeRequest<Snap>,
     children: &[(u64, Arc<RemoteAnalyzeRequest<Snap>>)],
-) -> Result<Option<TracedResponse>> {
+) -> Result<std::result::Result<TracedResponse, AnalyzeBatchFallback>> {
     let (remote_ctx, memory_quota) = (&top.remote_ctx, &top.memory_quota);
     // Like the unary route, read the worker address when sending. The batch
     // route is the sibling of the worker's `/coprocessor` route; for another
@@ -1799,7 +1797,7 @@ pub(super) async fn try_remote_analyze_batch<Snap: Snapshot + 'static>(
         url.strip_suffix("/coprocessor")
             .map(|base| format!("{base}/coprocessor/batch"))
     }) else {
-        return Ok(None);
+        return Ok(Err(AnalyzeBatchFallback::Unsupported));
     };
     let encode = || {
         let top = top.encode()?;
@@ -1821,36 +1819,59 @@ pub(super) async fn try_remote_analyze_batch<Snap: Snapshot + 'static>(
         async move {
             let envelope = match envelope {
                 Ok(envelope) => envelope,
-                Err(Error::MemoryQuotaExceeded) if first_attempt => return Ok(None),
+                Err(Error::MemoryQuotaExceeded) if first_attempt => {
+                    return Ok(Err(AnalyzeBatchFallback::MemoryQuota));
+                }
                 Err(error) => return Err(error),
             };
             let response = post_remote_analyze(remote_ctx, worker_url, tag, &envelope).await?;
-            let status = response.status();
-            // 404: the worker has no batch route. 422: the worker does not
-            // batch this request type.
-            if matches!(
-                status,
-                StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY
-            ) {
-                return Ok(None);
-            }
-            if status.is_success() {
-                read_remote_analyze_response(response.into_body(), Arc::clone(memory_quota))
-                    .await
-                    .map(Some)
-            } else {
-                Err(
-                    remote_analyze_error(status, response.into_body(), Arc::clone(memory_quota))
-                        .await,
+            match response.status() {
+                StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY => {
+                    Ok(Err(AnalyzeBatchFallback::Unsupported))
+                }
+                status if status.is_success() => {
+                    read_remote_analyze_response(response.into_body(), Arc::clone(memory_quota))
+                        .await
+                        .map(Ok)
+                }
+                status => Err(remote_analyze_error(
+                    status,
+                    response.into_body(),
+                    Arc::clone(memory_quota),
                 )
+                .await),
             }
         }
     })
     .await?;
-    let Some(body) = body else {
-        return Ok(None);
+    let body = match body {
+        Ok(body) => body,
+        Err(fallback) => return Ok(Err(fallback)),
     };
-    decode_analyze_response(&body, tag).map(Some)
+    decode_analyze_response(&body, tag).map(Ok)
+}
+
+/// Why a remote Analyze batch uses V1. `as_str` gives its metric label.
+#[derive(Clone, Copy)]
+pub(super) enum AnalyzeBatchFallback {
+    /// A task cannot be prepared, so it has no request to send.
+    TaskNotPrepared,
+    /// The request memory quota cannot hold the first envelope.
+    MemoryQuota,
+    /// V2 is not available for this worker: its address does not name the
+    /// `/coprocessor` route, so no request is sent, or the worker returned 404
+    /// (no batch route) or 422 (it does not batch this request type).
+    Unsupported,
+}
+
+impl AnalyzeBatchFallback {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::TaskNotPrepared => "task_not_prepared",
+            Self::MemoryQuota => "memory_quota",
+            Self::Unsupported => "unsupported",
+        }
+    }
 }
 
 /// Runs `future` on the remote runtime. Dropping the returned future aborts
