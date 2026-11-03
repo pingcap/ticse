@@ -81,7 +81,7 @@ fn test_cmek_key_lookup_does_not_block_other_keyspaces(#[case] ready: bool) {
         None,
     );
     let header = pending.encryption_header().unwrap();
-    let mut state = old_key.map_or(pending, EncryptionState::Ready);
+    let mut state = old_key.map_or(pending.clone(), EncryptionState::Ready);
 
     // Repeated polls must share the slow request without waiting for it.
     let start = Instant::now();
@@ -93,6 +93,11 @@ fn test_cmek_key_lookup_does_not_block_other_keyspaces(#[case] ready: bool) {
             ))
         ));
     }
+    // A synchronous caller must retain its original first-attempt waiting
+    // behavior, without occupying the KMS runtime needed by another tenant.
+    let waiter = manager
+        .get_runtime()
+        .spawn(async move { pending.resolve_ready_key() });
     let healthy_meta = new_test_meta(&manager, 2, "healthy-wrapper");
     let mut healthy = cloud_encryption::encryption_state_from_meta_bytes(
         manager.clone(),
@@ -105,12 +110,15 @@ fn test_cmek_key_lookup_does_not_block_other_keyspaces(#[case] ready: bool) {
     }
     assert!(start.elapsed() < Duration::from_secs(1));
 
-    // The same paused state becomes usable when its first request completes.
-    while state
-        .switch_if_header_mismatch_and_cache_with_mode(header, KmsRequestMode::Background)
-        .is_err()
-    {
-        assert!(start.elapsed() < Duration::from_secs(5));
-        thread::sleep(Duration::from_millis(10));
-    }
+    manager
+        .get_runtime()
+        .block_on(waiter)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        state
+            .switch_if_header_mismatch_and_cache_with_mode(header, KmsRequestMode::Background,)
+            .is_ok()
+    );
 }

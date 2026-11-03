@@ -17,7 +17,7 @@ mod metrics;
 use std::{
     collections::BTreeMap,
     ops::Deref,
-    sync::{Arc, Mutex, RwLock, Weak},
+    sync::{Arc, Condvar, Mutex, RwLock, Weak},
     time::Duration,
 };
 
@@ -2086,7 +2086,7 @@ enum CheckCmekHealthResult {
 /// Whether a cache miss may wait for the first KMS request.
 #[derive(Clone, Copy)]
 pub enum KmsRequestMode {
-    /// Allow synchronous initial resolution; an existing background retry still reports unavailable.
+    /// Wait for initial resolution; an established retry reports unavailable.
     Blocking,
     /// Start resolution and report unavailable; shared online workers never
     /// wait.
@@ -2097,8 +2097,16 @@ pub enum KmsRequestMode {
 enum MasterKeyRetryState {
     #[default]
     Idle,
+    Decrypting,
     Retrying,
     PermanentlyFailed,
+}
+
+/// Online and synchronous callers share the first KMS result.
+#[derive(Default)]
+struct MasterKeyCacheEntry {
+    state: Mutex<MasterKeyCacheState>,
+    resolved: Condvar,
 }
 
 #[derive(Default)]
@@ -2150,7 +2158,7 @@ struct KeyspaceEncryptionEntry {
 
     // master key config -> decrypted master key, or a decrypt failure.
     // Online misses use the existing background retry loop from the first attempt.
-    master_key_cache: DashMap<MasterKeyConfig, Arc<Mutex<MasterKeyCacheState>>>,
+    master_key_cache: DashMap<MasterKeyConfig, Arc<MasterKeyCacheEntry>>,
 
     // Tracks the last periodic health-check result for this keyspace.
     health_check_status: Mutex<KeyspaceCmekHealthStatus>,
@@ -2378,12 +2386,23 @@ impl KeyspaceEncryptionEntry {
         let entry = self
             .master_key_cache
             .entry(master_key_config.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(MasterKeyCacheState::default())))
+            .or_insert_with(|| Arc::new(MasterKeyCacheEntry::default()))
             .clone();
 
+        let wait_for_initial = || {
+            let mut guard = entry.state.lock().unwrap();
+            while guard.retry_state == MasterKeyRetryState::Decrypting {
+                guard = entry.resolved.wait(guard).unwrap();
+            }
+            guard
+        };
         let mut guard = match kms_mode {
-            KmsRequestMode::Blocking => entry.lock().unwrap(),
-            KmsRequestMode::Background => entry.try_lock().map_err(|_| {
+            KmsRequestMode::Blocking if tokio::runtime::Handle::try_current().is_ok() => {
+                // Let this runtime continue polling the request being awaited.
+                tokio::task::block_in_place(wait_for_initial)
+            }
+            KmsRequestMode::Blocking => wait_for_initial(),
+            KmsRequestMode::Background => entry.state.try_lock().map_err(|_| {
                 EncryptionKeyError::MasterKeyUnavailable(
                     "master key resolution in progress".to_owned(),
                 )
@@ -2394,7 +2413,7 @@ impl KeyspaceEncryptionEntry {
         }
         match guard.retry_state {
             MasterKeyRetryState::Idle => {}
-            MasterKeyRetryState::Retrying => {
+            MasterKeyRetryState::Decrypting | MasterKeyRetryState::Retrying => {
                 return Err(EncryptionKeyError::MasterKeyUnavailable(format!(
                     "master key decrypt is retrying: {}",
                     guard.last_err.as_deref().unwrap_or("unknown error")
@@ -2409,7 +2428,7 @@ impl KeyspaceEncryptionEntry {
         }
 
         if matches!(kms_mode, KmsRequestMode::Background) {
-            guard.retry_state = MasterKeyRetryState::Retrying;
+            guard.retry_state = MasterKeyRetryState::Decrypting;
             self.spawn_master_key_retry_loop(
                 Arc::downgrade(&entry),
                 master_key_config,
@@ -2473,7 +2492,7 @@ impl KeyspaceEncryptionEntry {
 
     fn spawn_master_key_retry_loop(
         &self,
-        entry: Weak<Mutex<MasterKeyCacheState>>,
+        entry: Weak<MasterKeyCacheEntry>,
         master_key_config: MasterKeyConfig,
         keyspace_id: u32,
         data_key_id: u32,
@@ -2520,10 +2539,11 @@ impl KeyspaceEncryptionEntry {
                 let result = master_key_config.decrypt(false).await;
                 match result {
                     Ok(master_key) => {
-                        let mut guard = entry.lock().unwrap();
+                        let mut guard = entry.state.lock().unwrap();
                         guard.master_key = Some(Arc::new(master_key));
                         guard.last_err = None;
                         guard.retry_state = MasterKeyRetryState::Idle;
+                        entry.resolved.notify_all();
                         log::info!(
                             "[CMEK] master key decrypt recovered in background: keyspace_id={}, data_key_id={}, cmek_id={}, vendor={}",
                             keyspace_id,
@@ -2536,11 +2556,14 @@ impl KeyspaceEncryptionEntry {
                     Err(err) => {
                         let retryable = err.is_retryable();
                         {
-                            let mut guard = entry.lock().unwrap();
+                            let mut guard = entry.state.lock().unwrap();
                             guard.last_err = Some(err.to_string());
-                            if !retryable {
-                                guard.retry_state = MasterKeyRetryState::PermanentlyFailed;
-                            }
+                            guard.retry_state = if retryable {
+                                MasterKeyRetryState::Retrying
+                            } else {
+                                MasterKeyRetryState::PermanentlyFailed
+                            };
+                            entry.resolved.notify_all();
                         }
 
                         log::warn!(
@@ -3911,7 +3934,7 @@ mod tests {
             .unwrap()
             .clone();
         {
-            let cached = master_key_cache.lock().unwrap();
+            let cached = master_key_cache.state.lock().unwrap();
             assert!(cached.master_key.is_none());
             assert!(cached.last_err.is_some());
             assert_eq!(cached.retry_state, MasterKeyRetryState::Retrying);
