@@ -1022,7 +1022,13 @@ It uses the PD security manager to build the acceptor.
 Certificate gating.
 - With TLS and a nonempty CN allowlist, protected endpoints require a trusted
   client certificate with an exactly matching subject CN. Missing or unsupported
-  CNs return HTTP 403. Without TLS or with an empty allowlist, this gate is skipped.
+  CNs return HTTP 403. In TLS mode, `POST /schema_file*` and `POST /dfs/*`
+  also return 403 when the allowlist is empty: cache writes and schema
+  publication require explicitly trusted cluster publishers. Public GET routes
+  remain available. Other routes retain their empty-allowlist behavior.
+- Plain HTTP keeps its legacy/development behavior; it does not authenticate
+  schema publishers. Production schema publication requires TLS and a nonempty
+  CN allowlist containing only trusted publishers/cluster administrators.
 - TLS handshakes stay optional for client certificates so public GET endpoints
   remain accessible. Hyper captures a shared peer identity before the lazy
   handshake; the TLS stream fills it before processing the first HTTP request.
@@ -1090,6 +1096,9 @@ Storage engine operations.
 - Online snapshot Store prepare and full-CF Region capture.
 - Metadata-only typed Region file-reference dumps.
 - DFS file read and write helpers.
+- Schema notifications validate the 24-bit keyspace id (excluding the reserved
+  unknown id) and require it to match the file header before querying Regions
+  or sending updates.
 - Columnar build and cleanup.
 - Storage-class status counts local replicas whose immediate tier matches the
   target and which have no pending or transiting entry in the schema worker.

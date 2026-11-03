@@ -1010,6 +1010,10 @@ impl EngineCore {
         data: Bytes,
         file_type: FileType,
     ) -> Result<()> {
+        // Schema uploads must be parseable before they can seed the local cache.
+        if file_type == FileType::Schema {
+            SchemaFile::open(Arc::new(InMemFile::new(id, data.clone())))?;
+        }
         let file_path = self.local_file_path(id, file_type);
         let _guard = self.lock_file(id);
         if !file_path.exists() {
@@ -1018,6 +1022,17 @@ impl EngineCore {
             let meta = file_path.metadata().table_ctx(id, "metadata")?;
             if meta.size() != data.len() as u64 {
                 return Err(table::Error::InvalidFileSize.into());
+            }
+            if file_type == FileType::Schema
+                && fs::read(&file_path)
+                    .table_ctx(id, "read schema upload collision")?
+                    .as_slice()
+                    != data.as_ref()
+            {
+                return Err(table::Error::Other(format!(
+                    "schema file {id} already exists with different contents"
+                ))
+                .into());
             }
         }
         Ok(())
@@ -1810,6 +1825,45 @@ mod tests {
                 .get(),
             bytes + file_size as u64
         );
+    }
+
+    #[test]
+    fn test_schema_upload_rejects_malformed_files_and_conflicting_retries() {
+        let cfg = KvEngineConfig::default();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let mut opts = Options::default();
+        opts.local_dirs = vec![tmp_dir.path().to_path_buf()];
+        let limiter = DfsLoadLimiter::new(&cfg, &opts);
+        let core = EngineCore::new_for_test(
+            Arc::new(MockDfs::with_data(vec![])),
+            limiter,
+            Arc::new(opts),
+        );
+        let data = Bytes::from(build_schema_file(1, 10, vec![], 0));
+        core.write_local_file_if_not_exists(10, data.clone(), FileType::Schema)
+            .unwrap();
+        core.write_local_file_if_not_exists(10, data.clone(), FileType::Schema)
+            .unwrap();
+
+        // A same-length file for another keyspace must not be acknowledged as a
+        // successful retry or replace the original immutable file.
+        let conflicting = Bytes::from(build_schema_file(2, 10, vec![], 0));
+        assert_eq!(data.len(), conflicting.len());
+        core.write_local_file_if_not_exists(10, conflicting, FileType::Schema)
+            .unwrap_err();
+        assert_eq!(
+            fs::read(core.local_schema_file_path(10))
+                .unwrap()
+                .as_slice(),
+            data.as_ref()
+        );
+
+        // A footer without a schema header must never be published.
+        let mut malformed = data.to_vec();
+        malformed.drain(..20);
+        core.write_local_file_if_not_exists(11, malformed.into(), FileType::Schema)
+            .unwrap_err();
+        assert!(!core.local_schema_file_path(11).exists());
     }
 
     #[test]

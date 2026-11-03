@@ -14,6 +14,7 @@
 
 use std::{
     collections::{BTreeMap, btree_map::Range},
+    convert::TryFrom,
     ops::Deref,
     sync::Arc,
 };
@@ -36,7 +37,7 @@ use schema::schema::{
     convert_column_infos_to_tipb,
 };
 use tidb_query_datatype::{
-    VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC,
+    FieldTypeTp, VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC,
     codec::table::{
         INDEX_PREFIX_SEP, RECORD_PREFIX_SEP, TABLE_PREFIX, TABLE_PREFIX_KEY_LEN, decode_table_id,
     },
@@ -140,9 +141,28 @@ impl SchemaFile {
         if footer.magic != SCHEMA_FILE_MAGIC {
             return Err(table::Error::InvalidMagicNumber);
         }
-        assert_eq!(footer.format_version, SCHEMA_FILE_FORMAT_VER);
-        assert_eq!(footer.compression_type, NO_COMPRESSION);
-        let checksum_type = ChecksumType::from(footer.checksum_type);
+        if footer.format_version != SCHEMA_FILE_FORMAT_VER {
+            return Err(table::Error::Other(format!(
+                "unsupported schema format version {}",
+                footer.format_version
+            )));
+        }
+        if footer.compression_type != NO_COMPRESSION {
+            return Err(table::Error::Other(format!(
+                "unsupported schema compression type {}",
+                footer.compression_type
+            )));
+        }
+        let checksum_type = match footer.checksum_type {
+            0 => ChecksumType::None,
+            1 => ChecksumType::Crc32c,
+            2 => ChecksumType::Crc32,
+            other => {
+                return Err(table::Error::Other(format!(
+                    "unknown schema checksum type {other}"
+                )));
+            }
+        };
         let got_checksum = checksum_type.checksum(data);
         if got_checksum != footer.checksum {
             return Err(table::Error::InvalidChecksum(format!(
@@ -150,23 +170,35 @@ impl SchemaFile {
                 footer.checksum, got_checksum
             )));
         }
+        // Header: keyspace id, schema version and restore version.
+        if data.len() < 4 + 8 + 8 {
+            return Err(table::Error::InvalidFileSize);
+        }
         let keyspace_id = data.get_u32_le();
         let schema_version = data.get_i64_le();
         let restore_version = data.get_u64_le();
         let mut tables = BTreeMap::default();
         while !data.is_empty() {
+            if data.len() < 4 {
+                return Err(table::Error::InvalidFileSize);
+            }
             let schema_pb_len = data.get_u32_le() as usize;
+            let schema_bytes = data
+                .get(..schema_pb_len)
+                .ok_or(table::Error::InvalidFileSize)?;
             let mut schema_pb = kvenginepb::Schema::new();
-            schema_pb.merge_from_bytes(&data[..schema_pb_len]).unwrap();
+            schema_pb
+                .merge_from_bytes(schema_bytes)
+                .map_err(|e| table::Error::Other(format!("invalid schema protobuf: {e}")))?;
             data.advance(schema_pb_len);
             let table_id = schema_pb.get_table_id();
-            let sc_spec = StorageClassSpec::from_schema_pb(&schema_pb);
+            let sc_spec = StorageClassSpec::from_schema_pb(&schema_pb)?;
             let partitions = if !schema_pb.partitions.is_empty() {
                 let mut partition_sc_spec = Vec::with_capacity(schema_pb.partitions.len());
                 for partition in &schema_pb.partitions {
                     partition_sc_spec.push((
                         partition.get_id(),
-                        StorageClassSpec::from_partition_pb(partition),
+                        StorageClassSpec::from_partition_pb(partition)?,
                     ));
                 }
                 Some(partition_sc_spec)
@@ -178,25 +210,53 @@ impl SchemaFile {
             builder.storage_class_spec(sc_spec);
             builder.partitions(partitions.clone());
 
+            if schema_pb.columns.is_empty() && !schema_pb.vector_indexes.is_empty() {
+                return Err(table::Error::Other(
+                    "vector index schema has no columns".to_owned(),
+                ));
+            }
             if !schema_pb.columns.is_empty() {
                 let mut columns = Vec::with_capacity(schema_pb.columns.len());
                 for col_data in &schema_pb.columns {
                     let mut column_info = tipb::ColumnInfo::new();
-                    column_info.merge_from_bytes(col_data).unwrap();
+                    column_info.merge_from_bytes(col_data).map_err(|e| {
+                        table::Error::Other(format!("invalid schema column protobuf: {e}"))
+                    })?;
+                    // Validate every column, including the final handle column,
+                    // before downstream columnar code uses its type.
+                    if FieldTypeTp::from_i32(column_info.get_tp()).is_none() {
+                        return Err(table::Error::Other(format!(
+                            "unknown schema column type {} for column {}",
+                            column_info.get_tp(),
+                            column_info.get_column_id()
+                        )));
+                    }
                     columns.push(column_info);
                 }
-                let handle_column = columns.pop().unwrap();
-                let vector_indexes = schema_pb
-                    .vector_indexes
-                    .iter()
-                    .map(|vec_idx| {
-                        let vec_col = columns
-                            .iter()
-                            .find(|c| c.get_column_id() == vec_idx.col_id)
-                            .unwrap();
-                        VectorIndexDef::from_pb(vec_col.get_column_len() as usize, vec_idx)
-                    })
-                    .collect();
+                let handle_column = columns.pop().ok_or_else(|| {
+                    table::Error::Other("schema is missing the handle column".to_owned())
+                })?;
+                let mut vector_indexes = Vec::with_capacity(schema_pb.vector_indexes.len());
+                for vec_idx in &schema_pb.vector_indexes {
+                    let vec_col = columns
+                        .iter()
+                        .find(|c| c.get_column_id() == vec_idx.col_id)
+                        .ok_or_else(|| {
+                            table::Error::Other(format!(
+                                "vector index {} references missing column {}",
+                                vec_idx.index_id, vec_idx.col_id
+                            ))
+                        })?;
+                    if vec_idx.spec_keys.len() != vec_idx.spec_values.len() {
+                        return Err(table::Error::Other(
+                            "vector index spec keys and values differ in length".to_owned(),
+                        ));
+                    }
+                    let dimension = usize::try_from(vec_col.get_column_len()).map_err(|_| {
+                        table::Error::Other("invalid vector column dimension".to_owned())
+                    })?;
+                    vector_indexes.push(VectorIndexDef::from_pb(dimension, vec_idx));
+                }
 
                 let fulltext_indexes = schema_pb.fulltext_indexes.iter().cloned().collect();
 
@@ -1243,9 +1303,7 @@ mod tests {
         CiStr, FieldType, FullTextPathHierarchyOption, IndexColumn, STATE_PUBLIC, StorageClass,
         StorageClassSpec, TiFlashReplica,
     };
-    use tidb_query_datatype::{
-        Collation::Utf8Mb4GeneralCi, FieldTypeTp, codec::table::RECORD_PREFIX_SEP,
-    };
+    use tidb_query_datatype::{Collation::Utf8Mb4GeneralCi, codec::table::RECORD_PREFIX_SEP};
     use tikv_util::codec::number::NumberEncoder;
 
     use super::*;
@@ -1254,6 +1312,177 @@ mod tests {
         file::InMemFile,
         schema_file::SchemaBuf,
     };
+
+    fn open_schema_payload(mut payload: Vec<u8>) -> table::Result<SchemaFile> {
+        let mut footer = SchemaFileFooter::new();
+        footer.checksum = ChecksumType::Crc32.checksum(&payload);
+        footer.write_to(&mut payload);
+        SchemaFile::open(Arc::new(InMemFile::new(100, payload.into())))
+    }
+
+    fn open_schema_pb(schema: &kvenginepb::Schema) -> table::Result<SchemaFile> {
+        let mut payload = Vec::new();
+        payload.put_u32_le(1);
+        payload.put_i64_le(10);
+        payload.put_u64_le(0);
+        let pb = schema.write_to_bytes().unwrap();
+        payload.put_u32_le(pb.len() as u32);
+        payload.extend_from_slice(&pb);
+        open_schema_payload(payload)
+    }
+
+    #[test]
+    fn test_schema_file_rejects_malformed_framing() {
+        // Recompute checksums so these cases reach the parser past its footer.
+        for len in 0..20 {
+            assert!(
+                open_schema_payload(vec![0; len]).is_err(),
+                "header length {}",
+                len
+            );
+        }
+        open_schema_payload(vec![0; 20]).unwrap();
+        for len in 1..4 {
+            assert!(open_schema_payload(vec![0; 20 + len]).is_err());
+        }
+        let mut payload = vec![0; 20];
+        payload.put_u32_le(u32::MAX);
+        assert!(open_schema_payload(payload).is_err());
+        let mut payload = vec![0; 20];
+        payload.put_u32_le(1);
+        payload.push(0xff); // Truncated protobuf tag.
+        assert!(open_schema_payload(payload).is_err());
+
+        let valid = build_schema_file(1, 10, vec![], 0);
+        for len in 0..SchemaFileFooter::footer_size() {
+            assert!(
+                SchemaFile::open(Arc::new(InMemFile::new(100, valid[..len].to_vec().into())))
+                    .is_err()
+            );
+        }
+        let footer_offset = valid.len() - SchemaFileFooter::footer_size();
+        for offset in [4, 5, 6, 8] {
+            // Checksum type, compression, version, magic.
+            let mut data = valid.clone();
+            data[footer_offset + offset] = 0xff;
+            assert!(SchemaFile::open(Arc::new(InMemFile::new(100, data.into()))).is_err());
+        }
+        let mut data = valid;
+        data[0] ^= 1;
+        assert!(matches!(
+            SchemaFile::open(Arc::new(InMemFile::new(100, data.into()))),
+            Err(table::Error::InvalidChecksum(_))
+        ));
+    }
+
+    #[test]
+    fn test_schema_file_rejects_malformed_schema_metadata() {
+        let mut schema = kvenginepb::Schema::new();
+        schema.set_table_id(10);
+        // Storage-class-only tables with no columns remain valid.
+        open_schema_pb(&schema).unwrap();
+        schema.mut_columns().push(vec![0xff]);
+        assert!(open_schema_pb(&schema).is_err());
+        schema.mut_columns().clear();
+
+        schema.mut_keys().push("unknown".to_owned());
+        assert!(open_schema_pb(&schema).is_err());
+        schema.mut_values().push(vec![]);
+        open_schema_pb(&schema).unwrap();
+        schema.mut_keys().clear();
+        assert!(open_schema_pb(&schema).is_err());
+        schema.mut_values().clear();
+
+        let mut partition = kvenginepb::Partition::new();
+        partition.set_id(11);
+        partition.mut_keys().push("unknown".to_owned());
+        schema.mut_partitions().push(partition);
+        assert!(open_schema_pb(&schema).is_err());
+        schema.mut_partitions().clear();
+
+        // Exercise storage-class decoding via both table and partition properties.
+        let mut properties = kvenginepb::Schema::new();
+        StorageClassSpec::default().apply_to_schema_pb(&mut properties);
+        for value in [
+            vec![0xff],
+            vec![0, 0xff],
+            vec![0, 1],
+            vec![0, 1, 1, 0, 0, 0],
+            vec![0, 1, 0xff, 0xff, 0xff, 0xff],
+        ] {
+            schema.set_keys(properties.get_keys().to_vec().into());
+            schema.set_values(vec![value.clone()].into());
+            assert!(open_schema_pb(&schema).is_err());
+            schema.mut_keys().clear();
+            schema.mut_values().clear();
+            let mut partition = kvenginepb::Partition::new();
+            partition.set_id(11);
+            partition.set_keys(properties.get_keys().to_vec().into());
+            partition.set_values(vec![value].into());
+            schema.mut_partitions().push(partition);
+            assert!(open_schema_pb(&schema).is_err());
+            schema.mut_partitions().clear();
+        }
+    }
+
+    #[test]
+    fn test_schema_file_rejects_unknown_column_types() {
+        let columns = [new_column_info(3, true), new_int_handle_column_info()];
+        let mut schema = kvenginepb::Schema::new();
+        schema.set_table_id(10);
+        for column in &columns {
+            schema.mut_columns().push(column.write_to_bytes().unwrap());
+        }
+        open_schema_pb(&schema).unwrap();
+        // Protobuf encoding and file checksums remain valid. Reject unknown
+        // types in both ordinary columns and the final handle column.
+        for (index, column) in columns.iter().enumerate() {
+            for tp in [-1, 9999, i32::MAX] {
+                let mut invalid_column = column.clone();
+                invalid_column.set_tp(tp);
+                schema.mut_columns()[index] = invalid_column.write_to_bytes().unwrap();
+                assert!(matches!(
+                    open_schema_pb(&schema),
+                    Err(table::Error::Other(message))
+                        if message.contains("unknown schema column type")
+                ));
+            }
+            schema.mut_columns()[index] = column.write_to_bytes().unwrap();
+        }
+        open_schema_pb(&schema).unwrap();
+    }
+
+    #[test]
+    fn test_schema_file_rejects_malformed_vector_index() {
+        let mut schema = kvenginepb::Schema::new();
+        schema.set_table_id(10);
+        let mut index = kvenginepb::VectorIndexDef::new();
+        index.set_col_id(3);
+        schema.mut_vector_indexes().push(index);
+        assert!(open_schema_pb(&schema).is_err());
+        schema
+            .mut_columns()
+            .push(new_int_handle_column_info().write_to_bytes().unwrap());
+        assert!(open_schema_pb(&schema).is_err());
+
+        let mut column = new_column_info(3, false);
+        column.set_column_len(3);
+        schema
+            .mut_columns()
+            .insert(0, column.write_to_bytes().unwrap());
+        open_schema_pb(&schema).unwrap();
+        schema.mut_vector_indexes()[0]
+            .mut_spec_keys()
+            .push("distance".to_owned());
+        assert!(open_schema_pb(&schema).is_err());
+        schema.mut_vector_indexes()[0]
+            .mut_spec_values()
+            .push(vec![]);
+        open_schema_pb(&schema).unwrap();
+        column.set_column_len(-1);
+        schema.mut_columns()[0] = column.write_to_bytes().unwrap();
+        assert!(open_schema_pb(&schema).is_err());
+    }
 
     fn new_column_info(id: i64, is_int: bool) -> tipb::ColumnInfo {
         let mut column_info = tipb::ColumnInfo::new();
