@@ -113,6 +113,7 @@ fn test_serde_custom_tikv_config() {
         coprocessor_memory_tracking_enabled: true,
         coprocessor_memory_reject_enabled: false,
         coprocessor_memory_reject_threshold: 0.90,
+        coprocessor_memory_keyspace_fairness_enabled: false,
         cop_request_memory_page_drain_enabled: false,
         cop_request_memory_page_drain_threshold: ReadableSize::mb(1),
         coprocessor_response_hold_keyspace_id: None,

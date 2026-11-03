@@ -27,6 +27,42 @@ impl CopRequestMemoryCategory {
 
 const COP_REQUEST_MEMORY_CATEGORY_COUNT: usize = 3;
 
+/// Current estimated Coprocessor memory held by one keyspace.
+#[derive(Debug, Default)]
+pub struct CopKeyspaceMemoryTracker {
+    current_bytes: AtomicU64,
+    active_requests: AtomicU64,
+}
+
+impl CopKeyspaceMemoryTracker {
+    /// Returns the current tracked bytes for this keyspace.
+    pub fn current_bytes(&self) -> u64 {
+        self.current_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of request trackers currently attached to this
+    /// keyspace.
+    pub fn active_requests(&self) -> u64 {
+        self.active_requests.load(Ordering::Relaxed)
+    }
+
+    fn add(&self, bytes: u64) {
+        self.current_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(bytes)
+            })
+            .expect("coprocessor keyspace memory byte count overflow");
+    }
+
+    fn subtract(&self, bytes: u64) {
+        self.current_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_sub(bytes)
+            })
+            .expect("coprocessor keyspace memory byte count underflow");
+    }
+}
+
 /// A flat, thread-safe counter for estimated memory held by live owners.
 #[derive(Debug)]
 pub struct MemoryTracker {
@@ -50,9 +86,24 @@ pub struct CopRequestMemoryTracker {
     peak_bytes: AtomicU64,
     current_bytes_by_category: [AtomicU64; COP_REQUEST_MEMORY_CATEGORY_COUNT],
     peak_bytes_by_category: [AtomicU64; COP_REQUEST_MEMORY_CATEGORY_COUNT],
+    keyspace_tracker: Option<Arc<CopKeyspaceMemoryTracker>>,
 }
 
 impl CopRequestMemoryTracker {
+    /// Creates a request tracker whose charges also update its keyspace total.
+    pub fn for_keyspace(keyspace_tracker: Arc<CopKeyspaceMemoryTracker>) -> Self {
+        keyspace_tracker
+            .active_requests
+            .fetch_add(1, Ordering::Relaxed);
+        Self {
+            current_bytes: AtomicU64::new(0),
+            peak_bytes: AtomicU64::new(0),
+            current_bytes_by_category: std::array::from_fn(|_| AtomicU64::new(0)),
+            peak_bytes_by_category: std::array::from_fn(|_| AtomicU64::new(0)),
+            keyspace_tracker: Some(keyspace_tracker),
+        }
+    }
+
     /// Returns the estimated bytes currently held by this request.
     pub fn current_bytes(&self) -> u64 {
         self.current_bytes.load(Ordering::Relaxed)
@@ -81,6 +132,9 @@ impl CopRequestMemoryTracker {
             })
             .expect("coprocessor request memory byte count overflow")
             + bytes;
+        if let Some(keyspace_tracker) = &self.keyspace_tracker {
+            keyspace_tracker.add(bytes);
+        }
         self.peak_bytes.fetch_max(current, Ordering::Relaxed);
         if let Some(category) = category {
             let category_current = self.current_bytes_by_category[category as usize]
@@ -100,12 +154,25 @@ impl CopRequestMemoryTracker {
                 current.checked_sub(bytes)
             })
             .expect("coprocessor request memory byte count underflow");
+        if let Some(keyspace_tracker) = &self.keyspace_tracker {
+            keyspace_tracker.subtract(bytes);
+        }
         if let Some(category) = category {
             self.current_bytes_by_category[category as usize]
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                     current.checked_sub(bytes)
                 })
                 .expect("coprocessor request category memory byte count underflow");
+        }
+    }
+}
+
+impl Drop for CopRequestMemoryTracker {
+    fn drop(&mut self) {
+        if let Some(keyspace_tracker) = &self.keyspace_tracker {
+            keyspace_tracker
+                .active_requests
+                .fetch_sub(1, Ordering::Relaxed);
         }
     }
 }

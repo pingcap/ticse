@@ -121,6 +121,14 @@ where
         self
     }
 
+    /// Sets the request tracker that contributes memory charges to its
+    /// keyspace.
+    #[must_use]
+    pub fn cop_request_memory_tracker(mut self, tracker: Arc<CopRequestMemoryTracker>) -> Self {
+        self.cop_request_memory_tracker = tracker;
+        self
+    }
+
     pub fn build<F: KvFormat>(self) -> Result<Box<dyn RequestHandler>> {
         COPR_DAG_REQ_COUNT.with_label_values(&["batch"]).inc();
         let threshold = self.cop_request_memory_page_drain_threshold;

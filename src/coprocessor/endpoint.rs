@@ -90,7 +90,7 @@ use crate::{
         Error,
         batch::{BatchTaskOutput, merge_batch_task_responses},
         cache::CachedRequestHandler,
-        config_manager::CopConfigManager,
+        config_manager::{CopConfigManager, CopMemoryAdmission},
         interceptors::*,
         keyspace_cpu::report_keyspace_cpu_time,
         metrics::*,
@@ -139,8 +139,14 @@ fn check_coprocessor_memory_reject_threshold(
     tracked_bytes: u64,
     quota_capacity: usize,
     threshold: f64,
+    keyspace_id: u32,
+    memory_admission: &CopMemoryAdmission,
 ) -> Result<()> {
-    if coprocessor_memory_threshold_exceeded(enabled, tracked_bytes, quota_capacity, threshold) {
+    if coprocessor_memory_threshold_exceeded(enabled, tracked_bytes, quota_capacity, threshold)
+        && (!memory_admission.keyspace_fairness_enabled()
+            || memory_admission
+                .rejects_keyspace(keyspace_id, (quota_capacity as f64 * threshold) as u64))
+    {
         return Err(Error::MemoryQuotaExceeded);
     }
     Ok(())
@@ -589,6 +595,7 @@ pub struct Endpoint<E: Engine> {
 
     /// The memory quota for coprocessor requests.
     memory_quota: Arc<MemoryQuota>,
+    memory_admission: CopMemoryAdmission,
     coprocessor_memory_reject_enabled: bool,
     coprocessor_memory_reject_threshold: f64,
     cop_request_memory_page_drain_enabled: bool,
@@ -884,6 +891,8 @@ impl<E: Engine> Endpoint<E> {
             .uses_coprocessor_concurrency_limiter()
             .then(|| Arc::new(Semaphore::new(cfg.end_point_max_concurrency)));
         let memory_quota = Arc::new(MemoryQuota::new(cfg.end_point_memory_quota.0 as _));
+        let memory_admission =
+            CopMemoryAdmission::new(cfg.coprocessor_memory_keyspace_fairness_enabled);
         register_coprocessor_memory_quota_metrics(memory_quota.clone());
         register_coprocessor_tracked_memory_metrics();
         let status_addr = if cfg.advertise_status_addr.is_empty() {
@@ -895,6 +904,7 @@ impl<E: Engine> Endpoint<E> {
             read_pool,
             semaphore,
             memory_quota,
+            memory_admission,
             coprocessor_memory_reject_enabled: cfg.coprocessor_memory_reject_enabled,
             coprocessor_memory_reject_threshold: cfg.coprocessor_memory_reject_threshold,
             cop_request_memory_page_drain_enabled: cfg.cop_request_memory_page_drain_enabled,
@@ -939,6 +949,7 @@ impl<E: Engine> Endpoint<E> {
         Box::new(CopConfigManager::new(
             self.max_resp_size.clone(),
             self.memory_quota.clone(),
+            self.memory_admission.clone(),
         ))
     }
 
@@ -1169,6 +1180,7 @@ impl<E: Engine> Endpoint<E> {
                 let fallback_resource_publisher = self.resource_publisher.clone();
                 let fallback_fair_global_cpu_gate_active =
                     self.can_use_fair_global_cpu_gate_for_dag();
+                let memory_admission = self.memory_admission.clone();
                 let (fallback_resource_enabled, fallback_resource_dry_run, fallback_resource_debug) =
                     self.resource_controller
                         .as_ref()
@@ -1205,6 +1217,8 @@ impl<E: Engine> Endpoint<E> {
                     let local_paging_size = paging_size;
                     let local_paging_size_bytes = paging_size_bytes;
                     let local_memory_page_drain_threshold = memory_page_drain_threshold;
+                    let local_memory_admission = memory_admission.clone();
+                    let local_keyspace_id = local_req_ctx.context.get_keyspace_id();
                     let local_is_cache_enabled = req.get_is_cache_enabled();
                     let local_batch_row_limit = batch_row_limit;
                     let local_start_ts = start_ts;
@@ -1241,6 +1255,9 @@ impl<E: Engine> Endpoint<E> {
                         )
                         .quota_limiter(local_quota_limiter)
                         .scan_limiter(local_scan_limiter)
+                        .cop_request_memory_tracker(
+                            local_memory_admission.new_request_tracker(local_keyspace_id),
+                        )
                         .cop_request_memory_page_drain_threshold(local_memory_page_drain_threshold)
                         .data_version(data_version)
                         .build::<F>()
@@ -2023,6 +2040,7 @@ impl<E: Engine> Endpoint<E> {
         let coprocessor_memory_reject_enabled = self.coprocessor_memory_reject_enabled;
         let coprocessor_memory_reject_threshold = self.coprocessor_memory_reject_threshold;
         let coprocessor_memory_quota_capacity = self.memory_quota.capacity();
+        let memory_admission = self.memory_admission.clone();
         TrackedFuture::new(async move {
             Self::read_pool_spawn_with_memory_quota_check(
                 &read_pool,
@@ -2031,6 +2049,7 @@ impl<E: Engine> Endpoint<E> {
                 coprocessor_memory_reject_enabled,
                 coprocessor_memory_reject_threshold,
                 coprocessor_memory_quota_capacity,
+                memory_admission,
                 future,
                 request_memory_quota_guard,
                 priority,
@@ -2428,6 +2447,7 @@ impl<E: Engine> Endpoint<E> {
             self.coprocessor_memory_reject_enabled,
             self.coprocessor_memory_reject_threshold,
             self.memory_quota.capacity(),
+            self.memory_admission.clone(),
             future,
             request_memory_quota_guard,
             priority,
@@ -2506,6 +2526,7 @@ impl<E: Engine> Endpoint<E> {
         let coprocessor_memory_reject_enabled = self.coprocessor_memory_reject_enabled;
         let coprocessor_memory_reject_threshold = self.coprocessor_memory_reject_threshold;
         let coprocessor_memory_quota_capacity = self.memory_quota.capacity();
+        let memory_admission = self.memory_admission.clone();
         let res = self
             .read_pool
             .spawn_handle(
@@ -2515,6 +2536,8 @@ impl<E: Engine> Endpoint<E> {
                         metrics::coprocessor_tracked_memory_bytes(),
                         coprocessor_memory_quota_capacity,
                         coprocessor_memory_reject_threshold,
+                        keyspace_id,
+                        &memory_admission,
                     )?;
                     check_mem_res?;
                     let snapshot =
@@ -2567,6 +2590,7 @@ impl<E: Engine> Endpoint<E> {
         coprocessor_memory_reject_enabled: bool,
         coprocessor_memory_reject_threshold: f64,
         coprocessor_memory_quota_capacity: usize,
+        memory_admission: CopMemoryAdmission,
         future: F,
         request_memory_quota_guard: SharedOwnedAllocated,
         priority: kvrpcpb::CommandPri,
@@ -2582,6 +2606,8 @@ impl<E: Engine> Endpoint<E> {
             metrics::coprocessor_tracked_memory_bytes(),
             coprocessor_memory_quota_capacity,
             coprocessor_memory_reject_threshold,
+            keyspace_id,
+            &memory_admission,
         )?;
 
         let request_memory_quota_bytes =
@@ -9489,7 +9515,14 @@ mod tests {
         assert!(!coprocessor_memory_threshold_exceeded(true, 1, 0, 0.95));
 
         assert!(matches!(
-            check_coprocessor_memory_reject_threshold(true, 951, 1_000, 0.95),
+            check_coprocessor_memory_reject_threshold(
+                true,
+                951,
+                1_000,
+                0.95,
+                1,
+                &CopMemoryAdmission::new(false),
+            ),
             Err(Error::MemoryQuotaExceeded)
         ));
     }

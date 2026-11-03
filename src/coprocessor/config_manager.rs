@@ -2,24 +2,86 @@
 // Modifications Copyright 2026 PingCAP, Inc.
 //! Coprocessor online config manager.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult};
+use tikv_alloc::{CopKeyspaceMemoryTracker, CopRequestMemoryTracker};
 use tikv_util::{config::ReadableSize, memory::MemoryQuota};
+
+use super::metrics::COPR_KEYSPACE_MEMORY_REJECT_TOTAL;
+
+#[derive(Clone)]
+pub(super) struct CopMemoryAdmission {
+    keyspace_trackers: Arc<Mutex<HashMap<u32, Arc<CopKeyspaceMemoryTracker>>>>,
+    keyspace_fairness_enabled: Arc<AtomicBool>,
+}
+
+impl CopMemoryAdmission {
+    pub(super) fn new(keyspace_fairness_enabled: bool) -> Self {
+        Self {
+            keyspace_trackers: Arc::new(Mutex::new(HashMap::new())),
+            keyspace_fairness_enabled: Arc::new(AtomicBool::new(keyspace_fairness_enabled)),
+        }
+    }
+
+    pub(super) fn new_request_tracker(&self, keyspace_id: u32) -> Arc<CopRequestMemoryTracker> {
+        let mut keyspace_trackers = self.keyspace_trackers.lock().unwrap();
+        keyspace_trackers
+            .retain(|_, tracker| tracker.active_requests() > 0 || tracker.current_bytes() > 0);
+        let keyspace_tracker = keyspace_trackers.entry(keyspace_id).or_default().clone();
+        Arc::new(CopRequestMemoryTracker::for_keyspace(keyspace_tracker))
+    }
+
+    pub(super) fn keyspace_fairness_enabled(&self) -> bool {
+        self.keyspace_fairness_enabled.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn rejects_keyspace(&self, keyspace_id: u32, fair_share_bytes: u64) -> bool {
+        if !self.keyspace_fairness_enabled.load(Ordering::Relaxed) {
+            return false;
+        }
+
+        let mut keyspace_trackers = self.keyspace_trackers.lock().unwrap();
+        keyspace_trackers
+            .retain(|_, tracker| tracker.active_requests() > 0 || tracker.current_bytes() > 0);
+        let current_bytes = keyspace_trackers
+            .get(&keyspace_id)
+            .map_or(0, |tracker| tracker.current_bytes());
+        let active_keyspaces = (keyspace_trackers.len()
+            + usize::from(!keyspace_trackers.contains_key(&keyspace_id)))
+        .max(1) as u64;
+        let fair_share = fair_share_bytes / active_keyspaces;
+        if current_bytes > fair_share {
+            COPR_KEYSPACE_MEMORY_REJECT_TOTAL.inc();
+            true
+        } else {
+            false
+        }
+    }
+}
 
 pub(super) struct CopConfigManager {
     cop_max_resp_size: Arc<AtomicU64>,
     memory_quota: Arc<MemoryQuota>,
+    memory_admission: CopMemoryAdmission,
 }
 
 impl CopConfigManager {
-    pub fn new(cop_max_resp_size: Arc<AtomicU64>, memory_quota: Arc<MemoryQuota>) -> Self {
+    pub fn new(
+        cop_max_resp_size: Arc<AtomicU64>,
+        memory_quota: Arc<MemoryQuota>,
+        memory_admission: CopMemoryAdmission,
+    ) -> Self {
         Self {
             cop_max_resp_size,
             memory_quota,
+            memory_admission,
         }
     }
 }
@@ -34,6 +96,14 @@ impl ConfigManager for CopConfigManager {
             if quota != ConfigValue::None {
                 let cap: ReadableSize = quota.into();
                 self.memory_quota.set_capacity(cap.0 as _);
+            }
+        }
+        if let Some(enabled) = change.remove("coprocessor_memory_keyspace_fairness_enabled") {
+            if enabled != ConfigValue::None {
+                let enabled: bool = enabled.into();
+                self.memory_admission
+                    .keyspace_fairness_enabled
+                    .store(enabled, Ordering::Relaxed);
             }
         }
         Ok(())
@@ -53,7 +123,11 @@ mod tests {
     fn test_dispatch_handles_both_keys() {
         let max_resp = Arc::new(AtomicU64::new(0));
         let quota = Arc::new(MemoryQuota::new(0));
-        let mut mgr = CopConfigManager::new(max_resp.clone(), quota.clone());
+        let mut mgr = CopConfigManager::new(
+            max_resp.clone(),
+            quota.clone(),
+            CopMemoryAdmission::new(false),
+        );
 
         let mut change: ConfigChange = HashMap::new();
         change.insert(
@@ -80,7 +154,8 @@ mod tests {
     fn test_dispatch_skips_none_quota() {
         let max_resp = Arc::new(AtomicU64::new(0));
         let quota = Arc::new(MemoryQuota::new(ReadableSize::mb(99).0 as _));
-        let mut mgr = CopConfigManager::new(max_resp, quota.clone());
+        let mut mgr =
+            CopConfigManager::new(max_resp, quota.clone(), CopMemoryAdmission::new(false));
 
         let mut change: ConfigChange = HashMap::new();
         change.insert("end_point_memory_quota".to_owned(), ConfigValue::None);

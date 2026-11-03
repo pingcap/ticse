@@ -308,6 +308,9 @@
 ## Disabled by default.
 # coprocessor-memory-reject-enabled = false
 # coprocessor-memory-reject-threshold = 0.90
+## Once memory rejection is triggered, reject only keyspaces above their
+## current equal-share budget. Requires coprocessor-memory-reject-enabled.
+# coprocessor-memory-keyspace-fairness-enabled = false
 # Enables automatic paging when a cop request exceeds its tracked memory threshold.
 # cop-request-memory-page-drain-enabled = false
 # Tracked current-memory threshold for automatic cop request paging.

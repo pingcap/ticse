@@ -267,6 +267,9 @@ pub struct Config {
     /// are rejected when memory rejection is enabled. Must be in (0, 1].
     #[online_config(skip)]
     pub coprocessor_memory_reject_threshold: f64,
+    /// Rejects only keyspaces that exceed their fair share when global
+    /// coprocessor memory rejection is triggered.
+    pub coprocessor_memory_keyspace_fairness_enabled: bool,
     /// Enables automatic paging when one request exceeds its tracked memory
     /// threshold.
     #[online_config(skip)]
@@ -414,6 +417,7 @@ impl Default for Config {
             coprocessor_memory_tracking_enabled: true,
             coprocessor_memory_reject_enabled: false,
             coprocessor_memory_reject_threshold: 0.90,
+            coprocessor_memory_keyspace_fairness_enabled: false,
             cop_request_memory_page_drain_enabled: false,
             cop_request_memory_page_drain_threshold: ReadableSize::mb(1),
             coprocessor_response_hold_keyspace_id: None,
@@ -547,6 +551,15 @@ impl Config {
         if self.coprocessor_memory_reject_enabled && !self.coprocessor_memory_tracking_enabled {
             return Err(box_err!(
                 "server.coprocessor-memory-reject-enabled requires coprocessor-memory-tracking-enabled"
+            ));
+        }
+
+        if self.coprocessor_memory_keyspace_fairness_enabled
+            && (!self.coprocessor_memory_reject_enabled
+                || !self.coprocessor_memory_tracking_enabled)
+        {
+            return Err(box_err!(
+                "server.coprocessor-memory-keyspace-fairness-enabled requires coprocessor-memory-reject-enabled and coprocessor-memory-tracking-enabled"
             ));
         }
 

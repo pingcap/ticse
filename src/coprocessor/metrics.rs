@@ -236,6 +236,11 @@ lazy_static! {
         "Total number of legacy delegate coprocessor requests bypassing the coprocessor memory quota admission path",
     )
     .unwrap();
+    pub static ref COPR_KEYSPACE_MEMORY_REJECT_TOTAL: IntCounter = register_int_counter!(
+        "tikv_coprocessor_keyspace_memory_reject_total",
+        "Total number of coprocessor requests rejected because their keyspace exceeded its fair memory share",
+    )
+    .unwrap();
     pub static ref COPR_MEMORY_PAGE_DRAIN_TOTAL: IntCounter = register_int_counter!(
         "tikv_coprocessor_memory_page_drain_total",
         "Total number of batch DAG coprocessor requests paged early after exceeding their tracked-memory threshold",
