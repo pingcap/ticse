@@ -202,7 +202,17 @@ impl BatchExecutorsRunner<()> {
     /// Given a list of executor descriptors and checks whether all executor
     /// descriptors can be used to build batch executors.
     pub fn check_supported(exec_descriptors: &[tipb::Executor]) -> Result<()> {
-        for ed in exec_descriptors {
+        for (index, ed) in exec_descriptors.iter().enumerate() {
+            let parent = ed.get_parent_idx() as usize;
+            // Check the first descriptor too: its parent index controls the
+            // child-buffer reservation before the later construction checks.
+            if parent != 0 && (parent <= index || parent >= exec_descriptors.len()) {
+                return Err(other_err!(
+                    "Invalid parent index {} for executor {}",
+                    parent,
+                    index
+                ));
+            }
             match ed.get_tp() {
                 ExecType::TypeTableScan => {
                     let descriptor = ed.get_tbl_scan();
@@ -240,7 +250,13 @@ impl BatchExecutorsRunner<()> {
                     BatchStreamAggregationExecutor::check_supported(descriptor)
                         .map_err(|e| other_err!("BatchStreamAggregationExecutor: {}", e))?;
                 }
-                ExecType::TypeLimit => {}
+                ExecType::TypeLimit => {
+                    for item in ed.get_limit().get_partition_by() {
+                        tidb_query_expr::types::RpnExpressionBuilder::check_expr_tree_supported(
+                            item.get_expr(),
+                        )?;
+                    }
+                }
                 ExecType::TypeTopN => {
                     let descriptor = ed.get_top_n();
                     BatchTopNExecutor::check_supported(descriptor)
@@ -385,6 +401,9 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     Box<dyn BatchExecutor<StorageStats = S::Statistics>>,
     Vec<BatchExecType>,
 )> {
+    // All entry points must validate descriptors before constructing readers or
+    // expressions.
+    BatchExecutorsRunner::check_supported(&executor_descriptors)?;
     let executors_len = executor_descriptors.len();
     let mut executor_descriptors = executor_descriptors.into_iter();
     let mut first_ed = executor_descriptors
@@ -1590,6 +1609,109 @@ mod tests {
         dag.set_output_offsets(vec![0]);
         dag.set_encode_type(EncodeType::TypeChunk);
         build_runner_for_test(dag).unwrap()
+    }
+
+    #[test]
+    fn test_runner_rejects_invalid_parent_indices_before_building() {
+        for parent in [1, 2, u32::MAX] {
+            let mut scan =
+                table_scan_descriptor(1, vec![column_with_type(1, FieldTypeTp::LongLong)]);
+            scan.set_parent_idx(parent);
+            let mut dag = DagRequest::default();
+            dag.mut_executors().push(scan);
+            build_runner_for_test(dag)
+                .err()
+                .expect("invalid scan parent must fail");
+        }
+        let scan = table_scan_descriptor(1, vec![column_with_type(1, FieldTypeTp::LongLong)]);
+        let mut projection = projection_descriptor(vec![
+            ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong).build(),
+        ]);
+        projection.set_parent_idx(1);
+        BatchExecutorsRunner::check_supported(&[scan, projection]).unwrap_err();
+    }
+
+    #[test]
+    fn test_runner_validates_enum_bit_and_column_metadata() {
+        for (expr_type, field_type) in [
+            (tipb::ExprType::MysqlEnum, FieldTypeTp::Enum),
+            (tipb::ExprType::MysqlBit, FieldTypeTp::Bit),
+        ] {
+            let mut expr = Expr::default();
+            expr.set_tp(expr_type);
+            expr.mut_field_type().set_tp(field_type as i32);
+            expr.mut_field_type().mut_elems().push("first".to_owned());
+            expr.set_val(1u64.to_be_bytes().to_vec());
+            let build = |expr| {
+                let mut dag = DagRequest::default();
+                dag.mut_executors().push(table_scan_descriptor(
+                    1,
+                    vec![column_with_type(1, FieldTypeTp::LongLong)],
+                ));
+                dag.mut_executors().push(projection_descriptor(vec![expr]));
+                dag.set_output_offsets(vec![0]);
+                build_runner_for_test(dag)
+            };
+            build(expr.clone()).unwrap();
+            if expr_type == tipb::ExprType::MysqlEnum {
+                expr.mut_field_type().mut_elems().clear();
+            } else {
+                expr.set_val(vec![0; 9]);
+            }
+            build(expr).err().unwrap();
+        }
+        for tp in [-1, 12345] {
+            let mut column = column_with_type(1, FieldTypeTp::LongLong);
+            column.set_tp(tp);
+            let mut dag = DagRequest::default();
+            dag.mut_executors()
+                .push(table_scan_descriptor(1, vec![column]));
+            build_runner_for_test(dag).err().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_runner_preserves_raw_only_column_projection() {
+        use tidb_query_datatype::codec::batch::LazyBatchColumn;
+
+        for tp in [FieldTypeTp::Set, FieldTypeTp::Geometry] {
+            let expr = ExprDefBuilder::column_ref(0, tp).build();
+            let mut dag = DagRequest::default();
+            dag.mut_executors()
+                .push(table_scan_descriptor(1, vec![column_with_type(1, tp)]));
+            dag.mut_executors()
+                .push(projection_descriptor(vec![expr.clone()]));
+            dag.set_output_offsets(vec![0]);
+            let mut runner = build_runner_for_test(dag.clone()).unwrap();
+            assert_eq!(runner.encode_type, EncodeType::TypeDefault);
+
+            // Supply actual raw datum bytes and exercise projection plus encoding.
+            let raw = datum::encode_value(&mut EvalContext::default(), &[Datum::U64(1)]).unwrap();
+            let mut column = LazyBatchColumn::raw_with_capacity(1);
+            column.mut_raw().push(&raw);
+            let source = MockExecutor::new(
+                vec![tp.into()],
+                vec![BatchExecuteResult {
+                    physical_columns: LazyBatchColumnVec::from(vec![column]),
+                    logical_rows: vec![0],
+                    warnings: EvalWarnings::default(),
+                    is_drained: Ok(BatchExecIsDrain::Drain),
+                }],
+            );
+            runner.out_most_executor = Box::new(
+                BatchProjectionExecutor::new(runner.config.clone(), source, vec![expr.clone()])
+                    .unwrap(),
+            );
+            let (response, _) = block_on(runner.handle_request()).unwrap();
+            assert_eq!(response.get_chunks()[0].get_rows_data(), raw);
+
+            // Duplicated references require typed evaluation, not raw forwarding.
+            dag.mut_executors()[1]
+                .mut_projection()
+                .mut_exprs()
+                .push(expr);
+            build_runner_for_test(dag).err().unwrap();
+        }
     }
 
     #[test]

@@ -18,6 +18,7 @@ use std::{
 };
 
 use api_version::ApiV2;
+use futures::{TryStreamExt, executor::block_on};
 use kvengine::{
     GLOBAL_SHARD_END_KEY, dfs,
     dfs::FileType,
@@ -27,6 +28,7 @@ use kvengine::{
     },
 };
 use kvproto::coprocessor::KeyRange;
+use pd_client::PdClient;
 use protobuf::Message;
 use test_cloud_server::{
     ServerCluster,
@@ -324,6 +326,321 @@ fn test_coprocessor() {
             req.set_ranges(vec![key_range.clone()].into());
         }
         assert_eq!(count, total_cnt);
+    }
+}
+
+#[test]
+fn test_coprocessor_rejects_malformed_dag_without_killing_store() {
+    use codec::number::NumberEncoder;
+    use tidb_query_datatype::{
+        FieldTypeTp,
+        codec::{datum, mysql::Decimal},
+    };
+
+    let node_id = alloc_node_id();
+    let (cluster, schema, keyspace_id) = super::prepare_columnar_cluster(node_id);
+    let engine = cluster.get_kvengine(node_id);
+    let mut client = cluster.new_client();
+    let ctx = Mutex::new(EvalContext::default());
+    client.put_kv(
+        0..1000,
+        |i| super::gen_row_key(keyspace_id, schema.table_id, i),
+        |i| super::gen_row_val(&ctx, i),
+    );
+    let shard_id = super::wait_columnar_built(&engine, schema.table_id);
+    let dfs = cluster.get_dfs().unwrap();
+    let query = format!("major_compact=true&columnar=true&region_id={}", shard_id);
+    for store in cluster.get_pd_client().get_all_stores(true).unwrap() {
+        dfs.get_runtime()
+            .block_on(test_cloud_server::util::request_major_compact_on_store(
+                &store, &query, false,
+            ));
+    }
+    // Require persisted packs, not only the columnar scanner's row-backed sources.
+    must_wait(
+        || {
+            engine
+                .get_shard(shard_id)
+                .unwrap()
+                .new_snap_access()
+                .get_columnar_levels()
+                .iter()
+                .any(|(file, _)| file.get_table_ids().contains(&schema.table_id))
+        },
+        10,
+        || "failed to build persisted columnar packs".to_owned(),
+    );
+    let snap = engine.get_shard(shard_id).unwrap().new_snap_access();
+    let dag = build_dag(&format!("select c1, c2 from t{}", schema.table_id), &schema);
+    let mut range = KeyRange::default();
+    range.set_start(super::gen_row_key(keyspace_id, schema.table_id, 0));
+    range.set_end(super::gen_row_key(keyspace_id, schema.table_id, 1000));
+
+    // Empty row storage makes a successful scan prove the columnar path ran.
+    let mut scan = BatchTableScanExecutor::<_, ApiV2>::new(
+        FixtureStorage::from(Vec::<(Vec<u8>, Vec<u8>)>::new()),
+        Arc::new(EvalConfig::default()),
+        dag.get_executors()[0].get_tbl_scan().clone(),
+        vec![range.clone()],
+        Some(snap.clone()),
+        true,
+        ScanRescheduleOptions::default(),
+    )
+    .unwrap();
+    let batch = dfs.get_runtime().block_on(scan.next_batch(32));
+    assert!(batch.physical_columns.rows_len() > 0);
+    batch.is_drained.unwrap();
+
+    // Forged Enum ordinals and fixed/variable layout mismatches must return
+    // errors before infallible physical buffer copies, with regular output.
+    for (index, tp) in [
+        (0, FieldTypeTp::Enum),
+        (0, FieldTypeTp::VarString),
+        (1, FieldTypeTp::LongLong),
+    ] {
+        let mut table_scan = dag.get_executors()[0].get_tbl_scan().clone();
+        table_scan.mut_columns()[index].set_tp(tp as i32);
+        table_scan.mut_columns()[index].mut_elems().clear();
+        let mut scan = BatchTableScanExecutor::<_, ApiV2>::new(
+            FixtureStorage::from(Vec::<(Vec<u8>, Vec<u8>)>::new()),
+            Arc::new(EvalConfig::default()),
+            table_scan,
+            vec![range.clone()],
+            Some(snap.clone()),
+            true,
+            ScanRescheduleOptions::default(),
+        )
+        .unwrap();
+        loop {
+            let batch = dfs.get_runtime().block_on(scan.next_batch(32));
+            batch.physical_columns.assert_columns_equal_length();
+            match batch.is_drained {
+                Err(_) => break,
+                Ok(drained) => assert!(
+                    !drained.stop(),
+                    "forged {:?} schema unexpectedly succeeded",
+                    tp
+                ),
+            }
+        }
+    }
+
+    let mut bad_dags = vec![];
+    let mut invalid_enum = tipb::Expr::default();
+    invalid_enum.set_tp(tipb::ExprType::MysqlEnum);
+    invalid_enum
+        .mut_field_type()
+        .set_tp(FieldTypeTp::Enum as i32);
+    invalid_enum.set_val(1u64.to_be_bytes().to_vec());
+    let mut invalid_dag = dag.clone();
+    let mut projection = tipb::Executor::default();
+    projection.set_tp(tipb::ExecType::TypeProjection);
+    projection.mut_projection().mut_exprs().push(invalid_enum);
+    invalid_dag.mut_executors().push(projection);
+    bad_dags.push(invalid_dag);
+    for val in (0..8)
+        .map(|len| vec![0; len])
+        .chain([-1, 2, i64::MAX].map(|offset| {
+            let mut value = vec![];
+            value.write_i64(offset).unwrap();
+            value
+        }))
+    {
+        let mut invalid_dag = dag.clone();
+        let scan = invalid_dag.mut_executors()[0].mut_tbl_scan();
+        let mut filter =
+            super::build_where_expr(scan.get_columns(), scan.get_columns()[0].get_column_id(), 1);
+        filter.mut_children()[0].set_val(val);
+        scan.mut_pushed_down_filter_conditions().push(filter);
+        bad_dags.push(invalid_dag);
+    }
+
+    let mut out_of_range_enum = bad_dags[0].clone();
+    let expr = &mut out_of_range_enum
+        .mut_executors()
+        .last_mut()
+        .unwrap()
+        .mut_projection()
+        .mut_exprs()[0];
+    expr.mut_field_type().mut_elems().push("first".to_owned());
+    expr.set_val(u64::MAX.to_be_bytes().to_vec());
+    bad_dags.push(out_of_range_enum);
+    for tp in [-1, 12345] {
+        let mut invalid_dag = dag.clone();
+        invalid_dag.mut_executors()[0].mut_tbl_scan().mut_columns()[0].set_tp(tp);
+        bad_dags.push(invalid_dag);
+    }
+    for len in 0..8 {
+        let mut invalid_dag = dag.clone();
+        let scan = invalid_dag.mut_executors()[0].mut_tbl_scan();
+        let mut filter =
+            super::build_where_expr(scan.get_columns(), scan.get_columns()[0].get_column_id(), 1);
+        filter.mut_children()[1].set_val(vec![0; len]);
+        scan.mut_pushed_down_filter_conditions().push(filter);
+        bad_dags.push(invalid_dag);
+    }
+
+    // A request can synthesize a missing column with a default. Validate its
+    // datum when row-backed or persisted-pack readers are opened.
+    let missing_column_id = schema
+        .columns
+        .iter()
+        .map(|col| col.get_column_id())
+        .max()
+        .unwrap()
+        + 1;
+    for (precision, default) in [
+        (66, Datum::Dec(Decimal::from(1))),
+        (9, Datum::Dec(Decimal::from(1))),
+        (18, Datum::Bytes(b"bad".to_vec())),
+    ] {
+        let mut invalid_dag = dag.clone();
+        let table_scan = invalid_dag.mut_executors()[0].mut_tbl_scan();
+        let column = &mut table_scan.mut_columns()[1];
+        column.set_column_id(missing_column_id);
+        column.set_tp(FieldTypeTp::LongLong as i32);
+        column.set_column_len(precision);
+        column
+            .set_default_val(datum::encode_value(&mut EvalContext::default(), &[default]).unwrap());
+        let error = match BatchTableScanExecutor::<_, ApiV2>::new(
+            FixtureStorage::from(Vec::<(Vec<u8>, Vec<u8>)>::new()),
+            Arc::new(EvalConfig::default()),
+            table_scan.clone(),
+            vec![range.clone()],
+            Some(snap.clone()),
+            true,
+            ScanRescheduleOptions::default(),
+        ) {
+            Err(error) => error,
+            Ok(mut scan) => {
+                // L2 concat readers open their column readers lazily on seek.
+                let batch = dfs.get_runtime().block_on(scan.next_batch(1));
+                batch.physical_columns.assert_columns_equal_length();
+                assert_eq!(batch.physical_columns.rows_len(), 0);
+                batch.is_drained.unwrap_err()
+            }
+        };
+        assert!(
+            error.to_string().contains("failed to decode default value"),
+            "{}",
+            error
+        );
+        // The RPC loop below sends each request over unary and streaming gRPC,
+        // followed by a successful query on the same store.
+        bad_dags.push(invalid_dag);
+    }
+
+    // Short ends decline columnar scanning and reach the row scanner's range
+    // validation. Columnar-only predicates must reject the range explicitly.
+    for len in 0..4 {
+        let mut short_range = range.clone();
+        short_range.set_end(range.get_start()[..len].to_vec());
+        let table_scan = dag.get_executors()[0].get_tbl_scan().clone();
+        let new_scan = |table_scan| {
+            BatchTableScanExecutor::<_, ApiV2>::new(
+                FixtureStorage::from(Vec::<(Vec<u8>, Vec<u8>)>::new()),
+                Arc::new(EvalConfig::default()),
+                table_scan,
+                vec![short_range.clone()],
+                Some(snap.clone()),
+                true,
+                ScanRescheduleOptions::default(),
+            )
+        };
+        let error = new_scan(table_scan.clone())
+            .err()
+            .expect("row scanning must reject malformed table keys");
+        assert!(error.to_string().contains("bad format key"), "{}", error);
+        let mut filtered_scan = table_scan;
+        let filter = super::build_where_expr(
+            filtered_scan.get_columns(),
+            filtered_scan.get_columns()[0].get_column_id(),
+            1,
+        );
+        filtered_scan
+            .mut_pushed_down_filter_conditions()
+            .push(filter);
+        new_scan(filtered_scan)
+            .err()
+            .expect("columnar-only range must fail");
+    }
+
+    // Exercise unary and streaming RPCs, then query the same store successfully.
+    let mut req = kvproto::coprocessor::Request::default();
+    req.set_tp(REQ_TYPE_DAG);
+    req.set_start_ts(client.get_ts().into_inner());
+    req.mut_ranges().push(range);
+    for invalid_dag in bad_dags {
+        req.set_data(invalid_dag.write_to_bytes().unwrap());
+        let response = client.simple_cop_request(req.clone());
+        let mut select = tipb::SelectResponse::default();
+        select.merge_from_bytes(response.get_data()).unwrap();
+        assert!(
+            !response.get_other_error().is_empty() || select.has_error(),
+            "{:?}",
+            response
+        );
+        let region = client.get_region_by_key(&req.get_ranges()[0].start);
+        let rpc_ctx = client
+            .new_rpc_ctx(region.id, &req.get_ranges()[0].start)
+            .unwrap();
+        let kv_client = client.get_kv_client(rpc_ctx.get_peer().get_store_id());
+        req.set_context(rpc_ctx);
+        let responses: Vec<kvproto::coprocessor::Response> =
+            block_on(kv_client.coprocessor_stream(&req).unwrap().try_collect()).unwrap();
+        assert!(!responses.is_empty());
+        assert!(responses.iter().any(|response| {
+            let mut stream = tipb::StreamResponse::default();
+            stream.merge_from_bytes(response.get_data()).unwrap();
+            !response.get_other_error().is_empty() || stream.has_error()
+        }));
+
+        req.set_data(dag.write_to_bytes().unwrap());
+        let responses: Vec<kvproto::coprocessor::Response> =
+            block_on(kv_client.coprocessor_stream(&req).unwrap().try_collect()).unwrap();
+        assert!(!responses.is_empty());
+        for response in responses {
+            assert!(response.get_other_error().is_empty(), "{:?}", response);
+            assert!(!response.has_region_error(), "{:?}", response);
+            let mut stream = tipb::StreamResponse::default();
+            stream.merge_from_bytes(response.get_data()).unwrap();
+            assert!(!stream.has_error(), "{:?}", stream);
+            assert!(!stream.get_data().is_empty());
+        }
+        let response = client.simple_cop_request(req.clone());
+        assert!(response.get_other_error().is_empty(), "{:?}", response);
+        assert!(!response.has_region_error(), "{:?}", response);
+        let mut select = tipb::SelectResponse::default();
+        select.merge_from_bytes(response.get_data()).unwrap();
+        assert!(!select.has_error(), "{:?}", select);
+        assert!(!select.get_chunks().is_empty());
+    }
+    for (expr_type, field_type) in [
+        (tipb::ExprType::MysqlEnum, FieldTypeTp::Enum),
+        (tipb::ExprType::MysqlBit, FieldTypeTp::Bit),
+    ] {
+        let mut valid_dag = dag.clone();
+        let mut expr = tipb::Expr::default();
+        expr.set_tp(expr_type);
+        expr.mut_field_type().set_tp(field_type as i32);
+        expr.mut_field_type().mut_elems().push("first".to_owned());
+        expr.set_val(1u64.to_be_bytes().to_vec());
+        let mut projection = tipb::Executor::default();
+        projection.set_tp(tipb::ExecType::TypeProjection);
+        projection.mut_projection().mut_exprs().push(expr);
+        valid_dag.mut_executors().push(projection);
+        valid_dag.set_output_offsets(vec![0]);
+        req.set_data(valid_dag.write_to_bytes().unwrap());
+        let response = client.simple_cop_request(req.clone());
+        assert!(response.get_other_error().is_empty(), "{:?}", response);
+        assert!(!response.has_region_error(), "{:?}", response);
+        let mut select = tipb::SelectResponse::default();
+        select.merge_from_bytes(response.get_data()).unwrap();
+        assert!(!select.has_error(), "{:?}", select);
+        assert_eq!(
+            DagChunkSpliter::new(select.take_chunks().into(), 1).count(),
+            1000
+        );
     }
 }
 

@@ -78,6 +78,9 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         allow_columnar_scanner: bool,
         reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
+        // Validate before constructing the columnar scanner, which consumes this
+        // schema.
+        BatchTableScanExecutor::check_supported(&table_scan)?;
         let load_commit_ts = check_commit_ts_with_columnar_features(&table_scan)?;
         // Byte-budget paging relies on row-store scanned range and byte
         // accounting. CSE columnar scans use different batch boundaries.

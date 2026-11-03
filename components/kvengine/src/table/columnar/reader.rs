@@ -607,6 +607,14 @@ impl ColumnarColumnReader {
         bool,  // is_skipped
         usize, // row_idx
     )> {
+        // The destination uses request metadata; persisted packs may have an
+        // older schema, but their physical widths must still be compatible.
+        if to.get_fixed_size() != self.pack_buffer.get_fixed_size() {
+            return Err(table::Error::Other(format!(
+                "Incompatible columnar layout for column {}",
+                self.col_meta.col_info.get_column_id()
+            )));
+        }
         if self.is_default_val {
             let read_row = self.read_default(to, limit)?;
             return Ok((read_row, false, 0));
@@ -1024,6 +1032,12 @@ impl LateColumnAccessor {
         } else {
             (Arc::new(ColumnMeta::new(col_info.clone(), false)), true)
         };
+        if get_fixed_size(col_info) != get_fixed_size(&col_meta.col_info) {
+            return Err(table::Error::Other(format!(
+                "Incompatible columnar layout for column {}",
+                col_id
+            )));
+        }
         let reader = ColumnarColumnReader::new(
             columnar_file.get_file(),
             col_meta,
@@ -2731,6 +2745,33 @@ impl HybridMvccReader {
     }
 }
 
+// Defaults, row values and common handles carry their own datum types. Check
+// request-derived precision and physical width before conversion or buffer
+// writes.
+fn decode_columnar_decimal(
+    col_info: &ColumnInfo,
+    decimal: &Decimal,
+) -> tidb_query_datatype::codec::Result<Vec<u8>> {
+    if col_info.get_column_len() > 65 {
+        return Err(tidb_query_datatype::codec::Error::InvalidDataType(
+            "invalid columnar decimal precision".to_owned(),
+        ));
+    }
+    Ok(decode_decimal_as_int(col_info, decimal))
+}
+
+fn check_columnar_value_width(
+    fixed_size: usize,
+    value: &[u8],
+) -> tidb_query_datatype::codec::Result<()> {
+    if fixed_size != 0 && fixed_size != value.len() {
+        return Err(tidb_query_datatype::codec::Error::InvalidDataType(
+            "incompatible columnar value layout".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_default_val(col_info: &ColumnInfo) -> table::Result<Option<Vec<u8>>> {
     let mut default_val = col_info.get_default_val();
     if default_val.is_empty() {
@@ -2775,7 +2816,7 @@ pub(crate) fn parse_default_val(col_info: &ColumnInfo) -> table::Result<Option<V
             .to_vec(),
         DECIMAL_FLAG => {
             let decimal = default_val.read_decimal().map_err(|e| decode_err(&e))?;
-            decode_decimal_as_int(col_info, &decimal)
+            decode_columnar_decimal(col_info, &decimal).map_err(|e| decode_err(&e))?
         }
         VECTOR_FLOAT32_FLAG => {
             warn!("unimplemented vector default");
@@ -2786,6 +2827,7 @@ pub(crate) fn parse_default_val(col_info: &ColumnInfo) -> table::Result<Option<V
             return Ok(None);
         }
     };
+    check_columnar_value_width(get_fixed_size(col_info), &val).map_err(|e| decode_err(&e))?;
     Ok(Some(val))
 }
 
@@ -2966,7 +3008,8 @@ impl ColumnarRowTableReader {
                     col_buf,
                     col_info,
                     datums_map.get(&col_id).unwrap(),
-                );
+                )
+                .map_err(|e| table::Error::Other(e.to_string()))?;
             } else if !self.is_int_handle && get_primary_key(col_info) {
                 // get value from common handle
                 let mut common_handle =
@@ -3100,7 +3143,7 @@ impl ColumnarRowTableReader {
             | FieldTypeTp::Long
             | FieldTypeTp::LongLong => {
                 if is_unsigned(col_info) {
-                    let v = decode_v2_u64(col_val).unwrap();
+                    let v = decode_v2_u64(col_val)?;
                     col_buf.push_value(&v.to_le_bytes());
                 } else {
                     let v = decode_v2_i64(col_val)?;
@@ -3132,8 +3175,8 @@ impl ColumnarRowTableReader {
             FieldTypeTp::NewDecimal => {
                 // Marshal decimal in TiFlash compatible format.
                 let mut val = col_val;
-                let decimal = val.read_decimal().unwrap();
-                col_buf.push_value(&decode_decimal_as_int(col_info, &decimal));
+                let decimal = val.read_decimal()?;
+                col_buf.push_value(&decode_columnar_decimal(col_info, &decimal)?);
             }
             FieldTypeTp::Unspecified
             | FieldTypeTp::VarChar
@@ -3152,47 +3195,62 @@ impl ColumnarRowTableReader {
         Ok(())
     }
 
+    // Row v1 and common handles carry their own datum type. A forged request
+    // schema must not append variable-width bytes into a fixed-width buffer.
+    fn push_decoded_column_value(
+        col_buf: &mut ColumnBuffer,
+        value: &[u8],
+    ) -> tidb_query_datatype::codec::Result<()> {
+        check_columnar_value_width(col_buf.get_fixed_size(), value)?;
+        col_buf.push_value(value);
+        Ok(())
+    }
+
     fn push_col_buf_with_row_v1_datum(
         col_buf: &mut ColumnBuffer,
         col_info: &ColumnInfo,
         datum: &Datum,
-    ) {
+    ) -> tidb_query_datatype::codec::Result<()> {
         match datum {
             Datum::I64(v) => {
-                col_buf.push_value(&v.to_le_bytes());
+                Self::push_decoded_column_value(col_buf, &v.to_le_bytes())?;
             }
             Datum::Dur(ref d) => {
-                col_buf.push_value(&d.to_nanos().to_le_bytes());
+                Self::push_decoded_column_value(col_buf, &d.to_nanos().to_le_bytes())?;
             }
             Datum::U64(v) => {
-                col_buf.push_value(&v.to_le_bytes());
+                Self::push_decoded_column_value(col_buf, &v.to_le_bytes())?;
             }
             Datum::Bytes(ref bs) => {
-                col_buf.push_value(bs);
+                Self::push_decoded_column_value(col_buf, bs)?;
             }
             Datum::Null => {
                 col_buf.push_null();
             }
             Datum::F64(v) => {
-                col_buf.push_value(&v.to_le_bytes());
+                Self::push_decoded_column_value(col_buf, &v.to_le_bytes())?;
             }
             Datum::Dec(ref d) => {
-                col_buf.push_value(&decode_decimal_as_int(col_info, d));
+                Self::push_decoded_column_value(col_buf, &decode_columnar_decimal(col_info, d)?)?;
             }
             Datum::VectorFloat32(ref v) => {
                 let mut buf = vec![];
-                buf.write_vector_float32(v.as_ref()).unwrap();
-                col_buf.push_value(&buf);
+                buf.write_vector_float32(v.as_ref())?;
+                Self::push_decoded_column_value(col_buf, &buf)?;
             }
             Datum::Json(ref j) => {
                 let mut buf = vec![];
-                buf.write_json(j.as_ref()).unwrap();
-                col_buf.push_value(&buf);
+                buf.write_json(j.as_ref())?;
+                Self::push_decoded_column_value(col_buf, &buf)?;
             }
             _ => {
-                panic!("unsupported datum type: {:?}", datum);
+                return Err(tidb_query_datatype::codec::Error::InvalidDataType(format!(
+                    "unsupported columnar row datum: {:?}",
+                    datum
+                )));
             }
         }
+        Ok(())
     }
 
     fn push_col_buf_with_common_handle_datum(
@@ -3200,26 +3258,31 @@ impl ColumnarRowTableReader {
         col_info: &ColumnInfo,
         mut datum: &[u8],
     ) -> tidb_query_datatype::codec::Result<()> {
-        let flag = datum.get_u8();
+        let (&flag, rest) = datum.split_first().ok_or_else(|| {
+            tidb_query_datatype::codec::Error::InvalidDataType(
+                "empty common handle datum".to_owned(),
+            )
+        })?;
+        datum = rest;
         match flag {
             INT_FLAG | DURATION_FLAG => {
                 let v = decode_i64(&mut datum)?;
-                col_buf.push_value(&v.to_le_bytes());
+                Self::push_decoded_column_value(col_buf, &v.to_le_bytes())?;
             }
             UINT_FLAG => {
                 let v = decode_u64(&mut datum)?;
-                col_buf.push_value(&v.to_le_bytes());
+                Self::push_decoded_column_value(col_buf, &v.to_le_bytes())?;
             }
             BYTES_FLAG => {
                 let v = decode_bytes(&mut datum, false)?;
-                col_buf.push_value(&v);
+                Self::push_decoded_column_value(col_buf, &v)?;
             }
             NIL_FLAG => {
                 col_buf.push_null();
             }
             FLOAT_FLAG => {
                 let v = decode_f64(&mut datum)?;
-                col_buf.push_value(&v.to_le_bytes());
+                Self::push_decoded_column_value(col_buf, &v.to_le_bytes())?;
             }
             DECIMAL_FLAG => {
                 // let v = datum.read_decimal().unwrap();
@@ -3230,8 +3293,11 @@ impl ColumnarRowTableReader {
                 // col_buf.push_value(&buf);
                 //
                 // Marshal decimal to TiFlash compatible format.
-                let decimal = datum.read_decimal().unwrap();
-                col_buf.push_value(&decode_decimal_as_int(col_info, &decimal));
+                let decimal = datum.read_decimal()?;
+                Self::push_decoded_column_value(
+                    col_buf,
+                    &decode_columnar_decimal(col_info, &decimal)?,
+                )?;
             }
             JSON_FLAG | VECTOR_FLOAT32_FLAG | VAR_UINT_FLAG | VAR_INT_FLAG | COMPACT_BYTES_FLAG => {
                 return Err(tidb_query_datatype::codec::Error::InvalidDataType(format!(
@@ -5537,7 +5603,9 @@ pub mod tests {
         table_scan
             .mut_tbl_scan()
             .set_columns(schema.columns.clone().into());
-        TableScanCtx::new(table_scan, vec![cond]).to_filter_operator()
+        TableScanCtx::new(table_scan, vec![cond])
+            .to_filter_operator()
+            .unwrap()
     }
 
     fn build_commit_ts_filter(
@@ -5573,7 +5641,9 @@ pub mod tests {
         let mut version_column = schema.version_column.clone();
         version_column.set_column_id(version_col_id);
         table_scan.mut_tbl_scan().mut_columns().push(version_column);
-        TableScanCtx::new(table_scan, vec![cond]).to_filter_operator()
+        TableScanCtx::new(table_scan, vec![cond])
+            .to_filter_operator()
+            .unwrap()
     }
 
     #[rstest]
@@ -5729,6 +5799,109 @@ pub mod tests {
             block_on(reader.set_unbounded_handle_range()).unwrap();
             assert_eq!(block_on(reader.read_all()).length(), 6);
         }
+    }
+
+    #[test]
+    fn test_default_value_rejects_invalid_decimal_precision() {
+        let encoded =
+            datum::encode_value(&mut EvalContext::default(), &[Datum::Dec(Decimal::from(1))])
+                .unwrap();
+        for tp in [FieldTypeTp::LongLong, FieldTypeTp::NewDecimal] {
+            for precision in [66, i32::MAX] {
+                let mut column = ColumnInfo::from(tp);
+                column.set_column_len(precision);
+                column.set_default_val(encoded.clone());
+                let err = parse_default_val(&column).unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("invalid columnar decimal precision")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_default_value_checks_decoded_width() {
+        let encode = |datum| datum::encode_value(&mut EvalContext::default(), &[datum]).unwrap();
+        let mut column = ColumnInfo::from(FieldTypeTp::LongLong);
+        for len in [0, 3, 7, 9, 16] {
+            column.set_default_val(encode(Datum::Bytes(vec![1; len])));
+            parse_default_val(&column).unwrap_err();
+        }
+        for precision in [9, 38, 65] {
+            column.set_column_len(precision);
+            column.set_default_val(encode(Datum::Dec(Decimal::from(1))));
+            parse_default_val(&column).unwrap_err();
+        }
+        column.set_default_val(encode(Datum::U64(42)));
+        assert_eq!(
+            parse_default_val(&column).unwrap().unwrap(),
+            42u64.to_le_bytes()
+        );
+        column.set_default_val(encode(Datum::Null));
+        assert!(parse_default_val(&column).unwrap().is_none());
+        column.clear_default_val();
+        assert!(parse_default_val(&column).unwrap().is_none());
+
+        column.set_tp(FieldTypeTp::VarString as i32);
+        column.set_default_val(encode(Datum::Bytes(b"abc".to_vec())));
+        assert_eq!(parse_default_val(&column).unwrap().unwrap(), b"abc");
+        column.set_tp(FieldTypeTp::NewDecimal as i32);
+        column.set_default_val(encode(Datum::Dec(Decimal::from(1))));
+        for (precision, width) in [(9, 4), (18, 8), (38, 16), (65, 32)] {
+            column.set_column_len(precision);
+            assert_eq!(parse_default_val(&column).unwrap().unwrap().len(), width);
+        }
+    }
+
+    #[test]
+    fn test_row_decoders_reject_malformed_values_and_layouts() {
+        let mut unsigned = ColumnInfo::from(FieldTypeTp::LongLong);
+        unsigned.set_flag(FieldTypeFlag::UNSIGNED.bits() as i32);
+        for len in [0, 3, 5, 7, 9] {
+            let mut buffer = ColumnBuffer::new_from_col_info(&unsigned);
+            ColumnarRowTableReader::push_col_buf_with_field_type(
+                &mut buffer,
+                &unsigned,
+                &vec![0; len],
+            )
+            .unwrap_err();
+            assert_eq!(buffer.length(), 0);
+        }
+        let decimal = ColumnInfo::from(FieldTypeTp::NewDecimal);
+        let mut buffer = ColumnBuffer::new_from_col_info(&decimal);
+        ColumnarRowTableReader::push_col_buf_with_field_type(&mut buffer, &decimal, &[])
+            .unwrap_err();
+        for bytes in [vec![], vec![DECIMAL_FLAG]] {
+            ColumnarRowTableReader::push_col_buf_with_common_handle_datum(
+                &mut buffer,
+                &decimal,
+                &bytes,
+            )
+            .unwrap_err();
+        }
+        let mut buffer = ColumnBuffer::new_from_col_info(&unsigned);
+        ColumnarRowTableReader::push_col_buf_with_row_v1_datum(
+            &mut buffer,
+            &unsigned,
+            &Datum::Bytes(vec![1; 3]),
+        )
+        .unwrap_err();
+        assert_eq!(buffer.length(), 0);
+        ColumnarRowTableReader::push_col_buf_with_row_v1_datum(
+            &mut buffer,
+            &unsigned,
+            &Datum::U64(42),
+        )
+        .unwrap();
+        assert_eq!(buffer.get_value(0).unwrap(), 42u64.to_le_bytes());
+        unsigned.set_column_len(66);
+        ColumnarRowTableReader::push_col_buf_with_row_v1_datum(
+            &mut buffer,
+            &unsigned,
+            &Datum::Dec(Decimal::from(1)),
+        )
+        .unwrap_err();
     }
 
     #[test]
@@ -6781,6 +6954,18 @@ pub mod tests {
         ];
         let mut rejected = ColumnBuffer::new_from_col_info(schema.find_column_by_id(2).unwrap());
         block_on(accessor.read_selected(&duplicate_slots, &mut rejected)).unwrap_err();
+
+        // Exercise both layout guards against an actual persisted column pack,
+        // without allowing a row-backed source to reject the request first.
+        let mut forged = schema.to_schema_buf();
+        Arc::make_mut(&mut forged.inner).columns[1].set_tp(FieldTypeTp::LongLong as i32);
+        let forged = Schema::new(forged);
+        LateColumnAccessor::new(&columnar_file, &forged, 2, None)
+            .err()
+            .expect("late reads must reject an incompatible physical layout");
+        let mut wrong_width = ColumnBuffer::new_from_col_info(forged.find_column_by_id(2).unwrap());
+        block_on(accessor.reader.read(&mut wrong_width, 1)).unwrap_err();
+        assert_eq!(wrong_width.length(), 0);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 use std::{
     cmp::Ordering,
+    convert::TryFrom,
     fmt::{Display, Formatter},
 };
 
@@ -12,7 +13,7 @@ use tipb::FieldType;
 use crate::{
     FieldTypeTp,
     codec::{
-        Result,
+        Error, Result,
         convert::{ToInt, ToStringValue},
     },
     expr::EvalContext,
@@ -52,13 +53,17 @@ impl Enum {
             value: &self.value,
         }
     }
-    pub fn get_value_name(value: u64, elems: &[String]) -> &[u8] {
-        let name = if value == 0 {
-            ""
-        } else {
-            &elems[value as usize - 1]
-        };
-        name.as_bytes()
+    /// Resolves a MySQL enum ordinal against its schema, rejecting invalid
+    /// values.
+    pub fn get_value_name(value: u64, elems: &[String]) -> Result<&[u8]> {
+        if value == 0 {
+            return Ok(b"");
+        }
+        let index = usize::try_from(value - 1).ok();
+        index
+            .and_then(|index| elems.get(index))
+            .map(|name| name.as_bytes())
+            .ok_or_else(|| Error::InvalidDataType(format!("Invalid enum value {}", value)))
     }
 }
 
@@ -222,7 +227,7 @@ pub trait EnumDatumPayloadChunkEncoder: NumberEncoder + EnumEncoder {
         let vn = src_payload.read_var_i64()? as usize;
         let mut data = src_payload.read_bytes(vn)?;
         let value = data.read_var_u64()?;
-        let name = Enum::get_value_name(value, field_type.get_elems());
+        let name = Enum::get_value_name(value, field_type.get_elems())?;
         self.write_enum_to_chunk(value, name)
     }
 
@@ -233,7 +238,7 @@ pub trait EnumDatumPayloadChunkEncoder: NumberEncoder + EnumEncoder {
         field_type: &FieldType,
     ) -> Result<()> {
         let value = src_payload.read_u64()?;
-        let name = Enum::get_value_name(value, field_type.get_elems());
+        let name = Enum::get_value_name(value, field_type.get_elems())?;
         self.write_enum_to_chunk(value, name)
     }
 
@@ -244,7 +249,7 @@ pub trait EnumDatumPayloadChunkEncoder: NumberEncoder + EnumEncoder {
         field_type: &FieldType,
     ) -> Result<()> {
         let value = src_payload.read_var_u64()?;
-        let name = Enum::get_value_name(value, field_type.get_elems());
+        let name = Enum::get_value_name(value, field_type.get_elems())?;
         self.write_enum_to_chunk(value, name)
     }
 }
@@ -257,21 +262,21 @@ pub trait EnumDecoder: NumberDecoder {
         let vn = self.read_var_i64()? as usize;
         let mut data = self.read_bytes(vn)?;
         let value = data.read_var_u64()?;
-        let name = Enum::get_value_name(value, field_type.get_elems());
+        let name = Enum::get_value_name(value, field_type.get_elems())?;
         Ok(Enum::new(name.to_vec(), value))
     }
 
     #[inline]
     fn read_enum_uint(&mut self, field_type: &FieldType) -> Result<Enum> {
         let value = self.read_u64()?;
-        let name = Enum::get_value_name(value, field_type.get_elems());
+        let name = Enum::get_value_name(value, field_type.get_elems())?;
         Ok(Enum::new(name.to_vec(), value))
     }
 
     #[inline]
     fn read_enum_var_uint(&mut self, field_type: &FieldType) -> Result<Enum> {
         let value = self.read_var_u64()?;
-        let name = Enum::get_value_name(value, field_type.get_elems());
+        let name = Enum::get_value_name(value, field_type.get_elems())?;
         Ok(Enum::new(name.to_vec(), value))
     }
 
@@ -288,6 +293,25 @@ impl<T: BufferReader> EnumDecoder for T {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_enum_value_name_rejects_invalid_ordinals() {
+        let elems = vec!["a".to_owned(), "b".to_owned()];
+        assert_eq!(Enum::get_value_name(0, &[]).unwrap(), b"");
+        assert_eq!(Enum::get_value_name(1, &elems).unwrap(), b"a");
+        assert_eq!(Enum::get_value_name(2, &elems).unwrap(), b"b");
+        for value in [1, 3, u64::MAX] {
+            Enum::get_value_name(value, &[]).unwrap_err();
+        }
+        Enum::get_value_name(3, &elems).unwrap_err();
+        Enum::get_value_name(u64::MAX, &elems).unwrap_err();
+        let field_type = FieldType::default();
+        [0; 7].as_slice().read_enum_uint(&field_type).unwrap_err();
+        1u64.to_be_bytes()
+            .as_slice()
+            .read_enum_uint(&field_type)
+            .unwrap_err();
+    }
 
     #[test]
     fn test_to_string() {

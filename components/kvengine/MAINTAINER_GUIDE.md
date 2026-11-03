@@ -1138,7 +1138,13 @@ Why:
   slot, never a regular/default-valued column, and disable pack clean read.
 - L2 pack min-max indexes include the unsigned MVCC commit timestamp column,
   excluding deleted rows as for regular columns. Missing indexes in older files
-  conservatively retain packs during predicate filtering.
+  conservatively retain packs during predicate filtering. Request-derived pruning
+  operands are decoded fallibly; unsupported expressions retain packs, while
+  malformed offsets/encodings return errors before reaching index readers. Pruning
+  requires matching persisted comparison domains; pack copies require matching
+  physical widths, not exact schema equality across schema evolution. Row-backed
+  sources and request defaults validate decoded datum widths and Decimal
+  precision before filling request-shaped buffers.
 - Metadata section maps tables and columns to pack offsets.
 - Table metadata can carry pack-level MVCC flags for delete markers and
   repeated handles. Readers must ignore missing or malformed flags and fall

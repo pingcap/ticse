@@ -474,6 +474,10 @@ Why this matters:
 - Read amplification and scan workloads can stall if not isolated.
 - The read pool improves tail latency under load.
 
+DAG descriptors are validated at the shared executor-construction boundary.
+Request-derived schema, expression and range metadata remain untrusted after
+that support check; decoders must return errors rather than panic on invalid data.
+
 Transactional point gets normally execute API checks, snapshot acquisition, and
 synchronous value reads in the gRPC request future. Setting
 `storage.enable-get-in-read-pool` to true online moves the entire storage-side

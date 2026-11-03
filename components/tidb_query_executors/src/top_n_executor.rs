@@ -78,7 +78,11 @@ impl BatchTopNExecutor<Box<dyn BatchExecutor<StorageStats = ()>>> {
         if descriptor.get_order_by().is_empty() {
             return Err(other_err!("Missing Top N column"));
         }
-        for item in descriptor.get_order_by() {
+        for item in descriptor
+            .get_order_by()
+            .iter()
+            .chain(descriptor.get_partition_by())
+        {
             RpnExpressionBuilder::check_expr_tree_supported(item.get_expr())?;
         }
         Ok(())

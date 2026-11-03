@@ -4,6 +4,7 @@
 use std::{collections::HashSet, mem, sync::Arc};
 
 use async_trait::async_trait;
+use codec::prelude::NumberDecoder;
 use tidb_query_common::{Result, storage::IntervalRange};
 use tidb_query_datatype::{
     codec::{
@@ -39,6 +40,18 @@ impl BatchProjectionExecutor<Box<dyn BatchExecutor<StorageStats = ()>>> {
     #[inline]
     pub fn check_supported(descriptor: &Projection) -> Result<()> {
         let exprs = descriptor.get_exprs();
+        // Unique column references forward raw columns without evaluation.
+        // Their schema comes from the child, and construction checks offsets.
+        let mut offsets = HashSet::with_capacity(exprs.len());
+        if exprs.iter().all(|expr| {
+            expr.get_tp() == tipb::ExprType::ColumnRef
+                && expr
+                    .get_val()
+                    .read_i64()
+                    .is_ok_and(|offset| offsets.insert(offset))
+        }) {
+            return Ok(());
+        }
         for e in exprs {
             RpnExpressionBuilder::check_expr_tree_supported(e)?;
         }

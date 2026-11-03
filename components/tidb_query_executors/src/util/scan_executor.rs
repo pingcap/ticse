@@ -192,11 +192,15 @@ pub fn field_type_from_column_info(ci: &ColumnInfo) -> FieldType {
 pub fn check_columns_info_supported(columns_info: &[ColumnInfo]) -> Result<()> {
     use std::convert::TryFrom;
 
-    use tidb_query_datatype::{EvalType, FieldTypeAccessor};
+    use tidb_query_datatype::{EvalType, FieldTypeTp};
 
     for column in columns_info {
+        let tp = FieldTypeTp::from_i32(column.get_tp())
+            .ok_or_else(|| other_err!("Invalid column field type {}", column.get_tp()))?;
+        // Unprojected row-store columns may intentionally remain raw, including
+        // types without an EvalType. Handles must always be decodable.
         if column.get_pk_handle() {
-            box_try!(EvalType::try_from(column.as_accessor().tp()));
+            box_try!(EvalType::try_from(tp));
         }
     }
     Ok(())

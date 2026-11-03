@@ -12,14 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::ops::{BitAnd, BitOr, Not};
+use std::{
+    convert::TryFrom,
+    ops::{BitAnd, BitOr, Not},
+};
 
 use codec::number::NumberDecoder;
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
 use tipb::ColumnInfo;
 
-use super::TableMeta;
-use crate::table::columnar::{is_unsigned, is_version_column};
+use super::{ColumnMeta, TableMeta};
+use crate::table::{
+    Error, Result,
+    columnar::{is_unsigned, is_version_column},
+};
 
 #[derive(Debug, Default, Copy, Clone)]
 pub enum FilterType {
@@ -178,10 +184,12 @@ fn parse_compare_expr(
     expr: &tipb::Expr,
     filter_type: FilterType,
     ctx: &ParseCtx,
-) -> FilterOperator {
-    if expr.get_children().len() != 2 && !matches!(filter_type, FilterType::In | FilterType::NotIn)
-    {
-        return FilterOperator::default();
+) -> Result<FilterOperator> {
+    let arity = expr.get_children().len();
+    // IN accepts a single operand (an empty lookup set) in the expression
+    // evaluator. Preserve the existing conservative fallback for that form.
+    if arity == 0 || (arity != 2 && !matches!(filter_type, FilterType::In | FilterType::NotIn)) {
+        return Err(invalid_filter("invalid comparison operand count"));
     }
     let mut left_type = OperandType::Unknown;
     let mut right_type = OperandType::Unknown;
@@ -190,42 +198,65 @@ fn parse_compare_expr(
     let is_timestamp_column = expr.get_children().iter().any(|child| {
         is_column_expr(child) && child.get_field_type().tp() == FieldTypeTp::Timestamp
     });
-    let is_unsigned_column = expr.get_children().iter().any(|child| {
-        if !is_column_expr(child) {
-            return false;
-        }
-        let col_offset = child.get_val().read_i64().unwrap() as usize;
-        is_unsigned(&ctx.columns[col_offset])
-    });
-    let mut col_id = None;
+    let mut is_unsigned_column = false;
+    let mut column_type = None;
+    let mut column_info = None;
+    for child in expr
+        .get_children()
+        .iter()
+        .filter(|child| is_column_expr(child))
+    {
+        let column = get_column(child, ctx)?;
+        is_unsigned_column |= is_unsigned(column);
+        column_type = Some(column.tp());
+        column_info = Some(column);
+    }
     let mut values = vec![];
     let children_size = expr.get_children().len();
     for (i, child) in expr.get_children().iter().enumerate() {
         if is_column_expr(child) {
             let tp = child.get_field_type().tp();
             if !is_filter_support_type(tp) {
-                return FilterOperator::default();
+                return Ok(FilterOperator::default());
             }
             // Only support `column` in/not in (literal1, literal2, ...) now.
             if i != 0 && children_size != 2 {
-                return FilterOperator::default();
+                return Ok(FilterOperator::default());
             }
-            col_id = Some(get_column_id(child, ctx));
             if i == 0 {
                 left_type = OperandType::Column;
             } else if i == 1 {
                 right_type = OperandType::Column;
             }
         } else if is_not_null_literal_expr(child) {
+            // Min/max indexes decode literals using the physical column type.
+            // A mismatched literal must not reach those fixed-width readers.
+            let compatible = match column_type {
+                Some(
+                    FieldTypeTp::Timestamp
+                    | FieldTypeTp::DateTime
+                    | FieldTypeTp::Date
+                    | FieldTypeTp::NewDate,
+                ) => child.get_tp() == tipb::ExprType::MysqlTime,
+                Some(FieldTypeTp::Duration) => child.get_tp() == tipb::ExprType::MysqlDuration,
+                Some(tp) if is_filter_support_type(tp) => matches!(
+                    child.get_tp(),
+                    tipb::ExprType::Int64 | tipb::ExprType::Uint64
+                ),
+                _ => false,
+            };
+            if !compatible {
+                return Ok(FilterOperator::default());
+            }
             // Min-max comparisons use the column's signedness. A signed negative
             // literal would become a large unsigned value, so retain the packs.
             if is_unsigned_column
                 && child.get_tp() == tipb::ExprType::Int64
-                && child.get_val().read_i64().unwrap() < 0
+                && child.get_val().read_i64().map_err(invalid_filter)? < 0
             {
-                return FilterOperator::default();
+                return Ok(FilterOperator::default());
             }
-            if let Some(val) = decode_literal_value(child) {
+            if let Some(val) = decode_literal_value(child)? {
                 if i == 0 {
                     left_type = OperandType::Literal;
                 } else if i == 1 {
@@ -236,24 +267,26 @@ fn parse_compare_expr(
                     if literal_type != FieldTypeTp::Timestamp
                         && literal_type != FieldTypeTp::DateTime
                     {
-                        return FilterOperator::default();
+                        return Ok(FilterOperator::default());
                     }
                     // TODO: convert with timezone
                 }
                 values.push(val);
+            } else {
+                return Ok(FilterOperator::default());
             }
         } else {
-            return FilterOperator::default();
+            return Ok(FilterOperator::default());
         }
     }
-    if col_id.is_none() {
-        return FilterOperator::default();
+    if column_info.is_none() {
+        return Ok(FilterOperator::default());
     }
 
     let is_normal_cmp = left_type == OperandType::Column && right_type == OperandType::Literal;
     let is_inverse_cmp = left_type == OperandType::Literal && right_type == OperandType::Column;
     if !is_normal_cmp && !is_inverse_cmp {
-        return FilterOperator::default();
+        return Ok(FilterOperator::default());
     }
 
     // Adjust the filter type by the direction of operands
@@ -275,15 +308,17 @@ fn parse_compare_expr(
             _ => {}
         }
     }
-    let compare = CompareOperator::new(col_id.unwrap(), values);
-    FilterOperator::new_compare(filter_type_with_direction, compare)
+    let compare = CompareOperator::new(column_info.unwrap(), values);
+    Ok(FilterOperator::new_compare(
+        filter_type_with_direction,
+        compare,
+    ))
 }
 
-fn parse_ti_expr(expr: &tipb::Expr, ctx: &ParseCtx) -> FilterOperator {
-    assert!(is_function_expr(expr));
+fn parse_ti_expr(expr: &tipb::Expr, ctx: &ParseCtx) -> Result<FilterOperator> {
     let op_unsupported = FilterOperator::default();
     if is_agg_function_expr(expr) {
-        return op_unsupported;
+        return Ok(op_unsupported);
     }
     let filter_type = FilterType::new_from_sig(expr.get_sig());
     match filter_type {
@@ -295,16 +330,22 @@ fn parse_ti_expr(expr: &tipb::Expr, ctx: &ParseCtx) -> FilterOperator {
         // problem if we expand Not/And/Or filtering areas.
         FilterType::Not => {
             if expr.get_children().len() != 1 {
-                return op_unsupported;
+                return Ok(op_unsupported);
             }
             let child = &expr.get_children()[0];
             if !is_function_expr(child) {
-                return op_unsupported;
+                return Ok(op_unsupported);
             }
-            FilterOperator::new(FilterType::Not, vec![parse_ti_expr(child, ctx)])
+            Ok(FilterOperator::new(
+                FilterType::Not,
+                vec![parse_ti_expr(child, ctx)?],
+            ))
         }
         FilterType::And | FilterType::Or => {
-            FilterOperator::new(filter_type, parse_children(expr, ctx))
+            if expr.get_children().len() != 2 {
+                return Err(invalid_filter("invalid logical operand count"));
+            }
+            Ok(FilterOperator::new(filter_type, parse_children(expr, ctx)?))
         }
         FilterType::Equal
         | FilterType::NotEqual
@@ -327,30 +368,30 @@ fn parse_ti_expr(expr: &tipb::Expr, ctx: &ParseCtx) -> FilterOperator {
             // will get the result RSResult::None, and then we think the result is the empty
             // set.
             if expr.get_children().len() != 1 {
-                return op_unsupported;
+                return Ok(op_unsupported);
             }
             let child = &expr.get_children()[0];
             if !is_column_expr(child) {
-                return op_unsupported;
+                return Ok(op_unsupported);
             }
             if !is_filter_support_type(child.get_field_type().tp()) {
-                return op_unsupported;
+                return Ok(op_unsupported);
             }
-            let compare = CompareOperator::new(get_column_id(child, ctx), vec![]);
-            FilterOperator::new_compare(FilterType::IsNull, compare)
+            let compare = CompareOperator::new(get_column(child, ctx)?, vec![]);
+            Ok(FilterOperator::new_compare(FilterType::IsNull, compare))
         }
-        FilterType::Like | FilterType::NotLike | FilterType::Unsupported => op_unsupported,
+        FilterType::Like | FilterType::NotLike | FilterType::Unsupported => Ok(op_unsupported),
     }
 }
 
-fn parse_children(expr: &tipb::Expr, ctx: &ParseCtx) -> Vec<FilterOperator> {
+fn parse_children(expr: &tipb::Expr, ctx: &ParseCtx) -> Result<Vec<FilterOperator>> {
     expr.get_children()
         .iter()
         .map(|child| {
             if is_function_expr(child) {
                 parse_ti_expr(child, ctx)
             } else {
-                FilterOperator::default()
+                Ok(FilterOperator::default())
             }
         })
         .collect()
@@ -429,24 +470,55 @@ fn is_not_null_literal_expr(expr: &tipb::Expr) -> bool {
     )
 }
 
-fn get_column_id(expr: &tipb::Expr, ctx: &ParseCtx) -> i64 {
-    let col_offset = expr.get_val().read_i64().unwrap() as usize;
-    ctx.columns[col_offset].get_column_id()
+fn invalid_filter(err: impl std::fmt::Display) -> Error {
+    Error::Other(format!("Invalid columnar filter: {}", err))
 }
 
-fn decode_literal_value(expr: &tipb::Expr) -> Option<Vec<u8>> {
+fn get_column<'a>(expr: &tipb::Expr, ctx: &'a ParseCtx) -> Result<&'a ColumnInfo> {
+    let offset = expr.get_val().read_i64().map_err(invalid_filter)?;
+    usize::try_from(offset)
+        .ok()
+        .and_then(|offset| ctx.columns.get(offset))
+        .ok_or_else(|| invalid_filter(format!("column offset {} out of bounds", offset)))
+}
+
+fn decode_literal_value(expr: &tipb::Expr) -> Result<Option<Vec<u8>>> {
     let mut val = expr.get_val();
     let res = match expr.get_tp() {
-        tipb::ExprType::Int64 => val.read_i64().unwrap().to_le_bytes().to_vec(),
-        tipb::ExprType::Uint64 => val.read_u64().unwrap().to_le_bytes().to_vec(),
-        tipb::ExprType::Float32 => (val.read_f64().unwrap()).to_le_bytes().to_vec(),
-        tipb::ExprType::Float64 => val.read_f64().unwrap().to_le_bytes().to_vec(),
+        tipb::ExprType::Int64 => val
+            .read_i64()
+            .map_err(invalid_filter)?
+            .to_le_bytes()
+            .to_vec(),
+        tipb::ExprType::Uint64 => val
+            .read_u64()
+            .map_err(invalid_filter)?
+            .to_le_bytes()
+            .to_vec(),
+        tipb::ExprType::Float32 => val
+            .read_f64()
+            .map_err(invalid_filter)?
+            .to_le_bytes()
+            .to_vec(),
+        tipb::ExprType::Float64 => val
+            .read_f64()
+            .map_err(invalid_filter)?
+            .to_le_bytes()
+            .to_vec(),
         tipb::ExprType::String | tipb::ExprType::Bytes => val.to_vec(),
-        tipb::ExprType::MysqlTime => val.read_u64().unwrap().to_le_bytes().to_vec(),
-        tipb::ExprType::MysqlDuration => val.read_i64().unwrap().to_le_bytes().to_vec(),
-        _ => return None,
+        tipb::ExprType::MysqlTime => val
+            .read_u64()
+            .map_err(invalid_filter)?
+            .to_le_bytes()
+            .to_vec(),
+        tipb::ExprType::MysqlDuration => val
+            .read_i64()
+            .map_err(invalid_filter)?
+            .to_le_bytes()
+            .to_vec(),
+        _ => return Ok(None),
     };
-    Some(res)
+    Ok(Some(res))
 }
 
 #[derive(Debug, Default, Clone)]
@@ -459,12 +531,19 @@ pub struct FilterOperator {
 #[derive(Debug, Default, Clone)]
 pub struct CompareOperator {
     col_id: i64,
+    column_type: i32,
+    unsigned: bool,
     values: Vec<Vec<u8>>,
 }
 
 impl CompareOperator {
-    fn new(col_id: i64, values: Vec<Vec<u8>>) -> Self {
-        CompareOperator { col_id, values }
+    fn new(column: &ColumnInfo, values: Vec<Vec<u8>>) -> Self {
+        CompareOperator {
+            col_id: column.get_column_id(),
+            column_type: column.get_tp(),
+            unsigned: is_unsigned(column),
+            values,
+        }
     }
 }
 
@@ -667,6 +746,23 @@ impl FilterOperator {
             col_meta
         };
 
+        self.check_column_comparison(pack_idx, col_meta)
+    }
+
+    fn check_column_comparison(&self, pack_idx: usize, col_meta: &ColumnMeta) -> FilterOpResult {
+        let compare = self
+            .compare
+            .as_ref()
+            .expect("operator must have compare data");
+
+        // Literals were decoded in the request's comparison domain. Never use
+        // them with a different persisted domain (including signedness).
+        if !matches!(self.op, FilterType::IsNull)
+            && (compare.column_type != col_meta.col_info.get_tp()
+                || compare.unsigned != is_unsigned(&col_meta.col_info))
+        {
+            return FilterOpResult::Some;
+        }
         if let Some(min_max) = &col_meta.min_max {
             let result = match self.op {
                 FilterType::Equal => min_max.check_equal(
@@ -761,7 +857,8 @@ impl TableScanCtx {
                 .is_empty()
     }
 
-    pub fn to_filter_operator(&self) -> FilterOperator {
+    /// Builds optional pack-pruning predicates, rejecting malformed operands.
+    pub fn to_filter_operator(&self) -> Result<FilterOperator> {
         let is_partition_scan = self.table_scan.get_tp() == tipb::ExecType::TypePartitionTableScan;
         let columns = if is_partition_scan {
             self.table_scan.get_partition_table_scan().get_columns()
@@ -774,7 +871,7 @@ impl TableScanCtx {
         let mut children = vec![];
         for expr in &self.filter_conditions {
             if is_function_expr(expr) {
-                children.push(parse_ti_expr(expr, &ctx));
+                children.push(parse_ti_expr(expr, &ctx)?);
             }
         }
         let pushed_down_filter_conditions = if is_partition_scan {
@@ -788,14 +885,192 @@ impl TableScanCtx {
         };
         for expr in pushed_down_filter_conditions {
             if is_function_expr(expr) {
-                children.push(parse_ti_expr(expr, &ctx));
+                children.push(parse_ti_expr(expr, &ctx)?);
             }
         }
         // TODO: handle ann_query
         if children.is_empty() {
-            return FilterOperator::default();
+            return Ok(FilterOperator::default());
         }
         debug!("to_filter_operator children: {:?}", children);
-        FilterOperator::new(FilterType::And, children)
+        Ok(FilterOperator::new(FilterType::And, children))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use codec::number::NumberEncoder;
+
+    use super::*;
+
+    fn comparison(offset: i64) -> (tipb::Expr, ParseCtx) {
+        let column = ColumnInfo::from(FieldTypeTp::LongLong);
+        let mut column_ref = tipb::Expr::default();
+        column_ref.set_tp(tipb::ExprType::ColumnRef);
+        column_ref
+            .mut_field_type()
+            .set_tp(FieldTypeTp::LongLong as i32);
+        column_ref.mut_val().write_i64(offset).unwrap();
+        let mut literal = tipb::Expr::default();
+        literal.set_tp(tipb::ExprType::Int64);
+        literal.mut_val().write_i64(1).unwrap();
+        let mut expr = tipb::Expr::default();
+        expr.set_tp(tipb::ExprType::ScalarFunc);
+        expr.set_sig(tipb::ScalarFuncSig::EqInt);
+        expr.mut_children().push(column_ref);
+        expr.mut_children().push(literal);
+        (
+            expr,
+            ParseCtx {
+                columns: vec![column],
+            },
+        )
+    }
+
+    #[test]
+    fn test_filter_rejects_malformed_column_offsets() {
+        for offset in [-1, 1, i64::MAX] {
+            let (expr, ctx) = comparison(offset);
+            parse_ti_expr(&expr, &ctx).unwrap_err();
+        }
+        for len in 0..8 {
+            let (mut expr, ctx) = comparison(0);
+            expr.mut_children()[0].set_val(vec![0; len]);
+            parse_ti_expr(&expr, &ctx).unwrap_err();
+        }
+        let (mut expr, ctx) = comparison(-1);
+        expr.set_sig(tipb::ScalarFuncSig::IntIsNull);
+        expr.mut_children().truncate(1);
+        parse_ti_expr(&expr, &ctx).unwrap_err();
+    }
+
+    #[test]
+    fn test_scan_context_rejects_malformed_pushdown_filters() {
+        for partition in [false, true] {
+            let (expr, ctx) = comparison(-1);
+            let mut executor = tipb::Executor::default();
+            if partition {
+                executor.set_tp(tipb::ExecType::TypePartitionTableScan);
+                executor
+                    .mut_partition_table_scan()
+                    .set_columns(ctx.columns.into());
+                executor
+                    .mut_partition_table_scan()
+                    .mut_pushed_down_filter_conditions()
+                    .push(expr);
+            } else {
+                executor.set_tp(tipb::ExecType::TypeTableScan);
+                executor.mut_tbl_scan().set_columns(ctx.columns.into());
+                executor
+                    .mut_tbl_scan()
+                    .mut_pushed_down_filter_conditions()
+                    .push(expr);
+            }
+            TableScanCtx::new(executor, vec![])
+                .to_filter_operator()
+                .unwrap_err();
+        }
+    }
+
+    #[test]
+    fn test_filter_rejects_truncated_literals_and_invalid_arity() {
+        for unsigned in [false, true] {
+            for len in 0..8 {
+                let (mut expr, mut ctx) = comparison(0);
+                if unsigned {
+                    ctx.columns[0]
+                        .set_flag(tidb_query_datatype::FieldTypeFlag::UNSIGNED.bits() as i32);
+                }
+                expr.mut_children()[1].set_val(vec![0; len]);
+                parse_ti_expr(&expr, &ctx).unwrap_err();
+            }
+        }
+        let (mut expr, ctx) = comparison(0);
+        expr.mut_children().clear();
+        parse_ti_expr(&expr, &ctx).unwrap_err();
+        expr.set_sig(tipb::ScalarFuncSig::LogicalOr);
+        parse_ti_expr(&expr, &ctx).unwrap_err();
+    }
+
+    #[test]
+    fn test_filter_literal_decoding_rejects_truncated_fixed_width_payloads() {
+        for tp in [
+            tipb::ExprType::Int64,
+            tipb::ExprType::Uint64,
+            tipb::ExprType::Float32,
+            tipb::ExprType::Float64,
+            tipb::ExprType::MysqlTime,
+            tipb::ExprType::MysqlDuration,
+        ] {
+            let mut expr = tipb::Expr::default();
+            expr.set_tp(tp);
+            for len in 0..8 {
+                expr.set_val(vec![0; len]);
+                decode_literal_value(&expr).unwrap_err();
+            }
+            expr.set_val(vec![0; 8]);
+            assert_eq!(decode_literal_value(&expr).unwrap().unwrap().len(), 8);
+        }
+    }
+
+    #[test]
+    fn test_filter_preserves_supported_and_unprunable_expressions() {
+        let (mut expr, ctx) = comparison(0);
+        assert!(matches!(
+            parse_ti_expr(&expr, &ctx).unwrap().op,
+            FilterType::Equal
+        ));
+        expr.mut_children().swap(0, 1);
+        assert!(matches!(
+            parse_ti_expr(&expr, &ctx).unwrap().op,
+            FilterType::Equal
+        ));
+        expr.mut_children().swap(0, 1);
+        expr.mut_children()[1].set_tp(tipb::ExprType::String);
+        expr.mut_children()[1].set_val(b"x".to_vec());
+        assert!(matches!(
+            parse_ti_expr(&expr, &ctx).unwrap().op,
+            FilterType::Unsupported
+        ));
+        expr.set_sig(tipb::ScalarFuncSig::LikeSig);
+        assert!(matches!(
+            parse_ti_expr(&expr, &ctx).unwrap().op,
+            FilterType::Unsupported
+        ));
+        expr.set_sig(tipb::ScalarFuncSig::InInt);
+        expr.mut_children().truncate(1);
+        assert!(matches!(
+            parse_ti_expr(&expr, &ctx).unwrap().op,
+            FilterType::Unsupported
+        ));
+        expr.mut_children().clear();
+        parse_ti_expr(&expr, &ctx).unwrap_err();
+    }
+
+    #[test]
+    fn test_filter_retains_packs_for_forged_comparison_domains() {
+        let (mut expr, mut ctx) = comparison(0);
+        ctx.columns[0].set_flag(tidb_query_datatype::FieldTypeFlag::UNSIGNED.bits() as i32);
+        expr.mut_children()[1].set_tp(tipb::ExprType::Uint64);
+        expr.mut_children()[1].set_val(0x7ff8_0000_0000_0000u64.to_be_bytes().to_vec());
+        let op = parse_ti_expr(&expr, &ctx).unwrap();
+        let mut persisted = ColumnMeta::new(ColumnInfo::from(FieldTypeTp::Double), true);
+        let index = persisted.min_max.as_mut().unwrap();
+        index.push_value(&0f64.to_le_bytes());
+        index.push_value(&1f64.to_le_bytes());
+        index.push_has_null(false);
+        index.push_has_value(true);
+        // The literal's bits are NaN in the persisted floating-point domain.
+        // They must never reach field_cmp's floating-point comparison.
+        assert_eq!(
+            op.check_column_comparison(0, &persisted),
+            FilterOpResult::Some
+        );
+        persisted.col_info.set_tp(FieldTypeTp::LongLong as i32);
+        // Even equal physical widths cannot mix signed comparison domains.
+        assert_eq!(
+            op.check_column_comparison(0, &persisted),
+            FilterOpResult::Some
+        );
     }
 }
