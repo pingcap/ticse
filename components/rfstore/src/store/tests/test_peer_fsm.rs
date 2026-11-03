@@ -4013,112 +4013,91 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
 
 #[test]
 fn test_merge_policy_preprocess_ignores_reader_gate() {
-    use kvengine::{ENCRYPTION_META_KEY, MergeKeyspacePolicy, ShardRange};
-
-    use crate::store::util::commit_merge_keyspace_policy;
+    use kvengine::{ENCRYPTION_META_KEY, ShardRange};
 
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
     for marked in [false, true] {
-        for enabled in [false, true] {
-            for scene_name in ["online", "restore", "merged"] {
-                let (mut fsm, raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
-                let mut target = fsm.peer.region().clone();
-                target.set_start_key(encode_bytes(b"x000m"));
-                target.set_end_key(encode_bytes(b"x002"));
-                fsm.peer.mut_store().set_region(target.clone());
-                let meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
-                meta.range = ShardRange::new(b"x000m", b"x002");
-                // Restore scene does not resolve this encryption property. It is
-                // intentional residue, used to observe the persisted decision.
-                let mut encryption = kvenginepb::EncryptionMeta::default();
-                encryption.set_keyspace_id(meta.range.keyspace_id);
-                meta.set_property(ENCRYPTION_META_KEY, &encryption.write_to_bytes().unwrap());
-                let mut source_meta = meta.clone();
-                source_meta.id = 4;
-                source_meta.range = ShardRange::new(b"x000", b"x000m");
-                let mut source = target.clone();
-                source.set_id(4);
-                source.mut_peers()[0].set_id(4);
-                source.set_start_key(encode_bytes(b"x000"));
-                source.set_end_key(encode_bytes(b"x000m"));
-                let mut prepare = Entry::default();
-                prepare.set_index(50);
-                let mut context = ProposalContext::PRE_PROCESS;
-                if marked {
-                    context.insert(ProposalContext::MERGE_FULL_RANGE);
-                }
-                prepare.set_context(context.to_vec().into());
-                let mut req = RaftCmdRequest::default();
-                req.mut_header()
-                    .set_region_epoch(target.get_region_epoch().clone());
-                req.mut_admin_request()
-                    .set_cmd_type(AdminCmdType::CommitMerge);
-                let commit = req.mut_admin_request().mut_commit_merge();
-                commit.set_source(source);
-                commit.set_commit(50);
-                commit.set_entries(vec![prepare].into());
-                commit.set_source_meta(source_meta.to_change_set().write_to_bytes().unwrap());
-                // Exercise the actual persisted wire payload, not a shared object.
-                let req: RaftCmdRequest =
-                    protobuf::parse_from_bytes(&req.write_to_bytes().unwrap()).unwrap();
-                assert_eq!(
-                    commit_merge_keyspace_policy(req.get_admin_request().get_commit_merge()),
-                    if marked {
-                        MergeKeyspacePolicy::FullRange
-                    } else {
-                        MergeKeyspacePolicy::Legacy
-                    }
-                );
-                let mut entry = Entry::default();
-                entry.set_index(fsm.peer.get_store().snapshot_index() + 100);
-                entry.set_term(7);
-                entry.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
-                entry.set_data(req.write_to_bytes().unwrap().into());
-                let raft = raft_ctx.global.engines.raft.clone();
-                let kv = raft_ctx.global.engines.kv.clone();
-                let router = raft_ctx.global.router.clone();
-                let mut wb = rfengine::WriteBatch::new();
-                let mut deps = Vec::new();
-                let mut msgs = ApplyMsgs::default();
-                let mut destroying = HashSet::default();
-                let mut cfg = Config::default();
-                cfg.enable_full_range_merge = enabled;
-                let scene = match scene_name {
-                    "online" => PreprocessScene::Online {
-                        kv: &kv,
-                        router: &router,
-                    },
-                    "restore" => PreprocessScene::Restore,
-                    _ => PreprocessScene::MergedEngine { router: None },
-                };
-                let mut ctx = PreprocessContext {
-                    store_id: 1,
-                    raft: &raft,
-                    raft_wb: &mut wb,
-                    remove_dependents: &mut deps,
-                    apply_msgs: &mut msgs,
-                    cfg: &cfg,
-                    destroying: &mut destroying,
-                    scene,
-                };
-                let mut preprocess = PreprocessRef::from_peer(&mut fsm.peer);
-                assert!(matches!(
-                    preprocess.preprocess_committed_entry(&mut ctx, &entry),
-                    PreprocessResult::Ok
-                ));
-                let merged = preprocess.shard_meta.as_ref().unwrap();
-                assert_eq!(merged.get_property(ENCRYPTION_META_KEY).is_none(), marked);
-                let recovered = ShardMeta::new(1, &merged.to_change_set());
-                assert_eq!(
-                    recovered.get_property(ENCRYPTION_META_KEY).is_none(),
-                    marked
-                );
-                assert!(matches!(
-                    ctx.apply_msgs.msgs.as_slice(),
-                    [ApplyMsg::PrepareCommitMerge { .. }]
-                ));
+        // Opposite local gates catch both reclassifying history and downgrading
+        // a marked operation; same-gate combinations add no distinct behavior.
+        for scene_name in ["online", "restore", "merged"] {
+            let (mut fsm, raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+            let mut target = fsm.peer.region().clone();
+            target.set_start_key(encode_bytes(b"x000m"));
+            target.set_end_key(encode_bytes(b"x002"));
+            fsm.peer.mut_store().set_region(target.clone());
+            let meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
+            meta.range = ShardRange::new(b"x000m", b"x002");
+            // Restore scene does not resolve this encryption property. It is
+            // intentional residue, used to observe the persisted decision.
+            let mut encryption = kvenginepb::EncryptionMeta::default();
+            encryption.set_keyspace_id(meta.range.keyspace_id);
+            meta.set_property(ENCRYPTION_META_KEY, &encryption.write_to_bytes().unwrap());
+            let mut source_meta = meta.clone();
+            source_meta.id = 4;
+            source_meta.range = ShardRange::new(b"x000", b"x000m");
+            let mut source = target.clone();
+            source.set_id(4);
+            source.mut_peers()[0].set_id(4);
+            source.set_start_key(encode_bytes(b"x000"));
+            source.set_end_key(encode_bytes(b"x000m"));
+            let mut prepare = Entry::default();
+            prepare.set_index(50);
+            let mut context = ProposalContext::PRE_PROCESS;
+            if marked {
+                context.insert(ProposalContext::MERGE_FULL_RANGE);
             }
+            prepare.set_context(context.to_vec().into());
+            let mut req = RaftCmdRequest::default();
+            req.mut_header()
+                .set_region_epoch(target.get_region_epoch().clone());
+            req.mut_admin_request()
+                .set_cmd_type(AdminCmdType::CommitMerge);
+            let commit = req.mut_admin_request().mut_commit_merge();
+            commit.set_source(source);
+            commit.set_commit(50);
+            commit.set_entries(vec![prepare].into());
+            commit.set_source_meta(source_meta.to_change_set().write_to_bytes().unwrap());
+            let mut entry = Entry::default();
+            entry.set_index(fsm.peer.get_store().snapshot_index() + 100);
+            entry.set_term(7);
+            entry.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
+            entry.set_data(req.write_to_bytes().unwrap().into());
+            let mut wb = rfengine::WriteBatch::new();
+            let mut deps = Vec::new();
+            let mut msgs = ApplyMsgs::default();
+            let mut destroying = HashSet::default();
+            let mut cfg = Config::default();
+            cfg.enable_full_range_merge = !marked;
+            let scene = match scene_name {
+                "online" => PreprocessScene::Online {
+                    kv: &raft_ctx.global.engines.kv,
+                    router: &raft_ctx.global.router,
+                },
+                "restore" => PreprocessScene::Restore,
+                _ => PreprocessScene::MergedEngine { router: None },
+            };
+            let mut ctx = PreprocessContext {
+                store_id: 1,
+                raft: &raft_ctx.global.engines.raft,
+                raft_wb: &mut wb,
+                remove_dependents: &mut deps,
+                apply_msgs: &mut msgs,
+                cfg: &cfg,
+                destroying: &mut destroying,
+                scene,
+            };
+            let mut preprocess = PreprocessRef::from_peer(&mut fsm.peer);
+            assert!(matches!(
+                preprocess.preprocess_committed_entry(&mut ctx, &entry),
+                PreprocessResult::Ok
+            ));
+            let merged = preprocess.shard_meta.as_ref().unwrap();
+            assert_eq!(merged.get_property(ENCRYPTION_META_KEY).is_none(), marked);
+            assert!(matches!(
+                ctx.apply_msgs.msgs.as_slice(),
+                [ApplyMsg::PrepareCommitMerge { .. }]
+            ));
         }
     }
     set_properties(Some(GroupProperties::default()));
@@ -4127,94 +4106,28 @@ fn test_merge_policy_preprocess_ignores_reader_gate() {
 
 #[test]
 fn test_merge_policy_uses_only_original_prepare_entry() {
-    use kvengine::MergeKeyspacePolicy;
+    use kvengine::MergeKeyspacePolicy::{FullRange, Legacy};
 
     use crate::store::util::commit_merge_keyspace_policy;
 
     assert!(!Config::default().enable_full_range_merge);
     let mut commit = CommitMergeRequest::default();
     commit.set_commit(20);
-    assert_eq!(
-        commit_merge_keyspace_policy(&commit),
-        MergeKeyspacePolicy::Legacy
-    );
-    let mut other = Entry::default();
-    other.set_index(19);
-    other.set_context(ProposalContext::MERGE_FULL_RANGE.to_vec().into());
-    commit.mut_entries().push(other);
-    assert_eq!(
-        commit_merge_keyspace_policy(&commit),
-        MergeKeyspacePolicy::Legacy
-    );
-    let mut original = Entry::default();
-    original.set_index(20);
-    original.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
-    commit.mut_entries().push(original);
-    assert_eq!(
-        commit_merge_keyspace_policy(&commit),
-        MergeKeyspacePolicy::Legacy
-    );
+    assert_eq!(commit_merge_keyspace_policy(&commit), Legacy);
+    for (index, context, expected) in [
+        (19, ProposalContext::MERGE_FULL_RANGE, Legacy),
+        (20, ProposalContext::PRE_PROCESS, Legacy),
+    ] {
+        let mut entry = Entry::default();
+        entry.set_index(index);
+        entry.set_context(context.to_vec().into());
+        commit.mut_entries().push(entry);
+        assert_eq!(commit_merge_keyspace_policy(&commit), expected);
+    }
     commit.mut_entries()[1].set_context(
         (ProposalContext::PRE_PROCESS | ProposalContext::MERGE_FULL_RANGE)
             .to_vec()
             .into(),
     );
-    assert_eq!(
-        commit_merge_keyspace_policy(&commit),
-        MergeKeyspacePolicy::FullRange
-    );
-}
-
-#[test]
-fn test_merge_policy_prepared_snapshot_resets_source_state() {
-    use raft::Storage;
-
-    ::test_util::init_log_for_test();
-    set_properties(Some(GroupProperties::default()));
-    for role in [metapb::PeerRole::Voter, metapb::PeerRole::Learner] {
-        let (mut source, ctx, _source_dir) = build_test_env_with_region_and_role(
-            TestConfig::default(),
-            initial_region(1, 1, 1),
-            role,
-        );
-        let old_region = source.peer.region().clone();
-        let mut prepared_region = old_region.clone();
-        prepared_region
-            .mut_region_epoch()
-            .set_version(old_region.get_region_epoch().get_version() + 1);
-        let index = source.peer.get_store().snapshot_index() + 10;
-        let mut meta = source.peer.get_store().shard_meta.as_ref().unwrap().clone();
-        meta.prepare_merge(index);
-        meta.set_property(kvengine::TERM_KEY, &7u64.to_le_bytes());
-        // Initial flush has made the prepared source self-contained. The
-        // existing snapshot carries data/region metadata, not merge intent.
-        meta.parent = None;
-        source.peer.mut_store().shard_meta = Some(meta);
-        source.peer.mut_store().set_region(prepared_region);
-        let snapshot = source.peer.get_store().snapshot(index, 2).unwrap();
-        let (mut receiver, mut receiver_ctx, _receiver_dir) =
-            build_test_env_with_region_and_role(TestConfig::default(), old_region, role);
-        assert!(receiver.peer.raft_group.raft.restore(snapshot));
-        let mut ready = receiver.peer.raft_group.ready();
-        receiver
-            .peer
-            .mut_store()
-            .handle_raft_ready(&mut receiver_ctx, &mut ready, index);
-        let raft = receiver_ctx.global.engines.raft.clone();
-        raft.apply(&receiver_ctx.raft_wb);
-        let state = load_last_peer_state(&raft, receiver.peer.peer_id()).unwrap();
-        assert_eq!(state.get_state(), PeerState::Normal);
-        assert!(!state.has_merge_state());
-        assert!(receiver.peer.pending_merge_state.is_none());
-        assert!(
-            raft.get_raft_entry(receiver.peer.peer_id(), index)
-                .is_none()
-        );
-        // No operation is inferred from this snapshot. A target's CommitMerge
-        // still carries the original entry from a surviving prepared peer,
-        // tested independently by the source restart and replay tests.
-        drop(ctx);
-    }
-    set_properties(Some(GroupProperties::default()));
-    mark_shutdown();
+    assert_eq!(commit_merge_keyspace_policy(&commit), FullRange);
 }

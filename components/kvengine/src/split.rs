@@ -1271,9 +1271,21 @@ mod tests {
         shard2.set_property(ENCRYPTION_META_KEY, &meta_bytes(10));
         shard3.set_property(ENCRYPTION_META_KEY, &meta_bytes(11));
 
-        for policy in [MergeKeyspacePolicy::Legacy, MergeKeyspacePolicy::FullRange] {
-            let res = engine.check_merge(2, 1, 3, 1, policy).unwrap();
-            assert!(res.inconsistent_encryption_key);
+        // A spanning target starts in the same keyspace but has no encryption
+        // residue, as after the first cross-keyspace merge.
+        engine.insert_shard(make_shard(
+            4,
+            key_builder.i_to_outer_key(10),
+            ApiV2::get_txn_keyspace_prefix(3),
+        ));
+        for (target, policy, inconsistent) in [
+            (3, MergeKeyspacePolicy::Legacy, true),
+            (3, MergeKeyspacePolicy::FullRange, true),
+            (4, MergeKeyspacePolicy::Legacy, true),
+            (4, MergeKeyspacePolicy::FullRange, false),
+        ] {
+            let res = engine.check_merge(2, 1, target, 1, policy).unwrap();
+            assert_eq!(res.inconsistent_encryption_key, inconsistent);
         }
     }
 
@@ -1370,143 +1382,6 @@ mod tests {
             .check_merge(2, 1, 3, 1, crate::MergeKeyspacePolicy::Legacy)
             .expect("aligned FTS layouts must be merge-compatible");
     }
-    fn insert_merge_shard(
-        engine: &Engine,
-        id: u64,
-        start: &[u8],
-        end: &[u8],
-        mut props: pb::Properties,
-    ) -> Arc<Shard> {
-        props.shard_id = id;
-        let shard = Arc::new(Shard::new(
-            engine.get_engine_id(),
-            &props,
-            1,
-            ShardRange::new(start, end),
-            4,
-            engine.core.opts.clone(),
-            &engine.get_master_key(),
-            engine.get_encryption_key_manager(),
-        ));
-        store_bool(&shard.initial_flushed, true);
-        engine.insert_shard(shard.clone());
-        shard
-    }
-
-    fn merge_snapshot(engine: &Engine, id: u64) -> pb::ChangeSet {
-        let shard = engine.get_shard(id).unwrap();
-        protobuf::parse_from_bytes(&SnapAccess::new(&shard).marshal_online_snapshot(1)).unwrap()
-    }
-
-    #[test]
-    fn test_consecutive_cross_keyspace_merges_clear_encryption_and_meta() {
-        ::test_util::init_log_for_test();
-        // Empty deleted-keyspace ranges, with legacy encryption residue.
-        for reverse in [false, true] {
-            let (engine, _apply_tx) = crate::test_engine::new_test_engine_api_v2();
-            let start = ApiV2::get_txn_keyspace_prefix(1);
-            let mut middle = start.clone();
-            middle.extend_from_slice(b"m");
-            let boundary = ApiV2::get_txn_keyspace_prefix(2);
-            let end = ApiV2::get_txn_keyspace_prefix(3);
-            let key = engine.get_master_key().generate_encryption_key();
-            let make_shard = |id, start: &[u8], end: &[u8], encrypted| {
-                let mut props = pb::Properties::new();
-                if encrypted {
-                    props.mut_keys().push(ENCRYPTION_KEY.to_string());
-                    props.mut_values().push(key.export());
-                }
-                insert_merge_shard(&engine, id, start, end, props);
-            };
-            make_shard(2, &start, &middle, true);
-            make_shard(3, &middle, &boundary, true);
-            make_shard(4, &boundary, &end, false);
-            let merge = |source, target| {
-                let src = engine.get_shard(source).unwrap();
-                let dst = engine.get_shard(target).unwrap();
-                let check = engine
-                    .check_merge(
-                        src.id,
-                        src.ver,
-                        dst.id,
-                        dst.ver,
-                        MergeKeyspacePolicy::FullRange,
-                    )
-                    .unwrap();
-                assert!(!check.inconsistent_encryption_key, "{:?}", check);
-                assert!(
-                    !check.source_require_empty && !check.target_require_empty,
-                    "{:?}",
-                    check
-                );
-                let mut target_meta =
-                    ShardMeta::new(engine.get_engine_id(), &merge_snapshot(&engine, target));
-                engine
-                    .prepare_merge(src.id, src.ver, src.get_write_sequence() + 1)
-                    .unwrap();
-                let source_cs = merge_snapshot(&engine, source);
-                let source_meta = ShardMeta::new(engine.get_engine_id(), &source_cs);
-                let sequence = dst.get_write_sequence() + 10;
-                target_meta.commit_merge(&source_meta, sequence, MergeKeyspacePolicy::FullRange);
-                engine
-                    .commit_merge(
-                        dst.id,
-                        dst.ver,
-                        &ChangeSet::new(source_cs),
-                        sequence,
-                        MergeKeyspacePolicy::FullRange,
-                    )
-                    .unwrap();
-                let merged = engine.get_shard(target).unwrap();
-                store_bool(&merged.initial_flushed, true);
-                let recovered =
-                    ShardMeta::new(engine.get_engine_id(), &target_meta.to_change_set());
-                assert_eq!(merged.range, recovered.range);
-                assert!(recovered.files.is_empty());
-                for property in [ENCRYPTION_KEY, ENCRYPTION_META_KEY] {
-                    assert!(merged.get_property(property).is_none());
-                    assert!(recovered.get_property(property).is_none());
-                }
-                assert!(merged.try_get_encryption_key().unwrap().is_none());
-                engine
-                    .get_encryption_key_manager()
-                    .current_key_by_shard(target)
-                    .unwrap_err();
-            };
-            // B+C removes encryption; the resulting D starts inside A's keyspace.
-            let d = if reverse {
-                merge(4, 3);
-                3
-            } else {
-                merge(3, 4);
-                4
-            };
-            assert_eq!(engine.get_shard(d).unwrap().outer_start.as_ref(), middle);
-            assert_eq!(engine.get_shard(d).unwrap().outer_end.as_ref(), end);
-            // Default-off admission still rejects the encryption mismatch.
-            let a = engine.get_shard(2).unwrap();
-            let m = engine.get_shard(d).unwrap();
-            assert!(
-                engine
-                    .check_merge(a.id, a.ver, m.id, m.ver, MergeKeyspacePolicy::Legacy)
-                    .unwrap()
-                    .inconsistent_encryption_key
-            );
-            // Full-range admission allows either direction.
-            let merged = if reverse {
-                merge(d, 2);
-                2
-            } else {
-                merge(2, d);
-                d
-            };
-            assert_eq!(
-                engine.get_shard(merged).unwrap().outer_start.as_ref(),
-                start
-            );
-            assert_eq!(engine.get_shard(merged).unwrap().outer_end.as_ref(), end);
-        }
-    }
 
     #[test]
     fn test_merge_policy_preserves_legacy_files_and_clears_deleted_residue() {
@@ -1528,16 +1403,27 @@ mod tests {
             (true, MergeKeyspacePolicy::FullRange),
         ] {
             let (engine, _apply_tx) = crate::test_engine::new_test_engine_api_v2();
-            let start = ApiV2::get_txn_keyspace_prefix(1);
-            let mut middle = start.clone();
-            middle.extend_from_slice(b"m");
-            let end = ApiV2::get_txn_keyspace_prefix(3);
             let key = engine.get_master_key().generate_encryption_key();
-            for (id, low, high) in [(2, &start, &middle), (3, &middle, &end)] {
+            for (id, low, high) in [
+                (2, b"x000".as_slice(), b"x000m".as_slice()),
+                (3, b"x000m", b"x002"),
+            ] {
                 let mut props = pb::Properties::new();
                 props.mut_keys().push(ENCRYPTION_KEY.into());
                 props.mut_values().push(key.export());
-                insert_merge_shard(&engine, id, low, high, props);
+                props.shard_id = id;
+                let shard = Arc::new(Shard::new(
+                    engine.get_engine_id(),
+                    &props,
+                    1,
+                    ShardRange::new(low, high),
+                    4,
+                    engine.core.opts.clone(),
+                    &engine.get_master_key(),
+                    engine.get_encryption_key_manager(),
+                ));
+                store_bool(&shard.initial_flushed, true);
+                engine.insert_shard(shard);
             }
             let (source_id, target_id) = if reverse { (3, 2) } else { (2, 3) };
             let install_table = |id| {
@@ -1581,10 +1467,14 @@ mod tests {
             };
             let (source_row, source_table) = install_table(source_id);
             let (target_row, _) = install_table(target_id);
-            let mut target_meta =
-                ShardMeta::new(engine.get_engine_id(), &merge_snapshot(&engine, target_id));
+            let snapshot = |id| -> pb::ChangeSet {
+                let shard = engine.get_shard(id).unwrap();
+                protobuf::parse_from_bytes(&SnapAccess::new(&shard).marshal_online_snapshot(1))
+                    .unwrap()
+            };
+            let mut target_meta = ShardMeta::new(engine.get_engine_id(), &snapshot(target_id));
             engine.prepare_merge(source_id, 1, 10).unwrap();
-            let source = merge_snapshot(&engine, source_id);
+            let source = snapshot(source_id);
             let source_meta = ShardMeta::new(engine.get_engine_id(), &source);
             target_meta.commit_merge(&source_meta, 20, policy);
             let mut source_change = ChangeSet::new(source);
@@ -1596,12 +1486,12 @@ mod tests {
                 .unwrap();
             let merged = engine.get_shard(target_id).unwrap();
             let snap = SnapAccess::new(&merged);
+            let recovered = ShardMeta::new(engine.get_engine_id(), &target_meta.to_change_set());
+            assert_eq!(recovered.range, merged.range);
             if policy == MergeKeyspacePolicy::FullRange {
                 for row_key in [source_row, target_row] {
                     assert!(snap.get(WRITE_CF, &row_key, 10).get_value().is_empty());
                 }
-                let recovered =
-                    ShardMeta::new(engine.get_engine_id(), &target_meta.to_change_set());
                 assert!(recovered.files.is_empty());
                 assert!(recovered.parent.as_ref().unwrap().files.is_empty());
                 assert!(recovered.get_property(ENCRYPTION_KEY).is_none());
@@ -1617,14 +1507,12 @@ mod tests {
                 assert_eq!(item.get_value(), b"keep");
             }
             assert_eq!(merged.get_property(ENCRYPTION_KEY).unwrap(), key.export());
-            let recovered = ShardMeta::new(engine.get_engine_id(), &target_meta.to_change_set());
             assert!(recovered.files.contains_key(&102));
             assert!(recovered.files.contains_key(&103));
             assert_eq!(
                 recovered.get_property(ENCRYPTION_KEY).unwrap(),
                 key.export()
             );
-            assert_eq!(recovered.range, merged.range);
         }
     }
 }

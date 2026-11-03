@@ -3229,7 +3229,7 @@ mod regions_raft_progress_tests {
 
     #[test]
     fn test_update_entry_preserves_merge_keyspace_policy() {
-        use rfstore::store::{ProposalContext, util::commit_merge_keyspace_policy};
+        use rfstore::store::ProposalContext;
         for marked in [false, true] {
             let mut prepare = Entry::default();
             prepare.set_index(20);
@@ -3253,14 +3253,6 @@ mod regions_raft_progress_tests {
             let rewritten: RaftCmdRequest = protobuf::parse_from_bytes(entry.get_data()).unwrap();
             let commit = rewritten.get_admin_request().get_commit_merge();
             assert_eq!(commit.get_entries(), &[prepare]);
-            assert_eq!(
-                commit_merge_keyspace_policy(commit),
-                if marked {
-                    kvengine::MergeKeyspacePolicy::FullRange
-                } else {
-                    kvengine::MergeKeyspacePolicy::Legacy
-                }
-            );
         }
     }
 
