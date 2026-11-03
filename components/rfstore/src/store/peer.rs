@@ -253,6 +253,8 @@ bitflags! {
         const PREPARE_MERGE  = 0b0000_0100;
         const PRE_PROCESS    = 0b0000_1000;
         const ENCRYPTED      = 0b0001_0000;
+        // Persisted on PrepareMerge and carried by CommitMerge.entries.
+        const MERGE_FULL_RANGE = 0b0010_0000;
     }
 }
 
@@ -3365,7 +3367,11 @@ impl PreprocessRef<'_> {
         let source_meta_bytes = commit_merge.get_source_meta();
         source.merge_from_bytes(source_meta_bytes).unwrap();
         let source_meta = ShardMeta::new(self.peer.store_id, &source);
-        new_meta.commit_merge(&source_meta, entry.index);
+        new_meta.commit_merge(
+            &source_meta,
+            entry.index,
+            super::util::commit_merge_keyspace_policy(commit_merge),
+        );
         new_meta.set_property(TERM_KEY, &entry.term.to_le_bytes());
         let merged_region = new_merged_region(source_region, self.get_preprocessed_region());
         self.update_meta_on_version_change(ctx, &new_meta, &merged_region, None);
@@ -4666,6 +4672,9 @@ impl Peer {
                 AdminCmdType::PrepareMerge => {
                     self.pre_propose_prepare_merge(raft_ctx, req)?;
                     ctx.insert(ProposalContext::PRE_PROCESS);
+                    if raft_ctx.cfg.enable_full_range_merge {
+                        ctx.insert(ProposalContext::MERGE_FULL_RANGE);
+                    }
                 }
                 AdminCmdType::CommitMerge | AdminCmdType::RollbackMerge => {
                     ctx.insert(ProposalContext::PRE_PROCESS);

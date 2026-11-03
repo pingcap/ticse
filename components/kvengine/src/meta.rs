@@ -8,9 +8,8 @@ use std::{
     iter::Iterator,
 };
 
-use api_version::{
-    ApiV2,
-    api_v2::{KEYSPACE_PREFIX_LEN, is_one_or_multi_whole_keyspace_range, is_whole_keyspace_range},
+use api_version::api_v2::{
+    KEYSPACE_PREFIX_LEN, is_one_or_multi_whole_keyspace_range, is_whole_keyspace_range,
 };
 use bytes::{Buf, Bytes};
 use fail::fail_point;
@@ -1907,18 +1906,28 @@ impl ShardMeta {
         self.seq = sequence;
     }
 
-    pub fn commit_merge(&mut self, source: &ShardMeta, sequence: u64) {
+    pub fn commit_merge(
+        &mut self,
+        source: &ShardMeta,
+        sequence: u64,
+        policy: crate::MergeKeyspacePolicy,
+    ) {
         // If the regions are not belong to the same keyspace, reset the encryption_key
         // property.
-        let belongs_to_same_keyspace =
-            ApiV2::is_belongs_to_same_keyspace(&source.range.outer_start, &self.range.outer_start);
+        let belongs_to_same_keyspace = policy.belongs_to_same_keyspace(
+            (&source.range.outer_start, &source.range.outer_end),
+            (&self.range.outer_start, &self.range.outer_end),
+        );
         if !belongs_to_same_keyspace {
             self.del_property(ENCRYPTION_KEY);
             self.del_property(ENCRYPTION_META_KEY);
         }
 
-        let (clear_source, clear_target) =
-            need_clear_region_data_on_merge(&source.range.outer_start, &self.range.outer_start);
+        let (clear_source, clear_target) = need_clear_region_data_on_merge(
+            &source.range.outer_start,
+            &self.range.outer_start,
+            belongs_to_same_keyspace,
+        );
 
         // Include the max_ts and source files in the parent for future initial flush.
         self.max_ts = std::cmp::max(self.max_ts, source.max_ts);
@@ -2687,6 +2696,7 @@ mod tests {
         sync::Arc,
     };
 
+    use api_version::ApiV2;
     use kvenginepb::fts::FullTextIndexFieldDef;
     use tidb_query_datatype::codec::table::encode_row_key;
 
@@ -3835,7 +3845,7 @@ mod tests {
             .fts_l2_files
             .push(new_fts_ded_info(8600, table_id + 1, 60, 95));
 
-        target.commit_merge(&source, 500);
+        target.commit_merge(&source, 500, crate::MergeKeyspacePolicy::Legacy);
 
         assert!(target.fts_indexes.contains(&(table_id, 1)));
         assert!(target.fts_indexes.contains(&(table_id, 2)));
@@ -3890,7 +3900,11 @@ mod tests {
 
         // A source on the left moves the merged start into the source keyspace.
         let mut target = whole_keyspace_meta(43, 20);
-        target.commit_merge(&whole_keyspace_meta(42, 30), 500);
+        target.commit_merge(
+            &whole_keyspace_meta(42, 30),
+            500,
+            crate::MergeKeyspacePolicy::Legacy,
+        );
         assert_eq!(
             target.range,
             ShardRange::new(
@@ -3902,7 +3916,11 @@ mod tests {
 
         // A source on the right keeps the target keyspace.
         let mut target = whole_keyspace_meta(42, 20);
-        target.commit_merge(&whole_keyspace_meta(43, 30), 500);
+        target.commit_merge(
+            &whole_keyspace_meta(43, 30),
+            500,
+            crate::MergeKeyspacePolicy::Legacy,
+        );
         assert_eq!(
             target.range,
             ShardRange::new(

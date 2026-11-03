@@ -654,6 +654,7 @@ fn test_commit_merge_left_source_updates_keyspace_id() {
             target_shard.ver,
             &prepared_cs,
             target_shard.get_write_sequence() + 1,
+            crate::MergeKeyspacePolicy::Legacy,
         )
         .unwrap();
 

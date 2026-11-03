@@ -3228,6 +3228,43 @@ mod regions_raft_progress_tests {
     }
 
     #[test]
+    fn test_update_entry_preserves_merge_keyspace_policy() {
+        use rfstore::store::{ProposalContext, util::commit_merge_keyspace_policy};
+        for marked in [false, true] {
+            let mut prepare = Entry::default();
+            prepare.set_index(20);
+            let mut context = ProposalContext::PRE_PROCESS;
+            if marked {
+                context.insert(ProposalContext::MERGE_FULL_RANGE);
+            }
+            prepare.set_context(context.to_vec().into());
+            let mut cmd = RaftCmdRequest::default();
+            cmd.mut_header().set_region_id(2);
+            let admin = cmd.mut_admin_request();
+            admin.set_cmd_type(kvproto::raft_cmdpb::AdminCmdType::CommitMerge);
+            let commit = admin.mut_commit_merge();
+            commit.set_commit(20);
+            commit.mut_source().set_id(1);
+            commit.set_entries(vec![prepare.clone()].into());
+            let mut entry = Entry::default();
+            entry.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
+            entry.set_data(cmd.write_to_bytes().unwrap().into());
+            update_entry(&mut entry, 42).unwrap();
+            let rewritten: RaftCmdRequest = protobuf::parse_from_bytes(entry.get_data()).unwrap();
+            let commit = rewritten.get_admin_request().get_commit_merge();
+            assert_eq!(commit.get_entries(), &[prepare]);
+            assert_eq!(
+                commit_merge_keyspace_policy(commit),
+                if marked {
+                    kvengine::MergeKeyspacePolicy::FullRange
+                } else {
+                    kvengine::MergeKeyspacePolicy::Legacy
+                }
+            );
+        }
+    }
+
+    #[test]
     fn test_regions_raft_progress_update_prefers_last_preprocessed_index() {
         let mut progress = RegionsRaftProgress::default();
 

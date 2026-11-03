@@ -1516,6 +1516,10 @@ Why:
 
 - Merge combines source and target shard data and properties.
 - Data can be cleared for source or target when keyspace boundaries differ.
+- `MergeKeyspacePolicy` must be supplied consistently to admission, metadata,
+  and live merge. Legacy logs retain start-only classification; FullRange
+  requires both complete ranges to fit one transaction keyspace. Neither apply
+  nor recovery may select policy from the current local configuration.
 - Range bounds are updated to cover both shards.
 - Base version is advanced to be higher than both source and target.
 

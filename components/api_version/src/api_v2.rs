@@ -209,6 +209,36 @@ impl ApiV2 {
         }
     }
 
+    /// Whether both complete outer-key ranges fit in one transaction keyspace.
+    /// End keys are exclusive; an empty end is unbounded. Non-transaction
+    /// ranges retain the legacy API v1/Raw classification.
+    pub fn ranges_belong_to_same_keyspace(
+        first_range: (&[u8], &[u8]),
+        second_range: (&[u8], &[u8]),
+    ) -> bool {
+        match (
+            Self::get_keyspace_prefix(first_range.0),
+            Self::get_keyspace_prefix(second_range.0),
+        ) {
+            (Some(mut first_prefix), Some(second_prefix)) => {
+                if first_prefix != second_prefix {
+                    return false;
+                }
+                let next_prefix = (first_prefix.get_u32() + 1).to_be_bytes();
+                // The largest transaction keyspace ends at the next key mode.
+                let upper = if next_prefix[0] == first_range.0[0] {
+                    next_prefix.as_slice()
+                } else {
+                    &next_prefix[..1]
+                };
+                let within = |(start, end): (&[u8], &[u8])| start < end && end <= upper;
+                within(first_range) && within(second_range)
+            }
+            (Some(_), None) | (None, Some(_)) => false,
+            (None, None) => true,
+        }
+    }
+
     #[inline]
     pub fn is_txn_key(key: &[u8]) -> bool {
         key.len() >= KEYSPACE_PREFIX_LEN && key[0] == TXN_KEY_PREFIX
@@ -439,6 +469,52 @@ mod tests {
                 cover_whole,
                 "case {}",
                 i
+            );
+        }
+    }
+
+    #[test]
+    fn test_merge_full_keyspace_ranges() {
+        let cases: &[(&[u8], &[u8], &[u8], &[u8], bool)] = &[
+            (b"x000a", b"x000m", b"x000m", b"x001", true),
+            (b"x000a", b"x000m", b"x000m", b"x002", false),
+            (b"x000", b"x001", b"x001", b"x002", false),
+            (b"x000", b"x000m", b"x000m", b"", false),
+            (b"x000m", b"x000a", b"x000m", b"x001", false),
+            (b"x000m", b"x000m", b"x000m", b"x001", false),
+            (
+                b"x\xff\xff\xff",
+                b"x\xff\xff\xffm",
+                b"x\xff\xff\xffm",
+                b"y",
+                true,
+            ),
+            (
+                b"x\xff\xff\xff",
+                b"x\xff\xff\xffm",
+                b"x\xff\xff\xffm",
+                b"y\x00",
+                false,
+            ),
+            (
+                b"x\x00\x00\x00",
+                b"x\x00\x00\x00m",
+                b"x\x00\x00\x00m",
+                b"x\x00\x00\x01",
+                true,
+            ),
+            (b"r000", b"r001", b"r001", b"r002", true),
+            (b"", b"t", b"t", b"", true),
+            (b"t", b"x000", b"x000", b"x001", false),
+        ];
+        for &(a, b, c, d, expected) in cases {
+            assert_eq!(
+                ApiV2::ranges_belong_to_same_keyspace((a, b), (c, d)),
+                expected
+            );
+            assert_eq!(
+                ApiV2::ranges_belong_to_same_keyspace((c, d), (a, b)),
+                expected
             );
         }
     }

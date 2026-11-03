@@ -47,6 +47,26 @@ use crate::{
 pub static NORMAL_REQ_CHECK_VER: bool = true;
 pub static NORMAL_REQ_CHECK_CONF_VER: bool = false;
 
+/// Read the source's original decision, including during retries, replay and
+/// configuration rollback. Legacy logs without the bit keep start-only
+/// semantics. schedule_merge always includes the original PrepareMerge entry,
+/// protected by pending-merge log retention. No local source lookup is needed
+/// by a consumer.
+pub fn commit_merge_keyspace_policy(
+    request: &kvproto::raft_cmdpb::CommitMergeRequest,
+) -> kvengine::MergeKeyspacePolicy {
+    let full_range = request.get_entries().iter().any(|entry| {
+        entry.index == request.commit
+            && ProposalContext::from_bytes(entry.get_context())
+                .contains(ProposalContext::MERGE_FULL_RANGE)
+    });
+    if full_range {
+        kvengine::MergeKeyspacePolicy::FullRange
+    } else {
+        kvengine::MergeKeyspacePolicy::Legacy
+    }
+}
+
 pub fn check_region_epoch(
     req: &RaftCmdRequest,
     region: &metapb::Region,

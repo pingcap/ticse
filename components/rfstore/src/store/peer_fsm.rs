@@ -1943,7 +1943,12 @@ impl<'a> PeerMsgHandler<'a> {
             let target_id = target_region.get_id();
             let target_version = target_region.get_region_epoch().get_version();
             let kv = &self.ctx.global.engines.kv;
-            let check_result = kv.check_merge(id, version, target_id, target_version)?;
+            let policy = if self.ctx.cfg.enable_full_range_merge {
+                kvengine::MergeKeyspacePolicy::FullRange
+            } else {
+                kvengine::MergeKeyspacePolicy::Legacy
+            };
+            let check_result = kv.check_merge(id, version, target_id, target_version, policy)?;
 
             info!("check_merge_proposal, {:?}", check_result);
             let CheckMergeResult {
@@ -2063,9 +2068,15 @@ impl<'a> PeerMsgHandler<'a> {
                 InnerKey::from_outer_end_key(target_meta.range.outer_end.as_ref()),
                 true,
             );
+            let policy = super::util::commit_merge_keyspace_policy(admin_req.get_commit_merge());
+            let same_keyspace = policy.belongs_to_same_keyspace(
+                (source_snap.get_outer_start(), source_snap.get_outer_end()),
+                (&target_meta.range.outer_start, &target_meta.range.outer_end),
+            );
             let (clear_source, clear_target) = kvengine::need_clear_region_data_on_merge(
                 source_snap.get_outer_start(),
                 target_meta.range.outer_start.as_ref(),
+                same_keyspace,
             );
             if !clear_source
                 && !clear_target
@@ -4062,6 +4073,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn schedule_merge(&mut self, store_meta: &mut StoreMeta) -> Result<()> {
+        fail_point!("on_schedule_merge_wait", |_| Ok(()));
         fail_point!("on_schedule_merge_error", |_| {
             // Return error to trigger rollback merge.
             Err(box_err!("on_schedule_merge_error failpoint"))

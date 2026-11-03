@@ -387,6 +387,12 @@ pub struct Config {
     #[online_config(skip)]
     pub messages_per_tick: usize,
 
+    /// Admit merges using complete keyspace ranges. Enable only after all Raft,
+    /// WAL and backup/restore readers support the new PrepareMerge context bit.
+    /// Disabling stops new operations; in-flight merges retain their policy.
+    #[online_config(skip)]
+    pub enable_full_range_merge: bool,
+
     /// Max log gap allowed to propose merge.
     #[online_config(hidden)]
     pub merge_max_log_gap: u64,
@@ -839,6 +845,7 @@ impl Default for Config {
             messages_per_tick: 4096,
             merge_max_log_gap: 10,
             merge_check_tick_interval: ReadableDuration::secs(2),
+            enable_full_range_merge: false,
             use_delete_range: false,
             cleanup_import_sst_interval: ReadableDuration::minutes(10),
             store_io_pool_size: 0,

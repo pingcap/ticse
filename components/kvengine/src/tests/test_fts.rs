@@ -2004,6 +2004,7 @@ fn test_fts_split_merge() {
             shard_high.ver,
             &prepared_cs,
             shard_high.get_write_sequence() + 1,
+            crate::MergeKeyspacePolicy::Legacy,
         )
         .unwrap();
     let merged_data = engine.get_shard(shard_high.id).unwrap().get_data();
@@ -2274,6 +2275,7 @@ fn test_fts_merge_keeps_source_unindexed_columnar_l0_pending() {
             target_ver,
             &prepared_cs,
             target_shard.get_write_sequence() + 1,
+            crate::MergeKeyspacePolicy::Legacy,
         )
         .unwrap();
 

@@ -399,3 +399,82 @@ fn prewrite_on_leader(
     }
     panic!("failed to prewrite key {:?} in region {}", key, region_id);
 }
+
+#[test]
+fn test_merge_policy_survives_prepared_source_restart_and_gate_disable() {
+    use rfstore::store::ProposalContext;
+
+    for enabled in [false, true] {
+        let nodes = alloc_node_id_vec(3);
+        let mut cluster = ServerCluster::new(nodes.clone(), move |_, cfg| {
+            cfg.raft_store.enable_full_range_merge = enabled;
+        });
+        cluster.wait_region_replicated(&[], 3);
+        cluster.get_pd_client().disable_default_operator();
+        let mut client = cluster.new_client();
+        client.split(&i_to_key(0));
+        client.split(&i_to_key(5));
+        client.split(&i_to_key(10));
+        cluster.wait_pd_region_count(4);
+        client.put_kv(0..10, i_to_key, i_to_val);
+        let source = client.get_region_by_key(&i_to_key(0));
+        let source_peers: Vec<_> = nodes
+            .iter()
+            .map(|&node| {
+                let peer = source
+                    .peers
+                    .iter()
+                    .find(|peer| peer.get_store_id() == cluster.get_store_id(node))
+                    .unwrap();
+                (node, peer.get_id())
+            })
+            .collect();
+        fail::cfg("on_schedule_merge_wait", "return").unwrap();
+        assert!(try_wait(
+            || {
+                client.try_merge(&i_to_key(0), &i_to_key(5));
+                source_peers.iter().all(|&(node, peer)| {
+                    load_last_peer_state(&cluster.get_rfengine(node), peer)
+                        .is_some_and(|state| state.get_state() == PeerState::Merging)
+                })
+            },
+            30
+        ));
+        let mut prepare_entries = Vec::new();
+        for &(node, peer) in &source_peers {
+            let raft = cluster.get_rfengine(node);
+            let state = load_last_peer_state(&raft, peer).unwrap();
+            let index = state.get_merge_state().get_commit();
+            let entry = raft.get_raft_entry(peer, index).unwrap();
+            assert_eq!(
+                ProposalContext::from_bytes(entry.get_context())
+                    .contains(ProposalContext::MERGE_FULL_RANGE),
+                enabled
+            );
+            prepare_entries.push(entry);
+        }
+        // All prepared peers restart with new admission disabled. No fresh Prepare
+        // is sent: the original pending operation must complete with its old bit.
+        for &node in &nodes {
+            cluster.stop_node(node);
+        }
+        for &node in &nodes {
+            cluster.start_node(node, |_, cfg| {
+                cfg.raft_store.enable_full_range_merge = false
+            });
+        }
+        for ((node, peer), original) in source_peers.iter().zip(&prepare_entries) {
+            let raft = cluster.get_rfengine(*node);
+            let state = load_last_peer_state(&raft, *peer).unwrap();
+            assert_eq!(state.get_state(), PeerState::Merging);
+            assert_eq!(
+                raft.get_raft_entry(*peer, original.index).unwrap(),
+                *original
+            );
+        }
+        fail::remove("on_schedule_merge_wait");
+        cluster.wait_pd_region_count(3);
+        client.verify_data_with_ref_store();
+        cluster.stop();
+    }
+}

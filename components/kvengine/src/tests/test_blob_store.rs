@@ -528,7 +528,7 @@ fn test_mapped_blob_refs_survive_split_and_reject_conflicting_merge() {
     let mut target_meta = child_metas.remove(0);
     assert_eq!(source_meta.blob_id_map, meta.blob_id_map);
     assert_eq!(target_meta.blob_id_map, meta.blob_id_map);
-    target_meta.commit_merge(&source_meta, 11);
+    target_meta.commit_merge(&source_meta, 11, crate::MergeKeyspacePolicy::Legacy);
     assert_eq!(target_meta.blob_id_map, meta.blob_id_map);
 
     let mut cs = pb::ChangeSet::new();
@@ -544,7 +544,13 @@ fn test_mapped_blob_refs_survive_split_and_reject_conflicting_merge() {
     source.initial_flushed.store(true, Ordering::Release);
     target.initial_flushed.store(true, Ordering::Release);
     engine
-        .check_merge(source.id, source.ver, target.id, target.ver)
+        .check_merge(
+            source.id,
+            source.ver,
+            target.id,
+            target.ver,
+            crate::MergeKeyspacePolicy::Legacy,
+        )
         .unwrap();
 
     // Another copy of the same source reference cannot silently replace it.
@@ -557,7 +563,13 @@ fn test_mapped_blob_refs_survive_split_and_reject_conflicting_merge() {
     builder.set_blob_tbls(tables);
     source.set_data(builder.build());
     engine
-        .check_merge(source.id, source.ver, target.id, target.ver)
+        .check_merge(
+            source.id,
+            source.ver,
+            target.id,
+            target.ver,
+            crate::MergeKeyspacePolicy::Legacy,
+        )
         .unwrap_err();
 }
 

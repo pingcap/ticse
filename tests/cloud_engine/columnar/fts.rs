@@ -460,6 +460,7 @@ fn assert_check_merge_rejects_inconsistent_fts(
         left_shard.ver,
         right_region_id,
         right_shard.ver,
+        kvengine::MergeKeyspacePolicy::Legacy,
     ) {
         Err(kvengine::Error::CheckMerge(msg)) => {
             assert!(

@@ -1924,6 +1924,7 @@ impl Applier {
             region_ver,
             &source_tables,
             ctx.exec_log_index,
+            super::util::commit_merge_keyspace_policy(request.get_commit_merge()),
         )?;
         let source = request.get_commit_merge().get_source().clone();
         let region = new_merged_region(&source, &self.region);

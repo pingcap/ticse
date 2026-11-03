@@ -890,6 +890,17 @@ Merge flow (high level).
 - `pre_propose_prepare_merge` enforces log gap checks.
 - Merge requires sibling regions and identical peer sets.
 - `kvengine::Engine::check_merge` validates shard compatibility.
+- `enable-full-range-merge` is a default-off startup admission gate. Enable
+  it only after all Raft, WAL and backup/restore readers understand
+  `ProposalContext::MERGE_FULL_RANGE`. PrepareMerge records that bit; the
+  original entry travels in CommitMerge.entries. Target checks, preprocess and
+  apply read the nested entry even when their gate is off. Unmarked history
+  keeps legacy semantics; disabling the gate does not permit binary downgrade.
+- Pending merge log retention and persisted MergeState preserve the Prepare
+  entry across source restart. A source snapshot resets local merge state to
+  Normal, so that replica does not reconstruct an intent from snapshot ranges.
+  Surviving prepared peers still send the original entry to the target; a fresh
+  Prepare chooses a fresh policy. Target replay needs no local source log.
 - Overbound data triggers trim operations instead of merging.
 - Unconverted L0s block merges to avoid incorrect data layout.
 - Txn file locks block merges for safety.
