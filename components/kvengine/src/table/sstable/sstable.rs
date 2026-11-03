@@ -2,6 +2,7 @@
 
 use std::{
     cmp::Ordering,
+    convert::TryFrom,
     fmt,
     future::Future,
     ops::Deref,
@@ -1403,7 +1404,7 @@ pub(crate) fn validate_checksum(file_id: u64, data: &[u8], footer: &Footer) -> R
             "data is too short",
         )));
     }
-    let checksum_type: ChecksumType = footer.checksum_type.into();
+    let checksum_type = ChecksumType::try_from(footer.checksum_type)?;
     let checksum = LittleEndian::read_u32(data);
     let content = &data[4..];
     let got_checksum = checksum_type.checksum(content);
@@ -1774,7 +1775,9 @@ mod tests {
     }
 
     fn rewrite_test_checksum(data: &mut [u8], start: usize, end: usize, checksum_type: u8) {
-        let checksum = ChecksumType::from(checksum_type).checksum(&data[start + 4..end]);
+        let checksum = ChecksumType::try_from(checksum_type)
+            .unwrap()
+            .checksum(&data[start + 4..end]);
         LittleEndian::write_u32(&mut data[start..start + 4], checksum);
     }
 

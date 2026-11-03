@@ -1,6 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    convert::TryFrom,
     fmt::Debug,
     sync::{Arc, RwLock},
 };
@@ -138,7 +139,7 @@ impl DedicatedFileFooter {
         // Read fields according to the format specification
         let format = data.get_u8(); // 1 byte: format version
         let checksum_type_value = data.get_u8(); // 1 byte: checksum type
-        let checksum_type = ChecksumType::from(checksum_type_value);
+        let checksum_type = ChecksumType::try_from(checksum_type_value)?;
         data.advance(6); // 6 bytes: reserved
         let checksum_footer = data.get_u32_le(); // 4 bytes: checksum of footer
         let checksum_other_meta = data.get_u32_le(); // 4 bytes: checksum of remaining meta blocks

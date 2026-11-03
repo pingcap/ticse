@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    convert::TryFrom,
     fs,
     ops::Deref,
     path::{Path, PathBuf},
@@ -165,7 +166,7 @@ impl MetaFile {
                 "invalid meta file version".to_string(),
             ));
         }
-        let checksum_type = ChecksumType::from(footer.checksum_type);
+        let checksum_type = ChecksumType::try_from(footer.checksum_type)?;
         let got_checksum = checksum_type.checksum(data);
         if got_checksum != footer.checksum {
             return Err(crate::error::Error::FileCorrupted);
