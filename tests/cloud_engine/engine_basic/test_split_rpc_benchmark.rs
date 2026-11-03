@@ -89,17 +89,15 @@ struct TpceSchema {
 const TPCE_TRADE_COLUMNS: [TpceKind; TRADE_STORED_COLUMNS + 1] =
     [I, TS, S, S, B, S, I, D, I, S, D, D, D, D, B];
 
-const fn make_tpce_wide_columns() -> [TpceKind; COLUMN_COUNT + 1] {
-    let mut columns = [TpceKind::Int; COLUMN_COUNT + 1];
+const fn make_tpce_wide_columns<const N: usize>() -> [TpceKind; N] {
+    let mut columns = [TpceKind::Int; N];
     let mut index = 1;
-    while index <= COLUMN_COUNT {
+    while index < N {
         columns[index] = TPCE_TRADE_COLUMNS[1 + (index - 1) % TRADE_STORED_COLUMNS];
         index += 1;
     }
     columns
 }
-
-const TPCE_WIDE_COLUMNS: [TpceKind; COLUMN_COUNT + 1] = make_tpce_wide_columns();
 
 const TPCE_TABLES: &[TpceSchema] = &[
     TpceSchema {
@@ -120,18 +118,85 @@ const TPCE_TABLES: &[TpceSchema] = &[
         columns: &TPCE_TRADE_COLUMNS,
         nullable: &[10],
     },
+    TpceSchema {
+        name: "customer_account",
+        file_name: "CustomerAccount.txt",
+        table_id: 20_017,
+        row_count: 5_000,
+        columns: &[I, I, I, S, I, D],
+        nullable: &[3],
+    },
+    TpceSchema {
+        name: "company",
+        file_name: "Company.txt",
+        table_id: 20_018,
+        row_count: 500,
+        columns: &[I, S, S, S, S, S, I, S, DATE],
+        nullable: &[],
+    },
+    TpceSchema {
+        name: "address",
+        file_name: "Address.txt",
+        table_id: 20_019,
+        row_count: 1_504,
+        columns: &[I, S, S, S, S],
+        nullable: &[1, 2, 4],
+    },
+    TpceSchema {
+        name: "cash_transaction",
+        file_name: "CashTransaction.txt",
+        table_id: 20_020,
+        row_count: 52_859,
+        columns: &[I, TS, D, S],
+        nullable: &[3],
+    },
+    TpceSchema {
+        name: "settlement",
+        file_name: "Settlement.txt",
+        table_id: 20_021,
+        row_count: 57_600,
+        columns: &[I, S, DATE, D],
+        nullable: &[],
+    },
+    TpceSchema {
+        name: "holding",
+        file_name: "Holding.txt",
+        table_id: 20_022,
+        row_count: 40_220,
+        columns: &[I, I, S, TS, D, I],
+        nullable: &[],
+    },
 ];
 
-// A synthetic wide table assembled from distinct EGen Trade source rows.
-// It is not a native TPC-E table.
-static TPCE_WIDE_SCHEMA: TpceSchema = TpceSchema {
-    name: "trade-derived-1000",
-    file_name: "Trade.txt",
-    table_id: 20_016,
-    row_count: TPCE_WIDE_ROWS,
-    columns: &TPCE_WIDE_COLUMNS,
-    nullable: &[],
-};
+// Synthetic tables assembled from distinct EGen Trade source rows. Narrower
+// schemas retain the same field types and source values as the wider prefix.
+// Each schema runs separately; these are not native TPC-E tables.
+static TPCE_WIDE_SCHEMAS: &[TpceSchema] = &[
+    TpceSchema {
+        name: "trade-derived-50",
+        file_name: "Trade.txt",
+        table_id: 20_016,
+        row_count: TPCE_WIDE_ROWS,
+        columns: &make_tpce_wide_columns::<51>(),
+        nullable: &[],
+    },
+    TpceSchema {
+        name: "trade-derived-100",
+        file_name: "Trade.txt",
+        table_id: 20_016,
+        row_count: TPCE_WIDE_ROWS,
+        columns: &make_tpce_wide_columns::<101>(),
+        nullable: &[],
+    },
+    TpceSchema {
+        name: "trade-derived-1000",
+        file_name: "Trade.txt",
+        table_id: 20_016,
+        row_count: TPCE_WIDE_ROWS,
+        columns: &make_tpce_wide_columns::<1001>(),
+        nullable: &[],
+    },
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Storage {
@@ -252,17 +317,17 @@ fn permute_cell_id(mut value: u32) -> u32 {
     value ^ (value >> 16)
 }
 
-fn selected_ids(row: usize, count: usize) -> Vec<i64> {
-    assert!(count <= COLUMN_COUNT);
-    if count == COLUMN_COUNT {
-        return (1..=COLUMN_COUNT as i64).collect();
+fn selected_ids(row: usize, count: usize, column_count: usize) -> Vec<i64> {
+    assert!(count <= column_count);
+    if count == column_count {
+        return (1..=column_count as i64).collect();
     }
     let mut state = mix64(row as u64 ^ 0x6245_2026);
     let mut ids = Vec::with_capacity(count);
-    let mut selected = vec![false; COLUMN_COUNT];
+    let mut selected = vec![false; column_count];
     while ids.len() < count {
         state = mix64(state);
-        let id = (state % COLUMN_COUNT as u64 + 1) as i64;
+        let id = (state % column_count as u64 + 1) as i64;
         if !selected[id as usize - 1] {
             selected[id as usize - 1] = true;
             ids.push(id);
@@ -299,7 +364,7 @@ fn expected_cells(case: Case, row: usize) -> Vec<Option<Vec<u8>>> {
         }
         Case::DistributedAbsent | Case::DistributedNull => {
             let mut cells = vec![None; COLUMN_COUNT];
-            for id in selected_ids(row, 10) {
+            for id in selected_ids(row, 10, COLUMN_COUNT) {
                 let unique_id = ((row as u64) << 32) | id as u64;
                 cells[id as usize - 1] = Some(mix64(unique_id).to_le_bytes().to_vec());
             }
@@ -474,8 +539,13 @@ fn scalar_from_tpce_datum(kind: TpceKind, datum: &Datum, ctx: &mut EvalContext) 
     }
 }
 
-fn make_tpce_wide_rows(root: &Path, present_columns: usize) -> (Rows, usize) {
-    assert!((1..=COLUMN_COUNT).contains(&present_columns));
+fn make_tpce_wide_rows(
+    root: &Path,
+    schema: &'static TpceSchema,
+    present_columns: usize,
+) -> (Rows, usize) {
+    let column_count = schema.columns.len() - 1;
+    assert!((1..=column_count).contains(&present_columns));
     let source_rows = match load_tpce_rows(root, &TPCE_TABLES[1]).kind {
         RowsKind::Tpce { expected, .. } => expected,
         RowsKind::Synthetic(_) => unreachable!(),
@@ -487,7 +557,7 @@ fn make_tpce_wide_rows(root: &Path, present_columns: usize) -> (Rows, usize) {
         })
     );
 
-    let groups = COLUMN_COUNT.div_ceil(TRADE_STORED_COLUMNS);
+    let groups = column_count.div_ceil(TRADE_STORED_COLUMNS);
     let mut ctx = EvalContext::default();
     let mut keys = Vec::with_capacity(TPCE_WIDE_ROWS);
     let mut values = Vec::with_capacity(TPCE_WIDE_ROWS);
@@ -496,9 +566,9 @@ fn make_tpce_wide_rows(root: &Path, present_columns: usize) -> (Rows, usize) {
     let mut cell_payload_bytes = 0;
     for row in 0..TPCE_WIDE_ROWS {
         let mut selected_sources = Vec::with_capacity(groups);
-        let present_ids = selected_ids(row, present_columns);
+        let present_ids = selected_ids(row, present_columns, column_count);
         let mut columns = Vec::with_capacity(present_columns);
-        let mut expected_row = Vec::with_capacity(COLUMN_COUNT + 1);
+        let mut expected_row = Vec::with_capacity(column_count + 1);
         expected_row.push(Datum::I64(row as i64 + 1));
         for group in 0..groups {
             let source_index = (row + group * TPCE_WIDE_ROWS) % source_rows.len();
@@ -506,10 +576,10 @@ fn make_tpce_wide_rows(root: &Path, present_columns: usize) -> (Rows, usize) {
             selected_sources.push(source_index);
             for field in 0..TRADE_STORED_COLUMNS {
                 let column = group * TRADE_STORED_COLUMNS + field;
-                if column == COLUMN_COUNT {
+                if column == column_count {
                     break;
                 }
-                if present_columns < COLUMN_COUNT
+                if present_columns < column_count
                     && present_ids.binary_search(&(column as i64 + 1)).is_err()
                 {
                     // The field is omitted from RowV2. SQL fills its nullable
@@ -517,7 +587,7 @@ fn make_tpce_wide_rows(root: &Path, present_columns: usize) -> (Rows, usize) {
                     expected_row.push(Datum::Null);
                     continue;
                 }
-                let kind = TPCE_WIDE_SCHEMA.columns[column + 1];
+                let kind = schema.columns[column + 1];
                 let datum = &source_rows[source_index][field + 1];
                 assert_ne!(*datum, Datum::Null);
                 columns.push(Column::new(
@@ -529,12 +599,12 @@ fn make_tpce_wide_rows(root: &Path, present_columns: usize) -> (Rows, usize) {
         }
         assert_eq!(selected_sources.len(), groups);
         assert_eq!(columns.len(), present_columns);
-        assert_eq!(expected_row.len(), COLUMN_COUNT + 1);
+        assert_eq!(expected_row.len(), column_count + 1);
         let mut value = Vec::new();
         value.write_row(&mut ctx, columns).unwrap();
         cell_payload_bytes += RowSlice::from_bytes(&value).unwrap().values().len();
         let mut key = ApiV2::get_txn_keyspace_prefix(KEYSPACE_ID);
-        key.extend_from_slice(&encode_row_key(TPCE_WIDE_SCHEMA.table_id, row as i64 + 1));
+        key.extend_from_slice(&encode_row_key(schema.table_id, row as i64 + 1));
         input_bytes += key.len() + value.len();
         keys.push(key);
         values.push(value);
@@ -547,9 +617,9 @@ fn make_tpce_wide_rows(root: &Path, present_columns: usize) -> (Rows, usize) {
             values,
             input_bytes,
             kind: RowsKind::Tpce {
-                schema: &TPCE_WIDE_SCHEMA,
+                schema,
                 expected,
-                all_stored_nullable: present_columns < COLUMN_COUNT,
+                all_stored_nullable: present_columns < column_count,
             },
         },
         cell_payload_bytes,
@@ -963,6 +1033,9 @@ struct BenchmarkOptions {
     storage: Storage,
     rounds: usize,
     page_rows: usize,
+    // Isolate one format for process-wide CPU profiling after both fixtures
+    // pass validation. Normal benchmark runs continue to alternate formats.
+    profile_format_index: Option<usize>,
 }
 
 fn benchmark_options(default_page_rows: usize) -> BenchmarkOptions {
@@ -981,11 +1054,18 @@ fn benchmark_options(default_page_rows: usize) -> BenchmarkOptions {
     let page_rows = env::var("CSE_RPC_BENCH_PAGE_ROWS")
         .map_or(default_page_rows, |value| value.parse::<usize>().unwrap());
     assert!(page_rows > 0);
+    let profile_format_index = match env::var("CSE_RPC_BENCH_PROFILE_FORMAT").as_deref() {
+        Ok("block_v1") => Some(0),
+        Ok("split") => Some(1),
+        Err(_) => None,
+        Ok(other) => panic!("unknown profile format: {}", other),
+    };
     BenchmarkOptions {
         cache_filter,
         storage,
         rounds,
         page_rows,
+        profile_format_index,
     }
 }
 
@@ -1044,10 +1124,24 @@ fn run_rpc_rows(case_name: &str, rows: &Rows, options: &BenchmarkOptions) {
         }
         assert_eq!(hashes[0], hashes[1]);
         assert_eq!(scan_pages[0], scan_pages[1]);
+        if let Some(index) = options.profile_format_index {
+            println!(
+                "rpc_profile_ready,case,{},format,{},result_hash,{:016x}",
+                case_name,
+                ["block_v1", "split"][index],
+                hashes[index],
+            );
+        }
         let mut measurements = [Samples::default(), Samples::default()];
         for round in 0..options.rounds {
             let order = if round % 2 == 0 { [0, 1] } else { [1, 0] };
             for index in order {
+                if options
+                    .profile_format_index
+                    .is_some_and(|selected| selected != index)
+                {
+                    continue;
+                }
                 measure_round(
                     &mut fixtures[index],
                     rows,
@@ -1057,6 +1151,12 @@ fn run_rpc_rows(case_name: &str, rows: &Rows, options: &BenchmarkOptions) {
             }
         }
         for (index, format_name) in ["block_v1", "split"].iter().enumerate() {
+            if options
+                .profile_format_index
+                .is_some_and(|selected| selected != index)
+            {
+                continue;
+            }
             let fixture = &fixtures[index];
             let result = &mut measurements[index];
             println!(
@@ -1220,19 +1320,24 @@ fn benchmark_split_rpc_rowv2_reads() {
     }
 }
 
-/// Measure real EGen TPC-E Customer and Trade RowV2 data through the same
-/// flushed CSE RPC path. The Coprocessor projects the integer handle and every
-/// typed stored field, including NULL, decimal, date, and timestamp values.
+/// Measure native EGen TPC-E tables through the same flushed CSE RPC path.
+/// The Coprocessor projects the integer handle and every typed stored field by
+/// default, including NULL, decimal, date, and timestamp values. Set
+/// CSE_RPC_BENCH_PROJECTED_COLUMNS to read a prefix of stored fields; KV Get
+/// continues to return the complete original RowV2.
 /// Set CSE_TPCE_DATA_DIR to the EGen 1.14.0 flat-file directory. Use
-/// CSE_TPCE_BENCH_TABLE=customer or trade to run one table per process.
+/// CSE_TPCE_BENCH_TABLE to select a name from TPCE_TABLES for one process.
 #[test]
 #[ignore = "requires an EGen 1.14.0 TPC-E data directory"]
 fn benchmark_split_rpc_tpce_reads() {
     let root = env::var_os("CSE_TPCE_DATA_DIR").expect("set CSE_TPCE_DATA_DIR");
     let table_filter = env::var("CSE_TPCE_BENCH_TABLE").ok();
     if let Some(filter) = &table_filter {
-        assert!(matches!(filter.as_str(), "customer" | "trade"));
+        assert!(TPCE_TABLES.iter().any(|schema| schema.name == filter));
     }
+    let projected_columns = env::var("CSE_RPC_BENCH_PROJECTED_COLUMNS")
+        .ok()
+        .map(|value| value.parse::<usize>().unwrap());
     let options = benchmark_options(4_096);
     print_benchmark_header();
     for schema in TPCE_TABLES {
@@ -1242,20 +1347,58 @@ fn benchmark_split_rpc_tpce_reads() {
         {
             continue;
         }
-        let rows = load_tpce_rows(Path::new(&root), schema);
-        run_rpc_rows(schema.name, &rows, &options);
+        let mut rows = load_tpce_rows(Path::new(&root), schema);
+        let stored_columns = schema.columns.len() - 1;
+        let projected_columns = projected_columns.unwrap_or(stored_columns);
+        assert!((1..=stored_columns).contains(&projected_columns));
+        let cell_payload_bytes = rows
+            .values
+            .iter()
+            .map(|value| RowSlice::from_bytes(value).unwrap().values().len())
+            .sum::<usize>();
+        let value_bytes = rows.values.iter().map(Vec::len).sum::<usize>();
+        let RowsKind::Tpce { expected, .. } = &mut rows.kind else {
+            unreachable!()
+        };
+        let null_cells = expected
+            .iter()
+            .flat_map(|row| row.iter().skip(1))
+            .filter(|value| matches!(value, Datum::Null))
+            .count();
+        println!(
+            "tpce_input,table,{},rows,{},schema_columns,{},stored_columns,{},projected_stored_columns,{},handle_columns,1,cell_payload_bytes,{},value_bytes,{},null_cells,{}",
+            schema.name,
+            rows.keys.len(),
+            schema.columns.len(),
+            stored_columns,
+            projected_columns,
+            cell_payload_bytes,
+            value_bytes,
+            null_cells,
+        );
+        // Project only the expected RPC output; persisted rows retain all fields.
+        for row in expected {
+            row.truncate(projected_columns + 1);
+        }
+        let case_name = if projected_columns == stored_columns {
+            schema.name.to_owned()
+        } else {
+            format!("{}-projected-{}", schema.name, projected_columns)
+        };
+        run_rpc_rows(&case_name, &rows, &options);
     }
 }
 
 /// Compare a TPC-E-derived wide table through the same CSE RPC path. This is
-/// not a native TPC-E table: each of 1,024 rows has 1,000 candidate fields
-/// drawn in 14-field groups from distinct sorted EGen Trade records.
-/// CSE_RPC_BENCH_PRESENT_COLUMNS=1..1000 selects how many non-NULL fields are
-/// stored per row (default 1,000), with deterministic varying column IDs.
+/// not a native TPC-E table: each of 1,024 rows has 50, 100, or 1,000 candidate
+/// fields drawn in 14-field groups from distinct sorted EGen Trade records.
+/// CSE_RPC_BENCH_COLUMNS selects that width (default 1,000).
+/// CSE_RPC_BENCH_PRESENT_COLUMNS selects how many non-NULL fields are stored
+/// per row (default all), with deterministic varying column IDs.
 /// Remaining fields are omitted from RowV2 and have nullable SQL defaults.
 /// Set CSE_TPCE_DATA_DIR; the default paging threshold is 128 rows to bound
 /// response size for the wide all-field projection. Set
-/// CSE_RPC_BENCH_PROJECTED_COLUMNS=1..1000 to project that many candidate
+/// CSE_RPC_BENCH_PROJECTED_COLUMNS to project that many candidate
 /// fields from the start of the schema plus the integer handle. KV point reads
 /// still return the complete original RowV2, independently of projection.
 #[test]
@@ -1263,13 +1406,20 @@ fn benchmark_split_rpc_tpce_reads() {
 fn benchmark_split_rpc_tpce_wide_reads() {
     let root = env::var_os("CSE_TPCE_DATA_DIR").expect("set CSE_TPCE_DATA_DIR");
     let options = benchmark_options(128);
+    let column_count = env::var("CSE_RPC_BENCH_COLUMNS")
+        .map_or(COLUMN_COUNT, |value| value.parse::<usize>().unwrap());
+    let schema = TPCE_WIDE_SCHEMAS
+        .iter()
+        .find(|schema| schema.columns.len() - 1 == column_count)
+        .expect("CSE_RPC_BENCH_COLUMNS must be 50, 100, or 1000");
     let projected_columns = env::var("CSE_RPC_BENCH_PROJECTED_COLUMNS")
-        .map_or(COLUMN_COUNT, |value| value.parse::<usize>().unwrap());
-    assert!((1..=COLUMN_COUNT).contains(&projected_columns));
+        .map_or(column_count, |value| value.parse::<usize>().unwrap());
+    assert!((1..=column_count).contains(&projected_columns));
     let present_columns = env::var("CSE_RPC_BENCH_PRESENT_COLUMNS")
-        .map_or(COLUMN_COUNT, |value| value.parse::<usize>().unwrap());
-    assert!((1..=COLUMN_COUNT).contains(&present_columns));
-    let (mut rows, cell_payload_bytes) = make_tpce_wide_rows(Path::new(&root), present_columns);
+        .map_or(column_count, |value| value.parse::<usize>().unwrap());
+    assert!((1..=column_count).contains(&present_columns));
+    let (mut rows, cell_payload_bytes) =
+        make_tpce_wide_rows(Path::new(&root), schema, present_columns);
     let RowsKind::Tpce { expected, .. } = &mut rows.kind else {
         unreachable!()
     };
@@ -1279,10 +1429,10 @@ fn benchmark_split_rpc_tpce_wide_reads() {
     println!(
         "tpce_wide_input,source,trade,rows,{},candidate_columns,{},present_columns_per_row,{},stored_cells,{},source_groups,{},encoded_cell_payload_bytes,{},mean_stored_cell_payload_bytes,{:.3},projected_candidate_columns,{},projected_handle_columns,1",
         rows.keys.len(),
-        COLUMN_COUNT,
+        column_count,
         present_columns,
         rows.keys.len() * present_columns,
-        COLUMN_COUNT.div_ceil(TRADE_STORED_COLUMNS),
+        column_count.div_ceil(TRADE_STORED_COLUMNS),
         cell_payload_bytes,
         cell_payload_bytes as f64 / (rows.keys.len() * present_columns) as f64,
         projected_columns,
@@ -1290,7 +1440,7 @@ fn benchmark_split_rpc_tpce_wide_reads() {
     print_benchmark_header();
     let case_name = format!(
         "{}-present-{}-projected-{}",
-        TPCE_WIDE_SCHEMA.name, present_columns, projected_columns
+        schema.name, present_columns, projected_columns
     );
     run_rpc_rows(&case_name, &rows, &options);
 }
