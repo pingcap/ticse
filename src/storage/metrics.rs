@@ -360,8 +360,6 @@ impl SyncReadStatsReporter {
         sample_range: bool,
         statistics: Option<&Statistics>,
     ) {
-        let range =
-            sample_range.then(|| build_key_range(key.as_encoded(), key.as_encoded(), false));
         BUFFERS.with(|buffers| {
             let mut buffers = buffers.borrow_mut();
             if buffers
@@ -374,7 +372,7 @@ impl SyncReadStatsReporter {
             let mut window = buffers.current.as_ref().unwrap().buffer.lock();
             window.stats.add_get(
                 region_id,
-                range,
+                sample_range.then_some(key.as_encoded().as_slice()),
                 statistics.map(|stats| (&stats.write.flow_stats, &stats.data.flow_stats)),
             );
         });

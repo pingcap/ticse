@@ -8,9 +8,12 @@ use pd_client::{BucketMeta, BucketStat, merge_bucket_stats, new_bucket_stats};
 use rand::Rng;
 use tikv_util::store::{QueryStats, is_read_query};
 
-use crate::store::worker::{
-    FlowStatistics,
-    split_config::{DEFAULT_SAMPLE_NUM, get_sample_num},
+use crate::store::{
+    util::build_key_range,
+    worker::{
+        FlowStatistics,
+        split_config::{DEFAULT_SAMPLE_NUM, get_sample_num},
+    },
 };
 
 // RegionInfo maintains up to sample_num key ranges by reservoir sampling and
@@ -68,26 +71,35 @@ impl RegionInfo {
         rng: &mut R,
     ) {
         for (i, key_range) in key_ranges.into_iter().enumerate() {
-            if self.key_ranges.capacity() == 0 {
-                // Allocate only when a sample arrives. Single-point reads can
-                // pass an iterator without allocating a temporary Vec.
-                self.key_ranges
-                    .reserve(self.sample_num.min(DEFAULT_SAMPLE_NUM));
-            }
             // Reservoir weights are based on the raw number of observations.
             // Rate normalization is only for load-threshold evaluation.
             let n = usize::try_from(self.query_stats.get_read_query_num())
                 .unwrap_or(usize::MAX)
                 .saturating_add(i);
-            if self.key_ranges.len() < self.sample_num {
-                self.key_ranges.push(key_range);
-            } else {
-                // This is the (n + 1)th observation, so it must be selected with
-                // probability sample_num / (n + 1).
-                let j = rng.gen_range(0..=n);
-                if j < self.sample_num {
-                    self.key_ranges[j] = key_range;
-                }
+            self.add_key_range(n, || key_range, rng);
+        }
+    }
+
+    fn add_key_range<R: Rng + ?Sized>(
+        &mut self,
+        previous_queries: usize,
+        key_range: impl FnOnce() -> KeyRange,
+        rng: &mut R,
+    ) {
+        if self.sample_num == 0 {
+            return;
+        }
+        if self.key_ranges.len() < self.sample_num {
+            if self.key_ranges.capacity() == 0 {
+                self.key_ranges
+                    .reserve(self.sample_num.min(DEFAULT_SAMPLE_NUM));
+            }
+            self.key_ranges.push(key_range());
+        } else {
+            // Construct the range only if this observation enters the reservoir.
+            let index = rng.gen_range(0..=previous_queries);
+            if index < self.sample_num {
+                self.key_ranges[index] = key_range();
             }
         }
     }
@@ -150,13 +162,13 @@ impl ReadStats {
 
     /// Records one Get and its flow with a single Region lookup.
     ///
-    /// A missing range disables sampling; missing flow counts a read attempt
+    /// A missing key disables sampling; missing flow counts a read attempt
     /// that failed before reading data. Bucket statistics are not collected.
     #[inline]
     pub fn add_get(
         &mut self,
         region_id: u64,
-        key_range: Option<KeyRange>,
+        key: Option<&[u8]>,
         flow: Option<(&FlowStatistics, &FlowStatistics)>,
     ) {
         let sample_num = self.sample_num;
@@ -164,8 +176,14 @@ impl ReadStats {
             .region_infos
             .entry(region_id)
             .or_insert_with(|| RegionInfo::new(sample_num));
-        if let Some(key_range) = key_range {
-            region_info.add_key_ranges(std::iter::once(key_range));
+        if let Some(key) = key {
+            let previous_queries =
+                usize::try_from(region_info.query_stats.get_read_query_num()).unwrap_or(usize::MAX);
+            region_info.add_key_range(
+                previous_queries,
+                || build_key_range(key, key, false),
+                &mut rand::thread_rng(),
+            );
         }
         region_info.add_query_num(QueryKind::Get, 1);
         if let Some((write, data)) = flow {
@@ -329,7 +347,7 @@ mod tests {
             read_bytes: 256,
         };
         for _ in 0..32 {
-            read_stats.add_get(1, Some(KeyRange::default()), Some((&write, &data)));
+            read_stats.add_get(1, Some(b"key"), Some((&write, &data)));
             read_stats.add_get(2, None, Some((&write, &data)));
         }
         // A snapshot failure counts as an attempt without adding read flow.
@@ -349,6 +367,12 @@ mod tests {
             assert_eq!(region.get_read_bytes_per_sec(), 6_144);
         }
         assert_eq!(read_stats.region_infos[&1].key_ranges.len(), 2);
+        assert!(
+            read_stats.region_infos[&1]
+                .key_ranges
+                .iter()
+                .all(|range| range == &build_key_range(b"key", b"key", false))
+        );
         for region_id in [2, 3] {
             assert_eq!(read_stats.region_infos[&region_id].key_ranges.capacity(), 0);
         }
@@ -366,7 +390,7 @@ mod tests {
             read_keys: 1,
             read_bytes: 64,
         };
-        read_stats.add_get(1, Some(KeyRange::default()), Some((&flow, &flow)));
+        read_stats.add_get(1, Some(b"key"), Some((&flow, &flow)));
 
         let region = &read_stats.region_infos[&1];
         assert_eq!(region.query_stats.get_read_query_num(), 1);
@@ -390,5 +414,30 @@ mod tests {
         region_info.add_key_ranges_with_rng(vec![first.clone(), second], &mut rng);
 
         assert_eq!(region_info.key_ranges, vec![first]);
+    }
+
+    #[test]
+    fn test_reservoir_constructs_only_retained_ranges() {
+        let mut region_info = RegionInfo::new(1);
+        let first = build_key_range(b"first", b"first", false);
+        region_info.add_key_range(0, || first.clone(), &mut StepRng::new(0, 0));
+
+        // Index one rejects this observation from the full reservoir of one.
+        region_info.add_key_range(
+            1,
+            || panic!("discarded ranges must not be constructed"),
+            &mut StepRng::new(1 << 63, 0),
+        );
+        assert_eq!(region_info.key_ranges, vec![first]);
+
+        let replacement = build_key_range(b"replacement", b"replacement", false);
+        region_info.add_key_range(2, || replacement.clone(), &mut StepRng::new(0, 0));
+        assert_eq!(region_info.key_ranges, vec![replacement]);
+
+        RegionInfo::new(0).add_key_range(
+            0,
+            || panic!("a disabled reservoir must not construct ranges"),
+            &mut StepRng::new(0, 0),
+        );
     }
 }
