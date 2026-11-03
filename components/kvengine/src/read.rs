@@ -2412,7 +2412,8 @@ impl SnapAccessCore {
 
         let filter_op = scan_ctx
             .filter(|ctx| !ctx.is_empty_filter())
-            .map(TableScanCtx::to_filter_operator);
+            .map(TableScanCtx::to_filter_operator)
+            .transpose()?;
         let mut sources = self
             .collect_column_row_readers(&full_schema, read_ts)?
             .into_iter()
@@ -2504,7 +2505,7 @@ impl SnapAccessCore {
         };
         let has_filter = scan_ctx_has_filter(scan_ctx);
         let filter_op = if has_filter {
-            scan_ctx.map(|ctx| ctx.to_filter_operator())
+            scan_ctx.map(TableScanCtx::to_filter_operator).transpose()?
         } else {
             None
         };

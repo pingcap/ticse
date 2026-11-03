@@ -49,6 +49,7 @@ impl RpnExpressionBuilder {
             ExprType::MysqlDuration => {}
             ExprType::MysqlDecimal => {}
             ExprType::MysqlJson => {}
+            ExprType::MysqlEnum | ExprType::MysqlBit => {}
             ExprType::TiDbVectorFloat32 => {}
             ExprType::ColumnRef => {}
             _ => return Err(other_err!("Blacklist expression type {:?}", c.get_tp())),
@@ -415,7 +416,9 @@ fn extract_scalar_value_int64(val: Vec<u8>) -> Result<ScalarValue> {
 
 #[inline]
 fn extract_scalar_value_uint64_from_bits(val: Vec<u8>) -> Result<ScalarValue> {
-    debug_assert!(val.len() <= 8);
+    if val.len() > 8 {
+        return Err(other_err!("Bit constant exceeds 8 bytes"));
+    }
     let mut res = 0;
     for v in val {
         res <<= 8;

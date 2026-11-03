@@ -607,6 +607,14 @@ impl ColumnarColumnReader {
         bool,  // is_skipped
         usize, // row_idx
     )> {
+        // The destination uses request metadata; persisted packs may have an
+        // older schema, but their physical widths must still be compatible.
+        if to.get_fixed_size() != self.pack_buffer.get_fixed_size() {
+            return Err(table::Error::Other(format!(
+                "Incompatible columnar layout for column {}",
+                self.col_meta.col_info.get_column_id()
+            )));
+        }
         if self.is_default_val {
             let read_row = self.read_default(to, limit)?;
             return Ok((read_row, false, 0));
@@ -1024,6 +1032,12 @@ impl LateColumnAccessor {
         } else {
             (Arc::new(ColumnMeta::new(col_info.clone(), false)), true)
         };
+        if get_fixed_size(col_info) != get_fixed_size(&col_meta.col_info) {
+            return Err(table::Error::Other(format!(
+                "Incompatible columnar layout for column {}",
+                col_id
+            )));
+        }
         let reader = ColumnarColumnReader::new(
             columnar_file.get_file(),
             col_meta,
@@ -3100,7 +3114,7 @@ impl ColumnarRowTableReader {
             | FieldTypeTp::Long
             | FieldTypeTp::LongLong => {
                 if is_unsigned(col_info) {
-                    let v = decode_v2_u64(col_val).unwrap();
+                    let v = decode_v2_u64(col_val)?;
                     col_buf.push_value(&v.to_le_bytes());
                 } else {
                     let v = decode_v2_i64(col_val)?;
@@ -3132,7 +3146,7 @@ impl ColumnarRowTableReader {
             FieldTypeTp::NewDecimal => {
                 // Marshal decimal in TiFlash compatible format.
                 let mut val = col_val;
-                let decimal = val.read_decimal().unwrap();
+                let decimal = val.read_decimal()?;
                 col_buf.push_value(&decode_decimal_as_int(col_info, &decimal));
             }
             FieldTypeTp::Unspecified
@@ -5537,7 +5551,9 @@ pub mod tests {
         table_scan
             .mut_tbl_scan()
             .set_columns(schema.columns.clone().into());
-        TableScanCtx::new(table_scan, vec![cond]).to_filter_operator()
+        TableScanCtx::new(table_scan, vec![cond])
+            .to_filter_operator()
+            .unwrap()
     }
 
     fn build_commit_ts_filter(
@@ -5573,7 +5589,9 @@ pub mod tests {
         let mut version_column = schema.version_column.clone();
         version_column.set_column_id(version_col_id);
         table_scan.mut_tbl_scan().mut_columns().push(version_column);
-        TableScanCtx::new(table_scan, vec![cond]).to_filter_operator()
+        TableScanCtx::new(table_scan, vec![cond])
+            .to_filter_operator()
+            .unwrap()
     }
 
     #[rstest]

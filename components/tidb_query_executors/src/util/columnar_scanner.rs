@@ -20,6 +20,7 @@ use std::{
 use anyhow::anyhow;
 use api_version::{ApiV2, KeyMode, KvFormat, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Bytes, buf::Buf};
+use codec::prelude::NumberDecoder;
 use kvengine::{
     LOCK_CF,
     read::Iterator,
@@ -74,21 +75,26 @@ impl ColumnarScanner {
         keyspace_id: u32,
         start_range: Vec<u8>,
         handle_range: (Vec<u8>, Option<Vec<u8>>),
-    ) -> Self {
+    ) -> Result<Self> {
         let schema = reader.get_schema();
         let mut eval_types = vec![];
         for &offset in &output_offsets {
             let col_tp = match offset {
                 HANDLE_OUTPUT_OFFSET => schema.handle_column.get_tp(),
                 VERSION_OUTPUT_OFFSET => schema.version_column.get_tp(),
-                _ => schema.columns[offset as usize].get_tp(),
+                _ => schema
+                    .columns
+                    .get(offset as usize)
+                    .ok_or_else(|| other_err!("Invalid columnar output offset {}", offset))?
+                    .get_tp(),
             };
-            let tp = FieldTypeTp::from_i32(col_tp).unwrap();
-            let eval_type = EvalType::try_from(tp).unwrap();
+            let tp = FieldTypeTp::from_i32(col_tp)
+                .ok_or_else(|| other_err!("Invalid columnar field type {}", col_tp))?;
+            let eval_type = box_try!(EvalType::try_from(tp));
             eval_types.push(eval_type);
         }
         let block = Block::new(schema);
-        Self {
+        Ok(Self {
             reader,
             keyspace_id,
             output_offsets,
@@ -98,7 +104,7 @@ impl ColumnarScanner {
             working_end_handle: None,
             _scan_backward_in_range: false,
             handle_range: Some(handle_range),
-        }
+        })
     }
 }
 
@@ -130,18 +136,33 @@ impl ColumnarScanner {
     }
 
     pub async fn scan(&mut self, scan_rows: usize) -> (LazyBatchColumnVec, Result<bool>) {
+        match self.scan_inner(scan_rows).await {
+            Ok((columns, drained)) => (columns, Ok(drained)),
+            // Do not expose partially decoded columns to downstream executors.
+            Err(err) => (
+                LazyBatchColumnVec::from(new_lazy_batch_columns(
+                    &self.output_offsets,
+                    &self.eval_types,
+                    0,
+                )),
+                Err(err),
+            ),
+        }
+    }
+
+    async fn scan_inner(&mut self, scan_rows: usize) -> Result<(LazyBatchColumnVec, bool)> {
         if let Some((start_handle, end_handle)) = self.handle_range.take() {
             if self.reader.get_schema().is_common_handle() {
                 self.reader
                     .set_handle_range(&start_handle, &end_handle.unwrap())
                     .await
-                    .unwrap();
+                    .map_err(|e| StorageError(anyhow!(e)))?;
             } else {
                 let end_handle = end_handle.as_ref().map(|h| h.as_slice().get_i64_le());
                 self.reader
                     .set_int_handle_range(start_handle.as_slice().get_i64_le(), end_handle)
                     .await
-                    .unwrap();
+                    .map_err(|e| StorageError(anyhow!(e)))?;
             }
         }
         let mut column_vec =
@@ -150,7 +171,7 @@ impl ColumnarScanner {
             .reader
             .read_block(&mut self.block, scan_rows)
             .await
-            .unwrap();
+            .map_err(|e| StorageError(anyhow!(e)))?;
         if read_size > 0 {
             let schema = self.reader.get_schema();
             let mut eval_ctx = EvalContext::default();
@@ -172,7 +193,9 @@ impl ColumnarScanner {
                             cv.push(
                                 column_buf
                                     .get_value(row_idx)
-                                    .map(|mut v| v.get_u64_le() as i64),
+                                    .map(|mut v| v.read_u64_le().map(|v| v as i64))
+                                    .transpose()
+                                    .map_err(tidb_query_datatype::codec::Error::from)?,
                             );
                         }
                     }
@@ -180,7 +203,10 @@ impl ColumnarScanner {
                         for row_idx in 0..read_size {
                             let real_val = column_buf
                                 .get_value(row_idx)
-                                .map(|mut v| Real::new(v.get_f64_le()));
+                                .map(|mut v| v.read_f64_le())
+                                .transpose()
+                                .map_err(tidb_query_datatype::codec::Error::from)?
+                                .map(Real::new);
                             if let Some(Ok(real)) = real_val {
                                 cv.push_data(real);
                             } else {
@@ -193,7 +219,8 @@ impl ColumnarScanner {
                             cv.push(
                                 column_buf
                                     .get_value(row_idx)
-                                    .map(|mut v| v.read_decimal().unwrap()),
+                                    .map(|mut v| v.read_decimal())
+                                    .transpose()?,
                             );
                         }
                     }
@@ -203,26 +230,46 @@ impl ColumnarScanner {
                         }
                     }
                     VectorValue::DateTime(cv) => {
-                        let fsp = column_info.get_decimal() as i8;
+                        let fsp = i8::try_from(column_info.get_decimal())
+                            .map_err(|_| other_err!("Invalid temporal precision"))?;
                         let time_type = FieldTypeTp::from_i32(column_info.get_tp())
-                            .unwrap()
-                            .try_into()
-                            .unwrap();
+                            .ok_or_else(|| other_err!("Invalid temporal field type"))?
+                            .try_into()?;
                         for row_idx in 0..read_size {
-                            cv.push(column_buf.get_value(row_idx).map(|mut v| {
-                                let u64_val = v.get_u64_le();
-                                Time::from_packed_u64(&mut eval_ctx, u64_val, time_type, fsp)
-                                    .unwrap()
-                            }));
+                            cv.push(
+                                column_buf
+                                    .get_value(row_idx)
+                                    .map(|mut v| -> Result<_> {
+                                        let u64_val = v
+                                            .read_u64_le()
+                                            .map_err(tidb_query_datatype::codec::Error::from)?;
+                                        Time::from_packed_u64(
+                                            &mut eval_ctx,
+                                            u64_val,
+                                            time_type,
+                                            fsp,
+                                        )
+                                        .map_err(Into::into)
+                                    })
+                                    .transpose()?,
+                            );
                         }
                     }
                     VectorValue::Duration(cv) => {
-                        let fsp = column_info.get_decimal() as i8;
+                        let fsp = i8::try_from(column_info.get_decimal())
+                            .map_err(|_| other_err!("Invalid temporal precision"))?;
                         for row_idx in 0..read_size {
-                            cv.push(column_buf.get_value(row_idx).map(|mut v| {
-                                let i64_val = v.get_i64_le();
-                                Duration::from_nanos(i64_val, fsp).unwrap()
-                            }));
+                            cv.push(
+                                column_buf
+                                    .get_value(row_idx)
+                                    .map(|mut v| -> Result<_> {
+                                        let i64_val = v
+                                            .read_i64_le()
+                                            .map_err(tidb_query_datatype::codec::Error::from)?;
+                                        Duration::from_nanos(i64_val, fsp).map_err(Into::into)
+                                    })
+                                    .transpose()?,
+                            );
                         }
                     }
                     VectorValue::Json(cv) => {
@@ -230,27 +277,41 @@ impl ColumnarScanner {
                             cv.push(
                                 column_buf
                                     .get_value(row_idx)
-                                    .map(|mut v| v.read_json().unwrap()),
+                                    .map(|mut v| v.read_json())
+                                    .transpose()?,
                             );
                         }
                     }
                     VectorValue::Enum(cv) => {
                         let elems = column_info.get_elems();
                         for row_idx in 0..read_size {
-                            cv.push(column_buf.get_value(row_idx).map(|mut v| {
-                                let value = v.get_u64_le();
-                                let name = Enum::get_value_name(value, elems);
-                                Enum::new(name.to_vec(), value)
-                            }));
+                            cv.push(
+                                column_buf
+                                    .get_value(row_idx)
+                                    .map(|mut v| -> Result<_> {
+                                        let value = v
+                                            .read_u64_le()
+                                            .map_err(tidb_query_datatype::codec::Error::from)?;
+                                        let name = Enum::get_value_name(value, elems)?;
+                                        Ok(Enum::new(name.to_vec(), value))
+                                    })
+                                    .transpose()?,
+                            );
                         }
                     }
                     VectorValue::Set(cv) => {
                         let data_buf = Arc::new(BufferVec::new());
                         for row_idx in 0..read_size {
-                            cv.push(column_buf.get_value(row_idx).map(|mut v| {
-                                let value = v.get_u64_le();
-                                Set::new(data_buf.clone(), value)
-                            }));
+                            cv.push(
+                                column_buf
+                                    .get_value(row_idx)
+                                    .map(|mut v| {
+                                        v.read_u64_le()
+                                            .map(|value| Set::new(data_buf.clone(), value))
+                                    })
+                                    .transpose()
+                                    .map_err(tidb_query_datatype::codec::Error::from)?,
+                            );
                         }
                     }
                     VectorValue::VectorFloat32(v) => {
@@ -258,7 +319,8 @@ impl ColumnarScanner {
                             v.push(
                                 column_buf
                                     .get_value(row_idx)
-                                    .map(|mut v| v.read_vector_float32().unwrap()),
+                                    .map(|mut v| v.read_vector_float32())
+                                    .transpose()?,
                             );
                         }
                     }
@@ -266,7 +328,7 @@ impl ColumnarScanner {
             }
         }
         // Update scanned keys end.
-        (LazyBatchColumnVec::from(column_vec), Ok(read_size == 0))
+        Ok((LazyBatchColumnVec::from(column_vec), read_size == 0))
     }
 }
 
@@ -315,6 +377,24 @@ fn get_ann_vec_col_id(ann_query: &AnnQueryInfo) -> Result<i64> {
     }
 }
 
+// Bounds that span keyspaces or omit the end prefix need row-scanner semantics.
+fn columnar_table_keys(range: &KeyRange) -> Option<(u32, &[u8], &[u8])> {
+    if ApiV2::parse_key_mode(&range.start) != KeyMode::Txn
+        || ApiV2::parse_key_mode(&range.end) != KeyMode::Txn
+    {
+        return None;
+    }
+    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&range.start)?;
+    if ApiV2::get_u32_keyspace_id_by_key(&range.end) != Some(keyspace_id) {
+        return None;
+    }
+    Some((
+        keyspace_id,
+        range.start.get(KEYSPACE_PREFIX_LEN..)?,
+        range.end.get(KEYSPACE_PREFIX_LEN..)?,
+    ))
+}
+
 fn build_columnar_scanner_internal(
     snap: Option<&kvengine::SnapAccess>,
     key_ranges: &[KeyRange],
@@ -331,14 +411,32 @@ fn build_columnar_scanner_internal(
         return Ok(None);
     }
     let key_range = &key_ranges[0];
-    if ApiV2::parse_key_mode(&key_range.start) != KeyMode::Txn {
+    let Some((keyspace_id, start_table_key, end_table_key)) = columnar_table_keys(key_range) else {
+        if table_scan_uses_cse_columnar_features(table_scan) {
+            return Err(other_err!("Unsupported range for columnar-only TableScan"));
+        }
         return Ok(None);
-    }
+    };
     let table_id = table_scan.get_table_id();
     let schema = match snap.new_schema_from_columns(table_id, table_scan.get_columns()) {
         Some(s) => s,
         None => return Ok(None),
     };
+
+    // Unlike row scans, columnar blocks eagerly decode every requested column.
+    // Keep raw-only types on the row path before constructing readers/buffers.
+    for column in table_scan.get_columns() {
+        let tp = FieldTypeTp::from_i32(column.get_tp())
+            .ok_or_else(|| other_err!("Invalid columnar field type {}", column.get_tp()))?;
+        if EvalType::try_from(tp).is_err() {
+            if table_scan_uses_cse_columnar_features(table_scan) {
+                return Err(other_err!(
+                    "Unsupported field type for columnar-only TableScan"
+                ));
+            }
+            return Ok(None);
+        }
+    }
 
     // Decimal encoding in columnar is for TiFlash only. It is not supported TiKV
     // yet.
@@ -351,9 +449,6 @@ fn build_columnar_scanner_internal(
         return Ok(None);
     }
 
-    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&key_range.start).unwrap();
-    let start_table_key = &key_range.start[KEYSPACE_PREFIX_LEN..];
-    let end_table_key = &key_range.end[KEYSPACE_PREFIX_LEN..];
     let (start_handle, end_handle) = if schema.is_common_handle() {
         let start_handle = table::decode_common_handle(start_table_key)?;
         let end_handle = table::decode_common_handle(end_table_key)?;
@@ -416,7 +511,7 @@ fn build_columnar_scanner_internal(
             keyspace_id,
             key_range.start.clone(),
             (start_handle, end_handle),
-        )));
+        )?));
     }
 
     if ann_query.is_none() {
@@ -425,7 +520,7 @@ fn build_columnar_scanner_internal(
         executor.set_tbl_scan(table_scan.clone());
         let scan_ctx = TableScanCtx::new(executor, vec![]);
 
-        return Ok(snap
+        return snap
             .new_columnar_mvcc_reader_without_pack_clean_read(
                 table_id,
                 table_scan.get_columns(),
@@ -441,7 +536,8 @@ fn build_columnar_scanner_internal(
                     key_range.start.clone(),
                     (start_handle, end_handle),
                 )
-            }));
+            })
+            .transpose();
     }
 
     // Below is for vector search.
@@ -469,7 +565,7 @@ fn build_columnar_scanner_internal(
             keyspace_id,
             key_range.start.clone(),
             (start_handle, end_handle),
-        )));
+        )?));
     }
 
     // If vector index reader is not available, use columnar MVCC reader.
@@ -486,7 +582,7 @@ fn build_columnar_scanner_internal(
             keyspace_id,
             key_range.start.clone(),
             (start_handle, end_handle),
-        ))),
+        )?)),
         None => Ok(None),
     }
 }
@@ -594,6 +690,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_columnar_table_keys_handles_short_and_keyspace_boundary_ends() {
+        let prefix = ApiV2::get_txn_keyspace_prefix(42);
+        let mut range = KeyRange::default();
+        range.set_start([prefix.as_slice(), encode_row_key(1, 0).as_slice()].concat());
+        for len in 0..KEYSPACE_PREFIX_LEN {
+            range.set_end(prefix[..len].to_vec());
+            assert!(columnar_table_keys(&range).is_none());
+        }
+        range.set_end(ApiV2::get_txn_keyspace_prefix(43));
+        assert!(columnar_table_keys(&range).is_none());
+        for end in [
+            encode_row_key(1, i64::MAX),
+            encode_common_handle_row_key(1, b"end"),
+        ] {
+            range.set_end([prefix.as_slice(), end.as_slice()].concat());
+            let (id, _, table_end) = columnar_table_keys(&range).unwrap();
+            assert_eq!(id, 42);
+            assert_eq!(table_end, end);
+        }
+    }
+
+    #[test]
     fn test_version_projection_uses_dedicated_buffer_and_preserves_column_offsets() {
         let versions = [100, i64::MAX as u64 + 1, u64::MAX];
         for ids in [
@@ -687,7 +805,8 @@ mod tests {
                 0,
                 vec![],
                 (i64::MIN.to_le_bytes().to_vec(), None),
-            );
+            )
+            .unwrap();
             let (batch, drained) = block_on(scanner.scan(8));
             assert!(!drained.unwrap());
             assert_eq!(batch.rows_len(), versions.len());
