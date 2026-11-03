@@ -1022,13 +1022,7 @@ It uses the PD security manager to build the acceptor.
 Certificate gating.
 - With TLS and a nonempty CN allowlist, protected endpoints require a trusted
   client certificate with an exactly matching subject CN. Missing or unsupported
-  CNs return HTTP 403. In TLS mode, `POST /schema_file*` and `POST /dfs/*`
-  also return 403 when the allowlist is empty: cache writes and schema
-  publication require explicitly trusted cluster publishers. Public GET routes
-  remain available. Other routes retain their empty-allowlist behavior.
-- Plain HTTP keeps its legacy/development behavior; it does not authenticate
-  schema publishers. Production schema publication requires TLS and a nonempty
-  CN allowlist containing only trusted publishers/cluster administrators.
+  CNs return HTTP 403. Without TLS or with an empty allowlist, this gate is skipped.
 - TLS handshakes stay optional for client certificates so public GET endpoints
   remain accessible. Hyper captures a shared peer identity before the lazy
   handshake; the TLS stream fills it before processing the first HTTP request.

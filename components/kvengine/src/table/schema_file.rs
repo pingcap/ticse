@@ -1313,11 +1313,15 @@ mod tests {
         schema_file::SchemaBuf,
     };
 
+    fn open_schema_bytes(data: Vec<u8>) -> table::Result<SchemaFile> {
+        SchemaFile::open(Arc::new(InMemFile::new(100, data.into())))
+    }
+
     fn open_schema_payload(mut payload: Vec<u8>) -> table::Result<SchemaFile> {
         let mut footer = SchemaFileFooter::new();
         footer.checksum = ChecksumType::Crc32.checksum(&payload);
         footer.write_to(&mut payload);
-        SchemaFile::open(Arc::new(InMemFile::new(100, payload.into())))
+        open_schema_bytes(payload)
     }
 
     fn open_schema_pb(schema: &kvenginepb::Schema) -> table::Result<SchemaFile> {
@@ -1334,43 +1338,36 @@ mod tests {
     #[test]
     fn test_schema_file_rejects_malformed_framing() {
         // Recompute checksums so these cases reach the parser past its footer.
-        for len in 0..20 {
+        for len in (0..20).chain(21..24) {
             assert!(
                 open_schema_payload(vec![0; len]).is_err(),
-                "header length {}",
+                "payload length {}",
                 len
             );
         }
         open_schema_payload(vec![0; 20]).unwrap();
-        for len in 1..4 {
-            assert!(open_schema_payload(vec![0; 20 + len]).is_err());
+        for suffix in [u32::MAX.to_le_bytes().to_vec(), vec![1, 0, 0, 0, 0xff]] {
+            // Oversized protobuf length or a truncated protobuf tag.
+            let mut payload = vec![0; 20];
+            payload.extend(suffix);
+            assert!(open_schema_payload(payload).is_err());
         }
-        let mut payload = vec![0; 20];
-        payload.put_u32_le(u32::MAX);
-        assert!(open_schema_payload(payload).is_err());
-        let mut payload = vec![0; 20];
-        payload.put_u32_le(1);
-        payload.push(0xff); // Truncated protobuf tag.
-        assert!(open_schema_payload(payload).is_err());
 
         let valid = build_schema_file(1, 10, vec![], 0);
         for len in 0..SchemaFileFooter::footer_size() {
-            assert!(
-                SchemaFile::open(Arc::new(InMemFile::new(100, valid[..len].to_vec().into())))
-                    .is_err()
-            );
+            assert!(open_schema_bytes(valid[..len].to_vec()).is_err());
         }
         let footer_offset = valid.len() - SchemaFileFooter::footer_size();
         for offset in [4, 5, 6, 8] {
             // Checksum type, compression, version, magic.
             let mut data = valid.clone();
             data[footer_offset + offset] = 0xff;
-            assert!(SchemaFile::open(Arc::new(InMemFile::new(100, data.into()))).is_err());
+            assert!(open_schema_bytes(data).is_err());
         }
         let mut data = valid;
         data[0] ^= 1;
         assert!(matches!(
-            SchemaFile::open(Arc::new(InMemFile::new(100, data.into()))),
+            open_schema_bytes(data),
             Err(table::Error::InvalidChecksum(_))
         ));
     }
@@ -1383,24 +1380,27 @@ mod tests {
         open_schema_pb(&schema).unwrap();
         schema.mut_columns().push(vec![0xff]);
         assert!(open_schema_pb(&schema).is_err());
-        schema.mut_columns().clear();
+        // Run the same property cases at table and partition scope.
+        let check_properties = |keys: Vec<String>, values: Vec<Vec<u8>>, valid| {
+            let mut schema = kvenginepb::Schema::new();
+            schema.set_keys(keys.clone().into());
+            schema.set_values(values.clone().into());
+            assert_eq!(open_schema_pb(&schema).is_ok(), valid, "table properties");
+            let mut partition = kvenginepb::Partition::new();
+            partition.set_keys(keys.into());
+            partition.set_values(values.into());
+            schema = kvenginepb::Schema::new();
+            schema.mut_partitions().push(partition);
+            assert_eq!(
+                open_schema_pb(&schema).is_ok(),
+                valid,
+                "partition properties"
+            );
+        };
+        check_properties(vec!["unknown".to_owned()], vec![], false);
+        check_properties(vec!["unknown".to_owned()], vec![vec![]], true);
+        check_properties(vec![], vec![vec![]], false);
 
-        schema.mut_keys().push("unknown".to_owned());
-        assert!(open_schema_pb(&schema).is_err());
-        schema.mut_values().push(vec![]);
-        open_schema_pb(&schema).unwrap();
-        schema.mut_keys().clear();
-        assert!(open_schema_pb(&schema).is_err());
-        schema.mut_values().clear();
-
-        let mut partition = kvenginepb::Partition::new();
-        partition.set_id(11);
-        partition.mut_keys().push("unknown".to_owned());
-        schema.mut_partitions().push(partition);
-        assert!(open_schema_pb(&schema).is_err());
-        schema.mut_partitions().clear();
-
-        // Exercise storage-class decoding via both table and partition properties.
         let mut properties = kvenginepb::Schema::new();
         StorageClassSpec::default().apply_to_schema_pb(&mut properties);
         for value in [
@@ -1410,18 +1410,7 @@ mod tests {
             vec![0, 1, 1, 0, 0, 0],
             vec![0, 1, 0xff, 0xff, 0xff, 0xff],
         ] {
-            schema.set_keys(properties.get_keys().to_vec().into());
-            schema.set_values(vec![value.clone()].into());
-            assert!(open_schema_pb(&schema).is_err());
-            schema.mut_keys().clear();
-            schema.mut_values().clear();
-            let mut partition = kvenginepb::Partition::new();
-            partition.set_id(11);
-            partition.set_keys(properties.get_keys().to_vec().into());
-            partition.set_values(vec![value].into());
-            schema.mut_partitions().push(partition);
-            assert!(open_schema_pb(&schema).is_err());
-            schema.mut_partitions().clear();
+            check_properties(properties.get_keys().to_vec(), vec![value], false);
         }
     }
 
@@ -1438,6 +1427,7 @@ mod tests {
         // types in both ordinary columns and the final handle column.
         for (index, column) in columns.iter().enumerate() {
             for tp in [-1, 9999, i32::MAX] {
+                let mut schema = schema.clone();
                 let mut invalid_column = column.clone();
                 invalid_column.set_tp(tp);
                 schema.mut_columns()[index] = invalid_column.write_to_bytes().unwrap();
@@ -1447,9 +1437,7 @@ mod tests {
                         if message.contains("unknown schema column type")
                 ));
             }
-            schema.mut_columns()[index] = column.write_to_bytes().unwrap();
         }
-        open_schema_pb(&schema).unwrap();
     }
 
     #[test]

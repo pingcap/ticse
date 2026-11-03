@@ -40,16 +40,8 @@ pub fn is_authorized(
     method: &Method,
     path: &str,
 ) -> bool {
-    if config.ca_path.is_empty() {
+    if config.ca_path.is_empty() || config.cert_allowed_cn.is_empty() {
         return true;
-    }
-    if config.cert_allowed_cn.is_empty() {
-        // Uploads seed the engine cache, and schema notifications can change how
-        // a whole keyspace is decoded. In TLS deployments these operations need
-        // an explicitly trusted publisher, not just an encrypted connection.
-        // Match the dispatcher's prefixes, including its legacy suffix aliases.
-        return !(method == Method::POST
-            && (path.starts_with("/schema_file") || path.starts_with("/dfs/")));
     }
     // Keep the existing public GET routes available to probes and scrapers.
     // Other routes can change configuration or expose user data in region keys.
@@ -312,32 +304,9 @@ mod tests {
                     } else {
                         StatusCode::FORBIDDEN
                     };
-                    let publisher_status = if enforce_cn && cn_matches {
-                        StatusCode::OK
-                    } else {
-                        StatusCode::FORBIDDEN
-                    };
                     // Reuse one connection across protected and public requests.
                     for (method, path, expected) in [
                         (Method::POST, "/config", protected_status),
-                        (Method::POST, "/dfs/123?file_type=schema", publisher_status),
-                        (
-                            Method::POST,
-                            "/dfs/123?file_type=%73chema",
-                            publisher_status,
-                        ),
-                        (Method::POST, "/dfs/123", publisher_status),
-                        (
-                            Method::POST,
-                            "/schema_file?keyspace_id=1&file_id=123",
-                            publisher_status,
-                        ),
-                        (
-                            Method::POST,
-                            "/schema_file/legacy?keyspace_id=1&file_id=123",
-                            publisher_status,
-                        ),
-                        (Method::GET, "/dfs/123?file_type=schema", protected_status),
                         (Method::GET, "/metrics", StatusCode::OK),
                         (Method::GET, "/config?full=true", StatusCode::OK),
                         (Method::GET, "/debug/pprof/profile", StatusCode::OK),
@@ -373,18 +342,10 @@ mod tests {
         let stream = TcpStream::connect(addr).await.unwrap();
         let (mut sender, connection) = hyper::client::conn::handshake(stream).await.unwrap();
         let task = tokio::spawn(connection);
-        // Plain HTTP remains the explicit legacy/development mode. Production
-        // schema publishers use TLS and a nonempty CN allowlist.
-        for path in [
-            "/config",
-            "/dfs/123?file_type=schema",
-            "/schema_file?keyspace_id=1&file_id=123",
-        ] {
-            assert_eq!(
-                request(&mut sender, Method::POST, path).await,
-                StatusCode::OK
-            );
-        }
+        assert_eq!(
+            request(&mut sender, Method::POST, "/config").await,
+            StatusCode::OK
+        );
         drop(sender);
         task.await.unwrap().unwrap();
         shutdown_tx.send(()).unwrap();

@@ -157,8 +157,7 @@ fn test_schema_file() {
     // untouched before the legitimate notification below.
     dfs.get_runtime().block_on(async {
         let client = hyper::Client::new();
-        // Exercise the real upload handler as well as schema notification. TLS
-        // publisher authorization is covered by the TLS transport tests.
+        // Exercise the real upload handler as well as schema notification.
         let conflicting = build_schema_file(
             keyspace_id + 1, schema_version,
             build_schemas(vec![table_ids[1], table_ids[3]]), 0,
