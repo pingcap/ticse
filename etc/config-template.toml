@@ -1589,6 +1589,10 @@
 # stream-channel-window = 128
 
 [backup]
+## Enable the legacy BR Backup gRPC service. Requires a restart.
+## This does not affect CSE native backups.
+# enable = false
+
 ## Number of threads to perform backup tasks.
 ## The default value is set to min(CPU_NUM * 0.5, 8).
 # num-threads = 8
