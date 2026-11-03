@@ -69,7 +69,7 @@ use rfstore::{
         write_engine_meta_bytes, write_peer_state,
     },
 };
-use security::SecurityConfig;
+use security::{HttpServerConnection, SecurityConfig};
 use serde_json::{Value, json};
 use tidb_query_datatype::codec::table::encode_row_key_prefix;
 use tikv::{
@@ -107,7 +107,7 @@ use tokio::{
 };
 use txn_types::{TimeStamp, TsSet};
 
-use self::authorization::{ServerConnection, is_authorized};
+use self::authorization::is_authorized;
 use crate::{
     server::Result,
     status_server::metrics::{
@@ -4320,7 +4320,7 @@ impl StatusServer {
         I: Accept<Conn = C, Error = std::io::Error> + Send + 'static,
         I::Error: Into<Box<dyn StdError + Send + Sync>>,
         I::Conn: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-        C: ServerConnection,
+        C: HttpServerConnection,
     {
         let owner_check = match load_store_ident(&self.rfengine) {
             Some(ident) if ident.store_id != 0 => OwnerCheckMode::Enforced {
