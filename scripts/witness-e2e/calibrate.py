@@ -32,14 +32,14 @@ from witness_profile import shape
 
 MATCHED_IDENTITY_FIELDS = ("shape", "tikv_sha", "pd_sha", "images", "monitor_images",
                            "pool", "pool_id", "harness_sha256", "slo_policy_sha256",
-                           "node_selection", "store_resources")
+                           "node_selection", "store_resources", "workload_profile")
 MATCHED_DENSITY_FIELDS = ("schema_version", "table", "seed", "rows", "value_bytes",
                           "payload_bytes", "key_range")
 MATCHED_STEADY_FIELDS = ("schema_version", "seed", "rows", "payload_bytes", "seconds",
                          "interval", "concurrency", "write_percent")
 SOURCE_IDENTITY_FIELDS = ("shape", "tikv_sha", "pd_sha", "images", "monitor_images",
                           "pool", "pool_id", "harness_sha256", "slo_policy_sha256",
-                          "node_selection", "store_resources")
+                          "node_selection", "store_resources", "workload_profile")
 
 
 def stage(directory: Path, policy, policy_sha, *, density_label="default",

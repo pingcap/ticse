@@ -80,6 +80,7 @@ def write_calibration(directory,args,shape_name,limit=10):
                            'images':images,'monitor_images':monitors,
                            'pool':'ksyun-benchbot','pool_id':240005,
                            'harness_sha256':render.harness_sha256(),
+                           'workload_profile':getattr(args,'workload_profile','light'),
                            'store_resources':render.validate_store_resources({
                                'full':{'cpu':getattr(args,'full_tikv_cpu',render.FULL_TIKV_CPU),
                                        'memory':getattr(args,'full_tikv_memory',render.FULL_TIKV_MEMORY)},
@@ -1872,9 +1873,17 @@ class ComparisonTests(unittest.TestCase):
             raft_size='20Gi' if capability=='log-only-v1' else '5Gi'
             for name,size in [(data_claim,data_size),(raft_claim,raft_size)]:
                 pvcs.append({'name':name,'requested':size,'reported':size})
+        workload_pods={}
+        for role,container in (('client','benchtoolset'),('tidb','tidb')):
+            pod='workload-'+role
+            request=render.workload_profile_resources(identity['workload_profile'])[role]
+            pods[pod]={'uid':'uid-'+pod,'node':'node-control',
+                       'images':{container:'docker-pullable://workload@sha256:'+'a'*64}}
+            workload_pods[role]={'pod':pod,'uid':'uid-'+pod,'container':container,
+                                 'resources':{'requests':dict(request),'limits':dict(request)}}
         environment={'run_id':run_id,'tikv_sha':identity['tikv_sha'],'pd_sha':identity['pd_sha'],
                      'stores':stores,'pods':pods,'actual_requested_cpu':identity['resource_envelope']['actual']['cpu'],
-                     'node_hardware':node_hardware,'suspended':[],'policies':[]}
+                     'node_hardware':node_hardware,'workload_pods':workload_pods,'suspended':[],'policies':[]}
         (directory/'environment.json').write_text(json.dumps(environment))
 
         density_intent={'schema_version':1,'table':run.DENSITY_TABLE,'seed':run.DENSITY_SEED,

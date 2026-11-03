@@ -2,6 +2,7 @@
 # Copyright 2026 PingCAP, Inc.
 """Offline checks for resource-spec identity across render and calibration."""
 
+import copy
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,9 @@ from unittest import mock
 from test_harness import config, render, write_calibration, write_slo_policy
 from slo_policy import load_calibration
 from compare import compare_runs
-from witness_profile import validate_store_pod_resources
+from witness_profile import (
+    validate_store_pod_resources, validate_workload_pods, workload_profile_resources,
+)
 
 
 SECRETS = {"WITNESS_S3_KEY_ID": "fixture-key-id",
@@ -20,6 +23,73 @@ SECRETS = {"WITNESS_S3_KEY_ID": "fixture-key-id",
 
 
 class StoreResourceProfileTests(unittest.TestCase):
+    def test_benchmark_reserves_driver_and_sql_capacity_without_changing_tikv(self):
+        with tempfile.TemporaryDirectory() as raw:
+            directory = Path(raw)
+            args = config(directory)
+            args.shape = '2:2:1'
+            args.density_mode = 'high'
+            args.slo_policy = write_slo_policy(directory)
+            with mock.patch.dict(os.environ, SECRETS):
+                _, light = render.render(args)
+                args.workload_profile = 'benchmark'
+                manifest, benchmark = render.render(args)
+            self.assertEqual(benchmark['workload_profile'], 'benchmark')
+            self.assertEqual(light['store_resources'], benchmark['store_resources'])
+            items = {item['name']: item['spec'] for item in manifest['items']}
+            self.assertEqual(items['benchtoolset']['container']['resources']['requests'],
+                             {'cpu': '2', 'memory': '2Gi'})
+            self.assertEqual(items['tc']['tidb']['requests'], {'cpu': '4', 'memory': '8Gi'})
+            self.assertEqual(items['system']['tidb']['requests'], {'cpu': '1', 'memory': '2Gi'})
+            self.assertEqual(benchmark['resource_envelope']['actual']['cpu']
+                             - light['resource_envelope']['actual']['cpu'], 4.75)
+            self.assertEqual(benchmark['resource_envelope']['scheduler']['cpu']
+                             - light['resource_envelope']['scheduler']['cpu'], 4)
+
+    def test_workload_profile_binds_actual_pod_identity_request_and_limit(self):
+        resources = workload_profile_resources('benchmark')
+        pods = {}
+        bindings = {}
+        for role, container in (('client', 'benchtoolset'), ('tidb', 'tidb')):
+            pods[role] = {'uid': 'uid-' + role, 'images': {container: 'pinned-image'}}
+            bindings[role] = {'pod': role, 'uid': 'uid-' + role, 'container': container,
+                              'resources': {'requests': dict(resources[role]), 'limits': dict(resources[role])}}
+        validate_workload_pods(bindings, pods, 'benchmark')
+        for role in ('client', 'tidb'):
+            for field in ('uid', 'requests', 'limits'):
+                with self.subTest(role=role, field=field):
+                    changed = copy.deepcopy(bindings)
+                    if field == 'uid':
+                        changed[role]['uid'] = 'replaced-pod'
+                    else:
+                        changed[role]['resources'][field]['cpu'] = '250m'
+                    with self.assertRaises(ValueError):
+                        validate_workload_pods(changed, pods, 'benchmark')
+        with self.assertRaises(ValueError):
+            workload_profile_resources('unknown')
+
+    def test_comparison_rejects_different_sql_and_driver_profiles(self):
+        with tempfile.TemporaryDirectory() as raw:
+            directory = Path(raw)
+            policy = write_slo_policy(directory)
+            arms = []
+            for run_id, shape, profile in (('witness-workload', '2:2:1', 'benchmark'),
+                                           ('control-workload', '2:2:2', 'light')):
+                args = config(directory)
+                args.run_id = run_id
+                args.shape = shape
+                args.density_mode = 'high'
+                args.slo_policy = policy
+                args.workload_profile = profile
+                with mock.patch.dict(os.environ, SECRETS):
+                    _, identity = render.render(args)
+                path = directory / run_id
+                path.mkdir()
+                (path / 'identity.json').write_text(json.dumps(identity))
+                arms.append(path)
+            with self.assertRaisesRegex(RuntimeError, 'workload_profile'):
+                compare_runs(*arms)
+
     def test_runtime_pod_request_and_limit_match_frozen_role(self):
         expected = {"cpu": "4", "memory": "16Gi"}
         actual = {"requests": {"cpu": "4000m", "memory": "16384Mi"},
@@ -87,7 +157,8 @@ class StoreResourceProfileTests(unittest.TestCase):
                 _, identity = render.render(args)
             self.assertEqual(identity["full_region_limit"], 10)
             for field, value in (("full_tikv_cpu", "8"), ("full_tikv_memory", "32Gi"),
-                                 ("witness_tikv_cpu", "2"), ("witness_tikv_memory", "8Gi")):
+                                 ("witness_tikv_cpu", "2"), ("witness_tikv_memory", "8Gi"),
+                                 ("workload_profile", "benchmark")):
                 with self.subTest(field=field):
                     setattr(args, field, value)
                     with self.assertRaisesRegex(ValueError, "calibration source differs"):

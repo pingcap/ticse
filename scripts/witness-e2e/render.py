@@ -14,7 +14,10 @@ from pathlib import Path
 import re
 
 from slo_policy import load_calibration, load_policy
-from witness_profile import FUNCTIONAL_FULL_PEER_LIMIT, SHAPES, resources, shape, validate_store_resources
+from witness_profile import (
+    FUNCTIONAL_FULL_PEER_LIMIT, SHAPES, WORKLOAD_PROFILES, resources, shape,
+    validate_store_resources, workload_profile_resources,
+)
 
 
 POOL = "ksyun-benchbot"
@@ -179,6 +182,8 @@ def render(args) -> tuple[dict, dict]:
         if not re.fullmatch(r"[0-9a-f]{40}", getattr(args, name)):
             raise ValueError(f"{name} must be a full source commit SHA")
     profile = shape(getattr(args, "shape", "legacy"))
+    workload_profile = getattr(args, "workload_profile", "light")
+    workload_resources = workload_profile_resources(workload_profile)
     store_resources = validate_store_resources({
         "full": {"cpu": getattr(args, "full_tikv_cpu", FULL_TIKV_CPU),
                  "memory": getattr(args, "full_tikv_memory", FULL_TIKV_MEMORY)},
@@ -242,6 +247,7 @@ def render(args) -> tuple[dict, dict]:
                            "pd_sha": args.pd_sha, "images": images,
                            "monitor_images": monitor_images, "pool": POOL, "pool_id": POOL_ID,
                            "harness_sha256": harness_source_sha256,
+                           "workload_profile": workload_profile,
                            "store_resources": store_resources,
                            "node_selection": {"full": full_node_selector,
                                               "witness": witness_node_selector}}
@@ -333,7 +339,8 @@ def render(args) -> tuple[dict, dict]:
                            "keyspace": {"pre-alloc": ["witness_e2e"]}},
                    livenessProbe={"initialDelaySeconds": 3600})
     pd["requests"]["storage"] = "5Gi"
-    tidb = component(tidb_repo, tidb_tag, 1, "1", "2Gi", config={"keyspace-name": "witness_e2e"})
+    tidb = component(tidb_repo, tidb_tag, 1, workload_resources["tidb"]["cpu"],
+                     workload_resources["tidb"]["memory"], config={"keyspace-name": "witness_e2e"})
     items = [{"name": "tc", "type": "TIDB_CLUSTER", "spec": {
         "version": tikv_tag, "enableDynamicConfiguration": True, "monitor": copy.deepcopy(monitor), "pd": pd,
         "tikv": full_component, "tidb": tidb}},
@@ -406,7 +413,8 @@ def render(args) -> tuple[dict, dict]:
                       ports=[{"name": "s3", "port": 9000}, {"name": "console", "port": 9001}],
                       storageClassName="local-path", volumeMount={"mountPath": "/data"}))
     items[-1]["spec"]["container"]["resources"]["requests"]["storage"] = "10Gi"
-    items.append(node("benchtoolset", args.client_image, "250m", "512Mi",
+    items.append(node("benchtoolset", args.client_image, workload_resources["client"]["cpu"],
+                      workload_resources["client"]["memory"],
                       ["tail", "-f", "/dev/null"]))
     # The RMS generic-config JSON path loses integer types. Its string path
     # parses TOML directly, so serialize only after all shape-specific config
@@ -431,6 +439,7 @@ def render(args) -> tuple[dict, dict]:
                 "resource_envelope": reservation, "cluster_names": reservation["clusters"], "run_id": args.run_id, "pool": POOL, "pool_id": POOL_ID,
                 "allocation_wait_seconds": 3600,
                 "harness_sha256": harness_source_sha256,
+                "workload_profile": workload_profile,
                 "store_resources": store_resources,
                 "node_selection": {"full": full_node_selector,
                                    "witness": witness_node_selector},
@@ -465,6 +474,8 @@ def main():
     parser.add_argument("--full-tikv-memory", default=FULL_TIKV_MEMORY)
     parser.add_argument("--witness-tikv-cpu", default=WITNESS_TIKV_CPU)
     parser.add_argument("--witness-tikv-memory", default=WITNESS_TIKV_MEMORY)
+    parser.add_argument("--workload-profile", choices=WORKLOAD_PROFILES, default="light",
+                        help="benchmark reserves 2C/2Gi for the driver and 4C/8Gi for user TiDB")
     parser.add_argument("--tikv-sha", required=True)
     parser.add_argument("--pd-sha", required=True)
     for component in ("tikv", "pd", "tidb", "worker", "client", "minio"):

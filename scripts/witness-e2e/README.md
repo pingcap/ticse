@@ -146,6 +146,12 @@ Non-success HTTP responses retain their status and a bounded redacted body in
 private local artifacts; exception messages contain the artifact path only.
 Full peer balancing records each move before submission and drains existing
 operators before replanning, including after a lost mutation response.
+Use `render.py --workload-profile benchmark` for loaded density measurements:
+the driver receives 2C/2Gi and user TiDB 4C/8Gi. The default `light` profile
+retains the functional-test requests. Runtime discovery verifies these actual
+Pod identities and resources; calibration and matched comparisons reject
+different workload profiles. Insufficient samples or duration invalidate an
+observation rather than creating a false hardware-capacity failure bracket.
 Node-fault readiness requires an initialized Full Shard with the required
 committed prefix both durably logged and applied, followed by native transaction
 or SQL checks. Per-peer data checkpoints remain diagnostic: a survivor need not

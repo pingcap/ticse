@@ -15,6 +15,7 @@ import re
 
 from witness_profile import (
     quantity, shape, validate_store_pod_resources, validate_store_resources,
+    validate_workload_pods,
 )
 
 
@@ -23,7 +24,7 @@ MATCHED_IDENTITY_FIELDS = ("tikv_sha", "pd_sha", "images", "monitor_images",
                            "density_mode", "slo_policy_sha256",
                            "full_region_calibration_policy_sha256",
                            "full_region_calibration_runtime_tikv_image", "harness_sha256",
-                           "pool", "pool_id")
+                           "pool", "pool_id", "workload_profile")
 MATCHED_DENSITY_FIELDS = ("schema_version", "table", "seed", "target_regions",
                           "rows", "value_bytes", "payload_bytes", "key_range")
 MATCHED_DATA_FIELDS = ("n", "payload_bytes", "checksum", "versions", "min_id", "max_id")
@@ -281,6 +282,10 @@ def store_inventory(identity, environment, expected_shape):
     pods = environment.get("pods")
     if not isinstance(stores, dict) or not isinstance(pods, dict):
         raise RuntimeError("comparison requires completed discovery evidence")
+    try:
+        validate_workload_pods(environment.get("workload_pods"), pods, identity.get("workload_profile"))
+    except ValueError as error:
+        raise RuntimeError("workload Pod resource evidence differs from frozen profile") from error
     profile = shape(expected_shape)
     capabilities = [store.get("capability") for store in stores.values() if isinstance(store, dict)]
     if (len(capabilities) != len(stores) or capabilities.count("full-v1") != profile["full"]

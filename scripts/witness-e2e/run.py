@@ -27,6 +27,7 @@ from compare import validate_density
 from native_probe import NativeWriteProbe, cleanup_native_probes, install_probe, require_idle
 from witness_profile import (
     fault_mode, resources, shape, validate_store_pod_resources, validate_store_resources,
+    validate_workload_pods,
 )
 
 
@@ -1180,6 +1181,21 @@ class Experiment:
         self.state["pods"] = {p["metadata"]["name"]: {"uid": p["metadata"]["uid"], "node": p["spec"].get("nodeName"),
                              "images": {c["name"]: c.get("imageID") for c in p.get("status", {}).get("containerStatuses", [])}}
                              for p in pods}
+        workload_pods = {}
+        for role, pod, container in (("client", clients[0], "benchtoolset"),
+                                     ("tidb", pods_by_name.get("tc-tidb-0"), "tidb")):
+            if pod is None or not self.ready(pod):
+                raise RuntimeError("require a ready run-owned workload Pod for " + role)
+            containers = [c for c in pod["spec"]["containers"] if c["name"] == container]
+            if len(containers) != 1:
+                raise RuntimeError("workload Pod lacks its expected container")
+            workload_pods[role] = {"pod": pod["metadata"]["name"], "uid": pod["metadata"]["uid"],
+                                   "container": container, "resources": containers[0].get("resources")}
+        try:
+            validate_workload_pods(workload_pods, self.state["pods"], self.identity.get("workload_profile"))
+        except ValueError as error:
+            raise RuntimeError("workload Pod resources differ from frozen profile") from error
+        self.state["workload_pods"] = workload_pods
         stores = self.pd("/pd/api/v1/stores").get("stores", [])
         self.state["stores"] = {}
         for item in stores:

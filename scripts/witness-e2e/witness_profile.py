@@ -10,6 +10,35 @@ SHAPES = {"legacy": (3, 2), "2:2:1": (4, 1), "2:2:2": (6, 0),
 COMPONENTS = ("pd", "tikv", "tidb", "ticdc", "tiflash", "tiproxy")
 # A small, fixed functional-test envelope, not a measured capacity limit.
 FUNCTIONAL_FULL_PEER_LIMIT = 256
+WORKLOAD_PROFILES = {
+    "light": {"client": {"cpu": "250m", "memory": "512Mi"},
+              "tidb": {"cpu": "1", "memory": "2Gi"}},
+    "benchmark": {"client": {"cpu": "2", "memory": "2Gi"},
+                  "tidb": {"cpu": "4", "memory": "8Gi"}},
+}
+
+
+def workload_profile_resources(profile):
+    """Return a fresh copy of the frozen SQL/driver resource profile."""
+    if not isinstance(profile, str) or profile not in WORKLOAD_PROFILES:
+        raise ValueError("unsupported workload resource profile")
+    return {role: dict(value) for role, value in WORKLOAD_PROFILES[profile].items()}
+
+
+def validate_workload_pods(bindings, pods, profile):
+    """Bind SQL/driver resource observations to the discovered Pod identities."""
+    expected = workload_profile_resources(profile)
+    if not isinstance(bindings, dict) or set(bindings) != set(expected):
+        raise ValueError("workload Pod resource observations are incomplete")
+    for role, container in (("client", "benchtoolset"), ("tidb", "tidb")):
+        binding = bindings[role]
+        if not isinstance(binding, dict):
+            raise ValueError("invalid workload Pod binding")
+        pod = pods.get(binding.get("pod"))
+        if (not isinstance(pod, dict) or not binding.get("uid") or binding["uid"] != pod.get("uid")
+                or binding.get("container") != container or container not in pod.get("images", {})):
+            raise ValueError("workload Pod identity differs from discovery")
+        validate_store_pod_resources(binding.get("resources"), expected[role])
 
 
 def shape(value):
