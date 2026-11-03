@@ -763,6 +763,7 @@ impl StatusServer {
         })
     }
 
+    /// Collects a CPU profile, rejecting durations that overflow the deadline.
     pub async fn dump_cpu_prof_to_resp(req: Request<Body>) -> hyper::Result<Response<Body>> {
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
@@ -788,8 +789,15 @@ impl StatusServer {
             hyper::http::HeaderValue::from_str("application/protobuf").unwrap();
         let output_protobuf = req.headers().get("Content-Type") == Some(&prototype_content_type);
 
-        let timer =
-            GLOBAL_TIMER_HANDLE.delay(std::time::Instant::now() + Duration::from_secs(seconds));
+        // A panic here terminates the process through the global panic hook.
+        let Some(deadline) = std::time::Instant::now().checked_add(Duration::from_secs(seconds))
+        else {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "seconds is too large".to_owned(),
+            ));
+        };
+        let timer = GLOBAL_TIMER_HANDLE.delay(deadline);
         let end = async move {
             Compat01As03::new(timer)
                 .await
@@ -5677,6 +5685,37 @@ mod tests {
         // keys.
         let encoded_wrong_end = keys::next_key(&encoded_start);
         assert!(encoded_row_key >= encoded_wrong_end);
+    }
+
+    #[test]
+    fn test_dump_cpu_profile_rejects_overflowing_seconds() {
+        for seconds in [u64::MAX, u64::MAX - 1] {
+            let req = Request::builder()
+                .uri(format!("/debug/pprof/profile?seconds={seconds}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp =
+                futures::executor::block_on(StatusServer::dump_cpu_prof_to_resp(req)).unwrap();
+
+            assert_eq!(resp.status(), hyper::StatusCode::BAD_REQUEST);
+            let body =
+                futures::executor::block_on(hyper::body::to_bytes(resp.into_body())).unwrap();
+            assert_eq!(body.as_ref(), b"seconds is too large");
+        }
+    }
+
+    #[test]
+    fn test_dump_cpu_profile_rejects_malformed_seconds() {
+        for seconds in ["18446744073709551616", "-1", "invalid"] {
+            let req = Request::builder()
+                .uri(format!("/debug/pprof/profile?seconds={seconds}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp =
+                futures::executor::block_on(StatusServer::dump_cpu_prof_to_resp(req)).unwrap();
+
+            assert_eq!(resp.status(), hyper::StatusCode::BAD_REQUEST);
+        }
     }
 
     #[test]
