@@ -5,7 +5,8 @@ PD `9bea49fbb650d3f5722b34037b2b5e10baa12345`。**保留日志恢复与真实截
 W→F snapshot 恢复均通过**，原主和 PD 停止期间完成了普通预写事务的提交与读取。
 脚本 `24cb8995e61ef6055b6909734d099680653352d2` 的全 Region PD-down 用例也已
 通过，覆盖 71 个受影响 Region 与 8 个业务 Region 的事务。脚本 bf59f7cb1c 的
-PD 在线补 Full 正在继续，尚未计入通过。高密容量、较小 W CPU 和成本验收仍未完成。
+PD 在线补 Full 也已通过。无故障高密写压正在同一 testbed 执行；容量、较小 W
+CPU 和成本验收仍未完成。
 
 所有实现与回归测试均先签名提交并推送
 [TiKV draft PR](https://github.com/tidbcloud/cloud-storage-engine/pull/6381)，再验证。
@@ -112,8 +113,17 @@ Full 可以直接赢得选举，逐 Region 的 typed-transfer 不能由角色采
 PD 在线补 Full 的第一次尝试在注入故障前，被 SQL RTO signal shell 的未闭合
 引号中止，故障和临时 PD 策略已清理。bf59 修复引号，并增加真实执行三种 signal
 的 shell 回归。该回归最初因 fixture 缺少 client_pod 失败，cfdedd 补齐 fixture
-后完整 214 项通过；可执行脚本未再改变。当前只重测补 Full，用例不重复计算
-先前已通过的 PD-down 结果。
+后完整 214 项通过；可执行脚本未再改变。新尝试只重测补 Full，不重复计算先前已通过的 PD-down 结果。
+
+2026-11-03 00:55:56 UTC，PD 在线用例通过：Full Store 1 停止期间，71/71 个
+受影响 Region 恢复 Full leader，并全部在组内备用 Full 补齐数据副本。8 个业务
+行持续读写，SQL 读/写 RTO 的最大观测上界为 18.40/21.42 秒；补 Full 完成的
+最大观测上界为 165.18 秒。探针触发先于隔离，时间包含故障注入开销。
+
+随后核对从 00:52 起的 72 条已完成 operator 记录与当前活动 operator，未发现
+non-witness 转换意图；最终 142 个 Region 的 W 均保持在 Store 116，实时启动
+capability 仍为 log-only。此核对范围不扩大为所有未来调度路径的证明。
+原 Full、网络和调度已恢复，临时 max-store-down-time 恢复为原来的 1h。
 
 ## 源码对应的本机验证
 
@@ -153,7 +163,9 @@ Full peer 平衡先等待已有 operator 结束，再从实际成员组重新规
 | 4cf 的早期本机修复验证 | GC 测试 helper 没有 usage，新增 Normal 断言失败；条件子 shell 的 set -e 未传播 awk 失败 | 使用真实 rfengine usage；显式检查 shell 返回值。Unknown 与物理安全规则未放宽 |
 | 全 Region 准备的首次尝试 | 2026-11-03 00:00，PD 的 transfer-peer POST 返回 500，无错误正文 | 未注入故障；同组 Full→Full 的单次诊断请求成功；具体原始拒绝原因未证实，新增错误留存与 pending-operator 防重放后继续 |
 
-全部受影响 Region 的 PD-down 进程故障恢复已通过；PD 在线补 Full 正在验证。
+全部受影响 Region 的 PD-down 进程故障恢复与 PD 在线补 Full 均已通过。
+无故障高密测试使用已发布的固定策略，在同一个 testbed 按相关样本逐级测量，
+复用既有 DFS namespace，尚不构成独立匹配 3F 的成本验收。
 
 9b1 脚本的一次测试在超时后清理，记录为失败：65/71 达到原脚本门槛，另 6 个
 已是 Full leader 且 apply 完成，但其本地 checkpoint 小于故障副本。旧门槛错误地
