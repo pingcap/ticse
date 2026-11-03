@@ -116,9 +116,7 @@ fn test_cmek_key_lookup_does_not_block_other_keyspaces(#[case] ready: bool) {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(
-        state
-            .switch_if_header_mismatch_and_cache_with_mode(header, KmsRequestMode::Background,)
-            .is_ok()
-    );
+    state
+        .switch_if_header_mismatch_and_cache_with_mode(header, KmsRequestMode::Background)
+        .unwrap();
 }
