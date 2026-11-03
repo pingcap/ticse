@@ -459,7 +459,7 @@ impl RaftBatchSystem {
         self.workers = Some(workers);
 
         let (mut io_worker, io_sender) = IoWorker::new(
-            ctx.engines.raft.clone(),
+            ctx.engines.clone(),
             self.router.clone(),
             ctx.trans.clone(),
             ctx.cfg.value().raft_worker_max_batch_size.0 as usize,
@@ -1725,12 +1725,14 @@ impl RaftContext {
     // Region(dependent_id) depends on Region(parent_id).
     #[inline]
     pub fn remove_dependent(&self, parent_id: u64, dependent_id: u64) {
-        remove_dependent(
-            &self.global.engines.raft,
-            &self.global.router,
-            parent_id,
-            dependent_id,
-        );
+        let raft = self.global.engines.raft.clone();
+        let router = self.global.router.clone();
+        self.global
+            .engines
+            .kv
+            .release_parent_dependency(parent_id, dependent_id, move || {
+                remove_dependent(&raft, &router, parent_id, dependent_id)
+            });
     }
 }
 
@@ -3255,6 +3257,15 @@ impl<'a> StoreMsgHandler<'a> {
         // try to decrease the RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE count.
         peer_fsm.peer.disable_apply_unpersisted_log(0);
 
+        // A removed peer no longer needs inherited data. Release a deferred
+        // dependency even if initial-flush preprocessing already cleared parent_id.
+        if let Some(shard) = self.ctx.global.engines.kv.get_shard(region_id) {
+            self.ctx
+                .global
+                .engines
+                .kv
+                .cancel_parent_recovery(shard.id_ver());
+        }
         let peer_store = peer_fsm.peer.get_store();
         if let Some(parent_id) = peer_store.parent_id() {
             self.ctx.remove_dependent(parent_id, region_id);

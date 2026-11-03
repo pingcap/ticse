@@ -349,8 +349,13 @@ impl Engine {
                             "{} kvengine::write: empty encryption meta bytes, clear current encryption key",
                             shard.tag()
                         );
-                        self.encryption_key_manager
-                            .deregister_current_key_for_shard(shard.id);
+                        if self
+                            .get_shard(shard.id)
+                            .is_some_and(|live| std::ptr::eq(live.as_ref(), shard))
+                        {
+                            self.encryption_key_manager
+                                .deregister_current_key_for_shard(shard.id);
+                        }
                         continue;
                     } else {
                         let key_state = encryption_state_from_meta_bytes(
@@ -359,9 +364,16 @@ impl Engine {
                             Some(shard.range.keyspace_id),
                         );
                         shard.set_encryption_state(key_state.clone());
-                        let _ = self
-                            .encryption_key_manager
-                            .register_current_encryption_state_for_shard(shard.id, &key_state);
+                        // A temporary old parent must not replace the live child's
+                        // current-key registration while replaying historical properties.
+                        if self
+                            .get_shard(shard.id)
+                            .is_some_and(|live| std::ptr::eq(live.as_ref(), shard))
+                        {
+                            let _ = self
+                                .encryption_key_manager
+                                .register_current_encryption_state_for_shard(shard.id, &key_state);
+                        }
                     }
                     shard.properties.set(k.as_str(), v.chunk());
                 }

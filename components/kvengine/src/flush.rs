@@ -229,7 +229,10 @@ impl Engine {
     }
 
     pub(crate) async fn flush_initial(&self, mut task: FlushTask) -> Result<pb::ChangeSet> {
-        fail_point!("kvengine_flush_initial");
+        fail_point!("kvengine_flush_initial", |_| Err(dfs::Error::Io(
+            "injected initial flush error".to_owned()
+        )
+        .into()));
         let flush = task.initial.take().unwrap();
         let tag = ShardTag::new(self.get_engine_id(), task.id_ver);
         info!(

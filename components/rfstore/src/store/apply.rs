@@ -322,7 +322,8 @@ pub struct Applier {
     last_lock_cache_cap: i64,
 
     pub(crate) snap: Option<SnapAccess>,
-    // Shared online apply workers must never wait for KMS.
+    pub(crate) recovery_shard: Option<Arc<kvengine::Shard>>,
+    // Shared online apply workers must never wait for a KMS request.
     kms_request_mode: KmsRequestMode,
 
     pub(crate) metrics: ApplyMetrics,
@@ -531,6 +532,7 @@ impl Applier {
             last_lock_cache_len: 0,
             last_lock_cache_cap: 0,
             snap: None,
+            recovery_shard: None,
             kms_request_mode: KmsRequestMode::Blocking,
             metrics: ApplyMetrics::default(),
             pending_split: HashMap::default(),
@@ -589,11 +591,18 @@ impl Applier {
         kv: &kvengine::Engine,
         log_index: u64,
     ) -> std::result::Result<SnapAccess, EncryptionApplyPause> {
-        match kv.try_get_snap_access_with_mode(
-            self.region_id(),
-            self.region_version(),
-            self.kms_request_mode,
-        ) {
+        let result = if let Some(shard) = &self.recovery_shard {
+            shard
+                .try_new_snap_access_with_mode(self.kms_request_mode)
+                .map(Some)
+        } else {
+            kv.try_get_snap_access_with_mode(
+                self.region_id(),
+                self.region_version(),
+                self.kms_request_mode,
+            )
+        };
+        match result {
             Ok(Some(snap)) => Ok(snap),
             Ok(None) => panic!(
                 "{} snapshot missing while applying log {}, region version {}",
@@ -638,8 +647,8 @@ impl Applier {
         let encryption_key = snap.get_encryption_key();
         let mut applier = Self::default(peer, region, apply_state);
         applier.encryption_state = encryption_key.to_encryption_state();
-        applier.snap = Some(snap);
         applier.kms_request_mode = kms_request_mode;
+        applier.snap = Some(snap);
         applier.term = RAFT_INIT_LOG_TERM;
         applier
     }
@@ -665,6 +674,7 @@ impl Applier {
             region,
             apply_state,
             snap: None,
+            recovery_shard: None,
             kms_request_mode: KmsRequestMode::Blocking,
             encryption_state: EncryptionState::Disabled,
             decryption_buf: vec![],
@@ -838,13 +848,17 @@ impl Applier {
         if snap.has_unloaded_tables() {
             // Currently only WRITE_CF data would be unloaded.
             // TODO: save which data is unloaded for more general.
-            kv.load_unloaded_tables(
-                snap.get_id(),
-                snap.get_version(),
-                false,
-                IoType::ForegroundWrite,
-            )
-            .unwrap_or_else(|err| {
+            let result = if let Some(shard) = &self.recovery_shard {
+                kv.load_unloaded_tables_for_shard(shard, false, IoType::ForegroundWrite)
+            } else {
+                kv.load_unloaded_tables(
+                    snap.get_id(),
+                    snap.get_version(),
+                    false,
+                    IoType::ForegroundWrite,
+                )
+            };
+            result.unwrap_or_else(|err| {
                 panic!(
                     "{} failed to load unloaded tables, snap_write_sequence: {}, snap_files: {:?}, log_index:{}, err:{:?}",
                     snap.get_tag(),
@@ -1349,30 +1363,30 @@ impl Applier {
             ctx.observer = observer;
             return Err(ApplyLogError::EncryptionPause(pause));
         }
-        let shard = engine.get_shard(self.region_id()).unwrap();
-        let writable_mem_tbl_state =
-            match engine.write_to_shard(&shard, wb, cl.get_raw(), self.kms_request_mode) {
-                Ok(state) => state,
-                Err(kvengine::Error::EncryptionKeyUnavailable(_)) => {
-                    drop(wb_ref);
-                    self.clear_caches();
-                    ctx.observer = observer;
-                    return Err(ApplyLogError::EncryptionPause(self.pause_for_encryption(
-                        log_index,
-                        self.encryption_state.encryption_header().unwrap_or(0),
-                    )));
-                }
-                Err(err) => {
-                    drop(wb_ref);
-                    ctx.observer = observer;
-                    panic!(
-                        "{} failed to write custom raft log at index {}, err {:?}",
-                        self.tag(),
-                        log_index,
-                        err
-                    );
-                }
-            };
+        let shard = self.get_apply_shard(engine);
+        let write_result = engine.write_to_shard(&shard, wb, cl.get_raw(), self.kms_request_mode);
+        let writable_mem_tbl_state = match write_result {
+            Ok(state) => state,
+            Err(kvengine::Error::EncryptionKeyUnavailable(_)) => {
+                drop(wb_ref);
+                self.clear_caches();
+                ctx.observer = observer;
+                return Err(ApplyLogError::EncryptionPause(self.pause_for_encryption(
+                    log_index,
+                    self.encryption_state.encryption_header().unwrap_or(0),
+                )));
+            }
+            Err(err) => {
+                drop(wb_ref);
+                ctx.observer = observer;
+                panic!(
+                    "{} failed to write custom raft log at index {}, err {:?}",
+                    self.tag(),
+                    log_index,
+                    err
+                );
+            }
+        };
         if should_update_term_property {
             self.last_property_term = ctx.exec_log_term;
         }
@@ -2159,6 +2173,7 @@ impl Applier {
         fail_point!("on_handle_apply_1003", self.peer.id == 1003, |_| {});
         fail_point!("on_handle_apply_2", self.peer.id == 2, |_| {});
 
+        self.maybe_resume_parent_recovery(ctx);
         if self.paused_apply_queue.must_not_paused() {
             self.process_apply_msg(ctx, apply);
         } else if let Some(split_apply) = self.paused_apply_queue.push(apply) {
@@ -2218,6 +2233,9 @@ impl Applier {
     }
 
     fn apply_prepared_change_set(&mut self, ctx: &mut ApplyContext) {
+        if !self.maybe_resume_parent_recovery(ctx) {
+            return;
+        }
         let mut exec_results = VecDeque::<ExecResult>::new();
         while let Some(cs) = self.take_prepared_change_set() {
             let seq = cs.sequence;
@@ -2420,6 +2438,13 @@ impl Applier {
                                                     * need to be reloaded. */
         prepare_type: FilePrepareType,
     ) {
+        if cs.has_snapshot() {
+            // Snapshot preparation is enqueued only after Raft snapshot persistence.
+            // It supersedes the old parent's history, even if that key is disabled.
+            if let Some(shard) = ctx.engine.get_shard(cs.shard_id) {
+                ctx.engine.cancel_parent_recovery(shard.id_ver());
+            }
+        }
         if cs.has_ingest_files() {
             self.paused_apply_queue
                 .pause(cs.sequence, &format!("{} ingest", self.tag()));
@@ -2453,14 +2478,25 @@ impl Applier {
         });
     }
 
+    /// Replay addresses its unregistered parent; online apply uses the live
+    /// shard.
+    fn get_apply_shard(&self, engine: &Engine) -> Arc<kvengine::Shard> {
+        self.recovery_shard
+            .clone()
+            .unwrap_or_else(|| engine.get_shard(self.region_id()).unwrap())
+    }
+
     fn mut_mem_table_state(&mut self, engine: &Engine) -> &mut MemTableState {
-        let region_id = self.region_id();
-        self.mem_table_state.get_or_insert_with(|| {
-            let shard = engine.get_shard(region_id).unwrap();
-            let max_mem_table_size = engine.opts.max_mem_table_size;
-            let (size, unpersisted_props_size) = shard.get_writable_mem_table_state();
-            MemTableState::new(size, unpersisted_props_size, max_mem_table_size)
-        })
+        if self.mem_table_state.is_none() {
+            let (size, unpersisted_props_size) =
+                self.get_apply_shard(engine).get_writable_mem_table_state();
+            self.mem_table_state = Some(MemTableState::new(
+                size,
+                unpersisted_props_size,
+                engine.opts.max_mem_table_size,
+            ));
+        }
+        self.mem_table_state.as_mut().unwrap()
     }
 
     fn maybe_propose_switch_mem_table(&mut self, ctx: &mut ApplyContext, now: Instant) {
@@ -2485,8 +2521,36 @@ impl Applier {
         }
     }
 
+    fn maybe_resume_parent_recovery(&mut self, ctx: &mut ApplyContext) -> bool {
+        let id_ver = kvengine::IdVer::new(self.region_id(), self.region_version());
+        if !ctx.engine.try_finish_parent_recovery(id_ver) {
+            // No child Raft index may pass incomplete inherited history.
+            if self.encryption_paused_index() != Some(0) {
+                self.paused_apply_queue
+                    .pause_encryption(0, &self.tag().to_string());
+                self.encryption_pause = Some(self.pause_for_encryption(
+                    0,
+                    self.encryption_state.encryption_header().unwrap_or(0),
+                ));
+            }
+            return false;
+        }
+        if self.encryption_paused_index() == Some(0) {
+            self.encryption_pause = None;
+            self.paused_apply_queue
+                .try_unpause_encryption(0, &self.tag().to_string());
+            self.clear_caches();
+            self.resume_handle_apply(ctx);
+            self.apply_prepared_change_set(ctx);
+        }
+        true
+    }
+
     fn handle_maintenance(&mut self, ctx: &mut ApplyContext, region_id: u64) {
         assert_eq!(self.region_id(), region_id);
+        if !self.maybe_resume_parent_recovery(ctx) {
+            return;
+        }
         self.lock_cache.shrink_to_fit();
         self.maybe_propose_switch_mem_table(ctx, Instant::now());
         self.maybe_resume_encryption_apply(ctx);
@@ -2962,7 +3026,7 @@ impl Applier {
 
         let shard_id = self.region.get_id();
         if parameter.is_for_shard(shard_id) {
-            let shard = engine.get_shard(shard_id).unwrap();
+            let shard = self.get_apply_shard(engine);
             if !shard.get_trim_over_bound() && shard.has_over_bound_data() {
                 wb.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE);
             }

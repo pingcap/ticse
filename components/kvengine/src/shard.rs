@@ -142,6 +142,7 @@ pub struct Shard {
     pub(crate) pending_ops: RwLock<ShardPendingOperations>,
     pub(crate) compacting: AtomicBool, // for statistics only
     pub(crate) initial_flushed: AtomicBool,
+    pub(crate) recovering_parent: AtomicBool,
 
     pub(crate) base_version: AtomicU64,
     // Size of all SSTables + all blobs referred (note, not the blob table size).
@@ -384,14 +385,40 @@ impl Shard {
         master_key: &MasterKey,
         encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Self {
+        Self::new_with_key_registration(
+            engine_id,
+            props,
+            ver,
+            range,
+            inner_key_off,
+            opt,
+            master_key,
+            encryption_key_manager,
+            true,
+        )
+    }
+
+    fn new_with_key_registration(
+        engine_id: u64,
+        props: &pb::Properties,
+        ver: u64,
+        range: ShardRange,
+        inner_key_off: usize,
+        opt: Arc<Options>,
+        master_key: &MasterKey,
+        encryption_key_manager: Arc<EncryptionKeyManager>,
+        register_current_key: bool,
+    ) -> Self {
         let encryption_state = encryption_state_from_shard_properties(
             props,
             encryption_key_manager.clone(),
             master_key,
             Some(range.keyspace_id),
         );
-        let _ = encryption_key_manager
-            .register_current_encryption_state_for_shard(props.shard_id, &encryption_state);
+        if register_current_key {
+            let _ = encryption_key_manager
+                .register_current_encryption_state_for_shard(props.shard_id, &encryption_state);
+        }
         let limiter = RegionLimiter::new(
             opt.flow_control.region_memtable_limiter_options(),
             opt.flow_control.region_l0table_limiter_options(),
@@ -417,6 +444,7 @@ impl Shard {
             properties: Properties::new().apply_pb(props),
             compacting: Default::default(),
             initial_flushed: Default::default(),
+            recovering_parent: Default::default(),
             base_version: Default::default(),
             estimated_size: Default::default(),
             estimated_entries: Default::default(),
@@ -471,16 +499,19 @@ impl Shard {
         shard
     }
 
+    /// Constructs an ingested shard. Set `register_current_key` to false for
+    /// unregistered recovery parents, whose ID can also name a live child.
     pub fn new_for_ingest(
         engine_id: u64,
         cs: &pb::ChangeSet,
         opt: Arc<Options>,
         master_key: &MasterKey,
         encryption_key_manager: Arc<EncryptionKeyManager>,
+        register_current_key: bool,
     ) -> Self {
         let snap = cs.get_snapshot();
         let range = ShardRange::from_snap(snap);
-        let mut shard = Self::new(
+        let mut shard = Self::new_with_key_registration(
             engine_id,
             snap.get_properties(),
             cs.shard_ver,
@@ -489,6 +520,7 @@ impl Shard {
             opt,
             master_key,
             encryption_key_manager,
+            register_current_key,
         );
         if !cs.has_parent() {
             store_bool(&shard.initial_flushed, true);
@@ -798,6 +830,7 @@ impl Shard {
             Arc::new(opts),
             &ctx.master_key,
             ctx.encryption_key_manager.clone(),
+            true,
         );
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_mem_tbls(mem_tbls);
@@ -3378,6 +3411,11 @@ impl Shard {
         data.vector_indexes.get(table_id, index_id, col_id).cloned()
     }
 
+    /// Whether inherited data still needs parent Raft-log replay.
+    pub fn is_recovering_parent(&self) -> bool {
+        self.recovering_parent.load(Ordering::Acquire)
+    }
+
     pub fn try_get_encryption_key(&self) -> Result<Option<EncryptionKey>> {
         self.try_get_encryption_key_with_mode(KmsRequestMode::Blocking)
     }
@@ -3387,6 +3425,12 @@ impl Shard {
         &self,
         kms_mode: KmsRequestMode,
     ) -> Result<Option<EncryptionKey>> {
+        if self.is_recovering_parent() {
+            return Err(Error::EncryptionKeyUnavailable(format!(
+                "{} waiting for encrypted parent recovery",
+                self.tag()
+            )));
+        }
         let key_state = self.encryption_state.read().unwrap().clone();
         let encryption_key = key_state.resolve_ready_key_with_mode(kms_mode).map_err(|_| {
             Error::EncryptionKeyUnavailable(format!(
