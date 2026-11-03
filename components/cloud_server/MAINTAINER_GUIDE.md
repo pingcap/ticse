@@ -1096,6 +1096,9 @@ Storage engine operations.
 - Online snapshot Store prepare and full-CF Region capture.
 - Metadata-only typed Region file-reference dumps.
 - DFS file read and write helpers.
+- Schema notifications validate the 24-bit keyspace id (excluding the reserved
+  unknown id) and require it to match the file header before querying Regions
+  or sending updates.
 - Columnar build and cleanup.
 - Storage-class status counts local replicas whose immediate tier matches the
   target and which have no pending or transiting entry in the schema worker.

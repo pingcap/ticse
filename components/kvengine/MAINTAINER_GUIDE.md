@@ -1110,7 +1110,12 @@ Why:
 ### 17.1 SchemaFile Role
 
 - SchemaFile stores table schemas used for columnar and vector building.
-- Standalone file with checksum and format version.
+- Standalone file with checksum and format version; opening validates framing,
+  nested protobufs, storage-class properties, and vector references and returns
+  errors for malformed data instead of panicking.
+- Status cache uploads validate schema files before writing. For an existing
+  file id, uploads check the file size and retain the cached file without
+  rereading or comparing its contents.
 - SchemaFile includes per-table and per-partition storage class specs.
 - `schema_from_table_info` is the shared TiDB `TableInfo` conversion path for
   schema manager updates and restore-time schema reconstruction.
