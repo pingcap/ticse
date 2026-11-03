@@ -7,6 +7,8 @@ import io
 import json
 import os
 from pathlib import Path
+import secrets
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -91,6 +93,30 @@ class RecoveryObservationTests(unittest.TestCase):
         self.assertTrue(text.startswith(fixtures.run.HTTP_ERROR_PREFIX))
         proof = json.loads(text[len(fixtures.run.HTTP_ERROR_PREFIX):])
         self.assertEqual(proof, {'status': 500, 'body': 'x' * 8192, 'truncated': True})
+
+    def test_sql_rto_signals_execute_the_actual_shell_payload(self):
+        with tempfile.TemporaryDirectory() as raw:
+            e = self.experiment(Path(raw))
+            token = secrets.token_hex(12)
+            paths = [Path('/tmp') / f'witness-rto-{token}-{name}' for name in ('trigger', 'stop', 'cancel')]
+            self.assertFalse(any(path.exists() for path in paths))
+
+            def local_shell(arguments):
+                self.assertEqual(arguments[:5], ['exec', e.state['client_pod'], '-c', 'benchtoolset', '--'])
+                return subprocess.check_output(arguments[5:], text=True, stderr=subprocess.STDOUT)
+
+            try:
+                with mock.patch.object(e, 'kubectl', side_effect=local_shell):
+                    for name, path in zip(('trigger', 'stop', 'cancel'), paths):
+                        e.rto_signal(token, name)
+                        self.assertTrue(path.is_file())
+            finally:
+                for path in paths:
+                    path.unlink(missing_ok=True)
+            for invalid_token, name in ((token + ';exit', 'trigger'), (token, 'unknown')):
+                with mock.patch.object(e, 'kubectl') as kubectl, self.assertRaises(ValueError):
+                    e.rto_signal(invalid_token, name)
+                kubectl.assert_not_called()
 
     def test_failed_diagnostic_collection_preserves_the_original_failure(self):
         with tempfile.TemporaryDirectory() as raw:

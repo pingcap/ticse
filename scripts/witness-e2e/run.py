@@ -1516,7 +1516,8 @@ class Experiment:
         script = """set -eu
 case "$1" in *[!0-9a-f]*|'') exit 2;; esac
 case "$2" in trigger|stop|cancel) ;; *) exit 2;; esac
-: > "/tmp/witness-rto-$1-$2"""
+: > "/tmp/witness-rto-$1-$2"
+"""
         self.kubectl(["exec", self.state["client_pod"], "-c", "benchtoolset", "--",
                       "sh", "-ec", script, "sh", token, name])
 
