@@ -813,7 +813,15 @@ async fn handle_coprocessor(
     .await
     {
         Ok(body) => body,
-        Err(response) => return Ok(response),
+        Err(response) => {
+            if response.status().is_server_error() {
+                record_remote_cop_outcome(
+                    RemoteCopRequestType::Unknown,
+                    RemoteCopRequestOutcome::failure,
+                );
+            }
+            return Ok(response);
+        }
     };
     let cancellation = CancellationToken::new();
     let cancel_on_disconnect = cancellation.clone();

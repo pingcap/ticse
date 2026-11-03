@@ -839,7 +839,7 @@ fn remote_cop_failures(reason: &str) -> f64 {
         .sum()
 }
 
-fn remote_cop_outcomes(outcome: &str) -> f64 {
+fn remote_cop_outcomes(request_type: &str, outcome: &str) -> f64 {
     prometheus::gather()
         .iter()
         .filter(|family| family.get_name() == "tikv_worker_remote_cop_requests_total")
@@ -849,7 +849,7 @@ fn remote_cop_outcomes(outcome: &str) -> f64 {
                 .get_label()
                 .iter()
                 .all(|label| match label.get_name() {
-                    "request_type" => label.get_value() == "dag",
+                    "request_type" => label.get_value() == request_type,
                     "outcome" => label.get_value() == outcome,
                     _ => true,
                 })
@@ -908,8 +908,8 @@ fn test_http_worker_disconnect_racing_completion_records_one_outcome() {
             } else {
                 guard
             };
-            let successes = remote_cop_outcomes("success");
-            let failures = remote_cop_outcomes("failure");
+            let successes = remote_cop_outcomes("dag", "success");
+            let failures = remote_cop_outcomes("dag", "failure");
             let cancelled = remote_cop_failures("cancelled");
             let prefetch_errors = remote_cop_failures("prefetch_error");
             let request = fixture.connect(1);
@@ -940,7 +940,7 @@ fn test_http_worker_disconnect_racing_completion_records_one_outcome() {
             );
             let cancellation_wins = fairness && !response_first;
             assert_eq!(
-                remote_cop_outcomes("success") - successes,
+                remote_cop_outcomes("dag", "success") - successes,
                 if cancellation_wins || response_error {
                     0.0
                 } else {
@@ -949,7 +949,7 @@ fn test_http_worker_disconnect_racing_completion_records_one_outcome() {
                 "fairness={fairness}, response_error={response_error}, response_first={response_first}"
             );
             assert_eq!(
-                remote_cop_outcomes("failure") - failures,
+                remote_cop_outcomes("dag", "failure") - failures,
                 if cancellation_wins || response_error {
                     1.0
                 } else {
@@ -1314,8 +1314,18 @@ fn test_http_worker_slow_responses_charge_memory_without_holding_permits() {
             worker_gauge("tikv_worker_remote_cop_processing_requests_counter"),
             0.0
         );
+        let body_failures = remote_cop_outcomes("unknown", "failure");
+        let failures = remote_cop_outcomes("dag", "failure");
+        let successes = remote_cop_outcomes("dag", "success");
+        let memory_failures = remote_cop_failures("memory_limiter");
         let status = fixture.runtime.block_on(post(fixture.body(2))).unwrap();
         assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            remote_cop_outcomes("unknown", "failure"),
+            body_failures + 1.0
+        );
+        assert_eq!(remote_cop_outcomes("dag", "failure"), failures);
+        assert_eq!(remote_cop_failures("memory_limiter"), memory_failures + 1.0);
 
         // Disconnect releases response memory and admits ordinary work again.
         drop(held);
@@ -1326,6 +1336,12 @@ fn test_http_worker_slow_responses_charge_memory_without_holding_permits() {
         );
         let status = fixture.runtime.block_on(post(fixture.body(2))).unwrap();
         assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(remote_cop_outcomes("dag", "success"), successes + 1.0);
+        assert_eq!(
+            remote_cop_outcomes("unknown", "failure"),
+            body_failures + 1.0
+        );
+        assert_eq!(remote_cop_outcomes("dag", "failure"), failures);
         worker.shutdown();
     }
 }
