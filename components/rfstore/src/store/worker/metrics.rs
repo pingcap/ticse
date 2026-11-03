@@ -1,9 +1,42 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use lazy_static::lazy_static;
 use prometheus::*;
 
 lazy_static! {
+    pub static ref GC_STATES_ACTIVE_WATCHES: IntGauge = register_int_gauge!(
+        "tikv_gc_states_active_watches",
+        "Number of accepted GC state subscriptions."
+    )
+    .unwrap();
+    pub static ref GC_STATES_RECONNECTS: IntCounterVec = register_int_counter_vec!(
+        "tikv_gc_states_reconnects_total",
+        "GC state subscription interruptions and failed attempts.",
+        &["reason"]
+    )
+    .unwrap();
+    pub static ref GC_STATES_CHANGES: IntCounter = register_int_counter!(
+        "tikv_gc_states_changes_total",
+        "Number of GC state changes received from Watch."
+    )
+    .unwrap();
+    pub static ref GC_STATES_CACHE_ENTRIES: IntGauge = register_int_gauge!(
+        "tikv_gc_states_cache_entries",
+        "Number of scopes in the GC state cache."
+    )
+    .unwrap();
     pub static ref LOCAL_FILES: IntGauge = register_int_gauge!(
         "rfstore_local_file_on_disk",
         "Number of rfstore local files on disk.",

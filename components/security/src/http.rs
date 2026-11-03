@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 // TODO(iosmanthus): introduce TLS support for the whole integration test.
 
 use std::{
@@ -10,7 +22,7 @@ use std::{
     pin::Pin,
     result::Result as StdResult,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll},
@@ -19,6 +31,7 @@ use std::{
 
 use bstr::ByteSlice;
 use bytes::Bytes;
+use collections::HashSet;
 use futures_util::{StreamExt, ready};
 use http::{Method, Request, StatusCode, Version};
 use http_body::Frame;
@@ -27,17 +40,23 @@ use hyper::{Body, Uri, client::HttpConnector, server::conn::AddrIncoming};
 use hyper_rustls::HttpsConnector;
 use hyper_util::{client::legacy::Client as Hyper1Client, rt::TokioExecutor};
 use rustls::{
-    ServerConnection, SignatureScheme,
-    client::ResolvesClientCert,
+    CertificateError, DigitallySignedStruct, DistinguishedName, ServerConnection, SignatureScheme,
+    client::{ResolvesClientCert, danger::HandshakeSignatureValid},
     crypto::ring::sign::any_supported_type,
-    pki_types::{CertificateDer, PrivateKeyDer},
-    server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier},
+    pki_types::{CertificateDer, PrivateKeyDer, UnixTime},
+    server::{
+        ClientHello, ResolvesServerCert, WebPkiClientVerifier,
+        danger::{ClientCertVerified, ClientCertVerifier},
+    },
     sign::CertifiedKey,
 };
 use tikv_util::{Either, box_err, debug, error, time::Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use x509_parser::{certificate::X509Certificate, parse_x509_certificate};
 
-use crate::{SecurityConfig, SecurityManager, metrics::HYPER_RELOAD_CERT_COUNTER};
+use crate::{
+    SecurityConfig, SecurityManager, match_peer_names, metrics::HYPER_RELOAD_CERT_COUNTER,
+};
 
 type Hyper1HttpsConnector = HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>;
 type Hyper1Body = StreamBody<futures_util::stream::BoxStream<'static, Result<Frame<Bytes>>>>;
@@ -106,7 +125,21 @@ impl SecurityManager {
         if self.cfg.ca_path.is_empty() {
             Ok(Either::Left(incoming))
         } else {
-            Ok(Either::Right(self.tls_acceptor(incoming)?))
+            Ok(Either::Right(self.tls_acceptor(incoming, false)?))
+        }
+    }
+
+    /// Builds an HTTP acceptor that requires a trusted client certificate with
+    /// an allowed subject CN when TLS and `cert_allowed_cn` are configured.
+    /// With an empty allowlist, client certificates remain optional.
+    pub fn acceptor_with_cn_check(
+        &self,
+        incoming: AddrIncoming,
+    ) -> Result<Either<AddrIncoming, TlsAcceptor>> {
+        if self.cfg.ca_path.is_empty() {
+            Ok(Either::Left(incoming))
+        } else {
+            Ok(Either::Right(self.tls_acceptor(incoming, true)?))
         }
     }
 
@@ -119,18 +152,26 @@ impl SecurityManager {
         Ok(Uri::try_from(format!("{}://{}", scheme, rest.as_ref()))?)
     }
 
-    fn tls_acceptor(&self, incoming: AddrIncoming) -> Result<TlsAcceptor> {
+    fn tls_acceptor(&self, incoming: AddrIncoming, check_cn: bool) -> Result<TlsAcceptor> {
         let ca = load_root_store(&self.cfg.ca_path)?;
         let cert_resolver = ReloadWhenChanged::new(self.cfg.clone())?;
 
         let provider = rustls_crypto_provider();
-        let client_verifier =
-            WebPkiClientVerifier::builder_with_provider(Arc::new(ca), provider.clone())
-                .allow_unauthenticated()
-                .build()
-                .map_err(|e| {
-                    Error::Other(box_err!("failed to build client cert verifier: {}", e))
-                })?;
+        let mut verifier_builder =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(ca), provider.clone());
+        let require_allowed_cn = check_cn && !self.cfg.cert_allowed_cn.is_empty();
+        if !require_allowed_cn {
+            verifier_builder = verifier_builder.allow_unauthenticated();
+        }
+        let mut client_verifier = verifier_builder
+            .build()
+            .map_err(|e| Error::Other(box_err!("failed to build client cert verifier: {}", e)))?;
+        if require_allowed_cn {
+            client_verifier = Arc::new(AllowedCnClientVerifier {
+                inner: client_verifier,
+                allowed_cn: self.cfg.cert_allowed_cn.clone(),
+            });
+        }
         let tls_config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()?
             .with_client_cert_verifier(client_verifier)
@@ -138,7 +179,9 @@ impl SecurityManager {
 
         let mut tls_config = tls_config;
         tls_config.alpn_protocols = vec![b"http/1.1".to_vec(), b"h2".to_vec()];
-        let acceptor = TlsAcceptor::new(incoming, tls_config);
+        // Only per-request authorization needs to retain the peer identity.
+        let capture_peer_identity = !check_cn && !self.cfg.cert_allowed_cn.is_empty();
+        let acceptor = TlsAcceptor::new(incoming, tls_config, capture_peer_identity);
 
         Ok(acceptor)
     }
@@ -175,16 +218,79 @@ impl SecurityManager {
     }
 }
 
+/// Adds subject CN authorization after WebPKI validates the certificate chain.
+/// Handshake signature verification stays with WebPKI to prove key ownership.
+#[derive(Debug)]
+struct AllowedCnClientVerifier {
+    inner: Arc<dyn ClientCertVerifier>,
+    allowed_cn: HashSet<String>,
+}
+
+impl ClientCertVerifier for AllowedCnClientVerifier {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> StdResult<ClientCertVerified, rustls::Error> {
+        let verified = self
+            .inner
+            .verify_client_cert(end_entity, intermediates, now)?;
+        let (_, cert) = parse_x509_certificate(end_entity.as_ref())
+            .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
+        let allowed =
+            certificate_common_name(&cert).is_some_and(|cn| match_peer_names(&self.allowed_cn, cn));
+        if !allowed {
+            return Err(rustls::Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        Ok(verified)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> StdResult<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> StdResult<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 pub struct TlsAcceptor {
     incoming: AddrIncoming,
     config: Arc<rustls::ServerConfig>,
+    capture_peer_identity: bool,
 }
 
 impl TlsAcceptor {
-    fn new(incoming: AddrIncoming, config: rustls::ServerConfig) -> Self {
+    fn new(
+        incoming: AddrIncoming,
+        config: rustls::ServerConfig,
+        capture_peer_identity: bool,
+    ) -> Self {
         Self {
             incoming,
             config: Arc::new(config),
+            capture_peer_identity,
         }
     }
 }
@@ -198,9 +304,11 @@ impl hyper::server::accept::Accept for TlsAcceptor {
         cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<Self::Conn, Self::Error>>> {
         match Pin::new(&mut self.incoming).poll_accept(cx) {
-            Poll::Ready(Some(Ok(stream))) => {
-                Poll::Ready(Some(Ok(TlsStream::new(stream, self.config.clone()))))
-            }
+            Poll::Ready(Some(Ok(stream))) => Poll::Ready(Some(Ok(TlsStream::new(
+                stream,
+                self.config.clone(),
+                self.capture_peer_identity,
+            )))),
             Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
@@ -208,8 +316,43 @@ impl hyper::server::accept::Accept for TlsAcceptor {
     }
 }
 
+/// Peer identity shared with HTTP services created before the TLS handshake.
+#[derive(Clone, Default)]
+pub struct TlsPeerIdentity {
+    common_name: Arc<OnceLock<Option<String>>>,
+}
+
+impl TlsPeerIdentity {
+    /// Returns the verified peer's subject CN after the handshake completes.
+    /// A pending handshake, absent certificate, or unsupported CN yields
+    /// `None`.
+    pub fn common_name(&self) -> Option<&str> {
+        self.common_name.get().and_then(Option::as_deref)
+    }
+
+    fn set_from_connection(&self, connection: &ServerConnection) {
+        self.common_name.get_or_init(|| {
+            let cert = connection.peer_certificates()?.first()?;
+            let (_, cert) = parse_x509_certificate(cert.as_ref()).ok()?;
+            certificate_common_name(&cert).map(str::to_owned)
+        });
+    }
+}
+
+fn certificate_common_name<'a>(cert: &'a X509Certificate<'_>) -> Option<&'a str> {
+    // Supported client certificates, including renewals, must encode CNs as
+    // UTF8String or PrintableString. `as_str()` does not decode legacy
+    // DirectoryString encodings (BMPString, TeletexString, UniversalString),
+    // so they are rejected even when the CN text would match the allowlist.
+    cert.subject()
+        .iter_common_name()
+        .next()
+        .and_then(|cn| cn.as_str().ok())
+}
+
 pub struct TlsStream<S> {
     state: TlsStreamState<S>,
+    peer_identity: Option<TlsPeerIdentity>,
 }
 
 enum TlsStreamState<S> {
@@ -221,11 +364,19 @@ impl<S> TlsStream<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    fn new(stream: S, config: Arc<rustls::ServerConfig>) -> Self {
+    fn new(stream: S, config: Arc<rustls::ServerConfig>, capture_peer_identity: bool) -> Self {
         let accept = tokio_rustls::TlsAcceptor::from(config).accept(stream);
         Self {
             state: TlsStreamState::Handshaking(accept),
+            peer_identity: capture_peer_identity.then(TlsPeerIdentity::default),
         }
+    }
+
+    /// Returns a shared identity when the listener needs per-request CN checks.
+    /// The handle is available before the first read or write and is populated
+    /// only after the lazy handshake completes.
+    pub fn peer_identity(&self) -> Option<TlsPeerIdentity> {
+        self.peer_identity.clone()
     }
 
     /// Returns the underlying TCP stream when it is still available.
@@ -261,6 +412,9 @@ where
         };
 
         let mut stream = ready!(Pin::new(accept).poll(cx))?;
+        if let Some(identity) = &this.peer_identity {
+            identity.set_from_connection(stream.get_ref().1);
+        }
         let result = Pin::new(&mut stream).poll_read(cx, buf);
         this.state = TlsStreamState::Streaming(stream);
         result
@@ -283,6 +437,9 @@ where
         };
 
         let mut stream = ready!(Pin::new(accept).poll(cx))?;
+        if let Some(identity) = &this.peer_identity {
+            identity.set_from_connection(stream.get_ref().1);
+        }
         let result = Pin::new(&mut stream).poll_write(cx, buf);
         this.state = TlsStreamState::Streaming(stream);
         result
@@ -931,10 +1088,16 @@ impl RestfulClient {
 #[cfg(test)]
 mod tests {
     use std::{
+        convert::TryInto,
         io::{Read, Write},
         net::{SocketAddr, TcpListener, TcpStream},
         sync::atomic::AtomicBool,
         thread,
+    };
+
+    use rcgen::{
+        BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
+        KeyPair, KeyUsagePurpose,
     };
 
     use super::*;
@@ -966,6 +1129,221 @@ mod tests {
             );
             if let Some((name, value)) = header {
                 assert_eq!(converted.headers()[name], value);
+            }
+        }
+    }
+
+    // Generate certificates at test time so validity never depends on checked-in
+    // fixture dates. Every leaf has a localhost SAN independent of its subject CN.
+    fn test_certificate(
+        issuer: Option<&(Certificate, KeyPair)>,
+        cn: Option<&str>,
+    ) -> (Certificate, KeyPair) {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(DnType::OrganizationName, "TiKV test");
+        if let Some(cn) = cn {
+            params.distinguished_name.push(DnType::CommonName, cn);
+        }
+        let cert = match issuer {
+            Some((ca, ca_key)) => {
+                params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+                params.extended_key_usages = vec![
+                    ExtendedKeyUsagePurpose::ClientAuth,
+                    ExtendedKeyUsagePurpose::ServerAuth,
+                ];
+                params.signed_by(&key, ca, ca_key).unwrap()
+            }
+            None => {
+                params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+                params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+                params.self_signed(&key).unwrap()
+            }
+        };
+        (cert, key)
+    }
+
+    #[tokio::test]
+    async fn test_acceptor_with_cn_check_enforces_client_identity() {
+        let ca = test_certificate(None, Some("test CA"));
+        let server = test_certificate(Some(&ca), Some("allowed"));
+        let wrong_cn = test_certificate(Some(&ca), Some("other"));
+        let no_cn = test_certificate(Some(&ca), None);
+        let nul_cn = test_certificate(Some(&ca), Some("allowed\0other"));
+        let other_ca = test_certificate(None, Some("other CA"));
+        let untrusted = test_certificate(Some(&other_ca), Some("allowed"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        let cert_path = dir.path().join("server.pem");
+        let key_path = dir.path().join("key.pem");
+        fs::write(&ca_path, ca.0.pem()).unwrap();
+        fs::write(&cert_path, server.0.pem()).unwrap();
+        fs::write(&key_path, server.1.serialize_pem()).unwrap();
+        let mut cfg = SecurityConfig {
+            ca_path: ca_path.to_str().unwrap().to_owned(),
+            cert_path: cert_path.to_str().unwrap().to_owned(),
+            key_path: key_path.to_str().unwrap().to_owned(),
+            ..Default::default()
+        };
+
+        let cases: &[(&str, &[&str], _, bool)] = &[
+            ("allowed CN", &["unused", "allowed"], Some(&server), true),
+            ("wrong CN", &["allowed"], Some(&wrong_cn), false),
+            ("missing CN", &["allowed"], Some(&no_cn), false),
+            ("missing certificate", &["allowed"], None, false),
+            ("untrusted CA", &["allowed"], Some(&untrusted), false),
+            ("SAN is not CN", &["localhost"], Some(&wrong_cn), false),
+            ("exact match required", &["Allowed"], Some(&server), false),
+            (
+                "embedded NUL is not truncated",
+                &["allowed"],
+                Some(&nul_cn),
+                false,
+            ),
+            ("empty allowlist without certificate", &[], None, true),
+            (
+                "empty allowlist with certificate",
+                &[],
+                Some(&wrong_cn),
+                true,
+            ),
+            (
+                "empty allowlist with untrusted CA",
+                &[],
+                Some(&untrusted),
+                false,
+            ),
+        ];
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            for &(name, allowed_cn, client_cert, accepted) in cases {
+                cfg.cert_allowed_cn = allowed_cn.iter().map(|cn| (*cn).to_owned()).collect();
+                let mgr = SecurityManager::new(&cfg).unwrap();
+                let incoming = AddrIncoming::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+                let Either::Right(acceptor) = mgr.acceptor_with_cn_check(incoming).unwrap() else {
+                    panic!("TLS acceptor expected");
+                };
+                let client_builder =
+                    rustls::ClientConfig::builder_with_provider(rustls_crypto_provider())
+                        .with_protocol_versions(&[version])
+                        .unwrap()
+                        .with_root_certificates(load_root_store(&cfg.ca_path).unwrap());
+                let client_config = match client_cert {
+                    Some((cert, key)) => client_builder
+                        .with_client_auth_cert(
+                            vec![cert.der().clone()],
+                            PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+                        )
+                        .unwrap(),
+                    None => client_builder.with_no_client_auth(),
+                };
+
+                // Exercise the real handshake, including proof of key ownership,
+                // for both supported TLS versions and every authorization case.
+                let (server_io, client_io) = tokio::io::duplex(4096);
+                let server_acceptor = tokio_rustls::TlsAcceptor::from(acceptor.config);
+                let client_connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+                let (server_result, client_result) =
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        tokio::join!(
+                            server_acceptor.accept(server_io),
+                            client_connector.connect("localhost".try_into().unwrap(), client_io),
+                        )
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    server_result.is_ok(),
+                    accepted,
+                    "{name}, {version:?}: {server_result:?}"
+                );
+                if accepted {
+                    client_result.unwrap();
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_peer_identity_is_populated_on_first_read_and_write() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let ca = test_certificate(None, Some("test CA"));
+        let cert = test_certificate(Some(&ca), Some("allowed"));
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        fs::write(&ca_path, ca.0.pem()).unwrap();
+        fs::write(&cert_path, cert.0.pem()).unwrap();
+        fs::write(&key_path, cert.1.serialize_pem()).unwrap();
+        let cfg = SecurityConfig {
+            ca_path: ca_path.to_str().unwrap().to_owned(),
+            cert_path: cert_path.to_str().unwrap().to_owned(),
+            key_path: key_path.to_str().unwrap().to_owned(),
+            cert_allowed_cn: ["allowed"].iter().map(|cn| (*cn).to_owned()).collect(),
+            ..Default::default()
+        };
+        let mgr = SecurityManager::new(&cfg).unwrap();
+
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            for (write_first, capture_before) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let incoming = AddrIncoming::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+                let Either::Right(acceptor) = mgr.acceptor(incoming).unwrap() else {
+                    panic!("TLS acceptor expected");
+                };
+                let config = rustls::ClientConfig::builder_with_provider(rustls_crypto_provider())
+                    .with_protocol_versions(&[version])
+                    .unwrap()
+                    .with_root_certificates(load_root_store(&cfg.ca_path).unwrap())
+                    .with_client_auth_cert(
+                        vec![cert.0.der().clone()],
+                        PrivateKeyDer::try_from(cert.1.serialize_der()).unwrap(),
+                    )
+                    .unwrap();
+                let (server_io, client_io) = tokio::io::duplex(4096);
+                let mut server =
+                    TlsStream::new(server_io, acceptor.config, acceptor.capture_peer_identity);
+                let identity = capture_before.then(|| server.peer_identity().unwrap());
+                if let Some(identity) = &identity {
+                    assert!(identity.common_name().is_none());
+                }
+                let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+
+                // Identity handles work both before and after the handshake.
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(
+                        async {
+                            if write_first {
+                                server.write_all(b"x").await.unwrap();
+                            } else {
+                                server.read_exact(&mut [0]).await.unwrap();
+                            }
+                            let identity =
+                                identity.unwrap_or_else(|| server.peer_identity().unwrap());
+                            assert_eq!(identity.common_name(), Some("allowed"));
+                        },
+                        async {
+                            let mut client = connector
+                                .connect("localhost".try_into().unwrap(), client_io)
+                                .await
+                                .unwrap();
+                            if write_first {
+                                client.read_exact(&mut [0]).await.unwrap();
+                            } else {
+                                client.write_all(b"x").await.unwrap();
+                            }
+                            client
+                        }
+                    );
+                })
+                .await
+                .unwrap();
             }
         }
     }

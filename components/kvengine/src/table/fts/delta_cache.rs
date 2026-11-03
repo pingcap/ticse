@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{collections::HashMap, io::Cursor, mem::size_of, sync::Arc};
 
@@ -14,7 +26,7 @@ use tikv_util::{
 use super::util::build_fts_value_fn;
 use crate::table::{
     ChecksumType, SnapVersion,
-    blobtable::blobtable::BlobTable,
+    blobtable::BlobTables,
     columnar::{Block, ColumnarReader, ColumnarRowTableReader, ColumnarTableReader},
     file::InMemFile,
     fts::{
@@ -273,7 +285,7 @@ impl FtsDeltaCache {
         spec: FtsDeltaBuildSpec,
         schema: Schema,
         tracked_index_layout: &crate::table::fts::TrackedIndexLayout,
-        blob_tables: Arc<HashMap<u64, BlobTable>>,
+        blob_tables: Arc<BlobTables>,
         encryption_key: Option<cloud_encryption::EncryptionKey>,
     ) -> Result<Option<Arc<FtsDeltaCacheEntry>>> {
         let Some(cache) = self.inner.as_ref() else {
@@ -313,7 +325,7 @@ async fn build_delta_index(
     key: CacheKey,
     schema: Schema,
     tracked_index_layout: &crate::table::fts::TrackedIndexLayout,
-    blob_tables: Arc<HashMap<u64, BlobTable>>,
+    blob_tables: Arc<BlobTables>,
     encryption_key: Option<cloud_encryption::EncryptionKey>,
 ) -> Result<Option<FtsDeltaCacheEntry>> {
     let mut buffer = Vec::new();
@@ -558,7 +570,7 @@ mod tests {
                 spec.clone(),
                 schema.clone(),
                 &tracked_layout,
-                Arc::new(HashMap::new()),
+                Arc::new(crate::table::blobtable::BlobTables::default()),
                 None,
             )
             .await?
@@ -572,7 +584,7 @@ mod tests {
                 spec,
                 schema,
                 &tracked_layout,
-                Arc::new(HashMap::new()),
+                Arc::new(crate::table::blobtable::BlobTables::default()),
                 None,
             )
             .await?
@@ -666,7 +678,7 @@ mod tests {
                 spec,
                 schema,
                 &tracked_layout,
-                Arc::new(HashMap::new()),
+                Arc::new(crate::table::blobtable::BlobTables::default()),
                 None,
             )
             .await?
@@ -743,7 +755,7 @@ mod tests {
                 spec,
                 schema,
                 &tracked_layout,
-                Arc::new(HashMap::new()),
+                Arc::new(crate::table::blobtable::BlobTables::default()),
                 None,
             )
             .await?
