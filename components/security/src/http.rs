@@ -36,7 +36,11 @@ use futures_util::{StreamExt, ready};
 use http::{Method, Request, StatusCode, Version};
 use http_body::Frame;
 use http_body_util::{BodyStream, StreamBody};
-use hyper::{Body, Uri, client::HttpConnector, server::conn::AddrIncoming};
+use hyper::{
+    Body, Uri,
+    client::HttpConnector,
+    server::conn::{AddrIncoming, AddrStream},
+};
 use hyper_rustls::HttpsConnector;
 use hyper_util::{client::legacy::Client as Hyper1Client, rt::TokioExecutor};
 use rustls::{
@@ -180,7 +184,7 @@ impl SecurityManager {
         let mut tls_config = tls_config;
         tls_config.alpn_protocols = vec![b"http/1.1".to_vec(), b"h2".to_vec()];
         // Only per-request authorization needs to retain the peer identity.
-        let capture_peer_identity = !check_cn && !self.cfg.cert_allowed_cn.is_empty();
+        let capture_peer_identity = !check_cn;
         let acceptor = TlsAcceptor::new(incoming, tls_config, capture_peer_identity);
 
         Ok(acceptor)
@@ -319,24 +323,73 @@ impl hyper::server::accept::Accept for TlsAcceptor {
 /// Peer identity shared with HTTP services created before the TLS handshake.
 #[derive(Clone, Default)]
 pub struct TlsPeerIdentity {
-    common_name: Arc<OnceLock<Option<String>>>,
+    certificate: Arc<OnceLock<Option<PeerCertificate>>>,
+}
+
+struct PeerCertificate {
+    common_name: Option<String>,
 }
 
 impl TlsPeerIdentity {
+    /// Returns whether the peer presented a certificate verified by the TLS
+    /// handshake. A pending handshake or absent certificate yields `false`.
+    pub fn is_authenticated(&self) -> bool {
+        self.certificate.get().is_some_and(Option::is_some)
+    }
+
     /// Returns the verified peer's subject CN after the handshake completes.
     /// A pending handshake, absent certificate, or unsupported CN yields
     /// `None`.
     pub fn common_name(&self) -> Option<&str> {
-        self.common_name.get().and_then(Option::as_deref)
+        self.certificate.get()?.as_ref()?.common_name.as_deref()
     }
 
     fn set_from_connection(&self, connection: &ServerConnection) {
-        self.common_name.get_or_init(|| {
+        self.certificate.get_or_init(|| {
             let cert = connection.peer_certificates()?.first()?;
-            let (_, cert) = parse_x509_certificate(cert.as_ref()).ok()?;
-            certificate_common_name(&cert).map(str::to_owned)
+            let common_name = parse_x509_certificate(cert.as_ref())
+                .ok()
+                .and_then(|(_, cert)| certificate_common_name(&cert).map(str::to_owned));
+            Some(PeerCertificate { common_name })
         });
     }
+}
+
+/// Captures peer identity before Hyper drives the lazy TLS handshake.
+pub trait HttpServerConnection {
+    /// Returns a shared TLS identity for per-request authentication and CN
+    /// checks.
+    fn peer_identity(&self) -> Option<TlsPeerIdentity>;
+}
+
+impl HttpServerConnection for TlsStream<AddrStream> {
+    fn peer_identity(&self) -> Option<TlsPeerIdentity> {
+        TlsStream::peer_identity(self)
+    }
+}
+
+impl HttpServerConnection for AddrStream {
+    fn peer_identity(&self) -> Option<TlsPeerIdentity> {
+        None
+    }
+}
+
+/// Requires a trusted client certificate and enforces the optional CN allowlist
+/// when TLS is enabled. HTTP handlers may exempt their public routes.
+pub fn is_http_client_authorized(
+    config: &SecurityConfig,
+    peer_identity: Option<&TlsPeerIdentity>,
+) -> bool {
+    if config.ca_path.is_empty() {
+        return true;
+    }
+    let Some(identity) = peer_identity.filter(|identity| identity.is_authenticated()) else {
+        return false;
+    };
+    config.cert_allowed_cn.is_empty()
+        || identity
+            .common_name()
+            .is_some_and(|cn| match_peer_names(&config.cert_allowed_cn, cn))
 }
 
 fn certificate_common_name<'a>(cert: &'a X509Certificate<'_>) -> Option<&'a str> {
@@ -372,7 +425,8 @@ where
         }
     }
 
-    /// Returns a shared identity when the listener needs per-request CN checks.
+    /// Returns a shared identity when the listener needs per-request client
+    /// authentication or CN checks.
     /// The handle is available before the first read or write and is populated
     /// only after the lazy handshake completes.
     pub fn peer_identity(&self) -> Option<TlsPeerIdentity> {
@@ -1245,7 +1299,6 @@ mod tests {
             ca_path: ca_path.to_str().unwrap().to_owned(),
             cert_path: cert_path.to_str().unwrap().to_owned(),
             key_path: key_path.to_str().unwrap().to_owned(),
-            cert_allowed_cn: ["allowed"].iter().map(|cn| (*cn).to_owned()).collect(),
             ..Default::default()
         };
         let mgr = SecurityManager::new(&cfg).unwrap();
@@ -1272,6 +1325,7 @@ mod tests {
                     TlsStream::new(server_io, acceptor.config, acceptor.capture_peer_identity);
                 let identity = capture_before.then(|| server.peer_identity().unwrap());
                 if let Some(identity) = &identity {
+                    assert!(!identity.is_authenticated());
                     assert!(identity.common_name().is_none());
                 }
                 let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
@@ -1287,6 +1341,7 @@ mod tests {
                             }
                             let identity =
                                 identity.unwrap_or_else(|| server.peer_identity().unwrap());
+                            assert!(identity.is_authenticated());
                             assert_eq!(identity.common_name(), Some("allowed"));
                         },
                         async {

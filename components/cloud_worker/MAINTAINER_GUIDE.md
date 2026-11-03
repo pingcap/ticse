@@ -1354,8 +1354,11 @@ Why these are local:
 ## Security and Networking
 
 The worker relies on `SecurityManager` for:
-- TLS settings; the HTTP acceptor requires a trusted client certificate whose
-  subject CN matches `cert_allowed_cn` when the allowlist is nonempty.
+- TLS settings; client certificates are optional during the HTTP handshake,
+  but presented certificates must be trusted. Only `GET /healthz`, `GET /metrics`,
+  and `/debug/pprof/*` allow anonymous requests. Other routes require a trusted
+  client certificate, with an additional exact subject CN check when
+  `cert_allowed_cn` is nonempty. Authorization runs per request before dispatch.
 - Building HTTPS URIs for store status endpoints.
 - Creating HTTP clients for internal calls.
 - Binding gRPC servers with TLS settings.
