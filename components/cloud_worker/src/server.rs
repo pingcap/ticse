@@ -669,13 +669,13 @@ fn memory_pressure_response() -> hyper::Response<hyper::Body> {
     )
 }
 
-/// Retains body memory admission until the last byte view drops.
-struct CoprocessorBody {
+/// Keeps a request or response's memory charge until its last byte view drops.
+struct CoprocessorBuffer {
     data: Bytes,
     _memory_guard: MemoryLimiterGuard,
 }
 
-impl AsRef<[u8]> for CoprocessorBody {
+impl AsRef<[u8]> for CoprocessorBuffer {
     fn as_ref(&self) -> &[u8] {
         &self.data
     }
@@ -720,7 +720,7 @@ async fn read_coprocessor_body(
             Some(data) => data,
             None => collect_coprocessor_body(&mut body, Some(length), length).await?,
         };
-        Ok(Bytes::from_owner(CoprocessorBody {
+        Ok(Bytes::from_owner(CoprocessorBuffer {
             data,
             _memory_guard: memory_guard,
         }))
@@ -908,17 +908,34 @@ async fn handle_load_data_sleep(ctx: Arc<Context>) -> hyper::Result<hyper::Respo
 pub(crate) const DEFAULT_COP_TIMEOUT: Duration = Duration::from_secs(60);
 const COP_RESPONSE_CHUNK_SIZE: usize = 1024 * 1024;
 
-fn make_coprocessor_response(mut data: Bytes) -> Response<Body> {
-    let content_length = data.len();
+/// Accounts completed results without discarding work when the budget is full.
+/// Execution admission observes this charge; transmission holds no task permit.
+pub(crate) fn make_coprocessor_response(
+    response: &kvproto::coprocessor::Response,
+    limiter: &MemoryLimiter,
+) -> protobuf::ProtobufResult<Response<Body>> {
+    let content_length = response.compute_size() as usize;
+    let memory_guard = limiter.charge(content_length as u64);
+    let mut data = Bytes::from_owner(CoprocessorBuffer {
+        data: response.write_to_bytes()?.into(),
+        _memory_guard: memory_guard,
+    });
     let body = if content_length <= COP_RESPONSE_CHUNK_SIZE {
         Body::from(data)
     } else {
+        let limiter = limiter.clone();
         Body::wrap_stream(futures::stream::iter(std::iter::from_fn(move || {
             if data.is_empty() {
                 return None;
             }
             let chunk = if data.len() <= COP_RESPONSE_CHUNK_SIZE {
-                let chunk = Bytes::copy_from_slice(&data);
+                // The final copy has its own allocation and charge. Shared
+                // source slices retain the full source charge until drained.
+                let memory_guard = limiter.charge(data.len() as u64);
+                let chunk = Bytes::from_owner(CoprocessorBuffer {
+                    data: Bytes::copy_from_slice(&data),
+                    _memory_guard: memory_guard,
+                });
                 data = Bytes::new();
                 chunk
             } else {
@@ -927,11 +944,12 @@ fn make_coprocessor_response(mut data: Bytes) -> Response<Body> {
             Some(Ok::<_, Infallible>(chunk))
         })))
     };
-    Response::builder()
+    Ok(Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_LENGTH, content_length)
+        .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
         .body(body)
-        .unwrap()
+        .unwrap())
 }
 
 /// Records one terminal outcome and its failure reason across fair execution
@@ -1478,13 +1496,13 @@ async fn handle_remote_coprocessor_internal(
             _ => {}
         }
         fail::fail_point!("worker_cop_before_encode_response");
-        match response.write_to_bytes() {
-            Ok(response_data) => {
+        match make_coprocessor_response(&response, &ctx.memory_limiter) {
+            Ok(response) => {
                 if let Some(control) = &control {
                     control.check()?;
                 }
                 outcome.record_success();
-                Ok(make_coprocessor_response(response_data.into()))
+                Ok(response)
             }
             Err(err) => {
                 error!("{} serialize response failed, error {:?}", tag, err);
@@ -1735,27 +1753,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_coprocessor_response_chunks_preserve_content_and_detach_tail() {
+    async fn test_coprocessor_response_charges_shared_backing_and_detached_tail() {
         for size in [
             0,
             128,
             COP_RESPONSE_CHUNK_SIZE,
             COP_RESPONSE_CHUNK_SIZE * 2 + 17,
         ] {
-            let data = Bytes::from((0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>());
-            let response = make_coprocessor_response(data.clone());
-            assert_eq!(response.headers()[CONTENT_LENGTH], size.to_string());
+            let limiter = MemoryLimiter::new(1, None);
+            let mut message = kvproto::coprocessor::Response::default();
+            message.set_data((0..size).map(|i| (i % 251) as u8).collect());
+            let expected = message.write_to_bytes().unwrap();
+            let length = expected.len();
+            // Completed work is delivered even above capacity. New work is
+            // refused until the transport releases the charged backing.
+            let response = make_coprocessor_response(&message, &limiter).unwrap();
+            assert_eq!(response.headers()[CONTENT_LENGTH], length.to_string());
+            assert_eq!(limiter.used(), length as u64);
+            if length > 0 {
+                assert!(limiter.acquire(1).is_err());
+            }
             let mut body = response.into_body();
             let mut received = Vec::new();
             while let Some(chunk) = body.data().await {
                 let chunk = chunk.unwrap();
                 assert!(chunk.len() <= COP_RESPONSE_CHUNK_SIZE);
-                if size > COP_RESPONSE_CHUNK_SIZE && received.len() + chunk.len() == size {
-                    assert!(chunk.is_unique(), "tail retains the complete response");
+                if length > COP_RESPONSE_CHUNK_SIZE && received.len() + chunk.len() == length {
+                    assert_eq!(
+                        limiter.used(),
+                        chunk.len() as u64,
+                        "tail pins source backing"
+                    );
                 }
                 received.extend_from_slice(&chunk);
             }
-            assert_eq!(received.as_slice(), data.as_ref());
+            assert_eq!(received, expected);
+            assert_eq!(limiter.used(), 0);
+
+            // Hyper can retain a yielded view after dropping the body.
+            let response = make_coprocessor_response(&message, &limiter).unwrap();
+            let mut body = response.into_body();
+            let retained = body.data().await.transpose().unwrap();
+            drop(body);
+            assert_eq!(limiter.used(), length as u64);
+            drop(retained);
+            assert_eq!(limiter.used(), 0);
         }
     }
 

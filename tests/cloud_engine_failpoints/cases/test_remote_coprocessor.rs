@@ -1212,6 +1212,125 @@ fn test_http_worker_snapshot_error_after_cancel_or_deadline_preserves_outcome() 
 }
 
 #[test]
+fn test_http_worker_slow_responses_charge_memory_without_holding_permits() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for fairness in [false, true] {
+        let mut fixture = WorkerHttpFixture::new(fairness, WorkerSnapshot::Memtable, 2);
+        let configs = fixture.cluster.tikv_worker_configs();
+        let mut config = configs.values().next().unwrap().clone();
+        fixture.cluster.stop_tikv_workers();
+        let request = &mut fixture.requests[0].0;
+        let mut dag = tipb::DagRequest::default();
+        dag.merge_from_bytes(request.get_data()).unwrap();
+        dag.set_output_offsets(vec![1; 50_000]);
+        request.set_data(dag.write_to_bytes().unwrap());
+        let body = fixture.body(1);
+        let capacity = body.len() as u64 * 4;
+        config.memory_upper_threshold = ReadableSize(capacity).into();
+        let mut worker =
+            cloud_worker::CloudWorker::new(config, None, 4, fixture.cluster.get_pure_pd_client());
+        worker.start();
+        let addr = worker.addr().to_owned();
+        let post = |body: Vec<u8>| {
+            let url = format!("http://{addr}/coprocessor");
+            fixture.runtime.spawn(async move {
+                let request = http::Request::post(url)
+                    .body(hyper::Body::from(body))
+                    .unwrap();
+                let response = hyper::Client::new().request(request).await.unwrap();
+                let status = response.status();
+                hyper::body::to_bytes(response.into_body()).await.unwrap();
+                status
+            })
+        };
+        let gate = OperationGate::new();
+        let paused = gate.0.clone();
+        let encoders = Arc::new(AtomicUsize::new(0));
+        let observed = encoders.clone();
+        let (entered, entered_rx) = mpsc::channel();
+        let _guard =
+            FailpointGuard::new().cfg_callback("worker_cop_before_encode_response", move || {
+                if observed.fetch_add(1, Ordering::SeqCst) < 2 {
+                    entered.send(()).unwrap();
+                    OperationGate::wait(&paused);
+                }
+            });
+
+        // Admit a waiter while both execution slots are still encoding.
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let stream = fixture.runtime.block_on(async {
+                let socket = tokio::net::TcpSocket::new_v4().unwrap();
+                socket.set_recv_buffer_size(32 * 1024).unwrap();
+                let mut stream = socket.connect(addr.parse().unwrap()).await.unwrap();
+                let headers = format!(
+                    "POST /coprocessor HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n",
+                    body.len(),
+                );
+                stream.write_all(headers.as_bytes()).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+                stream
+            });
+            held.push(stream);
+            entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        let waiting = post(fixture.body(2));
+        must_wait(
+            || worker_gauge("tikv_worker_limiter_waiting_requests_counter") == 1.0,
+            5,
+            || "the small request did not queue behind encoding".to_owned(),
+        );
+        gate.release();
+
+        // Finished results are delivered even above budget, without keeping
+        // execution permits while these connections stop reading their bodies.
+        fixture.runtime.block_on(async {
+            for stream in &mut held {
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    headers.push(stream.read_u8().await.unwrap());
+                    assert!(headers.len() < 4096);
+                }
+                assert!(headers.starts_with(b"HTTP/1.1 200"));
+            }
+        });
+        let status = fixture.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), waiting)
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(encoders.load(Ordering::SeqCst), 2);
+        assert!(worker_gauge("tikv_worker_memory_limiter_current_used") > capacity as f64);
+        assert_eq!(
+            worker_gauge("tikv_worker_remote_cop_processing_requests_counter"),
+            0.0
+        );
+        let status = fixture.runtime.block_on(post(fixture.body(2))).unwrap();
+        assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
+
+        // Disconnect releases response memory and admits ordinary work again.
+        drop(held);
+        must_wait(
+            || worker_gauge("tikv_worker_memory_limiter_current_used") == 0.0,
+            10,
+            || "disconnected response retained its memory charge".to_owned(),
+        );
+        let status = fixture.runtime.block_on(post(fixture.body(2))).unwrap();
+        assert_eq!(status, http::StatusCode::OK);
+        worker.shutdown();
+    }
+}
+
+#[test]
 fn test_http_worker_permits_cover_response_encoding() {
     use std::sync::{
         Arc,

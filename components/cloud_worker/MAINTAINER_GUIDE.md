@@ -259,10 +259,11 @@ stress different resources.
 
 ### MemoryLimiter
 
-- Constructed from `memory_upper_threshold`.
-- Used when building snapshots for remote coprocessor.
-- Used when performing remote compaction.
-- Returns `SERVICE_UNAVAILABLE` for memory exhaustion.
+- Constructed from `memory_upper_threshold`; shared by request bodies, snapshots,
+  IA, compaction and response buffers.
+- Admission is checked again after permit waiting. Completed response buffers
+  retain their charge through the last shared view; in-flight work may temporarily
+  exceed capacity, while subsequent admission must fit after cache reclamation.
 
 Design rationale:
 - Snapshot construction is expensive and must be bounded.
