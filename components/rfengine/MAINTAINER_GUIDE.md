@@ -1030,6 +1030,15 @@ durability and retention implications.
 RfEngine exposes a focused set of metrics for operational health.
 These are the primary signals to watch during incidents.
 
+For live pressure sampling, `RfEngineCore::wal_pressure_snapshot` reads the
+published epochs and effective WAL ring length without taking the writer lock.
+It can lag an in-progress rotation or conservatively overstate backlog when
+epochs advance between its atomic loads. Its reuse headroom is an observation,
+not a substitute for the writer's overwrite safety checks.
+Long-lived consumers should retain `wal_pressure_observer`, which shares only
+the epoch counters, rather than the engine. It does not retain engine resources
+and can return the last published values after shutdown without proving liveness.
+
 - `raft_engine_pending_compaction_wals`:
   - Number of WAL epochs waiting for compaction.
   - Growth indicates compaction lag and potential throttling.
