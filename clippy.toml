@@ -9,3 +9,5 @@ disallowed-methods = [
 ]
 avoid-breaking-exported-api = false
 upper-case-acronyms-aggressive = true
+# TagInfos only mutates its cached hash; its contents and key identity stay immutable.
+ignore-interior-mutability = ["bytes::Bytes", "resource_metering::TagInfos"]

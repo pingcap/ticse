@@ -468,7 +468,6 @@ fn test_read_pool_task_details_match_their_requests() {
         .cfg("force_batch_get_command", "return")
         .cfg("force_get_read_pool", "return");
     let cluster = ServerCluster::new(vec![node_id], |_, config| {
-        config.readpool.unified.use_tokio = false;
         config.readpool.unified.min_thread_count = 1;
         config.readpool.unified.max_thread_count = 1;
         config.readpool.unified.keyspace_fairness.enabled = true;

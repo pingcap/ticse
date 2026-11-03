@@ -1,6 +1,7 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
+mod authorization;
 mod encryption_meta;
 mod encryption_meta_sync;
 use std::{
@@ -18,7 +19,10 @@ use std::{
     time::Duration,
 };
 
-use api_version::{ApiV2, api_v2::TXN_KEY_PREFIX};
+use api_version::{
+    ApiV2,
+    api_v2::{MAX_KEYSPACE_ID, TXN_KEY_PREFIX},
+};
 use builtin_dfs::BuiltinDfsFileMeta;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use collections::{HashMap, HashMapExt, HashSet};
@@ -33,11 +37,7 @@ use futures::{compat::Compat01As03, future::ok, prelude::*};
 use hyper::{
     self, Body, Method, Request, Response, Server, StatusCode, header,
     header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue},
-    server::{
-        Builder as HyperBuilder,
-        accept::Accept,
-        conn::{AddrIncoming, AddrStream},
-    },
+    server::{Builder as HyperBuilder, accept::Accept, conn::AddrIncoming},
     service::{make_service_fn, service_fn},
 };
 use keys::next_key;
@@ -76,7 +76,7 @@ use rfstore::{
     },
 };
 use schema::schema::StorageClass;
-use security::{self, SecurityConfig, TlsStream};
+use security::{HttpServerConnection, SecurityConfig};
 use serde_json::{Value, json};
 use tidb_query_datatype::codec::table::encode_row_key_prefix;
 use tikv::{
@@ -114,6 +114,7 @@ use tokio::{
 };
 use txn_types::{TimeStamp, TsSet};
 
+use self::authorization::is_authorized;
 use crate::{
     server::Result,
     status_server::metrics::{
@@ -3633,9 +3634,11 @@ impl StatusServer {
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
         let keyspace_id = match get_uint_param(&query_pairs, "keyspace_id") {
-            Some(keyspace_id) => keyspace_id,
-            None => {
-                return Ok(bad_request_resp("keyspace_id not found"));
+            Some(keyspace_id) if keyspace_id <= u64::from(MAX_KEYSPACE_ID) => keyspace_id as u32,
+            _ => {
+                return Ok(bad_request_resp(&format!(
+                    "keyspace_id must be between 0 and {MAX_KEYSPACE_ID}",
+                )));
             }
         };
         let file_id = match get_uint_param(&query_pairs, "file_id") {
@@ -3651,7 +3654,12 @@ impl StatusServer {
                 return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, msg));
             }
         };
-        let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id as u32);
+        if schema_file.get_keyspace_id() != keyspace_id {
+            return Ok(bad_request_resp(
+                "schema file keyspace_id does not match request",
+            ));
+        }
+        let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
         let (callback, future) = paired_future_callback();
         ctx.router.send_store_msg(StoreMsg::GetRegionsInRange {
             start,
@@ -4402,7 +4410,7 @@ impl StatusServer {
         I: Accept<Conn = C, Error = std::io::Error> + Send + 'static,
         I::Error: Into<Box<dyn StdError + Send + Sync>>,
         I::Conn: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-        C: ServerConnection,
+        C: HttpServerConnection,
     {
         let owner_check = match load_store_ident(&self.rfengine) {
             Some(ident) if ident.store_id != 0 => OwnerCheckMode::Enforced {
@@ -4447,41 +4455,34 @@ impl StatusServer {
         };
         // Start to serve.
         let server = builder.serve(make_service_fn(move |conn: &C| {
-            let x509 = conn.get_x509();
+            let peer_identity = conn.peer_identity();
             let ctx = ctx.clone();
             async move {
                 // Create a status service.
                 Ok::<_, hyper::Error>(service_fn(move |req: Request<Body>| {
-                    let x509 = x509.clone();
+                    let peer_identity = peer_identity.clone();
                     let ctx = ctx.clone();
                     tikv_util::init_task_local(async move {
                         let path = req.uri().path().to_owned();
                         let method = req.method().to_owned();
+
+                        if !is_authorized(
+                            &ctx.security_config,
+                            peer_identity.as_ref(),
+                            &method,
+                            &path,
+                        ) {
+                            return Ok(make_response(
+                                StatusCode::FORBIDDEN,
+                                "certificate role error",
+                            ));
+                        }
 
                         #[cfg(feature = "failpoints")]
                         {
                             if path.starts_with(FAIL_POINTS_REQUEST_PATH) {
                                 return handle_fail_points_request(req).await;
                             }
-                        }
-
-                        // 1. POST "/config" will modify the configuration of TiKV.
-                        // 2. GET "/region" will get start key and end key. These keys could be
-                        // actual user data since in some cases the data
-                        // itself is stored in the key.
-                        let should_check_cert = !matches!(
-                            (&method, path.as_ref()),
-                            (&Method::GET, "/metrics")
-                                | (&Method::GET, "/status")
-                                | (&Method::GET, "/config")
-                                | (&Method::GET, "/debug/pprof/profile")
-                        );
-
-                        if should_check_cert && !check_cert(&ctx.security_config, x509) {
-                            return Ok(make_response(
-                                StatusCode::FORBIDDEN,
-                                "certificate role error",
-                            ));
                         }
 
                         let mut is_unknown_path = false;
@@ -4768,46 +4769,6 @@ impl ops::Deref for StatusContext {
     }
 }
 
-// To unify TLS/Plain connection usage in start_serve function
-trait ServerConnection {
-    fn get_x509(&self) -> Option<X509>;
-}
-
-impl ServerConnection for TlsStream<AddrStream> {
-    fn get_x509(&self) -> Option<X509> {
-        // TODO: support return x509
-        None
-    }
-}
-
-impl ServerConnection for AddrStream {
-    fn get_x509(&self) -> Option<X509> {
-        None
-    }
-}
-
-#[derive(Clone)]
-struct X509 {
-    common_name: String,
-}
-
-// Check if the peer's x509 certificate meets the requirements, this should
-// be called where the access should be controlled.
-//
-// For now, the check only verifies the role of the peer certificate.
-// If x509 is unavailable (e.g., rustls), the check is skipped.
-fn check_cert(security_config: &SecurityConfig, x509: Option<X509>) -> bool {
-    let Some(x509) = x509 else {
-        return true;
-    };
-    // if `cert_allowed_cn` is empty, skip check and return true
-    if !security_config.cert_allowed_cn.is_empty() {
-        // Check common name in peer cert
-        security::match_peer_names(&security_config.cert_allowed_cn, &x509.common_name)
-    } else {
-        true
-    }
-}
 // For handling fail points related requests
 #[cfg(feature = "failpoints")]
 async fn handle_fail_points_request(req: Request<Body>) -> hyper::Result<Response<Body>> {

@@ -321,13 +321,7 @@ mod tests {
         assert_eq!(r.get_interval(), Duration::from_secs(120));
         let mut records = HashMap::default();
         records.insert(
-            Arc::new(TagInfos {
-                store_id: 0,
-                region_id: 0,
-                peer_id: 0,
-                raw_key_ranges: vec![],
-                extra_attachment: Arc::new(b"12345".to_vec()),
-            }),
+            Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"12345".to_vec()))),
             RawRecord {
                 cpu_time: 1,
                 read_keys: 2,
@@ -372,13 +366,7 @@ mod tests {
 
         let mut records = HashMap::default();
         records.insert(
-            Arc::new(TagInfos {
-                store_id: 0,
-                region_id: 0,
-                peer_id: 0,
-                raw_key_ranges: vec![],
-                extra_attachment: Arc::new(b"12345".to_vec()),
-            }),
+            Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"12345".to_vec()))),
             RawRecord {
                 cpu_time: 1,
                 read_keys: 2,
@@ -442,13 +430,7 @@ mod tests {
         assert_eq!(r.get_interval(), Duration::from_secs(120));
         let mut records = HashMap::default();
         records.insert(
-            Arc::new(TagInfos {
-                store_id: 0,
-                region_id: 1,
-                peer_id: 0,
-                raw_key_ranges: vec![],
-                extra_attachment: Arc::new(b"12345".to_vec()),
-            }),
+            Arc::new(TagInfos::new(0, 1, 0, vec![], Arc::new(b"12345".to_vec()))),
             RawRecord {
                 cpu_time: 1,
                 read_keys: 2,

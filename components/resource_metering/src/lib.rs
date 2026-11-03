@@ -6,10 +6,11 @@
 #![feature(core_intrinsics)]
 
 use std::{
+    hash::{Hash, Hasher},
     intrinsics::unlikely,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::Ordering::{Relaxed, SeqCst},
     },
     task::{Context, Poll},
@@ -39,6 +40,7 @@ use tikv_util::{
     warn,
     worker::{Scheduler, Worker},
 };
+use xxhash_rust::xxh3::Xxh3;
 
 mod collector;
 mod config;
@@ -189,7 +191,7 @@ impl Drop for Guard {
             if !ls.summary_enable.load(SeqCst) {
                 return;
             }
-            if tag.extra_attachment.is_empty() {
+            if tag.extra_attachment().is_empty() {
                 return;
             }
             if block_read_count != 0 && io_collection_config().detailed_io_collection_enabled() {
@@ -339,30 +341,51 @@ impl<T: futures::Stream> futures::Stream for InTags<T> {
 /// This structure is the actual internal data of [ResourceMeteringTag], and all
 /// internal data comes from the request's [Context] and the request itself.
 ///
+/// The contents are immutable, and their hash is computed once on first hashing
+/// or equality comparison so unused tags do not hash their payloads and summary
+/// map lookups and growth do not repeatedly hash potentially large raw key
+/// ranges. Equality ignores cache initialization state and still compares all
+/// contents, so hash collisions do not merge distinct tags.
+///
 /// [Context]: kvproto::kvrpcpb::Context
-#[derive(Debug, Default, Eq, PartialEq, Clone, Hash)]
+#[derive(Debug, Clone)]
 pub struct TagInfos {
-    pub store_id: u64,
-    pub region_id: u64,
-    pub peer_id: u64,
+    // Initializing this cache never changes the tag's identity.
+    cached_hash: OnceLock<u64>,
+    store_id: u64,
+    region_id: u64,
+    peer_id: u64,
     /// Raw outer-key spans for read requests. Non-empty `(k, k)` represents an
     /// exact point. Other pairs represent forward `[start, end)` ranges, with
     /// an empty end meaning unbounded. `(empty, empty)` retains the unbounded
     /// range meaning, so an API v1 empty-key point is indistinguishable here.
-    pub raw_key_ranges: Vec<(Vec<u8>, Vec<u8>)>,
-    pub extra_attachment: Arc<Vec<u8>>,
+    raw_key_ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    extra_attachment: Arc<Vec<u8>>,
 }
 
 impl TagInfos {
-    pub fn from_rpc_context(context: &kvproto::kvrpcpb::Context) -> Self {
-        let peer = context.get_peer();
+    /// Creates immutable tag information without hashing its contents yet.
+    #[inline]
+    pub fn new(
+        store_id: u64,
+        region_id: u64,
+        peer_id: u64,
+        raw_key_ranges: Vec<(Vec<u8>, Vec<u8>)>,
+        extra_attachment: Arc<Vec<u8>>,
+    ) -> Self {
         Self {
-            store_id: peer.get_store_id(),
-            peer_id: peer.get_id(),
-            region_id: context.get_region_id(),
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(Vec::from(context.get_resource_group_tag())),
+            cached_hash: OnceLock::new(),
+            store_id,
+            region_id,
+            peer_id,
+            raw_key_ranges,
+            extra_attachment,
         }
+    }
+
+    /// Creates tag information from the request context without key ranges.
+    pub fn from_rpc_context(context: &kvproto::kvrpcpb::Context) -> Self {
+        Self::from_rpc_context_with_key_ranges(context, vec![])
     }
 
     /// Creates tag information with raw outer key ranges for a read request.
@@ -371,13 +394,88 @@ impl TagInfos {
         raw_key_ranges: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Self {
         let peer = context.get_peer();
-        Self {
-            store_id: peer.get_store_id(),
-            peer_id: peer.get_id(),
-            region_id: context.get_region_id(),
+        Self::new(
+            peer.get_store_id(),
+            context.get_region_id(),
+            peer.get_id(),
             raw_key_ranges,
-            extra_attachment: Arc::new(Vec::from(context.get_resource_group_tag())),
-        }
+            Arc::new(Vec::from(context.get_resource_group_tag())),
+        )
+    }
+
+    /// Returns the store that served the request.
+    #[inline]
+    pub fn store_id(&self) -> u64 {
+        self.store_id
+    }
+
+    /// Returns the request's Region ID.
+    #[inline]
+    pub fn region_id(&self) -> u64 {
+        self.region_id
+    }
+
+    /// Returns the request's peer ID.
+    #[inline]
+    pub fn peer_id(&self) -> u64 {
+        self.peer_id
+    }
+
+    /// Returns the raw outer-key spans retained for hot-range statistics.
+    #[inline]
+    pub fn raw_key_ranges(&self) -> &[(Vec<u8>, Vec<u8>)] {
+        &self.raw_key_ranges
+    }
+
+    /// Returns the shared resource group tag from the request context.
+    #[inline]
+    pub fn extra_attachment(&self) -> &Arc<Vec<u8>> {
+        &self.extra_attachment
+    }
+
+    /// Returns the lazily cached XXH3 hash of all identity fields.
+    #[inline]
+    fn hash_value(&self) -> u64 {
+        *self.cached_hash.get_or_init(|| {
+            let mut hasher = Xxh3::new();
+            (
+                self.store_id,
+                self.region_id,
+                self.peer_id,
+                &self.raw_key_ranges,
+                &self.extra_attachment,
+            )
+                .hash(&mut hasher);
+            hasher.finish()
+        })
+    }
+}
+
+impl Default for TagInfos {
+    fn default() -> Self {
+        Self::new(0, 0, 0, vec![], Arc::default())
+    }
+}
+
+impl PartialEq for TagInfos {
+    fn eq(&self, other: &Self) -> bool {
+        // Check the inexpensive IDs before initializing either payload hash.
+        // A different hash rejects unequal tags without comparing their payloads.
+        // Matching hashes still need a full comparison to handle collisions.
+        self.store_id == other.store_id
+            && self.region_id == other.region_id
+            && self.peer_id == other.peer_id
+            && self.hash_value() == other.hash_value()
+            && self.raw_key_ranges == other.raw_key_ranges
+            && self.extra_attachment == other.extra_attachment
+    }
+}
+
+impl Eq for TagInfos {}
+
+impl Hash for TagInfos {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash_value());
     }
 }
 
@@ -389,7 +487,158 @@ impl HeapSize for TagInfos {
 
 #[cfg(test)]
 mod tests {
+    use collections::HashMap;
+
     use super::*;
+
+    fn hash_tag(tag: &TagInfos) -> u64 {
+        let mut hasher = Xxh3::new();
+        tag.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[test]
+    fn test_tag_constructors_preserve_equality() {
+        let mut context = kvproto::kvrpcpb::Context::default();
+        let default_tag = TagInfos::default();
+        assert_eq!(default_tag, TagInfos::from_rpc_context(&context));
+        assert_eq!(hash_tag(&default_tag), hash_tag(&default_tag.clone()));
+
+        context.mut_peer().set_store_id(1);
+        context.mut_peer().set_id(3);
+        context.set_region_id(2);
+        context.set_resource_group_tag(b"resource-group".to_vec());
+        let ranges = vec![(b"start".to_vec(), b"end".to_vec())];
+        let tag = TagInfos::from_rpc_context_with_key_ranges(&context, ranges.clone());
+        let same = TagInfos::new(
+            1,
+            2,
+            3,
+            ranges.clone(),
+            Arc::new(b"resource-group".to_vec()),
+        );
+        assert_eq!(tag.store_id(), 1);
+        assert_eq!(tag.region_id(), 2);
+        assert_eq!(tag.peer_id(), 3);
+        assert_eq!(tag.raw_key_ranges(), ranges.as_slice());
+        assert_eq!(tag.extra_attachment().as_slice(), b"resource-group");
+        assert!(tag.cached_hash.get().is_none());
+        assert!(same.cached_hash.get().is_none());
+        for (store_id, region_id, peer_id) in [(4, 2, 3), (1, 4, 3), (1, 2, 4)] {
+            let different = TagInfos::new(
+                store_id,
+                region_id,
+                peer_id,
+                ranges.clone(),
+                tag.extra_attachment().clone(),
+            );
+            assert_ne!(tag, different);
+            assert_ne!(different, tag);
+            assert!(tag.cached_hash.get().is_none());
+            assert!(different.cached_hash.get().is_none());
+        }
+        let unhashed_clone = tag.clone();
+        assert_eq!(tag, same);
+        assert!(tag.cached_hash.get().is_some());
+        assert!(same.cached_hash.get().is_some());
+        let hash = hash_tag(&tag);
+        assert!(unhashed_clone.cached_hash.get().is_none());
+        assert_eq!(tag, same);
+        assert_eq!(same, tag);
+        assert_eq!(tag, unhashed_clone);
+        assert!(unhashed_clone.cached_hash.get().is_some());
+        assert_eq!(tag, tag.clone());
+        assert_eq!(hash, hash_tag(&same));
+        assert_eq!(tag, same);
+        assert_eq!(
+            TagInfos::from_rpc_context(&context),
+            TagInfos::new(1, 2, 3, vec![], Arc::new(b"resource-group".to_vec()))
+        );
+
+        let mut records = HashMap::default();
+        records.insert(Arc::new(tag), 1);
+        *records.entry(Arc::new(same)).or_insert(0) += 1;
+        assert_eq!(records.len(), 1);
+        assert_eq!(*records.values().next().unwrap(), 2);
+    }
+
+    #[test]
+    fn test_hash_collisions_preserve_distinct_tags() {
+        let tag = TagInfos::default();
+        hash_tag(&tag);
+        let mut records = HashMap::default();
+        records.insert(Arc::new(tag.clone()), 0);
+        let different_tags = [
+            TagInfos::new(1, 0, 0, vec![], Arc::default()),
+            TagInfos::new(0, 1, 0, vec![], Arc::default()),
+            TagInfos::new(0, 0, 1, vec![], Arc::default()),
+            TagInfos::new(0, 0, 0, vec![(vec![1], vec![2])], Arc::default()),
+            TagInfos::new(0, 0, 0, vec![], Arc::new(vec![1])),
+        ];
+        for (i, different) in IntoIterator::into_iter(different_tags).enumerate() {
+            // Force a fingerprint collision; equality must still check each field.
+            different
+                .cached_hash
+                .set(*tag.cached_hash.get().unwrap())
+                .unwrap();
+            assert_ne!(tag, different);
+            assert_eq!(hash_tag(&tag), hash_tag(&different));
+            let different = Arc::new(different);
+            records.insert(different.clone(), i + 1);
+            assert_eq!(records.get(&different), Some(&(i + 1)));
+        }
+        assert_eq!(records.len(), 6);
+        assert_eq!(records.get(&Arc::new(tag)), Some(&0));
+    }
+
+    #[test]
+    fn test_hashing_large_tags_only_writes_cached_hash() {
+        #[derive(Default)]
+        struct CachedHashOnly {
+            value: u64,
+            writes: usize,
+        }
+
+        impl Hasher for CachedHashOnly {
+            fn finish(&self) -> u64 {
+                assert_eq!(self.writes, 1);
+                self.value
+            }
+
+            fn write(&mut self, _: &[u8]) {
+                panic!("tag hashing must not traverse the payload");
+            }
+
+            fn write_u64(&mut self, value: u64) {
+                self.value = value;
+                self.writes += 1;
+            }
+        }
+
+        for size in [0, 1024, 1024 * 1024] {
+            let tag = Arc::new(TagInfos::new(
+                1,
+                2,
+                3,
+                vec![(vec![1; size], vec![2; size])],
+                Arc::new(vec![3; size]),
+            ));
+            assert!(tag.cached_hash.get().is_none());
+            for _ in 0..10 {
+                let mut hasher = CachedHashOnly::default();
+                tag.hash(&mut hasher);
+                assert_eq!(tag.cached_hash.get(), Some(&hasher.finish()));
+            }
+            let mut records =
+                std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::<
+                    CachedHashOnly,
+                >::default());
+            records.insert(tag.clone(), 1);
+            // Growing the map rehashes the resident large tag using only its cache.
+            records.reserve(128);
+            assert_eq!(records.get(&tag), Some(&1));
+        }
+    }
 
     #[test]
     fn test_attach() {
@@ -398,13 +647,7 @@ mod tests {
         std::thread::spawn(|| {
             let resource_tag_factory = ResourceTagFactory::new_for_test();
             let tag = ResourceMeteringTag {
-                infos: Arc::new(TagInfos {
-                    store_id: 1,
-                    region_id: 2,
-                    peer_id: 3,
-                    raw_key_ranges: vec![],
-                    extra_attachment: Arc::new(b"12345".to_vec()),
-                }),
+                infos: Arc::new(TagInfos::new(1, 2, 3, vec![], Arc::new(b"12345".to_vec()))),
                 resource_tag_factory,
             };
             {
@@ -436,13 +679,13 @@ mod tests {
         std::thread::spawn(|| {
             let resource_tag_factory = ResourceTagFactory::new_for_test();
             let tag = ResourceMeteringTag {
-                infos: Arc::new(TagInfos {
-                    store_id: 1,
-                    region_id: 2,
-                    peer_id: 3,
-                    raw_key_ranges: vec![],
-                    extra_attachment: Arc::new(b"block-read-only".to_vec()),
-                }),
+                infos: Arc::new(TagInfos::new(
+                    1,
+                    2,
+                    3,
+                    vec![],
+                    Arc::new(b"block-read-only".to_vec()),
+                )),
                 resource_tag_factory,
             };
 

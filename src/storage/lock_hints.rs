@@ -215,6 +215,23 @@ mod tests {
                 "{rules}"
             );
         }
+        for (name, origin) in [
+            ("ticdc", RequestOrigin::RequestOriginTiCdc),
+            ("br", RequestOrigin::RequestOriginBr),
+            ("tiflash", RequestOrigin::RequestOriginTiFlash),
+        ] {
+            let policy = AllowedOrigins::parse(name).unwrap();
+            assert!(policy.allows(origin), "{}", name);
+            assert!(!policy.allows(RequestOrigin::RequestOriginTiDb), "{}", name);
+
+            let policy = AllowedOrigins::parse(&format!("*,!{name}")).unwrap();
+            assert!(!policy.allows(origin), "{}", name);
+            assert!(policy.allows(RequestOrigin::RequestOriginTiDb), "{}", name);
+
+            let defaults = LockHintConfig::default().snapshot();
+            assert!(!defaults.committed.allows(origin), "{}", name);
+            assert!(defaults.resolved.allows(origin), "{}", name);
+        }
         for rules in [
             "tidb,",
             ",",
@@ -222,8 +239,8 @@ mod tests {
             "!!tidb",
             "ti db",
             "tidb*",
-            "unsupported",
-            "*,!unsupported",
+            "tidbx",
+            "*,!tiflashx",
         ] {
             AllowedOrigins::parse(rules).unwrap_err();
         }

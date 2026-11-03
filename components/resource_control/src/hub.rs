@@ -1,4 +1,16 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     collections::HashMap,
@@ -247,31 +259,6 @@ impl EventHub {
             config.ignore_keyspace_ids = new_config.ignore_keyspace_ids.clone();
             data.ignore_keyspace_ids =
                 serde_json::from_str::<Vec<u32>>(&config.ignore_keyspace_ids).unwrap_or_default();
-        }
-        if config.smoothing_factor != new_config.smoothing_factor {
-            config.smoothing_factor = new_config.smoothing_factor;
-            data.usage.update_smoothing_factor(config.smoothing_factor);
-        }
-        if config.active_quota_ratio != new_config.active_quota_ratio {
-            config.active_quota_ratio = new_config.active_quota_ratio;
-            data.usage
-                .update_active_quota_ratio(config.active_quota_ratio);
-        }
-        if config.min_quota_ratio != new_config.min_quota_ratio {
-            config.min_quota_ratio = new_config.min_quota_ratio;
-            data.usage.update_min_quota_ratio(config.min_quota_ratio);
-        }
-        if config.severity_stressed_factor != new_config.severity_stressed_factor {
-            config.severity_stressed_factor = new_config.severity_stressed_factor;
-            data.usage.severity_stressed_factor = config.severity_stressed_factor;
-        }
-        if config.severity_critical_factor != new_config.severity_critical_factor {
-            config.severity_critical_factor = new_config.severity_critical_factor;
-            data.usage.severity_critical_factor = config.severity_critical_factor;
-        }
-        if config.severity_exhausted_factor != new_config.severity_exhausted_factor {
-            config.severity_exhausted_factor = new_config.severity_exhausted_factor;
-            data.usage.severity_exhausted_factor = config.severity_exhausted_factor;
         }
         if config.severity_threshold_stressed != new_config.severity_threshold_stressed {
             config.severity_threshold_stressed = new_config.severity_threshold_stressed;

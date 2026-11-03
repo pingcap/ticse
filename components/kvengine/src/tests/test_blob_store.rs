@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! Engine-level tests for blob separation: which compactions build blob tables,
 //! how their outputs are shaped, and how blob tables are reclaimed.
@@ -320,7 +332,13 @@ fn install_layout(
         ShardCf::new(LOCK_CF),
         ShardCf::new(EXTRA_CF),
     ]);
-    builder.set_blob_tbls(blob_tables.into_iter().map(|t| (t.id(), t)).collect());
+    builder.set_blob_tbls(
+        blob_tables
+            .into_iter()
+            .map(|t| (t.id(), t))
+            .collect::<std::collections::HashMap<_, _>>()
+            .into(),
+    );
     builder.set_persisted_version(SnapVersion::new(VERSION, VERSION));
     shard.set_data(builder.build());
     shard.refresh_estimated_size_and_entries();
@@ -373,6 +391,174 @@ fn major_priority() -> CompactionPriority {
         score: 2.0,
         is_manual: false,
     }
+}
+
+#[test]
+fn test_mapped_blob_refs_survive_snapshot_reload_and_major_compaction() {
+    for ia in [false, true] {
+        let engine = new_blob_engine(|opts| {
+            opts.ia.mem_cap = AbsoluteOrPercentSize::Abs(ReadableSize::kb(64));
+            opts.ia.disk_cap = AbsoluteOrPercentSize::Abs(ReadableSize::mb(1));
+            // Mapped inputs use the existing compactor protocol.
+            opts.compaction_request_version = 3;
+        });
+        let (sst, original_blob, blob_data) = build_blob_layout(&engine, 0, 75, false);
+        let reference_id = original_blob.id();
+        let physical_id = alloc_id(&engine);
+        persist(&engine, physical_id, blob_data.clone(), FileType::Blob);
+        let blob = BlobTable::new(Arc::new(InMemFile::new(physical_id, blob_data))).unwrap();
+        let shard = install_layout(&engine, vec![], vec![(1, sst)], vec![blob]);
+        let mut tables = shard.get_data().blob_tbl_map.as_ref().clone();
+        tables.id_map.insert(reference_id, physical_id);
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_blob_tbls(tables);
+        shard.set_data(builder.build());
+
+        // Reload from persisted metadata with only the renamed blob available.
+        let mut meta = new_shard_meta(&shard);
+        meta.ver += 1;
+        meta.seq = shard.get_meta_sequence() + 1;
+        let cs = meta.to_change_set();
+        assert_eq!(cs.get_snapshot().blob_id_map[&reference_id], physical_id);
+        let prepared = engine
+            .prepare_change_set(
+                cs,
+                PrepareOpts {
+                    prepare_type: if ia {
+                        FilePrepareType::Ia
+                    } else {
+                        FilePrepareType::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        engine.ingest(prepared, true).unwrap();
+        let shard = engine.get_shard(1).unwrap();
+        assert_eq!(shard.get_all_blob_files(), vec![physical_id]);
+        assert_values_readable_async(&engine, &shard);
+        if !ia {
+            assert_values_readable(&engine, &shard, 0..75);
+        }
+        let snap = shard.new_snap_access();
+        let ranges = [(
+            shard.range.outer_start.clone(),
+            shard.range.outer_end.clone(),
+        )];
+        for data in [
+            snap.marshal(&ranges, true, false).1,
+            snap.marshal_online_snapshot(1),
+        ] {
+            let remote: pb::ChangeSet = protobuf::parse_from_bytes(&data).unwrap();
+            assert_eq!(
+                remote.get_snapshot().blob_id_map[&reference_id],
+                physical_id
+            );
+        }
+        let mut iter = block_on(snap.new_iterator_async(WRITE_CF, false, false, None, false));
+        block_on(iter.seek_async(&engine.key_builder.i_to_outer_key(0)));
+        for i in 0..75 {
+            assert!(iter.valid());
+            assert_eq!(iter.val(), large_value(i));
+            block_on(iter.next_async());
+        }
+        assert!(!iter.valid());
+
+        // Ordinary compaction carries references through; major rewrites them.
+        let mut cs = run_compaction(
+            &engine,
+            &shard,
+            CompactionPriority::L1Plus {
+                cf: WRITE_CF as isize,
+                score: 2.0,
+                level: 1,
+                file_gc: false,
+            },
+        );
+        cs.sequence = shard.get_meta_sequence() + 1;
+        meta.apply_change_set(&cs);
+        let prepared = engine
+            .prepare_change_set(cs, PrepareOpts::default())
+            .unwrap();
+        engine.apply_change_set(&prepared).unwrap();
+        assert_eq!(
+            shard.get_data().blob_tbl_map.id_map[&reference_id],
+            physical_id
+        );
+        assert_values_readable_async(&engine, &shard);
+        let mut cs = run_compaction(&engine, &shard, major_priority());
+        cs.sequence = shard.get_meta_sequence() + 1;
+        meta.apply_change_set(&cs);
+        let prepared = engine
+            .prepare_change_set(cs, PrepareOpts::default())
+            .unwrap();
+        engine.apply_change_set(&prepared).unwrap();
+        assert!(meta.blob_id_map.is_empty());
+        assert!(shard.get_data().blob_tbl_map.id_map.is_empty());
+        assert_values_readable(&engine, &shard, 0..75);
+    }
+}
+
+#[test]
+fn test_mapped_blob_refs_survive_split_and_reject_conflicting_merge() {
+    let engine = new_blob_engine(|_| {});
+    let (sst, old_blob, data) = build_blob_layout(&engine, 0, 75, false);
+    let reference_id = old_blob.id();
+    let physical_id = alloc_id(&engine);
+    let blob = BlobTable::new(Arc::new(InMemFile::new(physical_id, data.clone()))).unwrap();
+    let shard = install_layout(&engine, vec![], vec![(1, sst)], vec![blob]);
+    shard.set_active(false);
+    let mut tables = shard.get_data().blob_tbl_map.as_ref().clone();
+    tables.id_map.insert(reference_id, physical_id);
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_blob_tbls(tables);
+    shard.set_data(builder.build());
+
+    // Both children share the physical blob and its original reference ID.
+    let meta = new_shard_meta(&shard);
+    let mut split = pb::Split::new();
+    split.keys.push(engine.key_builder.i_to_outer_key(40));
+    for id in [2, 1] {
+        let mut props = pb::Properties::new();
+        props.shard_id = id;
+        split.new_shards.push(props);
+    }
+    let mut child_metas = meta.apply_split(&split, 10, 1);
+    let source_meta = child_metas.remove(0);
+    let mut target_meta = child_metas.remove(0);
+    assert_eq!(source_meta.blob_id_map, meta.blob_id_map);
+    assert_eq!(target_meta.blob_id_map, meta.blob_id_map);
+    target_meta.commit_merge(&source_meta, 11);
+    assert_eq!(target_meta.blob_id_map, meta.blob_id_map);
+
+    let mut cs = pb::ChangeSet::new();
+    cs.shard_id = shard.id;
+    cs.shard_ver = shard.ver;
+    cs.sequence = 10;
+    cs.set_split(split);
+    engine.split(cs, 1, &[]).unwrap();
+    let source = engine.get_shard(2).unwrap();
+    let target = engine.get_shard(1).unwrap();
+    assert_values_readable(&engine, &source, 0..40);
+    assert_values_readable(&engine, &target, 40..75);
+    source.initial_flushed.store(true, Ordering::Release);
+    target.initial_flushed.store(true, Ordering::Release);
+    engine
+        .check_merge(source.id, source.ver, target.id, target.ver)
+        .unwrap();
+
+    // Another copy of the same source reference cannot silently replace it.
+    let conflicting_id = alloc_id(&engine);
+    let blob = BlobTable::new(Arc::new(InMemFile::new(conflicting_id, data))).unwrap();
+    let mut tables = source.get_data().blob_tbl_map.as_ref().clone();
+    tables.files = std::collections::HashMap::from([(conflicting_id, blob)]);
+    tables.id_map.insert(reference_id, conflicting_id);
+    let mut builder = ShardDataBuilder::new(source.get_data());
+    builder.set_blob_tbls(tables);
+    source.set_data(builder.build());
+    engine
+        .check_merge(source.id, source.ver, target.id, target.ver)
+        .unwrap_err();
 }
 
 fn assert_values_readable(engine: &TestEngine, shard: &Shard, keys: impl Iterator<Item = usize>) {
@@ -925,7 +1111,8 @@ fn test_ia_blob_usage_counts_only_overlapping_files() {
             [ia_blob.clone(), local_blob.clone()]
                 .iter()
                 .map(|table| (table.id(), table.clone()))
-                .collect(),
+                .collect::<std::collections::HashMap<_, _>>()
+                .into(),
         );
         child.set_data(builder.build());
         child.refresh_estimated_size_and_entries();
@@ -945,7 +1132,7 @@ fn test_ia_blob_prefetch_skips_nonoverlapping_key_ranges() {
     let (engine, shard) = new_blob_ia_engine(&StorageClass::Ia.into());
     separate_and_apply(&engine, &shard, VERSION, FilePrepareType::Ia);
 
-    for blob_table in shard.get_data().blob_tbl_map.values() {
+    for blob_table in shard.get_data().blob_tbl_map.files.values() {
         assert!(!blob_table.is_sync());
         // Ending at the first key excludes it; a range past the last key must
         // not select the final block merely because the index seek reaches EOF.
@@ -987,6 +1174,7 @@ fn test_auto_ia_blob_tables_transit_to_ia() {
     let blob_tables = shard
         .get_data()
         .blob_tbl_map
+        .files
         .values()
         .cloned()
         .collect::<Vec<_>>();
@@ -1035,7 +1223,8 @@ fn new_shard_meta(shard: &Shard) -> ShardMeta {
     let mut snap = pb::Snapshot::new();
     snap.set_outer_start(shard.range.outer_start.to_vec());
     snap.set_outer_end(shard.range.outer_end.to_vec());
-    snap.mut_properties().set_shard_id(shard.id);
+    snap.inner_key_off = data.inner_key_off as u32;
+    snap.set_properties(shard.properties.to_pb(shard.id));
     data.for_each_level(|cf, lh| {
         for tbl in lh.tables.iter() {
             snap.mut_table_creates()
@@ -1043,7 +1232,8 @@ fn new_shard_meta(shard: &Shard) -> ShardMeta {
         }
         false
     });
-    for blob_table in data.blob_tbl_map.values() {
+    snap.blob_id_map = data.blob_tbl_map.id_map.clone();
+    for blob_table in data.blob_tbl_map.files.values() {
         snap.mut_blob_creates().push(blob_table.to_blob_create());
     }
     let mut cs = pb::ChangeSet::new();
@@ -1109,7 +1299,7 @@ fn test_disabled_blob_keyspace_inlines_blob_values() {
 
     engine.refresh_shard_states(&shard);
 
-    let inlined = try_wait(|| shard.get_data().blob_tbl_map.is_empty(), 10);
+    let inlined = try_wait(|| shard.get_data().blob_tbl_map.files.is_empty(), 10);
     assert!(inlined, "blob tables were not reclaimed");
     assert_values_readable(&engine, &shard, 0..100);
 }
@@ -1158,7 +1348,7 @@ fn test_blob_refs_readable_after_l0_compaction() {
     assert!(!cs.get_compaction().get_blob_tables().is_empty());
     apply_change_set(&apply_tx, cs);
 
-    assert!(!shard.get_data().blob_tbl_map.is_empty());
+    assert!(!shard.get_data().blob_tbl_map.files.is_empty());
     assert_values_readable(&engine, &shard, 0..50);
 }
 

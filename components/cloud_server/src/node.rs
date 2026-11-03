@@ -34,10 +34,7 @@ use tikv::{
         txn::flow_controller::FlowController,
     },
 };
-use tikv_util::{
-    quota_limiter::QuotaLimiter,
-    worker::{LazyWorker, Worker},
-};
+use tikv_util::worker::{LazyWorker, Worker};
 
 use super::{RaftKv, server::Result};
 
@@ -57,7 +54,6 @@ pub fn create_raft_storage<R: FlowStatsReporter, F: KvFormat>(
     flow_controller: Arc<FlowController>,
     reporter: R,
     resource_tag_factory: ResourceTagFactory,
-    quota_limiter: Option<Arc<QuotaLimiter>>,
     feature_gate: FeatureGate,
     region_info_accessor: Option<RegionInfoAccessor>,
 ) -> Result<Storage<RaftKv, LockManager, F>> {
@@ -66,7 +62,7 @@ pub fn create_raft_storage<R: FlowStatsReporter, F: KvFormat>(
             "legacy shared-lock declaration exemption is enabled; this node does not fully protect callers that declare transaction protocol version 0"
         );
     }
-    let store = Storage::from_engine_with_quota(
+    let store = Storage::from_engine(
         engine,
         config,
         read_pool,
@@ -77,7 +73,6 @@ pub fn create_raft_storage<R: FlowStatsReporter, F: KvFormat>(
         flow_controller,
         reporter,
         resource_tag_factory,
-        quota_limiter,
         feature_gate,
         region_info_accessor,
     )?;

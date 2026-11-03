@@ -760,6 +760,11 @@ pub struct Config {
     #[serde(alias = "update_safe_ts_interval")]
     pub update_gc_safe_point_interval: ReadableDuration,
 
+    /// Subscribe to incremental PD GC states. Disabled by default; Starter opts
+    /// in explicitly. Changing the synchronization source requires a restart.
+    #[online_config(skip)]
+    pub enable_watch_gc_states: bool,
+
     /// When mem-table is empty and applied to last index,
     /// if no kv raft log entries exceeds this value, gc will be triggered.
     pub raft_log_gc_no_kv_count: u64,
@@ -933,6 +938,7 @@ impl Default for Config {
             maintenance_tick_interval: ReadableDuration::minutes(1),
             file_gc_compaction_check_tick_interval: ReadableDuration::secs(10),
             update_gc_safe_point_interval: ReadableDuration::secs(60),
+            enable_watch_gc_states: false,
             raft_log_gc_no_kv_count: 4,
             cold_region: ColdRegionConfig::default(),
             min_pending_apply_region_count: 10,
@@ -1479,6 +1485,18 @@ mod tests {
         let serialized = toml::to_string(&cfg).unwrap();
         assert!(!serialized.contains("peer-idle-duration"));
         assert!(!serialized.contains("idle-worker-tick-slow"));
+    }
+
+    #[test]
+    fn test_watch_gc_states_is_disabled_by_default_and_accepts_startup_config() {
+        assert!(!Config::default().enable_watch_gc_states);
+        let configured: Config = toml::from_str("enable-watch-gc-states = true").unwrap();
+        assert!(configured.enable_watch_gc_states);
+        assert!(
+            !Config::default()
+                .diff(&configured)
+                .contains_key("enable_watch_gc_states")
+        );
     }
 
     #[test]

@@ -1,6 +1,18 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
 use bytes::Bytes;
@@ -2184,7 +2196,7 @@ fn run_test_restore_packed_backup(
             .per_keyspace_configs
             .push(KvEnginePerKeyspaceConfig {
                 keyspace: KEYSPACE_ID,
-                enable_blob: !enable_cmek,
+                enable_blob: true,
                 ..Default::default()
             })
     })
@@ -2205,7 +2217,7 @@ fn run_test_restore_packed_backup(
     client.split_keyspace(KEYSPACE_ID);
     client.split_keyspace(target_keyspace);
 
-    write_simple_data(&cluster, KEYSPACE_ID, !enable_cmek);
+    write_simple_data(&cluster, KEYSPACE_ID, true);
 
     let backup_ts = client.get_ts().into_inner();
     let backup_config = backup::BackupConfig {
@@ -2295,6 +2307,13 @@ fn run_test_restore_packed_backup(
             conf.rfengine.lightweight_backup = true;
             conf.raft_store.enable_inner_key_offset = true;
             conf.security = security_conf.clone();
+            conf.kvengine
+                .per_keyspace_configs
+                .push(KvEnginePerKeyspaceConfig {
+                    keyspace: target_keyspace,
+                    enable_blob: true,
+                    ..Default::default()
+                });
         },
     );
     cluster.wait_region_replicated(&[], 3);
@@ -2307,14 +2326,37 @@ fn run_test_restore_packed_backup(
     client.split_keyspace(target_keyspace);
     s3fs = Arc::new(s3fs_mkii);
 
-    let env = runtime
-        .block_on(MigratePackEnv::load_exotic(s3fs.clone(), &packed_path))
-        .unwrap();
-    let packed_path = runtime
-        .block_on(
-            UnpackRun::new(env, cluster.get_pure_pd_client(), Arc::new(NoopReporter)).execute(),
-        )
-        .unwrap();
+    // Repeating unpack must allocate fresh blob IDs despite the previous copy.
+    let mut copied_blob_ids = HashSet::default();
+    let mut unpacked_path = String::new();
+    for _ in 0..2 {
+        let env = runtime
+            .block_on(MigratePackEnv::load_exotic(s3fs.clone(), &packed_path))
+            .unwrap();
+        unpacked_path = runtime
+            .block_on(
+                UnpackRun::new(env, cluster.get_pure_pd_client(), Arc::new(NoopReporter)).execute(),
+            )
+            .unwrap();
+        let unpacked =
+            native_br::archive::get_packed_backup_meta(s3fs.as_ref(), unpacked_path.clone())
+                .unwrap();
+        let blob_ids: HashSet<_> = unpacked
+            .shards
+            .iter()
+            .flat_map(|shard| shard.get_snapshot().get_blob_creates().iter().map(|b| b.id))
+            .collect();
+        assert!(!blob_ids.is_empty());
+        assert!(blob_ids.is_disjoint(&copied_blob_ids));
+        copied_blob_ids.extend(blob_ids);
+        assert!(
+            unpacked
+                .shards
+                .iter()
+                .any(|shard| !shard.get_snapshot().blob_id_map.is_empty())
+        );
+    }
+    let packed_path = unpacked_path;
 
     restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
@@ -2341,6 +2383,34 @@ fn run_test_restore_packed_backup(
 
     if target_keyspace != KEYSPACE_ID {
         ref_store.rewrite_keyspace_prefix(target_keyspace);
+    }
+    // Split a restored blob's key range and wait for both initial flushes.
+    let restored_key = gen_keyspace_key(target_keyspace);
+    client.split(&restored_key(8));
+    for i in [7, 8] {
+        let region = cluster
+            .get_pd_client()
+            .get_region(&restored_key(i))
+            .unwrap();
+        must_wait(
+            || cluster.flush_memtable(region.id).is_ok(),
+            10,
+            || {
+                format!(
+                    "wait for restored split region {} to accept flush",
+                    region.id
+                )
+            },
+        );
+        cluster.wait_for_memtable_flushed(region.id, Duration::from_secs(10));
+        let snapshot = cluster
+            .get_nodes()
+            .iter()
+            .find_map(|&node_id| cluster.get_kvengine(node_id).get_snap_access(region.id))
+            .unwrap();
+        let restored: kvenginepb::ChangeSet =
+            protobuf::parse_from_bytes(&snapshot.marshal_online_snapshot(1)).unwrap();
+        assert!(!restored.get_snapshot().blob_id_map.is_empty());
     }
     client
         .verify_data_with_given_ref_store(&ref_store, None, &Default::default())

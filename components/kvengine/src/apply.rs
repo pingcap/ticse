@@ -22,7 +22,7 @@ use crate::{
     metrics::*,
     table::{
         BoundedDataSet, SnapVersion, TxnFile,
-        blobtable::blobtable::BlobTable,
+        blobtable::{BlobTables, blobtable::BlobTable},
         columnar::{ColumnarFile, ColumnarFileCache, ColumnarLevels, ColumnarMetaCache},
         file::File,
         fts::{EDedicatedFile, FtsCache, FtsLevels, PackedFile},
@@ -262,7 +262,10 @@ pub(crate) fn create_snapshot_tables(
     // to load from DFS.
     // Should only happen in restoration.
     let blob_creates = snap.get_blob_creates();
-    let mut blob_tbl_map = HashMap::new();
+    let mut blob_tbl_map = BlobTables {
+        files: HashMap::new(),
+        id_map: snap.blob_id_map.clone(),
+    };
     let mut scf_builders = vec![];
     let mut l0_tbls = vec![];
     let mut scfs = [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)];
@@ -288,7 +291,7 @@ pub(crate) fn create_snapshot_tables(
     if prepare_sst {
         for blob_create in blob_creates {
             if let Some(blob_tbl) = tables.blob_tables.get(&blob_create.id) {
-                blob_tbl_map.insert(blob_create.id, blob_tbl.clone());
+                blob_tbl_map.files.insert(blob_create.id, blob_tbl.clone());
             } else {
                 assert!(
                     not_all_tables_loaded,
@@ -774,7 +777,7 @@ impl EngineCore {
         }
         // Any compaction that rewrites values may separate them into new blob
         // tables.
-        new_blob_tbl_map.extend(cs.blob_tables.clone());
+        new_blob_tbl_map.files.extend(cs.blob_tables.clone());
         let mut builder = ShardDataBuilder::new(data);
         builder.set_l0_tbls(new_l0s);
         builder.set_blob_tbls(new_blob_tbl_map);
@@ -815,7 +818,7 @@ impl EngineCore {
             }
             !del
         });
-        new_blob_tbl_map.retain(|id, _| {
+        new_blob_tbl_map.files.retain(|id, _| {
             let del = to_be_deleted.contains(id);
             if del {
                 del_files.insert(*id, FileType::Blob);
@@ -823,8 +826,9 @@ impl EngineCore {
             !del
         });
 
+        new_blob_tbl_map.retain_id_map();
         for new_blob_table in comp.get_new_blob_tables() {
-            new_blob_tbl_map.insert(
+            new_blob_tbl_map.files.insert(
                 new_blob_table.get_id(),
                 cs.blob_tables
                     .get(&new_blob_table.get_id())
@@ -1139,7 +1143,9 @@ impl EngineCore {
         let mut new_blob_tbl_map = old_data.blob_tbl_map.as_ref().clone();
         for blob_table_create in ingest_files.get_blob_creates() {
             let id = blob_table_create.get_id();
-            new_blob_tbl_map.insert(id, cs.blob_tables.get(&id).unwrap().clone());
+            new_blob_tbl_map
+                .files
+                .insert(id, cs.blob_tables.get(&id).unwrap().clone());
         }
         let mut new_l0s = old_data.l0_tbls.clone();
         for l0_create in ingest_files.get_l0_creates() {
@@ -1291,11 +1297,10 @@ impl EngineCore {
             }
             // Publish the reloaded SSTs and blob tables in one file view.
             if !cs.blob_tables.is_empty() {
-                let new_blob_tbl_map = old_data
-                    .blob_tbl_map
-                    .keys()
-                    .map(|id| (*id, cs.blob_tables.get(id).unwrap().clone()))
-                    .collect();
+                let mut new_blob_tbl_map = old_data.blob_tbl_map.as_ref().clone();
+                for (id, table) in &mut new_blob_tbl_map.files {
+                    *table = cs.blob_tables.get(id).unwrap().clone();
+                }
                 builder.set_blob_tbls(new_blob_tbl_map);
             }
             shard.set_data(builder.build());
