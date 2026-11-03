@@ -543,9 +543,9 @@ impl BlockIterator for BlockV1Iterator {
 /// Opening validates the fixed header and section extents. Positioning checks
 /// the row descriptors and key-order neighborhood it touches, then borrows the
 /// selected key and user metadata without touching RowV2 columns.
-/// Raw values are borrowed directly. Columnized RowV2 descriptors are prepared
-/// for length queries and reused when its bytes are requested. The encoded
-/// value is cached until the next mutable navigation operation.
+/// Raw values are borrowed directly. Length queries read persisted metadata;
+/// columnized RowV2 descriptors are prepared only for complete byte reads.
+/// The encoded value is cached until the next mutable navigation operation.
 pub(super) struct SplitColumnsBlockIterator {
     view: Arc<SplitColumnsBlockView>,
     idx: i32,
@@ -681,11 +681,27 @@ impl SplitColumnsBlockIterator {
     }
 
     #[cfg(test)]
+    pub(super) fn column_lookup_counts(&self) -> (usize, usize) {
+        self.row_block
+            .borrow()
+            .as_ref()
+            .map_or((0, 0), |block| block.column_lookup_counts())
+    }
+
+    #[cfg(test)]
     pub(super) fn indexed_inline_rows(&self) -> usize {
         self.row_block
             .borrow()
             .as_ref()
             .map_or(0, |block| block.indexed_inline_rows())
+    }
+
+    #[cfg(test)]
+    pub(super) fn inline_index_counts(&self) -> (usize, usize) {
+        self.row_block
+            .borrow()
+            .as_ref()
+            .map_or((0, 0), |block| block.inline_index_counts())
     }
 }
 

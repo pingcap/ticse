@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 use tidb_query_common::{
     Result,
     storage::{
-        IntervalRange, RowCell, RowValue, Storage,
+        IntervalRange, RequestedColumns, RowCell, RowValue, Storage,
         scanner::{IndexedKvPair, ScanRescheduleOptions},
     },
 };
@@ -147,12 +147,23 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         }
 
         let no_common_handle = primary_column_ids.is_empty();
+        let requested_columns = RequestedColumns::new(
+            column_ids
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|&id| {
+                    id != table::EXTRA_PHYSICAL_TABLE_ID_COL_ID && id != EXTRA_COMMIT_TS_COL_ID
+                })
+                .collect(),
+        );
         let imp = TableScanExecutorImpl {
             context: EvalContext::new(config),
             schema,
             columns_default_value,
             column_id_index,
             column_ids,
+            requested_columns,
             handle_indices,
             primary_column_ids,
             is_column_filled,
@@ -249,6 +260,10 @@ struct TableScanExecutorImpl {
     /// Column IDs in output order, excluding integer handles and overwritten
     /// duplicate IDs. This avoids per-batch directory construction.
     column_ids: Vec<Option<i64>>,
+
+    /// Stored field IDs shared with row readers; output order remains in
+    /// `column_ids`. Integer handles and virtual metadata columns are excluded.
+    requested_columns: RequestedColumns,
 
     /// Vec of indices in output row to put the handle. The indices must be
     /// sorted in the vec.
@@ -448,6 +463,9 @@ impl TableScanExecutorImpl {
                 error = Some(err);
                 break;
             }
+            if let RowValue::Columns(value) = row.row_val() {
+                value.set_requested_columns(&self.requested_columns);
+            }
         }
         for (index, column) in columns.as_mut_slice().iter_mut().enumerate() {
             if let Err((row_index, err)) =
@@ -558,18 +576,9 @@ impl TableScanExecutorImpl {
 
 impl ScanExecutorImpl for TableScanExecutorImpl {
     fn row_value_column_count(&self) -> Option<usize> {
-        // This output-order list already excludes integer handles and
-        // overwritten duplicate IDs. Common-handle fields still count because
-        // stored cells take precedence over values restored from the key.
-        Some(
-            self.column_ids
-                .iter()
-                .flatten()
-                .filter(|&&id| {
-                    id != table::EXTRA_PHYSICAL_TABLE_ID_COL_ID && id != EXTRA_COMMIT_TS_COL_ID
-                })
-                .count(),
-        )
+        // Common-handle fields count because stored cells take precedence over
+        // values restored from the key.
+        Some(self.requested_columns.ids().len())
     }
 
     fn process_kv_batch(

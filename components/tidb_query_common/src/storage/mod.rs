@@ -14,7 +14,7 @@ use raft;
 
 pub use self::{
     range::*,
-    row_value::{ColumnRow, RowBlock, RowCell, RowValue},
+    row_value::{ColumnRow, RequestedColumns, RowBlock, RowCell, RowValue},
 };
 use crate::error::StorageError;
 

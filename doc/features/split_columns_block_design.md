@@ -334,11 +334,11 @@ field traversal and output copying when a full value is requested.
 
 ### Coprocessor table scans
 
-TableScan passes the number `Q` of distinct requested stored fields through the
-scanner. Integer handles and virtual fields are excluded; common-handle fields
-count because stored cells take precedence over key values. `None` retains byte
-access for ordinary KV scans and IndexScan. Get, BatchGet, and TableScan point
-ranges also retain their existing byte interfaces.
+TableScan creates one shared, sorted set of distinct requested stored-field IDs
+and passes its count `Q` through the scanner. Integer handles and virtual fields
+are excluded; common-handle fields count because stored cells take precedence
+over key values. `None` retains byte access for ordinary KV scans and IndexScan.
+Get, BatchGet, and TableScan point ranges also retain their existing byte interfaces.
 
 For each convertible row, metadata gives its present-field count `P`, including
 explicit NULLs and excluding missing fields. When `Q >= P`, Split prepares and
@@ -355,21 +355,32 @@ rows reach the storage scanner and then the executor's batch.
 
 The first retained row view creates a shared `SplitRowBlock` and independently
 decodes and validates the column directory once. Row references retain this
-owner and a physical row number. The first access to an inline field parses
-only that row's inline record and caches its ID and value-range index; accesses
-to selected columns do not initialize this index. These references outlive
-iterator movement, cache eviction, and scanner destruction. The parsed
-directory belongs to the request and its retained rows. It does not enlarge the
-global block cache and is not created for byte fallbacks or ordinary point reads.
+owner and a physical row number. Before decoding a batch, the executor registers
+the shared requested IDs on its row views. Registration only records a hint;
+it does not parse row records or resolve column-directory entries.
+
+The first inline access validates that row's record and creates one index. With
+a hint, the index retains only requested inline cells and the captured set of
+covered IDs; without one, it indexes the complete inline record. A covered ID
+without an entry is missing. An ID outside the captured set uses a validated
+scan of the original record, without creating a second index. Later or concurrent
+hints cannot change the existing index's coverage. Selected-column accesses do
+not initialize this index, and a selected field's missing state never falls
+back to the row area.
+
+Retained references outlive iterator movement, cache eviction, and scanner
+destruction. Their parsed directory and inline indexes belong to the request,
+do not enlarge the global block cache, and are not created for byte fallbacks
+or ordinary point reads.
 
 The executor gathers rows in batches bounded by the scan's scheduling cadence,
 then fills each output column across consecutive rows backed by views. Each
 decoded batch, including the final partial batch, checks the scan's CPU and
-wall-time policy. Field lookup checks the shared column IDs and
-borrows the matching descriptor, then checks the inline index only for IDs
-outside the directory. A selected field's missing state never falls back to the
-row area. Requested variable-length columns lazily cache cumulative value ends,
-avoiding repeated checkpoint decoding. Unrequested columns build no such index.
+wall-time policy. Consecutive reads of the same column reuse its directory lookup,
+then use the inline lookup only for IDs outside the directory. Requested columns
+lazily cache validated decoding metadata, including dictionary layout and cumulative
+variable-value ends. Later rows reuse that metadata while checking their own
+state, ordinal, and value bounds. Unrequested columns do not prepare value decoders.
 Column states distinguish missing, NULL, and a stored value; missing inline
 fields have no entry. Byte-plane values use reusable cell scratch. SQL defaults,
 handles, and virtual columns remain the executor's responsibility. Byte-backed

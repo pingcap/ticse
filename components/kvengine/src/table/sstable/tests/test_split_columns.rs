@@ -8,7 +8,7 @@ use std::convert::TryFrom;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::Bytes;
 use cloud_encryption::EncryptionState;
-use tidb_query_common::storage::{RowCell, RowValue};
+use tidb_query_common::storage::{RequestedColumns, RowCell, RowValue};
 use tidb_query_datatype::{
     codec::{
         data_type::ScalarValue,
@@ -34,12 +34,12 @@ use super::{
         HEADER_KEY_SUFFIXES_OFFSET, HEADER_MAGIC_OFFSET, HEADER_MODE_PARAMETER_OFFSET,
         HEADER_MODE_SECTION_1_OFFSET, HEADER_MODE_SECTION_2_OFFSET,
         HEADER_RAW_VALUE_OFFSET_WIDTH_OFFSET, HEADER_RAW_VALUES_OFFSET, HEADER_ROW_AREA_OFFSET,
-        HEADER_ROW_PRESENT_COUNT_WIDTH_OFFSET, HEADER_ROW_VALUE_LEN_WIDTH_OFFSET,
-        HEADER_USER_META_MODE_OFFSET, HEADER_USER_METAS_OFFSET, HEADER_VERSION_WIDTH_OFFSET,
-        HYBRID_EXTERNAL_BASE_TOKEN, HYBRID_EXTERNAL_ESCAPE_TOKEN, HYBRID_REFERENCED_FLAG,
-        RANK_CHECKPOINT_STRIDE, ROW_RANK_ENTRY_LEN, RecordKind, RowV2ColumnValueEncoding,
-        RowV2MaterializationBuffer, SPLIT_COLUMNS_BLOCK_MAGIC, SplitColumnsBlockView,
-        USER_META_FIXED, USER_META_OFFSETS16,
+        HEADER_ROW_COUNT_OFFSET, HEADER_ROW_PRESENT_COUNT_WIDTH_OFFSET,
+        HEADER_ROW_VALUE_LEN_WIDTH_OFFSET, HEADER_USER_META_MODE_OFFSET, HEADER_USER_METAS_OFFSET,
+        HEADER_VERSION_WIDTH_OFFSET, HYBRID_EXTERNAL_BASE_TOKEN, HYBRID_EXTERNAL_ESCAPE_TOKEN,
+        HYBRID_REFERENCED_FLAG, RANK_CHECKPOINT_STRIDE, ROW_RANK_ENTRY_LEN, RecordKind,
+        RowV2ColumnValueEncoding, RowV2MaterializationBuffer, SPLIT_COLUMNS_BLOCK_MAGIC,
+        SplitColumnsBlockView, USER_META_FIXED, USER_META_OFFSETS16,
     },
 };
 use crate::table::{
@@ -457,10 +457,15 @@ fn assert_row_only_hybrid(block: &[u8], expected_row_end_width: usize) {
 
 fn column_value_encodings(block: &[u8]) -> Vec<RowV2ColumnValueEncoding> {
     assert_column_only_hybrid(block);
+    hybrid_column_value_encodings(block)
+}
+
+fn hybrid_column_value_encodings(block: &[u8]) -> Vec<RowV2ColumnValueEncoding> {
+    let (column_count, row_end_width) = hybrid_layout(block);
+    let row_count = LittleEndian::read_u32(&block[HEADER_ROW_COUNT_OFFSET..]) as usize;
     let column_directory = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_1_OFFSET..]) as usize;
     let column_area = LittleEndian::read_u32(&block[HEADER_MODE_SECTION_2_OFFSET..]) as usize;
-    let (column_count, _) = hybrid_layout(block);
-    let directory = &block[column_directory..column_area];
+    let directory = &block[column_directory + row_count * row_end_width..column_area];
     let mut cursor = 0usize;
     let mut encodings = Vec::with_capacity(column_count);
     for _ in 0..column_count {
@@ -1375,6 +1380,7 @@ fn split_row_views_prepare_inline_fields_only_when_requested() {
     let rows = rows_with_implicit_and_inline_columns();
     let block = build_block_with_implicit_columns(&rows, &[5]);
     let mut iter = open_block_iterator(Bytes::from(block));
+    let requested = RequestedColumns::new(vec![5]);
     let mut retained = Vec::new();
     let mut scratch = Vec::new();
 
@@ -1387,6 +1393,9 @@ fn split_row_views_prepare_inline_fields_only_when_requested() {
         let RowValue::Columns(row) = &value else {
             panic!("mixed Hybrid row must retain field access");
         };
+        let lookups = iter.column_lookup_counts();
+        row.set_requested_columns(&requested);
+        assert_eq!(iter.column_lookup_counts(), lookups);
         let expected = Value::decode(&rows[index].1);
         let expected_row = RowSlice::from_bytes(expected.get_value()).unwrap();
         let expected_cell = match index {
@@ -1395,7 +1404,9 @@ fn split_row_views_prepare_inline_fields_only_when_requested() {
             _ => RowCell::Value(expected_row.get(5).unwrap().unwrap()),
         };
         assert_eq!(row.cell(5, &mut scratch).unwrap(), expected_cell);
+        assert_eq!(iter.column_lookup_counts(), (1, 1));
         assert_eq!(iter.indexed_inline_rows(), 0);
+        assert_eq!(iter.inline_index_counts(), (0, 0));
         assert_eq!(iter.materialization_counts(), (0, 0));
         retained.push(value);
     }
@@ -1421,6 +1432,103 @@ fn split_row_views_prepare_inline_fields_only_when_requested() {
             Value::decode(&rows[index].1).get_value()
         );
     }
+}
+
+#[test]
+fn split_row_views_defer_and_bound_projected_inline_indexes() {
+    let rows = rows_with_implicit_and_inline_columns();
+    let body = build_block_with_implicit_columns(&rows, &[5]);
+    let mut iter = open_block_iterator(Bytes::from(body));
+    let requested = RequestedColumns::new(vec![5, 4, 2, 2]);
+    let later_requested = RequestedColumns::new(vec![1000]);
+    let mut retained = Vec::new();
+    let mut scratch = Vec::new();
+    assert_eq!(requested.ids(), &[2, 4, 5]);
+
+    for index in [0, 1, 2, 63, 64] {
+        iter.seek(InnerKey::from_inner_buf(&rows[index].0));
+        let value = iter.row_value(0).unwrap().value;
+        let RowValue::Columns(row) = &value else {
+            panic!("mixed Hybrid row must retain field access");
+        };
+        row.set_requested_columns(&requested);
+        row.cell(5, &mut scratch).unwrap();
+        assert_eq!(iter.indexed_inline_rows(), 0);
+        assert_eq!(iter.inline_index_counts(), (0, 0));
+        retained.push((index, value));
+    }
+
+    // Only requested, present inline cells occupy entries. The same projected
+    // index distinguishes NULL from missing without storing missing IDs.
+    for (index, value) in &retained {
+        let RowValue::Columns(row) = value else {
+            unreachable!();
+        };
+        let expected = Value::decode(&rows[*index].1);
+        let expected_row = RowSlice::from_bytes(expected.get_value()).unwrap();
+        let expected_cell = if let Some(bytes) = expected_row.get(2).unwrap() {
+            RowCell::Value(bytes)
+        } else if expected_row.search_in_null_ids(2) {
+            RowCell::Null
+        } else {
+            RowCell::Missing
+        };
+        assert_eq!(row.cell(2, &mut scratch).unwrap(), expected_cell);
+        assert_eq!(row.cell(4, &mut scratch).unwrap(), RowCell::Missing);
+    }
+    assert_eq!(iter.indexed_inline_rows(), retained.len());
+    assert_eq!(iter.inline_index_counts(), (3, 0));
+
+    // A later hint cannot reinterpret the existing index. Uncovered fields
+    // remain readable through a complete, validated scan of the inline record.
+    for (fallbacks, (index, value)) in retained.iter().enumerate() {
+        let RowValue::Columns(row) = value else {
+            unreachable!();
+        };
+        row.set_requested_columns(&later_requested);
+        let expected = Value::decode(&rows[*index].1);
+        let expected_row = RowSlice::from_bytes(expected.get_value()).unwrap();
+        let expected_cell = if let Some(bytes) = expected_row.get(1000).unwrap() {
+            RowCell::Value(bytes)
+        } else if expected_row.search_in_null_ids(1000) {
+            RowCell::Null
+        } else {
+            RowCell::Missing
+        };
+        assert_eq!(row.cell(1000, &mut scratch).unwrap(), expected_cell);
+        assert_eq!(iter.inline_index_counts(), (3, fallbacks + 1));
+    }
+    assert_eq!(iter.materialization_counts(), (0, 0));
+    drop(iter);
+    for (index, value) in retained {
+        assert_eq!(
+            value.try_into_bytes().unwrap(),
+            Value::decode(&rows[index].1).get_value()
+        );
+    }
+}
+
+#[test]
+fn split_row_views_keep_full_inline_indexes_after_late_projection_hints() {
+    let rows = rows_with_implicit_and_inline_columns();
+    let mut iter = open_block_iterator(Bytes::from(build_block_with_implicit_columns(&rows, &[5])));
+    iter.seek_to_first();
+    let value = iter.row_value(0).unwrap().value;
+    let RowValue::Columns(row) = &value else {
+        panic!("mixed Hybrid row must retain field access");
+    };
+    let mut scratch = Vec::new();
+    row.cell(2, &mut scratch).unwrap();
+    assert_eq!(iter.inline_index_counts(), (2, 0));
+    row.set_requested_columns(&RequestedColumns::new(vec![2]));
+    let expected = Value::decode(&rows[0].1);
+    let expected_row = RowSlice::from_bytes(expected.get_value()).unwrap();
+    assert_eq!(
+        row.cell(1000, &mut scratch).unwrap(),
+        RowCell::Value(expected_row.get(1000).unwrap().unwrap())
+    );
+    assert_eq!(iter.indexed_inline_rows(), 1);
+    assert_eq!(iter.inline_index_counts(), (2, 0));
 }
 
 #[test]
@@ -1595,6 +1703,45 @@ fn split_row_views_reject_inline_ids_owned_by_columns() {
     ));
     row.cell(2, &mut scratch).unwrap_err();
     assert_eq!(iter.materialization_counts(), (0, 0));
+}
+
+#[test]
+fn split_projected_inline_indexes_validate_unrequested_tail_fields() {
+    let rows = rows_with_implicit_and_inline_columns();
+    let body = build_block_with_implicit_columns(&rows, &[5]);
+    let row_records = LittleEndian::read_u32(&body[HEADER_MODE_SECTION_2_OFFSET..]) as usize;
+    let mut cursor = row_records;
+    assert_eq!(read_var_u32(&body, &mut cursor), 2);
+    assert_eq!(read_var_u32(&body, &mut cursor), 2 << 1);
+    let first_len = read_var_u32(&body, &mut cursor) as usize;
+    cursor += first_len;
+    let second_tag = cursor;
+    assert_eq!(read_var_u32(&body, &mut cursor), (1000 - 2) << 1);
+    let second_len = cursor;
+
+    for (offset, replacement) in [(row_records, 1), (second_tag, 0), (second_len, u8::MAX)] {
+        let mut corrupted = body.clone();
+        corrupted[offset] = replacement;
+        let mut iter = open_block_iterator(Bytes::from(corrupted));
+        iter.seek_to_first();
+        let RowValue::Columns(row) = iter.row_value(0).unwrap().value else {
+            panic!("mixed Hybrid row must retain field access");
+        };
+        row.set_requested_columns(&RequestedColumns::new(vec![2]));
+        let mut scratch = Vec::new();
+        assert!(matches!(
+            row.cell(5, &mut scratch).unwrap(),
+            RowCell::Value(_)
+        ));
+        // Field 2 is intact, but its lookup must still validate the unrequested
+        // tail and the exact record extent before publishing an index.
+        for _ in 0..2 {
+            row.cell(2, &mut scratch).unwrap_err();
+        }
+        assert_eq!(iter.indexed_inline_rows(), 0);
+        assert_eq!(iter.inline_index_counts(), (0, 0));
+        assert_eq!(iter.materialization_counts(), (0, 0));
+    }
 }
 
 #[test]
@@ -2929,6 +3076,135 @@ fn split_row_views_index_only_projected_variable_values() {
 }
 
 #[test]
+fn split_row_views_reuse_column_lookups_across_retained_rows() {
+    let rows = rows_with_implicit_and_inline_columns();
+    let body = build_block_with_implicit_columns(&rows, &[2, 5, 1000]);
+    assert_eq!(
+        hybrid_column_value_encodings(&body),
+        vec![
+            RowV2ColumnValueEncoding::FixedWidth,
+            RowV2ColumnValueEncoding::Offset16,
+            RowV2ColumnValueEncoding::FixedWidth,
+        ]
+    );
+    let mut iter = open_block_iterator(Bytes::from(body));
+    iter.seek_to_first();
+    let mut retained = Vec::new();
+    for _ in &rows {
+        let RowValue::Columns(row) = iter.row_value(0).unwrap().value else {
+            panic!("columnized row must retain field access");
+        };
+        retained.push(row);
+        iter.next();
+    }
+    assert_eq!(iter.column_lookup_counts(), (0, 0));
+    let mut scratch = Vec::new();
+    assert_eq!(
+        retained[63].cell(5, &mut scratch).unwrap(),
+        RowCell::Missing
+    );
+    assert_eq!(retained[64].cell(5, &mut scratch).unwrap(), RowCell::Null);
+    assert_eq!(iter.column_lookup_counts(), (1, 0));
+
+    // Repeated column-major passes reuse both the selected directory entry and
+    // its value layout. Switching IDs or returning to one must preserve values.
+    for (id, searches, preparations) in [
+        (5, 1, 1),
+        (5, 1, 1),
+        (2, 2, 2),
+        (2, 2, 2),
+        (1000, 3, 3),
+        (1000, 3, 3),
+        (4, 4, 3),
+        (4, 4, 3),
+        (5, 5, 3),
+    ] {
+        for (row, (_, encoded)) in retained.iter().zip(&rows).rev() {
+            let expected = Value::decode(encoded);
+            let expected_row = RowSlice::from_bytes(expected.get_value()).unwrap();
+            let expected_cell = if let Some(value) = expected_row.get(id).unwrap() {
+                RowCell::Value(value)
+            } else if expected_row.search_in_null_ids(id) {
+                RowCell::Null
+            } else {
+                RowCell::Missing
+            };
+            assert_eq!(row.cell(id, &mut scratch).unwrap(), expected_cell);
+        }
+        assert_eq!(iter.column_lookup_counts(), (searches, preparations));
+    }
+    assert_eq!(iter.materialization_counts(), (0, 0));
+}
+
+#[test]
+fn split_row_views_share_lookup_state_safely_across_threads_and_blocks() {
+    let rows = rows_with_implicit_and_inline_columns();
+    let mut retained_blocks = Vec::new();
+    for selected in [&[5][..], &[2, 1000][..]] {
+        let body = build_block_with_implicit_columns(&rows, selected);
+        let mut iter = open_block_iterator(Bytes::from(body));
+        iter.seek_to_first();
+        let mut retained = Vec::new();
+        for _ in &rows {
+            let RowValue::Columns(row) = iter.row_value(0).unwrap().value else {
+                panic!("mixed Hybrid row must retain field access");
+            };
+            retained.push(row);
+            iter.next();
+        }
+        assert_eq!(iter.column_lookup_counts(), (0, 0));
+        retained_blocks.push(retained);
+    }
+
+    // The same ID is column-owned in one block and inline in the other. All
+    // workers share the retained views after their iterators have been dropped,
+    // racing different hints against full and projected index initialization.
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for worker in 0..4usize {
+            let rows = &rows;
+            let retained_blocks = &retained_blocks;
+            let barrier = &barrier;
+            scope.spawn(move || {
+                let mut scratch = Vec::new();
+                let requested = RequestedColumns::new(if worker.is_multiple_of(2) {
+                    vec![2, 4]
+                } else {
+                    vec![1000]
+                });
+                barrier.wait();
+                for pass in 0..8 {
+                    for index in 0..rows.len() {
+                        let index = (index * 37 + worker + pass) % rows.len();
+                        let expected = Value::decode(&rows[index].1);
+                        let expected_row = RowSlice::from_bytes(expected.get_value()).unwrap();
+                        for slot in 0..4 {
+                            let id = [2, 5, 1000, 4][(slot + worker + pass) % 4];
+                            let expected_cell = if let Some(value) = expected_row.get(id).unwrap() {
+                                RowCell::Value(value)
+                            } else if expected_row.search_in_null_ids(id) {
+                                RowCell::Null
+                            } else {
+                                RowCell::Missing
+                            };
+                            for block in retained_blocks {
+                                if (worker + slot).is_multiple_of(3) {
+                                    block[index].set_requested_columns(&requested);
+                                }
+                                assert_eq!(
+                                    block[index].cell(id, &mut scratch).unwrap(),
+                                    expected_cell
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
 fn split_scans_across_state_and_offset_boundaries() {
     let rows: Vec<_> = (0..130usize)
         .map(|index| {
@@ -3853,6 +4129,101 @@ fn split_selects_dictionary_for_small_raw_overhead_with_similarity_gain() {
         vec![RowV2ColumnValueEncoding::Dictionary]
     );
     assert_round_trip(&block, &rows);
+}
+
+#[test]
+fn split_row_views_reuse_dictionary_layout_and_preserve_lazy_errors() {
+    let rows = dictionary_friendly_values()
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| {
+            (
+                encode_row_key(321, index as i64),
+                encoded_value(
+                    0,
+                    &[],
+                    1,
+                    &encode_row(vec![Column::new(1, ScalarValue::Bytes(Some(value)))]),
+                ),
+            )
+        })
+        .collect::<Vec<_>>();
+    let body = build_block_with_default_layouts(&rows);
+    assert_eq!(
+        column_value_encodings(&body),
+        vec![RowV2ColumnValueEncoding::Dictionary]
+    );
+    let mut iter = open_block_iterator(Bytes::copy_from_slice(&body));
+    let mut scratch = Vec::new();
+    for index in [0, 63, 64, 127, 128, 191, 0] {
+        iter.seek(InnerKey::from_inner_buf(&rows[index].0));
+        let RowValue::Columns(row) = iter.row_value(0).unwrap().value else {
+            panic!("dictionary row must retain field access");
+        };
+        let canonical = iter.value();
+        assert_eq!(
+            canonical.get_value(),
+            Value::decode(&rows[index].1).get_value()
+        );
+        let canonical_row = RowSlice::from_bytes(canonical.get_value()).unwrap();
+        assert_eq!(
+            row.cell(1, &mut scratch).unwrap(),
+            RowCell::Value(canonical_row.get(1).unwrap().unwrap())
+        );
+        assert_eq!(iter.column_lookup_counts(), (1, 1));
+    }
+
+    // The only column is AllValue, so its dictionary begins at the column area.
+    let dictionary_start = LittleEndian::read_u32(&body[HEADER_MODE_SECTION_2_OFFSET..]) as usize;
+    let dictionary_count = usize::from(LittleEndian::read_u16(&body[dictionary_start..]));
+    assert_eq!(body[dictionary_start + 2], 2);
+    assert_eq!(body[dictionary_start + 3], 1);
+    let offsets_end = dictionary_start + 4 + dictionary_count * 2;
+    let values_len = usize::from(LittleEndian::read_u16(&body[offsets_end - 2..]));
+    let indexes_start = offsets_end + values_len;
+    assert!(dictionary_count < usize::from(u8::MAX));
+
+    for bad_header in [true, false] {
+        let mut corrupted = body.clone();
+        if bad_header {
+            corrupted[dictionary_start + 2] = 3;
+        } else {
+            corrupted[indexes_start] = u8::MAX;
+        }
+        let view = SplitColumnsBlockView::open(Bytes::copy_from_slice(&corrupted)).unwrap();
+        let mut buffer = RowV2MaterializationBuffer::default();
+        view.materialize_row_for_entry(view.row_entry(0).unwrap(), &mut buffer)
+            .unwrap_err();
+
+        let mut iter = open_block_iterator(Bytes::from(corrupted));
+        iter.seek_to_first();
+        let RowValue::Columns(row) = iter.row_value(0).unwrap().value else {
+            panic!("dictionary row must retain field access");
+        };
+        assert_eq!(iter.column_lookup_counts(), (0, 0));
+        for _ in 0..2 {
+            row.cell(1, &mut scratch).unwrap_err();
+            assert_eq!(iter.column_lookup_counts(), (1, 1));
+        }
+
+        // A rejected header is shared, but one row's bad dictionary index must
+        // not make the valid index of another row unreadable.
+        iter.next();
+        let RowValue::Columns(next) = iter.row_value(0).unwrap().value else {
+            panic!("dictionary row must retain field access");
+        };
+        if bad_header {
+            next.cell(1, &mut scratch).unwrap_err();
+        } else {
+            let canonical = iter.value();
+            let canonical_row = RowSlice::from_bytes(canonical.get_value()).unwrap();
+            assert_eq!(
+                next.cell(1, &mut scratch).unwrap(),
+                RowCell::Value(canonical_row.get(1).unwrap().unwrap())
+            );
+        }
+        assert_eq!(iter.column_lookup_counts(), (1, 1));
+    }
 }
 
 #[test]

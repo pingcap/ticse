@@ -27,16 +27,30 @@ use super::*;
 struct TestRowBlock {
     rows: Vec<Vec<u8>>,
     calls: Mutex<Vec<(usize, i64)>>,
+    requested: Mutex<Vec<(usize, RequestedColumns)>>,
     failures: Vec<(usize, i64)>,
 }
 
 impl RowBlock for TestRowBlock {
+    fn set_requested_columns(&self, row: usize, columns: &RequestedColumns) {
+        self.requested.lock().unwrap().push((row, columns.clone()));
+    }
+
     fn cell<'a>(
         &'a self,
         row: usize,
         column_id: i64,
         scratch: &'a mut Vec<u8>,
     ) -> tidb_query_common::storage::Result<RowCell<'a>> {
+        assert!(
+            self.requested
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(requested_row, columns)| {
+                    *requested_row == row && columns.ids().binary_search(&column_id).is_ok()
+                })
+        );
         self.calls.lock().unwrap().push((row, column_id));
         if self.failures.contains(&(row, column_id)) {
             return Err(
@@ -87,6 +101,7 @@ fn scan_impl() -> TableScanExecutorImpl {
         ],
         column_id_index: [(2, 1), (3, 2), (4, 3)].iter().copied().collect(),
         column_ids: vec![None, Some(2), Some(3), Some(4)],
+        requested_columns: RequestedColumns::new(vec![2, 3, 4]),
         handle_indices: HandleIndicesVec::from_slice(&[0]),
         primary_column_ids: Vec::new(),
         is_column_filled: vec![false; 4],
@@ -135,19 +150,62 @@ fn assert_columns_equal(actual: &LazyBatchColumnVec, expected: &LazyBatchColumnV
 
 #[test]
 fn test_row_value_projection_counts_only_stored_output_fields() {
-    let mut scan = scan_impl();
-    assert_eq!(scan.row_value_column_count(), Some(3));
-    // Integer handles and earlier duplicate IDs are None in the constructor's
-    // output-order list; virtual fields never call RowBlock::cell.
-    scan.column_ids = vec![
+    let block = Arc::new(TestRowBlock {
+        rows: vec![encoded_row(&[(2, Some(20))])],
+        calls: Mutex::new(Vec::new()),
+        requested: Mutex::new(Vec::new()),
+        failures: Vec::new(),
+    });
+    let count = Arc::new(Mutex::new(None));
+    let storage = ViewStorage {
+        block: block.clone(),
+        next: 0,
+        fail_after: None,
+        column_count: count.clone(),
+        view_reads: Arc::new(AtomicUsize::new(0)),
+    };
+    let mut descriptor = TableScan::default();
+    for (index, id) in [
+        1,
+        2,
+        2,
+        table::EXTRA_PHYSICAL_TABLE_ID_COL_ID,
+        EXTRA_COMMIT_TS_COL_ID,
+    ]
+    .iter()
+    .copied()
+    .enumerate()
+    {
+        let mut column = tipb::ColumnInfo::default();
+        column.set_column_id(id);
+        column.set_pk_handle(index == 0);
+        column.as_mut_accessor().set_tp(FieldTypeTp::LongLong);
+        column.set_default_val(scan_impl().columns_default_value[3].clone());
+        descriptor.mut_columns().push(column);
+    }
+    let mut range = KeyRange::default();
+    range.set_start(table::encode_row_key(7, 0));
+    // Keep a scan range: a single-key range intentionally retains byte reads.
+    range.set_end(table::encode_row_key(7, 2));
+    let mut scan = BatchTableScanExecutor::<_, ApiV1>::new(
+        storage,
+        Arc::new(EvalConfig::default()),
+        descriptor,
+        vec![range],
         None,
-        Some(2),
-        Some(table::EXTRA_PHYSICAL_TABLE_ID_COL_ID),
-        Some(EXTRA_COMMIT_TS_COL_ID),
-    ];
-    assert_eq!(scan.row_value_column_count(), Some(1));
-    scan.primary_column_ids = vec![2];
-    assert_eq!(scan.row_value_column_count(), Some(1));
+        None,
+        false,
+        ScanRescheduleOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(*count.lock().unwrap(), Some(1));
+    let result = block_on(scan.next_batch(2));
+    assert!(result.is_drained.unwrap().stop());
+    let requested = block.requested.lock().unwrap();
+    assert_eq!(requested.len(), 1);
+    assert_eq!(requested[0].0, 0);
+    assert_eq!(requested[0].1.ids(), &[2]);
+    assert_eq!(*block.calls.lock().unwrap(), vec![(0, 2)]);
 }
 
 #[test]
@@ -159,6 +217,7 @@ fn test_column_rows_match_bytes_with_nulls_missing_and_mixed_batches() {
             encoded_row(&[(2, Some(-2)), (3, Some(3)), (4, Some(4))]),
         ],
         calls: Mutex::new(Vec::new()),
+        requested: Mutex::new(Vec::new()),
         failures: Vec::new(),
     });
     let mut rows = column_rows(&block);
@@ -214,6 +273,7 @@ fn test_column_error_retains_earliest_successful_prefix() {
             .map(|i| encoded_row(&[(2, Some(i)), (3, Some(i)), (4, Some(i))]))
             .collect(),
         calls: Mutex::new(Vec::new()),
+        requested: Mutex::new(Vec::new()),
         failures: vec![(2, 3), (1, 4)],
     });
     let rows = column_rows(&block);
@@ -239,6 +299,7 @@ fn test_unordered_duplicate_projection_matches_bytes_and_column_rows() {
             encoded_row(&[(2, Some(21)), (3, None), (4, None)]),
         ],
         calls: Mutex::new(Vec::new()),
+        requested: Mutex::new(Vec::new()),
         failures: Vec::new(),
     });
     let bytes = FixtureStorage::from(
@@ -308,6 +369,12 @@ fn test_unordered_duplicate_projection_matches_bytes_and_column_rows() {
             );
         }
     }
+    let requested = block.requested.lock().unwrap();
+    assert_eq!(requested.len(), block.rows.len());
+    for (_, columns) in requested.iter() {
+        assert_eq!(columns.ids(), &[2, 3, 4]);
+        assert_eq!(columns.ids().as_ptr(), requested[0].1.ids().as_ptr());
+    }
 }
 
 #[test]
@@ -315,6 +382,7 @@ fn test_column_rows_preserve_common_handles_and_virtual_columns() {
     let block = Arc::new(TestRowBlock {
         rows: vec![encoded_row(&[]), encoded_row(&[(2, Some(99))])],
         calls: Mutex::new(Vec::new()),
+        requested: Mutex::new(Vec::new()),
         failures: Vec::new(),
     });
     let handle = datum::encode_key(&mut EvalContext::default(), &[Datum::I64(5)]).unwrap();
@@ -349,6 +417,7 @@ fn test_column_rows_preserve_common_handles_and_virtual_columns() {
     .copied()
     .collect();
     scan.is_column_filled = vec![false; 3];
+    scan.requested_columns = RequestedColumns::new(vec![2]);
     let mut actual = scan.build_column_vec(rows.len());
     scan.process_kv_batch(&rows, &mut actual).unwrap();
     actual[0]
@@ -506,6 +575,7 @@ fn test_column_decode_yields_at_scan_cadence_and_after_final_partial_batch() {
                 .map(|i| encoded_row(&[(2, Some(i as i64))]))
                 .collect(),
             calls: Mutex::new(Vec::new()),
+            requested: Mutex::new(Vec::new()),
             failures: Vec::new(),
         });
         let reads = Arc::new(AtomicUsize::new(0));
@@ -615,6 +685,7 @@ fn test_row_scan_forwards_opt_in_and_keeps_rows_before_storage_error() {
     let block = Arc::new(TestRowBlock {
         rows: (0..3).map(|i| encoded_row(&[(2, Some(i))])).collect(),
         calls: Mutex::new(Vec::new()),
+        requested: Mutex::new(Vec::new()),
         failures: Vec::new(),
     });
     let column_count = Arc::new(Mutex::new(None));
@@ -656,6 +727,7 @@ fn test_row_sampling_counts_scanned_rows_without_materializing_values() {
     let block = Arc::new(TestRowBlock {
         rows: (0..3).map(|i| encoded_row(&[(2, Some(i))])).collect(),
         calls: Mutex::new(Vec::new()),
+        requested: Mutex::new(Vec::new()),
         failures: Vec::new(),
     });
     let reads = Arc::new(AtomicUsize::new(0));
@@ -688,6 +760,7 @@ fn test_row_views_require_opt_in_and_point_ranges_keep_bytes() {
         let block = Arc::new(TestRowBlock {
             rows: vec![encoded_row(&[(2, Some(1))])],
             calls: Mutex::new(Vec::new()),
+            requested: Mutex::new(Vec::new()),
             failures: Vec::new(),
         });
         let view_reads = Arc::new(AtomicUsize::new(0));

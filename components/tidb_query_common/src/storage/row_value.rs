@@ -16,9 +16,36 @@ pub enum RowCell<'a> {
     Value(&'a [u8]),
 }
 
+/// Immutable requested field IDs, sorted and deduplicated once and shared
+/// across a scan's rows. Cloning retains the same ID array.
+#[derive(Clone, Debug)]
+pub struct RequestedColumns {
+    ids: Arc<[i64]>,
+}
+
+impl RequestedColumns {
+    /// Normalizes arbitrary input order without changing the caller's output
+    /// order.
+    pub fn new(mut ids: Vec<i64>) -> Self {
+        ids.sort_unstable();
+        ids.dedup();
+        Self { ids: ids.into() }
+    }
+
+    /// Returns the immutable, strictly increasing field IDs.
+    pub fn ids(&self) -> &[i64] {
+        &self.ids
+    }
+}
+
 /// Immutable backing for rows whose fields can be read without encoding a row.
 /// Implementations retain their backing memory independently of any iterator.
 pub trait RowBlock: Send + Sync {
+    /// Registers an optional lookup hint without parsing fields or reporting
+    /// decode errors. Implementations may ignore it; `cell` must still support
+    /// every ID, including IDs outside the hint and concurrent different hints.
+    fn set_requested_columns(&self, _row: usize, _columns: &RequestedColumns) {}
+
     /// Reads an encoded RowV2 cell, using caller scratch when its stored bytes
     /// are not contiguous. Returned bytes remain valid until scratch is reused.
     fn cell<'a>(
@@ -42,6 +69,12 @@ pub struct ColumnRow {
 }
 
 impl ColumnRow {
+    /// Shares requested IDs with the backing before field reads. Registration
+    /// does not materialize the row or limit subsequent access to other IDs.
+    pub fn set_requested_columns(&self, columns: &RequestedColumns) {
+        self.block.set_requested_columns(self.row_index, columns);
+    }
+
     /// Reads one field without materializing the complete row.
     pub fn cell<'a>(&'a self, column_id: i64, scratch: &'a mut Vec<u8>) -> Result<RowCell<'a>> {
         self.block.cell(self.row_index, column_id, scratch)

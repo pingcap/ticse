@@ -798,11 +798,18 @@ disables only the Region-wide fallback, not the hot-span search.
   view; `None`, KV point reads, IndexScan, and TableScan point ranges retain bytes.
   The first view independently decodes the column directory into a request-owned
   `SplitRowBlock`, shared across retained rows. Selected IDs never fall back to
-  inline fields, even when missing. Only the first inline lookup parses that
-  row's inline record and caches its index; column-only access skips it. Requested
-  variable-length columns lazily index value ends. This backing outlives iterators
-  without changing global cache weight. The common `RowBlock` contract hides
-  offsets; TableScan applies defaults and fills projected columns directly.
+  inline fields, even when missing. TableScan shares one sorted requested-ID set
+  and registers it on retained rows without parsing or directory lookups. The first
+  inline access validates the row and indexes only requested cells, retaining the
+  captured coverage set; without a hint it indexes all inline cells. IDs outside
+  that coverage use a validated record scan, never a second index. Hint races must
+  not alter cached coverage or turn an unindexed field into a missing one.
+  Column-only access skips inline indexing. Consecutive reads of the same column
+  reuse its directory lookup. Requested columns lazily cache validated decoding
+  metadata; per-row state and value bounds remain checked.
+  This backing outlives iterators without changing global cache weight. The common
+  `RowBlock` contract hides offsets; TableScan applies defaults and fills projected
+  columns directly.
 - `Error::Eof` is the only normal block boundary. Decoder and corruption errors
   fail stop rather than appearing as a miss. An error from `Builder::add`
   invalidates the enclosing builder; callers must discard it.
