@@ -5,7 +5,9 @@ use std::{collections::HashMap, iter::FromIterator, sync::Arc};
 
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
-use cloud_encryption::{EncryptionKey, EncryptionKeyError, EncryptionState, ToEncryptionState};
+use cloud_encryption::{
+    EncryptionKey, EncryptionKeyError, EncryptionState, KmsRequestMode, ToEncryptionState,
+};
 use collections::HashSet;
 use kvengine::{
     Engine, FilePrepareType, IoType, PrepareOpts, Shard, ShardMeta,
@@ -245,6 +247,11 @@ impl RecoverHandler {
         meta: &ShardMeta,
         is_parent: bool,
     ) -> kvengine::Result<()> {
+        let kms_mode = if !self.merged_engine && !ctx.engine.opts.for_restore {
+            KmsRequestMode::Background
+        } else {
+            KmsRequestMode::Blocking
+        };
         let tag = shard.tag();
         let applied_index = shard.get_write_sequence();
         let applied_index_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
@@ -275,7 +282,7 @@ impl RecoverHandler {
             return Ok(());
         }
 
-        let snap = match shard.try_new_snap_access() {
+        let snap = match shard.try_new_snap_access_with_mode(kms_mode) {
             Ok(snap) => snap,
             Err(kvengine::Error::EncryptionKeyUnavailable(_)) => {
                 warn!(
@@ -288,7 +295,8 @@ impl RecoverHandler {
             Err(err) => return Err(err),
         };
         let encryption_key = snap.get_encryption_key();
-        let mut applier = Applier::new_for_recover(self.store_id, region_meta, snap, apply_state);
+        let mut applier =
+            Applier::new_for_recover(self.store_id, region_meta, snap, apply_state, kms_mode);
 
         for e in &entries {
             if e.data.is_empty() || e.entry_type != eraftpb::EntryType::EntryNormal {
@@ -673,7 +681,13 @@ pub fn apply_custom_log_in_recover(
     let apply_state = RaftApplyState::new(applied_index, applied_index_term);
 
     let snap = shard.try_new_snap_access()?;
-    let mut applier = Applier::new_for_recover(store_id, region_meta, snap, apply_state);
+    let mut applier = Applier::new_for_recover(
+        store_id,
+        region_meta,
+        snap,
+        apply_state,
+        KmsRequestMode::Blocking,
+    );
     ctx.exec_log_index = applied_index + 1;
     ctx.exec_log_term = applied_index_term;
     debug!("{} apply_custom_log_in_recover", shard.tag(); "log_index" => ctx.exec_log_index);

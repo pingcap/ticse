@@ -15,6 +15,7 @@ bytes = { workspace = true }
 cloud = { workspace = true }
 dashmap = { workspace = true }
 derive_more = { workspace = true }
+fail = { workspace = true }
 fxhash = { workspace = true }
 gcp = { workspace = true }
 hmac = "0.10.1"

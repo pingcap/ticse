@@ -12,6 +12,7 @@ use std::{
 
 use api_version::api_v2::is_whole_keyspace_range;
 use bytes::{Buf, Bytes};
+use cloud_encryption::KmsRequestMode;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
@@ -2659,7 +2660,7 @@ impl<'a> PeerMsgHandler<'a> {
     fn split_by_iterate(&mut self, shard: Arc<Shard>) {
         let split_keys = self.ctx.cfg.region_split_keys;
         let split_max_keys = split_keys * 3 / 2;
-        let snap = match shard.try_new_snap_access() {
+        let snap = match shard.try_new_snap_access_with_mode(KmsRequestMode::Background) {
             Ok(snap) => snap,
             Err(err) => {
                 warn!(

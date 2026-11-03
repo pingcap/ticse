@@ -18,7 +18,7 @@ use std::{
 };
 
 use bytes::BufMut;
-use cloud_encryption::{EncryptionKeyManager, MasterKey};
+use cloud_encryption::{EncryptionKeyManager, KmsRequestMode, MasterKey};
 use collections::HashSet;
 use crossbeam::channel::RecvTimeoutError;
 use dashmap::DashMap;
@@ -781,13 +781,23 @@ impl EngineCore {
     /// This try API returns encryption-key readiness failures to the caller
     /// instead of panicking.
     pub fn try_get_snap_access(&self, id: u64, ver: u64) -> Result<Option<SnapAccess>> {
+        self.try_get_snap_access_with_mode(id, ver, KmsRequestMode::Blocking)
+    }
+
+    /// Gets a version-checked snapshot using the caller's KMS waiting policy.
+    pub fn try_get_snap_access_with_mode(
+        &self,
+        id: u64,
+        ver: u64,
+        kms_mode: KmsRequestMode,
+    ) -> Result<Option<SnapAccess>> {
         let Some(shard) = self.get_shard(id) else {
             return Ok(None);
         };
         if shard.ver != ver {
             return Ok(None);
         }
-        Ok(Some(shard.try_new_snap_access()?))
+        Ok(Some(shard.try_new_snap_access_with_mode(kms_mode)?))
     }
 
     pub fn get_shard(&self, id: u64) -> Option<Arc<Shard>> {

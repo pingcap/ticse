@@ -19,8 +19,8 @@ use std::{
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{
-    EncryptionKey, EncryptionKeyManager, EncryptionMethod, EncryptionState, MasterKey,
-    encryption_state_from_meta_bytes,
+    EncryptionKey, EncryptionKeyManager, EncryptionMethod, EncryptionState, KmsRequestMode,
+    MasterKey, encryption_state_from_meta_bytes,
 };
 use futures::{Future, StreamExt, future::poll_fn, stream::FuturesUnordered};
 use kvenginepb::{self as pb, TxnFileRef};
@@ -3178,7 +3178,12 @@ impl Shard {
     ///
     /// This is the fallible counterpart of [`Self::new_snap_access`].
     pub fn try_new_snap_access(&self) -> Result<SnapAccess> {
-        self.ensure_encryption_key_ready()?;
+        self.try_new_snap_access_with_mode(KmsRequestMode::Blocking)
+    }
+
+    /// Builds a checked snapshot using the caller's KMS waiting policy.
+    pub fn try_new_snap_access_with_mode(&self, kms_mode: KmsRequestMode) -> Result<SnapAccess> {
+        self.try_get_encryption_key_with_mode(kms_mode)?;
         Ok(SnapAccess::new(self))
     }
 
@@ -3374,8 +3379,16 @@ impl Shard {
     }
 
     pub fn try_get_encryption_key(&self) -> Result<Option<EncryptionKey>> {
+        self.try_get_encryption_key_with_mode(KmsRequestMode::Blocking)
+    }
+
+    /// Resolves and caches the shard key using the caller's KMS waiting policy.
+    fn try_get_encryption_key_with_mode(
+        &self,
+        kms_mode: KmsRequestMode,
+    ) -> Result<Option<EncryptionKey>> {
         let key_state = self.encryption_state.read().unwrap().clone();
-        let encryption_key = key_state.resolve_ready_key().map_err(|_| {
+        let encryption_key = key_state.resolve_ready_key_with_mode(kms_mode).map_err(|_| {
             Error::EncryptionKeyUnavailable(format!(
                 "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data",
                 self.range.keyspace_id,

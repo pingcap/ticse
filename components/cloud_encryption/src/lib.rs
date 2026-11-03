@@ -420,20 +420,24 @@ impl EncryptionState {
 
     /// Resolves this state into an immediately usable encryption key.
     pub fn resolve_ready_key(&self) -> Result<Option<EncryptionKey>> {
+        self.resolve_ready_key_with_mode(KmsRequestMode::Blocking)
+    }
+
+    /// Resolves this state using the requested KMS waiting policy.
+    pub fn resolve_ready_key_with_mode(
+        &self,
+        kms_mode: KmsRequestMode,
+    ) -> Result<Option<EncryptionKey>> {
         let result = match self {
             Self::Ready(key) => return Ok(Some(key.clone())),
-            Self::Pending {
-                keyspace_id,
-                encryption_meta,
-                key_manager,
-                ..
-            } => key_manager
-                .get_data_key_by_header(
-                    *keyspace_id,
-                    self.encryption_header().unwrap(),
-                    Some(encryption_meta),
-                )
-                .map(|key| key.with_key_manager(key_manager.clone())),
+            Self::Pending { .. } => {
+                return self
+                    .switch_if_header_mismatch_with_mode(
+                        self.encryption_header().unwrap(),
+                        kms_mode,
+                    )
+                    .map(Some);
+            }
             Self::Invalid { err, .. } => {
                 Err(EncryptionKeyError::InvalidEncryptionState(err.clone()))
             }
@@ -445,10 +449,24 @@ impl EncryptionState {
 
     /// Resolves this state and caches the ready key in-place when possible.
     pub fn resolve_ready_key_and_cache(&mut self) -> Result<Option<EncryptionKey>> {
+        self.resolve_ready_key_and_cache_with_mode(KmsRequestMode::Blocking)
+    }
+
+    /// Returns a cached key or starts KMS resolution in the background.
+    /// Unresolved wrappers report unavailable without waiting for KMS, so
+    /// shared Raft workers can continue serving other keyspaces.
+    pub fn resolve_ready_key_and_cache_nonblocking(&mut self) -> Result<Option<EncryptionKey>> {
+        self.resolve_ready_key_and_cache_with_mode(KmsRequestMode::Background)
+    }
+
+    fn resolve_ready_key_and_cache_with_mode(
+        &mut self,
+        kms_mode: KmsRequestMode,
+    ) -> Result<Option<EncryptionKey>> {
         match self {
             Self::Ready(key) => Ok(Some(key.clone())),
             Self::Pending { .. } => {
-                let key = self.resolve_ready_key()?.unwrap();
+                let key = self.resolve_ready_key_with_mode(kms_mode)?.unwrap();
                 *self = Self::Ready(key.clone());
                 Ok(Some(key))
             }
@@ -461,8 +479,19 @@ impl EncryptionState {
 
     /// Returns a ready key matching `encryption_header`.
     pub fn switch_if_header_mismatch(&self, encryption_header: u32) -> Result<EncryptionKey> {
+        self.switch_if_header_mismatch_with_mode(encryption_header, KmsRequestMode::Blocking)
+    }
+
+    /// Resolves the entry's key using the requested KMS waiting policy.
+    fn switch_if_header_mismatch_with_mode(
+        &self,
+        encryption_header: u32,
+        kms_mode: KmsRequestMode,
+    ) -> Result<EncryptionKey> {
         match self {
-            Self::Ready(key) => key.switch_if_header_mismatch(encryption_header),
+            Self::Ready(key) => {
+                key.switch_if_header_mismatch_with_mode(encryption_header, kms_mode)
+            }
             Self::Pending {
                 keyspace_id,
                 encryption_meta,
@@ -470,7 +499,12 @@ impl EncryptionState {
                 ..
             } => {
                 let result = key_manager
-                    .get_data_key_by_header(*keyspace_id, encryption_header, Some(encryption_meta))
+                    .get_data_key_by_header(
+                        *keyspace_id,
+                        encryption_header,
+                        Some(encryption_meta),
+                        kms_mode,
+                    )
                     .map(|key| key.with_key_manager(key_manager.clone()));
                 EncryptionKey::observe_key_result(&result);
                 result
@@ -490,13 +524,26 @@ impl EncryptionState {
         &mut self,
         encryption_header: u32,
     ) -> Result<EncryptionKey> {
+        self.switch_if_header_mismatch_and_cache_with_mode(
+            encryption_header,
+            KmsRequestMode::Blocking,
+        )
+    }
+
+    /// Resolves and caches the entry's key using the requested KMS waiting
+    /// policy.
+    pub fn switch_if_header_mismatch_and_cache_with_mode(
+        &mut self,
+        encryption_header: u32,
+        kms_mode: KmsRequestMode,
+    ) -> Result<EncryptionKey> {
         let should_cache_current = match self {
             Self::Pending { data_key_id, .. } => {
                 (((ENCRYPTION_DATA_FORMAT as u32) << 24) | *data_key_id) == encryption_header
             }
             _ => false,
         };
-        let key = self.switch_if_header_mismatch(encryption_header)?;
+        let key = self.switch_if_header_mismatch_with_mode(encryption_header, kms_mode)?;
         if should_cache_current {
             *self = Self::Ready(key.clone());
         }
@@ -580,6 +627,15 @@ impl EncryptionKey {
 
     /// Returns a ready encryption key that matches the given encryption header.
     pub fn switch_if_header_mismatch(&self, encryption_header: u32) -> Result<Self> {
+        self.switch_if_header_mismatch_with_mode(encryption_header, KmsRequestMode::Blocking)
+    }
+
+    /// Resolves the entry's key using the requested KMS waiting policy.
+    fn switch_if_header_mismatch_with_mode(
+        &self,
+        encryption_header: u32,
+        kms_mode: KmsRequestMode,
+    ) -> Result<Self> {
         if self.encryption_header() == encryption_header {
             return Ok(self.clone());
         }
@@ -596,7 +652,7 @@ impl EncryptionKey {
                 )
             })?;
             key_manager
-                .get_data_key_by_header(keyspace_id, encryption_header, None)
+                .get_data_key_by_header(keyspace_id, encryption_header, None, kms_mode)
                 .map(|key| key.with_key_manager(key_manager))
         })();
         Self::observe_key_result(&result);
@@ -1060,6 +1116,29 @@ impl MasterKeyConfig {
                     ))
                 }
                 Some(KmsVendor::Test) => {
+                    let delay_ms = fail::eval("test_cmek_decrypt_delay_ms", |value| {
+                        let value = value?;
+                        let (key_id, delay) = value.rsplit_once(',')?;
+                        if key_id == self.key_id {
+                            delay.parse::<u64>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .flatten();
+                    if let Some(delay_ms) = delay_ms {
+                        fail::fail_point!("test_cmek_decrypt_started");
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    }
+                    let disabled = fail::eval("test_cmek_disabled_key", |key_id| {
+                        key_id.as_deref() == Some(self.key_id.as_str())
+                    })
+                    .unwrap_or(false);
+                    if disabled {
+                        return Err(EncryptionKeyError::MasterKeyUnavailable(
+                            "test KMS key is disabled".to_owned(),
+                        ));
+                    }
                     let mut master_key = if self.cipher_text.is_empty() {
                         self.key_id.as_bytes().to_vec()
                     } else {
@@ -1394,7 +1473,7 @@ pub fn current_data_key_from_encryption_meta_bytes(
 ) -> Result<EncryptionKey> {
     let (entry, incoming, data_key_id) =
         m.register_encryption_meta_if_needed(encryption_meta_bytes, keyspace_id)?;
-    let result = entry.get_data_key_from_meta(&incoming, data_key_id);
+    let result = entry.get_data_key_from_meta(&incoming, data_key_id, KmsRequestMode::Blocking);
     EncryptionKey::observe_key_result(&result);
     result.map(|key| key.with_key_manager(m))
 }
@@ -1429,8 +1508,11 @@ pub fn probe_current_data_key_from_encryption_meta(
         )),
     };
     let candidate = Arc::new(encryption_meta.clone());
-    let result = entry
-        .resolve_data_key_from_meta(&candidate, encryption_meta.get_current().get_data_key_id());
+    let result = entry.resolve_data_key_from_meta(
+        &candidate,
+        encryption_meta.get_current().get_data_key_id(),
+        KmsRequestMode::Blocking,
+    );
     EncryptionKey::observe_key_result(&result);
     result.map(drop)
 }
@@ -1730,25 +1812,30 @@ impl EncryptionKeyManager {
     ///
     /// Might be used by TiFlash FFI.
     pub fn current_key_by_shard(&self, shard_id: u64) -> Result<EncryptionKey> {
-        let key_ref = self.shard_to_current_key.get(&shard_id).ok_or_else(|| {
-            EncryptionKeyError::InvalidEncryptionState(format!(
-                "no data key found for shard {}",
-                shard_id
-            ))
-        })?;
+        let key_ref = self
+            .shard_to_current_key
+            .get(&shard_id)
+            .map(|entry| entry.value().clone())
+            .ok_or_else(|| {
+                EncryptionKeyError::InvalidEncryptionState(format!(
+                    "no data key found for shard {}",
+                    shard_id
+                ))
+            })?;
         if key_ref.unencrypted {
             return Ok(EncryptionKey::new_unencrypted_key().with_keyspace_id(key_ref.keyspace_id));
         }
         let entry = self
             .keyspace_to_encryption_entry
             .get(&key_ref.keyspace_id)
+            .map(|entry| entry.value().clone())
             .ok_or_else(|| {
                 EncryptionKeyError::InvalidEncryptionState(format!(
                     "encryption info unknown for keyspace {}",
                     key_ref.keyspace_id
                 ))
             })?;
-        entry.get_data_key(key_ref.data_key_id)
+        entry.get_data_key(key_ref.data_key_id, KmsRequestMode::Blocking)
     }
 
     pub fn encryption_meta_by_keyspace(&self, keyspace_id: u32) -> Option<Arc<EncryptionMeta>> {
@@ -1817,9 +1904,13 @@ impl EncryptionKeyManager {
             return Ok(None);
         }
 
-        if let Some(entry) = self.keyspace_to_encryption_entry.get(&keyspace_id) {
+        if let Some(entry) = self
+            .keyspace_to_encryption_entry
+            .get(&keyspace_id)
+            .map(|entry| entry.value().clone())
+        {
             let data_key_id = entry.current_data_key_id();
-            let data_key = entry.get_data_key(data_key_id)?;
+            let data_key = entry.get_data_key(data_key_id, KmsRequestMode::Blocking)?;
             return Ok(Some(data_key));
         }
 
@@ -1858,6 +1949,7 @@ impl EncryptionKeyManager {
         keyspace_id: u32,
         encryption_header: u32,
         encryption_meta: Option<&Arc<EncryptionMeta>>,
+        kms_mode: KmsRequestMode,
     ) -> Result<EncryptionKey> {
         if encryption_header == 0 {
             return Ok(EncryptionKey::new_unencrypted_key().with_keyspace_id(keyspace_id));
@@ -1872,9 +1964,12 @@ impl EncryptionKeyManager {
             }
             ENCRYPTION_DATA_FORMAT => {
                 let data_key_id = encryption_header & MAX_DATA_KEY_ID;
+                // Do not hold a DashMap guard across KMS I/O: its shard also
+                // contains other keyspaces whose metadata may need updating.
                 let entry = self
                     .keyspace_to_encryption_entry
                     .get(&keyspace_id)
+                    .map(|entry| entry.value().clone())
                     .ok_or_else(|| {
                         EncryptionKeyError::InvalidEncryptionState(format!(
                             "encryption info unknown for keyspace {}",
@@ -1882,9 +1977,9 @@ impl EncryptionKeyManager {
                         ))
                     })?;
                 if let Some(encryption_meta) = encryption_meta {
-                    entry.get_data_key_from_meta(encryption_meta, data_key_id)
+                    entry.get_data_key_from_meta(encryption_meta, data_key_id, kms_mode)
                 } else {
-                    entry.get_data_key(data_key_id)
+                    entry.get_data_key(data_key_id, kms_mode)
                 }
             }
             _ => Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
@@ -1988,6 +2083,16 @@ enum CheckCmekHealthResult {
     },
 }
 
+/// Whether a cache miss may wait for the first KMS request.
+#[derive(Clone, Copy)]
+pub enum KmsRequestMode {
+    /// Allow synchronous initial resolution; an existing background retry still reports unavailable.
+    Blocking,
+    /// Start resolution and report unavailable; shared online workers never
+    /// wait.
+    Background,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum MasterKeyRetryState {
     #[default]
@@ -2044,8 +2149,7 @@ struct KeyspaceEncryptionEntry {
     data_key_cache: DashMap<u32, EncryptionKey>,
 
     // master key config -> decrypted master key, or a decrypt failure.
-    // Retryable failures are retried in the background so foreground
-    // read/apply paths do not block on KMS after the first failure.
+    // Online misses use the existing background retry loop from the first attempt.
     master_key_cache: DashMap<MasterKeyConfig, Arc<Mutex<MasterKeyCacheState>>>,
 
     // Tracks the last periodic health-check result for this keyspace.
@@ -2163,7 +2267,7 @@ impl KeyspaceEncryptionEntry {
 
     /// Retrieves or decrypts the data key from the cached keyspace metadata and
     /// caches it.
-    fn get_data_key(&self, data_key_id: u32) -> Result<EncryptionKey> {
+    fn get_data_key(&self, data_key_id: u32, kms_mode: KmsRequestMode) -> Result<EncryptionKey> {
         let cached_meta = self
             .meta
             .read()
@@ -2173,7 +2277,7 @@ impl KeyspaceEncryptionEntry {
         }
         let encryption_meta = cached_meta.clone();
         drop(cached_meta);
-        self.resolve_data_key_from_meta(&encryption_meta, data_key_id)
+        self.resolve_data_key_from_meta(&encryption_meta, data_key_id, kms_mode)
     }
 
     /// Retrieves or decrypts the data key from the given metadata.
@@ -2181,6 +2285,7 @@ impl KeyspaceEncryptionEntry {
         &self,
         encryption_meta: &Arc<EncryptionMeta>,
         data_key_id: u32,
+        kms_mode: KmsRequestMode,
     ) -> Result<EncryptionKey> {
         let cached_meta = self
             .meta
@@ -2192,7 +2297,7 @@ impl KeyspaceEncryptionEntry {
             }
         }
         drop(cached_meta);
-        self.resolve_data_key_from_meta(encryption_meta, data_key_id)
+        self.resolve_data_key_from_meta(encryption_meta, data_key_id, kms_mode)
     }
 
     /// Resolves the requested data key from the provided metadata.
@@ -2200,6 +2305,7 @@ impl KeyspaceEncryptionEntry {
         &self,
         encryption_meta: &Arc<EncryptionMeta>,
         data_key_id: u32,
+        kms_mode: KmsRequestMode,
     ) -> Result<EncryptionKey> {
         let start = Instant::now_coarse();
         defer!({
@@ -2210,7 +2316,7 @@ impl KeyspaceEncryptionEntry {
             .get(&data_key_id)
             .ok_or_else(|| EncryptionKeyError::DataKeyMissing(data_key_id, self.keyspace_id))?;
 
-        let master_key = self.decrypt_master_key(encryption_meta.as_ref())?;
+        let master_key = self.decrypt_master_key_with_mode(encryption_meta.as_ref(), kms_mode)?;
         let key = master_key
             .decrypt_encryption_key(&data_key.ciphertext)
             .and_then(|key| {
@@ -2251,6 +2357,14 @@ impl KeyspaceEncryptionEntry {
     /// If the decrypted master key is already cached, it is returned directly.
     /// Otherwise, it is decrypted via KMS and stored for future reuse.
     pub fn decrypt_master_key(&self, m: &EncryptionMeta) -> Result<Arc<MasterKey>> {
+        self.decrypt_master_key_with_mode(m, KmsRequestMode::Blocking)
+    }
+
+    fn decrypt_master_key_with_mode(
+        &self,
+        m: &EncryptionMeta,
+        kms_mode: KmsRequestMode,
+    ) -> Result<Arc<MasterKey>> {
         if !m.has_master_key() {
             return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
                 "missing master key in keyspace {}",
@@ -2259,15 +2373,22 @@ impl KeyspaceEncryptionEntry {
         }
         let master_key_config = Self::build_master_key_config(m);
 
-        // The mutex single-flights the first foreground KMS attempt. Retry
-        // state is set only after that attempt fails.
+        // Clone the entry before KMS I/O. Online callers also avoid waiting
+        // for a synchronous caller holding this entry's mutex.
         let entry = self
             .master_key_cache
             .entry(master_key_config.clone())
             .or_insert_with(|| Arc::new(Mutex::new(MasterKeyCacheState::default())))
             .clone();
 
-        let mut guard = entry.lock().unwrap();
+        let mut guard = match kms_mode {
+            KmsRequestMode::Blocking => entry.lock().unwrap(),
+            KmsRequestMode::Background => entry.try_lock().map_err(|_| {
+                EncryptionKeyError::MasterKeyUnavailable(
+                    "master key resolution in progress".to_owned(),
+                )
+            })?,
+        };
         if let Some(master_key) = &guard.master_key {
             return Ok(master_key.clone());
         }
@@ -2285,6 +2406,20 @@ impl KeyspaceEncryptionEntry {
                     guard.last_err.as_deref().unwrap_or("unknown error")
                 )));
             }
+        }
+
+        if matches!(kms_mode, KmsRequestMode::Background) {
+            guard.retry_state = MasterKeyRetryState::Retrying;
+            self.spawn_master_key_retry_loop(
+                Arc::downgrade(&entry),
+                master_key_config,
+                m.keyspace_id,
+                m.get_current().data_key_id,
+                true,
+            );
+            return Err(EncryptionKeyError::MasterKeyUnavailable(
+                "master key resolution started".to_owned(),
+            ));
         }
 
         let fut = master_key_config.decrypt(false);
@@ -2314,6 +2449,7 @@ impl KeyspaceEncryptionEntry {
                         master_key_config.clone(),
                         m.keyspace_id,
                         m.get_current().data_key_id,
+                        false,
                     );
                 }
                 log::warn!(
@@ -2341,6 +2477,7 @@ impl KeyspaceEncryptionEntry {
         master_key_config: MasterKeyConfig,
         keyspace_id: u32,
         data_key_id: u32,
+        mut retry_immediately: bool,
     ) {
         self.runtime.spawn(async move {
             let mut backoff = ExponentialBackoff::new(
@@ -2349,7 +2486,10 @@ impl KeyspaceEncryptionEntry {
                 usize::MAX,
             );
             loop {
-                let retry_interval = match backoff.next_delay() {
+                let retry_interval = if std::mem::take(&mut retry_immediately) {
+                    Duration::ZERO
+                } else {
+                    match backoff.next_delay() {
                     Ok(delay) => delay,
                     Err(err) => {
                         log::warn!(
@@ -2361,6 +2501,7 @@ impl KeyspaceEncryptionEntry {
                             err,
                         );
                         return;
+                    }
                     }
                 };
                 tokio::time::sleep(retry_interval).await;

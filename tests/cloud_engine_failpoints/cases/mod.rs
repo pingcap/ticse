@@ -169,3 +169,5 @@ pub(crate) fn cfg_notify_after(
 
     (rx, guard)
 }
+
+mod test_cmek_key_lookup;

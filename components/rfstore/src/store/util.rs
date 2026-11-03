@@ -14,7 +14,9 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut};
-use cloud_encryption::{EncryptionKey, EncryptionKeyError, EncryptionState, ToEncryptionState};
+use cloud_encryption::{
+    EncryptionKey, EncryptionKeyError, EncryptionState, KmsRequestMode, ToEncryptionState,
+};
 use futures::executor::block_on;
 use futures_util::compat::Future01CompatExt;
 use kvenginepb::EncryptionMeta;
@@ -248,14 +250,31 @@ pub fn try_parse_raft_cmd_with_encryption_state(
     encryption_state: &mut EncryptionState,
     decryption_buf: &mut Vec<u8>,
 ) -> std::result::Result<RaftCmdRequest, EncryptionKeyError> {
+    try_parse_raft_cmd_with_encryption_state_and_mode(
+        tag,
+        entry,
+        encryption_state,
+        decryption_buf,
+        KmsRequestMode::Blocking,
+    )
+}
+
+/// Parses a raft entry using the caller's KMS waiting policy.
+pub fn try_parse_raft_cmd_with_encryption_state_and_mode(
+    tag: PeerTag,
+    entry: &eraftpb::Entry,
+    encryption_state: &mut EncryptionState,
+    decryption_buf: &mut Vec<u8>,
+    kms_mode: KmsRequestMode,
+) -> std::result::Result<RaftCmdRequest, EncryptionKeyError> {
     let mut data = entry.get_data();
     let proposal_ctx = ProposalContext::from_bytes(entry.get_context());
     let index = entry.index;
     if proposal_ctx.contains(ProposalContext::ENCRYPTED) {
         let timer = tikv_util::time::Instant::now_coarse();
         let encryption_header = data.get_u32();
-        let encryption_key =
-            encryption_state.switch_if_header_mismatch_and_cache(encryption_header)?;
+        let encryption_key = encryption_state
+            .switch_if_header_mismatch_and_cache_with_mode(encryption_header, kms_mode)?;
         decryption_buf.truncate(0);
         encryption_key.decrypt(data, tag.id_ver.id(), entry.index as u32, decryption_buf);
         if !encryption_key.is_noop() {

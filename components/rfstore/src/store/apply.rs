@@ -16,7 +16,8 @@ use std::{
 use api_version::{ApiV2, api_v2::is_whole_keyspace_range};
 use bytes::{Buf, Bytes};
 use cloud_encryption::{
-    EncryptionKeyError, EncryptionState, ToEncryptionState, encryption_state_from_meta_bytes,
+    EncryptionKeyError, EncryptionState, KmsRequestMode, ToEncryptionState,
+    encryption_state_from_meta_bytes,
 };
 use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
@@ -321,6 +322,8 @@ pub struct Applier {
     last_lock_cache_cap: i64,
 
     pub(crate) snap: Option<SnapAccess>,
+    // Shared online apply workers must never wait for KMS.
+    kms_request_mode: KmsRequestMode,
 
     pub(crate) metrics: ApplyMetrics,
 
@@ -498,6 +501,7 @@ impl Applier {
     pub fn new_from_reg(reg: MsgRegistration) -> Self {
         let mut applier = Self::default(reg.peer, reg.region, reg.apply_state);
         applier.encryption_state = reg.encryption_state;
+        applier.kms_request_mode = KmsRequestMode::Background;
         applier.term = reg.term;
         applier.apply_generation = reg.apply_generation;
         applier
@@ -527,6 +531,7 @@ impl Applier {
             last_lock_cache_len: 0,
             last_lock_cache_cap: 0,
             snap: None,
+            kms_request_mode: KmsRequestMode::Blocking,
             metrics: ApplyMetrics::default(),
             pending_split: HashMap::default(),
             commit_merge_source_tables: HashMap::default(),
@@ -584,7 +589,11 @@ impl Applier {
         kv: &kvengine::Engine,
         log_index: u64,
     ) -> std::result::Result<SnapAccess, EncryptionApplyPause> {
-        match kv.try_get_snap_access(self.region_id(), self.region_version()) {
+        match kv.try_get_snap_access_with_mode(
+            self.region_id(),
+            self.region_version(),
+            self.kms_request_mode,
+        ) {
             Ok(Some(snap)) => Ok(snap),
             Ok(None) => panic!(
                 "{} snapshot missing while applying log {}, region version {}",
@@ -610,6 +619,7 @@ impl Applier {
         region: metapb::Region,
         snap: SnapAccess,
         apply_state: RaftApplyState,
+        kms_request_mode: KmsRequestMode,
     ) -> Self {
         let peer = find_peer(&region, store_id)
             .unwrap_or_else(|| {
@@ -629,6 +639,7 @@ impl Applier {
         let mut applier = Self::default(peer, region, apply_state);
         applier.encryption_state = encryption_key.to_encryption_state();
         applier.snap = Some(snap);
+        applier.kms_request_mode = kms_request_mode;
         applier.term = RAFT_INIT_LOG_TERM;
         applier
     }
@@ -654,6 +665,7 @@ impl Applier {
             region,
             apply_state,
             snap: None,
+            kms_request_mode: KmsRequestMode::Blocking,
             encryption_state: EncryptionState::Disabled,
             decryption_buf: vec![],
             encryption_pause: None,
@@ -1337,28 +1349,30 @@ impl Applier {
             ctx.observer = observer;
             return Err(ApplyLogError::EncryptionPause(pause));
         }
-        let writable_mem_tbl_state = match ctx.engine.write_checked(wb, cl.get_raw()) {
-            Ok(state) => state,
-            Err(kvengine::Error::EncryptionKeyUnavailable(_)) => {
-                drop(wb_ref);
-                self.clear_caches();
-                ctx.observer = observer;
-                return Err(ApplyLogError::EncryptionPause(self.pause_for_encryption(
-                    log_index,
-                    self.encryption_state.encryption_header().unwrap_or(0),
-                )));
-            }
-            Err(err) => {
-                drop(wb_ref);
-                ctx.observer = observer;
-                panic!(
-                    "{} failed to write custom raft log at index {}, err {:?}",
-                    self.tag(),
-                    log_index,
-                    err
-                );
-            }
-        };
+        let shard = engine.get_shard(self.region_id()).unwrap();
+        let writable_mem_tbl_state =
+            match engine.write_to_shard(&shard, wb, cl.get_raw(), self.kms_request_mode) {
+                Ok(state) => state,
+                Err(kvengine::Error::EncryptionKeyUnavailable(_)) => {
+                    drop(wb_ref);
+                    self.clear_caches();
+                    ctx.observer = observer;
+                    return Err(ApplyLogError::EncryptionPause(self.pause_for_encryption(
+                        log_index,
+                        self.encryption_state.encryption_header().unwrap_or(0),
+                    )));
+                }
+                Err(err) => {
+                    drop(wb_ref);
+                    ctx.observer = observer;
+                    panic!(
+                        "{} failed to write custom raft log at index {}, err {:?}",
+                        self.tag(),
+                        log_index,
+                        err
+                    );
+                }
+            };
         if should_update_term_property {
             self.last_property_term = ctx.exec_log_term;
         }
@@ -1571,11 +1585,12 @@ impl Applier {
         &mut self,
         entry: &eraftpb::Entry,
     ) -> std::result::Result<RaftCmdRequest, EncryptionKeyError> {
-        crate::store::util::try_parse_raft_cmd_with_encryption_state(
+        crate::store::util::try_parse_raft_cmd_with_encryption_state_and_mode(
             self.tag(),
             entry,
             &mut self.encryption_state,
             &mut self.decryption_buf,
+            self.kms_request_mode,
         )
     }
 
@@ -2485,7 +2500,10 @@ impl Applier {
         // the queue paused until a later maintenance tick.
         if self
             .encryption_state
-            .switch_if_header_mismatch_and_cache(pause.encryption_header)
+            .switch_if_header_mismatch_and_cache_with_mode(
+                pause.encryption_header,
+                self.kms_request_mode,
+            )
             .is_err()
         {
             return;
@@ -2792,7 +2810,9 @@ impl Applier {
                 .engine
                 .get_shard(region_id)
                 .ok_or(Error::KvEngineError(kvengine::Error::ShardNotFound))?;
-            shard.try_new_snap_access().map_err(Error::from)
+            shard
+                .try_new_snap_access_with_mode(self.kms_request_mode)
+                .map_err(Error::from)
         }) {
             Ok(s) => ReadResponse {
                 response: Default::default(),

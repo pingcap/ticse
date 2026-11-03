@@ -5,7 +5,7 @@ use std::{cmp, collections::HashMap, iter::Iterator};
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, Bytes};
-use cloud_encryption::encryption_state_from_meta_bytes;
+use cloud_encryption::{KmsRequestMode, encryption_state_from_meta_bytes};
 use file_system::IoType;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
@@ -247,19 +247,31 @@ impl Engine {
             usize, // unpersisted_props_size
         )>,
     > {
-        let _t = ENGINE_WRITE_DURATION.start_timer();
-        ENGINE_WRITE_FLOW.keys.observe(wb.num_entries() as f64);
-        ENGINE_WRITE_FLOW.bytes.observe(wb.size() as f64);
-
         let shard = self.get_shard(wb.shard_id).unwrap_or_else(|| {
             let tag = ShardTag::new(self.get_engine_id(), IdVer::new(wb.shard_id, 0));
             panic!("{} unable to get shard", tag);
         });
+        self.write_to_shard(&shard, wb, _custom_log, KmsRequestMode::Blocking)
+    }
+
+    /// Writes to an explicit shard version, including a temporary recovery
+    /// parent. The caller must serialize writes to this shard.
+    pub fn write_to_shard(
+        &self,
+        shard: &Shard,
+        wb: &mut WriteBatch,
+        _custom_log: &[u8],
+        kms_mode: KmsRequestMode,
+    ) -> Result<Option<(u64, usize)>> {
+        assert_eq!(shard.id, wb.shard_id);
+        let _t = ENGINE_WRITE_DURATION.start_timer();
+        ENGINE_WRITE_FLOW.keys.observe(wb.num_entries() as f64);
+        ENGINE_WRITE_FLOW.bytes.observe(wb.size() as f64);
+        let snap = shard.try_new_snap_access_with_mode(kms_mode)?;
         let sequence = wb.sequence;
         let snap_version = SnapVersion::new(shard.get_base_version(), sequence);
         self.update_write_batch_snap_version(wb, snap_version);
         let mut data = shard.get_data();
-        let snap = shard.try_new_snap_access()?;
         let mut mem_tbl = data.get_writable_mem_table();
         for cf in MEM_TABLE_APPLY_CF_ORDER {
             mem_tbl
@@ -323,7 +335,7 @@ impl Engine {
                     shard.properties.set(k.as_str(), v.chunk());
                 }
                 TXN_FILE_REF => {
-                    self.write_txn_file_ref(&shard, wb, v.chunk());
+                    self.write_txn_file_ref(shard, wb, v.chunk());
                     need_refresh_shard_states = true;
 
                     data = shard.get_data();
@@ -364,7 +376,7 @@ impl Engine {
         }
         wb.properties = properties; // restore properties for apply observer.
         if need_refresh_shard_states {
-            self.refresh_shard_states(&shard);
+            self.refresh_shard_states(shard);
         }
         store_u64(&shard.write_sequence, wb.sequence);
         let mut size = mem_tbl.size();
@@ -380,8 +392,8 @@ impl Engine {
         }
 
         let write_result = if wb.switch_mem_table || size > self.opts.max_mem_table_size {
-            self.switch_mem_table(&shard, snap_version, false, wb.sequence);
-            if let Err(err) = self.trigger_flush(&shard) {
+            self.switch_mem_table(shard, snap_version, false, wb.sequence);
+            if let Err(err) = self.trigger_flush(shard) {
                 warn!("{} trigger_flush error: {:?}", shard.tag(), err);
             }
             Ok(None)
@@ -391,7 +403,7 @@ impl Engine {
         // Untrack pending txn files only after the write has actually succeeded.
         // If key resolution fails before apply consumes a TxnFileRef entry, the
         // pending chunk IDs must stay protected from local-file GC for retry.
-        self.cleanup_unapplied_pending_files(&shard, sequence, PendingFileType::TxnFile);
+        self.cleanup_unapplied_pending_files(shard, sequence, PendingFileType::TxnFile);
         write_result
     }
 

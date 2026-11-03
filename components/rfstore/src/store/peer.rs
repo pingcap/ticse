@@ -14,7 +14,9 @@ use std::{
 use api_version::ApiV2;
 use bitflags::bitflags;
 use bytes::{Buf, BufMut};
-use cloud_encryption::{EncryptionKey, EncryptionState, encryption_state_from_meta_bytes};
+use cloud_encryption::{
+    EncryptionKey, EncryptionState, KmsRequestMode, encryption_state_from_meta_bytes,
+};
 use collections::{HashMap, HashSet};
 use crossbeam::atomic::AtomicCell;
 use error_code::ErrorCodeExt;
@@ -814,13 +816,12 @@ impl Peer {
     fn resolve_encryption_key(&mut self) -> Result<Option<EncryptionKey>> {
         Ok(self
             .encryption_state
-            .resolve_ready_key_and_cache()
-            .map_err(|e| -> tikv_util::errors::BoxError {
-                box_err!(
+            .resolve_ready_key_and_cache_nonblocking()
+            .map_err(|e| {
+                kvengine::Error::EncryptionKeyUnavailable(format!(
                     "encryption key is not ready for keyspace {}: {}",
-                    self.keyspace_id,
-                    e
-                )
+                    self.keyspace_id, e
+                ))
             })?)
     }
 
@@ -5475,12 +5476,11 @@ impl RequestInspector for Peer {
 
 impl ReadExecutor for RaftContext {
     fn get_snapshot(&self, region_id: u64, region_ver: u64) -> Result<RegionSnapshot> {
-        if let Some(snap) = self
-            .global
-            .engines
-            .kv
-            .try_get_snap_access(region_id, region_ver)?
-        {
+        if let Some(snap) = self.global.engines.kv.try_get_snap_access_with_mode(
+            region_id,
+            region_ver,
+            KmsRequestMode::Background,
+        )? {
             return Ok(RegionSnapshot::from_snapshot(
                 snap,
                 self.global.engines.kv.get_value_cache(),
