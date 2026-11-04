@@ -433,11 +433,6 @@ lazy_static! {
         exponential_buckets(1f64, 2f64, 10).unwrap()
     )
     .unwrap();
-    pub static ref GC_EMPTY_RANGE_COUNTER: IntCounter = register_int_counter!(
-        "tikv_storage_gc_empty_range_total",
-        "Total number of empty range found by gc"
-    )
-    .unwrap();
     pub static ref GC_SKIPPED_COUNTER: IntCounter = register_int_counter!(
         "tikv_storage_gc_skipped_counter",
         "Total number of gc command skipped owing to optimization"
