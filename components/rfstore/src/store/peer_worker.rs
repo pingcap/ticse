@@ -166,6 +166,7 @@ impl PeerInbox {
             return;
         }
         let msg_len = self.msgs.len();
+        ctx.raft_metrics.peer_msg_len.observe(msg_len as f64);
         let region_id = peer_fsm.region_id();
         let start = Instant::now_coarse();
         tikv_util::set_current_region_thread_local(region_id);
