@@ -704,12 +704,6 @@ lazy_static! {
         &["cf"]
     )
     .unwrap();
-    pub static ref SCHED_FLUSH_FLOW_GAUGE: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_scheduler_flush_flow",
-        "The speed of flush flow.",
-        &["cf"]
-    )
-    .unwrap();
     pub static ref SCHED_L0_FLOW_GAUGE: IntGaugeVec = register_int_gauge_vec!(
         "tikv_scheduler_l0_flow",
         "The speed of l0 compaction flow.",
