@@ -76,7 +76,6 @@ pub struct RaftMetrics {
     pub message_dropped: RaftDroppedMessageCounterVec,
     pub propose: RaftProposalCounterVec,
     pub invalid_proposal: RaftInvalidProposalCounterVec,
-    pub raft_log_gc_skipped: RaftLogGcSkippedCounterVec,
 
     // local histogram
     pub store_time: LocalHistogram,
@@ -113,7 +112,6 @@ impl RaftMetrics {
             invalid_proposal: RaftInvalidProposalCounterVec::from(
                 &RAFT_INVALID_PROPOSAL_COUNTER_VEC,
             ),
-            raft_log_gc_skipped: RaftLogGcSkippedCounterVec::from(&RAFT_LOG_GC_SKIPPED_VEC),
             store_time: STORE_TIME_HISTOGRAM.local(),
             propose_wait_time: REQUEST_WAIT_TIME_HISTOGRAM.local(),
             process_ready: PEER_RAFT_PROCESS_DURATION
@@ -148,7 +146,6 @@ impl RaftMetrics {
         self.message_dropped.flush();
         self.propose.flush();
         self.invalid_proposal.flush();
-        self.raft_log_gc_skipped.flush();
 
         self.store_time.flush();
         self.propose_wait_time.flush();

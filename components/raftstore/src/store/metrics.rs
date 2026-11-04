@@ -182,12 +182,6 @@ make_static_metric! {
         local_file_gc,
     }
 
-    pub label_enum RaftLogGcSkippedReason {
-        reserve_log,
-        compact_idx_too_small,
-        threshold_limit,
-    }
-
     pub label_enum LoadBaseSplitEventType {
         // Workload fits the QPS threshold or byte threshold.
         load_fit,
@@ -269,10 +263,6 @@ make_static_metric! {
 
     pub struct RaftEventDurationVec : LocalHistogram {
         "type" => RaftEventDurationType
-    }
-
-    pub struct RaftLogGcSkippedCounterVec: LocalIntCounter {
-        "reason" => RaftLogGcSkippedReason,
     }
 
     pub struct LoadBaseSplitEventCounterVec: IntCounter {
@@ -581,12 +571,6 @@ lazy_static! {
         exponential_buckets(0.1, 1.5, 30).unwrap()  // 0.1s ~ 5.3 hours
     ).unwrap();
 
-    pub static ref RAFT_LOG_GC_SKIPPED_VEC: IntCounterVec = register_int_counter_vec!(
-        "tikv_raftstore_raft_log_gc_skipped",
-        "Total number of skipped raft log gc.",
-        &["reason"]
-    )
-    .unwrap();
 
     pub static ref PEER_GC_RAFT_LOG_COUNTER: IntCounter =
         register_int_counter!(
