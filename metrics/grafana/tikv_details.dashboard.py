@@ -4906,14 +4906,6 @@ def Snapshot() -> RowPanel:
                 targets=[
                     target(
                         expr=expr_sum_delta(
-                            "tikv_raftstore_snapshot_total",
-                            range_selector="1m",
-                            by_labels=["type", "status"],
-                        ),
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_delta(
                             "tikv_server_snapshot_task_total",
                             range_selector="1m",
                             by_labels=["type"],

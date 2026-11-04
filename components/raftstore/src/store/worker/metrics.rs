@@ -30,10 +30,6 @@ make_auto_flush_static_metric! {
         ignore,
     }
 
-    pub struct SnapCounter: LocalIntCounter {
-        "type" => SnapType,
-        "status" => SnapStatus,
-    }
 
     pub struct CheckSplitCounter : LocalIntCounter {
         "type" => SnapStatus,
@@ -107,13 +103,6 @@ pub fn maybe_tls_local_read_metrics_flush() {
 }
 
 lazy_static! {
-    pub static ref SNAP_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "tikv_raftstore_snapshot_total",
-        "Total number of raftstore snapshot processed.",
-        &["type", "status"]
-    )
-    .unwrap();
-    pub static ref SNAP_COUNTER: SnapCounter = auto_flush_from!(SNAP_COUNTER_VEC, SnapCounter);
     pub static ref CHECK_SPLIT_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "tikv_raftstore_check_split_total",
         "Total number of rfstore split check.",
