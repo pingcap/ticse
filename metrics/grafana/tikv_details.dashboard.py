@@ -5059,15 +5059,6 @@ def Snapshot() -> RowPanel:
                     ),
                     target(
                         expr=expr_sum_delta(
-                            "tikv_raftstore_clean_region_count",
-                            range_selector="1m",
-                            by_labels=["type", "status"],
-                        ),
-                        legend_format="clean-region-by-{{type}}",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_delta(
                             "tikv_server_snapshot_task_total",
                             range_selector="1m",
                             by_labels=["type"],
