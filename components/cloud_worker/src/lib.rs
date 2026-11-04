@@ -1521,6 +1521,33 @@ report-wru = false
     }
 
     #[test]
+    fn test_replication_meta_pack_enablement_deserialization() {
+        let cases = [
+            ("", true),
+            (
+                "[replication-worker.merged-engine.meta-pack]\nmax-pending = 1000",
+                true,
+            ),
+            (
+                "[replication-worker.merged-engine.meta-pack]\nenabled = true",
+                true,
+            ),
+            (
+                "[replication-worker.merged-engine.meta-pack]\nenabled = false",
+                false,
+            ),
+        ];
+
+        for (toml, expected) in cases {
+            let config: Config = toml::from_str(toml).unwrap();
+            assert_eq!(
+                config.replication_worker.merged_engine.meta_pack.enabled, expected,
+                "config: {toml}"
+            );
+        }
+    }
+
+    #[test]
     fn test_validate_rejects_zero_dfs_concurrency_with_streaming_on() {
         // Streaming is on by default.
         let mut cfg = Config::default();
