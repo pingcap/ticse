@@ -1359,7 +1359,7 @@ impl TikvServer {
         else {
             return;
         };
-        if !ia_mgr.keyspace_isolation() {
+        if !ia_mgr.keyspace_isolation_enabled() {
             return;
         }
         let mut fetcher = IaCacheRatioFetcher::new(self.pd_client.clone(), ia_mgr);

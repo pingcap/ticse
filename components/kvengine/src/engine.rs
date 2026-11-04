@@ -1221,7 +1221,7 @@ impl EngineCore {
         let IaCtx::Enabled(mgr, _) = &self.ia_ctx else {
             return Ok(());
         };
-        if !mgr.keyspace_isolation() {
+        if !mgr.keyspace_isolation_enabled() {
             return Ok(());
         }
         let mut file_keyspaces = HashMap::new();

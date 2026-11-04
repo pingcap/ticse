@@ -34,7 +34,7 @@ use tikv_util::{
 use crate::ia::debug::*;
 use crate::{
     ia::{
-        manager::SegmentDataContext,
+        manager::{MAIN_QUEUE_MIN_SEGMENT_COUNT, SegmentDataContext},
         memory::MemoryReclaim,
         types::{FileSegmentData, FileSegmentIdent, InMemSegmentData},
     },
@@ -53,8 +53,6 @@ const MEMORY_RECLAIM_MAX_STEPS: usize = 1024;
 /// Keyspace ID of the single main queue used when keyspace isolation is
 /// disabled. Keyspace IDs are 24-bit, so it never collides with a real one.
 pub(crate) const SHARED_MAIN_QUEUE: u32 = u32::MAX;
-/// Matches the main-queue capacity floor of the IA manager.
-const MAIN_QUEUE_MIN_SEGMENT_COUNT: i64 = 256;
 
 /// A simple wrapper for `S3Fifo`.
 pub(crate) struct S3FifoHandle {
@@ -443,7 +441,7 @@ impl S3Fifo {
 
         match self.segment_data_ctx.get_segment_data(ident) {
             Some(FileSegmentData::InMem(_))
-                if ident.size() > self.queue_state.main_queue_capacity(keyspace_id) as u64 =>
+                if ident.size() > self.queue_state.main_queue_usage(keyspace_id).1 as u64 =>
             {
                 // Do not write a segment that the main queue cannot retain.
                 self.segment_data_ctx.remove_segment_data(ident);
@@ -842,15 +840,12 @@ fn next_keyspace_caps(
     let room = (target_total.max(current_total) - used).max(0);
     let shortfall_total: i128 = shortfalls.iter().map(|&(_, shortfall)| shortfall).sum();
     for (keyspace_id, shortfall) in shortfalls {
-        let grant = if room >= shortfall_total {
-            shortfall
-        } else {
-            room * shortfall / shortfall_total
-        };
-        *next.get_mut(&keyspace_id).unwrap() += grant;
+        *next.get_mut(&keyspace_id).unwrap() +=
+            shortfall * room.min(shortfall_total) / shortfall_total;
     }
+    // Each cap stays within `[0, max(current, target)]`, so it fits in i64.
     next.into_iter()
-        .map(|(keyspace_id, cap)| (keyspace_id, cap.clamp(0, i128::from(i64::MAX)) as i64))
+        .map(|(keyspace_id, cap)| (keyspace_id, cap as i64))
         .collect()
 }
 
@@ -1107,10 +1102,6 @@ impl QueueState {
     /// Memory stores never enable keyspace isolation.
     fn shared_main_queue_mut(&mut self) -> &mut Queue {
         self.main_queues.get_mut(&SHARED_MAIN_QUEUE).unwrap()
-    }
-
-    fn main_queue_capacity(&self, keyspace_id: u32) -> i64 {
-        self.main_queue_usage(keyspace_id).1
     }
 
     /// Returns the size and capacity of `keyspace_id`'s main queue, including

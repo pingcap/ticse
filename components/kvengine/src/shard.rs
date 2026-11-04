@@ -572,12 +572,12 @@ impl Shard {
             mem_tbls.push(CfTable::new());
         }
         let mut shard_prepare_type = FilePrepareType::default();
-        let keyspace_id = if cs.has_snapshot() {
-            ApiV2::get_u32_keyspace_id_by_key(cs.get_snapshot().get_outer_start())
-                .unwrap_or_default()
-        } else {
-            0
-        };
+        let snap_keyspace_id = cs
+            .has_snapshot()
+            .then(|| ApiV2::get_u32_keyspace_id_by_key(cs.get_snapshot().get_outer_start()))
+            .flatten();
+        // IA files cache segments in the main queue of the shard's keyspace.
+        let keyspace_id = snap_keyspace_id.unwrap_or_default();
         let encryption_state = if cs.has_snapshot() {
             let snap = cs.get_snapshot();
             crate::table::blobtable::validate_blob_id_map(
@@ -593,7 +593,7 @@ impl Shard {
                 snap.get_properties(),
                 ctx.encryption_key_manager.clone(),
                 &ctx.master_key,
-                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
+                snap_keyspace_id,
             )
         } else {
             EncryptionState::Disabled

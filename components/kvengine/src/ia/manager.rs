@@ -80,7 +80,7 @@ const CACHE_CAPACITY_GRANULARITY: i64 = GIB as i64;
 const CACHE_CAPACITY_RATIO_SCALE: u128 = 1_000_000_000_000_000;
 
 pub(crate) const SMALL_QUEUE_MIN_SEGMENT_COUNT: i64 = 64;
-const MAIN_QUEUE_MIN_SEGMENT_COUNT: i64 = 256;
+pub(crate) const MAIN_QUEUE_MIN_SEGMENT_COUNT: i64 = 256;
 const REMOTE_READ_MEMORY_BUFFER_SEGMENT_FACTOR: i64 = 2;
 
 /// Return the dynamic small-queue capacity floor for the given segment size.
@@ -306,8 +306,9 @@ pub struct IaManagerOptions {
     pub cache_capacity_shrink_step: AtomicCell<ReadableSize>,
 
     /// Give each keyspace its own main queue and capacity. Takes effect only
-    /// with dynamic capacity; see [`Self::keyspace_isolation_enabled`].
-    /// Changing it requires a restart.
+    /// with dynamic capacity; see
+    /// [`IaManagerCore::keyspace_isolation_enabled`]. Changing it requires
+    /// a restart.
     pub keyspace_isolation: bool,
 
     pub disable_sync_read: bool,
@@ -323,12 +324,6 @@ pub struct IaManagerOptions {
 }
 
 impl IaManagerOptions {
-    /// Whether keyspace isolation is in effect. It needs dynamic capacity,
-    /// which memory stores reject, and is ignored otherwise.
-    pub fn keyspace_isolation_enabled(&self) -> bool {
-        self.keyspace_isolation && self.dynamic_capacity
-    }
-
     /// Validate queue targets without treating their sum as reserved memory.
     pub fn validate_memory_store(&self) -> Result<()> {
         let small = self.mem_cap.load();
@@ -685,7 +680,7 @@ impl IaManagerCore {
 
         // With keyspace isolation, restore finishes after shards are loaded and
         // `restore_segment_keyspaces` attributes the restored segments.
-        if !self.opts.keyspace_isolation_enabled() {
+        if !self.keyspace_isolation_enabled() {
             self.fifo.finish_restore()?;
         }
 
@@ -720,7 +715,7 @@ impl IaManagerCore {
                     .set_segment_data(ident, FileSegmentData::InStore);
                 // Local filenames carry no keyspace, so keyspace queues wait
                 // for shard metadata. Reads still hit the indexed segments.
-                if self.opts.keyspace_isolation_enabled() {
+                if self.keyspace_isolation_enabled() {
                     restored.push(ident);
                 } else {
                     self.fifo.read(ident, true)?;
@@ -731,9 +726,10 @@ impl IaManagerCore {
         Ok(())
     }
 
-    /// Whether each keyspace has its own main queue and capacity.
-    pub fn keyspace_isolation(&self) -> bool {
-        self.opts.keyspace_isolation_enabled()
+    /// Whether each keyspace has its own main queue and capacity. It needs
+    /// dynamic capacity, which memory stores reject, and is ignored otherwise.
+    pub fn keyspace_isolation_enabled(&self) -> bool {
+        self.opts.keyspace_isolation && self.opts.dynamic_capacity
     }
 
     /// Put restored segments into the main queues of their keyspaces after all
@@ -741,7 +737,7 @@ impl IaManagerCore {
     /// each file of a local shard to its keyspace; segments of other files are
     /// removed. Does nothing without keyspace isolation.
     pub fn restore_segment_keyspaces(&self, file_keyspaces: &HashMap<u64, u32>) -> Result<()> {
-        if !self.opts.keyspace_isolation_enabled() {
+        if !self.keyspace_isolation_enabled() {
             return Ok(());
         }
         let restored = std::mem::take(&mut *self.restored_segments.lock().unwrap());
@@ -781,7 +777,7 @@ impl IaManagerCore {
     /// otherwise.
     #[inline]
     fn cache_keyspace_id(&self, keyspace_id: u32) -> u32 {
-        if self.opts.keyspace_isolation_enabled() {
+        if self.keyspace_isolation_enabled() {
             keyspace_id
         } else {
             SHARED_MAIN_QUEUE
@@ -1380,12 +1376,28 @@ impl IaManagerCore {
     }
 
     /// Reconcile live queue capacities using one fresh filesystem sample and
-    /// the current IA data size. Dynamic managers subtract non-IA usage only
-    /// after queue restoration. Fixed-capacity disk managers use the raw disk
-    /// limit and ignore the data size and cache ratio. Invalid samples
-    /// leave live capacities unchanged. Memory-store capacities remain
-    /// fixed at startup.
-    pub fn notify_total_data_size(
+    /// the current IA data sizes: per keyspace with keyspace isolation, the
+    /// total otherwise.
+    pub fn notify_data_sizes(
+        &self,
+        total_data_size: u64,
+        keyspace_data_sizes: &HashMap<u32, u64>,
+        total: u64,
+        available: u64,
+    ) -> Result<()> {
+        if self.keyspace_isolation_enabled() {
+            self.notify_keyspace_data_sizes(keyspace_data_sizes, total, available)
+        } else {
+            self.notify_total_data_size(total_data_size, total, available)
+        }
+    }
+
+    /// Reconcile live queue capacities from the total IA data size. Dynamic
+    /// managers subtract non-IA usage only after queue restoration.
+    /// Fixed-capacity disk managers use the raw disk limit and ignore the
+    /// data size and cache ratio. Invalid samples leave live capacities
+    /// unchanged. Memory-store capacities remain fixed at startup.
+    pub(crate) fn notify_total_data_size(
         &self,
         total_data_size: u64,
         total: u64,
@@ -1393,11 +1405,6 @@ impl IaManagerCore {
     ) -> Result<()> {
         if self.memory_budget.is_some() {
             return Ok(());
-        }
-        if self.opts.keyspace_isolation_enabled() {
-            return Err(Error::IaMgr(
-                "keyspace isolation reconciles keyspace data sizes".into(),
-            ));
         }
         let cache_size = if self.opts.dynamic_capacity {
             self.fifo.main_queue_size()
@@ -1422,15 +1429,12 @@ impl IaManagerCore {
     /// share. The FIFO moves each keyspace queue toward its target, shrinking
     /// it by at most the shrink step per round, and publishes the node total.
     /// Skipped until restore finishes and keyspace ratios are read.
-    pub fn notify_keyspace_data_sizes(
+    fn notify_keyspace_data_sizes(
         &self,
         data_sizes: &HashMap<u32, u64>,
         total: u64,
         available: u64,
     ) -> Result<()> {
-        if !self.opts.keyspace_isolation_enabled() {
-            return Err(Error::IaMgr("keyspace isolation is disabled".into()));
-        }
         *self.ia_keyspace_ids.lock().unwrap() = Some(data_sizes.keys().copied().collect());
         let Some(cache_size) = self.fifo.main_queue_size() else {
             return Ok(());
@@ -1453,8 +1457,8 @@ impl IaManagerCore {
         let target_total =
             self.apply_keyspace_isolation_capacity(wanted_total, main_queue_max_cap)?;
         let shrink_step = Self::shrink_step_as_i64(self.opts.cache_capacity_shrink_step.load());
-        self.fifo
-            .set_keyspace_targets(Self::split_keyspace_caps(wanted, target_total), shrink_step)?;
+        let targets = Self::split_keyspace_caps(wanted, wanted_total, target_total);
+        self.fifo.set_keyspace_targets(targets, shrink_step)?;
         self.persist_manifest();
         Ok(())
     }
@@ -1478,14 +1482,15 @@ impl IaManagerCore {
     }
 
     /// Split the node target in proportion to the wanted capacities.
-    fn split_keyspace_caps(wanted: HashMap<u32, i64>, target_total: i64) -> HashMap<u32, i64> {
-        let wanted_total = wanted
-            .values()
-            .fold(0_i128, |sum, &cap| sum + i128::from(cap));
+    fn split_keyspace_caps(
+        wanted: HashMap<u32, i64>,
+        wanted_total: i64,
+        target_total: i64,
+    ) -> HashMap<u32, i64> {
         wanted
             .into_iter()
             .map(|(keyspace_id, cap)| {
-                let share = i128::from(cap) * i128::from(target_total) / wanted_total;
+                let share = i128::from(cap) * i128::from(target_total) / i128::from(wanted_total);
                 (keyspace_id, share as i64)
             })
             .collect()
@@ -5268,7 +5273,6 @@ pub mod tests {
         mgr.restore_segment_keyspaces(&HashMap::from([(1, 401), (2, 402)]))
             .unwrap();
         flush_fifo(&mgr);
-        assert!(mgr.notify_total_data_size(GIB, 0, 0).is_err());
 
         // No reconciliation before the first ratio read, but the report tells
         // the ratio reader which keyspaces to read.
@@ -5315,11 +5319,11 @@ pub mod tests {
 
         let wanted = HashMap::from([(1, 400 * gib), (2, 20 * gib)]);
         assert_eq!(
-            IaManagerCore::split_keyspace_caps(wanted.clone(), 420 * gib),
+            IaManagerCore::split_keyspace_caps(wanted.clone(), 420 * gib, 420 * gib),
             wanted
         );
         assert_eq!(
-            IaManagerCore::split_keyspace_caps(wanted, 210 * gib),
+            IaManagerCore::split_keyspace_caps(wanted, 420 * gib, 210 * gib),
             HashMap::from([(1, 200 * gib), (2, 10 * gib)])
         );
     }
@@ -5354,17 +5358,18 @@ pub mod tests {
             .unwrap()
         };
 
-        // Fixed capacity ignores the setting and keeps the shared queue.
+        // Fixed capacity ignores the setting, so data-size reports take the
+        // shared-queue path and never record keyspaces.
+        let keyspace_sizes = HashMap::from([(1, GIB)]);
         let mgr = new_mgr(false);
-        assert!(!mgr.keyspace_isolation());
-        assert!(
-            mgr.notify_keyspace_data_sizes(&HashMap::new(), 0, 0)
-                .is_err()
-        );
+        assert!(!mgr.keyspace_isolation_enabled());
+        let _ = mgr.notify_data_sizes(GIB, &keyspace_sizes, 0, 0);
+        assert_eq!(mgr.ia_keyspace_ids(), None);
         drop(mgr);
 
         let mgr = new_mgr(true);
-        assert!(mgr.keyspace_isolation());
-        assert!(mgr.notify_total_data_size(GIB, 0, 0).is_err());
+        assert!(mgr.keyspace_isolation_enabled());
+        mgr.notify_data_sizes(GIB, &keyspace_sizes, 0, 0).unwrap();
+        assert_eq!(mgr.ia_keyspace_ids(), Some(vec![1]));
     }
 }
