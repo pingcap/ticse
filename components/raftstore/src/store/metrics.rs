@@ -722,10 +722,6 @@ lazy_static! {
 
 
 
-    pub static ref STORE_IO_RESCHEDULE_PENDING_TASKS_TOTAL_GAUGE: IntGauge = register_int_gauge!(
-        "tikv_raftstore_io_reschedule_pending_tasks_total",
-        "Total number of pending write tasks from io rescheduling peers"
-    ).unwrap();
 
 
     pub static ref STORE_SLOW_SCORE_GAUGE: Gauge =
