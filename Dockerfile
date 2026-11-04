@@ -37,7 +37,6 @@ RUN for component in $(find . -type f -name 'Cargo.toml' -exec dirname {} \; | s
 
 FROM amazonlinux:2023.12.20260918.0 as builder
 
-ARG GITHUB_TOKEN=
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 
 RUN yum clean all && yum makecache
