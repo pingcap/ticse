@@ -694,12 +694,6 @@ lazy_static! {
         "The CF being throttled.",
         &["cf"]
     ).unwrap();
-    pub static ref SCHED_PENDING_COMPACTION_BYTES_GAUGE: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_scheduler_pending_compaction_bytes",
-        "The number of pending compaction bytes.",
-        &["type"]
-    )
-    .unwrap();
     pub static ref SCHED_TOKIO_POOL_MEAN_FIRST_POLL_DELAY: Gauge = register_gauge!(
         "tikv_scheduler_tokio_pool_mean_first_poll_delay_seconds",
         "Mean time from task spawn to first poll (schedule wait time) for scheduler tokio pool"
