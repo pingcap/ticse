@@ -15,7 +15,8 @@ use crate::{
     table::{
         ChecksumType, LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION,
         blobtable::builder::BlobTableBuildOptions, columnar::ColumnarTableBuildOptions,
-        fts::FtsBuildOptions, sstable::BlockCacheType, vector_index::VectorIndexBuildOptions,
+        fts::FtsBuildOptions, sstable::BlockCacheType, tiny_meta::MetaPackConfig,
+        vector_index::VectorIndexBuildOptions,
     },
 };
 
@@ -273,6 +274,10 @@ pub struct Config {
     #[online_config(skip)]
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
 
+    /// Local SST metadata cache for TiKV startup. Changes require a restart.
+    #[online_config(skip)]
+    pub meta_pack: MetaPackConfig,
+
     /// Enable IA by setting `ia.mem_cap > 0 && ia.disk_cap > 0`.
     #[online_config(submodule)]
     pub ia: IaConfig,
@@ -338,6 +343,7 @@ impl Default for Config {
             block_cache_type: BlockCacheType::Quick,
             blob_table_build_options: Default::default(),
             per_keyspace_configs: vec![],
+            meta_pack: MetaPackConfig::default(),
             ia: IaConfig {
                 mem_cap: AbsoluteOrPercentSize::Percent(15.0),
                 disk_cap: AbsoluteOrPercentSize::Percent(70.0),

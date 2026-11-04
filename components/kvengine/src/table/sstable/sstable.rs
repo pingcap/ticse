@@ -369,6 +369,7 @@ impl SsTableCore {
                 (footer, props_data)
             }
         };
+        footer.validate_offsets(size as usize)?;
 
         let mut prop_slice = &props_data.chunk()[4..]; // Trim checksum.
         let mut smallest_buf = Bytes::new();
