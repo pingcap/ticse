@@ -556,6 +556,7 @@ impl IaManager {
             last_persist_manifest_time: AtomicI64::new(Instant::now_coarse().second()),
             sync_read_counter: Arc::new(()),
             keyspace_cache_ratios: Mutex::new(None),
+            ia_keyspace_ids: Mutex::new(None),
             restored_segments: Mutex::new(Vec::new()),
         });
 
@@ -635,6 +636,9 @@ pub struct IaManagerCore {
     /// Keyspace cache ratios read from PD keyspace meta. `None` until the
     /// first read, which keeps keyspace queues out of reconciliation.
     keyspace_cache_ratios: Mutex<Option<HashMap<u32, f64>>>,
+    /// Keyspaces with IA data in the latest data-size report. `None` before
+    /// the first report.
+    ia_keyspace_ids: Mutex<Option<Vec<u32>>>,
     /// Restored main-store segments waiting for keyspace attribution.
     restored_segments: Mutex<Vec<FileSegmentIdent>>,
 }
@@ -759,6 +763,12 @@ impl IaManagerCore {
         }
         *self.keyspace_cache_ratios.lock().unwrap() = Some(ratios);
         Ok(())
+    }
+
+    /// Returns the keyspaces with IA data in the latest data-size report, or
+    /// `None` before the first report.
+    pub fn ia_keyspace_ids(&self) -> Option<Vec<u32>> {
+        self.ia_keyspace_ids.lock().unwrap().clone()
     }
 
     /// Main queue that admits a new segment of `keyspace_id`.
@@ -1398,11 +1408,12 @@ impl IaManagerCore {
     }
 
     /// Reconcile keyspace main-queue capacities with keyspace isolation.
-    /// `data_sizes` holds the IA data size of every keyspace with a local
-    /// shard. Each keyspace wants `max(size * ratio, floor)`; the node total
-    /// follows the same disk-cap and shrink-step rules as
-    /// `notify_total_data_size`, and is split in proportion to the wanted
-    /// sizes. Skipped until restore finishes and keyspace ratios are read.
+    /// `data_sizes` holds the IA data size of every keyspace with IA data on
+    /// this node; other keyspace queues drop to zero. Each keyspace wants
+    /// `max(size * ratio, floor)`; the node total follows the same disk-cap
+    /// and shrink-step rules as `notify_total_data_size`, and is split in
+    /// proportion to the wanted sizes. Skipped until restore finishes and
+    /// keyspace ratios are read.
     pub fn notify_keyspace_data_sizes(
         &self,
         data_sizes: &HashMap<u32, u64>,
@@ -1412,6 +1423,7 @@ impl IaManagerCore {
         if !self.opts.keyspace_isolation {
             return Err(Error::IaMgr("keyspace isolation is disabled".into()));
         }
+        *self.ia_keyspace_ids.lock().unwrap() = Some(data_sizes.keys().copied().collect());
         let Some(cache_size) = self.fifo.main_queue_size() else {
             return Ok(());
         };
@@ -5206,11 +5218,16 @@ pub mod tests {
         flush_fifo(&mgr);
         assert!(mgr.notify_total_data_size(GIB, 0, 0).is_err());
 
-        // No reconciliation before the first ratio read.
+        // No reconciliation before the first ratio read, but the report tells
+        // the ratio reader which keyspaces to read.
         let sizes = HashMap::from([(401, 800 * GIB), (402, 100 * GIB)]);
         let caps = mgr.cache_queue_capacities();
+        assert_eq!(mgr.ia_keyspace_ids(), None);
         mgr.notify_keyspace_data_sizes(&sizes, 0, 0).unwrap();
         assert_eq!(mgr.cache_queue_capacities(), caps);
+        let mut keyspace_ids = mgr.ia_keyspace_ids().unwrap();
+        keyspace_ids.sort_unstable();
+        assert_eq!(keyspace_ids, vec![401, 402]);
 
         // A: 800 GiB * 0.5, B: 100 GiB * 0.2. The 420 GiB total fits disk-cap.
         mgr.set_keyspace_cache_ratios(HashMap::from([(401, 0.5), (402, 0.2)]))
@@ -5232,10 +5249,10 @@ pub mod tests {
     #[test]
     fn test_keyspace_caps_split_node_total_by_wanted_capacity() {
         let gib = GIB as i64;
-        let sizes = HashMap::from([(1, 800 * GIB), (2, 100 * GIB), (3, 10 * GIB), (4, 0)]);
+        let sizes = HashMap::from([(1, 800 * GIB), (2, 100 * GIB), (3, 10 * GIB), (4, GIB / 2)]);
         let ratios = HashMap::from([(1, 0.5), (2, 0.2)]);
-        // Keyspace 3 uses the global ratio; keyspace 4 has no IA data and
-        // gets the floor.
+        // Keyspace 3 uses the global ratio; keyspace 4 wants less than the
+        // floor and gets the floor.
         let wanted = IaManagerCore::wanted_keyspace_caps(&sizes, &ratios, 0.1, 256);
         assert_eq!(
             wanted,

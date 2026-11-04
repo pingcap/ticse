@@ -462,13 +462,14 @@ impl IaManagerOptionsBuilder {
         self
     }
 
-    /// Set the maximum main-queue capacity decrease per periodic
-    /// reconciliation.
+    /// Give each keyspace its own main queue with a hard capacity.
     pub fn keyspace_isolation(mut self, enable: bool) -> Self {
         self.keyspace_isolation = enable;
         self
     }
 
+    /// Set the maximum main-queue capacity decrease per periodic
+    /// reconciliation.
     pub fn cache_capacity_shrink_step(mut self, step: ReadableSize) -> Self {
         self.cache_capacity_shrink_step = Some(step);
         self

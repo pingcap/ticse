@@ -1362,8 +1362,7 @@ impl TikvServer {
         if !ia_mgr.keyspace_isolation() {
             return;
         }
-        let mut fetcher =
-            IaCacheRatioFetcher::new(self.pd_client.clone(), self.raw_engines.kv.clone(), ia_mgr);
+        let mut fetcher = IaCacheRatioFetcher::new(self.pd_client.clone(), ia_mgr);
         self.background_worker
             .spawn_interval_task(IA_CACHE_RATIO_FETCH_INTERVAL, move || fetcher.fetch());
     }

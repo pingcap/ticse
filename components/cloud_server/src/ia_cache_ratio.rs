@@ -29,7 +29,6 @@ type KeyspaceRatioResult = Result<Option<String>, String>;
 
 pub struct IaCacheRatioFetcher {
     pd_client: Arc<dyn PdClient>,
-    engine: kvengine::Engine,
     ia_mgr: IaManager,
     /// Last valid ratio of each keyspace that sets one.
     ratios: HashMap<u32, f64>,
@@ -38,32 +37,33 @@ pub struct IaCacheRatioFetcher {
 }
 
 impl IaCacheRatioFetcher {
-    pub fn new(pd_client: Arc<dyn PdClient>, engine: kvengine::Engine, ia_mgr: IaManager) -> Self {
+    pub fn new(pd_client: Arc<dyn PdClient>, ia_mgr: IaManager) -> Self {
         Self {
             pd_client,
-            engine,
             ia_mgr,
             ratios: HashMap::new(),
             published: false,
         }
     }
 
-    /// Read the ratios of all keyspaces with local shards and publish them.
+    /// Read the ratios of the keyspaces with local IA data and publish them.
+    /// Waits for the first data-size report, which lists those keyspaces.
     pub fn fetch(&mut self) {
-        let results = self
-            .engine
-            .get_local_keyspace_ids()
+        let Some(keyspace_ids) = self.ia_mgr.ia_keyspace_ids() else {
+            return;
+        };
+        let results = keyspace_ids
             .into_iter()
             .map(|keyspace_id| {
-                let result = self
-                    .pd_client
-                    .load_keyspace_by_id(keyspace_id)
-                    .map(|meta| {
-                        meta.get_config()
-                            .get(KEYSPACE_CONFIG_IA_CACHE_RATIO)
-                            .cloned()
-                    })
-                    .map_err(|err| format!("{err:?}"));
+                let result = match self.pd_client.load_keyspace_by_id(keyspace_id) {
+                    Ok(meta) => Ok(meta
+                        .get_config()
+                        .get(KEYSPACE_CONFIG_IA_CACHE_RATIO)
+                        .cloned()),
+                    // A keyspace without meta has no ratio of its own.
+                    Err(err) if err.is_keyspace_not_found() => Ok(None),
+                    Err(err) => Err(format!("{err:?}")),
+                };
                 (keyspace_id, result)
             })
             .collect();

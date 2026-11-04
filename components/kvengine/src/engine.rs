@@ -924,18 +924,6 @@ impl EngineCore {
         shards.wl().insert(shard_id);
     }
 
-    /// Returns the IDs of keyspaces that have local shards.
-    pub fn get_local_keyspace_ids(&self) -> Vec<u32> {
-        let keyspace_ids: Vec<u32> = self.keyspace_shards.iter().map(|e| *e.key()).collect();
-        keyspace_ids
-            .into_iter()
-            .filter(|&keyspace_id| {
-                self.keyspace_shard_ids(keyspace_id)
-                    .is_some_and(|shards| !shards.rl().is_empty())
-            })
-            .collect()
-    }
-
     /// Returns a snapshot of the shard IDs of the keyspace.
     pub fn get_keyspace_shards(&self, keyspace_id: u32) -> Option<Vec<u64>> {
         let shards = self.keyspace_shard_ids(keyspace_id)?;

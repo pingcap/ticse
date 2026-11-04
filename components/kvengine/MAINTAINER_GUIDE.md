@@ -1610,7 +1610,8 @@ Why:
   reports converge to the latest target and each intermediate live-cap change
   bounds the work submitted by the existing full trim.
 - `keyspace-isolation` (restart-only, requires `dynamic-capacity`) gives each
-  keyspace its own main queue; the small queue stays shared. A keyspace wants
+  keyspace its own main queue; the small queue stays shared. A keyspace with
+  local IA data wants
   `max(ia_size * ratio, 256 segments)`, where the ratio is `ia_cache_ratio` in
   PD keyspace meta (read by cloud_server every 60s) or the global ratio. The
   node total follows the usual disk-cap and shrink-step rules, is the live

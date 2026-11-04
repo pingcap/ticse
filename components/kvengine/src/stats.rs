@@ -278,7 +278,7 @@ pub struct StoreUsageStats {
     /// Unique when summed across stores.
     pub leader_vector_size: u64,
     pub ia: StorageClassStats,
-    /// IA data size of every keyspace that has a local shard, including zero.
+    /// IA data size of every keyspace with IA data on this store.
     pub ia_data_size_by_keyspace: HashMap<u32, u64>,
     pub ready_destroy_range_shards: Vec<IdVer>,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
@@ -489,10 +489,12 @@ impl super::Engine {
                 .merge_cached_file_stats(&cached_stats.engine_metrics);
             store_stats.row_size += cached_stats.row_size;
             store_stats.ia.merge(&cached_stats.ia);
-            *store_stats
-                .ia_data_size_by_keyspace
-                .entry(shard.keyspace_id)
-                .or_default() += cached_stats.ia.data_size;
+            if cached_stats.ia.data_size > 0 {
+                *store_stats
+                    .ia_data_size_by_keyspace
+                    .entry(shard.keyspace_id)
+                    .or_default() += cached_stats.ia.data_size;
+            }
             for cf in 0..NUM_CFS {
                 for level in 0..MAX_CF_STATS_LEVELS {
                     store_stats.cf_level_sizes[cf][level] += cached_stats.cf_level_sizes[cf][level];
