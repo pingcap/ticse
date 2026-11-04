@@ -810,6 +810,7 @@ make_static_metric! {
     pub label_enum MetaPackActionMetric {
         pack,
         compact,
+        pending_count_drop,
     }
 
     pub struct MetaPackActionCounterVec: IntCounter {
