@@ -6683,43 +6683,6 @@ def KvEngine() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="CacheFS Hit",
-                description="Count of CacheFS hit",
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "kv_engine_cachefs_req_count",
-                            label_selectors=['type="hit"'],
-                            by_labels=["instance"],
-                        ),
-                        legend_format="count-{{instance}}",
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="CacheFS Hit Rate",
-                description="CacheFS hit rate",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_operator(
-                            expr_sum_rate(
-                                "kv_engine_cachefs_req_count",
-                                label_selectors=['type="hit"'],
-                                by_labels=["instance"],
-                            ),
-                            "/",
-                            expr_sum_rate(
-                                "kv_engine_cachefs_req_count",
-                                by_labels=["instance"],
-                            ),
-                        ),
-                        legend_format="rate-{{instance}}",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel(
                 title="Duplicated ChangeSet Rate",
                 description="The rate of duplicated changesets detected by KvEngine",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
