@@ -1698,29 +1698,6 @@ def TTL() -> RowPanel:
             ),
         ]
     )
-    layout.row(
-        [
-            graph_panel(
-                title="TTL check progress",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_operator(
-                            expr_sum_rate(
-                                "tikv_ttl_checker_processed_regions",
-                            ),
-                            "/",
-                            expr_sum_rate(
-                                "tikv_raftstore_region_count",
-                                label_selectors=['type="region"'],
-                            ),
-                        ),
-                        legend_format="{{instance}}",
-                    ),
-                ],
-            ),
-        ]
-    )
     return layout.row_panel
 
 

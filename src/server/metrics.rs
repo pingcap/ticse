@@ -68,8 +68,6 @@ make_auto_flush_static_metric! {
         get_health_feedback,
     }
 
-
-
     pub label_enum ResolveStore {
         resolving,
         resolve,
@@ -133,11 +131,6 @@ make_auto_flush_static_metric! {
         valid,
         out_of_range,
     }
-
-
-
-
-
 
     pub struct ResolveStoreCounterVec: LocalIntCounter {
         "type" => ResolveStore
@@ -359,11 +352,6 @@ lazy_static! {
         "tikv_server_grpc_resp_batch_size",
         "grpc batch size of gRPC responses",
         exponential_buckets(1f64, 2f64, 10).unwrap()
-    )
-    .unwrap();
-    pub static ref TTL_CHECKER_PROCESSED_REGIONS_GAUGE: IntGauge = register_int_gauge!(
-        "tikv_ttl_checker_processed_regions",
-        "Processed regions by ttl checker"
     )
     .unwrap();
     pub static ref RAFT_MESSAGE_RECV_COUNTER: IntCounter = register_int_counter!(
