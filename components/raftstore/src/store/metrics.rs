@@ -756,11 +756,6 @@ lazy_static! {
     .unwrap();
 
 
-    pub static ref SNAPSHOT_LIMIT_GENERATE_BYTES: IntCounter = register_int_counter!(
-        "tikv_snapshot_limit_generate_bytes",
-        "Total snapshot generate limit used",
-    )
-    .unwrap();
 
     pub static ref PEER_GC_RAFT_LOG_COUNTER: IntCounter =
         register_int_counter!(

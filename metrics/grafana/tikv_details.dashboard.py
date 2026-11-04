@@ -4953,13 +4953,6 @@ def Snapshot() -> RowPanel:
                             by_labels=["instance", "type"],
                         )
                     ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_snapshot_limit_generate_bytes",
-                            by_labels=["instance", "type"],
-                        ),
-                        legend_format="{{instance}}-generate-{{type}}",
-                    ),
                 ],
             ),
         ]
