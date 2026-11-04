@@ -4868,33 +4868,6 @@ def Snapshot() -> RowPanel:
                     ),
                 ],
             ),
-            graph_panel(
-                title="99% Handle snapshot duration",
-                description="The time consumed when handling snapshots",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                targets=[
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.99,
-                            "tikv_raftstore_snapshot_duration_seconds",
-                            label_selectors=['type="apply"'],
-                            is_optional_quantile=True,
-                        ),
-                        legend_format="apply-" + OPTIONAL_QUANTILE_INPUT,
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.99,
-                            "tikv_raftstore_snapshot_duration_seconds",
-                            label_selectors=['type="generate"'],
-                            is_optional_quantile=True,
-                        ),
-                        legend_format="generate-" + OPTIONAL_QUANTILE_INPUT,
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
         ]
     )
     layout.row(

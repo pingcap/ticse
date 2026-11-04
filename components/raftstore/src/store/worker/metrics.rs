@@ -9,10 +9,6 @@ use prometheus_static_metric::*;
 use tikv_util::time::Instant;
 
 make_auto_flush_static_metric! {
-    pub label_enum SnapType {
-       generate,
-       apply
-    }
 
     // snapshot task status
     // |all---------start--------------|
@@ -35,9 +31,6 @@ make_auto_flush_static_metric! {
         "type" => SnapStatus,
     }
 
-    pub struct SnapHistogram : LocalHistogram {
-        "type" => SnapType,
-    }
 }
 
 make_static_metric! {
@@ -111,15 +104,6 @@ lazy_static! {
     .unwrap();
     pub static ref CHECK_SPLIT_COUNTER: CheckSplitCounter =
         auto_flush_from!(CHECK_SPLIT_COUNTER_VEC, CheckSplitCounter);
-    pub static ref SNAP_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
-        "tikv_raftstore_snapshot_duration_seconds",
-        "Bucketed histogram of raftstore snapshot process duration",
-        &["type"],
-        exponential_buckets(0.00001, 2.0, 26).unwrap()
-    )
-    .unwrap();
-    pub static ref SNAP_HISTOGRAM: SnapHistogram =
-        auto_flush_from!(SNAP_HISTOGRAM_VEC, SnapHistogram);
     pub static ref CHECK_SPLIT_HISTOGRAM: Histogram = register_histogram!(
         "tikv_raftstore_check_split_duration_seconds",
         "Bucketed histogram of rfstore split check duration",
