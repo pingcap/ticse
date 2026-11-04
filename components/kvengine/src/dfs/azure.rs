@@ -939,6 +939,7 @@ impl Dfs for AzureFs {
             .blobs()
             .map(|blob| ListObjectContent {
                 key: blob.name.clone(),
+                etag: blob.properties.etag.to_string(),
                 last_modified: azure_core::date::to_rfc3339(&blob.properties.last_modified),
                 storage_class: AzureFsCore::storage_class_str(
                     AzureFsCore::storage_class_from_tier(blob.properties.access_tier),
