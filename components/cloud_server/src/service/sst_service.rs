@@ -221,6 +221,8 @@ where
                 pb_error_inc(label, header.get_error());
                 resp.set_error(header.take_error());
             } else {
+                sst_importer::metrics::IMPORTER_INGEST_BYTES
+                    .observe(ssts.iter().map(|sst| sst.get_length() as f64).sum());
                 for sst in ssts.iter() {
                     if let Err(e) = importer.delete(sst) {
                         warn!("Fail to clean ingested sst file {:?}, err {:?}", sst, e);

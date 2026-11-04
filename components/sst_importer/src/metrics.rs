@@ -75,7 +75,7 @@ lazy_static! {
     .unwrap();
     pub static ref IMPORTER_INGEST_BYTES: Histogram = register_histogram!(
         "tikv_import_ingest_bytes",
-        "Bucketed histogram of importer ingest bytes",
+        "Total SST bytes in each successfully applied ingest batch",
         exponential_buckets(1024.0, 2.0, 20).unwrap()
     )
     .unwrap();
