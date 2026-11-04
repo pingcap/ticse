@@ -109,9 +109,6 @@ make_auto_flush_static_metric! {
         "type" => WarmUpEntryCacheType
     }
 
-    pub struct SnapCfSize : LocalHistogram {
-        "type" => CfNames,
-    }
 
     pub struct AdminCmdVec : LocalIntCounter {
         "type" => AdminCmdType,
@@ -601,15 +598,6 @@ lazy_static! {
 
 
 
-    pub static ref SNAPSHOT_CF_SIZE_VEC: HistogramVec =
-        register_histogram_vec!(
-            "tikv_snapshot_cf_size",
-            "Total size of each cf file of snapshot.",
-            &["type"],
-            exponential_buckets(1024.0, 2.0, 31).unwrap()
-        ).unwrap();
-    pub static ref SNAPSHOT_CF_SIZE: SnapCfSize =
-        auto_flush_from!(SNAPSHOT_CF_SIZE_VEC, SnapCfSize);
 
     pub static ref SNAPSHOT_KV_COUNT_HISTOGRAM: Histogram =
         register_histogram!(
