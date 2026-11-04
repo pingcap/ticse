@@ -78,35 +78,6 @@ fn meta_bytes(meta: &kvenginepb::EncryptionMeta) -> Bytes {
 }
 
 #[test]
-fn test_gen_meta_pins_trusted_local_kms_target_without_tls() {
-    let config = security::SecurityConfig {
-        trusted_kms_endpoints: vec![security::TrustedKmsEndpoint {
-            vendor: "aws".to_owned(),
-            region: "us-east-1".to_owned(),
-            endpoint: "http://127.0.0.1:4566".to_owned(),
-        }],
-        ..Default::default()
-    };
-    let mut mode = EncryptionMetaGenMode::SwitchCmek {
-        cmek_id: "new-cmek".to_owned(),
-        vendor: "AWS".to_owned(),
-        region: Some("us-east-1".to_owned()),
-        endpoint: Some("http://127.0.0.1:4566/".to_owned()),
-        encryption_context: BTreeMap::new(),
-    };
-    block_on(mode.resolve_kms_target(&config)).unwrap();
-    match mode {
-        EncryptionMetaGenMode::SwitchCmek {
-            region, endpoint, ..
-        } => {
-            assert_eq!(region.as_deref(), Some("us-east-1"));
-            assert_eq!(endpoint.as_deref(), Some("http://127.0.0.1:4566"));
-        }
-        _ => unreachable!(),
-    }
-}
-
-#[test]
 fn test_rotate_data_key_meta_missing_does_not_allocate_tso() {
     let encryption_key_manager = EncryptionKeyManager::new();
     let pd_client = Arc::new(TestPdClient::new(1000));

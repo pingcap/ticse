@@ -2,9 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 mod http;
-mod kms_target;
 mod metrics;
-pub use kms_target::TrustedKmsEndpoint;
 
 pub use crate::http::{
     Error as HttpClientError, HttpClient, HttpClientOptions, HttpServerConnection, RestfulClient,
@@ -31,6 +29,16 @@ use grpcio::{
     ServerCredentialsFetcher,
 };
 use tikv_util::config::ReadableDuration;
+
+/// A request-supplied KMS target trusted by the deployment administrator.
+/// Region and endpoint must match exactly; vendor names are case-insensitive.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TrustedKmsEndpoint {
+    pub vendor: String,
+    pub region: String,
+    pub endpoint: String,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -124,9 +132,15 @@ impl SecurityConfig {
     /// Validates TLS files and the startup KMS destination policy.
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
         for target in &self.trusted_kms_endpoints {
-            target
-                .validate()
-                .map_err(|e| format!("invalid security.trusted-kms-endpoints: {e}"))?;
+            if target.endpoint.is_empty()
+                || (!target.region.is_empty() && !cloud::kms::is_valid_region(&target.region))
+                || !matches!(
+                    target.vendor.parse::<cloud_encryption::KmsVendor>(),
+                    Ok(cloud_encryption::KmsVendor::Aws | cloud_encryption::KmsVendor::Aliyun)
+                )
+            {
+                return Err("invalid security.trusted-kms-endpoints entry".into());
+            }
         }
         check_key_file("ca key", &self.ca_path)?;
         check_key_file("cert key", &self.cert_path)?;

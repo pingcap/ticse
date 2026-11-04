@@ -3209,7 +3209,7 @@ impl StatusServer {
     ) -> hyper::Result<Response<Body>> {
         let body = hyper::body::to_bytes(req.into_body()).await?;
 
-        let mut request: EncryptionMetaGenRequest = match serde_json::from_slice(&body) {
+        let request: EncryptionMetaGenRequest = match serde_json::from_slice(&body) {
             Ok(r) => r,
             Err(e) => {
                 return Ok(make_response(
@@ -3219,7 +3219,7 @@ impl StatusServer {
             }
         };
 
-        if let Err(e) = request.mode.resolve_kms_target(security_config).await {
+        if let Err(e) = request.mode.validate_kms_target(security_config) {
             return Ok(make_response(e.status_code(), e.to_string()));
         }
 

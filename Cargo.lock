@@ -9065,7 +9065,6 @@ dependencies = [
  "tikv_util",
  "tokio",
  "tokio-rustls",
- "url",
  "workspace-hack",
  "x509-parser",
 ]

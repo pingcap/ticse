@@ -47,7 +47,22 @@ fn test_gen_meta_enforces_startup_kms_targets_without_tls() {
         // before it, without credentials, decryption, or outbound KMS traffic.
         for mode in ["enable_cmek", "switch_cmek"] {
             for (vendor, region, target, expected) in [
+                ("aws", "us-east-1", "", StatusCode::NOT_FOUND),
+                ("aliyun", "", "", StatusCode::NOT_FOUND),
                 ("aws", "us-east-1", endpoint.as_str(), StatusCode::NOT_FOUND),
+                ("AWS", "us-east-1", endpoint.as_str(), StatusCode::NOT_FOUND),
+                (
+                    "aws",
+                    "us-east-1",
+                    "https://kms.us-east-1.amazonaws.com",
+                    StatusCode::BAD_REQUEST,
+                ),
+                (
+                    "aws",
+                    "us-east-1",
+                    &format!("{endpoint}/"),
+                    StatusCode::BAD_REQUEST,
+                ),
                 (
                     "aws",
                     "us-east-1",

@@ -53,11 +53,10 @@ impl Default for EncryptionMetaGenMode {
 }
 
 impl EncryptionMetaGenMode {
-    /// Authorizes and pins network KMS targets before accessing any key
-    /// material. The test vendor performs no network requests and keeps its
-    /// test metadata.
-    pub async fn resolve_kms_target(
-        &mut self,
+    /// Checks request-supplied KMS targets before accessing key material.
+    /// Empty endpoints use the vendor's normal deployment configuration.
+    pub fn validate_kms_target(
+        &self,
         security_config: &security::SecurityConfig,
     ) -> Result<(), DeriveError> {
         let (vendor, region, endpoint) = match self {
@@ -80,16 +79,24 @@ impl EncryptionMetaGenMode {
         {
             return Ok(());
         }
-        let (resolved_region, resolved_endpoint) = security_config
-            .resolve_kms_target(
-                vendor,
-                region.as_deref().unwrap_or_default(),
-                endpoint.as_deref().unwrap_or_default(),
-            )
-            .await
-            .map_err(DeriveError::BadRequest)?;
-        *region = Some(resolved_region);
-        *endpoint = Some(resolved_endpoint);
+        let region = region.as_deref().unwrap_or_default();
+        // Regions can be interpolated into vendor endpoint URLs. Reject URL
+        // delimiters even when the caller leaves endpoint selection to the SDK.
+        if !region.is_empty() && !cloud::kms::is_valid_region(region) {
+            return Err(DeriveError::BadRequest("invalid KMS region".to_owned()));
+        }
+        let endpoint = endpoint.as_deref().unwrap_or_default();
+        if !endpoint.is_empty()
+            && !security_config.trusted_kms_endpoints.iter().any(|target| {
+                target.vendor.eq_ignore_ascii_case(vendor)
+                    && target.region == region
+                    && target.endpoint == endpoint
+            })
+        {
+            return Err(DeriveError::BadRequest(
+                "KMS target is not listed in security.trusted-kms-endpoints".to_owned(),
+            ));
+        }
         Ok(())
     }
 }
