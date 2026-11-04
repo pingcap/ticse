@@ -26,7 +26,6 @@ make_auto_flush_static_metric! {
         ignore,
     }
 
-
     pub struct CheckSplitCounter : LocalIntCounter {
         "type" => SnapStatus,
     }
@@ -58,20 +57,14 @@ make_static_metric! {
 
 pub struct LocalReadMetrics {
     pub local_executed_requests: LocalIntCounter,
-
     pub reject_reason: LocalReadRejectCounter,
-    pub renew_lease_advance: LocalIntCounter,
     last_flush_time: Instant,
 }
-
 thread_local! {
     pub static TLS_LOCAL_READ_METRICS: RefCell<LocalReadMetrics> = RefCell::new(
         LocalReadMetrics {
             local_executed_requests: LOCAL_READ_EXECUTED_REQUESTS.local(),
-
-
             reject_reason: LocalReadRejectCounter::from(&LOCAL_READ_REJECT_VEC),
-            renew_lease_advance: LOCAL_READ_RENEW_LEASE_ADVANCE_COUNTER.local(),
             last_flush_time: Instant::now_coarse(),
         }
     );
@@ -85,9 +78,7 @@ pub fn maybe_tls_local_read_metrics_flush() {
 
         if m.last_flush_time.saturating_elapsed() >= Duration::from_millis(METRICS_FLUSH_INTERVAL) {
             m.local_executed_requests.flush();
-
             m.reject_reason.flush();
-            m.renew_lease_advance.flush();
             m.last_flush_time = Instant::now_coarse();
         }
     });
@@ -117,11 +108,6 @@ lazy_static! {
     pub static ref LOCAL_READ_EXECUTED_REQUESTS: IntCounter = register_int_counter!(
         "tikv_raftstore_local_read_executed_requests",
         "Total number of requests directly executed by local reader."
-    )
-    .unwrap();
-    pub static ref LOCAL_READ_RENEW_LEASE_ADVANCE_COUNTER: IntCounter = register_int_counter!(
-        "tikv_raftstore_local_read_renew_lease_advance_count",
-        "Total number of renewing lease in advance from local reader."
     )
     .unwrap();
 }
