@@ -3339,12 +3339,6 @@ def LocalReader() -> RowPanel:
                         ),
                         legend_format="{{instance}}-total",
                     ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_raftstore_local_read_executed_stale_read_requests",
-                        ),
-                        legend_format="{{instance}}-stale-read",
-                    ),
                 ],
                 series_overrides=[
                     series_override(
