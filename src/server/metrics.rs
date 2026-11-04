@@ -14,9 +14,7 @@ use prometheus_static_metric::*;
 use tikv_util::time::Instant;
 
 use crate::storage::ErrorHeaderKind;
-pub use crate::storage::kv::metrics::{
-    GcKeysCF, GcKeysCounterVec, GcKeysCounterVecInner, GcKeysDetail,
-};
+pub use crate::storage::kv::metrics::{GcKeysCF, GcKeysDetail};
 
 make_auto_flush_static_metric! {
     pub label_enum GrpcTypeKind {
@@ -265,12 +263,6 @@ lazy_static! {
             &["type", "pool"]
         )
         .unwrap();
-    pub static ref GC_KEYS_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "tikv_gcworker_gc_keys",
-        "Counter of keys affected during gc",
-        &["key_mode", "cf", "tag"]
-    )
-    .unwrap();
     pub static ref GC_KEY_FAILURES: IntCounter = register_int_counter!(
         "tikv_gcworker_gc_key_failures",
         "Counter of gc key failures"
@@ -368,8 +360,6 @@ lazy_static! {
         auto_flush_from!(GRPC_MSG_FAIL_COUNTER_VEC, GrpcMsgFailCounterVec);
     pub static ref GRPC_PROXY_MSG_COUNTER: GrpcProxyMsgCounterVec =
         auto_flush_from!(GRPC_PROXY_MSG_COUNTER_VEC, GrpcProxyMsgCounterVec);
-    pub static ref GC_KEYS_COUNTER_STATIC: GcKeysCounterVec =
-        auto_flush_from!(GC_KEYS_COUNTER_VEC, GcKeysCounterVec);
     pub static ref REPLICA_READ_LOCK_CHECK_HISTOGRAM_VEC_STATIC: ReplicaReadLockCheckHistogramVec = auto_flush_from!(
         REPLICA_READ_LOCK_CHECK_HISTOGRAM_VEC,
         ReplicaReadLockCheckHistogramVec

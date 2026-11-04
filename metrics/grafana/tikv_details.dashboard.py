@@ -4858,38 +4858,6 @@ def GC() -> RowPanel:
             ),
         ]
     )
-    layout.row(
-        [
-            graph_panel(
-                title="GC scan write details",
-                description="GC scan write details",
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_gcworker_gc_keys",
-                            label_selectors=['cf="write"'],
-                            by_labels=["key_mode", "tag"],
-                        ),
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="GC scan default details",
-                description="GC scan default details",
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_gcworker_gc_keys",
-                            label_selectors=['cf="default"'],
-                            by_labels=["key_mode", "tag"],
-                        ),
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-        ]
-    )
     return layout.row_panel
 
 
