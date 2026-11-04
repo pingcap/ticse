@@ -81,7 +81,7 @@ lazy_static! {
     .unwrap();
     pub static ref INPORTER_INGEST_COUNT: Histogram = register_histogram!(
         "tikv_import_ingest_count",
-        "Bucketed histogram of importer ingest count",
+        "Number of SSTs in each successfully applied ingest batch",
         exponential_buckets(1.0, 2.0, 20).unwrap()
     ).unwrap();
     pub static ref IMPORTER_ERROR_VEC: IntCounterVec = register_int_counter_vec!(

@@ -221,6 +221,7 @@ where
                 pb_error_inc(label, header.get_error());
                 resp.set_error(header.take_error());
             } else {
+                sst_importer::metrics::INPORTER_INGEST_COUNT.observe(ssts.len() as f64);
                 sst_importer::metrics::IMPORTER_INGEST_BYTES
                     .observe(ssts.iter().map(|sst| sst.get_length() as f64).sum());
                 for sst in ssts.iter() {
