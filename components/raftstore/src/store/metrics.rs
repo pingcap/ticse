@@ -821,11 +821,6 @@ lazy_static! {
     )
     .unwrap();
 
-    pub static ref RAFT_APPLYING_SST_GAUGE: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_raft_applying_sst",
-        "Sum of applying sst.",
-        &["type"]
-    ).unwrap();
 
     pub static ref SNAPSHOT_LIMIT_GENERATE_BYTES: IntCounter = register_int_counter!(
         "tikv_snapshot_limit_generate_bytes",
