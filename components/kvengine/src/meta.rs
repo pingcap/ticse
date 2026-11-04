@@ -152,6 +152,8 @@ pub struct ShardMeta {
     /// Should be updated and ONLY be updated when LSM is changed.
     pub seq: u64,
     pub(crate) files: HashMap<u64, FileMeta>,
+    /// SST blob reference IDs mapped directly to physical blob file IDs.
+    pub blob_id_map: HashMap<u64, u64>,
 
     pub(crate) properties: Properties,
     pub base_version: u64,
@@ -247,6 +249,7 @@ impl ShardMeta {
             base_version: snap.base_version,
             data_sequence: snap.data_sequence,
             max_ts: snap.max_ts,
+            blob_id_map: snap.blob_id_map.clone(),
             columnar_table_ids: snap.columnar_table_ids.clone(),
             unconverted_l0s: snap.unconverted_l0s.clone(),
             columnar_l2_snap_version: snap.columnar_l2_snap_version.into(),
@@ -1081,6 +1084,9 @@ impl ShardMeta {
         for delete in comp.get_old_blob_tables() {
             self.delete_file(*delete, 0, FileType::Blob);
         }
+        let retained_files = &self.files;
+        self.blob_id_map
+            .retain(|_, id| retained_files.contains_key(id));
         for create in comp.get_new_blob_tables() {
             self.add_file(create.get_id(), FileMeta::from_blob_table(create));
         }
@@ -1259,6 +1265,7 @@ impl ShardMeta {
             (fm.file_type == FileType::Sst) && (fm.level == 0 || fm.cf == LOCK_CF as i8)
         });
         parent.vector_indexes.clear();
+        parent.blob_id_map.clear();
 
         for i in 0..new_shards_len {
             let (start_key, end_key) = get_splitting_start_end(
@@ -1352,6 +1359,12 @@ impl ShardMeta {
                 new_vec_idx.set_files(files.into());
                 new_shard.vector_indexes.push(new_vec_idx);
             }
+            new_shard.blob_id_map = old
+                .blob_id_map
+                .iter()
+                .filter(|(_, physical_id)| new_shard.files.contains_key(physical_id))
+                .map(|(&reference_id, &physical_id)| (reference_id, physical_id))
+                .collect();
             Self::apply_fts_split_to_new_shard(new_shard, old);
         }
         new_shards
@@ -1674,6 +1687,7 @@ impl ShardMeta {
         snap.set_base_version(self.base_version);
         snap.set_data_sequence(self.data_sequence);
         snap.set_max_ts(self.max_ts);
+        snap.blob_id_map = self.blob_id_map.clone();
         snap.set_columnar_table_ids(self.columnar_table_ids.clone());
         snap.set_columnar_l2_snap_version(self.columnar_l2_snap_version.into_inner());
         self.schema.to_snapshot(&mut snap);
@@ -1884,9 +1898,11 @@ impl ShardMeta {
 
             // clear all files if exists
             parent.files.clear();
+            parent.blob_id_map.clear();
             parent.vector_indexes.clear();
             parent.clear_fts();
             self.files.clear();
+            self.blob_id_map.clear();
             self.vector_indexes.clear();
             self.clear_fts();
             // remove DEL_PREFIXES_KEY property if exists
@@ -1899,6 +1915,9 @@ impl ShardMeta {
             // include source columnar L0s that are already indexed in the source shard.
             self.merge_fts(source);
 
+            crate::table::blobtable::merge_blob_id_maps(&mut self.blob_id_map, &source.blob_id_map)
+                .expect("conflicting blob mappings must be rejected before commit merge");
+            parent.blob_id_map = self.blob_id_map.clone();
             for (&id, source_file) in &source.files {
                 parent.files.insert(id, source_file.clone());
             }
@@ -2229,7 +2248,9 @@ impl BoundedDataSet for ShardMeta {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
 pub struct FileMeta {
     pub cf: i8,
     pub level: u8,
@@ -2312,6 +2333,18 @@ impl FileMeta {
             FileType::Blob => true,
             _ => false,
         }
+    }
+
+    /// Whether compaction may read this file by segment; used
+    /// through `CompactionRequest::streamed_input_metas`. A `table_meta_off` of
+    /// 0 is old metadata that `fix_table_meta_offset` has not filled in
+    /// yet, or a request that carried none.
+    pub fn can_stream_for_compaction(&self) -> bool {
+        self.table_meta_off != 0
+            && self.can_use_ia()
+            // Columnar / VectorIndex / FTS pass `can_use_ia` but compaction
+            // reads them whole; adding one here needs a matching loader.
+            && matches!(self.file_type, FileType::Sst | FileType::Blob)
     }
 
     pub fn get_snap_version(&self) -> SnapVersion {
@@ -4554,5 +4587,74 @@ mod tests {
             None,
             "Non-Major Case 5: Should ignore overlap with columnar files"
         );
+    }
+
+    #[test]
+    fn test_file_meta_json_round_trip_keeps_every_field() {
+        let original = FileMeta::new(
+            WRITE_CF as i32,
+            2,
+            FileType::Columnar,
+            b"smallest",
+            b"biggest",
+            17,
+            4096,
+            Some(SnapVersion::from(9)),
+        );
+        let decoded: FileMeta =
+            serde_json::from_str(&serde_json::to_string(&original).unwrap()).unwrap();
+        assert_eq!(decoded.cf, original.cf);
+        assert_eq!(decoded.level, original.level);
+        assert_eq!(decoded.file_type, original.file_type);
+        assert_eq!(decoded.smallest, original.smallest);
+        assert_eq!(decoded.biggest, original.biggest);
+        assert_eq!(decoded.l0_size, original.l0_size);
+        assert_eq!(decoded.table_meta_off, original.table_meta_off);
+        assert_eq!(decoded.snap_version, original.snap_version);
+    }
+
+    // Pinned here rather than derived from `can_use_ia`, which admits file types
+    // compaction has no loader for.
+    #[test]
+    fn test_can_stream_for_compaction_admits_only_l1_plus_write_ssts_and_blobs() {
+        let meta = |cf: usize, level: u8, file_type: FileType| FileMeta {
+            cf: cf as i8,
+            level,
+            file_type,
+            table_meta_off: 4096,
+            ..Default::default()
+        };
+
+        assert!(meta(WRITE_CF, 1, FileType::Sst).can_stream_for_compaction());
+        assert!(meta(WRITE_CF, 3, FileType::Sst).can_stream_for_compaction());
+        assert!(!meta(WRITE_CF, 0, FileType::Sst).can_stream_for_compaction());
+        assert!(!meta(LOCK_CF, 1, FileType::Sst).can_stream_for_compaction());
+        assert!(!meta(EXTRA_CF, 1, FileType::Sst).can_stream_for_compaction());
+
+        assert!(meta(WRITE_CF, 1, FileType::Blob).can_stream_for_compaction());
+
+        // Types `can_use_ia` admits for the IA cache but compaction reads
+        // whole.
+        for file_type in [
+            FileType::Columnar,
+            FileType::VectorIndex,
+            FileType::FtsPackedFile,
+            FileType::FtsDedicatedFile,
+        ] {
+            let fm = meta(WRITE_CF, 1, file_type);
+            assert!(
+                fm.can_use_ia(),
+                "{:?} should still pass can_use_ia",
+                file_type
+            );
+            assert!(!fm.can_stream_for_compaction(), "{:?}", file_type);
+        }
+
+        // Legacy metadata with no meta offset is never eligible.
+        for file_type in [FileType::Sst, FileType::Blob] {
+            let mut fm = meta(WRITE_CF, 1, file_type);
+            fm.table_meta_off = 0;
+            assert!(!fm.can_stream_for_compaction(), "{:?}", file_type);
+        }
     }
 }

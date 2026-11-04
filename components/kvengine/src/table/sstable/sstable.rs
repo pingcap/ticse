@@ -2,6 +2,7 @@
 
 use std::{
     cmp::Ordering,
+    convert::TryFrom,
     fmt,
     future::Future,
     ops::Deref,
@@ -635,6 +636,12 @@ impl SsTableCore {
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
     ) -> Result<Bytes> {
+        // A sync-backed table must never reach `File::read_async`. Routing it
+        // here lets one async iterator walk mixed inputs — a streamed L1
+        // beside a whole-file L0 — which async seek and rewind need.
+        if self.file.is_sync() {
+            return self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache);
+        }
         let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
         self.cache
             .try_get_with_ext_async(
@@ -1397,7 +1404,7 @@ pub(crate) fn validate_checksum(file_id: u64, data: &[u8], footer: &Footer) -> R
             "data is too short",
         )));
     }
-    let checksum_type: ChecksumType = footer.checksum_type.into();
+    let checksum_type = ChecksumType::try_from(footer.checksum_type)?;
     let checksum = LittleEndian::read_u32(data);
     let content = &data[4..];
     let got_checksum = checksum_type.checksum(content);
@@ -1457,6 +1464,73 @@ pub fn parse_file_id(path: &Path) -> Result<u64> {
     Err(table::Error::InvalidFileName)
 }
 
+/// What a compaction's memory reservation reads out of an input SST's
+/// properties, from a meta tail that is already downloaded.
+#[derive(Default)]
+pub struct SizingProperties {
+    /// `key + user_meta + value` summed over the main-region entries, so the
+    /// bytes the builder held before it compressed them. Every file that has
+    /// `old_kv_size` also has it.
+    pub kv_size: u64,
+    /// The same for the old-version entries. `None` on a file written before
+    /// the property existed.
+    pub old_kv_size: Option<u64>,
+    /// The blob lengths `old_kv_size` counts for old blob refs. Present
+    /// whenever `old_kv_size` is.
+    pub old_blob_size: u64,
+    /// Old-version entries, each of which a kept blob ref costs one ref.
+    pub old_entries: u32,
+    /// Main-region entries, which is what sizes the output's key filter.
+    pub entries: u32,
+    /// Non-zero when values sit in blob tables, which makes `kv_size`
+    /// unusable as a ratio: it counts the blob, the block holds a 20-byte ref.
+    pub in_use_total_blob_size: u64,
+}
+
+/// Reads the sizing properties out of `table_meta_file`, which starts at
+/// `table_meta_off` in the actual file. The caller must have checked that
+/// `table_meta_off` is `footer.meta_offset()`, which is what puts the
+/// properties section inside the tail; `table_size` is the whole file's size.
+pub fn read_sizing_properties(
+    table_meta_file: &dyn File,
+    table_meta_off: u64,
+    footer: &Footer,
+    table_size: usize,
+) -> Result<SizingProperties> {
+    let properties_off = u64::from(footer.properties_offset)
+        .checked_sub(table_meta_off)
+        .ok_or(table::Error::InvalidFileSize)?;
+    let props_data =
+        table_meta_file.read_table_meta(properties_off, footer.properties_len(table_size))?;
+    let prop_slice = props_data.chunk();
+    validate_checksum_with_fix(
+        prop_slice,
+        footer,
+        table_meta_file,
+        &EncryptionState::Disabled,
+    )?;
+    let mut prop_slice = prop_slice.get(4..).ok_or(table::Error::InvalidFileSize)?; // Trim checksum.
+    let mut props = SizingProperties::default();
+    while !prop_slice.is_empty() {
+        let (key, val, remain) = parse_prop_data(prop_slice)?;
+        prop_slice = remain;
+        if key == PROP_KEY_KV_SIZE {
+            props.kv_size = parse_u64_property(val)?;
+        } else if key == PROP_KEY_OLD_KV_SIZE {
+            props.old_kv_size = Some(parse_u64_property(val)?);
+        } else if key == PROP_KEY_OLD_BLOB_SIZE {
+            props.old_blob_size = parse_u64_property(val)?;
+        } else if key == PROP_KEY_OLD_ENTRIES {
+            props.old_entries = parse_u32_property(val)?;
+        } else if key == PROP_KEY_ENTRIES {
+            props.entries = parse_u32_property(val)?;
+        } else if key == PROP_KEY_IN_USE_TOTAL_BLOB_SIZE {
+            props.in_use_total_blob_size = parse_u64_property(val)?;
+        }
+    }
+    Ok(props)
+}
+
 /// Parses one `(key, value)` property from the front of `prop_data` and returns
 /// it with the remaining bytes. Fails if the lengths overrun `prop_data`.
 pub fn parse_prop_data(prop_data: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
@@ -1483,6 +1557,13 @@ pub fn parse_prop_data(prop_data: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
         .get(val_len..)
         .ok_or(table::Error::InvalidFileSize)?;
     Ok((key, val, remained))
+}
+
+fn parse_u32_property(val: &[u8]) -> Result<u32> {
+    if val.len() != std::mem::size_of::<u32>() {
+        return Err(table::Error::InvalidFileSize);
+    }
+    Ok(LittleEndian::read_u32(val))
 }
 
 fn parse_u64_property(val: &[u8]) -> Result<u64> {
@@ -1694,7 +1775,9 @@ mod tests {
     }
 
     fn rewrite_test_checksum(data: &mut [u8], start: usize, end: usize, checksum_type: u8) {
-        let checksum = ChecksumType::from(checksum_type).checksum(&data[start + 4..end]);
+        let checksum = ChecksumType::try_from(checksum_type)
+            .unwrap()
+            .checksum(&data[start + 4..end]);
         LittleEndian::write_u32(&mut data[start..start + 4], checksum);
     }
 

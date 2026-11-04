@@ -2,6 +2,7 @@
 
 use std::{
     cmp::Ordering,
+    convert::TryFrom,
     fmt,
     fmt::{Debug, Display, Formatter},
     iter::Iterator as StdIterator,
@@ -92,6 +93,17 @@ macro_rules! next_version_async {
             $expr.next_version_with_stats($args)
         } else {
             $expr.next_version_with_stats_async($args).await
+        }
+    }};
+}
+
+// Inline async `next_all_version`: the boxed trait method allocates on every
+// step.
+#[macro_export]
+macro_rules! next_all_version_async {
+    ($expr:expr) => {{
+        if !$crate::next_version_async!($expr) {
+            $crate::next_async!($expr);
         }
     }};
 }
@@ -285,17 +297,15 @@ impl ChecksumType {
     }
 }
 
-impl From<u8> for ChecksumType {
-    fn from(v: u8) -> Self {
-        match v {
-            0 => ChecksumType::None,
-            1 => ChecksumType::Crc32c,
-            2 => ChecksumType::Crc32,
-            _ => {
-                error!("unknown checksum type {}", v);
-                debug_assert!(false, "unknown checksum type {}", v);
-                ChecksumType::None
-            }
+impl TryFrom<u8> for ChecksumType {
+    type Error = Error;
+
+    fn try_from(value: u8) -> Result<Self> {
+        match value {
+            0 => Ok(ChecksumType::None),
+            1 => Ok(ChecksumType::Crc32c),
+            2 => Ok(ChecksumType::Crc32),
+            _ => Err(Error::Other(format!("unknown checksum type {value}"))),
         }
     }
 }
@@ -653,6 +663,8 @@ pub enum Error {
     MemoryLimitExceeded(u64),
     #[error("IA manager error: {0}")]
     IaMgr(String),
+    #[error("compaction input streaming error: {0}")]
+    CompactionStreaming(String),
     #[error("Deadline is exceeded: {0}")]
     DeadlineExceeded(String),
     #[error("Corrupted meta pack: {0}")]
