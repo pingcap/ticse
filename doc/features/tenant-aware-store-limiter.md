@@ -154,9 +154,20 @@ including at healthy headroom; C-only observations must not replace it. If C
 covered the observed E advance, the rotation is steady and retains the cap.
 Otherwise it can tighten by 5%. Comparing only to the previous poll would
 repeatedly cut a healthy sequence where C advances first and E follows. At
-`H <= 1`, each new pair may
-tighten again even when both advance: compaction has not yet restored safe
-margin. Cuts retain the configured minimum rate.
+`H <= 1`, each new pair may tighten again even when both advance: compaction has
+not yet restored safe margin. Cuts retain the configured minimum rate.
+
+Unchanged epochs can also remain near the writer guard for seconds. With a
+finite WAL cap that is the smallest Store budget, limited requests observed
+queued, and fresh Store pressure without an emergency or global fallback, two
+seconds of successive eligible observations permit another 5% cut. This does
+not prove uninterrupted token waiting between control visits. Actual cuts remain at least two
+seconds apart on this path. Losing any condition resets the eligibility window;
+idle demand, a tighter memory budget, and headroom two do not drive it. New epoch
+pairs retain their immediate feedback and cannot cause two cuts in one control
+visit. The interval bounds feedback frequency, not total reduction: sustained
+pressure may continue lowering the cap to the existing Store minimum. Each cut
+retains pending requests, receipts and debt, and restarts the recovery cooldown.
 
 Recovery uses the control clock, independently of memory observation timestamps.
 It requires `H >= 3` continuously for five seconds and real compaction progress
@@ -206,7 +217,9 @@ compaction-credit steps and idle cap removal. `wal_steady_rotations` counts
 headroom-two epoch-advance observations retaining a finite cap because compaction
 kept pace. Each observation counts once, including jumps over several epochs.
 `wal_headroom_two_cuts` and `wal_low_headroom_cuts` split actual cap reductions by
-their published headroom at the decision, not by measured writer sleeps. These
+their published headroom at the decision, not by measured writer sleeps.
+`wal_low_headroom_time_cuts` is the subset of low-headroom reductions triggered
+by sustained queued demand with unchanged epochs. These
 remain pressure heuristics; rotation samples are not phase-independent capacity
 or safety proofs. An unavailable
 source is distinct from zero headroom. `wal_compaction` identifies a WAL cap that
