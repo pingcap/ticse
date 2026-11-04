@@ -114,7 +114,7 @@ use crate::{
         self, NATIVE_BR_RESTORE_PENDING_DATA_SIZE, NATIVE_BR_RESTORED_DATA_SIZE,
         NATIVE_BR_RESTORED_KV_SIZE,
     },
-    packing::RestorePackEnv,
+    packing::{RestorePackEnv, offline_pd::OfflinePd},
     restore::RestoreConfig,
     step,
     tiflash::remove_tiflash_replica_of_keyspace,
@@ -2328,6 +2328,7 @@ pub struct BackupCluster {
     meta_applier: Option<Arc<MetaApplier>>,
 
     meta_sender: Option<mpsc::Sender<StoreMsg>>,
+    meta_applier_thread: Option<thread::JoinHandle<()>>,
 
     tolerated_err: usize,
 
@@ -2386,7 +2387,44 @@ fn resolve_master_key(
 }
 
 impl BackupCluster {
+    /// Selects another keyspace from the already reconstructed Store engines.
+    /// The Store engines must include the selected keyspace.
     pub fn reset_keyspace(&mut self, keyspace_id: u32, target_keyspace_id: u32) -> Result<()> {
+        self.stop_kv_engine();
+        self.select_keyspace(keyspace_id, target_keyspace_id)?;
+        self.check_all_shard_files()?;
+        for store_id in self.get_all_stores_id() {
+            self.setup_kv_engine(store_id)?;
+        }
+        Ok(())
+    }
+
+    /// Reclaims the previous packing keyspace's local cache after stopping its
+    /// engine, then activates a keyspace with a fresh overlay and local cache.
+    /// `offline_pd` must be the allocator passed to `new_for_packing`.
+    pub fn reset_keyspace_for_packing(
+        &mut self,
+        keyspace_id: u32,
+        overlay: Arc<dyn Dfs>,
+        offline_pd: &OfflinePd,
+    ) -> Result<()> {
+        self.stop_kv_engine();
+        for store_id in self.get_all_stores_id() {
+            let path = self.keyspace_cache_path(store_id);
+            if let Err(err) = fs::remove_dir_all(&path) {
+                // Only the first selected store opens a local KVEngine cache.
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(box_err!("remove pack cache {}: {}", path.display(), err));
+                }
+            }
+        }
+        self.select_keyspace(keyspace_id, keyspace_id)?;
+        self.override_dfs = Some(overlay);
+        self.initialize_packing_keyspace(offline_pd)
+    }
+
+    // Selects metadata without opening a KVEngine or allocating output IDs.
+    fn select_keyspace(&mut self, keyspace_id: u32, target_keyspace_id: u32) -> Result<()> {
         let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
         self.tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
         self.keyspace_id = keyspace_id;
@@ -2394,14 +2432,6 @@ impl BackupCluster {
         self.keyspace_start = keyspace_start;
         self.keyspace_end = keyspace_end;
 
-        let kv_engine = self.kv_engine.take().unwrap();
-        kv_engine.close();
-        drop(kv_engine);
-
-        if let Some(sender) = self.meta_sender.take() {
-            sender.send(StoreMsg::Stop).unwrap();
-        }
-        self.meta_applier.take();
         self.sorted_shards.clear();
         self.raw_metas.clear();
         self.store_shards.clear();
@@ -2414,16 +2444,10 @@ impl BackupCluster {
         self.restored_schema = None;
         self.derived_metadata_retention = None;
         self.restore_encryption_meta = None;
-        self.tolerated_err = 0;
         self.txn_chunk_ids_in_wal = None;
         self.load_shards()?;
         self.collect_txn_chunks_in_wal()?;
 
-        self.check_all_shard_files()?;
-
-        for store_id in self.get_all_stores_id() {
-            self.setup_kv_engine(store_id)?;
-        }
         Ok(())
     }
 
@@ -2462,6 +2486,66 @@ impl BackupCluster {
     }
 
     pub fn new_opt(options: BackupClusterOptions) -> Result<BackupCluster> {
+        let keyspace_ids = [options.keyspace_id];
+        Self::new_opt_with_keyspaces(options, &keyspace_ids, true)
+    }
+
+    /// Reconstructs Store WAL once for all keyspaces in an offline pack batch.
+    /// Only the first keyspace is loaded into KVEngine;
+    /// `reset_keyspace_for_packing` selects subsequent keyspaces without
+    /// downloading or replaying Store WAL again. Each keyspace reserves the
+    /// offline allocator above its own source files before opening KVEngine,
+    /// without a batch-wide preflight.
+    pub fn new_for_packing(
+        mut options: BackupClusterOptions,
+        keyspace_ids: &[u32],
+        offline_pd: Arc<OfflinePd>,
+    ) -> Result<BackupCluster> {
+        if !options.offline_packing
+            || keyspace_ids.first() != Some(&options.keyspace_id)
+            || options.archiving
+        {
+            return Err(box_err!("invalid keyspace selection for offline packing"));
+        }
+        options.pd_client = offline_pd.clone();
+        let mut cluster = Self::new_opt_with_keyspaces(options, keyspace_ids, false)?;
+        // Only the first keyspace is loaded here. Each subsequent keyspace
+        // reserves its own source file IDs through this same initializer when
+        // execute_all calls reset_keyspace_for_packing.
+        cluster.initialize_packing_keyspace(&offline_pd)?;
+        Ok(cluster)
+    }
+
+    fn initialize_packing_keyspace(&mut self, offline_pd: &OfflinePd) -> Result<()> {
+        // Include parents and chunks referenced only by WAL. The isolated
+        // overlay and local cache prevent outputs from earlier keyspaces from
+        // shadowing this keyspace's source files.
+        offline_pd.reserve_source_file_ids(self.max_source_file_id())?;
+        self.check_all_shard_files()?;
+        for store_id in self.get_all_stores_id() {
+            self.setup_kv_engine(store_id)?;
+        }
+        Ok(())
+    }
+
+    fn max_source_file_id(&self) -> u64 {
+        self.shards
+            .values()
+            .flat_map(|shard| {
+                std::iter::successors(Some(&shard.meta), |meta| meta.parent.as_deref())
+                    .flat_map(|meta| Self::get_shard_files(shard.region_id, meta))
+                    .map(|file| file.id)
+            })
+            .chain(self.txn_chunk_ids_in_wal.iter().flatten().copied())
+            .max()
+            .unwrap_or_default()
+    }
+
+    fn new_opt_with_keyspaces(
+        options: BackupClusterOptions,
+        keyspace_ids: &[u32],
+        initialize_kv: bool,
+    ) -> Result<BackupCluster> {
         let BackupClusterOptions {
             cluster_meta,
             path,
@@ -2521,6 +2605,7 @@ impl BackupCluster {
             restore_encryption_meta: None,
             meta_applier: None,
             meta_sender: None,
+            meta_applier_thread: None,
             tolerated_err: 0,
             txn_chunk_ids_in_wal: None,
             load_all_tables,
@@ -2581,7 +2666,9 @@ impl BackupCluster {
             let store_id = store.get_store_id();
             if !archiving
                 && !store.keyspace_size.is_empty()
-                && !store.keyspace_size.contains_key(&keyspace_id)
+                && !keyspace_ids
+                    .iter()
+                    .any(|id| store.keyspace_size.contains_key(id))
             {
                 info!(
                     "Keyspace {} skip store {} which has no data",
@@ -2606,11 +2693,11 @@ impl BackupCluster {
             };
             let restore_conf_cp = restore_conf.clone();
             let object_cache = object_cache.clone();
+            let keyspace_ids = (!archiving).then(|| keyspace_ids.to_vec());
             std::thread::spawn(move || {
                 let res = BackupCluster::setup_raft_engine(
                     &tag,
                     store_id,
-                    keyspace_id,
                     &cluster_backup_meta,
                     &store_config,
                     pd_client,
@@ -2620,6 +2707,7 @@ impl BackupCluster {
                     &restore_conf_cp,
                     object_cache,
                     offline_packing,
+                    keyspace_ids.as_deref(),
                 );
                 if let Err(err) = &res {
                     warn!(
@@ -2664,7 +2752,7 @@ impl BackupCluster {
         cluster.load_shards()?;
         cluster.collect_txn_chunks_in_wal()?;
 
-        if archiving {
+        if archiving || !initialize_kv {
             return Ok(cluster);
         }
         cluster.check_all_shard_files()?;
@@ -2723,6 +2811,7 @@ impl BackupCluster {
             restore_encryption_meta: None,
             meta_applier: None,
             meta_sender: None,
+            meta_applier_thread: None,
             tolerated_err: 0,
             txn_chunk_ids_in_wal: Some(vec![]),
             load_all_tables: false,
@@ -2927,7 +3016,6 @@ impl BackupCluster {
     fn setup_raft_engine_for_lightweight(
         tag: &str,
         store_id: u64,
-        keyspace_id: u32,
         cluster_backup: &ClusterBackupMeta,
         conf: &TikvConfig,
         pd_client: Arc<dyn PdClient>,
@@ -2937,6 +3025,7 @@ impl BackupCluster {
         restore_conf: &RestoreConfig,
         object_cache: Option<ObjectCache>,
         offline_packing: bool,
+        keyspace_ids: Option<&[u32]>,
     ) -> Result<RfEngine> {
         let object_cache_no_hook: Option<ObjectCacheWithHook> = object_cache.map(Into::into);
         let rlog_files = if let Some((date, store_meta)) = &archive_store_meta {
@@ -2950,9 +3039,9 @@ impl BackupCluster {
                 object_cache_no_hook.as_ref(),
             )?
         };
-        rfengine::lightweight_restore(
+        rfengine::lightweight_restore_keyspaces(
             store_id,
-            (!archiving).then_some(keyspace_id),
+            keyspace_ids,
             Path::new(&conf.raft_store.raftdb_path),
             rlog_files.snap_epoch,
             rlog_files.snap_meta,
@@ -3001,7 +3090,6 @@ impl BackupCluster {
     pub fn setup_raft_engine(
         tag: &str,
         store_id: u64,
-        keyspace_id: u32,
         cluster_backup: &ClusterBackupMeta,
         conf: &TikvConfig,
         pd_client: Arc<dyn PdClient>,
@@ -3011,6 +3099,7 @@ impl BackupCluster {
         restore_conf: &RestoreConfig,
         object_cache: Option<ObjectCache>,
         offline_packing: bool,
+        keyspace_ids: Option<&[u32]>,
     ) -> Result<RfEngine> {
         if !cluster_backup.is_lightweight {
             return Err(Error::BackupError(
@@ -3020,7 +3109,6 @@ impl BackupCluster {
         Self::setup_raft_engine_for_lightweight(
             tag,
             store_id,
-            keyspace_id,
             cluster_backup,
             conf,
             pd_client,
@@ -3030,6 +3118,7 @@ impl BackupCluster {
             restore_conf,
             object_cache,
             offline_packing,
+            keyspace_ids,
         )
     }
 
@@ -3050,8 +3139,23 @@ impl BackupCluster {
             .collect()
     }
 
+    fn keyspace_cache_path(&self, store_id: u64) -> PathBuf {
+        Path::new(&self.store_configs.get(&store_id).unwrap().storage.data_dir)
+            .join("keyspaces")
+            .join(self.keyspace_id.to_string())
+    }
+
     fn setup_kv_engine(&mut self, store_id: u64) -> Result<()> {
-        let conf = self.store_configs.get(&store_id).unwrap().clone();
+        let mut conf = self.store_configs.get(&store_id).unwrap().clone();
+        if self.override_dfs.is_some() {
+            // An overridden DFS namespace also needs an isolated local cache:
+            // an earlier keyspace's offline IDs can match source IDs here.
+            conf.storage.data_dir = self
+                .keyspace_cache_path(store_id)
+                .to_str()
+                .unwrap()
+                .to_owned();
+        }
         let rf_engine = self.raft_engines.get(&store_id).unwrap();
         let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
         let table_filter = self.lock_resolving_restore_table_filter();
@@ -3143,12 +3247,14 @@ impl BackupCluster {
             ));
             self.meta_applier = Some(meta_applier.clone());
             self.meta_sender = Some(sender);
-            std::thread::Builder::new()
-                .name("native-br-handler".into())
-                .spawn_wrapper(move || {
-                    meta_applier.run();
-                })
-                .unwrap();
+            self.meta_applier_thread = Some(
+                std::thread::Builder::new()
+                    .name("native-br-handler".into())
+                    .spawn_wrapper(move || {
+                        meta_applier.run();
+                    })
+                    .unwrap(),
+            );
 
             self.kv_engine = Some(kv_engine);
         }
@@ -3195,15 +3301,23 @@ impl BackupCluster {
             rf.stop_worker(true);
             drop(rf);
         }
+        self.stop_kv_engine();
+    }
+
+    fn stop_kv_engine(&mut self) {
         if let Some(kv_engine) = self.kv_engine.take() {
             // `self.kv_engine` will be None when `BackupCluster` fail to initialize.
             kv_engine.close();
             drop(kv_engine);
         }
         // Receiver cannot get err msg even close_sender, send Stop msg instead.
-        if let Some(sender) = &self.meta_sender {
+        if let Some(sender) = self.meta_sender.take() {
             sender.send(StoreMsg::Stop).unwrap();
         }
+        if let Some(thread) = self.meta_applier_thread.take() {
+            thread.join().unwrap();
+        }
+        self.meta_applier.take();
     }
 
     fn generate_store_config(&self, store_id: u64) -> TikvConfig {
@@ -6556,6 +6670,23 @@ mod tests {
         cluster.keyspace_start.clear();
         cluster.keyspace_end = GLOBAL_SHARD_END_KEY.to_vec();
         (dir, cluster)
+    }
+
+    #[test]
+    fn test_pack_source_file_floor_includes_parents_and_wal_chunks() {
+        let (_dir, mut cluster) = new_full_range_test_cluster("pack-source-file-floor");
+        let mut shard = BackupShard::default();
+        shard.meta.schema.update_by_restore(20, 1, 0);
+        let mut parent = ShardMeta::default();
+        parent.schema.update_by_restore(100, 1, 0);
+        shard.meta.parent = Some(Box::new(parent));
+        cluster.shards.insert(1, shard);
+        cluster.txn_chunk_ids_in_wal = Some(vec![150]);
+        assert_eq!(cluster.max_source_file_id(), 150);
+        cluster.txn_chunk_ids_in_wal = Some(vec![]);
+        assert_eq!(cluster.max_source_file_id(), 100);
+        cluster.shards.get_mut(&1).unwrap().meta.parent = None;
+        assert_eq!(cluster.max_source_file_id(), 20);
     }
 
     pub(crate) fn reconstruct_full_range_with_peer_states(

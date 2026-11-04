@@ -145,10 +145,13 @@ fn build_file_size_map(packed: &PackedBackup) -> HashMap<u64, u64> {
 
 pub struct PackContext {
     dfs: Arc<OverlaidFs>,
+    tmpfs_config: DFSConfig,
+    offline_pd: Arc<OfflinePd>,
 
     cluster_backup: ClusterBackupMeta,
     cluster: BackupCluster,
     keyspace_meta: KeyspaceMeta,
+    keyspaces: Vec<KeyspaceMeta>,
     reporter: Arc<dyn ReportPackBackupStepTrait>,
 
     _temp_dir: Option<TempDir>,
@@ -190,6 +193,20 @@ pub fn pack_backup_with_cfg(
     reporter: Arc<dyn ReportPackBackupStepTrait>,
     cfg: PackConfig,
 ) -> Result<PackedBackupMeta> {
+    let keyspaces = [cfg.keyspace_name.clone()];
+    Ok(pack_backups_with_cfg(reporter, cfg, &keyspaces, std::convert::identity)?.remove(0))
+}
+
+/// Packs multiple keyspaces using one reconstruction of the backup's Store WAL.
+/// Each result remains an independently restorable single-keyspace manifest.
+/// `summarize` runs after each publication so callers need not retain all
+/// manifests.
+pub fn pack_backups_with_cfg<T>(
+    reporter: Arc<dyn ReportPackBackupStepTrait>,
+    cfg: PackConfig,
+    keyspaces: &[String],
+    summarize: impl FnMut(PackedBackupMeta) -> T,
+) -> Result<Vec<T>> {
     info!("Welcome to pack backup."; "cfg" => ?cfg);
     // `ctx.execute` contains `load_tables_by_id` which is blocking.
     // If execute it in the dfs runtime, it may block the whole dfs runtime
@@ -198,20 +215,20 @@ pub fn pack_backup_with_cfg(
         .enable_all()
         .build()
         .unwrap();
-    let mut ctx = PackContext::create_from_config(&cfg)?;
+    let mut ctx = PackContext::create_batch_from_config(&cfg, keyspaces)?;
     ctx.set_reporter(reporter);
 
-    let (path, content) = runtime.block_on(ctx.execute(&cfg.backup_name))?;
-    Ok(PackedBackupMeta {
-        copyable_path: path,
-        packed_content: content,
-    })
+    runtime.block_on(ctx.execute_all(&cfg.backup_name, summarize))
 }
 
 pub struct PackEnv {
-    pub pd_client: Arc<dyn PdClient>,
+    /// Offline allocator whose source-file reservation precedes KVEngine
+    /// writes.
+    pub pd_client: Arc<OfflinePd>,
     pub dfs: Arc<dyn Dfs>,
-    pub tmpfs: Arc<dyn Dfs>,
+    /// Storage configuration for temporary outputs. Each keyspace appends a
+    /// fresh UUID to this prefix.
+    pub tmpfs_config: DFSConfig,
 
     pub work_path: PathBuf,
     pub _temp_dir: Option<TempDir>,
@@ -230,6 +247,12 @@ pub fn maybe_block_in_place<T>(f: impl FnOnce() -> T) -> T {
 }
 
 impl PackContext {
+    fn new_overlay_fs(base: Arc<dyn Dfs>, config: &DFSConfig) -> Arc<OverlaidFs> {
+        let mut config = config.clone();
+        config.prefix = format!("{}/{}", config.prefix.trim_end_matches('/'), Uuid::new_v4());
+        Arc::new(OverlaidFs::new(base, new_dfs_from_config(config)))
+    }
+
     pub fn overlay_fs(&self) -> &OverlaidFs {
         &self.dfs
     }
@@ -248,6 +271,14 @@ impl PackContext {
     }
 
     pub fn create_from_config(config: &PackConfig) -> Result<Self> {
+        Self::create_batch_from_config(config, std::slice::from_ref(&config.keyspace_name))
+    }
+
+    /// Validates all requested keyspaces before reconstructing any Store WAL.
+    pub fn create_batch_from_config(config: &PackConfig, names: &[String]) -> Result<Self> {
+        if names.is_empty() {
+            return Err(Error::Incompatible("no keyspaces requested".to_owned()));
+        }
         let dfs = new_dfs_from_config(config.dfs.clone());
         let hnd = dfs.get_runtime().handle();
 
@@ -257,9 +288,18 @@ impl PackContext {
             backup_meta.cluster_id,
             backup_meta.keyspace_meta.clone(),
         ))?;
-        let keyspace_meta =
-            ensure_keyspace_enabled(pd_client.get_keyspace_by_name(&config.keyspace_name)?)?;
-        let pd_client = Arc::new(pd_client) as Arc<dyn PdClient>;
+        let mut ids = HashSet::new();
+        let keyspaces = names
+            .iter()
+            .map(|name| {
+                let meta = ensure_keyspace_enabled(pd_client.get_keyspace_by_name(name)?)?;
+                if !ids.insert(meta.id) {
+                    return Err(Error::Incompatible(format!("duplicate keyspace {}", name)));
+                }
+                Ok(meta)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let pd_client = Arc::new(pd_client);
 
         let (work_path, _temp_dir) = match &config.data_dir {
             Some(path) => (path.clone(), None),
@@ -278,18 +318,17 @@ impl PackContext {
             &tmpfs_config.prefix,
             &format!("native/{}/new_tables", config.backup_name),
         );
-        let tmpfs = new_dfs_from_config(tmpfs_config);
 
         let env = PackEnv {
             pd_client,
             dfs,
-            tmpfs,
+            tmpfs_config,
             work_path,
             _temp_dir,
             restore_conf,
             reporter: Arc::new(NoopReporter),
         };
-        Self::create_from_env(env, backup_meta, archive_reader, keyspace_meta)
+        Self::create_from_env_for_keyspaces(env, backup_meta, archive_reader, keyspaces)
     }
 
     pub fn create_from_env(
@@ -298,13 +337,20 @@ impl PackContext {
         archive_reader: Option<ArchiveReader>,
         keyspace_meta: KeyspaceMeta,
     ) -> Result<Self> {
+        Self::create_from_env_for_keyspaces(env, backup_meta, archive_reader, vec![keyspace_meta])
+    }
+
+    fn create_from_env_for_keyspaces(
+        env: PackEnv,
+        backup_meta: ClusterBackupMeta,
+        archive_reader: Option<ArchiveReader>,
+        keyspaces: Vec<KeyspaceMeta>,
+    ) -> Result<Self> {
+        let keyspace_meta = keyspaces[0].clone();
         env.reporter
             .report_step(PackBackupStep::CreateAdHocKvEngine);
 
-        let overlay_fs = Arc::new(OverlaidFs::new(
-            Arc::clone(&env.dfs),
-            Arc::clone(&env.tmpfs),
-        ));
+        let overlay_fs = Self::new_overlay_fs(env.dfs.clone(), &env.tmpfs_config);
 
         let opt = BackupClusterOptions {
             cluster_meta: backup_meta.clone(),
@@ -325,13 +371,19 @@ impl PackContext {
             offline_packing: true,
             master_key: None,
         };
-        let cluster = maybe_block_in_place(|| BackupCluster::new_opt(opt))?;
+        let ids = keyspaces.iter().map(|meta| meta.id).collect::<Vec<_>>();
+        let cluster = maybe_block_in_place(|| {
+            BackupCluster::new_for_packing(opt, &ids, env.pd_client.clone())
+        })?;
 
         Ok(Self {
             dfs: overlay_fs,
+            tmpfs_config: env.tmpfs_config,
+            offline_pd: env.pd_client,
             cluster_backup: backup_meta,
             cluster,
             keyspace_meta,
+            keyspaces,
             reporter: env.reporter,
             _temp_dir: env._temp_dir,
         })
@@ -339,6 +391,43 @@ impl PackContext {
 
     pub fn set_reporter(&mut self, reporter: Arc<dyn ReportPackBackupStepTrait>) {
         self.reporter = reporter;
+    }
+
+    /// Publishes one manifest per requested keyspace while reusing Store
+    /// engines. A failure is returned for the whole batch; already
+    /// published manifests remain valid and can be discovered
+    /// independently.
+    /// `summarize` consumes each manifest before the next keyspace is loaded.
+    pub async fn execute_all<T>(
+        &mut self,
+        save_to: &str,
+        mut summarize: impl FnMut(PackedBackupMeta) -> T,
+    ) -> Result<Vec<T>> {
+        let mut backups = Vec::with_capacity(self.keyspaces.len());
+        for meta in self.keyspaces.clone() {
+            if meta.id != self.keyspace_meta.id {
+                // Creating and dropping DFS runtimes, as well as switching
+                // KVEngine, must happen outside the asynchronous executor.
+                maybe_block_in_place(|| {
+                    let overlay =
+                        Self::new_overlay_fs(self.dfs.base_fs().clone(), &self.tmpfs_config);
+                    self.cluster.reset_keyspace_for_packing(
+                        meta.id,
+                        overlay.clone(),
+                        &self.offline_pd,
+                    )?;
+                    self.dfs = overlay;
+                    self.keyspace_meta = meta;
+                    Result::Ok(())
+                })?;
+            }
+            let (copyable_path, packed_content) = self.execute(save_to).await?;
+            backups.push(summarize(PackedBackupMeta {
+                copyable_path,
+                packed_content,
+            }));
+        }
+        Ok(backups)
     }
 
     async fn create_pack(&mut self) -> Result<PackedBackup> {
@@ -1110,12 +1199,13 @@ pub mod offline_pd {
         fn batch_get_tso(&self, count: u32) -> PdFuture<TimeStamp> {
             let now = TimeStamp::compose(TimeStamp::physical_now(), 0);
             let mut last_tso = self.last_tso.lock().unwrap();
-            if now > *last_tso {
-                // Fast-forward tso when phsyical tso advanced.
-                *last_tso = (now.into_inner() + count as u64).into();
-            } else {
-                *last_tso = (last_tso.into_inner() + count as u64).into();
-            }
+            let Some(next) = now.max(*last_tso).into_inner().checked_add(count as u64) else {
+                return future::err(pd_client::Error::Other(box_err!(
+                    "offline file ID space exhausted"
+                )))
+                .boxed();
+            };
+            *last_tso = next.into();
             future::ok(*last_tso).boxed()
         }
 
@@ -1129,6 +1219,19 @@ pub mod offline_pd {
     }
 
     impl OfflinePd {
+        /// Keeps subsequent allocations above the selected keyspace's source
+        /// file IDs. Call before opening that keyspace's offline KVEngine.
+        pub fn reserve_source_file_ids(&self, max_file_id: u64) -> Result<()> {
+            if max_file_id == u64::MAX {
+                return Err(Error::Incompatible(
+                    "offline file ID space exhausted".to_owned(),
+                ));
+            }
+            let mut last_tso = self.last_tso.lock().unwrap();
+            *last_tso = (*last_tso).max(max_file_id.into());
+            Ok(())
+        }
+
         pub async fn new(
             cluster_id: u64,
             keyspace_meta: HashMap<Vec<u8>, Vec<u8>>,
@@ -1376,6 +1479,68 @@ mod tests {
                 new_ids
             );
         }
+    }
+
+    #[test]
+    fn test_pack_keyspace_overlays_isolate_identical_file_ids() {
+        use bytes::Bytes;
+        use kvengine::dfs::Options;
+        use test_cloud_server::oss::prepare_dfs;
+
+        let (_dir, mut oss, config) = prepare_dfs("pack_keyspace_overlays");
+        let base = new_dfs_from_config(config.clone());
+        let mut overlay_config = config;
+        overlay_config.prefix.push_str("/new_tables");
+        let first = PackContext::new_overlay_fs(base.clone(), &overlay_config);
+        let second = PackContext::new_overlay_fs(base.clone(), &overlay_config);
+        assert_ne!(first.get_prefix(), second.get_prefix());
+
+        base.get_runtime().block_on(async {
+            let opts = Options::default();
+            base.create(100, Bytes::from_static(b"source"), opts)
+                .await
+                .unwrap();
+            first
+                .create(100, Bytes::from_static(b"first-keyspace-output"), opts)
+                .await
+                .unwrap();
+            assert_eq!(
+                first.read_file(100, opts).await.unwrap().as_ref(),
+                b"first-keyspace-output"
+            );
+            // The next keyspace must see its original even when an earlier
+            // keyspace has already generated an output with the same ID.
+            assert_eq!(
+                second.read_file(100, opts).await.unwrap().as_ref(),
+                b"source"
+            );
+            assert!(first.file_is_modified(FileType::Sst, 100));
+            assert!(!second.file_is_modified(FileType::Sst, 100));
+        });
+        drop(first);
+        drop(second);
+        drop(base);
+        oss.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_offline_ids_stay_above_source_ids_and_fail_on_exhaustion() {
+        let pd = OfflinePd::new(42, HashMap::new()).await.unwrap();
+        let future_id =
+            TimeStamp::compose(TimeStamp::physical_now() + 86_400_000, 100).into_inner();
+        pd.reserve_source_file_ids(future_id).unwrap();
+        let last = pd.batch_get_tso(10).await.unwrap().into_inner();
+        assert_eq!(last, future_id + 10);
+        pd.reserve_source_file_ids(future_id - 1).unwrap();
+        assert_eq!(pd.batch_get_tso(1).await.unwrap().into_inner(), last + 1);
+        pd.reserve_source_file_ids(u64::MAX)
+            .expect_err("source IDs leave no space for offline outputs");
+        pd.reserve_source_file_ids(u64::MAX - 1).unwrap();
+        pd.batch_get_tso(2).await.expect_err("batch would overflow");
+        assert_eq!(pd.batch_get_tso(1).await.unwrap().into_inner(), u64::MAX);
+        pd.batch_get_tso(1)
+            .await
+            .expect_err("ID space is exhausted");
     }
 
     #[test]

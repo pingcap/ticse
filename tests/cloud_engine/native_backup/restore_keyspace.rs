@@ -2126,6 +2126,198 @@ fn dfs() -> TestDfs {
 }
 
 #[rstest]
+fn test_pack_backup_batch_isolates_keyspace_files(runtime: Runtime, mut dfs: TestDfs) {
+    use native_br::packing::PackConfig;
+    use protobuf::Message;
+    use txn_types::TimeStamp;
+
+    let _enter = runtime.enter();
+    let security = new_security_config();
+    let pd = PdWrapper::new_test(1, &security, None);
+    let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(3), |_, conf| {
+        conf.dfs = dfs.cfg.clone();
+        conf.security = security.clone();
+        conf.rfengine.lightweight_backup = true;
+        conf.raft_store.enable_inner_key_offset = true;
+        conf.kvengine
+            .per_keyspace_configs
+            .push(KvEnginePerKeyspaceConfig {
+                keyspace: 3,
+                enable_blob: true,
+                ..Default::default()
+            });
+    })
+    .pd(pd)
+    .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+    cluster.wait_region_replicated(&[], 3);
+    let mut client = cluster.new_client();
+    for id in [1, 3] {
+        create_keyspace_meta(&cluster, id, &runtime);
+        if id == 1 {
+            enable_test_cmek(cluster.get_pd_client(), id);
+        }
+        client.split_keyspace(id);
+    }
+    // Different encryption modes must remain isolated across the shared WAL batch.
+    // Source PD is ahead of the pack worker's clock. Offline outputs must
+    // still be allocated above the current keyspace's original files.
+    cluster
+        .get_pd_client()
+        .set_tso(TimeStamp::compose(TimeStamp::physical_now() + 3_600_000, 0));
+    write_simple_data(&cluster, 1, false);
+    write_simple_data(&cluster, 3, true);
+    for id in [1, 3] {
+        client.put_kv(0..32, gen_keyspace_key(id), |_| b"later-write".to_vec());
+    }
+    let backup_ts = client.get_ts().into_inner();
+    let (name, mut meta) = backup::backup_cluster_with_ts(
+        backup::BackupConfig {
+            dfs: dfs.cfg.clone(),
+            skip_keyspace_meta: true,
+            ..Default::default()
+        },
+        BackupType::Lightweight,
+        String::new(),
+        cluster.get_pd_client().as_ref(),
+        backup_ts,
+        None,
+    )
+    .unwrap();
+    // Supply the backed-up PD metadata without requiring an external etcd service.
+    let cluster_id = meta.cluster_id;
+    for id in [1, 3] {
+        let mut keyspace = kvproto::keyspacepb::KeyspaceMeta::default();
+        keyspace.set_id(id);
+        keyspace.set_name(format!("ks{id}"));
+        keyspace.set_state(kvproto::keyspacepb::KeyspaceState::Enabled);
+        meta.mut_keyspace_meta().insert(
+            format!("/pd/{cluster_id}/keyspaces/id/ks{id}").into_bytes(),
+            id.to_string().into_bytes(),
+        );
+        meta.mut_keyspace_meta().insert(
+            format!("/pd/{cluster_id}/keyspaces/meta/{id:08}").into_bytes(),
+            keyspace.write_to_bytes().unwrap(),
+        );
+    }
+    let s3fs: Arc<dyn Dfs> = Arc::new(dfs.s3fs());
+    runtime
+        .block_on(s3fs.put_object(
+            name.clone(),
+            meta.write_to_bytes().unwrap().into(),
+            name.clone(),
+        ))
+        .unwrap();
+    for node in cluster.get_nodes() {
+        runtime.block_on(cluster.get_rfengine(node).upload_wal_chunk());
+    }
+    let backup_name = name
+        .strip_prefix(&format!("{}/backup/", dfs.cfg.prefix))
+        .unwrap()
+        .to_owned();
+    let work_dir = TempDir::new().unwrap();
+    let config = PackConfig {
+        dfs: dfs.cfg.clone(),
+        security,
+        backup_name,
+        data_dir: Some(work_dir.path().to_owned()),
+        ..Default::default()
+    };
+    let mut pack =
+        PackContext::create_batch_from_config(&config, &["ks1".to_owned(), "ks3".to_owned()])
+            .unwrap();
+    let first_overlay = pack.overlay_fs().overlay_fs().get_prefix();
+    let mut previous_cache_dirs: Vec<std::path::PathBuf> = Vec::new();
+    let backups = runtime
+        .block_on(pack.execute_all(&name, |backup| {
+            // Switching keyspaces must reclaim completed caches, including their
+            // on-disk contents, while preserving the shared Store WAL engines.
+            for path in previous_cache_dirs.drain(..) {
+                assert!(!path.exists(), "completed cache still exists: {:?}", path);
+            }
+            previous_cache_dirs = work_dir
+                .path()
+                .read_dir()
+                .unwrap()
+                .map(|store| {
+                    store
+                        .unwrap()
+                        .path()
+                        .join("keyspaces")
+                        .join(backup.packed_content.keyspace_id.to_string())
+                })
+                .filter(|path| path.join("db").is_dir())
+                .collect();
+            assert!(!previous_cache_dirs.is_empty());
+            backup
+        }))
+        .unwrap();
+    let last_overlay = pack.overlay_fs().overlay_fs().get_prefix();
+    assert_ne!(first_overlay, last_overlay);
+    assert_eq!(backups.len(), 2);
+    assert_eq!(
+        backups
+            .iter()
+            .map(|backup| backup.packed_content.keyspace_id)
+            .collect::<Vec<_>>(),
+        [1, 3]
+    );
+    drop(pack);
+
+    let mut offline_file_count = 0;
+    for (backup, overlay_prefix) in backups.into_iter().zip([first_overlay, last_overlay]) {
+        // Published files must remain readable after their local cache is gone.
+        for file in &backup.packed_content.content_file_refs {
+            let content = runtime
+                .block_on(s3fs.get_object(
+                    file.file_abs_path.clone(),
+                    file.file_id.to_string(),
+                    Default::default(),
+                ))
+                .unwrap();
+            assert!(!content.is_empty());
+        }
+        let (original_files, offline_files): (Vec<_>, Vec<_>) = backup
+            .packed_content
+            .content_file_refs
+            .iter()
+            .partition(|file| {
+                file.file_abs_path
+                    == s3fs.file_key(
+                        file.file_id,
+                        FileType::from_u8(file.file_type as u8).unwrap(),
+                    )
+            });
+        let max_original_id = original_files
+            .iter()
+            .map(|file| file.file_id)
+            .max()
+            .unwrap();
+        assert!(max_original_id > TimeStamp::compose(TimeStamp::physical_now(), 0).into_inner());
+        offline_file_count += offline_files.len();
+        for file in offline_files {
+            assert!(file.file_id > max_original_id);
+            assert!(
+                file.file_abs_path
+                    .starts_with(&format!("{overlay_prefix}/"))
+            );
+        }
+        let source = backup.packed_content.keyspace_id;
+        assert!(!backup.packed_content.shards.is_empty());
+        for shard in &backup.packed_content.shards {
+            let range = shard.get_snapshot();
+            let (start, end) = ApiV2::get_keyspace_range_by_id(source);
+            assert!(range.get_outer_start() >= start.as_slice());
+            assert!(range.get_outer_end() <= end.as_slice());
+        }
+    }
+    assert!(offline_file_count > 0);
+    drop(s3fs);
+    cluster.stop();
+    dfs.oss.shutdown();
+}
+
+#[rstest]
 #[case::lightweight_rewrite_keyspace_copy(BackupType::Lightweight, 2, true)]
 #[case::lightweight_rewrite_keyspace_no_copy(BackupType::Lightweight, 2, false)]
 #[case::full_same_keyspace_copy(BackupType::Full, 1, true)]
@@ -2160,8 +2352,6 @@ fn run_test_restore_packed_backup(
     runtime: Runtime,
     mut dfs: TestDfs,
 ) {
-    use uuid::Uuid;
-
     info!("Running case test_restore_packed_backup";
         "backup_type" => ?backup_type,
         "target_keyspace" => target_keyspace,
@@ -2174,8 +2364,8 @@ fn run_test_restore_packed_backup(
 
     //
     let mut s3fs = Arc::new(dfs.s3fs());
-    let tmpfs =
-        Arc::new(dfs.prefixed_s3fs(&format!("/packed-backup/flush_temp/{}", Uuid::new_v4())));
+    let mut tmpfs_config = dfs.cfg.clone();
+    tmpfs_config.prefix = format!("{}/packed-backup/flush_temp", tmpfs_config.prefix);
     let security_conf = if enable_cmek {
         new_security_config()
     } else {
@@ -2253,7 +2443,7 @@ fn run_test_restore_packed_backup(
         PackEnv {
             pd_client,
             dfs: s3fs.clone(),
-            tmpfs: tmpfs.clone(),
+            tmpfs_config,
             work_path: work_dir.path().to_owned(),
             restore_conf: Default::default(),
             _temp_dir: None,

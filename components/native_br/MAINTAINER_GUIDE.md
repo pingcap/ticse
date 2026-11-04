@@ -365,10 +365,25 @@ metadata while continuing to populate the legacy ID and name fields.
 Bulk metadata lookup for descriptive listing skips records that cannot be
 parsed and returns their count; exact-target lookup remains fail-closed.
 
-Offline file IDs come from a local TSO. New KVEngine files are written to the
-`new_tables` overlay, leaving source backup objects unchanged. For normal
-backups, packing disables online WAL fallback and aborts before publishing the
-manifest when DFS does not cover the backup offset. Archive-backed packing
+Offline file IDs come from a local TSO advanced above the current keyspace's
+source file IDs after loading its metadata and before opening KVEngine. This
+includes parent metadata and transaction chunks referenced only by WAL;
+`backup_ts` and local wall time do not bound all source file IDs. Allocation
+overflow fails instead of wrapping. Each keyspace uses a fresh UUID-qualified
+`new_tables` overlay and a separate local KVEngine cache directory. Both must
+be isolated because an earlier keyspace's output ID can match a later one's
+source ID. Source objects remain unchanged. Batch packing reconstructs Store
+WAL once, filters snapshot rlogs and peers to the requested keyspace set, then
+loads each keyspace once with its own temporary KVEngine and meta applier.
+The old applier is joined and its local cache directory reclaimed before opening
+the next engine; shared Store WAL directories and remote overlays remain intact.
+Each keyspace gets its own compatible manifest; encryption state never carries
+across keyspaces.
+The worker summarizes each published manifest before loading the next keyspace,
+so it does not retain the batch's full manifests in memory. No batch-wide
+keyspace preflight is needed.
+For normal backups, packing disables online WAL fallback and aborts before
+publishing the manifest when DFS does not cover the backup offset. Archive-backed packing
 relies on the archive index's completeness invariant.
 
 Unpacking allocates new physical IDs for blob files as well as SSTs. Snapshot

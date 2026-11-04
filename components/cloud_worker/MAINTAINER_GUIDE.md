@@ -910,6 +910,23 @@ made while a client temporarily enables DFS workers.
 - `POST /api/v1/x/cluster/lightweight_backup`: enqueue an ordinary instant
   backup and flush every store's WAL before returning its backup name.
 - `POST /api/v1/x/cluster/flush_wal`: flush every store's WAL explicitly.
+- `PUT /api/v1/x/task/pack_backup/<id>`: accepts a JSON body such as
+  `{"pack_mode":"backup","backup_name":"b.meta","keyspaces":["ks1","ks2"]}`.
+  `pack_mode` defaults to `backup`, the only mode currently supported, and
+  `backup_name` is required. The body is limited to 1 MiB, including streamed
+  requests; larger bodies return HTTP 413. JSON task IDs come exclusively from
+  the URL; nonempty body parameters cannot be combined with query parameters.
+  Empty bodies and `{}` retain the legacy query interface: `keyspace=name` or
+  a JSON-encoded array as the `keyspaces` value. Names are preserved literally;
+  delimiter splitting and format inference from name characters are unsupported.
+  Storage overrides use the same fields in JSON bodies and query parameters.
+  Parameters are validated before task creation. A batch shares Store WAL
+  reconstruction and returns an array in `info`, one single-keyspace manifest
+  view per input name, including when `keyspaces` contains only one name.
+  Requests using `keyspace` retain the legacy single-object response.
+  Names must be nonempty and unique. Each keyspace has an isolated local engine
+  cache and a fresh overlay namespace for locally allocated file IDs; Store WAL
+  reconstruction remains shared within the task.
 
 There is no cluster DFS-worker proxy or dedicated on-demand-backup task API. A
 caller that needs temporary remote durability updates each TiKV through
