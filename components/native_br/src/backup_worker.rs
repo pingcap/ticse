@@ -70,7 +70,10 @@ type BackupCallback = Box<dyn FnOnce(SharedResult<BackupOutput>) + Send>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum InstantBackupType {
     Normal,
-    RaftGroup { keyspace_id: u32 },
+    RaftGroup {
+        keyspace_id: u32,
+        force_generate_initial_snapshot: bool,
+    },
 }
 
 /// Configures the backup requests generated automatically by a
@@ -83,6 +86,8 @@ pub enum PeriodicBackup {
     RaftGroup {
         keyspace_id: u32,
         interval: Duration,
+        /// Refresh snapshots from durable metadata when creating each backup.
+        force_generate_initial_snapshot: bool,
     },
 }
 
@@ -96,7 +101,14 @@ impl PeriodicBackup {
     fn backup_type(self) -> InstantBackupType {
         match self {
             Self::Lightweight { .. } => InstantBackupType::Normal,
-            Self::RaftGroup { keyspace_id, .. } => InstantBackupType::RaftGroup { keyspace_id },
+            Self::RaftGroup {
+                keyspace_id,
+                force_generate_initial_snapshot,
+                ..
+            } => InstantBackupType::RaftGroup {
+                keyspace_id,
+                force_generate_initial_snapshot,
+            },
         }
     }
 }
@@ -188,9 +200,16 @@ impl BackupWorker {
     }
 
     /// Creates one self-contained raft-group backup for `keyspace_id` and
-    /// returns its manifest name.
-    pub async fn instant_raft_group_backup(&self, keyspace_id: u32) -> Result<Arc<String>> {
-        self.handle.instant_raft_group_backup(keyspace_id).await
+    /// returns its manifest name. The force option refreshes snapshots from
+    /// durable metadata without forcing a data flush.
+    pub async fn instant_raft_group_backup(
+        &self,
+        keyspace_id: u32,
+        force_generate_initial_snapshot: bool,
+    ) -> Result<Arc<String>> {
+        self.handle
+            .instant_raft_group_backup(keyspace_id, force_generate_initial_snapshot)
+            .await
     }
 
     fn is_err_retryable(e: &Error) -> bool {
@@ -265,10 +284,19 @@ impl BackupWorkerHandle {
     }
 
     /// Creates a self-contained Raft-group backup for one keyspace.
-    pub async fn instant_raft_group_backup(&self, keyspace_id: u32) -> Result<Arc<String>> {
-        self.request_backup(InstantBackupType::RaftGroup { keyspace_id })
-            .await
-            .map(BackupOutput::into_raft_group)
+    /// The force option refreshes snapshots from durable metadata without
+    /// forcing a data flush.
+    pub async fn instant_raft_group_backup(
+        &self,
+        keyspace_id: u32,
+        force_generate_initial_snapshot: bool,
+    ) -> Result<Arc<String>> {
+        self.request_backup(InstantBackupType::RaftGroup {
+            keyspace_id,
+            force_generate_initial_snapshot,
+        })
+        .await
+        .map(BackupOutput::into_raft_group)
     }
 
     async fn request_backup(&self, backup_type: InstantBackupType) -> Result<BackupOutput> {
@@ -490,14 +518,22 @@ impl BackupRunner {
                 self.pd_meta_provider.as_deref(),
             )
             .map(|(path, meta)| CompletedBackup::Normal { path, meta }),
-            InstantBackupType::RaftGroup { keyspace_id } => self
-                .backup_raft_group(keyspace_id, backup_ts)
+            InstantBackupType::RaftGroup {
+                keyspace_id,
+                force_generate_initial_snapshot,
+            } => self
+                .backup_raft_group(keyspace_id, backup_ts, force_generate_initial_snapshot)
                 .map(|path| CompletedBackup::RaftGroup { path, keyspace_id }),
         };
         self.handle_backup_result(backup_ts, res, batch);
     }
 
-    fn backup_raft_group(&self, keyspace_id: u32, backup_ts: u64) -> Result<String> {
+    fn backup_raft_group(
+        &self,
+        keyspace_id: u32,
+        backup_ts: u64,
+        force_generate_initial_snapshot: bool,
+    ) -> Result<String> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .thread_name("raft-group-backup")
             .worker_threads(2)
@@ -512,7 +548,12 @@ impl BackupRunner {
             },
         )?;
         let dfs = kvengine::dfs::new_dfs_from_config(self.config.dfs.clone());
-        runtime.block_on(client.backup(dfs.as_ref(), keyspace_id, backup_ts))
+        runtime.block_on(client.backup(
+            dfs.as_ref(),
+            keyspace_id,
+            backup_ts,
+            force_generate_initial_snapshot,
+        ))
     }
 
     fn handle_backup_result(

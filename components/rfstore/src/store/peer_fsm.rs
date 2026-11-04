@@ -905,52 +905,39 @@ impl<'a> PeerMsgHandler<'a> {
             // TODO: Group these operations under one CasualMessage variant carrying
             // a raft_group_backup-owned message enum, and move their dispatch into that
             // module. Use RaftGroupBackup naming consistently; RaftLogExport is legacy.
-            CasualMessage::ExportRaftGroupBackup {
+            CasualMessage::PrepareRaftGroupBackup {
                 requested,
                 force_generate_initial_snapshot,
-                ready,
-                callback,
+                preparation,
             } => {
                 if !self.fsm.peer.is_leader() {
                     let error = Error::NotLeader(
                         self.region_id(),
                         self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id()),
                     );
-                    self.ctx.export_batch.complete(callback, Err(error));
+                    self.ctx
+                        .export_batch
+                        .complete_preparation(preparation, Err(error));
                     return;
                 }
-                self.fsm.export.request_log_export(
+                self.fsm.export.prepare_backup(
                     &self.fsm.peer,
                     self.ctx,
                     requested,
                     force_generate_initial_snapshot,
-                    ready,
-                    callback,
+                    preparation,
                 );
             }
             CasualMessage::RaftLogExportState {
-                // TODO: 在 Peer 的 Casual Message 里面塞 peer id 是担心什么？
                 peer_id,
                 update,
+                processed,
             } => {
                 if peer_id == self.fsm.peer.peer_id() {
-                    self.fsm
-                        .peer
-                        .apply_export_update(self.ctx, update, &mut self.fsm.export);
-                }
-            }
-            CasualMessage::RaftLogExportFailed {
-                peer_id,
-                epoch_version,
-                error,
-            } => {
-                let peer = &self.fsm.peer;
-                if peer_id == peer.peer_id()
-                    && epoch_version == peer.get_preprocessed_region().get_region_epoch().version
-                {
-                    self.fsm
-                        .export
-                        .fail_log_export(peer, &mut self.ctx.export_batch, *error);
+                    self.fsm.peer.apply_export_update(self.ctx, update);
+                    if let Some(processed) = processed {
+                        self.ctx.export_batch.processed.push(processed);
+                    }
                 }
             }
         }
@@ -1697,7 +1684,7 @@ impl<'a> PeerMsgHandler<'a> {
         {
             self.fsm
                 .peer
-                .on_raft_log_export_state(self.ctx, &msg.extra_ctx, &mut self.fsm.export);
+                .on_raft_log_export_state(self.ctx, &msg.extra_ctx);
             return Ok(());
         }
 

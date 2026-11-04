@@ -957,7 +957,7 @@ impl RaftAuxWorker {
 
 fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>>) {
     if ctx.persist_readies.is_empty() && ctx.raft_wb.is_empty() {
-        ctx.export_batch.notify(&ctx.global);
+        ctx.export_batch.notify();
         return;
     }
     let raft_wb = mem::take(&mut ctx.raft_wb);
@@ -973,7 +973,7 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
         send_time: Instant::now(),
     };
     io_sender.send(Some(IoWorkerTask::IoTask(io_task))).unwrap();
-    ctx.export_batch.notify(&ctx.global);
+    ctx.export_batch.notify();
 }
 
 fn for_each_raft_wb_entry_tracker(

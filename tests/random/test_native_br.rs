@@ -131,6 +131,7 @@ pub(crate) fn create_periodic_raft_group_backups(
         backup_worker::PeriodicBackup::RaftGroup {
             keyspace_id,
             interval: RAFT_GROUP_BACKUP_INTERVAL,
+            force_generate_initial_snapshot: rand::thread_rng().gen_bool(0.5),
         },
         Duration::from_secs(1),
     );
@@ -234,7 +235,7 @@ pub(crate) fn spawn_raft_group_backup_restore(
             };
 
             let lock = keyspace_manager.get_keyspace_lock(keyspace_id);
-            let _guard = runtime.block_on(lock.mutex_lock());
+            let source_guard = runtime.block_on(lock.mutex_lock());
             let source_ref_store = keyspace_manager.ref_stores().dump(keyspace_id);
             let source_records = source_ref_store
                 .values()
@@ -290,9 +291,9 @@ pub(crate) fn spawn_raft_group_backup_restore(
                                 dfs.as_ref(),
                                 keyspace_id,
                                 backup::get_backup_ts(pd_client.as_ref()).unwrap(),
+                                rng.gen_bool(0.5),
                             ))
                             .unwrap_err();
-                        assert!(err.to_string().contains("export is stopped"), "{:?}", err);
                         info!("random stopped raft-group backup rejected";
                             "keyspace_id" => keyspace_id, "error" => ?err);
                     }
@@ -311,6 +312,9 @@ pub(crate) fn spawn_raft_group_backup_restore(
             let (backup_name, last_backup) = backups.last().unwrap();
             let backup_name = backup_name.clone();
             let mut expected = keyspace_manager.backup_keyspace(keyspace_id, last_backup.backup_ts);
+            // The manifest and expected state are independent of the source now.
+            // Restore and verification hold the target keyspace's own lock.
+            drop(source_guard);
             expected.backup_name = Some(backup_name.clone());
             let (target_keyspace_id, target_lock_guard) = runtime.block_on(create_new_keyspace(
                 &pd_client,

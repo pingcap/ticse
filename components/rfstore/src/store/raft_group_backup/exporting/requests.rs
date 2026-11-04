@@ -1,13 +1,17 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use futures::channel::oneshot;
 use kvproto::{errorpb, metapb, raft_serverpb::RegionLocalState};
 use raftstore::RegionInfoAccessor;
 use serde::{Deserialize, Serialize};
-use tikv_util::{box_err, future::paired_future_callback};
+use tikv_util::box_err;
 
-use super::control::{Control, EXPORT_CONTROL_KEY, Mode};
+use super::{
+    control::{Control, EXPORT_CONTROL_KEY, Mode},
+    state::load_export_state,
+};
 use crate::{
     Error, RaftRouter, RaftStoreRouter, Result,
     store::{Callback, CasualMessage, StoreMsg, peer_storage::load_last_peer_state},
@@ -47,6 +51,10 @@ pub struct RangeRequest {
     /// Ordered, disjoint ranges. Empty start/end keys denote negative/positive
     /// infinity, respectively.
     pub ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Backup requests refresh the initial snapshot from current durable
+    /// metadata. Export-control requests ignore this option.
+    #[serde(default)]
+    pub force_generate_initial_snapshot: bool,
 }
 
 impl RangeRequest {
@@ -85,6 +93,46 @@ impl RangeRequest {
 /// Published Region states or per-Region request-resolution failures.
 pub type BackupResults = Vec<(u64, Result<rfenginepb::RegionExport>)>;
 
+/// Per-Region publication results, independent of backup request targets.
+/// Errors describe publication work; callers decide how to return them.
+pub type FlushResults = HashMap<u64, std::result::Result<(), String>>;
+
+/// Backup coverage captured during admission and returned after preprocessing.
+#[derive(Debug)]
+pub struct BackupTarget {
+    pub(super) region: metapb::Region,
+    pub(super) peer_id: u64,
+    pub(super) index: u64,
+    // Minimum baseline requested by a force publication; ordinary backups use zero.
+    pub(super) snapshot_index: u64,
+}
+
+impl BackupTarget {
+    /// Resolves visible coverage, returning the target when publication is
+    /// needed.
+    pub(super) fn resolve(
+        self,
+        raft: &rfengine::RfEngine,
+    ) -> std::result::Result<rfenginepb::RegionExport, Self> {
+        let epoch_version = self.region.get_region_epoch().version;
+        let Some(state) = load_export_state(raft, self.peer_id).filter(|state| {
+            state.epoch_version == epoch_version
+                && state.has_initial_snapshot()
+                && state.exported_index >= self.index
+                && state.get_initial_snapshot().index >= self.snapshot_index
+        }) else {
+            return Err(self);
+        };
+        let mut export = rfenginepb::RegionExport::new();
+        export.region_id = self.region.id;
+        export.epoch_version = epoch_version;
+        export.start_key = self.region.start_key;
+        export.end_key = self.region.end_key;
+        export.set_state(state);
+        Ok(export)
+    }
+}
+
 pub(super) fn matching_peer(
     raft: &rfengine::RfEngine,
     region_peers: &std::collections::HashMap<u64, u64>,
@@ -115,68 +163,97 @@ pub(super) fn matching_peer(
     Ok((peer_id, region_state))
 }
 
-/// Prepares all local Peers before requesting one Store-wide publication.
-/// Preparation acknowledges preprocessed targets after batch writes become
-/// visible. Force requests also capture a minimum snapshot index; completion
-/// requires published snapshot and log coverage.
+enum PreparedBackup {
+    Complete(rfenginepb::RegionExport),
+    Pending(BackupTarget),
+}
+
+/// Prepares local Peers, publishes uncovered targets in one Store flush, and
+/// resolves each request against visible coverage. Targets and final errors
+/// remain owned by this caller throughout publication.
 pub async fn collect_export_states(
+    raft: &rfengine::RfEngine,
     router: RaftRouter,
     requested_regions: Vec<BackupRegion>,
     force_generate_initial_snapshot: bool,
 ) -> BackupResults {
     let mut preparations = Vec::with_capacity(requested_regions.len());
-    let mut completions = Vec::with_capacity(requested_regions.len());
     for requested in requested_regions {
         let region_id = requested.region_id;
-        let (ready, preparation) = paired_future_callback();
-        let (callback, completion) = paired_future_callback();
+        let (preparation, prepared) = oneshot::channel();
         router.send_casual_msg(
             region_id,
-            CasualMessage::ExportRaftGroupBackup {
+            CasualMessage::PrepareRaftGroupBackup {
                 requested,
                 force_generate_initial_snapshot,
-                ready,
-                callback,
+                preparation,
             },
         );
-        preparations.push(async move { preparation.await.ok().map(|()| region_id) });
-        completions.push(async move {
-            let result = completion.await.unwrap_or_else(|err| {
-                Err(box_err!(
-                    "failed to wait for region {} export: {}",
-                    region_id,
-                    err
-                ))
-            });
+        preparations.push(async move {
+            let result = prepared
+                .await
+                .unwrap_or_else(|err| {
+                    Err(box_err!(
+                        "failed to prepare region {} export: {}",
+                        region_id,
+                        err
+                    ))
+                })
+                .map(|target| match target.resolve(raft) {
+                    Ok(export) => PreparedBackup::Complete(export),
+                    Err(target) => PreparedBackup::Pending(target),
+                });
             (region_id, result)
         });
     }
-    // A dropped preparation belongs to a waiter that already completed or
-    // failed. Its completion carries the result, without requiring a flush.
-    let regions = futures::future::join_all(preparations)
-        .await
-        .into_iter()
-        .flatten()
+    // Resolve already covered targets as each preparation arrives, independently
+    // of slower Peers. Only uncovered targets participate in the flush.
+    let preparations = futures::future::join_all(preparations).await;
+    let regions = preparations
+        .iter()
+        .filter_map(|(id, result)| matches!(result, Ok(PreparedBackup::Pending(_))).then_some(*id))
         .collect::<Vec<_>>();
-    if !regions.is_empty() {
+    let publication = if regions.is_empty() {
+        None
+    } else {
+        let (completion, published) = oneshot::channel();
         router.send_store_msg(StoreMsg::FlushRaftGroupBackup {
             regions,
             force_generate_initial_snapshot,
+            completion,
         });
-    }
-    futures::future::join_all(completions).await
-}
-
-/// Rotates each Region's initial snapshot using its latest durable metadata.
-/// Covered snapshot indexes succeed without forcing a flush or publication.
-pub async fn rotate_initial_snapshots(
-    router: RaftRouter,
-    regions: Vec<BackupRegion>,
-) -> Vec<(u64, std::result::Result<(), errorpb::Error>)> {
-    collect_export_states(router, regions, true)
-        .await
+        Some(published.await)
+    };
+    preparations
         .into_iter()
-        .map(|(id, result)| (id, result.map(|_| ()).map_err(errorpb::Error::from)))
+        .map(|(region_id, result)| {
+            let result = result.and_then(|prepared| match prepared {
+                PreparedBackup::Complete(export) => Ok(export),
+                PreparedBackup::Pending(target) => target.resolve(raft).map_err(|target| {
+                    // Another publication or gossip may satisfy this target even if
+                    // this flush failed. Resolve coverage before considering its error.
+                    let message = match publication
+                        .as_ref()
+                        .expect("pending targets require a flush")
+                    {
+                        Ok(results) => results
+                            .get(&region_id)
+                            .and_then(|result| result.as_ref().err())
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                "publication did not establish requested coverage".to_owned()
+                            }),
+                        Err(error) => format!("failed to wait for publication: {error}"),
+                    };
+                    Error::ExportNotReady {
+                        region_id,
+                        peer_id: target.peer_id,
+                        message,
+                    }
+                }),
+            });
+            (region_id, result)
+        })
         .collect()
 }
 
@@ -207,13 +284,13 @@ pub async fn set_export_enabled(
                     }
                     .encode(),
                 );
-                let (callback, future) = tikv_util::future::paired_future_callback();
+                let (completion, future) = oneshot::channel();
                 router.send_store_msg(StoreMsg::ProposeEngineChangeSet {
                     region_id: requested.region_id,
                     cs,
                     expected_region_epoch: Some(state.get_region().get_region_epoch().clone()),
                     callback: Callback::write(Box::new(move |response| {
-                        callback(response.response)
+                        let _ = completion.send(response.response);
                     })),
                 });
                 let mut response = future.await.map_err(|err| {
@@ -233,6 +310,8 @@ pub async fn set_export_enabled(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use raft::StateRole;
     use raftstore::RegionInfo;
 
@@ -242,8 +321,11 @@ mod tests {
     fn test_backup_publication_waits_for_all_preparations_and_carries_force_option() {
         use std::{collections::BTreeSet, time::Duration};
 
-        use crate::store::PeerMsg;
+        use crate::store::{PeerMsg, initial_region};
         for force in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let raft = super::super::open_test_raft(dir.path());
+            let request_raft = raft.clone();
             let (peer_tx, peers) = crate::raft_router_peer_channel(8);
             let (store_tx, store) = tikv_util::mpsc::unbounded();
             let router = RaftRouter::new(peer_tx, store_tx);
@@ -253,17 +335,16 @@ mod tests {
             });
             let coordinator = std::thread::spawn(move || {
                 futures::executor::block_on(collect_export_states(
+                    &request_raft,
                     router,
                     requested.to_vec(),
                     force,
                 ))
             });
-            let mut callbacks = Vec::new();
             for index in 0..2 {
                 let (id, message) = peers.recv_timeout(Duration::from_secs(3)).unwrap();
-                let PeerMsg::CasualMessage(CasualMessage::ExportRaftGroupBackup {
-                    ready,
-                    callback,
+                let PeerMsg::CasualMessage(CasualMessage::PrepareRaftGroupBackup {
+                    preparation,
                     force_generate_initial_snapshot,
                     ..
                 }) = *message
@@ -271,8 +352,14 @@ mod tests {
                     panic!("expected backup preparation")
                 };
                 assert_eq!(force_generate_initial_snapshot, force);
-                ready(());
-                callbacks.push((id, callback));
+                preparation
+                    .send(Ok(BackupTarget {
+                        region: initial_region(1, id, id),
+                        peer_id: id,
+                        index: 10,
+                        snapshot_index: 0,
+                    }))
+                    .unwrap();
                 if index == 0 {
                     store.try_recv().unwrap_err();
                 }
@@ -280,6 +367,7 @@ mod tests {
             let StoreMsg::FlushRaftGroupBackup {
                 regions,
                 force_generate_initial_snapshot,
+                completion,
             } = store.recv_timeout(Duration::from_secs(3)).unwrap()
             else {
                 panic!("expected one Store publication")
@@ -289,15 +377,120 @@ mod tests {
                 regions.into_iter().collect::<BTreeSet<_>>(),
                 BTreeSet::from([11, 13])
             );
-            for (region_id, callback) in callbacks {
-                callback(Ok(rfenginepb::RegionExport {
-                    region_id,
+
+            // Coverage from another publication still satisfies a request when this flush
+            // fails.
+            let mut wb = rfengine::WriteBatch::new();
+            super::super::write_export_state(
+                &mut wb,
+                11,
+                &initial_region(1, 11, 11),
+                &rfenginepb::RegionExportState {
+                    epoch_version: 1,
+                    exported_index: 10,
+                    initial_snapshot: Some(rfenginepb::InitialSnapshot::default()).into(),
                     ..Default::default()
-                }));
-            }
-            assert_eq!(coordinator.join().unwrap().len(), 2);
+                },
+            );
+            raft.write(wb).unwrap();
+            completion
+                .send(Arc::new(FlushResults::from([
+                    (11, Err("publication failed".to_owned())),
+                    (13, Err("publication failed".to_owned())),
+                ])))
+                .unwrap();
+            let results = coordinator.join().unwrap();
+            assert_eq!(
+                results[0].1.as_ref().unwrap().get_state().exported_index,
+                10
+            );
+            assert!(
+                matches!(&results[1].1, Err(Error::ExportNotReady { message, .. }) if message == "publication failed")
+            );
             store.try_recv().unwrap_err();
         }
+    }
+
+    #[test]
+    fn test_backup_resolves_completed_targets_while_other_regions_prepare() {
+        use crate::store::{PeerMsg, initial_region};
+        let dir = tempfile::tempdir().unwrap();
+        let raft = super::super::open_test_raft(dir.path());
+        let region = initial_region(1, 11, 11);
+        let mut wb = rfengine::WriteBatch::new();
+        super::super::write_export_state(
+            &mut wb,
+            11,
+            &region,
+            &rfenginepb::RegionExportState {
+                epoch_version: 1,
+                exported_index: 10,
+                initial_snapshot: Some(rfenginepb::InitialSnapshot::default()).into(),
+                ..Default::default()
+            },
+        );
+        raft.write(wb).unwrap();
+        let (peer_tx, peers) = crate::raft_router_peer_channel(8);
+        let (store_tx, store) = tikv_util::mpsc::unbounded();
+        let router = RaftRouter::new(peer_tx, store_tx);
+        let requested = [11, 13].map(|region_id| BackupRegion {
+            region_id,
+            epoch_version: 1,
+        });
+        futures::executor::block_on(async {
+            let coordinator = collect_export_states(&raft, router, requested.to_vec(), false);
+            futures::pin_mut!(coordinator);
+            assert!(futures::poll!(coordinator.as_mut()).is_pending());
+            let mut preparations = Vec::new();
+            for _ in 0..2 {
+                let (id, message) = peers.try_recv().unwrap();
+                let PeerMsg::CasualMessage(CasualMessage::PrepareRaftGroupBackup {
+                    preparation,
+                    ..
+                }) = *message
+                else {
+                    panic!("expected backup preparation")
+                };
+                preparations.push((id, preparation));
+            }
+            // A covered target resolves while another Peer is still preparing.
+            let (id, preparation) = preparations.remove(0);
+            assert_eq!(id, 11);
+            preparation
+                .send(Ok(BackupTarget {
+                    region: region.clone(),
+                    peer_id: 11,
+                    index: 10,
+                    snapshot_index: 0,
+                }))
+                .unwrap();
+            assert!(futures::poll!(coordinator.as_mut()).is_pending());
+
+            // Later state changes leave the already resolved result intact.
+            let mut wb = rfengine::WriteBatch::new();
+            super::super::write_export_state(
+                &mut wb,
+                11,
+                &region,
+                &rfenginepb::RegionExportState {
+                    epoch_version: 2,
+                    ..Default::default()
+                },
+            );
+            raft.write(wb).unwrap();
+            let (id, preparation) = preparations.pop().unwrap();
+            assert_eq!(id, 13);
+            preparation
+                .send(Err(Error::RegionNotFound(13, None)))
+                .unwrap();
+            let results = coordinator.await;
+            assert_eq!(
+                results[0].1.as_ref().unwrap().get_state().exported_index,
+                10
+            );
+            assert!(matches!(results[1].1, Err(Error::RegionNotFound(13, None))));
+            store.try_recv().unwrap_err();
+        });
     }
 
     #[test]
@@ -329,6 +522,7 @@ mod tests {
                 (b"b".to_vec(), b"c".to_vec()),
                 (b"f".to_vec(), b"t".to_vec()),
             ],
+            force_generate_initial_snapshot: false,
         };
         let selected = request.local_leader_regions(&accessor).unwrap();
         assert_eq!(
@@ -345,6 +539,7 @@ mod tests {
             let request = RangeRequest {
                 cluster_id: 42,
                 ranges,
+                force_generate_initial_snapshot: false,
             };
             let selected = request.local_leader_regions(&accessor).unwrap();
             assert_eq!(
@@ -374,6 +569,7 @@ mod tests {
             let request = RangeRequest {
                 cluster_id: 42,
                 ranges,
+                force_generate_initial_snapshot: false,
             };
             request.local_leader_regions(&accessor).unwrap_err();
         }

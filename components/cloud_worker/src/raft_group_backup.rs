@@ -191,7 +191,7 @@ async fn run(
                             client.set_export_enabled(keyspace, enabled).await.map(|_| ())
                         }
                         Action::Backup => {
-                            backup_worker.instant_raft_group_backup(keyspace).await.map(|_| ())
+                            backup_worker.instant_raft_group_backup(keyspace, false).await.map(|_| ())
                         }
                     };
                     (keyspace, action, result)

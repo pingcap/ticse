@@ -548,9 +548,10 @@ Restore replays directly in the keyspace pipeline's temporary KVEngine
   on Stores to tolerate topology changes independently of PD's leader view. The
   worker and Store protocols must be upgraded together. Publication still
   requires exact, gap-free Region coverage.
-- Explicit snapshot rotation is a backup publication with forced snapshot
-  selection. Already-covered snapshot indexes are successful no-ops. Rotation
-  preserves existing manifests and replay tails, without forcing a data flush.
+- Backup requests choose whether to force initial-snapshot generation from
+  durable metadata. Already-covered snapshot indexes are successful no-ops.
+  Forced generation preserves existing manifests and replay tails, without
+  forcing a data flush.
   Stopped export requires an explicit mode change.
 - Region identity belongs beside the group-scoped export state. Restore must
   validate the selected snapshot against that identity before replay. Snapshot

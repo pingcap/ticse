@@ -92,8 +92,7 @@ fn test_future_export_state_gossip_preserves_published_progress_and_gc_fence() {
     future.mut_unknown_fields().add_varint(4, 127);
     let mut data = exporting::RAFT_LOG_EXPORT_STATE_PREFIX.to_vec();
     data.extend_from_slice(&future.write_to_bytes().unwrap());
-    fsm.peer
-        .on_raft_log_export_state(&mut ctx, &data, &mut fsm.export);
+    fsm.peer.on_raft_log_export_state(&mut ctx, &data);
     let retained = exporting::load_ready_export_state(&ctx.global.engines.raft, 103, 42).unwrap();
     assert_eq!(retained, published);
     assert_eq!(fsm.peer.export_fence(Some(&retained)), 42);

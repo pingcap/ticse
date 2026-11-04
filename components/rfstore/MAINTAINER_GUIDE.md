@@ -518,8 +518,10 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
   cross the existing main/aux result boundary to StoreFsm.
 - Store-wide batching amortizes publication across Regions. A backup flush waits
   for all local preparations so per-Peer scheduling cannot fragment its
-  publication. The traffic budget measures new preprocessed commits; historical
-  tails exposed by enable, restart, or leader change join the next publication.
+  publication. Preparation ends at preprocessed visibility; the caller retains
+  targets, checks coverage, and returns final errors. The traffic budget measures
+  new preprocessed commits; historical tails exposed by enable, restart, or leader
+  change join the next publication.
 - Checksum zero-allocation permits allocations whose total size is fixed at
   compile time. If checksum processing requires input-dependent allocations
   before production, replace application checksums with objstorage file-level
@@ -529,9 +531,9 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
   verification. Segment cluster/store IDs are debug provenance reserved for
   future use; readers must not validate them.
 - Publication owns initial-snapshot selection and generation. Backup-triggered
-  publications carry a per-Region force option; explicit rotation uses the same
-  request and completion path. A covered snapshot index is a successful no-op.
-  Rotation preserves the published replay tail and never forces a data flush.
+  publications carry a per-Region force option. A covered snapshot index is a
+  successful no-op. Forced snapshot generation preserves the published replay
+  tail and never forces a data flush.
   Snapshot restore and Peer destruction proceed independently of export.
   GC reaching the exported index preserves the next replay entry, so ordinary
   flushes retain the initial snapshot while Region identity stays stable.
@@ -539,7 +541,8 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
   Snapshot references become visible only after segment publication. They use a
   segment ID and zero-based entry ordinal, independently of Region identity or
   the snapshot's Raft index. Upload retries reuse encoded bytes and object IDs.
-  Completion releases the Store slot independently of Peer installation.
+  Upload completion releases the Store slot independently of Peer installation.
+  Flush results wait for publication updates to cross each Peer's batch boundary.
 - Export-state versions gate gossip compatibility only, preserving local state
   and its GC fence when a peer sends a future version. Compatible field additions
   keep the version; a bump requires older gossip readers to skip the state.
@@ -553,10 +556,13 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
   compared by Raft index. Metadata sequence only deduplicates metadata changes;
   advancing it beyond persisted data must not skip ordinary replay writes.
 - Leadership gates new backup requests, while admitted requests survive leader
-  transfer within the same version. Version changes invalidate pending requests;
-  completion rechecks the version after batch writes. Published coverage satisfies
-  a request independently of which publication produced it. Callbacks run
-  off the Raft loop, including for batches containing no writes.
+  transfer within the same version. Version changes invalidate preparations and
+  the caller's final coverage check. Existing published coverage satisfies a
+  request independently of its flush result. Preparation results and publication
+  acknowledgments follow batch visibility, including batches containing no writes.
+  Coverage reads and response construction stay on the request future, off the
+  Raft loop. Publication failures report their own results to flush callers;
+  retries continue independently of the caller's final response.
 - State installation uses rfengine's in-memory `apply`. Log GC persists progress
   together with truncation, so recovery cannot retain truncation ahead of export
   progress. Installation retries GC waiting on the fence using the selected

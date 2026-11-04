@@ -1423,7 +1423,7 @@ fn test_raft_group_backup_publishes_once_per_store_for_all_regions() {
         REGION_COUNT
     );
     runtime
-        .block_on(backup_worker.instant_raft_group_backup(SOURCE_KEYSPACE_ID))
+        .block_on(backup_worker.instant_raft_group_backup(SOURCE_KEYSPACE_ID, false))
         .unwrap();
 
     // A partial Region range returns a full export on its leader Store.
@@ -1435,6 +1435,7 @@ fn test_raft_group_backup_publishes_once_per_store_for_all_regions() {
         let request = rfstore::store::raft_group_backup::exporting::RangeRequest {
             cluster_id: pd_client.get_cluster_id().unwrap(),
             ranges: vec![(encode_bytes(&source_key(1)), encode_bytes(&source_key(2)))],
+            force_generate_initial_snapshot: false,
         };
         for store in get_all_stores_except_tiflash_async(pd_client.as_ref(), true)
             .await
@@ -1483,8 +1484,12 @@ fn test_raft_group_backup_publishes_once_per_store_for_all_regions() {
     // backups for independent restore verification.
     for round in 1..=BACKUP_ROUNDS {
         client.put_kv(0..DATA_LEN, &source_key, |_| vec![round; 64]);
+        let force_generate_initial_snapshot = rand::thread_rng().gen_bool(0.5);
         let backup = runtime
-            .block_on(backup_worker.instant_raft_group_backup(SOURCE_KEYSPACE_ID))
+            .block_on(
+                backup_worker
+                    .instant_raft_group_backup(SOURCE_KEYSPACE_ID, force_generate_initial_snapshot),
+            )
             .unwrap();
         let mut counts = HashMap::default();
         for segment in read_segments() {

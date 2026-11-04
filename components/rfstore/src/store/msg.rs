@@ -12,6 +12,7 @@ use std::{
 };
 
 use cloud_encryption::EncryptionState;
+use futures::channel::oneshot;
 use health_controller::{InspectFactor, LatencyInspector};
 use kvengine::{
     FilePrepareType,
@@ -232,10 +233,12 @@ impl ApplyMsg {
 
 pub enum StoreMsg {
     Tick,
-    /// Publish a backup request after all of its local targets are ready.
+    /// Publishes local Regions and returns publication results after Peer
+    /// updates become visible. The caller retains its backup targets.
     FlushRaftGroupBackup {
         regions: Vec<u64>,
         force_generate_initial_snapshot: bool,
+        completion: oneshot::Sender<Arc<exporting::FlushResults>>,
     },
     /// Release the Store's publication slot after all objects are durable.
     RaftLogExportPublished,
@@ -767,20 +770,17 @@ pub enum CasualMessage {
         current_size: u64,
         callback: Callback,
     },
-    ExportRaftGroupBackup {
+    PrepareRaftGroupBackup {
         requested: exporting::BackupRegion,
         force_generate_initial_snapshot: bool,
-        ready: tikv_util::callback::Callback<()>,
-        callback: tikv_util::callback::Callback<crate::Result<rfenginepb::RegionExport>>,
+        preparation: oneshot::Sender<crate::Result<exporting::BackupTarget>>,
     },
     RaftLogExportState {
         peer_id: u64,
         update: rfenginepb::RegionExportState,
-    },
-    RaftLogExportFailed {
-        peer_id: u64,
-        epoch_version: u64,
-        error: Box<crate::Error>,
+        /// Acknowledges processing after batch visibility for an explicit
+        /// flush.
+        processed: Option<oneshot::Sender<()>>,
     },
 }
 
@@ -851,14 +851,11 @@ impl fmt::Debug for CasualMessage {
             CasualMessage::ForceSwitchMemTable { .. } => {
                 write!(fmt, "manual flush")
             }
-            CasualMessage::ExportRaftGroupBackup { requested, .. } => {
-                write!(fmt, "export committed logs for {}", requested.region_id)
+            CasualMessage::PrepareRaftGroupBackup { requested, .. } => {
+                write!(fmt, "prepare raft-group backup for {}", requested.region_id)
             }
             CasualMessage::RaftLogExportState { peer_id, .. } => {
                 write!(fmt, "update raft log export state for peer {peer_id}")
-            }
-            CasualMessage::RaftLogExportFailed { peer_id, .. } => {
-                write!(fmt, "raft log export failed for peer {peer_id}")
             }
         }
     }

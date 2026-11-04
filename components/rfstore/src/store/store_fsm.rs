@@ -1771,7 +1771,7 @@ pub(crate) struct StoreFsm {
     last_unreachable_report: HashMap<u64, Instant>,
     pub(crate) stopped: bool,
     pub(crate) export_requests: exporting::PublicationRequests,
-    export_flush_requested: bool,
+    export_flushes: Vec<futures::channel::oneshot::Sender<Arc<exporting::FlushResults>>>,
     export_target_size: usize,
     export_publication: Option<Arc<()>>,
 }
@@ -1787,7 +1787,7 @@ impl StoreFsm {
             last_unreachable_report: HashMap::new(),
             stopped: false,
             export_requests: Default::default(),
-            export_flush_requested: false,
+            export_flushes: Vec::new(),
             export_target_size: usize::try_from(cfg.raft_log_export_segment_size.0).unwrap(),
             export_publication: None,
         }
@@ -1799,11 +1799,11 @@ impl StoreFsm {
     pub(crate) fn publish_export(&mut self, ctx: &StoreContext) {
         if self.export_publication.is_some()
             || (self.export_requests.bytes < self.export_target_size
-                && !self.export_flush_requested)
+                && self.export_flushes.is_empty())
         {
             return;
         }
-        self.export_flush_requested = false;
+        let flushes = std::mem::take(&mut self.export_flushes);
         let requests = std::mem::take(&mut self.export_requests);
         let regions = requests
             .regions
@@ -1825,12 +1825,17 @@ impl StoreFsm {
             })
             .collect::<Vec<_>>();
         if regions.is_empty() {
+            let results = Arc::new(exporting::FlushResults::new());
+            for completion in flushes {
+                let _ = completion.send(results.clone());
+            }
             return;
         }
         let publication = Arc::new(());
         let task = exporting::worker::Task {
             regions,
             publication: Arc::downgrade(&publication),
+            flushes,
         };
         match ctx.global.raft_log_export_scheduler.schedule_force(task) {
             Ok(()) => self.export_publication = Some(publication),
@@ -1868,6 +1873,7 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::FlushRaftGroupBackup {
                 regions,
                 force_generate_initial_snapshot,
+                completion,
             } => {
                 for region in regions {
                     *self
@@ -1877,7 +1883,7 @@ impl<'a> StoreMsgHandler<'a> {
                         .entry(region)
                         .or_default() |= force_generate_initial_snapshot;
                 }
-                self.store.export_flush_requested = true;
+                self.store.export_flushes.push(completion);
             }
             StoreMsg::RaftLogExportPublished => {
                 self.store.export_publication = None;

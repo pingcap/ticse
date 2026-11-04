@@ -3444,11 +3444,9 @@ impl StatusServer {
     }
 
     fn raft_group_backup_regions(
-        body: &[u8],
+        request: &exporting::RangeRequest,
         ctx: &StatusContext,
     ) -> std::result::Result<(u64, Vec<metapb::Region>), Response<Body>> {
-        let request: exporting::RangeRequest = serde_json::from_slice(body)
-            .map_err(|_| make_response(StatusCode::BAD_REQUEST, "Bad request body"))?;
         let store_id = Self::validate_backup_cluster_id(&ctx.rfengine, request.cluster_id)?;
         let regions = request
             .local_leader_regions(&ctx.region_info_accessor)
@@ -3481,7 +3479,11 @@ impl StatusServer {
         ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let body = hyper::body::to_bytes(req.into_body()).await?;
-        let (store_id, regions) = match Self::raft_group_backup_regions(&body, &ctx) {
+        let request: exporting::RangeRequest = match serde_json::from_slice(&body) {
+            Ok(request) => request,
+            Err(_) => return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body")),
+        };
+        let (store_id, regions) = match Self::raft_group_backup_regions(&request, &ctx) {
             Ok(selected) => selected,
             Err(response) => return Ok(response),
         };
@@ -3489,7 +3491,13 @@ impl StatusServer {
             .into_iter()
             .map(|region| exporting::BackupRegion::from_region(&region))
             .collect();
-        let results = exporting::collect_export_states(ctx.router.clone(), requested, false).await;
+        let results = exporting::collect_export_states(
+            &ctx.rfengine,
+            ctx.router.clone(),
+            requested,
+            request.force_generate_initial_snapshot,
+        )
+        .await;
         let mut response = RaftGroupBackupResponse::new();
         for (region_id, result) in results {
             let mut region_result = RegionExportResult::new();
@@ -3517,7 +3525,11 @@ impl StatusServer {
         enabled: bool,
     ) -> hyper::Result<Response<Body>> {
         let body = hyper::body::to_bytes(req.into_body()).await?;
-        let (_, regions) = match Self::raft_group_backup_regions(&body, &ctx) {
+        let request: exporting::RangeRequest = match serde_json::from_slice(&body) {
+            Ok(request) => request,
+            Err(_) => return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body")),
+        };
+        let (_, regions) = match Self::raft_group_backup_regions(&request, &ctx) {
             Ok(selected) => selected,
             Err(response) => return Ok(response),
         };
@@ -3528,23 +3540,6 @@ impl StatusServer {
         let results =
             exporting::set_export_enabled(&ctx.rfengine, ctx.router.clone(), &requested, enabled)
                 .await;
-        Ok(Self::raft_group_backup_control_response(regions, results))
-    }
-
-    async fn rotate_raft_group_backup_initial_snapshots(
-        req: Request<Body>,
-        ctx: StatusContext,
-    ) -> hyper::Result<Response<Body>> {
-        let body = hyper::body::to_bytes(req.into_body()).await?;
-        let (_, regions) = match Self::raft_group_backup_regions(&body, &ctx) {
-            Ok(selected) => selected,
-            Err(response) => return Ok(response),
-        };
-        let requested = regions
-            .iter()
-            .map(exporting::BackupRegion::from_region)
-            .collect();
-        let results = exporting::rotate_initial_snapshots(ctx.router.clone(), requested).await;
         Ok(Self::raft_group_backup_control_response(regions, results))
     }
 
@@ -4710,9 +4705,6 @@ impl StatusServer {
                             }
                             (Method::POST, "/raft-group-backup/disable") => {
                                 Self::set_raft_group_backup_export_enabled(req, ctx, false).await
-                            }
-                            (Method::POST, "/raft-group-backup/rotate-initial-snapshots") => {
-                                Self::rotate_raft_group_backup_initial_snapshots(req, ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/track_wal_progress") => {
                                 Self::rfengine_track_wal_progress(req, &ctx.rfengine).await

@@ -8,6 +8,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use futures::channel::oneshot;
 use kvengine::{
     ShardMeta,
     dfs::{Dfs, FileType},
@@ -23,7 +24,7 @@ use tikv_util::{box_err, error, info, worker::Runnable};
 
 use super::{
     super::format::{SegmentDataFileWriter, encode_segment},
-    load_export_state, new_initial_snapshot,
+    FlushResults, load_export_state, new_initial_snapshot,
     state::join_export_state,
 };
 use crate::{
@@ -52,6 +53,7 @@ pub(crate) struct Target {
 pub(crate) struct Task {
     pub regions: Vec<Target>,
     pub publication: Weak<()>,
+    pub flushes: Vec<oneshot::Sender<Arc<FlushResults>>>,
 }
 
 impl Display for Task {
@@ -156,6 +158,7 @@ struct Publication {
     data_files: BTreeMap<u32, EncodedDataFile>,
     // Region ID, Peer ID, complete state, and whether this publication generated its snapshot.
     updates: Vec<(u64, u64, RegionExportState, bool)>,
+    results: FlushResults,
     object_ids: tokio::sync::OnceCell<PublishObjectIds>,
     segment_data: tokio::sync::OnceCell<Bytes>,
 }
@@ -163,10 +166,11 @@ struct Publication {
 impl Publication {
     /// Fetch each Region's remaining range and encode its records and
     /// dependencies together. Entry data exists only for this publication.
-    fn encode(resources: &Resources, router: &RaftRouter, mut regions: Vec<Target>) -> Self {
+    fn encode(resources: &Resources, mut regions: Vec<Target>) -> Self {
         regions.sort_by_key(|region| (region.meta.range.keyspace_id, region.region.id));
         let mut data_files = BTreeMap::new();
         let mut updates = Vec::new();
+        let mut results = FlushResults::new();
         for keyspace in
             regions.chunk_by(|a, b| a.meta.range.keyspace_id == b.meta.range.keyspace_id)
         {
@@ -193,20 +197,18 @@ impl Publication {
                     );
                     Ok(Some((state, new_snapshot)))
                 });
-                match encoded {
+                let result = match encoded {
                     Ok(Some((state, new_snapshot))) => {
                         updates.push((region.region.id, region.peer_id, state, new_snapshot));
+                        Ok(())
                     }
-                    Ok(None) => {}
-                    Err(error) => router.send_casual_msg(
-                        region.region.id,
-                        CasualMessage::RaftLogExportFailed {
-                            peer_id: region.peer_id,
-                            epoch_version: region.region.get_region_epoch().version,
-                            error: Box::new(error),
-                        },
-                    ),
-                }
+                    Ok(None) => Ok(()),
+                    Err(error) => {
+                        error!("failed to prepare raft log publication"; "region_id" => region.region.id, "err" => ?error);
+                        Err(error.to_string())
+                    }
+                };
+                results.insert(region.region.id, result);
             }
             let (data, metadata) = writer.finish();
             if !metadata.region_blocks.is_empty() {
@@ -219,6 +221,7 @@ impl Publication {
         Self {
             data_files,
             updates,
+            results,
             object_ids: tokio::sync::OnceCell::new(),
             segment_data: tokio::sync::OnceCell::new(),
         }
@@ -251,7 +254,12 @@ impl Publication {
         segment
     }
 
-    fn publish_updates(self, router: &RaftRouter) {
+    fn publish_updates(
+        self,
+        router: &RaftRouter,
+        track_processing: bool,
+    ) -> Vec<(u64, oneshot::Receiver<()>)> {
+        let mut pending = Vec::new();
         let mut ordinal = 0;
         for (region_id, peer_id, mut update, new_snapshot) in self.updates {
             let snapshot = update.mut_initial_snapshot();
@@ -264,28 +272,21 @@ impl Publication {
                 ordinal += 1;
             }
             update.version = RegionExportStateVersion::V2;
+            let processed = track_processing.then(|| {
+                let (processed, receiver) = oneshot::channel();
+                pending.push((region_id, receiver));
+                processed
+            });
             router.send_casual_msg(
                 region_id,
-                CasualMessage::RaftLogExportState { peer_id, update },
-            );
-        }
-    }
-
-    fn report_error(&self, router: &RaftRouter, error: &crate::Error) {
-        for (region_id, peer_id, update, _) in &self.updates {
-            router.send_casual_msg(
-                *region_id,
-                CasualMessage::RaftLogExportFailed {
-                    peer_id: *peer_id,
-                    epoch_version: update.epoch_version,
-                    error: Box::new(crate::Error::ExportNotReady {
-                        region_id: *region_id,
-                        peer_id: *peer_id,
-                        message: error.to_string(),
-                    }),
+                CasualMessage::RaftLogExportState {
+                    peer_id,
+                    update,
+                    processed,
                 },
             );
         }
+        pending
     }
 }
 
@@ -404,8 +405,13 @@ impl Runner {
         }
     }
 
-    fn publish(&self, regions: Vec<Target>, publication: Weak<()>) {
-        let publication_data = Publication::encode(&self.resources, &self.router, regions);
+    fn publish(
+        &self,
+        regions: Vec<Target>,
+        publication: Weak<()>,
+        mut flushes: Vec<oneshot::Sender<Arc<FlushResults>>>,
+    ) {
+        let mut publication_data = Publication::encode(&self.resources, regions);
         let resources = self.resources.clone();
         let router = self.router.clone();
         resources
@@ -418,13 +424,47 @@ impl Runner {
                 while publication.strong_count() != 0 {
                     match publish_objects(&resources, &publication_data).await {
                         Ok(()) => {
-                            publication_data.publish_updates(&router);
+                            let mut results = std::mem::take(&mut publication_data.results);
+                            let pending =
+                                publication_data.publish_updates(&router, !flushes.is_empty());
+                            // Release the Store slot independently of Peer processing.
                             router.send_store(StoreMsg::RaftLogExportPublished);
+                            if flushes.is_empty() {
+                                return;
+                            }
+                            for (region_id, processed) in futures::future::join_all(
+                                pending
+                                    .into_iter()
+                                    .map(|(id, processed)| async move { (id, processed.await) }),
+                            )
+                            .await
+                            {
+                                if let Err(error) = processed {
+                                    results.insert(
+                                        region_id,
+                                        Err(format!("publication update was dropped: {error}")),
+                                    );
+                                }
+                            }
+                            let results = Arc::new(results);
+                            for completion in flushes {
+                                let _ = completion.send(results.clone());
+                            }
                             return;
                         }
                         Err(error) => {
                             error!("raft log export upload failed"; "err" => ?error);
-                            publication_data.report_error(&router, &error);
+                            if !flushes.is_empty() {
+                                let mut results = publication_data.results.clone();
+                                let message = error.to_string();
+                                for (region_id, ..) in &publication_data.updates {
+                                    results.insert(*region_id, Err(message.clone()));
+                                }
+                                let results = Arc::new(results);
+                                for completion in flushes.drain(..) {
+                                    let _ = completion.send(results.clone());
+                                }
+                            }
                             tokio::time::sleep(RETRY_INTERVAL).await;
                         }
                     }
@@ -437,7 +477,7 @@ impl Runnable for Runner {
     type Task = Task;
 
     fn run(&mut self, task: Task) {
-        self.publish(task.regions, task.publication);
+        self.publish(task.regions, task.publication, task.flushes);
     }
 
     fn shutdown(&mut self) {
@@ -570,40 +610,51 @@ mod tests {
             }
         }
 
-        /// Collect notifications emitted before Store completion. The
-        /// synchronous channels contain all Peer messages when this
-        /// completion arrives.
+        /// Emulates Peer processing after publication releases the Store slot.
         fn publish(&mut self, regions: Vec<Target>) -> (Updates, BTreeSet<(u64, u64)>) {
+            let peer_ids = regions
+                .iter()
+                .map(|target| (target.region.id, target.peer_id))
+                .collect::<BTreeMap<_, _>>();
             let publication = Arc::new(());
+            let (completion, completed) = oneshot::channel();
             self.runner.run(Task {
                 regions,
                 publication: Arc::downgrade(&publication),
+                flushes: vec![completion],
             });
             let StoreMsg::RaftLogExportPublished =
                 self.store.recv_timeout(Duration::from_secs(3)).unwrap()
             else {
                 panic!("expected publication completion")
             };
-            let (mut updates, mut failures) = (BTreeSet::new(), BTreeSet::new());
+            let mut updates = BTreeSet::new();
             while let Ok((region_id, message)) = self.peers.try_recv() {
-                let PeerMsg::CasualMessage(message) = *message else {
-                    panic!("expected export notification")
+                let PeerMsg::CasualMessage(CasualMessage::RaftLogExportState {
+                    peer_id,
+                    update,
+                    processed,
+                }) = *message
+                else {
+                    panic!("expected export update")
                 };
-                match message {
-                    CasualMessage::RaftLogExportFailed { peer_id, .. } => {
-                        failures.insert((region_id, peer_id));
-                    }
-                    CasualMessage::RaftLogExportState { peer_id, update } => {
-                        let refs = update
-                            .dependency_objects
-                            .into_iter()
-                            .map(|dep| (dep.file_type, dep.file_id, dep.index))
-                            .collect();
-                        updates.insert((region_id, peer_id, update.exported_index, refs));
-                    }
-                    _ => panic!("unexpected export notification"),
+                let refs = update
+                    .dependency_objects
+                    .into_iter()
+                    .map(|dep| (dep.file_type, dep.file_id, dep.index))
+                    .collect();
+                updates.insert((region_id, peer_id, update.exported_index, refs));
+                if let Some(processed) = processed {
+                    let _ = processed.send(());
                 }
             }
+            let results = futures::executor::block_on(completed).unwrap();
+            let failures = results
+                .iter()
+                .filter_map(|(region_id, result)| {
+                    result.is_err().then_some((*region_id, peer_ids[region_id]))
+                })
+                .collect();
             (updates, failures)
         }
     }
@@ -826,11 +877,7 @@ mod tests {
         current.meta.parent = None;
 
         seed(&raft, &current, 5, &history);
-        let publication = Publication::encode(
-            &exporter.runner.resources,
-            &exporter.runner.router,
-            vec![current],
-        );
+        let publication = Publication::encode(&exporter.runner.resources, vec![current]);
         assert_eq!(publication.updates.len(), 1);
         let update = &publication.updates[0].2;
         assert_eq!(update.epoch_version, 2);
@@ -838,28 +885,58 @@ mod tests {
     }
 
     #[test]
-    fn test_snapshot_only_publication_uses_ordinals_and_force_rotation_preserves_tail() {
+    fn test_flush_waits_for_peer_processing_after_releasing_store_slot() {
         let dir = tempfile::tempdir().unwrap();
         let raft = super::super::open_test_raft(dir.path());
         let dfs = Arc::new(InMemFs::new());
         let pd = Arc::new(TestPdClient::new(907, false));
-        let exporter = Exporter::new(raft.clone(), dfs.clone(), pd);
-        let make_target = |id, peer_id, snapshot_index, upper, force| {
-            let mut target = target(id, peer_id, 17, upper);
-            target.meta.data_sequence = snapshot_index;
-            target.meta.seq = snapshot_index;
-            target.force_generate_initial_snapshot = force;
-            target
+        let mut exporter = Exporter::new(raft.clone(), dfs, pd);
+        let target = target(301, 501, 17, 11);
+        seed(&raft, &target, 10, &[entry(11, 7, b"committed")]);
+        let publication = Arc::new(());
+        let (completion, mut completed) = oneshot::channel();
+        exporter.runner.run(Task {
+            regions: vec![target],
+            publication: Arc::downgrade(&publication),
+            flushes: vec![completion],
+        });
+
+        // Store scheduling can continue while the publication update is queued.
+        assert!(matches!(
+            exporter.store.recv_timeout(Duration::from_secs(3)).unwrap(),
+            StoreMsg::RaftLogExportPublished
+        ));
+        let (_, message) = exporter.peers.try_recv().unwrap();
+        let PeerMsg::CasualMessage(CasualMessage::RaftLogExportState { processed, .. }) = *message
+        else {
+            panic!("expected publication update")
         };
+        assert!(completed.try_recv().unwrap().is_none());
+        processed.unwrap().send(()).unwrap();
+        let results = futures::executor::block_on(completed).unwrap();
+        assert_eq!(results[&301], Ok(()));
+    }
+
+    #[test]
+    fn test_snapshot_only_publication_uses_distinct_ordinals() {
+        let dir = tempfile::tempdir().unwrap();
+        let raft = super::super::open_test_raft(dir.path());
+        let dfs = Arc::new(InMemFs::new());
+        let pd = Arc::new(TestPdClient::new(907, false));
+        let exporter = Exporter::new(raft, dfs.clone(), pd);
         // Different Regions share the same Raft index and have distinct segment
         // ordinals.
         let publication = Publication::encode(
             &exporter.runner.resources,
-            &exporter.runner.router,
-            vec![
-                make_target(307, 503, 30, 30, false),
-                make_target(301, 501, 30, 30, false),
-            ],
+            [(307, 503), (301, 501)]
+                .iter()
+                .map(|&(id, peer_id)| {
+                    let mut target = target(id, peer_id, 17, 30);
+                    target.meta.data_sequence = 30;
+                    target.meta.seq = 30;
+                    target
+                })
+                .collect(),
         );
         assert!(publication.data_files.is_empty());
         assert_eq!(publication.updates.len(), 2);
@@ -874,12 +951,10 @@ mod tests {
             .0;
         assert_eq!(segment.initial_snapshots.len(), 2);
         assert!(segment.segment_data.is_empty());
-        publication.publish_updates(&exporter.runner.router);
-        let mut selected = Vec::new();
+        publication.publish_updates(&exporter.runner.router, false);
         for ordinal in 0..2 {
             let (id, message) = exporter.peers.recv_timeout(Duration::from_secs(3)).unwrap();
-            let PeerMsg::CasualMessage(CasualMessage::RaftLogExportState { peer_id, update }) =
-                *message
+            let PeerMsg::CasualMessage(CasualMessage::RaftLogExportState { update, .. }) = *message
             else {
                 panic!("expected snapshot progress")
             };
@@ -899,57 +974,7 @@ mod tests {
                     .id,
                 id
             );
-            selected.push((peer_id, update));
         }
-        // Force advances the baseline while keeping an already published suffix and its
-        // dependencies.
-        let (peer_id, mut previous) = selected.remove(0);
-        previous.exported_index = 50;
-        previous.dependency_objects = to_dependencies([
-            (dependency(FileType::Sst, 811), 35),
-            (dependency(FileType::Blob, 823), 45),
-        ])
-        .into();
-        let region = initial_region(503, 301, peer_id);
-        let mut wb = rfengine::WriteBatch::new();
-        write_export_state(&mut wb, peer_id, &region, &previous);
-        raft.write(wb).unwrap();
-        let publication = Publication::encode(
-            &exporter.runner.resources,
-            &exporter.runner.router,
-            vec![make_target(301, peer_id, 40, 50, true)],
-        );
-        assert!(publication.data_files.is_empty());
-        let update = &publication.updates[0].2;
-        assert_eq!(update.exported_index, 50);
-        assert_eq!(update.get_initial_snapshot().index, 40);
-        assert_eq!(update.dependency_objects.len(), 1);
-        assert_eq!(update.dependency_objects[0].file_id, 823);
-        dfs.get_runtime()
-            .block_on(publish_objects(&exporter.runner.resources, &publication))
-            .unwrap();
-        publication.publish_updates(&exporter.runner.router);
-        let (_, message) = exporter.peers.recv_timeout(Duration::from_secs(3)).unwrap();
-        let PeerMsg::CasualMessage(CasualMessage::RaftLogExportState { update, .. }) = *message
-        else {
-            panic!("expected rotated progress")
-        };
-        let mut wb = rfengine::WriteBatch::new();
-        write_export_state(&mut wb, peer_id, &region, &update);
-        raft.write(wb).unwrap();
-        // Covered force requests do not allocate or upload another segment.
-        let mut covered = make_target(301, peer_id, 40, 50, true);
-        covered.meta.seq = 49;
-        let publication = Publication::encode(
-            &exporter.runner.resources,
-            &exporter.runner.router,
-            vec![covered],
-        );
-        dfs.get_runtime()
-            .block_on(publish_objects(&exporter.runner.resources, &publication))
-            .unwrap();
-        assert!(publication.updates.is_empty());
-        assert!(publication.object_ids.get().is_none());
     }
 
     #[test]

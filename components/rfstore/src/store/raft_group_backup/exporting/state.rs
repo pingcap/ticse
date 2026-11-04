@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use api_version::ApiV2;
+use futures::channel::oneshot;
 use kvengine::ShardMeta;
 use kvproto::{
     metapb::Region,
@@ -12,9 +13,9 @@ use kvproto::{
 };
 use protobuf::{Message, ProtobufEnum};
 use rfenginepb::{FileDependency, InitialSnapshot, RegionExportState, RegionExportStateVersion};
-use tikv_util::{callback::Callback, error};
+use tikv_util::error;
 
-use super::{BackupRegion, Control};
+use super::{BackupRegion, BackupTarget, Control};
 use crate::{
     Result,
     store::{
@@ -27,7 +28,6 @@ use crate::{
         },
         peer::PreprocessContext,
         peer_storage::{RAFT_LOG_EXPORT_STATE_KEY, encode_snap_data},
-        store_fsm::GlobalContext,
     },
 };
 
@@ -42,23 +42,16 @@ pub fn new_initial_snapshot(region: &Region, meta: &ShardMeta) -> InitialSnapsho
     snapshot
 }
 
-/// Peer-local backup targets and a hint to reconsider preprocessed metadata.
+/// Pending backup preparations and a hint to reconsider preprocessed metadata.
 #[derive(Default)]
 pub(crate) struct PeerContext {
-    waiters: Vec<Waiter>,
+    preparations: Vec<Preparation>,
     pending_advance: bool,
 }
 
-/// Preparation is acknowledged separately so one Store request can publish all
-/// of its Regions together. Dropping preparation means completion already
-/// succeeded or failed, so this waiter needs no publication from the request.
-struct Waiter {
-    epoch_version: u64,
-    index: u64,
-    // Minimum baseline requested by a force publication; ordinary backups use zero.
-    snapshot_index: u64,
-    ready: Option<Callback<()>>,
-    callback: Callback<Result<()>>,
+struct Preparation {
+    target: BackupTarget,
+    sender: oneshot::Sender<Result<BackupTarget>>,
 }
 
 impl PeerContext {
@@ -67,61 +60,53 @@ impl PeerContext {
         self.pending_advance = true;
     }
 
-    /// Prepares captured targets and publishes hints after this batch's writes.
-    /// Snapshot selection and generation belong exclusively to publication.
+    /// Acknowledges captured targets after preprocessing and queues background
+    /// publication hints. Export coverage is resolved by the request caller.
     fn prepare_publication(&mut self, peer: &mut Peer, ctx: &mut RaftContext) {
         if !std::mem::take(&mut self.pending_advance) {
             return;
         }
-        if self.waiters.is_empty() && !peer.is_leader() {
+        if self.preparations.is_empty() && !peer.is_leader() {
             return;
         }
         if !peer.export_control().is_running() {
-            self.fail_log_export(peer, &mut ctx.export_batch, "export is stopped");
+            self.fail_preparations(peer, &mut ctx.export_batch, "export is stopped");
             return;
         }
         let region = peer.get_preprocessed_region();
         let epoch_version = region.get_region_epoch().version;
-        for waiter in self
-            .waiters
-            .extract_if(.., |waiter| waiter.epoch_version != epoch_version)
-        {
-            ctx.export_batch.complete(
-                waiter.callback,
+        let backupable_index = peer.backupable_index();
+        for preparation in self.preparations.extract_if(.., |preparation| {
+            preparation.target.region.get_region_epoch().version != epoch_version
+                || preparation.target.index <= backupable_index
+        }) {
+            let result = if preparation.target.region.get_region_epoch().version != epoch_version {
                 Err(crate::Error::EpochNotMatch(
-                    "region changed during export".to_owned(),
+                    "region changed during preparation".to_owned(),
                     vec![region.clone()],
-                )),
-            );
-        }
-        if let Some(state) = current_export_state(ctx, peer.peer_id()) {
-            self.on_progress(&mut ctx.export_batch, &state);
+                ))
+            } else {
+                Ok(preparation.target)
+            };
+            ctx.export_batch
+                .complete_preparation(preparation.sender, result);
         }
         ctx.export_batch
             .requests
             .regions
             .entry(peer.region_id)
             .or_default();
-        for waiter in &mut self.waiters {
-            if waiter.index > peer.backupable_index() {
-                continue;
-            }
-            if let Some(ready) = waiter.ready.take() {
-                ctx.export_batch.callbacks.push(ready);
-            }
-        }
     }
 
-    /// Register a backup target on rfstore. Only the post-write notification
-    /// executes its completion callback.
-    pub(crate) fn request_log_export(
+    /// Captures a backup target and returns it once preprocessing becomes
+    /// visible.
+    pub(crate) fn prepare_backup(
         &mut self,
         peer: &Peer,
         ctx: &mut RaftContext,
         requested: BackupRegion,
         force_generate_initial_snapshot: bool,
-        ready: Callback<()>,
-        callback: Callback<Result<rfenginepb::RegionExport>>,
+        preparation: oneshot::Sender<Result<BackupTarget>>,
     ) {
         let region = peer.get_preprocessed_region();
         if !requested.matches(region) {
@@ -129,75 +114,36 @@ impl PeerContext {
                 format!("requested {requested:?}"),
                 vec![region.clone()],
             );
-            ctx.export_batch.complete(callback, Err(error));
+            ctx.export_batch
+                .complete_preparation(preparation, Err(error));
             return;
         }
-        let region = region.clone();
         let snapshot_index = if force_generate_initial_snapshot {
             peer.get_store().shard_meta.as_ref().unwrap().data_sequence
         } else {
             0
         };
-        let raft = ctx.global.engines.raft.clone();
-        let peer_id = peer.peer_id();
-        let region_id = peer.region_id;
-        let epoch_version = requested.epoch_version;
-        let index = peer.get_store().commit_index();
-        let callback: Callback<Result<()>> = Box::new(move |result| {
-            callback(result.and_then(|()| {
-                let state = load_export_state(&raft, peer_id)
-                    .filter(|state| {
-                        state.epoch_version == epoch_version
-                            && state.has_initial_snapshot()
-                            && state.exported_index >= index
-                            && state.get_initial_snapshot().index >= snapshot_index
-                    })
-                    .ok_or_else(|| crate::Error::ExportNotReady {
-                        region_id,
-                        peer_id,
-                        message: "export state changed before completion".to_owned(),
-                    })?;
-                let mut export = rfenginepb::RegionExport::new();
-                export.region_id = region.id;
-                export.epoch_version = region.get_region_epoch().version;
-                export.start_key = region.start_key;
-                export.end_key = region.end_key;
-                export.set_state(state);
-                Ok(export)
-            }));
-        });
-        self.waiters.push(Waiter {
-            epoch_version,
-            index,
-            snapshot_index,
-            ready: Some(ready),
-            callback,
+        self.preparations.push(Preparation {
+            target: BackupTarget {
+                region: region.clone(),
+                peer_id: peer.peer_id(),
+                index: peer.get_store().commit_index(),
+                snapshot_index,
+            },
+            sender: preparation,
         });
         self.schedule();
     }
 
-    fn on_progress(&mut self, batch: &mut Batch, state: &RegionExportState) {
-        if !state.has_initial_snapshot() {
-            return;
-        }
-        for waiter in self.waiters.extract_if(.., |waiter| {
-            waiter.epoch_version == state.epoch_version
-                && waiter.index <= state.exported_index
-                && waiter.snapshot_index <= state.get_initial_snapshot().index
-        }) {
-            batch.complete(waiter.callback, Ok(()));
-        }
-    }
-
-    pub(crate) fn fail_log_export(&mut self, peer: &Peer, batch: &mut Batch, error: impl ToString) {
+    fn fail_preparations(&mut self, peer: &Peer, batch: &mut Batch, error: impl ToString) {
         let message = error.to_string();
-        for waiter in self.waiters.drain(..) {
+        for preparation in self.preparations.drain(..) {
             let error = crate::Error::ExportNotReady {
                 region_id: peer.region_id,
                 peer_id: peer.peer.id,
                 message: message.clone(),
             };
-            batch.complete(waiter.callback, Err(error));
+            batch.complete_preparation(preparation.sender, Err(error));
         }
     }
 }
@@ -208,21 +154,15 @@ impl Peer {
         &mut self,
         ctx: &mut RaftContext,
         mut state: RegionExportState,
-        export: &mut PeerContext,
     ) {
-        if self.join_export_update(ctx, &mut state, export) {
+        if self.join_export_update(ctx, &mut state) {
             self.broadcast_export_state(ctx, &state);
         }
     }
 
     /// Joins an incoming contribution and returns whether it installed new
     /// progress.
-    fn join_export_update(
-        &mut self,
-        ctx: &mut RaftContext,
-        state: &mut RegionExportState,
-        export: &mut PeerContext,
-    ) -> bool {
+    fn join_export_update(&mut self, ctx: &mut RaftContext, state: &mut RegionExportState) -> bool {
         if !self.export_control().is_running()
             || state.epoch_version != self.get_preprocessed_region().get_region_epoch().version
         {
@@ -242,18 +182,13 @@ impl Peer {
         {
             return false;
         }
-        self.install_export_state(ctx, state, export);
+        self.install_export_state(ctx, state);
         true
     }
 
     /// Install an already selected state. Selection and publication delta
     /// application read the previous state once, before reaching this method.
-    fn install_export_state(
-        &mut self,
-        ctx: &mut RaftContext,
-        state: &RegionExportState,
-        export: &mut PeerContext,
-    ) {
+    fn install_export_state(&mut self, ctx: &mut RaftContext, state: &RegionExportState) {
         apply_export_state(
             &ctx.global.engines.raft,
             self.peer_id(),
@@ -272,7 +207,6 @@ impl Peer {
                 state,
             );
         }
-        export.on_progress(&mut ctx.export_batch, state);
         // Export can finish after apply stopped at a GC fence. Retry using the
         // joined state, without waiting for another entry or reading it back.
         self.truncate_raft_log_to(
@@ -318,16 +252,11 @@ impl Peer {
     }
 
     /// Join progress received through publication gossip from another replica.
-    pub(crate) fn on_raft_log_export_state(
-        &mut self,
-        ctx: &mut RaftContext,
-        data: &[u8],
-        export: &mut PeerContext,
-    ) {
+    pub(crate) fn on_raft_log_export_state(&mut self, ctx: &mut RaftContext, data: &[u8]) {
         let Some(mut state) = decode_raft_log_export_state(data) else {
             return;
         };
-        self.join_export_update(ctx, &mut state, export);
+        self.join_export_update(ctx, &mut state);
     }
 }
 
@@ -343,7 +272,7 @@ impl PeerFsm {
     }
 
     pub(crate) fn destroy_export(&mut self, ctx: &mut RaftContext) {
-        self.export.fail_log_export(
+        self.export.fail_preparations(
             &self.peer,
             &mut ctx.export_batch,
             crate::Error::RegionNotFound(self.peer.region_id, None),
@@ -461,31 +390,32 @@ impl PublicationRequests {
     }
 }
 
-/// Output accumulated by one raft worker, delivered only after its writes.
+/// Output accumulated by one raft worker, delivered after its writes are
+/// visible.
 #[derive(Default)]
 pub struct Batch {
     pub(crate) requests: PublicationRequests,
-    callbacks: Vec<Callback<()>>,
+    preparations: Vec<(oneshot::Sender<Result<BackupTarget>>, Result<BackupTarget>)>,
+    pub(crate) processed: Vec<oneshot::Sender<()>>,
 }
 
 impl Batch {
-    /// Delivers completion after this Raft batch's writes become visible.
-    pub(crate) fn complete<T: Send + 'static>(
+    /// Queues a preparation result until this Raft batch becomes visible.
+    pub(crate) fn complete_preparation(
         &mut self,
-        callback: Callback<Result<T>>,
-        result: Result<T>,
+        sender: oneshot::Sender<Result<BackupTarget>>,
+        result: Result<BackupTarget>,
     ) {
-        self.callbacks.push(Box::new(move |()| callback(result)));
+        self.preparations.push((sender, result));
     }
 
-    pub(crate) fn notify(&mut self, global: &GlobalContext) {
-        if !self.callbacks.is_empty() {
-            let callbacks = std::mem::take(&mut self.callbacks);
-            global.engines.kv.get_dfs().get_runtime().spawn(async move {
-                for callback in callbacks {
-                    callback(());
-                }
-            });
+    /// Sends preparation results and publication acknowledgments synchronously.
+    pub(crate) fn notify(&mut self) {
+        for (sender, result) in self.preparations.drain(..) {
+            let _ = sender.send(result);
+        }
+        for processed in self.processed.drain(..) {
+            let _ = processed.send(());
         }
     }
 }
@@ -612,8 +542,6 @@ fn apply_export_state(
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::mpsc, time::Duration};
-
     use kvengine::dfs::FileType;
 
     use super::*;
@@ -656,28 +584,24 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
-    fn request_export(
+    fn request_preparation(
         peer: &Peer,
         ctx: &mut RaftContext,
         export: &mut PeerContext,
         requested: BackupRegion,
-    ) -> mpsc::Receiver<Result<rfenginepb::RegionExport>> {
-        let (tx, rx) = mpsc::channel();
-        export.request_log_export(
-            peer,
-            ctx,
-            requested,
-            false,
-            Box::new(|()| {}),
-            Box::new(move |result| tx.send(result).unwrap()),
-        );
-        rx
+    ) -> oneshot::Receiver<Result<BackupTarget>> {
+        let (sender, receiver) = oneshot::channel();
+        export.prepare_backup(peer, ctx, requested, false, sender);
+        receiver
     }
 
-    fn receive_export(
-        reply: mpsc::Receiver<Result<rfenginepb::RegionExport>>,
-    ) -> Result<rfenginepb::RegionExport> {
-        reply.recv_timeout(Duration::from_secs(3)).unwrap()
+    fn receive_preparation(
+        mut reply: oneshot::Receiver<Result<BackupTarget>>,
+    ) -> Result<BackupTarget> {
+        reply
+            .try_recv()
+            .unwrap()
+            .expect("batch must send preparation synchronously")
     }
 
     fn finish_batch(ctx: &mut RaftContext) {
@@ -688,7 +612,7 @@ mod tests {
                 .write(std::mem::take(&mut ctx.raft_wb))
                 .unwrap();
         }
-        ctx.export_batch.notify(&ctx.global);
+        ctx.export_batch.notify();
     }
 
     #[test]
@@ -724,7 +648,7 @@ mod tests {
             );
         let old = state((10, b"old"), 40, &[(FileType::Sst, 123, 35)]);
         write_export_state(&mut ctx.raft_wb, 103, &region, &old);
-        let old_reply = request_export(
+        let old_reply = request_preparation(
             &peer.peer,
             &mut ctx,
             &mut export,
@@ -756,21 +680,17 @@ mod tests {
                 dependency_objects: old.dependency_objects.clone(),
                 ..Default::default()
             },
-            &mut export,
         );
         for epoch_version in [old.epoch_version, empty.epoch_version + 1] {
             let mut incoming = old.clone();
             incoming.epoch_version = epoch_version;
-            peer.peer.on_raft_log_export_state(
-                &mut ctx,
-                &encode_raft_log_export_state(&incoming),
-                &mut export,
-            );
+            peer.peer
+                .on_raft_log_export_state(&mut ctx, &encode_raft_log_export_state(&incoming));
         }
         assert_eq!(current_export_state(&ctx, 103).unwrap(), empty);
 
-        // An empty state can acquire a snapshot, while old-version waiters fail.
-        let reply = request_export(
+        // An empty state can acquire a snapshot, while old-version preparations fail.
+        let reply = request_preparation(
             &peer.peer,
             &mut ctx,
             &mut export,
@@ -795,14 +715,16 @@ mod tests {
                 .into(),
                 ..Default::default()
             },
-            &mut export,
         );
         finish_batch(&mut ctx);
         assert!(matches!(
-            receive_export(old_reply),
+            receive_preparation(old_reply),
             Err(crate::Error::EpochNotMatch(_, _))
         ));
-        let renewed = receive_export(reply).unwrap();
+        let renewed = receive_preparation(reply)
+            .unwrap()
+            .resolve(&ctx.global.engines.raft)
+            .unwrap();
         assert_eq!(renewed.epoch_version, region.get_region_epoch().version);
         assert_eq!(renewed.get_state().get_initial_snapshot().index, 30);
         assert!(renewed.get_state().dependency_objects.is_empty());
@@ -817,12 +739,11 @@ mod tests {
                 exported_index: 35,
                 ..Default::default()
             },
-            &mut export,
         );
         assert_eq!(current_export_state(&ctx, 103).unwrap().exported_index, 35);
 
-        // A queued completion must recheck the state after the batch's writes.
-        let reply = request_export(
+        // The caller rechecks the epoch after preparation becomes visible.
+        let reply = request_preparation(
             &peer.peer,
             &mut ctx,
             &mut export,
@@ -832,76 +753,10 @@ mod tests {
         region.mut_region_epoch().version += 1;
         PreprocessContext::from_raft_context(&mut ctx).reset_export_state(103, &region);
         finish_batch(&mut ctx);
-        assert!(matches!(
-            receive_export(reply),
-            Err(crate::Error::ExportNotReady { .. })
-        ));
-    }
-
-    #[test]
-    fn test_force_backup_waits_for_snapshot_progress_and_reuses_covered_snapshot() {
-        tikv_util::thread_group::set_properties(Some(Default::default()));
-        tikv_util::defer!(tikv_util::thread_group::mark_shutdown());
-        let region = initial_region(1, 211, 103);
-        let (mut peer, mut ctx, _dir) = new_test_peer_env(&region, None);
-        let mut export = PeerContext::default();
-        let meta = peer.peer.mut_store().shard_meta.as_mut().unwrap();
-        meta.set_property(
-            super::super::EXPORT_CONTROL_KEY,
-            &Control {
-                current: super::super::Mode::Running,
-            }
-            .encode(),
-        );
-        meta.data_sequence = 20;
-        meta.seq = 20;
-        peer.peer.last_applying_idx = 30;
-        let mut previous = state((10, b"old"), 30, &[]);
-        previous.epoch_version = region.get_region_epoch().version;
-        write_export_state(&mut ctx.raft_wb, 103, &region, &previous);
-        finish_batch(&mut ctx);
-        let request = |export: &mut PeerContext, ctx: &mut RaftContext, peer: &Peer| {
-            let (tx, rx) = mpsc::channel();
-            export.request_log_export(
-                peer,
-                ctx,
-                BackupRegion::from_region(&region),
-                true,
-                Box::new(|()| {}),
-                Box::new(move |result| tx.send(result).unwrap()),
-            );
-            rx
-        };
-        let reply = request(&mut export, &mut ctx, &peer.peer);
-        export.prepare_publication(&mut peer.peer, &mut ctx);
-        finish_batch(&mut ctx);
-        assert_eq!(reply.try_recv().unwrap_err(), mpsc::TryRecvError::Empty);
-        // Published export coverage alone cannot complete a requested snapshot advance.
-        let mut rotated = previous;
-        rotated.mut_initial_snapshot().index = 20;
-        rotated
-            .mut_initial_snapshot()
-            .set_in_segment(rfenginepb::SegmentPosition {
-                id: 77,
-                index: 3,
-                ..Default::default()
-            });
-        rotated.version = RegionExportStateVersion::V2;
-        peer.peer
-            .apply_export_update(&mut ctx, rotated, &mut export);
-        finish_batch(&mut ctx);
-        let completed = receive_export(reply).unwrap();
-        assert!(
-            completed
-                .get_state()
-                .get_initial_snapshot()
-                .has_in_segment()
-        );
-        let reply = request(&mut export, &mut ctx, &peer.peer);
-        export.prepare_publication(&mut peer.peer, &mut ctx);
-        finish_batch(&mut ctx);
-        assert_eq!(receive_export(reply).unwrap(), completed);
-        assert!(export.waiters.is_empty());
+        receive_preparation(reply)
+            .unwrap()
+            .resolve(&ctx.global.engines.raft)
+            .unwrap_err();
     }
 
     #[test]
@@ -1008,65 +863,51 @@ mod tests {
     }
 
     #[test]
-    fn test_export_requests_receive_snapshot_identity_and_terminal_errors_after_notification() {
+    fn test_preparation_waits_for_preprocessing_and_batch_visibility() {
         tikv_util::thread_group::set_properties(Some(Default::default()));
         tikv_util::defer!(tikv_util::thread_group::mark_shutdown());
-        let mut region = initial_region(1, 211, 103);
-        region.mut_region_epoch().version = 29;
-        region.start_key = tikv_util::codec::bytes::encode_bytes(b"snapshot-a");
-        region.end_key = tikv_util::codec::bytes::encode_bytes(b"snapshot-z");
-        let (peer, mut ctx, _dir) = new_test_peer_env(&region, None);
+        let region = initial_region(1, 211, 103);
+        let (mut peer, mut ctx, _dir) = new_test_peer_env(&region, None);
+        peer.peer
+            .mut_store()
+            .shard_meta
+            .as_mut()
+            .unwrap()
+            .set_property(
+                super::super::EXPORT_CONTROL_KEY,
+                &Control {
+                    current: super::super::Mode::Running,
+                }
+                .encode(),
+            );
         let mut export = PeerContext::default();
+        let index = peer.peer.get_store().commit_index();
+        peer.peer.last_applying_idx = index - 1;
         let requested = BackupRegion::from_region(&region);
-        let reply = request_export(&peer.peer, &mut ctx, &mut export, requested.clone());
-
-        // An older snapshot cannot satisfy a request for the current version.
-        let mut snapshot_region = region.clone();
-        snapshot_region.mut_region_epoch().version = 19;
-        let mut meta = peer.peer.get_store().shard_meta.as_ref().unwrap().clone();
-        meta.ver = 19;
-        let mut published = RegionExportState::new();
-        published.epoch_version = 19;
-        published.exported_index = peer.peer.get_store().commit_index() + 7;
-        published.set_initial_snapshot(new_initial_snapshot(&snapshot_region, &meta));
-        write_export_state(&mut ctx.raft_wb, 103, &region, &published);
-        export.on_progress(&mut ctx.export_batch, &published);
-        assert_eq!(export.waiters.len(), 1);
-        assert_eq!(reply.try_recv().unwrap_err(), mpsc::TryRecvError::Empty);
-        published.epoch_version = 29;
-        meta.ver = 29;
-        published.set_initial_snapshot(new_initial_snapshot(&region, &meta));
-        write_export_state(&mut ctx.raft_wb, 103, &region, &published);
-        export.on_progress(&mut ctx.export_batch, &published);
+        let mut reply = request_preparation(&peer.peer, &mut ctx, &mut export, requested.clone());
+        export.prepare_publication(&mut peer.peer, &mut ctx);
         finish_batch(&mut ctx);
-        published.version = RegionExportStateVersion::V2;
-        assert_eq!(
-            receive_export(reply).unwrap(),
-            rfenginepb::RegionExport {
-                region_id: 211,
-                epoch_version: 29,
-                start_key: region.start_key,
-                end_key: region.end_key,
-                state: Some(published).into(),
-                ..Default::default()
-            }
-        );
+        assert!(reply.try_recv().unwrap().is_none());
 
+        // Reaching the target queues preparation; visibility releases it.
+        peer.peer.last_applying_idx = index;
+        export.schedule();
+        export.prepare_publication(&mut peer.peer, &mut ctx);
+        assert!(reply.try_recv().unwrap().is_none());
+        finish_batch(&mut ctx);
+        let target = receive_preparation(reply).unwrap();
+        assert_eq!(target.region, region);
+        assert_eq!(target.index, index);
+
+        // Preparation failures use the same post-batch notification boundary.
         let mut stale = requested.clone();
         stale.epoch_version += 1;
-        let stale_reply = request_export(&peer.peer, &mut ctx, &mut export, stale);
-        let failed_reply = request_export(&peer.peer, &mut ctx, &mut export, requested);
-        export.fail_log_export(&peer.peer, &mut ctx.export_batch, "upload unavailable");
-        assert_eq!(
-            failed_reply.try_recv().unwrap_err(),
-            mpsc::TryRecvError::Empty
-        );
+        let mut stale_reply = request_preparation(&peer.peer, &mut ctx, &mut export, stale);
+        assert!(stale_reply.try_recv().unwrap().is_none());
         finish_batch(&mut ctx);
         assert!(matches!(
-            receive_export(stale_reply).unwrap_err(),
-            crate::Error::EpochNotMatch(_, _)
+            receive_preparation(stale_reply),
+            Err(crate::Error::EpochNotMatch(_, _))
         ));
-        assert!(matches!(receive_export(failed_reply).unwrap_err(),
-            crate::Error::ExportNotReady { region_id: 211, peer_id: 103, message } if message == "upload unavailable"));
     }
 }

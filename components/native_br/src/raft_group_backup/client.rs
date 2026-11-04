@@ -78,10 +78,23 @@ impl RaftGroupBackupClient {
 
     /// Collects a complete keyspace checkpoint and publishes its manifest.
     /// The caller owns timestamp selection and backup-name ordering.
-    pub async fn backup(&self, dfs: &dyn Dfs, keyspace_id: u32, backup_ts: u64) -> Result<String> {
+    /// The force option refreshes snapshots from durable metadata without
+    /// forcing a data flush; already covered snapshot indexes are reused.
+    pub async fn backup(
+        &self,
+        dfs: &dyn Dfs,
+        keyspace_id: u32,
+        backup_ts: u64,
+        force_generate_initial_snapshot: bool,
+    ) -> Result<String> {
         let begin = Instant::now();
         let candidates = self
-            .request_keyspace(keyspace_id, &BackupOperation)
+            .request_keyspace(
+                keyspace_id,
+                &BackupOperation {
+                    force_generate_initial_snapshot,
+                },
+            )
             .await?
             .into_iter()
             .map(|(_, export)| export)
@@ -91,6 +104,7 @@ impl RaftGroupBackupClient {
         info!("raft-group backup done";
             "cluster_id" => self.cluster_id,
             "keyspace_id" => keyspace_id, "backup_ts" => backup_ts,
+            "force_generate_initial_snapshot" => force_generate_initial_snapshot,
             "path" => &backup_key, "takes" => ?begin.saturating_elapsed());
         Ok(backup_key)
     }
@@ -111,21 +125,11 @@ impl RaftGroupBackupClient {
             .map(|(region, ())| region.id)
             .collect())
     }
-
-    /// Rotates initial snapshots from durable metadata, returning Region IDs
-    /// in range order. Unchanged metadata succeeds without forcing a flush.
-    /// A timeout may leave partial changes; repeated requests are safe.
-    pub async fn rotate_initial_snapshots(&self, keyspace_id: u32) -> Result<Vec<u64>> {
-        Ok(self
-            .request_keyspace(keyspace_id, &ControlOperation::RotateInitialSnapshots)
-            .await?
-            .into_iter()
-            .map(|(region, ())| region.id)
-            .collect())
-    }
 }
 
-struct BackupOperation;
+struct BackupOperation {
+    force_generate_initial_snapshot: bool,
+}
 
 #[async_trait]
 impl RangeOperation for BackupOperation {
@@ -138,7 +142,12 @@ impl RangeOperation for BackupOperation {
     ) -> Result<Vec<(metapb::Region, RegionExport)>> {
         let response = async {
             let body = context
-                .request_store(store, "/raft-group-backup/backup", ranges)
+                .request_store(
+                    store,
+                    "/raft-group-backup/backup",
+                    ranges,
+                    self.force_generate_initial_snapshot,
+                )
                 .await?;
             let mut response = RaftGroupBackupResponse::new();
             response
@@ -186,7 +195,6 @@ impl RangeOperation for BackupOperation {
 enum ControlOperation {
     Enable,
     Disable,
-    RotateInitialSnapshots,
 }
 
 #[async_trait]
@@ -201,13 +209,9 @@ impl RangeOperation for ControlOperation {
         let (operation, path) = match self {
             Self::Enable => ("enable", "/raft-group-backup/enable"),
             Self::Disable => ("disable", "/raft-group-backup/disable"),
-            Self::RotateInitialSnapshots => (
-                "rotate_initial_snapshots",
-                "/raft-group-backup/rotate-initial-snapshots",
-            ),
         };
         let response = async {
-            let body = context.request_store(store, path, ranges).await?;
+            let body = context.request_store(store, path, ranges, false).await?;
             let results =
                 serde_json::from_slice::<Vec<(u64, std::result::Result<Vec<u8>, Vec<u8>>)>>(&body)
                     .map_err(|err| Error::RangeRequestFailed(err.to_string()))?;
@@ -285,10 +289,12 @@ impl RaftGroupBackupClient {
         store: &Store,
         path: &str,
         ranges: &[(Vec<u8>, Vec<u8>)],
+        force_generate_initial_snapshot: bool,
     ) -> Result<Bytes> {
         let request = exporting::RangeRequest {
             cluster_id: self.cluster_id,
             ranges: ranges.to_vec(),
+            force_generate_initial_snapshot,
         };
         let uri = self
             .security_mgr
