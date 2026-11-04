@@ -124,7 +124,14 @@ pub fn execute_show_columnar(args: ShowColumnarArgs) {
 
         println!("[Table {}]", table_id);
         println!("  is_common_handle: {}", schema.is_common_handle());
-        if let Some(last) = columnar.get_table_last_handle(table_id) {
+        let last_handle = match columnar.get_table_last_handle(table_id) {
+            Ok(handle) => handle,
+            Err(err) => {
+                eprintln!("failed to read metadata for table {}: {}", table_id, err);
+                return;
+            }
+        };
+        if let Some(last) = last_handle {
             println!(
                 "  last_handle_raw: {}",
                 log_wrappers::hex_encode_upper(last.as_slice())

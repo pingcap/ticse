@@ -105,19 +105,35 @@ impl TableOffsets {
         self.index_offsets.push(index_end_offset as u32);
     }
 
-    pub(crate) fn parse(mut buf: &[u8], num_tables: u32) -> Self {
+    pub(crate) fn parse(mut buf: &[u8], num_tables: u32) -> crate::table::Result<Self> {
+        use crate::table::{Error, columnar::columnar::check_metadata_size};
+
+        let size = Self::compute_size(num_tables as usize);
+        check_metadata_size(size)?;
+        if num_tables == 0 || buf.len() != size {
+            return Err(Error::InvalidFileSize);
+        }
         let mut table_offsets = TableOffsets::new();
         for _ in 0..num_tables {
             let table_id = buf.get_i64_le();
             let packs_offset = buf.get_u32_le();
             let index_offset = buf.get_u32_le();
+            if table_offsets
+                .table_ids
+                .last()
+                .is_some_and(|&id| id >= table_id)
+                || packs_offset <= *table_offsets.packs_offsets.last().unwrap()
+                || index_offset <= *table_offsets.index_offsets.last().unwrap()
+            {
+                return Err(Error::InvalidFileSize);
+            }
             table_offsets.push(table_id, packs_offset as usize, index_offset as usize);
         }
-        table_offsets
+        Ok(table_offsets)
     }
 
     pub(crate) fn compute_size(num_tables: usize) -> usize {
-        num_tables * 16
+        num_tables.saturating_mul(16)
     }
 
     pub(crate) fn write_to(&self, buf: &mut Vec<u8>) {

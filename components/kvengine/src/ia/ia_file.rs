@@ -236,19 +236,23 @@ impl IaFile {
         from_ia_region: bool,
     ) -> Result<Self> {
         let footer_data = table_meta_file.read_footer(ColumnarFileFooter::compute_size())?;
-        let footer = ColumnarFileFooter::parse(&footer_data);
+        let footer = ColumnarFileFooter::parse(&footer_data)?;
         let meta_size = table_meta_file.size();
-        let table_offsets_size = TableOffsets::compute_size(footer.number_tables as usize) as u64;
-        let table_offsets_offset =
-            meta_size - ColumnarFileFooter::compute_size() as u64 - table_offsets_size;
+        let (property_offset, table_offsets_offset) = footer.metadata_offsets(meta_size)?;
+        let table_offsets_size = TableOffsets::compute_size(footer.number_tables as usize);
         let table_offsets_data =
-            table_meta_file.read_table_meta(table_offsets_offset, table_offsets_size as usize)?;
-        let table_offsets = TableOffsets::parse(&table_offsets_data, footer.number_tables);
-        let table_meta_off = table_offsets.index_offset() as u64;
+            table_meta_file.read_table_meta(table_offsets_offset, table_offsets_size)?;
+        let table_offsets = TableOffsets::parse(&table_offsets_data, footer.number_tables)?;
+        if u64::from(*table_offsets.index_offsets.last().unwrap()) != property_offset {
+            return Err(Error::InvalidFileSize);
+        }
+        let table_meta_off = u64::from(table_offsets.index_offset());
         let segment_size = mgr.segment_size();
         let mut f = Self {
             id,
-            size: table_meta_off + meta_size,
+            size: table_meta_off
+                .checked_add(meta_size)
+                .ok_or(Error::InvalidFileSize)?,
             ftype: FileType::Columnar,
             table_meta_off,
             segment_offsets: vec![],
@@ -262,12 +266,15 @@ impl IaFile {
             let mut builder = SegmentOffsetsBuilder::new(segment_size as u64);
             for i in 0..footer.number_tables {
                 let (idx_start, idx_end) = table_offsets.get_index_range(i as usize);
-                let table_index_data = f.read_table_meta(
-                    table_meta_off + idx_start as u64,
-                    (idx_end - idx_start) as usize,
-                )?;
+                let len = (idx_end - idx_start) as usize;
+                crate::table::columnar::check_metadata_size(len)?;
+                let table_index_data = f.read_table_meta(table_meta_off + idx_start as u64, len)?;
                 let table_meta =
-                    TableMeta::parse(table_offsets.table_ids[i as usize], &table_index_data);
+                    TableMeta::parse(table_offsets.table_ids[i as usize], &table_index_data)?;
+                table_meta.validate_pack_range(
+                    table_offsets.packs_offsets[i as usize],
+                    table_offsets.packs_offsets[i as usize + 1],
+                )?;
                 builder.push_from_columnar_table_meta(&table_meta);
                 builder.push_boundary(table_meta_off + idx_start as u64);
             }
@@ -1444,5 +1451,80 @@ mod tests {
         for filename in invalid_cases {
             assert!(parse_table_meta_filename(filename).is_none());
         }
+    }
+
+    #[test]
+    fn test_ia_columnar_rejects_corrupt_metadata() {
+        use crate::{
+            dfs::InMemFs,
+            ia::util::{IaCapacity, IaManagerOptionsBuilder},
+            table::columnar::{
+                Block, ColumnarFileBuilder, ColumnarTableBuildOptions, ColumnarTableBuilder,
+                tests::new_schema,
+            },
+        };
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::MemoryCap(1024.into()))
+            .segment_size(64)
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(
+            options,
+            Arc::new(InMemFs::new()),
+            None,
+            runtime.handle().clone().into(),
+        )
+        .unwrap();
+        let schema = new_schema(1, false);
+        let mut block = Block::new(&schema);
+        block.handles.push_value(&1i64.to_le_bytes());
+        block.versions.push_version(100, false);
+        block.columns[0].push_value(&1i64.to_le_bytes());
+        block.columns[1].push_value(b"value");
+        let mut table =
+            ColumnarTableBuilder::new(schema, ColumnarTableBuildOptions::default(), None, 1, 2);
+        table.append_block(&block, 0);
+        let mut builder = ColumnarFileBuilder::new(1, Some(100.into()), None);
+        builder.add_table(table);
+        let (data, meta_offset) = builder.build();
+        let meta = data[meta_offset..].to_vec();
+        let open = |data: Vec<u8>| {
+            IaFile::open_for_columnar(
+                1,
+                Arc::new(InMemFile::new(1, data.into())),
+                mgr.clone(),
+                true,
+            )
+        };
+        let file = open(meta.clone()).unwrap();
+        assert_eq!(file.size(), data.len() as u64);
+        assert_eq!(file.table_meta_off, meta_offset as u64);
+        for len in 0..16 {
+            assert!(matches!(
+                open(meta[..len].to_vec()),
+                Err(Error::InvalidFileSize)
+            ));
+        }
+        let mut bad_magic = meta.clone();
+        let last = bad_magic.len() - 1;
+        bad_magic[last] ^= 1;
+        assert!(matches!(open(bad_magic), Err(Error::InvalidMagicNumber)));
+        let mut bad_count = meta.clone();
+        let footer_offset = bad_count.len() - 16;
+        bad_count[footer_offset..footer_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(open(bad_count), Err(Error::InvalidFileSize)));
+        // Nested table metadata must fail before segment-boundary generation.
+        let mut bad_column_count = meta;
+        bad_column_count[..4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(
+            open(bad_column_count),
+            Err(Error::InvalidFileSize)
+        ));
     }
 }

@@ -758,18 +758,6 @@ pub fn try_search<E>(
     Ok(i)
 }
 
-pub(crate) fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {
-    let key_len = LittleEndian::read_u16(prop_data) as usize;
-    prop_data = &prop_data[2..];
-    let key = &prop_data[..key_len];
-    prop_data = &prop_data[key_len..];
-    let val_len = LittleEndian::read_u32(prop_data) as usize;
-    prop_data = &prop_data[4..];
-    let val = &prop_data[..val_len];
-    let remained = &prop_data[val_len..];
-    (key, val, remained)
-}
-
 #[derive(Clone, Copy, Default, Debug)]
 pub struct LocalAddr {
     pub start: usize,

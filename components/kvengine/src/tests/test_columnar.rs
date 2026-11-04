@@ -147,7 +147,8 @@ fn test_version_column_aliases_read_same_values(
         )
         .unwrap();
         assert_eq!(
-            file.get_table(table_id)
+            file.try_get_table(table_id)
+                .unwrap()
                 .version_column
                 .col_info
                 .get_column_id(),

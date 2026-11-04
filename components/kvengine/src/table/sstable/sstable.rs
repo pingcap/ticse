@@ -1616,14 +1616,16 @@ pub fn parse_prop_data(prop_data: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
     Ok((key, val, remained))
 }
 
-fn parse_u32_property(val: &[u8]) -> Result<u32> {
+/// Parses a property containing exactly one little-endian u32.
+pub fn parse_u32_property(val: &[u8]) -> Result<u32> {
     if val.len() != std::mem::size_of::<u32>() {
         return Err(table::Error::InvalidFileSize);
     }
     Ok(LittleEndian::read_u32(val))
 }
 
-fn parse_u64_property(val: &[u8]) -> Result<u64> {
+/// Parses a property containing exactly one little-endian u64.
+pub fn parse_u64_property(val: &[u8]) -> Result<u64> {
     if val.len() != std::mem::size_of::<u64>() {
         return Err(table::Error::InvalidFileSize);
     }

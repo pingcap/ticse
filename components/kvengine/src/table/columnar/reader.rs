@@ -206,7 +206,7 @@ impl ColumnarTableReader {
         filter_op: Option<FilterOperator>,
         encryption_key: Option<EncryptionKey>,
     ) -> table::Result<ColumnarTableReader> {
-        let table_meta = columnar_file.get_table(schema.table_id);
+        let table_meta = columnar_file.try_get_table(schema.table_id)?;
         debug_assert_eq!(table_meta.table_id, schema.table_id);
         let packs_filter = filter_op
             .as_ref()
@@ -1011,7 +1011,7 @@ impl LateColumnAccessor {
         col_id: i64,
         encryption_key: Option<EncryptionKey>,
     ) -> crate::table::Result<Self> {
-        let table_meta = columnar_file.get_table(schema.table_id);
+        let table_meta = columnar_file.try_get_table(schema.table_id)?;
         let col_info = schema.find_column_by_id(col_id).ok_or_else(|| {
             table::Error::Other(format!("late column {} is absent from the schema", col_id))
         })?;
@@ -3962,7 +3962,7 @@ impl ColumnarPackCleanReader {
         read_ts: u64,
         encryption_key: Option<EncryptionKey>,
         filter_op: Option<FilterOperator>,
-    ) -> Self {
+    ) -> table::Result<Self> {
         let mut runtime_stats = ColumnarRuntimeStats::default();
         let files: Vec<ColumnarFile> = files
             .iter()
@@ -3971,12 +3971,12 @@ impl ColumnarPackCleanReader {
             .collect();
         if let Some(op) = filter_op.as_ref() {
             for file in &files {
-                let table_meta = file.get_table(schema.table_id);
+                let table_meta = file.try_get_table(schema.table_id)?;
                 let stats = collect_rough_check_stats(op.rough_check(&table_meta).as_ref());
                 runtime_stats.merge(&stats);
             }
         }
-        Self {
+        Ok(Self {
             schema,
             files,
             read_ts,
@@ -3987,7 +3987,7 @@ impl ColumnarPackCleanReader {
             clean_reader: None,
             normal_reader: None,
             runtime_stats,
-        }
+        })
     }
 
     fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
@@ -5614,7 +5614,7 @@ pub mod tests {
                 ColumnarMetaCache::default(),
             )
             .unwrap();
-            let table_meta = columnar_file.get_table(schema.table_id);
+            let table_meta = columnar_file.try_get_table(schema.table_id).unwrap();
             let min_max = table_meta.version_column.min_max.as_ref().unwrap();
             assert_eq!(min_max.min_max.length(), 10);
             for (pack, min, max) in [(0, 5, 10), (1, 20, 20), (2, u64::MAX, u64::MAX)] {
@@ -5710,7 +5710,7 @@ pub mod tests {
             let file = build_columnar_file_from_block(46, &schema, &block, 2, level);
             let columnar_file =
                 ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
-            let table_meta = columnar_file.get_table(schema.table_id);
+            let table_meta = columnar_file.try_get_table(schema.table_id).unwrap();
             assert!(table_meta.version_column.min_max.is_none());
             let filter =
                 build_commit_ts_filter(&schema, tipb::ScalarFuncSig::LtInt, 1, version_col_id);
@@ -5790,7 +5790,7 @@ pub mod tests {
         let block = build_clean_block(&schema, 0, 10, 100);
         let file = build_columnar_file_from_block(10, &schema, &block, 4, 2);
         let columnar_file = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
-        let table_meta = columnar_file.get_table(schema.table_id);
+        let table_meta = columnar_file.try_get_table(schema.table_id).unwrap();
         let stats = table_meta.pack_mvcc_stats.as_ref().unwrap();
         assert_eq!(stats.flags(), &[0, 0, 0]);
         assert_eq!(table_meta.max_version, Some(100));
@@ -5815,7 +5815,7 @@ pub mod tests {
         }
         let file = build_columnar_file_from_block(11, &schema, &block, 8, 2);
         let columnar_file = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
-        let table_meta = columnar_file.get_table(schema.table_id);
+        let table_meta = columnar_file.try_get_table(schema.table_id).unwrap();
         let stats = table_meta.pack_mvcc_stats.as_ref().unwrap();
         assert_eq!(stats.flags(), &[PACK_HAS_DELETE | PACK_HAS_MULTI_VERSION]);
     }
@@ -5835,13 +5835,14 @@ pub mod tests {
             ColumnarMetaCache::default(),
         )
         .unwrap();
-        let table_meta = columnar_file.get_table(schema.table_id);
+        let table_meta = columnar_file.try_get_table(schema.table_id).unwrap();
         let handle_ranges = column_pack_ranges(&table_meta.handle_column);
         let version_ranges = column_pack_ranges(&table_meta.version_column);
         counting_file.clear_reads();
 
         let mut reader =
-            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None);
+            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None)
+                .unwrap();
         block_on(reader.set_unbounded_handle_range()).unwrap();
         let out = block_on(reader.read_all());
 
@@ -5874,7 +5875,7 @@ pub mod tests {
             ColumnarMetaCache::default(),
         )
         .unwrap();
-        let table_meta = columnar_file.get_table(schema.table_id);
+        let table_meta = columnar_file.try_get_table(schema.table_id).unwrap();
         let handle_ranges = column_pack_ranges(&table_meta.handle_column);
         let version_ranges = column_pack_ranges(&table_meta.version_column);
         let filter_op = build_less_than_filter(&schema, 1, 4);
@@ -5886,7 +5887,8 @@ pub mod tests {
             200,
             None,
             Some(filter_op),
-        );
+        )
+        .unwrap();
         block_on(reader.set_unbounded_handle_range()).unwrap();
         let out = block_on(reader.read_all());
 
@@ -5927,7 +5929,8 @@ pub mod tests {
             200,
             None,
             Some(filter_op),
-        );
+        )
+        .unwrap();
         block_on(reader.set_unbounded_handle_range()).unwrap();
         let out = block_on(reader.read_all());
 
@@ -5959,13 +5962,13 @@ pub mod tests {
             ColumnarMetaCache::default(),
         )
         .unwrap();
-        let table_meta = columnar_file.get_table(schema.table_id);
+        let table_meta = columnar_file.try_get_table(schema.table_id).unwrap();
         let handle_ranges = column_pack_ranges(&table_meta.handle_column);
         let version_ranges = column_pack_ranges(&table_meta.version_column);
         counting_file.clear_reads();
 
         let mut reader =
-            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 50, None, None);
+            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 50, None, None).unwrap();
         block_on(reader.set_unbounded_handle_range()).unwrap();
         let out = block_on(reader.read_all());
 
@@ -6006,13 +6009,14 @@ pub mod tests {
             ColumnarMetaCache::default(),
         )
         .unwrap();
-        let table_meta = columnar_file.get_table(schema.table_id);
+        let table_meta = columnar_file.try_get_table(schema.table_id).unwrap();
         let handle_ranges = column_pack_ranges(&table_meta.handle_column);
         let version_ranges = column_pack_ranges(&table_meta.version_column);
         counting_file.clear_reads();
 
         let mut reader =
-            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None);
+            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None)
+                .unwrap();
         block_on(reader.set_unbounded_handle_range()).unwrap();
         let out = block_on(reader.read_all());
 
@@ -6094,13 +6098,14 @@ pub mod tests {
             ColumnarMetaCache::default(),
         )
         .unwrap();
-        let table_meta = columnar_file.get_table(schema.table_id);
+        let table_meta = columnar_file.try_get_table(schema.table_id).unwrap();
         let handle_ranges = column_pack_ranges(&table_meta.handle_column);
         let version_ranges = column_pack_ranges(&table_meta.version_column);
         counting_file.clear_reads();
 
         let mut reader =
-            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None);
+            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None)
+                .unwrap();
         block_on(reader.set_int_handle_range(1, Some(3))).unwrap();
         let out = block_on(reader.read_all());
 
@@ -6131,7 +6136,8 @@ pub mod tests {
         counting_file.clear_reads();
 
         let mut reader =
-            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None);
+            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None)
+                .unwrap();
         block_on(reader.set_int_handle_range(1, None)).unwrap();
         assert!(
             counting_file.reads().is_empty(),
@@ -6176,7 +6182,8 @@ pub mod tests {
         let columnar_file = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
 
         let mut reader =
-            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None);
+            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None)
+                .unwrap();
         block_on(reader.set_unbounded_handle_range()).unwrap();
 
         let mut first_block = Block::new(&schema);
@@ -6201,7 +6208,8 @@ pub mod tests {
         let columnar_file = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
 
         let mut reader =
-            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None);
+            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None)
+                .unwrap();
         block_on(reader.set_int_handle_range(1, Some(7))).unwrap();
 
         let mut first_block = Block::new(&schema);
@@ -6740,7 +6748,7 @@ pub mod tests {
         opts.pack_max_size = 32;
         let file = build_columnar_file_from_block_with_options(45, &schema, &block, opts, 2);
         let columnar_file = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
-        let table_meta = columnar_file.get_table(schema.table_id);
+        let table_meta = columnar_file.try_get_table(schema.table_id).unwrap();
         assert!(table_meta.columns[&2].pack_offsets.num_packs() > 3);
 
         let mut accessor = LateColumnAccessor::new(&columnar_file, &schema, 2, None).unwrap();
@@ -7607,7 +7615,7 @@ pub mod tests {
 
         // The virtual column (col_id=3) should not be materialized in the columnar
         // file.
-        let table_meta = columnar_file.get_table(table_id);
+        let table_meta = columnar_file.try_get_table(table_id).unwrap();
         assert!(!table_meta.columns.contains_key(&3));
 
         // But it should still be readable as NULL placeholder via the missing-column

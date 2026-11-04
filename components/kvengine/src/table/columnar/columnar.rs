@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{convert::TryInto, sync::Arc};
+use std::{
+    convert::{TryFrom, TryInto},
+    sync::Arc,
+};
 
 use aligned_vec::{AVec, avec};
 use bytes::{Buf, BufMut};
@@ -20,14 +23,19 @@ use collections::HashMap;
 use kvenginepb::ColumnarCreate;
 use protobuf::Message;
 use tidb_query_datatype::{
-    FieldTypeAccessor, FieldTypeFlag, FieldTypeTp, codec::table::EXTRA_COMMIT_TS_COL_ID,
+    FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
+    codec::table::{
+        EXTRA_COMMIT_TS_COL_ID, PREFIX_LEN, RECORD_PREFIX_SEP, TABLE_PREFIX_KEY_LEN,
+        decode_table_id,
+    },
 };
 use tipb::ColumnInfo;
 
 use crate::{
     metrics::{ENGINE_COLUMNAR_FILE_CACHE_HIT, ENGINE_COLUMNAR_FILE_CACHE_MISS},
     table::{
-        BoundedDataSet, DataBound, InnerKey, LZ4_COMPRESSION, SnapVersion,
+        BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, LZ4_COMPRESSION, Result,
+        SnapVersion,
         columnar::{
             ColumnarFileCache, PROP_KEY_ESTIMATED_KV_SIZE,
             builder::{
@@ -37,10 +45,12 @@ use crate::{
             columnar_meta_cache::ColumnarMetaCache,
         },
         file::File,
-        parse_prop_data,
         schema_file::Schema,
         search,
-        sstable::{L0Table, PROP_KEY_ENCRYPTION_VER},
+        sstable::{
+            L0Table, PROP_KEY_ENCRYPTION_VER, parse_prop_data, parse_u32_property,
+            parse_u64_property,
+        },
     },
 };
 
@@ -63,6 +73,32 @@ enum ColumnBufferKind {
 }
 
 pub const COLUMNAR_MAGIC: u32 = 0xc01e32ae;
+
+// Bound individual encoded metadata regions and decompressed index packs before
+// allocating. Data packs are governed separately by the columnar reader.
+pub(crate) const MAX_COLUMNAR_METADATA_SIZE: usize = 64 * 1024 * 1024;
+
+pub(crate) fn check_metadata_size(size: usize) -> Result<()> {
+    if size > MAX_COLUMNAR_METADATA_SIZE {
+        return Err(Error::InvalidFileSize);
+    }
+    Ok(())
+}
+
+fn take_bytes<'a>(buf: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
+    let data = buf.get(..len).ok_or(Error::InvalidFileSize)?;
+    *buf = &buf[len..];
+    Ok(data)
+}
+
+fn read_u32(buf: &mut &[u8]) -> Result<u32> {
+    Ok(take_bytes(buf, 4)?.get_u32_le())
+}
+
+fn read_length_prefixed<'a>(buf: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let len = read_u32(buf)? as usize;
+    take_bytes(buf, len)
+}
 
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct VectorIndexDef {
@@ -114,21 +150,45 @@ pub struct ColumnarFileFooter {
 }
 
 impl ColumnarFileFooter {
-    pub fn parse(mut buf: &[u8]) -> Self {
-        let number_tables = buf.get_u32_le();
-        let properties_size = buf.get_u32_le();
-        let compression_type = buf.get_u8();
-        let checksum_type = buf.get_u8();
-        let format_version = buf.get_u16_le();
-        let magic = buf.get_u32_le();
-        Self {
-            number_tables,
-            properties_size,
-            compression_type,
-            checksum_type,
-            format_version,
-            magic,
+    /// Validates the fixed footer before any length is used for IO.
+    pub fn parse(mut buf: &[u8]) -> Result<Self> {
+        if buf.len() != Self::compute_size() {
+            return Err(Error::InvalidFileSize);
         }
+        let footer = Self {
+            number_tables: buf.get_u32_le(),
+            properties_size: buf.get_u32_le(),
+            compression_type: buf.get_u8(),
+            checksum_type: buf.get_u8(),
+            format_version: buf.get_u16_le(),
+            magic: buf.get_u32_le(),
+        };
+        if footer.magic != COLUMNAR_MAGIC {
+            return Err(Error::InvalidMagicNumber);
+        }
+        if footer.format_version != 1
+            || footer.compression_type != LZ4_COMPRESSION
+            || footer.checksum_type != ChecksumType::Crc32.value()
+        {
+            return Err(Error::Other("unsupported columnar file format".into()));
+        }
+        Ok(footer)
+    }
+
+    /// Returns the property and table-offset positions within a full file or
+    /// an IA metadata tail, rejecting invalid lengths before allocating.
+    pub(crate) fn metadata_offsets(&self, file_len: u64) -> Result<(u64, u64)> {
+        let offsets_size = TableOffsets::compute_size(self.number_tables as usize);
+        check_metadata_size(offsets_size)?;
+        check_metadata_size(self.properties_size as usize)?;
+        let offsets_offset = file_len
+            .checked_sub(Self::compute_size() as u64)
+            .and_then(|off| off.checked_sub(offsets_size as u64))
+            .ok_or(Error::InvalidFileSize)?;
+        let properties_offset = offsets_offset
+            .checked_sub(self.properties_size as u64)
+            .ok_or(Error::InvalidFileSize)?;
+        Ok((properties_offset, offsets_offset))
     }
 
     pub fn write_to(&self, buf: &mut Vec<u8>) {
@@ -183,68 +243,129 @@ pub(crate) struct TableMeta {
 }
 
 impl TableMeta {
-    pub(crate) fn parse(table_id: i64, mut buf: &[u8]) -> Self {
-        let mut size = buf.len();
-        let num_cols = buf.get_u32_le();
-        let (handle_column, remained) = ColumnMeta::parse(buf);
-        buf = remained;
-        let (version_column, remained) = ColumnMeta::parse(buf);
-        buf = remained;
-        let mut columns = HashMap::default();
-        let mut pk_col_ids = vec![];
-        for _ in 0..(num_cols - 3) {
-            let (col, remained) = ColumnMeta::parse(buf);
-            buf = remained;
-            if get_primary_key(&col.col_info) {
-                pk_col_ids.push(col.col_info.get_column_id());
-            }
-            columns.insert(col.col_info.get_column_id() as i32, Arc::new(col));
+    pub(crate) fn parse(table_id: i64, mut buf: &[u8]) -> Result<Self> {
+        check_metadata_size(buf.len())?;
+        let encoded_size = buf.len();
+        let mut decompression_budget = MAX_COLUMNAR_METADATA_SIZE - encoded_size;
+        // The persisted count includes the handle index, in addition to the
+        // handle/version columns and ordinary columns.
+        let num_cols = read_u32(&mut buf)? as usize;
+        let stored_cols = num_cols.checked_sub(1).ok_or(Error::InvalidFileSize)?;
+        if num_cols < 3 || stored_cols > buf.len() / 24 {
+            return Err(Error::InvalidFileSize);
         }
-        let mut uncompressed_buf = avec![];
-        let compressed_handle_len = buf.get_u32_le() as usize;
-        let compressed_handle_idx_buf = &buf[..compressed_handle_len];
-        buf = &buf[compressed_handle_len..];
-        let handle_col_id = handle_column.col_info.get_column_id() as i32;
+        // Account for the in-memory column descriptors and map/Arc entries as
+        // well as encoded bytes before accepting an attacker-controlled count.
+        let column_mem_size = std::mem::size_of::<ColumnMeta>()
+            + std::mem::size_of::<(i32, Arc<ColumnMeta>)>()
+            + 2 * std::mem::size_of::<usize>();
+        let descriptor_size = stored_cols
+            .checked_mul(column_mem_size)
+            .and_then(|size| size.checked_add(std::mem::size_of::<TableMeta>()))
+            .ok_or(Error::InvalidFileSize)?;
+        decompression_budget = decompression_budget
+            .checked_sub(descriptor_size)
+            .ok_or(Error::InvalidFileSize)?;
+        let (handle_column, remained) = ColumnMeta::parse(buf, &mut decompression_budget)?;
+        buf = remained;
+        let (version_column, remained) = ColumnMeta::parse(buf, &mut decompression_budget)?;
+        buf = remained;
+        if handle_column.col_info.get_column_id() != HANDLE_COL_ID as i64
+            || handle_column.nullable
+            || !matches!(handle_column.fixed_size, 0 | 8)
+            || version_column.col_info.get_column_id() != VERSION_COL_ID as i64
+            || version_column.fixed_size != 8
+            || handle_column.pack_offsets.row_offsets != version_column.pack_offsets.row_offsets
+            || handle_column.pack_offsets.num_packs() == 0
+        {
+            return Err(Error::InvalidFileSize);
+        }
+        let mut columns = HashMap::default();
+        for _ in 0..(num_cols - 3) {
+            let (col, remained) = ColumnMeta::parse(buf, &mut decompression_budget)?;
+            buf = remained;
+            let id =
+                i32::try_from(col.col_info.get_column_id()).map_err(|_| Error::InvalidFileSize)?;
+            if id == HANDLE_COL_ID
+                || is_version_column(id as i64)
+                || col.rows() != handle_column.rows()
+                || (col.fixed_size > 0
+                    && col.pack_offsets.row_offsets != handle_column.pack_offsets.row_offsets)
+                || columns.insert(id, Arc::new(col)).is_some()
+            {
+                return Err(Error::InvalidFileSize);
+            }
+        }
+        let compressed_handle_idx_buf = read_length_prefixed(&mut buf)?;
+        let uncompressed_buf =
+            decompress_metadata_pack(compressed_handle_idx_buf, &mut decompression_budget)?;
         let mut handle_index_buf = ColumnBuffer::new(
-            handle_col_id,
+            HANDLE_COL_ID,
             handle_column.fixed_size,
             handle_column.nullable,
         );
-        decompress_pack(compressed_handle_idx_buf, &mut uncompressed_buf);
-        // refine the size
-        let column_meta_mem_size = std::mem::size_of::<ColumnMeta>();
-        let self_mem_size = std::mem::size_of::<TableMeta>();
-        size += column_meta_mem_size * num_cols as usize;
-        size += self_mem_size;
-        size += uncompressed_buf.len();
-        size -= compressed_handle_idx_buf.len();
-        handle_index_buf.parse(&uncompressed_buf);
-        let handle_index = HandleIndex::new(handle_index_buf);
-        let table_props_len = buf.get_u32_le() as usize;
-        let properties = &buf[..table_props_len];
+        let remain = handle_index_buf.parse_metadata(&uncompressed_buf)?;
+        let num_packs = handle_column.pack_offsets.num_packs();
+        let handle_count = handle_index_buf.length();
+        if !remain.is_empty() || !(num_packs..=num_packs + 1).contains(&handle_count) {
+            return Err(Error::InvalidFileSize);
+        }
+        let properties = read_length_prefixed(&mut buf)?;
+        if !buf.is_empty() {
+            return Err(Error::InvalidFileSize);
+        }
         let mut prop_remain = properties;
         let mut max_version = None;
         let mut pack_mvcc_stats = None;
         while !prop_remain.is_empty() {
-            let (key, val, remain) = parse_prop_data(prop_remain);
+            let (key, val, remain) = parse_prop_data(prop_remain)?;
             if key == PROP_KEY_MAX_VERSION {
-                let mut val = val;
-                max_version = Some(val.get_u64_le());
+                max_version = Some(parse_u64_property(val)?);
             } else if key == PROP_KEY_PACK_MVCC_STATS {
-                pack_mvcc_stats = PackMvccStats::parse(val, handle_column.pack_offsets.num_packs());
+                pack_mvcc_stats = PackMvccStats::parse(val, num_packs);
             }
             prop_remain = remain;
         }
-        Self {
+        let size = MAX_COLUMNAR_METADATA_SIZE
+            .checked_sub(decompression_budget)
+            .and_then(|size| size.checked_sub(compressed_handle_idx_buf.len()))
+            .ok_or(Error::InvalidFileSize)?;
+        Ok(Self {
             table_id,
             size: size as u64,
-            handle_index,
+            handle_index: HandleIndex::new(handle_index_buf),
             handle_column: Arc::new(handle_column),
             version_column: Arc::new(version_column),
             columns,
             max_version,
             pack_mvcc_stats,
+        })
+    }
+
+    /// Pack data must stay inside this table's section of the file.
+    pub(crate) fn validate_pack_range(&self, start: u32, end: u32) -> Result<()> {
+        let mut ranges: Vec<_> = std::iter::once(&self.handle_column)
+            .chain(std::iter::once(&self.version_column))
+            .chain(self.columns.values())
+            .map(|column| {
+                (
+                    column.pack_offsets.offsets[0],
+                    column.pack_offsets.end_offset().0,
+                )
+            })
+            .collect();
+        ranges.sort_unstable();
+        let mut next = start;
+        for (column_start, column_end) in ranges {
+            if column_start != next || column_end <= column_start {
+                return Err(Error::InvalidFileSize);
+            }
+            next = column_end;
         }
+        if next != end {
+            return Err(Error::InvalidFileSize);
+        }
+        Ok(())
     }
 
     pub fn get_last_handle(&self) -> &[u8] {
@@ -357,17 +478,6 @@ impl MinMaxIndex {
 
     pub(crate) fn has_value_marks(&self, pack_idx: usize) -> bool {
         self.has_value_marks[pack_idx] == 1
-    }
-
-    pub(crate) fn parse(&mut self, mut buf: &[u8]) {
-        self.min_max.reset();
-        buf = self.min_max.parse(buf);
-        let length = self.min_max.length() / 2;
-        self.has_null_marks.clear();
-        self.has_null_marks.extend_from_slice(&buf[..length]);
-        buf = &buf[length..];
-        self.has_value_marks.clear();
-        self.has_value_marks.extend_from_slice(&buf[..length]);
     }
 
     pub(crate) fn write_to(&self, buf: &mut Vec<u8>) {
@@ -609,31 +719,61 @@ impl ColumnMeta {
         }
     }
 
-    pub(crate) fn parse(mut buf: &[u8]) -> (Self, &[u8]) {
-        let pack_offsets = PackOffsets::parse(buf).unwrap();
-        buf = &buf[pack_offsets.compute_size()..];
-        let col_info_len = buf.get_u32_le() as usize;
-        let col_info_buf = &buf[..col_info_len];
+    pub(crate) fn parse<'a>(
+        mut buf: &'a [u8],
+        decompression_budget: &mut usize,
+    ) -> Result<(Self, &'a [u8])> {
+        let pack_offsets = PackOffsets::parse(buf).ok_or(Error::InvalidFileSize)?;
+        take_bytes(&mut buf, pack_offsets.compute_size())?;
+        let col_info_buf = read_length_prefixed(&mut buf)?;
         let mut col_info = ColumnInfo::new();
-        col_info.merge_from_bytes(col_info_buf).unwrap();
-        buf = &buf[col_info_len..];
-        let col_id = col_info.get_column_id() as i32;
+        col_info
+            .merge_from_bytes(col_info_buf)
+            .map_err(|e| Error::Other(format!("invalid column info: {e}")))?;
+        let tp = FieldTypeTp::from_i32(col_info.get_tp()).ok_or(Error::InvalidFileSize)?;
+        if tp == FieldTypeTp::Unspecified {
+            return Err(Error::InvalidFileSize);
+        }
+        let col_id = i32::try_from(col_info.get_column_id()).map_err(|_| Error::InvalidFileSize)?;
         let fixed_size = get_fixed_size(&col_info);
         let nullable = get_nullable(&col_info);
-        let min_max_idx_len = buf.get_u32_le() as usize;
-        let min_max_opt = if min_max_idx_len > 0 {
-            let compressed_min_max_idx_buf = &buf[..min_max_idx_len];
-            buf = &buf[min_max_idx_len..];
-            let mut uncompressed_min_max_buf = avec![];
-            decompress_pack(compressed_min_max_idx_buf, &mut uncompressed_min_max_buf);
+        let min_max_buf = read_length_prefixed(&mut buf)?;
+        let min_max_opt = if !min_max_buf.is_empty() {
+            if !can_build_min_max(&col_info) {
+                return Err(Error::InvalidFileSize);
+            }
+            let uncompressed = decompress_metadata_pack(min_max_buf, decompression_budget)?;
             let mut min_max = MinMaxIndex::new(col_id, fixed_size, nullable);
-            min_max.parse(&uncompressed_min_max_buf);
-            Some(min_max)
+            let remain = min_max.min_max.parse_metadata(&uncompressed)?;
+            let num_packs = pack_offsets.num_packs();
+            if min_max.min_max.length() != num_packs * 2 || remain.len() != num_packs * 2 {
+                return Err(Error::InvalidFileSize);
+            }
+            if matches!(tp, FieldTypeTp::Float | FieldTypeTp::Double)
+                && min_max
+                    .min_max
+                    .data_buf
+                    .chunks_exact(8)
+                    .any(|bytes| f64::from_le_bytes(bytes.try_into().unwrap()).is_nan())
+            {
+                return Err(Error::InvalidFileSize);
+            }
+            let (nulls, values) = remain.split_at(num_packs);
+            if nulls.iter().chain(values).any(|&mark| mark > 1) {
+                return Err(Error::InvalidFileSize);
+            }
+            min_max.has_null_marks.extend_from_slice(nulls);
+            min_max.has_value_marks.extend_from_slice(values);
+            // Legacy decimal indexes are variable-width and cannot be used by
+            // pack pruning, which indexes by handle-pack number and compares
+            // only fixed-width values. Keep the conservative missing-index path.
+            (fixed_size > 0).then_some(min_max)
         } else {
             None
         };
-        buf = &buf[4..]; // column props, currently not used.
-        (
+        // Reserved column properties use the same length-prefixed framing.
+        read_length_prefixed(&mut buf)?;
+        Ok((
             Self {
                 col_info,
                 fixed_size,
@@ -643,7 +783,7 @@ impl ColumnMeta {
                 compressed_min_max_pack: vec![],
             },
             buf,
-        )
+        ))
     }
 
     // num_packs(4) | pack_offsets | num_old_packs(4) | old_pack_offsets |
@@ -702,8 +842,8 @@ impl Default for PackOffsets {
 
 impl PackOffsets {
     pub fn parse(mut buf: &[u8]) -> Option<Self> {
-        let offsets_len = buf.get_u32_le() as usize;
-        if offsets_len == 0 {
+        let offsets_len = read_u32(&mut buf).ok()? as usize;
+        if offsets_len == 0 || offsets_len > buf.len() / 8 {
             return None;
         }
         let mut offsets = Vec::with_capacity(offsets_len);
@@ -713,6 +853,12 @@ impl PackOffsets {
         }
         for _ in 0..offsets_len {
             row_offsets.push(buf.get_u32_le());
+        }
+        if offsets.windows(2).any(|w| w[0] >= w[1])
+            || row_offsets[0] != 0
+            || row_offsets.windows(2).any(|w| w[0] >= w[1])
+        {
+            return None;
         }
         Some(Self {
             offsets,
@@ -800,15 +946,18 @@ impl ColumnarFile {
         }
 
         let file_len = file.size();
-        let footer_len = ColumnarFileFooter::compute_size();
-        let footer_offset = file_len - footer_len as u64;
-        let footer_data = file.read_footer(footer_len)?;
-        let footer = ColumnarFileFooter::parse(&footer_data);
-
-        let table_offsets_size = TableOffsets::compute_size(footer.number_tables as usize) as u64;
-        let table_offsets_offset = footer_offset - table_offsets_size;
-        let buf = file.read_table_meta(table_offsets_offset, table_offsets_size as usize)?;
-        let table_offsets = TableOffsets::parse(&buf, footer.number_tables);
+        let footer_data = file.read_footer(ColumnarFileFooter::compute_size())?;
+        let footer = ColumnarFileFooter::parse(&footer_data)?;
+        let (property_offset, table_offsets_offset) = footer.metadata_offsets(file_len)?;
+        let table_offsets_size = TableOffsets::compute_size(footer.number_tables as usize);
+        let buf = file.read_table_meta(table_offsets_offset, table_offsets_size)?;
+        let table_offsets = TableOffsets::parse(&buf, footer.number_tables)?;
+        if u64::from(table_offsets.index_offset())
+            + u64::from(*table_offsets.index_offsets.last().unwrap())
+            != property_offset
+        {
+            return Err(Error::InvalidFileSize);
+        }
         let mut smallest_key = vec![];
         let mut biggest_key = vec![];
         let mut max_version = 0;
@@ -816,36 +965,63 @@ impl ColumnarFile {
         let mut encryption_ver = 0;
         let mut origin_fid = None;
         let mut estimated_kv_size = 0;
-        let property_offset = table_offsets_offset - footer.properties_size as u64;
         let property_buf =
             file.read_table_meta(property_offset, footer.properties_size as usize)?;
         let mut prop_remain = property_buf.as_ref();
         while !prop_remain.is_empty() {
-            let (key, mut val, remain) = parse_prop_data(prop_remain);
+            let (key, val, remain) = parse_prop_data(prop_remain)?;
             if key == PROP_KEY_SMALLEST {
                 smallest_key = val.to_vec();
             } else if key == PROP_KEY_BIGGEST {
                 biggest_key = val.to_vec();
             } else if key == PROP_KEY_MAX_VERSION {
-                max_version = val.get_u64_le();
+                max_version = parse_u64_property(val)?;
             } else if key == PROP_KEY_SNAP_VERSION {
-                snap_version = Some(val.get_u64_le().into());
+                snap_version = Some(parse_u64_property(val)?.into());
             } else if key == PROP_KEY_ENCRYPTION_VER {
-                encryption_ver = val.get_u32_le();
+                encryption_ver = parse_u32_property(val)?;
             } else if key == PROP_KEY_ORIGIN_FID {
-                origin_fid = Some(val.get_u64_le());
+                origin_fid = Some(parse_u64_property(val)?);
             } else if key == PROP_KEY_ESTIMATED_KV_SIZE {
-                estimated_kv_size = val.get_u64_le() as usize;
+                estimated_kv_size = usize::try_from(parse_u64_property(val)?)
+                    .map_err(|_| Error::InvalidFileSize)?;
             }
             prop_remain = remain;
+        }
+        // These keys are used by infallible range/index accessors after open.
+        for (key, table_id) in [
+            (smallest_key.as_slice(), table_offsets.table_ids[0]),
+            (
+                biggest_key.as_slice(),
+                *table_offsets.table_ids.last().unwrap(),
+            ),
+        ] {
+            if key.len() < PREFIX_LEN
+                || &key[TABLE_PREFIX_KEY_LEN..PREFIX_LEN] != RECORD_PREFIX_SEP
+                || decode_table_id(key).ok() != Some(table_id)
+            {
+                return Err(Error::InvalidFileSize);
+            }
+        }
+        if smallest_key > biggest_key {
+            return Err(Error::InvalidFileSize);
         }
         let mut tables = HashMap::default();
         let index_offset = table_offsets.index_offset();
         for i in 0..footer.number_tables as usize {
             let (idx_start, idx_end) = table_offsets.get_index_range(i);
-            let off = (index_offset + idx_start) as u64;
+            let off = u64::from(index_offset) + u64::from(idx_start);
             let len = (idx_end - idx_start) as usize;
-            tables.insert(table_offsets.table_ids[i], (off, len));
+            check_metadata_size(len)?;
+            tables.insert(
+                table_offsets.table_ids[i],
+                (
+                    off,
+                    len,
+                    table_offsets.packs_offsets[i],
+                    table_offsets.packs_offsets[i + 1],
+                ),
+            );
         }
 
         let file_id = file.id();
@@ -870,17 +1046,19 @@ impl ColumnarFile {
         Ok(columnar_file)
     }
 
-    pub(crate) fn get_table(&self, table_id: i64) -> Arc<TableMeta> {
-        self.try_get_table(table_id).unwrap()
-    }
-
     pub(crate) fn try_get_table(&self, table_id: i64) -> crate::table::Result<Arc<TableMeta>> {
         self.core
             .columnar_meta_cache
             .try_get_with(self.id(), table_id, || {
-                let (off, len) = self.core.tables.get(&table_id).cloned().unwrap();
+                let (off, len, packs_start, packs_end) = self
+                    .core
+                    .tables
+                    .get(&table_id)
+                    .copied()
+                    .ok_or(Error::NotFound)?;
                 let buf = self.core.file.read_table_meta(off, len)?;
-                let table_meta = TableMeta::parse(table_id, &buf);
+                let table_meta = TableMeta::parse(table_id, &buf)?;
+                table_meta.validate_pack_range(packs_start, packs_end)?;
                 Ok(Arc::new(table_meta))
             })
     }
@@ -893,12 +1071,12 @@ impl ColumnarFile {
         self.core.tables.contains_key(&table_id)
     }
 
-    pub fn get_table_last_handle(&self, table_id: i64) -> Option<Vec<u8>> {
+    pub fn get_table_last_handle(&self, table_id: i64) -> Result<Option<Vec<u8>>> {
         if !self.has_table(table_id) {
-            return None;
+            return Ok(None);
         }
-        let table_meta = self.get_table(table_id);
-        Some(table_meta.get_last_handle().to_vec())
+        let table_meta = self.try_get_table(table_id)?;
+        Ok(Some(table_meta.get_last_handle().to_vec()))
     }
 
     pub fn get_file(&self) -> Arc<dyn File> {
@@ -1005,15 +1183,12 @@ impl ColumnarFile {
     }
 
     /// Sum of handle column rows across all tables in this columnar file.
-    pub fn estimated_rows(&self) -> usize {
-        self.core
-            .tables
-            .keys()
-            .map(|id| {
-                let table = self.get_table(*id);
-                table.handle_column.rows()
-            })
-            .sum()
+    pub fn estimated_rows(&self) -> Result<usize> {
+        self.core.tables.keys().try_fold(0usize, |rows, id| {
+            let table = self.try_get_table(*id)?;
+            rows.checked_add(table.handle_column.rows())
+                .ok_or(Error::InvalidFileSize)
+        })
     }
 
     pub fn to_columnar_create(&self, lvl: usize) -> ColumnarCreate {
@@ -1041,8 +1216,8 @@ struct ColumnarFileCore {
     biggest_key: Vec<u8>,
     max_version: u64,
     snap_version: Option<SnapVersion>,
-    // table_id -> (table_meta_off, table_meta_len)
-    tables: HashMap<i64, (u64, usize)>,
+    // table_id -> (table_meta_off, table_meta_len, packs_start, packs_end)
+    tables: HashMap<i64, (u64, usize, u32, u32)>,
     columnar_meta_cache: ColumnarMetaCache,
     encryption_ver: u32,
     origin_fid: Option<u64>,
@@ -1659,6 +1834,46 @@ impl ColumnBuffer {
             uncompressed_pack = &uncompressed_pack[length..]
         }
         uncompressed_pack
+    }
+
+    fn parse_metadata<'a>(&mut self, mut buf: &'a [u8]) -> Result<&'a [u8]> {
+        let header = take_bytes(&mut buf, 4)?;
+        if (&header[..2]).get_u16_le() != PACK_FORMAT
+            || (&header[2..]).get_u16_le() != ENCODING_TYPE_NONE
+        {
+            return Err(Error::InvalidFileSize);
+        }
+        let length = read_u32(&mut buf)? as usize;
+        let data_len = if self.fixed_size == 0 {
+            let offsets_len = length
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or(Error::InvalidFileSize)?;
+            let offsets_buf = take_bytes(&mut buf, offsets_len)?;
+            self.offsets.clear();
+            self.offsets
+                .extend(offsets_buf.chunks_exact(4).map(|mut b| b.get_u32_le()));
+            if self.offsets[0] != 0 || self.offsets.windows(2).any(|w| w[0] > w[1]) {
+                return Err(Error::InvalidFileSize);
+            }
+            *self.offsets.last().unwrap() as usize
+        } else {
+            length
+                .checked_mul(self.fixed_size)
+                .ok_or(Error::InvalidFileSize)?
+        };
+        let data = take_bytes(&mut buf, data_len)?;
+        let nulls = if self.nullable {
+            take_bytes(&mut buf, length)?
+        } else {
+            &[]
+        };
+        if nulls.iter().any(|&mark| mark > 1) {
+            return Err(Error::InvalidFileSize);
+        }
+        self.data_buf.extend_from_slice(data);
+        self.nulls.extend_from_slice(nulls);
+        Ok(buf)
     }
 
     pub(crate) fn write_to(&self, buf: &mut Vec<u8>) {
@@ -2291,6 +2506,39 @@ pub(crate) fn get_primary_key(col_info: &ColumnInfo) -> bool {
     col_info.flag().contains(FieldTypeFlag::PRIMARY_KEY)
 }
 
+fn decompress_metadata_pack(mut buf: &[u8], remaining: &mut usize) -> Result<AVec<u8>> {
+    let checksum_offset = buf.len().checked_sub(4).ok_or(Error::InvalidFileSize)?;
+    let checksum = (&buf[checksum_offset..]).get_u32_le();
+    buf = &buf[..checksum_offset];
+    if crc32fast::hash(buf) != checksum {
+        return Err(Error::InvalidChecksum("columnar metadata pack".into()));
+    }
+    let (&compression_type, payload) = buf.split_last().ok_or(Error::InvalidFileSize)?;
+    if compression_type != LZ4_COMPRESSION {
+        return Err(Error::Other(
+            "unsupported columnar metadata compression".into(),
+        ));
+    }
+    buf = payload;
+    let decompressed_len = read_u32(&mut buf)? as usize;
+    if decompressed_len > *remaining {
+        return Err(Error::InvalidFileSize);
+    }
+    // LZ4 cannot expand a block by more than 255 bytes per encoded byte.
+    // Reject forged size prefixes before allocating even within the size cap.
+    if decompressed_len > buf.len().saturating_mul(255) {
+        return Err(Error::InvalidFileSize);
+    }
+    let mut out = avec![0; decompressed_len];
+    let actual_len = lz4::block::decompress_to_buffer(buf, Some(decompressed_len as i32), &mut out)
+        .map_err(|e| Error::Other(format!("invalid columnar metadata compression: {e}")))?;
+    if actual_len != decompressed_len {
+        return Err(Error::InvalidFileSize);
+    }
+    *remaining -= actual_len;
+    Ok(out)
+}
+
 pub(crate) fn decompress_pack(mut compressed_pack: &[u8], out_buf: &mut AVec<u8>) {
     let check_sum_offset = compressed_pack.len() - 4;
     let checksum = (&compressed_pack[check_sum_offset..]).get_u32_le();
@@ -2837,3 +3085,7 @@ mod test_serialize_for_tiflash {
         assert_eq!(offsets.find_pack_idx(10), None);
     }
 }
+
+#[cfg(test)]
+#[path = "metadata_tests.rs"]
+mod metadata_tests;

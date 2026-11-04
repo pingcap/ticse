@@ -1176,7 +1176,14 @@ Why:
 - L2 pack min-max indexes include the unsigned MVCC commit timestamp column,
   excluding deleted rows as for regular columns. Missing indexes in older files
   conservatively retain packs during predicate filtering.
-- Metadata section maps tables and columns to pack offsets.
+- Metadata section maps tables and columns to pack offsets. Footer, offset-table,
+  property, and nested table metadata parsing is fallible, including IA tails.
+  Validate lengths before IO/allocation and propagate errors through readers;
+  never unwrap a metadata cache load. Individual encoded metadata regions and
+  decompressed index packs are limited to 64 MiB to bound untrusted allocations;
+  each table shares one 64 MiB budget for encoded metadata, column descriptors,
+  and decompression. Fixed-width columns align packs with the handle column;
+  variable-width columns may have different pack boundaries but equal row counts.
 - Table metadata can carry pack-level MVCC flags for delete markers and
   repeated handles. Readers must ignore missing or malformed flags and fall
   back to the normal handle/version path.

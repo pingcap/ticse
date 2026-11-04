@@ -2281,7 +2281,14 @@ impl Shard {
                 {
                     continue;
                 }
-                let tbl_meta = file.get_table(table_id);
+                let tbl_meta = match file.try_get_table(table_id) {
+                    Ok(meta) => meta,
+                    Err(e) => {
+                        warn!("cannot schedule vector index from invalid columnar metadata";
+                            "file_id" => file.id(), "table_id" => table_id, "err" => ?e);
+                        return false;
+                    }
+                };
                 let (_, row_count) = tbl_meta.handle_column.pack_offsets.end_offset();
                 total_row_count += row_count as usize;
             }
