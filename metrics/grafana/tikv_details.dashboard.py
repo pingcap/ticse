@@ -4914,20 +4914,6 @@ def Snapshot() -> RowPanel:
                     ),
                 ],
             ),
-            graph_panel(
-                title="99.99% Snapshot KV count",
-                description="The number of KV within a snapshot in .9999",
-                targets=[
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.9999,
-                            "tikv_snapshot_kv_count",
-                        ),
-                        legend_format="count",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
         ]
     )
     layout.row(
