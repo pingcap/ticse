@@ -616,11 +616,6 @@ lazy_static! {
             exponential_buckets(0.00001, 2.0, 26).unwrap()
         ).unwrap();
 
-    pub static ref PEER_GC_RAFT_LOG_COUNTER: IntCounter =
-        register_int_counter!(
-            "tikv_raftstore_gc_raft_log_total",
-            "Total number of GC raft log."
-        ).unwrap();
 
     pub static ref UPDATE_REGION_SIZE_BY_COMPACTION_COUNTER: IntCounter =
         register_int_counter!(
@@ -837,6 +832,12 @@ lazy_static! {
         "Total snapshot generate limit used",
     )
     .unwrap();
+
+    pub static ref PEER_GC_RAFT_LOG_COUNTER: IntCounter =
+        register_int_counter!(
+            "tikv_raftstore_gc_raft_log_total",
+            "Raft log indexes truncated by peer GC ticks"
+        ).unwrap();
 
     pub static ref KEYSPACE_GC_SAFE_POINTS_GAUGE_VEC: IntGaugeVec =
     register_int_gauge_vec!(

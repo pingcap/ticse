@@ -45,7 +45,10 @@ use raft_proto::eraftpb;
 use raftstore::{
     coprocessor::RegionChangeEvent,
     store::{
-        LocksStatus, fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT, util,
+        LocksStatus,
+        fsm::ChangeObserver,
+        metrics::{LOAD_BASE_SPLIT_EVENT, PEER_GC_RAFT_LOG_COUNTER},
+        util,
         worker_metrics::CHECK_SPLIT_COUNTER,
     },
 };
@@ -3790,6 +3793,7 @@ impl<'a> PeerMsgHandler<'a> {
                 to_truncate_term,
             );
             let _ = std::mem::replace(self.ctx.persist.unclassified_writes(), raft_wb);
+            PEER_GC_RAFT_LOG_COUNTER.inc_by(to_truncate_idx - truncated_idx);
             info!(
                 "{} truncate raft logs to {}, term {}",
                 self.peer.tag(),
