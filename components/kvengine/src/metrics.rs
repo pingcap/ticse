@@ -604,11 +604,6 @@ lazy_static! {
         linear_buckets(50.0, 2.0, 25).unwrap()
     )
     .unwrap();
-    pub static ref COLUMNAR_FETCH_SNAPSHOT_RETRY_COUNTER: Counter = register_counter!(
-        "kv_engine_columnar_fetch_snapshot_retry_count",
-        "Count of columnar fetch snapshot retry",
-    )
-    .unwrap();
 
     pub static ref ENGINE_INGEST_LEVEL_HISTOGRAM: Histogram = register_histogram!(
         "kv_engine_ingest_level",
