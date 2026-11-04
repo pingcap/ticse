@@ -627,10 +627,6 @@ lazy_static! {
         "Total number of remote files loaded during preparing changeset"
     ).unwrap();
 
-    pub static ref ENGINE_PREPARE_USE_LOCAL_FILE: IntCounter = register_int_counter!(
-        "kv_engine_prepare_use_local_file",
-        "Total number local file hit during preparing changeset"
-    ).unwrap();
 
     pub static ref ENGINE_SST_CRYPT_DURATION_VEC: HistogramVec = register_histogram_vec!(
         "kv_engine_sst_crypt_duration_seconds",

@@ -6780,7 +6780,10 @@ def KvEngine() -> RowPanel:
                     ),
                     target(
                         expr=expr_sum_rate(
-                            "kv_engine_prepare_use_local_file",
+                            "kv_engine_prepare_counter",
+                            label_selectors=[
+                                'metric=~"local_files|local_ia_files|local_auto_ia_files"'
+                            ],
                             by_labels=[],
                         ),
                         legend_format="local",
