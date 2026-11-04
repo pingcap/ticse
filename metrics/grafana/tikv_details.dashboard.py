@@ -4610,14 +4610,6 @@ def GC() -> RowPanel:
                         legend_format="skipped-{{task}}",
                         additional_groupby=True,
                     ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_gcworker_gc_task_fail_vec",
-                            by_labels=["task"],
-                        ),
-                        legend_format="failed-{{task}}",
-                        additional_groupby=True,
-                    ),
                 ],
             ),
             graph_panel_histogram_quantiles(
