@@ -366,12 +366,6 @@ lazy_static! {
         "Processed regions by ttl checker"
     )
     .unwrap();
-    pub static ref TTL_CHECKER_COMPACT_DURATION_HISTOGRAM: Histogram = register_histogram!(
-        "tikv_ttl_checker_compact_duration",
-        "Duration of ttl checker compact files execution",
-        exponential_buckets(0.00001, 2.0, 26).unwrap()
-    )
-    .unwrap();
     pub static ref TTL_CHECKER_POLL_INTERVAL_GAUGE: IntGauge = register_int_gauge!(
         "tikv_ttl_checker_poll_interval",
         "Interval of ttl checker poll"

@@ -1723,12 +1723,6 @@ def TTL() -> RowPanel:
     )
     layout.row(
         [
-            graph_panel_histogram_quantiles(
-                title="TTL checker compact duration",
-                description="The time consumed when executing GC tasks",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                metric="tikv_ttl_checker_compact_duration",
-            ),
             stat_panel(
                 title="TTL checker poll interval",
                 format=UNITS.MILLI_SECONDS,
