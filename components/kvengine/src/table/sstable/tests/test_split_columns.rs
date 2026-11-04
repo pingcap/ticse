@@ -1745,12 +1745,22 @@ fn split_projected_inline_indexes_validate_unrequested_tail_fields() {
 }
 
 #[test]
-fn split_row_views_share_query_directory_without_growing_cache_entries() {
+fn split_row_views_keep_cache_weight_fixed_after_directory_initialization() {
     let rows = rows_with_implicit_and_inline_columns();
     let body = Bytes::from(build_block_with_implicit_columns(&rows, &[5]));
+    let body_len = body.len();
     let block = DataBlockHandle::prepare(BlockFormat::SplitColumnsBlock, body).unwrap();
     let cached = CacheItem::from_data_block(block);
     let cache_weight = cached.payload_size();
+    // The single selected column reserves its compact entry and ID before
+    // either full-row or projected reads initialize the shared directory.
+    assert_eq!(
+        cache_weight,
+        body_len
+            + std::mem::size_of::<SplitColumnsBlockView>()
+            + 2 * std::mem::size_of::<usize>()
+            + 20
+    );
     let mut iter =
         SplitColumnsBlockIterator::attach(DataBlockHandle::from_cache_item(cached.clone()))
             .unwrap();
@@ -1758,6 +1768,7 @@ fn split_row_views_share_query_directory_without_growing_cache_entries() {
     iter.value_len();
     iter.value();
     assert_eq!(iter.row_view_owner_count(), None);
+    assert_eq!(cached.payload_size(), cache_weight);
 
     let first = iter.row_value(0).unwrap().value;
     assert_eq!(iter.row_view_owner_count(), Some(2));
@@ -1769,6 +1780,70 @@ fn split_row_views_share_query_directory_without_growing_cache_entries() {
     assert_eq!(iter.row_view_owner_count(), Some(2));
     drop(second);
     assert_eq!(iter.row_view_owner_count(), Some(1));
+}
+
+#[test]
+fn split_cache_reserves_no_directory_memory_for_raw_or_row_only_blocks() {
+    let raw_rows = vec![(
+        encode_row_key(315, 1),
+        encoded_value(0, &[], 1, b"raw value"),
+    )];
+    let hybrid_rows = rows_with_implicit_and_inline_columns();
+    for body in [
+        build_block_with_default_layouts(&raw_rows),
+        build_block_with_implicit_columns(&hybrid_rows, &[]),
+    ] {
+        let body_len = body.len();
+        let block = DataBlockHandle::prepare(BlockFormat::SplitColumnsBlock, body.into()).unwrap();
+        let cached = CacheItem::from_data_block(block);
+        assert_eq!(
+            cached.payload_size(),
+            body_len
+                + std::mem::size_of::<SplitColumnsBlockView>()
+                + 2 * std::mem::size_of::<usize>()
+        );
+    }
+}
+
+#[test]
+fn split_retained_rows_survive_cache_eviction_after_directory_initialization() {
+    let rows = rows_with_constant_column(130);
+    let cache = super::BlockCache::new(super::BlockCacheType::Quick, 1024 * 1024, 64 * 1024);
+    let table = SsTable::new(
+        std::sync::Arc::new(InMemFile::new(
+            316,
+            build_split_sst_bytes(316, 64 * 1024, ChecksumType::Crc32c, &rows).into(),
+        )),
+        cache.clone(),
+        EncryptionState::Disabled,
+    )
+    .unwrap();
+    let mut first_iter = table.new_iterator(false, true);
+    first_iter.rewind();
+    let cache_weight = cache.weighted_size();
+    assert!(cache_weight > 0);
+    let first = first_iter.row_value(0).unwrap().value;
+    assert!(matches!(&first, RowValue::Columns(_)));
+    assert_eq!(cache.weighted_size(), cache_weight);
+
+    let mut second_iter = table.new_iterator(false, true);
+    second_iter.rewind();
+    let second = second_iter.row_value(0).unwrap().value;
+    assert_eq!(cache.weighted_size(), cache_weight);
+
+    // Eviction drops the cache's owner, but both independently created row
+    // views must keep the immutable block and its shared directory alive.
+    drop(first_iter);
+    drop(second_iter);
+    drop(table);
+    cache.set_capacity(0).unwrap();
+    assert_eq!(cache.weighted_size(), 0);
+    for value in [first, second] {
+        assert_eq!(
+            value.try_into_bytes().unwrap(),
+            Value::decode(&rows[0].1).get_value()
+        );
+    }
 }
 
 #[test]

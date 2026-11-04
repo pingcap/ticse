@@ -80,6 +80,9 @@ impl CacheItem {
                 view.body_len()
                     + mem::size_of::<SplitColumnsBlockView>()
                     + 2 * mem::size_of::<usize>()
+                    // Lazy directory initialization must not change the entry's
+                    // weight while quick-cache retains it.
+                    + view.column_directory_memory_usage()
             }
             CacheItemRepr::Filter(filter) => {
                 mem::size_of::<BinaryFuse8>() + filter.fingerprints.len()

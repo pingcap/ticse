@@ -353,8 +353,8 @@ row encoding; Split offsets and directory entries remain private to kvengine.
 Merge and version filtering retain the existing iterator flow. Only visible
 rows reach the storage scanner and then the executor's batch.
 
-The first retained row view creates a shared `SplitRowBlock` and independently
-decodes and validates the column directory once. Row references retain this
+The first retained row view creates a request-owned `SplitRowBlock` that reuses
+the cached block view's immutable column directory. Row references retain this
 owner and a physical row number. Before decoding a batch, the executor registers
 the shared requested IDs on its row views. Registration only records a hint;
 it does not parse row records or resolve column-directory entries.
@@ -369,9 +369,9 @@ not initialize this index, and a selected field's missing state never falls
 back to the row area.
 
 Retained references outlive iterator movement, cache eviction, and scanner
-destruction. Their parsed directory and inline indexes belong to the request,
-do not enlarge the global block cache, and are not created for byte fallbacks
-or ordinary point reads.
+destruction. Inline indexes and selected-column decoding state belong to the
+request. The immutable column directory is shared with complete-row reads
+through the block view.
 
 The executor gathers rows in batches bounded by the scan's scheduling cadence,
 then fills each output column across consecutive rows backed by views. Each
@@ -393,12 +393,20 @@ preserves the complete successful prefix of the output batch.
 
 ### Block cache and validation
 
-The cache can retain an immutable `Arc<SplitColumnsBlockView>` and its backing
-body. Its charge includes backing bytes, the view, and shared allocation
-overhead. Prepared rows and mutable cursors belong to each iterator; row views
-own their shared directory. The cached view does not predecode every value. Disabling
-cache insertion can reuse existing hits; a miss creates a view without inserting
-it.
+The cache retains an immutable `Arc<SplitColumnsBlockView>` and its backing
+body. The view prepares its column directory on the first field read, then
+shares it across point reads and scans. Each decoded entry occupies 16 bytes;
+a parallel sorted `u32` ID array supports lookup. Entries hold absolute body
+offsets and compact state/value tags. Bitmap and rank extents follow from the
+block's row count. This memory representation does not change the SST bytes.
+
+Cache accounting includes the body, view, shared allocation overhead, and a
+fixed reservation for the directory arrays from admission onward. Initializing
+the directory does not change the entry's cache weight. Prepared rows, forward
+cursors, lookup hints, and selected-column decoders remain request-owned.
+Metadata-only reads do not initialize the directory, and the cached view does
+not predecode every value. Disabling cache insertion can reuse existing hits;
+a miss creates a view without inserting it.
 
 Block loading checks the checksum and opens the view by validating its header,
 section extents, and fixed structural constraints. Field access validates the

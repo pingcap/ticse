@@ -791,13 +791,17 @@ disables only the Region-wide fallback, not the hot-span search.
   Preparation commits forward cursors once; only the exact next physical row
   can reuse them. Direct point gets encode into caller-owned output. The block
   cache charges the parsed Split view, backing body, and shared-allocation
-  overhead; iterators retain the view through `Arc`. TableScan passes its distinct
+  overhead, plus a fixed reservation for compact column entries and sorted IDs;
+  iterators retain the view through `Arc`. The view lazily validates and decodes
+  the directory once for projected and complete-row reads. Initialization does
+  not change cache weight; metadata-only reads do not initialize it.
+  TableScan passes its distinct
   requested stored-field count `Q`, excluding integer handles and virtual fields.
   Split returns bytes when `Q >= P`, using the persisted present-field count `P`.
   This is a cost heuristic, not an ID-coverage check. Otherwise it returns a row
   view; `None`, KV point reads, IndexScan, and TableScan point ranges retain bytes.
-  The first view independently decodes the column directory into a request-owned
-  `SplitRowBlock`, shared across retained rows. Selected IDs never fall back to
+  The first row view creates a request-owned `SplitRowBlock` that reuses the
+  cached directory and is shared across retained rows. Selected IDs never fall back to
   inline fields, even when missing. TableScan shares one sorted requested-ID set
   and registers it on retained rows without parsing or directory lookups. The first
   inline access validates the row and indexes only requested cells, retaining the
@@ -807,7 +811,8 @@ disables only the Region-wide fallback, not the hot-span search.
   Column-only access skips inline indexing. Consecutive reads of the same column
   reuse its directory lookup. Requested columns lazily cache validated decoding
   metadata; per-row state and value bounds remain checked.
-  This backing outlives iterators without changing global cache weight. The common
+  Request-owned lookup state, value decoders, and inline indexes outlive the
+  iterator when rows retain them; they do not change global cache weight. The common
   `RowBlock` contract hides offsets; TableScan applies defaults and fills projected
   columns directly.
 - `Error::Eof` is the only normal block boundary. Decoder and corruption errors

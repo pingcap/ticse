@@ -533,10 +533,9 @@ impl BlockIterator for BlockV1Iterator {
     }
 }
 
-// The SplitColumnsBlock reader below uses fixed-width descriptors and persisted
-// rank checkpoints. It intentionally does not retain a parsed column vector:
-// opening validates the header and mode sections without parsing every row or
-// column.
+// The SplitColumnsBlock reader uses fixed-width descriptors and persisted rank
+// checkpoints. Opening validates the header and mode sections; field reads
+// initialize the immutable column directory shared by the cached block view.
 
 /// Iterator over one SplitColumnsBlock payload.
 ///
@@ -552,8 +551,8 @@ pub(super) struct SplitColumnsBlockIterator {
     err: Option<table::Error>,
     current: Option<RowEntry>,
     row_v2_materialization: RefCell<RowV2MaterializationBuffer>,
-    // Initialized only by direct coprocessor row reads. The directory belongs
-    // to the scan, so ordinary reads do not allocate it or change cache weight.
+    // Initialized only by direct coprocessor row reads. Lookup hints and value
+    // decoders belong to the scan; the directory is shared through the view.
     row_block: RefCell<Option<Arc<SplitRowBlock>>>,
 }
 impl fmt::Debug for SplitColumnsBlockIterator {
