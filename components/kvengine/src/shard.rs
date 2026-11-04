@@ -47,7 +47,7 @@ use crate::{
     prepare::FilePrepareType,
     table::{
         self, BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, SnapVersion, TxnFile,
-        blobtable::blobtable::BlobTable,
+        blobtable::BlobTables,
         columnar::{ColumnarLevel, ColumnarLevels, VectorIndexDef},
         file::InMemFile,
         fts::FtsLevels,
@@ -574,6 +574,10 @@ impl Shard {
         let mut shard_prepare_type = FilePrepareType::default();
         let encryption_state = if cs.has_snapshot() {
             let snap = cs.get_snapshot();
+            crate::table::blobtable::validate_blob_id_map(
+                &snap.blob_id_map,
+                snap.get_blob_creates().iter().map(|b| b.id),
+            )?;
             shard_prepare_type = FilePrepareType::from_snapshot(snap);
             ids = Self::collect_ids_from_snapshot(snap, ctx.prepare_type);
             if !write_cf_only {
@@ -978,24 +982,59 @@ impl Shard {
 
         let l0_stats = data.get_l0_stats();
         let mut lv_stats = l0_stats.clone();
+        let mut engine_metrics = EngineMetricsStats {
+            l0_tables_count: l0_stats.engine_metrics.num_tables,
+            l0_tables_size: l0_stats.data_size,
+            partial_l0_count: l0_stats.engine_metrics.partial_tables,
+            ..Default::default()
+        };
+        let shard_bound = data.data_bound();
+        let mut ia_blob_size = 0;
+        // Collect blob metrics and IA usage in one pass over physical files.
+        // Preserve split-boundary estimates and the IA overlap check.
+        for blob_table in data.blob_tbl_map.files.values() {
+            engine_metrics.blob_tables_count += 1;
+            let size = if shard_bound.contains_bound(blob_table.data_bound()) {
+                blob_table.size()
+            } else {
+                engine_metrics.partial_blob_count += 1;
+                blob_table.size() / 2
+            };
+            engine_metrics.total_blob_size += size;
+            if blob_table.is_storage_class_ia()
+                && shard_bound.overlap_bound(blob_table.data_bound())
+            {
+                ia_blob_size += size;
+            }
+        }
         let mut store_usage_stats = ShardStoreUsageStats {
             l0_table_size: l0_stats.data_size,
+            engine_metrics,
             ..Default::default()
         };
         data.for_each_level(|cf, l| {
             let level_stats = data.get_level_stats(cf, l, &sc_spec);
+            store_usage_stats.engine_metrics.cf_level_files[cf][l.level - 1] =
+                level_stats.engine_metrics.num_tables;
+            store_usage_stats.engine_metrics.partial_ln_count +=
+                level_stats.engine_metrics.partial_tables;
             lv_stats.add(&level_stats, cf);
             store_usage_stats.cf_level_sizes[cf][l.level - 1] = level_stats.data_size;
             false
         });
 
         data.for_each_columnar_level(|cl| {
-            lv_stats.add(&data.get_columnar_level_stats(cl.level), WRITE_CF);
+            let level_stats = data.get_columnar_level_stats(cl.level);
+            store_usage_stats.engine_metrics.columnar_level_files[cl.level] = cl.files.len();
+            store_usage_stats.engine_metrics.columnar_level_sizes[cl.level] =
+                level_stats.columnar_size;
+            lv_stats.add(&level_stats, WRITE_CF);
             false
         });
 
         let mut vector_index_size = 0;
         for vi in data.vector_indexes.get_all() {
+            store_usage_stats.engine_metrics.vector_index_files += vi.files.len();
             for file in &vi.files {
                 vector_index_size += file.file_size();
             }
@@ -1055,9 +1094,20 @@ impl Shard {
         store_usage_stats.columnar_size = lv_stats.columnar_size;
         store_usage_stats.fts_size = fts_size;
         store_usage_stats.vector_size = vector_index_size;
-        store_usage_stats.ia.data_size = lv_stats.ia_data_size + data.get_ia_blob_size();
+        store_usage_stats.ia.data_size = lv_stats.ia_data_size + ia_blob_size;
         store_usage_stats.ia.kv_size = lv_stats.ia_kv_size;
+        store_usage_stats.ia.num_tables = lv_stats.ia_num_tables;
         store_usage_stats.ia.num_shards = usize::from(sc_spec.is_specified());
+        let cached_file_metrics = &lv_stats.engine_metrics;
+        store_usage_stats.engine_metrics.in_use_blob_size = cached_file_metrics.in_use_blob_size;
+        store_usage_stats.engine_metrics.index_size = cached_file_metrics.index_size;
+        store_usage_stats.engine_metrics.filter_size = cached_file_metrics.filter_size;
+        store_usage_stats.engine_metrics.max_ts = cached_file_metrics.max_ts;
+        store_usage_stats.engine_metrics.entries = cached_file_metrics.entries;
+        store_usage_stats.engine_metrics.old_entries = cached_file_metrics.old_entries;
+        store_usage_stats.engine_metrics.tombstones = cached_file_metrics.tombstones;
+        store_usage_stats.engine_metrics.kv_size = cached_file_metrics.kv_size;
+        store_usage_stats.engine_metrics.vector_index_size = vector_index_size;
         self.classify_write_cf_obsolete(&mut store_usage_stats.obsolete_file_buckets);
         *self.store_usage_stats.write().unwrap() = store_usage_stats;
 
@@ -2588,7 +2638,7 @@ impl Shard {
     /// `Options::blob_gc_garbage_ratio`. The score is the garbage ratio, so
     /// blob GC never outranks a size-triggered compaction.
     fn get_blob_gc_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
-        if data.blob_tbl_map.is_empty() || data.has_unconverted_l0s() {
+        if data.blob_tbl_map.files.is_empty() || data.has_unconverted_l0s() {
             return None;
         }
         // After a split, the sibling shard shares the SSTs and blob tables
@@ -2618,6 +2668,7 @@ impl Shard {
         }
         let total_blob_size = data
             .blob_tbl_map
+            .files
             .values()
             .map(|blob_table| blob_table.estimated_blob_size_in_bound(shard_bound))
             .sum::<u64>();
@@ -3541,7 +3592,12 @@ impl Shard {
             .levels
             .iter()
             .flat_map(|level| level.tables.iter().map(|t| t.try_get_auto_ia_file()))
-            .chain(data.blob_tbl_map.values().map(|t| t.try_get_auto_ia_file()));
+            .chain(
+                data.blob_tbl_map
+                    .files
+                    .values()
+                    .map(|t| t.try_get_auto_ia_file()),
+            );
         let mut transited_to_ia = 0;
         for auto_file in auto_files {
             let Some(auto_file) = auto_file else {
@@ -3650,7 +3706,7 @@ pub(crate) struct ShardDataBuilder {
     cfs: Option<[ShardCf; 3]>,
     unloaded_tbls: Option<HashMap<u64, FileMeta>>,
     limiter: Option<RegionLimiter>,
-    blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+    blob_tbls: Option<Arc<BlobTables>>,
     lock_txn_files: Option<Vec<TxnFile>>,
     schema: Option<(
         i64, // schema_version
@@ -3714,7 +3770,7 @@ impl ShardDataBuilder {
         self.limiter = Some(RegionLimiter::new_from(&self.old.limiter))
     }
 
-    pub(crate) fn set_blob_tbls(&mut self, blob_tbls: HashMap<u64, BlobTable>) {
+    pub(crate) fn set_blob_tbls(&mut self, blob_tbls: BlobTables) {
         self.blob_tbls = Some(Arc::new(blob_tbls));
     }
 
@@ -3884,7 +3940,7 @@ impl ShardData {
             inner_key_offset,
             vec![CfTable::with_implementation(memtable_implementation)],
             vec![],
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)],
             HashMap::new(),
             vec![],
@@ -3906,7 +3962,7 @@ impl ShardData {
         inner_key_off: usize,
         mem_tbls: Vec<memtable::CfTable>,
         l0_tbls: Vec<L0Table>,
-        blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
+        blob_tbl_map: Arc<BlobTables>,
         cfs: [ShardCf; 3],
         unloaded_tbls: HashMap<u64, FileMeta>,
         lock_txn_files: Vec<TxnFile>,
@@ -3959,7 +4015,7 @@ pub(crate) struct ShardDataCore {
     pub(crate) mem_tbls: Vec<memtable::CfTable>,
     pub(crate) lock_txn_files: Vec<TxnFile>,
     pub(crate) l0_tbls: Vec<L0Table>,
-    pub(crate) blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
+    pub(crate) blob_tbl_map: Arc<BlobTables>,
     pub(crate) cfs: [ShardCf; 3],
     /// Tables that are not loaded from DFS yet.
     pub(crate) unloaded_tbls: HashMap<u64, FileMeta>,
@@ -4109,7 +4165,7 @@ impl ShardDataCore {
         let mut local_files = Vec::new();
         let mut ia_files = Vec::new();
 
-        for (&file_id, tbl) in self.blob_tbl_map.iter() {
+        for (&file_id, tbl) in self.blob_tbl_map.files.iter() {
             if !distinguish_ia || tbl.is_sync() {
                 local_files.push(file_id);
                 continue;
@@ -4128,7 +4184,7 @@ impl ShardDataCore {
     }
 
     pub(crate) fn get_all_blob_files(&self) -> Vec<u64> {
-        let mut blob_file_ids = self.blob_tbl_map.keys().copied().collect::<Vec<_>>();
+        let mut blob_file_ids = self.blob_tbl_map.files.keys().copied().collect::<Vec<_>>();
         blob_file_ids.sort_unstable();
         blob_file_ids
     }
@@ -4268,21 +4324,17 @@ impl ShardDataCore {
         self.mem_tbls.iter().map(|t| t.memory_usage()).sum()
     }
 
+    /// Returns the L0 size estimate without collecting unrelated file
+    /// statistics.
     pub(crate) fn get_l0_total_size(&self) -> u64 {
-        self.get_l0_stats().data_size
-    }
-
-    /// Returns physical bytes of IA blob files in this shard's range, counting
-    /// half of a file crossing its boundary, like SST statistics do.
-    pub(crate) fn get_ia_blob_size(&self) -> u64 {
-        let bound = self.data_bound();
-        self.blob_tbl_map
-            .values()
-            .filter(|table| table.is_storage_class_ia() && bound.overlap_bound(table.data_bound()))
+        let shard_bound = self.data_bound();
+        self.l0_tbls
+            .iter()
             .map(|table| {
-                if bound.contains_bound(table.data_bound()) {
+                if shard_bound.contains_bound(table.data_bound()) {
                     table.size()
                 } else {
+                    // Keep the same split-boundary estimate as `get_l0_stats`.
                     table.size() / 2
                 }
             })
@@ -4292,7 +4344,9 @@ impl ShardDataCore {
     pub(crate) fn get_l0_stats(&self) -> LevelStatsLite {
         let mut stats = LevelStatsLite::default();
         self.l0_tbls.iter().for_each(|l0| {
-            if self.data_bound().contains_bound(l0.data_bound()) {
+            let shard_bound = self.data_bound();
+            stats.engine_metrics.num_tables += 1;
+            if shard_bound.contains_bound(l0.data_bound()) {
                 stats.data_size += l0.size();
                 stats.entries += l0.entries();
                 stats.kv_size += l0.kv_size();
@@ -4302,6 +4356,25 @@ impl ShardDataCore {
                 stats.data_size += l0.size() / 2;
                 stats.entries += l0.entries() / 2;
                 stats.kv_size += l0.kv_size() / 2;
+                stats.engine_metrics.partial_tables += 1;
+            }
+            for cf in 0..NUM_CFS {
+                let Some(cf_table) = l0.get_cf(cf) else {
+                    continue;
+                };
+                let partial = !shard_bound.contains_bound(cf_table.data_bound());
+                let divisor = if partial { 2 } else { 1 };
+                stats.engine_metrics.index_size += cf_table.index_size() / divisor;
+                stats.engine_metrics.filter_size += cf_table.filter_size() / divisor;
+                stats.engine_metrics.entries += cf_table.entries as u64 / divisor;
+                stats.engine_metrics.old_entries += cf_table.old_entries as u64 / divisor;
+                stats.engine_metrics.in_use_blob_size += cf_table.total_blob_size() / divisor;
+                if cf == WRITE_CF {
+                    stats.engine_metrics.tombstones += cf_table.tombs as u64 / divisor;
+                    stats.engine_metrics.kv_size += cf_table.kv_size / divisor;
+                }
+                stats.engine_metrics.max_ts =
+                    max_ts_by_cf(stats.engine_metrics.max_ts, cf, cf_table.max_ts);
             }
             stats.max_ts = cmp::max(stats.max_ts, l0.max_ts());
         });
@@ -4315,8 +4388,22 @@ impl ShardDataCore {
         sc_spec: &StorageClassSpec,
     ) -> LevelStatsLite {
         let mut stats = LevelStatsLite::default();
+        stats.engine_metrics.num_tables = level.tables.len();
         level.tables.iter().enumerate().for_each(|(i, tbl)| {
-            if self.is_over_bound_table(level, i, tbl) {
+            let partial = self.is_over_bound_table(level, i, tbl);
+            let divisor = if partial { 2 } else { 1 };
+            stats.engine_metrics.index_size += tbl.index_size() / divisor;
+            stats.engine_metrics.filter_size += tbl.filter_size() / divisor;
+            stats.engine_metrics.entries += tbl.entries as u64 / divisor;
+            stats.engine_metrics.old_entries += tbl.old_entries as u64 / divisor;
+            stats.engine_metrics.in_use_blob_size += tbl.total_blob_size() / divisor;
+            if cf == WRITE_CF {
+                stats.engine_metrics.tombstones += tbl.tombs as u64 / divisor;
+                stats.engine_metrics.kv_size += tbl.kv_size / divisor;
+            }
+            stats.engine_metrics.max_ts = max_ts_by_cf(stats.engine_metrics.max_ts, cf, tbl.max_ts);
+            if partial {
+                stats.engine_metrics.partial_tables += 1;
                 stats.data_size += tbl.size() / 2;
                 stats.blob_size += tbl.in_use_total_blob_size / 2;
                 stats.entries += tbl.entries as u64 / 2;
@@ -4362,8 +4449,9 @@ impl ShardDataCore {
             stats.max_ts = cmp::max(stats.max_ts, tbl.max_ts);
         });
         if cf == WRITE_CF {
-            let (ia_data_size, ia_kv_size) =
+            let (ia_num_tables, ia_data_size, ia_kv_size) =
                 self.calc_storage_class_stats_for_level(level, sc_spec, &stats);
+            stats.ia_num_tables = ia_num_tables;
             stats.ia_data_size = ia_data_size;
             stats.ia_kv_size = ia_kv_size;
         }
@@ -4375,14 +4463,16 @@ impl ShardDataCore {
         level: &LevelHandler,
         sc_spec: &StorageClassSpec,
         stats: &LevelStatsLite,
-    ) -> (u64, u64) {
+    ) -> (usize, u64, u64) {
         if sc_spec.must_be_ia() {
-            (stats.data_size, stats.kv_size)
+            (level.tables.len(), stats.data_size, stats.kv_size)
         } else if sc_spec.can_be_ia() {
+            let mut ia_num_tables = 0;
             let mut ia_data_size = 0;
             let mut ia_kv_size = 0;
             level.tables.iter().enumerate().for_each(|(i, tbl)| {
                 if tbl.is_storage_class_ia() {
+                    ia_num_tables += 1;
                     if self.is_over_bound_table(level, i, tbl) {
                         ia_data_size += tbl.size() / 2;
                         ia_kv_size += tbl.kv_size / 2;
@@ -4392,9 +4482,9 @@ impl ShardDataCore {
                     }
                 }
             });
-            (ia_data_size, ia_kv_size)
+            (ia_num_tables, ia_data_size, ia_kv_size)
         } else {
-            (0, 0)
+            (0, 0, 0)
         }
     }
 
@@ -5427,7 +5517,7 @@ mod tests {
     use super::*;
     use crate::table::{
         LZ4_COMPRESSION, NO_COMPRESSION, Value,
-        blobtable::builder::BlobTableBuilder,
+        blobtable::{blobtable::BlobTable, builder::BlobTableBuilder},
         file::InMemFile,
         memtable::CfTable,
         sstable::{BlockCache, SsTable, test_util::new_table_builder_for_test},
@@ -5513,7 +5603,7 @@ mod tests {
             ShardCf::new(LOCK_CF),
             ShardCf::new(EXTRA_CF),
         ]);
-        builder.set_blob_tbls(HashMap::from([(blob.id(), blob)]));
+        builder.set_blob_tbls(HashMap::from([(blob.id(), blob)]).into());
         shard.set_data(builder.build());
         shard.refresh_states();
         shard

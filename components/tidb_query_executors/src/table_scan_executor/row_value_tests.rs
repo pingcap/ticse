@@ -193,7 +193,6 @@ fn test_row_value_projection_counts_only_stored_output_fields() {
         descriptor,
         vec![range],
         None,
-        None,
         false,
         ScanRescheduleOptions::default(),
     )
@@ -339,7 +338,6 @@ fn test_unordered_duplicate_projection_matches_bytes_and_column_rows() {
             Arc::new(EvalConfig::default()),
             table_scan,
             vec![range],
-            None,
             None,
             false,
             ScanRescheduleOptions::default(),
@@ -551,7 +549,6 @@ fn test_executor_with_reschedule(
             is_key_only: false,
             accept_prefix_next_point: true,
             load_commit_ts: false,
-            scan_limiter: None,
             reschedule,
         },
         None,

@@ -38,7 +38,7 @@ use tikv_util::{
     time::{Instant, monotonic_raw_now, timespec_to_ns},
 };
 use txn_chunk_manager::with_pool_size;
-use txn_types::ClusterGcStates;
+use txn_types::{ClusterGcStates, TimeStamp};
 
 use crate::{
     apply::ChangeSet,
@@ -230,14 +230,8 @@ impl Engine {
             file_locks,
             files_in_blacklist: Arc::new(files_in_blacklist),
             shutting_down: AtomicBool::new(false),
-            fallback_to_legacy_gc_api: AtomicBool::new(false),
             ks_safepoint_v2: ks_gc_sp_map,
-            cluster_gc_states: RollingRetriever::new_with(|| {
-                Arc::new(ClusterGcStates::new(
-                    HashMap::default(),
-                    tikv_util::time::Instant::now(),
-                ))
-            }),
+            cluster_gc_states: GcStatesCache::new(opts.enable_watch_gc_states),
             master_key,
             encryption_key_manager,
             txn_chunk_mgr,
@@ -534,10 +528,9 @@ pub struct EngineCore {
     pub(crate) loaded: AtomicBool,
     pub(crate) file_locks: Vec<Mutex<()>>,
     pub(crate) shutting_down: AtomicBool,
-    pub(crate) fallback_to_legacy_gc_api: AtomicBool,
     #[deprecated(note = "Legacy code kept for fallback.")]
     pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
-    pub(crate) cluster_gc_states: RollingRetriever<Arc<ClusterGcStates>>,
+    pub(crate) cluster_gc_states: GcStatesCache,
     pub(crate) master_key: MasterKey,
     pub(crate) encryption_key_manager: Arc<EncryptionKeyManager>,
     pub(crate) txn_chunk_mgr: TxnChunkManager,
@@ -1974,6 +1967,37 @@ fn is_critical_low_space(capacity: u64, available: u64) -> bool {
     }
 
     available * PERCENT_DENOMINATOR < capacity * CRITICAL_LOW_SPACE_AVAILABLE_PERCENT
+}
+
+/// The fields needed to resolve a watched scope's GC boundary.
+pub(crate) struct WatchedGcState {
+    pub is_keyspace_level_gc: bool,
+    pub gc_safe_point: TimeStamp,
+}
+
+/// Startup fixes both the publisher and missing-scope read policy.
+pub(crate) enum GcStatesCache {
+    Watch(DashMap<u32, WatchedGcState>),
+    Polling {
+        states: RollingRetriever<Arc<ClusterGcStates>>,
+        fallback_to_legacy: AtomicBool,
+    },
+}
+
+impl GcStatesCache {
+    /// Constructs the cache and read policy for the engine's lifetime.
+    pub fn new(watch: bool) -> Self {
+        if watch {
+            Self::Watch(DashMap::new())
+        } else {
+            Self::Polling {
+                states: RollingRetriever::new_with(|| {
+                    Arc::new(ClusterGcStates::new(Default::default(), Instant::now()))
+                }),
+                fallback_to_legacy: AtomicBool::new(false),
+            }
+        }
+    }
 }
 
 #[cfg(test)]

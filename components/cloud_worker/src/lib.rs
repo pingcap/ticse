@@ -10,6 +10,7 @@ pub mod local_gc;
 mod metrics;
 pub mod native_br; // pub for tests.
 mod remote_cop;
+mod remote_cop_batch;
 mod schema_manager;
 mod server;
 mod txn_chunk;

@@ -54,7 +54,9 @@ use protobuf::Message;
 use replication_worker::ReplicationScheduler;
 use resource_metering::{FutureExt, ResourceTagFactory};
 use rfstore::store::{PdIdAllocator, RegionSnapshot};
-use security::HttpClient;
+use security::{
+    HttpClient, HttpServerConnection, SecurityConfig, TlsPeerIdentity, is_http_client_authorized,
+};
 use tikv::{
     coprocessor::{
         REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, RemoteCopRequestType,
@@ -89,6 +91,7 @@ use crate::{
     metrics::*,
     native_br::{self, NativeBrManager},
     remote_cop::{record_remote_cop_outcome, record_remote_cop_scan_stats},
+    remote_cop_batch::handle_remote_coprocessor_batch,
     txn_chunk,
     txn_chunk::TxnChunkHandler,
     worker_limiter::{Permit, WorkerLimiter},
@@ -206,15 +209,25 @@ pub(crate) fn start<I, C>(
 where
     I: Accept<Conn = C, Error = std::io::Error> + Send + Unpin + 'static,
     I::Error: Into<Box<dyn StdError + Send + Sync>>,
-    I::Conn: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    I::Conn: HttpServerConnection + AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let server = builder.serve(make_service_fn(move |_| {
+    let server = builder.serve(make_service_fn(move |conn: &C| {
+        let peer_identity = conn.peer_identity();
         let ctx = ctx.clone();
         async move {
             Ok::<_, hyper::Error>(service_fn(move |req: hyper::Request<hyper::Body>| {
+                let peer_identity = peer_identity.clone();
                 let ctx = ctx.clone();
                 tikv_util::init_task_local(async move {
                     let path = req.uri().path().to_owned();
+                    if !is_authorized(
+                        &ctx.config.security,
+                        peer_identity.as_ref(),
+                        req.method(),
+                        &path,
+                    ) {
+                        return http_response!(StatusCode::FORBIDDEN, "certificate role error");
+                    }
                     match path.as_ref() {
                         "/healthz" => http_response!(hyper::StatusCode::OK, "ok"),
                         "/compact" => handle_compaction(ctx, req).await,
@@ -223,6 +236,7 @@ where
                                 .await
                         }
                         "/coprocessor" => handle_coprocessor(ctx, req).await,
+                        "/coprocessor/batch" => handle_remote_coprocessor_batch(ctx, req).await,
                         "/load_data" => handle_load_data(ctx, req).await,
                         "/metrics" => handle_get_metrics(req).await,
                         "/debug/pprof/profile" => {
@@ -262,6 +276,18 @@ where
         }
     }));
     Box::new(server)
+}
+
+fn is_authorized(
+    config: &SecurityConfig,
+    peer_identity: Option<&TlsPeerIdentity>,
+    method: &Method,
+    path: &str,
+) -> bool {
+    matches!(
+        (method, path),
+        (&Method::GET, "/healthz") | (&Method::GET, "/metrics")
+    ) || is_http_client_authorized(config, peer_identity)
 }
 
 // Helper function to spawn a task on the thread pool and await its result
@@ -783,7 +809,7 @@ async fn handle_load_data_sleep(ctx: Arc<Context>) -> hyper::Result<hyper::Respo
 }
 
 /// Ref: https://docs.pingcap.com/tidb/stable/tidb-configuration-file/#copr-req-timeout-new-in-v750
-const DEFAULT_COP_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const DEFAULT_COP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Records one terminal outcome and its failure reason across fair execution
 /// and HTTP cancellation. OFF keeps its existing direct accounting.
@@ -1376,7 +1402,7 @@ fn set_topn_paging_size(
     false
 }
 
-fn get_dfs_remote_cache_addr(parts: &http::request::Parts) -> Option<&str> {
+pub(crate) fn get_dfs_remote_cache_addr(parts: &http::request::Parts) -> Option<&str> {
     parts
         .headers
         .get(DFS_REMOTE_CACHE_ADDR_HEADER)?
@@ -1450,7 +1476,7 @@ fn client_accept_gzip(req: &Request<Body>) -> bool {
 //
 // TODO: Replace string matching with a typed `MemoryQuotaExceeded` variant on
 // `coprocessor::Error`.
-fn is_strict_file_memory_quota_err<E: std::fmt::Display>(err: &E) -> bool {
+pub(crate) fn is_strict_file_memory_quota_err<E: std::fmt::Display>(err: &E) -> bool {
     format!("{}", err).contains("strict file memory quota wait timeout")
 }
 
@@ -1464,6 +1490,49 @@ mod tests {
     use tipb::{ExecType, Executor, TopN};
 
     use super::*;
+
+    #[test]
+    fn test_tls_worker_authorization_restricts_anonymous_requests() {
+        for allowed_cn in [Vec::new(), vec!["allowed".to_owned()]] {
+            let config = SecurityConfig {
+                ca_path: "ca.pem".to_owned(),
+                cert_allowed_cn: allowed_cn.into_iter().collect(),
+                ..Default::default()
+            };
+            for (method, path, allowed) in [
+                (Method::GET, "/healthz", true),
+                (Method::GET, "/metrics", true),
+                (Method::GET, "/debug/pprof/profile", false),
+                (Method::GET, "/debug/pprof/heap", false),
+                (Method::GET, "/debug/pprof/cmdline", false),
+                (Method::GET, "/debug/pprof/symbol", false),
+                (Method::POST, "/debug/pprof/symbol", false),
+                (Method::POST, "/healthz", false),
+                (Method::HEAD, "/metrics", false),
+                (Method::POST, "/metrics", false),
+                (Method::GET, "/healthz/", false),
+                (Method::GET, "/debug/pprof", false),
+                (Method::GET, "/debug/pprof-other/profile", false),
+                (Method::GET, "/api/v1/backups", false),
+                (Method::POST, "/coprocessor", false),
+                (Method::POST, "/compact", false),
+                (Method::PUT, "/load_data", false),
+                (Method::PUT, "/txn_chunk", false),
+                (Method::PUT, "/cdc/unsafe_recover", false),
+            ] {
+                assert_eq!(
+                    is_authorized(&config, None, &method, path),
+                    allowed,
+                    "{method} {path}"
+                );
+                assert_eq!(
+                    is_authorized(&config, Some(&TlsPeerIdentity::default()), &method, path),
+                    allowed,
+                    "pending handshake: {method} {path}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_metrics_exports_cop_worker_sync_reads() {

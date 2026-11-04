@@ -861,6 +861,16 @@ Why:
 - Values above a threshold are stored in BlobTable.
 - Main LSM stores a BlobRef pointing to (file id, offset, length).
 - Blob data is fetched on demand during reads.
+- `Snapshot.blob_id_map` maps the IDs in SST references to physical blob file
+  IDs after packed-backup migration. Missing entries mean identity. `ShardMeta`
+  persists the map; `BlobTables` keeps it with physical table handles. Readers
+  resolve through `get_by_ref` while retaining the original reference for
+  decryption. File inventories, IA, and GC always use physical IDs.
+- Preserve mappings through snapshots, initial flush, split/merge, and ordinary
+  SST rewrites. Major compaction consumes them and drops entries with the old
+  blob files. Row and columnar major requests carry mappings under the existing
+  compactor protocol v3. Upgrade nodes and workers before enabling blob storage
+  or restoring mapped backups.
 
 ### 11.2 Blob Table Build
 
@@ -1091,14 +1101,25 @@ Why:
 
 ### 15.4 Safe Point Integration
 
-- Compaction uses GC safe point to drop old versions.
-- Prefer API v2 safe points; fallback to v1 when allowed.
-- Keyspace id is derived from shard range prefix.
+- Compaction resolves effective safe points through
+  [`get_gc_safe_point`](src/compaction.rs). Keyspace id comes from the shard range
+  prefix; raw scope safe points are for metrics.
+- Watch returns zero for missing scopes, including default. Known unified-GC
+  scopes use null's point when present, otherwise their own. Complete polling
+  snapshots retain the default-missing fallback to null.
+- Engine construction fixes Watch or polling mode. Watch readers may observe
+  partial cache publication. Received PD states replace earlier values in order,
+  including lower safe points. The cache is not a historical high-water mark;
+  accepting a decrease cannot restore deleted data or retract issued compactions.
 
 Why:
 
-- GC must respect transactional visibility across keyspaces;
-- Safe point is globally coordinated but applied locally during compaction.
+- Initial Watch state may span multiple responses. The default keyspace (ID 0)
+  can use independent GC and is distinct from the null scope used for unified GC.
+  Its absence does not establish its GC mode; using null's point before its own
+  state arrives could prematurely delete versions it still needs.
+- Safe partial publication relies on PD's authoritative safe points and fixed
+  keyspace GC modes. Runtime GC-mode changes are unsupported.
 
 ### 15.5 Remote Compaction
 
@@ -1245,7 +1266,12 @@ Why:
 ### 17.1 SchemaFile Role
 
 - SchemaFile stores table schemas used for columnar and vector building.
-- Standalone file with checksum and format version.
+- Standalone file with checksum and format version; opening validates framing,
+  nested protobufs, storage-class properties, and vector references and returns
+  errors for malformed data instead of panicking.
+- Status cache uploads validate schema files before writing. For an existing
+  file id, uploads check the file size and retain the cached file without
+  rereading or comparing its contents.
 - SchemaFile includes per-table and per-partition storage class specs.
 - `schema_from_table_info` is the shared TiDB `TableInfo` conversion path for
   schema manager updates and restore-time schema reconstruction.
@@ -1817,9 +1843,9 @@ Why:
   release unused reservations and protection.
 - Stores a local "meta file" for quick access to table metadata.
 - IA futures polled directly by TiKV read or scheduler pools must remain
-  executor-neutral because those pools can use either Tokio or Yatp. Use the
-  global async timer helpers for sleeps and deadlines instead of ambient Tokio
-  timers.
+  executor-neutral because the read pool runs on Yatp and the scheduler pool can
+  use either Tokio or Yatp. Use the global async timer helpers for sleeps and
+  deadlines instead of ambient Tokio timers.
 - Tokio-specific IA and DFS work must cross an explicit runtime boundary. A
   scoped `enter_runtime()` may select the IA runtime for `tokio::spawn`, but it
   does not move the surrounding future off its caller's executor; any work
@@ -2005,9 +2031,10 @@ Why:
 - `Engine::get_all_shard_stats()` is a full diagnostic walk: it clones shard
   state and recomputes per-file/per-level stats on demand. Do not use it in
   periodic heartbeat or metrics paths.
-- Periodic store-usage collection should use the lightweight cached stats path
-  (`collect_store_usage_stats`), which reuses summaries refreshed by
-  `Shard::refresh_states()` and only reads live memtable state on demand.
+- Periodic store-usage and engine-metrics collection must use the lightweight
+  cached stats path (`collect_store_usage_stats`), which reuses summaries
+  refreshed by `Shard::refresh_states()` and only reads lightweight live shard
+  state on demand.
 
 ### 26.2 Debug Features
 

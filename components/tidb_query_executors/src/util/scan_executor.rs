@@ -1,8 +1,6 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::sync::Arc;
-
 use api_version::KvFormat;
 use async_trait::async_trait;
 use kvproto::coprocessor::KeyRange;
@@ -88,8 +86,6 @@ pub struct ScanExecutor<S: Storage, I: ScanExecutorImpl, F> {
     /// The columnar scanner that scans over column storage.
     columnar_scanner: Option<ColumnarScanner>,
 
-    scan_limiter: Option<Arc<dyn ScanLimiter>>,
-
     /// The row sampler of an Analyze request. It is `None` unless the
     /// request samples rows for NDV. Without it, no row is skipped.
     ///
@@ -112,8 +108,6 @@ pub struct ScanExecutorOptions<S, I> {
     pub is_key_only: bool,
     pub accept_prefix_next_point: bool,
     pub load_commit_ts: bool,
-    /// Optional limiter applied after each scanned batch.
-    pub scan_limiter: Option<Arc<dyn ScanLimiter>>,
     pub reschedule: ScanRescheduleOptions,
 }
 
@@ -127,7 +121,6 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             is_key_only,
             accept_prefix_next_point,
             load_commit_ts,
-            scan_limiter,
             reschedule,
         }: ScanExecutorOptions<S, I>,
         columnar_scanner: Option<ColumnarScanner>,
@@ -153,7 +146,6 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             scanner,
             columnar_scanner,
             is_ended: false,
-            scan_limiter,
             row_sampler: None,
         })
     }
@@ -176,7 +168,6 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
     ) -> Result<bool> {
         assert!(scan_rows > 0);
 
-        let mut batch_bytes = 0usize;
         let batch_rows = self.imp.row_value_column_count().is_some();
         let row_batch_size = self
             .scanner
@@ -198,7 +189,6 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             };
             if let Some(row) = some_row {
                 // Retrieved one row from point range or non-point range.
-                batch_bytes = batch_bytes.saturating_add(row.key().len() + row.row_val().len());
                 if let Some(sampler) = &mut self.row_sampler {
                     if sampler.rng.gen_range(0.0..1.0) >= sampler.keep_rate {
                         continue;
@@ -251,7 +241,6 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
                 outcome = Err(err);
             }
         }
-        Self::apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
         outcome
     }
 
@@ -264,16 +253,6 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
         rows.clear();
         self.scanner.check_reschedule_after_decode().await;
         result
-    }
-
-    async fn apply_scan_limiter(
-        scan_limiter: Option<Arc<dyn ScanLimiter>>,
-        batch_bytes: usize,
-    ) -> Result<()> {
-        if let Some(limiter) = scan_limiter {
-            limiter.on_batch(batch_bytes).await?;
-        }
-        Ok(())
     }
 }
 
@@ -339,7 +318,6 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
 
         let (logical_columns, is_drained) =
             if let Some(columnar_scanner) = self.columnar_scanner.as_mut() {
-                // TODO: columnar scans are not rate-limited yet.
                 columnar_scanner.scan(scan_rows).await
             } else {
                 let mut logical_columns = self.imp.build_column_vec(scan_rows);

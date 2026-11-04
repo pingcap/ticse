@@ -127,6 +127,8 @@ message Snapshot {
   repeated VectorIndex vector_indexes = 16;
   repeated int64 columnar_table_ids = 17;
   uint64 columnar_l2_snap_version = 18;
+  // BlobRef file ID -> physical blob file ID. Missing entries mean identity.
+  map<uint64, uint64> blob_id_map = 19;
 
   // Below are FTS related fields
   repeated TableIndexId fts_indexes = 40;

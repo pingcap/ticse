@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 mod metrics;
 
@@ -822,7 +834,7 @@ pub enum KmsVendor {
     Test,
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct MasterKeyConfig {
@@ -835,6 +847,26 @@ pub struct MasterKeyConfig {
     pub endpoint: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub encryption_context: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for MasterKeyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Keep an unset cipher text empty so logs distinguish it from a
+        // configured key.
+        let cipher_text = if self.cipher_text.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        f.debug_struct("MasterKeyConfig")
+            .field("cipher_text", &cipher_text)
+            .field("key_id", &self.key_id)
+            .field("region", &self.region)
+            .field("vendor", &self.vendor)
+            .field("endpoint", &self.endpoint)
+            .field("encryption_context", &self.encryption_context)
+            .finish()
+    }
 }
 
 impl MasterKeyConfig {
@@ -4224,5 +4256,21 @@ mod tests {
             loaded_data_key.decrypt(&encrypted, 999, 1, &mut decrypted);
             assert_eq!(decrypted, b"roundtrip test");
         }
+    }
+
+    #[test]
+    fn test_master_key_config_debug_redacts_cipher_text() {
+        let config = MasterKeyConfig {
+            cipher_text: "wrapped-master-key".to_string(),
+            key_id: "kms-key-id".to_string(),
+            ..Default::default()
+        };
+        let debug_str = format!("{:?}", config);
+        assert!(!debug_str.contains("wrapped-master-key"), "{}", debug_str);
+        assert!(debug_str.contains("[REDACTED]"), "{}", debug_str);
+        assert!(debug_str.contains("kms-key-id"), "{}", debug_str);
+
+        let debug_str = format!("{:?}", MasterKeyConfig::default());
+        assert!(!debug_str.contains("[REDACTED]"), "{}", debug_str);
     }
 }

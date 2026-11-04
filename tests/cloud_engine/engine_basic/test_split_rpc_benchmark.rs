@@ -770,7 +770,6 @@ fn build_fixture(
         conf.rocksdb.writecf.target_file_size_base = ReadableSize::mb(64);
         conf.server.cop_max_resp_size = ReadableSize::mb(2);
         conf.dfs.zstd_compression_level = "3".to_owned();
-        conf.readpool.unified.use_tokio = false;
         conf.readpool.unified.keyspace_fairness.enabled = true;
         conf.readpool.storage.use_unified_pool = Some(true);
         conf.readpool.coprocessor.use_unified_pool = Some(true);

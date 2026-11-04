@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 mod test_pd_worker;
 mod test_peer_fsm;
@@ -49,6 +61,13 @@ fn cold_test_region() -> metapb::Region {
 }
 
 fn new_test_engines_with_region(region: &metapb::Region) -> (Engines, TempDir) {
+    new_test_engines_with_options(region, |_| {})
+}
+
+pub(crate) fn new_test_engines_with_options(
+    region: &metapb::Region,
+    customize: impl FnOnce(&mut kvengine::Options),
+) -> (Engines, TempDir) {
     let tmp_dir = ::test_util::temp_dir("test_node_", true);
     let data_dir = tmp_dir.path();
 
@@ -80,6 +99,7 @@ fn new_test_engines_with_region(region: &metapb::Region) -> (Engines, TempDir) {
     let kv_cfg = kvengine::config::Config::default();
     let mut kv_opts = kvengine::Options::default();
     kv_opts.local_dirs = vec![data_dir.to_path_buf()];
+    customize(&mut kv_opts);
 
     let kvengine = kvengine::Engine::open(
         dfs,
