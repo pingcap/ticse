@@ -1184,7 +1184,9 @@ Why:
   each table shares one 64 MiB budget for encoded metadata, column descriptors,
   and decompression. Fixed-width columns align packs with the handle column;
   variable-width columns may have different pack boundaries but equal row counts.
-- Each data pack is limited to 64 MiB both on disk and after decompression.
+- Each data pack is limited to 256 MiB both on disk and after decompression,
+  independently of the 64 MiB metadata budget. This accommodates the supported
+  128 MiB Raft entries plus soft pack-target overshoot and encoding overhead.
   Check lengths before allocating or reading, and propagate CRC, codec and
   buffer-framing errors. Pack offsets only declare row counts: compare each
   decoded pack's actual rows with its metadata interval before positioning a

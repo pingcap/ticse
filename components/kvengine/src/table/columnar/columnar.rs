@@ -79,8 +79,10 @@ pub const COLUMNAR_MAGIC: u32 = 0xc01e32ae;
 pub(crate) const MAX_COLUMNAR_METADATA_SIZE: usize = 64 * 1024 * 1024;
 
 // Bound both the encoded read and the decoded contents of a single data pack.
-// The minimum is a size prefix, a nonempty LZ4 block, compression tag, and CRC.
-pub(crate) const MAX_COLUMNAR_PACK_SIZE: usize = 64 * 1024 * 1024;
+// Allow the 128 MiB entries supported by raftstore's MAX_RAFT_ENTRY_SIZE,
+// plus rows already within the soft pack target, framing and LZ4 overhead.
+pub(crate) const MAX_COLUMNAR_PACK_SIZE: usize = 256 * 1024 * 1024;
+// A size prefix, a nonempty LZ4 block, compression tag, and CRC.
 const MIN_COLUMNAR_PACK_SIZE: usize = 4 + 1 + 1 + 4;
 
 pub(crate) fn check_pack_size(size: usize) -> Result<()> {

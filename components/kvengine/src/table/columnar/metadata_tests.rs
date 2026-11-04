@@ -17,6 +17,7 @@ use std::sync::Mutex;
 use bytes::Bytes;
 use futures::executor::block_on;
 use proptest::{arbitrary::any, collection::vec, proptest};
+use rand::{RngCore, SeedableRng, rngs::StdRng};
 
 use super::*;
 use crate::table::{
@@ -312,6 +313,67 @@ fn test_columnar_metadata_round_trip_and_missing_table() {
                 assert_eq!(table.columns.len(), 2);
             }
         }
+    }
+}
+
+#[test]
+fn test_columnar_default_builder_large_values_round_trip() {
+    const MIB: usize = 1024 * 1024;
+    const OLD_PACK_LIMIT: usize = 64 * MIB;
+    // Header, two variable-width offsets, and one nullable-row marker.
+    const ROW_OVERHEAD: usize = 8 + 2 * 4 + 1;
+    // Cover both sides of the old decoded boundary, the reported 65 MiB
+    // value, the supported entry-size ceiling, and an encoded pack over 64 MiB.
+    for (value_size, incompressible) in [
+        (OLD_PACK_LIMIT - ROW_OVERHEAD, false),
+        (OLD_PACK_LIMIT - ROW_OVERHEAD + 1, false),
+        (65 * MIB, false),
+        (128 * MIB, false),
+        (65 * MIB, true),
+    ] {
+        let mut value = vec![b'x'; value_size];
+        if incompressible {
+            StdRng::seed_from_u64(100).fill_bytes(&mut value);
+        }
+        let schema = new_schema(1, false);
+        let mut table = ColumnarTableBuilder::new(
+            schema.clone(),
+            ColumnarTableBuildOptions::default(),
+            None,
+            1,
+            2,
+        );
+        {
+            let mut block = Block::new(&schema);
+            block.handles.push_value(&1i64.to_le_bytes());
+            block.versions.push_version(100, false);
+            block.columns[0].push_value(&1i64.to_le_bytes());
+            block.columns[1].push_value(&value);
+            assert_eq!(table.append_block(&block, 0), 1);
+        }
+        let data = {
+            let mut builder = ColumnarFileBuilder::new(1, Some(100.into()), None);
+            builder.add_table(table);
+            builder.build().0
+        };
+        let file = open(data).unwrap();
+        let meta = file.try_get_table(1).unwrap();
+        let offsets = &meta.columns.get(&2).unwrap().pack_offsets;
+        if incompressible {
+            assert!((offsets.get(1).0 - offsets.get(0).0) as usize > OLD_PACK_LIMIT);
+        }
+        let mut prefix = file
+            .get_file()
+            .read(u64::from(offsets.get(0).0), 4)
+            .unwrap();
+        assert_eq!(prefix.get_u32_le() as usize, value_size + ROW_OVERHEAD);
+        let mut reader = ColumnarTableReader::new(&file, schema.clone(), None, None).unwrap();
+        block_on(reader.seek(&[])).unwrap();
+        let mut out = Block::new(&schema);
+        assert_eq!(block_on(reader.read(&mut out, 1)).unwrap(), 1);
+        assert_eq!(out.columns[1].get_not_null_value(0), value);
+        out.reset();
+        assert_eq!(block_on(reader.read(&mut out, 1)).unwrap(), 0);
     }
 }
 
