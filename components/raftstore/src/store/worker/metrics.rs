@@ -59,7 +59,7 @@ make_static_metric! {
 pub struct LocalReadMetrics {
     pub local_executed_requests: LocalIntCounter,
     pub local_executed_stale_read_requests: LocalIntCounter,
-    pub local_executed_snapshot_cache_hit: LocalIntCounter,
+
     pub reject_reason: LocalReadRejectCounter,
     pub renew_lease_advance: LocalIntCounter,
     last_flush_time: Instant,
@@ -70,7 +70,7 @@ thread_local! {
         LocalReadMetrics {
             local_executed_requests: LOCAL_READ_EXECUTED_REQUESTS.local(),
             local_executed_stale_read_requests: LOCAL_READ_EXECUTED_STALE_READ_REQUESTS.local(),
-            local_executed_snapshot_cache_hit: LOCAL_READ_EXECUTED_CACHE_REQUESTS.local(),
+
             reject_reason: LocalReadRejectCounter::from(&LOCAL_READ_REJECT_VEC),
             renew_lease_advance: LOCAL_READ_RENEW_LEASE_ADVANCE_COUNTER.local(),
             last_flush_time: Instant::now_coarse(),
@@ -87,7 +87,7 @@ pub fn maybe_tls_local_read_metrics_flush() {
         if m.last_flush_time.saturating_elapsed() >= Duration::from_millis(METRICS_FLUSH_INTERVAL) {
             m.local_executed_requests.flush();
             m.local_executed_stale_read_requests.flush();
-            m.local_executed_snapshot_cache_hit.flush();
+
             m.reject_reason.flush();
             m.renew_lease_advance.flush();
             m.last_flush_time = Instant::now_coarse();
@@ -118,11 +118,6 @@ lazy_static! {
     .unwrap();
     pub static ref LOCAL_READ_EXECUTED_REQUESTS: IntCounter = register_int_counter!(
         "tikv_raftstore_local_read_executed_requests",
-        "Total number of requests directly executed by local reader."
-    )
-    .unwrap();
-    pub static ref LOCAL_READ_EXECUTED_CACHE_REQUESTS: IntCounter = register_int_counter!(
-        "tikv_raftstore_local_read_cache_requests",
         "Total number of requests directly executed by local reader."
     )
     .unwrap();
