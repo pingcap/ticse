@@ -75,20 +75,6 @@ make_auto_flush_static_metric! {
         ver_default,
     }
 
-    pub label_enum RaftEntryType {
-        hit,
-        miss,
-        async_fetch,
-        sync_fetch,
-        fallback_fetch,
-        fetch_invalid,
-        fetch_unused,
-    }
-
-    pub struct RaftEntryFetches : LocalIntCounter {
-        "type" => RaftEntryType
-    }
-
     pub struct AdminCmdVec : LocalIntCounter {
         "type" => AdminCmdType,
         "status" => AdminCmdStatus,
@@ -503,15 +489,6 @@ lazy_static! {
             "Bucketed histogram of request wait time duration.",
             exponential_buckets(0.00001, 2.0, 26).unwrap()
         ).unwrap();
-
-    pub static ref RAFT_ENTRY_FETCHES_VEC: IntCounterVec =
-        register_int_counter_vec!(
-            "tikv_raftstore_entry_fetches",
-            "Total number of raft entry fetches.",
-            &["type"]
-        ).unwrap();
-    pub static ref RAFT_ENTRY_FETCHES: RaftEntryFetches =
-        auto_flush_from!(RAFT_ENTRY_FETCHES_VEC, RaftEntryFetches);
 
     // The max task duration can be a few minutes.
     pub static ref RAFT_ENTRY_FETCHES_TASK_DURATION_HISTOGRAM: Histogram =
