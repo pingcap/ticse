@@ -676,14 +676,6 @@ lazy_static! {
     )
     .unwrap();
 
-    pub static ref SCHED_THROTTLE_ACTION_COUNTER: IntCounterVec = {
-        register_int_counter_vec!(
-            "tikv_scheduler_throttle_action_total",
-            "Total number of actions for flow control.",
-            &["cf", "type"]
-        )
-        .unwrap()
-    };
     pub static ref SCHED_TOKIO_POOL_MEAN_FIRST_POLL_DELAY: Gauge = register_gauge!(
         "tikv_scheduler_tokio_pool_mean_first_poll_delay_seconds",
         "Mean time from task spawn to first poll (schedule wait time) for scheduler tokio pool"
