@@ -330,12 +330,6 @@ lazy_static! {
             "Bucketed histogram of store write task wait time duration.",
             exponential_buckets(0.00001, 2.0, 26).unwrap()
         ).unwrap();
-    pub static ref STORE_WRITE_HANDLE_MSG_DURATION_HISTOGRAM: Histogram =
-        register_histogram!(
-            "tikv_raftstore_store_write_handle_msg_duration_secs",
-            "Bucketed histogram of handle store write msg duration.",
-            exponential_buckets(0.00001, 2.0, 26).unwrap()
-        ).unwrap();
     pub static ref STORE_WRITE_TRIGGER_SIZE_HISTOGRAM: Histogram =
         register_histogram!(
             "tikv_raftstore_store_write_trigger_wb_bytes",

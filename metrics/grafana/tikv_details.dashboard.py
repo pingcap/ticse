@@ -2673,12 +2673,6 @@ def RaftPropose() -> RowPanel:
     layout.row(
         [
             heatmap_panel(
-                title="Store write handle msg duration",
-                description="The handle duration of each store write task msg",
-                y_axis=yaxis(format=UNITS.SECONDS, decimals=1),
-                metric="tikv_raftstore_store_write_handle_msg_duration_secs_bucket",
-            ),
-            heatmap_panel(
                 title="Store write trigger size",
                 description="The distribution of write trigger size",
                 y_axis=yaxis(format=UNITS.BYTES_IEC, decimals=1),
