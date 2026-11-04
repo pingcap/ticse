@@ -467,12 +467,6 @@ lazy_static! {
         &["state"]
     )
     .unwrap();
-    pub static ref AUTO_GC_PROCESSED_REGIONS_GAUGE_VEC: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_gcworker_autogc_processed_regions",
-        "Processed regions by auto gc",
-        &["type"]
-    )
-    .unwrap();
     pub static ref TTL_CHECKER_PROCESSED_REGIONS_GAUGE: IntGauge = register_int_gauge!(
         "tikv_ttl_checker_processed_regions",
         "Processed regions by ttl checker"

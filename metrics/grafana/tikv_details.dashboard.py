@@ -4698,27 +4698,6 @@ def GC() -> RowPanel:
                     ),
                 ],
             ),
-            graph_panel(
-                title="TiKV Auto GC Progress",
-                description="Progress of TiKV's GC",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_operator(
-                            expr_sum(
-                                "tikv_gcworker_autogc_processed_regions",
-                                label_selectors=['type="scan"'],
-                            ),
-                            "/",
-                            expr_sum(
-                                "tikv_raftstore_region_count",
-                                label_selectors=['type="region"'],
-                            ),
-                        ),
-                        legend_format="{{instance}}",
-                    ),
-                ],
-            ),
         ]
     )
     layout.row(
