@@ -1614,9 +1614,13 @@ Why:
   gives each keyspace its own main queue; the small queue stays shared. A keyspace with local IA data wants
   `max(ia_size * ratio, 256 segments)`, where the ratio is `ia_cache_ratio` in
   PD keyspace meta (read by cloud_server every 60s) or the global ratio. The
-  node total follows the usual disk-cap and shrink-step rules, is the live
-  main cap, and is split in proportion to the wanted sizes. Each queue evicts
-  only its own segments and never borrows idle capacity. A segment belongs to
+  node target is the wanted total clamped by disk-cap, and each keyspace's
+  target is its proportional share. The FIFO thread moves each queue toward its
+  target: a shrink is at most `cache-capacity-shrink-step` per keyspace per
+  round, and growth only uses room under `max(target total, current total)`,
+  so no keyspace grows past its target while another is still shrinking. The
+  live main cap is the sum of the keyspace caps. New queues start at the floor.
+  Each queue evicts only its own segments and never borrows idle capacity. A segment belongs to
   the keyspace whose `IaFile` first admits it; later hits from other keyspaces
   do not move it. Local filenames carry no keyspace, so startup only indexes
   restored segments, and `Engine::open` attributes them from shard file lists

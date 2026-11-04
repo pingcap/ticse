@@ -1416,11 +1416,12 @@ impl IaManagerCore {
 
     /// Reconcile keyspace main-queue capacities with keyspace isolation.
     /// `data_sizes` holds the IA data size of every keyspace with IA data on
-    /// this node; other keyspace queues drop to zero. Each keyspace wants
-    /// `max(size * ratio, floor)`; the node total follows the same disk-cap
-    /// and shrink-step rules as `notify_total_data_size`, and is split in
-    /// proportion to the wanted sizes. Skipped until restore finishes and
-    /// keyspace ratios are read.
+    /// this node; other keyspace queues move toward zero. Each keyspace wants
+    /// `max(size * ratio, floor)`. The node target is the wanted total capped
+    /// by the disk budget, and each keyspace's target is its proportional
+    /// share. The FIFO moves each keyspace queue toward its target, shrinking
+    /// it by at most the shrink step per round, and publishes the node total.
+    /// Skipped until restore finishes and keyspace ratios are read.
     pub fn notify_keyspace_data_sizes(
         &self,
         data_sizes: &HashMap<u32, u64>,
@@ -1449,10 +1450,11 @@ impl IaManagerCore {
         let wanted_total = wanted
             .values()
             .fold(0_i64, |sum, &cap| sum.saturating_add(cap));
-        self.apply_cache_capacity(wanted_total, main_queue_max_cap)?;
-        let live_total = self.main_queue_cap.load(Ordering::Relaxed);
+        let target_total =
+            self.apply_keyspace_isolation_capacity(wanted_total, main_queue_max_cap)?;
+        let shrink_step = Self::shrink_step_as_i64(self.opts.cache_capacity_shrink_step.load());
         self.fifo
-            .set_keyspace_caps(Self::split_keyspace_caps(wanted, live_total))?;
+            .set_keyspace_targets(Self::split_keyspace_caps(wanted, target_total), shrink_step)?;
         self.persist_manifest();
         Ok(())
     }
@@ -1475,15 +1477,15 @@ impl IaManagerCore {
             .collect()
     }
 
-    /// Split the live node total in proportion to the wanted capacities.
-    fn split_keyspace_caps(wanted: HashMap<u32, i64>, live_total: i64) -> HashMap<u32, i64> {
+    /// Split the node target in proportion to the wanted capacities.
+    fn split_keyspace_caps(wanted: HashMap<u32, i64>, target_total: i64) -> HashMap<u32, i64> {
         let wanted_total = wanted
             .values()
             .fold(0_i128, |sum, &cap| sum + i128::from(cap));
         wanted
             .into_iter()
             .map(|(keyspace_id, cap)| {
-                let share = i128::from(cap) * i128::from(live_total) / wanted_total;
+                let share = i128::from(cap) * i128::from(target_total) / wanted_total;
                 (keyspace_id, share as i64)
             })
             .collect()
@@ -1603,6 +1605,43 @@ impl IaManagerCore {
             Self::next_queue_cap(current_main_cap, target_main_cap, main_shrink_step);
         self.set_queue_caps(next_small_cap, next_main_cap);
         Ok(())
+    }
+
+    /// Apply the small-queue capacity for keyspace isolation and return the
+    /// node target of the main queues. The FIFO owns keyspace capacities and
+    /// publishes their sum as the live main capacity.
+    fn apply_keyspace_isolation_capacity(
+        &self,
+        desired_main_queue_cap: i64,
+        main_queue_max_cap: i64,
+    ) -> Result<i64> {
+        let mem_cap = self.opts.mem_cap.load();
+        self.grow_local_segment_memory_cap(mem_cap)?;
+        let (target_small_cap, target_main_cap) =
+            self.calc_queue_caps(desired_main_queue_cap, mem_cap, main_queue_max_cap);
+        let small_shrink_step = self.small_queue_shrink_step(
+            mem_cap,
+            main_queue_max_cap,
+            self.opts.cache_capacity_shrink_step.load(),
+        );
+        let current_small_cap = self.small_queue_cap.load(Ordering::Relaxed);
+        let next_small_cap =
+            Self::next_queue_cap(current_small_cap, target_small_cap, small_shrink_step);
+        if next_small_cap != current_small_cap {
+            self.small_queue_cap
+                .store(next_small_cap, Ordering::Relaxed);
+            if next_small_cap < current_small_cap {
+                if let Err(err) = self.fifo.trim_to_capacity() {
+                    error!("schedule queue capacity trim failed"; "err" => ?err);
+                }
+            }
+            ENGINE_IA_SMALL_QUEUE_CAPACITY.set(next_small_cap);
+            info!(
+                "adjust small queue cap: {}->{}",
+                current_small_cap, next_small_cap
+            );
+        }
+        Ok(target_main_cap)
     }
 
     #[inline]
@@ -5152,6 +5191,20 @@ pub mod tests {
         IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap()
     }
 
+    /// Leave cached segments on disk, as a previous process would.
+    fn save_segments_from_previous_process(dir: &Path, idents: &[FileSegmentIdent]) {
+        let mgr = new_keyspace_isolation_test_manager(dir, GIB.into(), false);
+        for ident in idents {
+            mgr.main_store
+                .save(
+                    ident.file_id,
+                    &ident.local_filename(),
+                    Bytes::from(vec![0; ident.size() as usize]),
+                )
+                .unwrap();
+        }
+    }
+
     fn flush_fifo(mgr: &IaManager) {
         let sync = mgr.clone();
         mgr.runtime_handle().block_on(async move {
@@ -5171,19 +5224,7 @@ pub mod tests {
         let first = FileSegmentIdent::new(1, 0, 10);
         let second = FileSegmentIdent::new(2, 0, 20);
         let orphan = FileSegmentIdent::new(3, 0, 30);
-        {
-            // Leave cached segments on disk from a previous process.
-            let mgr = new_keyspace_isolation_test_manager(dir.path(), GIB.into(), false);
-            for ident in [first, second, orphan] {
-                mgr.main_store
-                    .save(
-                        ident.file_id,
-                        &ident.local_filename(),
-                        Bytes::from(vec![0; ident.size() as usize]),
-                    )
-                    .unwrap();
-            }
-        }
+        save_segments_from_previous_process(dir.path(), &[first, second, orphan]);
 
         // The restart indexes the segments without queueing them, so reads
         // hit locally and reconciliation waits for the restore.
@@ -5220,8 +5261,12 @@ pub mod tests {
     #[test]
     fn test_keyspace_isolation_reconciles_after_ratios_are_read() {
         let dir = tempfile::tempdir().unwrap();
+        let first = FileSegmentIdent::new(1, 0, 10);
+        let second = FileSegmentIdent::new(2, 0, 20);
+        save_segments_from_previous_process(dir.path(), &[first, second]);
         let mgr = new_keyspace_isolation_test_manager(dir.path(), (500 * GIB).into(), true);
-        mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+        mgr.restore_segment_keyspaces(&HashMap::from([(1, 401), (2, 402)]))
+            .unwrap();
         flush_fifo(&mgr);
         assert!(mgr.notify_total_data_size(GIB, 0, 0).is_err());
 
@@ -5240,12 +5285,14 @@ pub mod tests {
         mgr.set_keyspace_cache_ratios(HashMap::from([(401, 0.5), (402, 0.2)]))
             .unwrap();
         mgr.notify_keyspace_data_sizes(&sizes, 0, 0).unwrap();
+        flush_fifo(&mgr);
         assert_eq!(mgr.cache_queue_capacities().1, (420 * GIB) as i64);
 
         // A 210 GiB disk-cap halves the node total.
         mgr.update_cache_capacity(100_u64.into(), (210 * GIB).into())
             .unwrap();
         mgr.notify_keyspace_data_sizes(&sizes, 0, 0).unwrap();
+        flush_fifo(&mgr);
         assert_eq!(mgr.cache_queue_capacities().1, (210 * GIB) as i64);
         assert!(
             mgr.set_keyspace_cache_ratios(HashMap::from([(401, -1.0)]))

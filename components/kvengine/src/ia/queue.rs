@@ -40,7 +40,7 @@ use crate::{
     },
     metrics::{
         ENGINE_IA_KEYSPACE_MAIN_QUEUE_CAPACITY, ENGINE_IA_KEYSPACE_MAIN_QUEUE_SIZE,
-        ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE,
+        ENGINE_IA_MAIN_QUEUE_CAPACITY, ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE,
     },
     table::{Error, Result},
 };
@@ -142,12 +142,20 @@ impl S3FifoHandle {
         Ok(())
     }
 
-    /// Set keyspace main-queue capacities and trim to them. A keyspace queue
-    /// missing from `caps` has no IA data on this node and gets capacity 0.
-    pub(crate) fn set_keyspace_caps(&self, caps: HashMap<u32, i64>) -> Result<()> {
+    /// Move keyspace main-queue capacities toward `targets` and trim to them.
+    /// Each queue shrinks by at most `shrink_step` per call. A keyspace queue
+    /// missing from `targets` has no IA data on this node and moves toward 0.
+    pub(crate) fn set_keyspace_targets(
+        &self,
+        targets: HashMap<u32, i64>,
+        shrink_step: i64,
+    ) -> Result<()> {
         self.task_tx
-            .send(FifoTask::SetKeyspaceCaps(caps))
-            .map_err(|e| Error::IaMgr(format!("set keyspace caps: send failed: {e:?}")))?;
+            .send(FifoTask::SetKeyspaceTargets {
+                targets,
+                shrink_step,
+            })
+            .map_err(|e| Error::IaMgr(format!("set keyspace targets: send failed: {e:?}")))?;
         Ok(())
     }
 
@@ -232,7 +240,10 @@ enum FifoTask {
     },
     FinishRestore(Arc<AtomicBool>),
     RestoreKeyspaces(Vec<(FileSegmentIdent, Option<u32>)>),
-    SetKeyspaceCaps(HashMap<u32, i64>),
+    SetKeyspaceTargets {
+        targets: HashMap<u32, i64>,
+        shrink_step: i64,
+    },
     SavedToMainStore(FileSegmentIdent, Arc<()> /* task counter */),
     Stop,
 
@@ -268,9 +279,13 @@ impl fmt::Debug for FifoTask {
                 .debug_struct("RestoreKeyspaces")
                 .field("segments", &segments.len())
                 .finish(),
-            FifoTask::SetKeyspaceCaps(caps) => f
-                .debug_struct("SetKeyspaceCaps")
-                .field("caps", caps)
+            FifoTask::SetKeyspaceTargets {
+                targets,
+                shrink_step,
+            } => f
+                .debug_struct("SetKeyspaceTargets")
+                .field("targets", targets)
+                .field("shrink_step", shrink_step)
                 .finish(),
             FifoTask::SavedToMainStore(ident, _) => f
                 .debug_struct("SavedToMainStore")
@@ -347,7 +362,10 @@ impl S3Fifo {
                 }
                 FifoTask::FinishRestore(ready) => ready.store(true, Ordering::Release),
                 FifoTask::RestoreKeyspaces(segments) => self.restore_keyspaces(segments),
-                FifoTask::SetKeyspaceCaps(caps) => self.set_keyspace_caps(caps),
+                FifoTask::SetKeyspaceTargets {
+                    targets,
+                    shrink_step,
+                } => self.set_keyspace_targets(&targets, shrink_step),
                 FifoTask::SavedToMainStore(ident, _task_counter) => {
                     self.post_move_item_to_store(ident);
                 }
@@ -624,17 +642,24 @@ impl S3Fifo {
                 queue.cap.store(size.max(initial_cap), Ordering::Relaxed);
             }
         }
+        self.publish_keyspace_cap_total();
         self.update_main_queue_metrics();
     }
 
-    fn set_keyspace_caps(&mut self, caps: HashMap<u32, i64>) {
-        for (&keyspace_id, queue) in &self.queue_state.main_queues {
-            if keyspace_id != SHARED_MAIN_QUEUE {
-                let cap = caps.get(&keyspace_id).copied().unwrap_or(0);
-                queue.cap.store(cap, Ordering::Relaxed);
-            }
+    fn set_keyspace_targets(&mut self, targets: &HashMap<u32, i64>, shrink_step: i64) {
+        let current = self
+            .queue_state
+            .main_queues
+            .iter()
+            .filter(|&(&keyspace_id, _)| keyspace_id != SHARED_MAIN_QUEUE)
+            .map(|(&keyspace_id, queue)| (keyspace_id, queue.capacity()))
+            .collect();
+        let next = next_keyspace_caps(&current, targets, shrink_step);
+        for (keyspace_id, cap) in next {
+            self.queue_state.main_queues[&keyspace_id]
+                .cap
+                .store(cap, Ordering::Relaxed);
         }
-        self.queue_state.keyspace_caps = caps;
         self.trim_main_queue();
         self.queue_state.main_queues.retain(|&keyspace_id, queue| {
             let keep =
@@ -646,7 +671,25 @@ impl S3Fifo {
             }
             keep
         });
+        self.publish_keyspace_cap_total();
         self.update_main_queue_metrics();
+    }
+
+    /// With keyspace isolation, the shared main queue holds nothing and its
+    /// capacity mirrors the node total: the sum of keyspace capacities.
+    fn publish_keyspace_cap_total(&self) {
+        let total = self
+            .queue_state
+            .main_queues
+            .iter()
+            .filter(|&(&keyspace_id, _)| keyspace_id != SHARED_MAIN_QUEUE)
+            .fold(0_i64, |sum, (_, queue)| {
+                sum.saturating_add(queue.capacity())
+            });
+        self.queue_state.main_queues[&SHARED_MAIN_QUEUE]
+            .cap
+            .store(total, Ordering::Relaxed);
+        ENGINE_IA_MAIN_QUEUE_CAPACITY.set(total);
     }
 
     fn update_main_queue_metrics(&self) {
@@ -764,6 +807,51 @@ impl S3Fifo {
     fn pending_tasks(&self) -> usize {
         Arc::strong_count(&self.task_counter) - 1
     }
+}
+
+/// Returns the next capacity of each keyspace queue in `current`.
+///
+/// A queue above its target (0 without one) shrinks by at most `shrink_step`.
+/// A queue below its target grows only into the room left under
+/// `max(sum of targets, current total)`, in proportion to its shortfall, so
+/// the node total never rises above the target total or its current value.
+fn next_keyspace_caps(
+    current: &HashMap<u32, i64>,
+    targets: &HashMap<u32, i64>,
+    shrink_step: i64,
+) -> HashMap<u32, i64> {
+    let target_of = |keyspace_id| i128::from(targets.get(&keyspace_id).copied().unwrap_or(0));
+    let target_total: i128 = targets.values().map(|&cap| i128::from(cap)).sum();
+    let current_total: i128 = current.values().map(|&cap| i128::from(cap)).sum();
+    let shrink_step = i128::from(shrink_step);
+    let mut next = HashMap::with_capacity(current.len());
+    let mut shortfalls = Vec::new();
+    for (&keyspace_id, &cap) in current {
+        let cap = i128::from(cap);
+        let target = target_of(keyspace_id);
+        if target < cap {
+            next.insert(keyspace_id, (cap - shrink_step).max(target));
+        } else {
+            next.insert(keyspace_id, cap);
+            if target > cap {
+                shortfalls.push((keyspace_id, target - cap));
+            }
+        }
+    }
+    let used: i128 = next.values().sum();
+    let room = (target_total.max(current_total) - used).max(0);
+    let shortfall_total: i128 = shortfalls.iter().map(|&(_, shortfall)| shortfall).sum();
+    for (keyspace_id, shortfall) in shortfalls {
+        let grant = if room >= shortfall_total {
+            shortfall
+        } else {
+            room * shortfall / shortfall_total
+        };
+        *next.get_mut(&keyspace_id).unwrap() += grant;
+    }
+    next.into_iter()
+        .map(|(keyspace_id, cap)| (keyspace_id, cap.clamp(0, i128::from(i64::MAX)) as i64))
+        .collect()
 }
 
 #[derive(Clone, Default)]
@@ -947,9 +1035,8 @@ struct QueueState {
     main_queues: HashMap<u32, Queue>,
     /// Sum of all main-queue sizes.
     main_queue_size: Arc<AtomicI64>,
-    /// Latest keyspace capacities, used by keyspace queues created later.
-    keyspace_caps: HashMap<u32, i64>,
-    /// Capacity of a new keyspace queue missing from `keyspace_caps`.
+    /// Capacity of a new keyspace queue. Later reconciliations grow it toward
+    /// its target as room frees up.
     keyspace_queue_initial_cap: i64,
     /// Keyspace of each item in a keyspace main queue, so a lookup does not
     /// scan every queue. Items of `SHARED_MAIN_QUEUE` are not indexed.
@@ -991,7 +1078,6 @@ impl QueueState {
             small_queue: Queue::new(small_cap, small_initial, None),
             main_queues: HashMap::from([(SHARED_MAIN_QUEUE, shared_main_queue)]),
             main_queue_size,
-            keyspace_caps: HashMap::new(),
             keyspace_queue_initial_cap: avg_item_size * MAIN_QUEUE_MIN_SEGMENT_COUNT,
             item_keyspace_ids: HashMap::new(),
             keyspaces_restored: false,
@@ -1032,18 +1118,16 @@ impl QueueState {
     fn main_queue_usage(&self, keyspace_id: u32) -> (i64, i64) {
         match self.main_queues.get(&keyspace_id) {
             Some(queue) => (queue.total_size.load(Ordering::Relaxed), queue.capacity()),
-            None => (0, self.new_keyspace_queue_cap(keyspace_id)),
+            None => (0, self.new_keyspace_queue_cap()),
         }
     }
 
-    fn new_keyspace_queue_cap(&self, keyspace_id: u32) -> i64 {
-        if !self.keyspaces_restored {
-            return i64::MAX;
+    fn new_keyspace_queue_cap(&self) -> i64 {
+        if self.keyspaces_restored {
+            self.keyspace_queue_initial_cap
+        } else {
+            i64::MAX
         }
-        self.keyspace_caps
-            .get(&keyspace_id)
-            .copied()
-            .unwrap_or(self.keyspace_queue_initial_cap)
     }
 
     fn read(
@@ -1124,7 +1208,7 @@ impl QueueState {
 
     fn insert_main(&mut self, ident: FileSegmentIdent, keyspace_id: u32) {
         if !self.main_queues.contains_key(&keyspace_id) {
-            let cap = Arc::new(AtomicI64::new(self.new_keyspace_queue_cap(keyspace_id)));
+            let cap = Arc::new(AtomicI64::new(self.new_keyspace_queue_cap()));
             let queue = Queue::new(cap, 0, Some(self.main_queue_size.clone()));
             self.main_queues.insert(keyspace_id, queue);
         }
@@ -1685,11 +1769,11 @@ mod tests {
         let worker_pool = WorkerPool::from(runtime.handle().clone());
         let (mut fifo, ctx) = new_keyspace_fifo(&worker_pool, 0);
         fifo.restore_keyspaces(Vec::new());
-        fifo.set_keyspace_caps(HashMap::from([(1, 2), (2, 2)]));
         for start_off in 0..2 {
             admit_keyspace_segment(&mut fifo, &ctx, 1, keyspace_ident(1, start_off));
             admit_keyspace_segment(&mut fifo, &ctx, 2, keyspace_ident(2, start_off));
         }
+        fifo.set_keyspace_targets(&HashMap::from([(1, 2), (2, 2)]), i64::MAX);
 
         // Keyspace 1 grows past its cap and evicts its own oldest segment.
         admit_keyspace_segment(&mut fifo, &ctx, 1, keyspace_ident(1, 2));
@@ -1711,11 +1795,13 @@ mod tests {
     }
 
     #[test]
-    fn test_keyspace_caps_apply_to_new_queues_and_drop_departed_keyspaces() {
+    fn test_keyspace_queues_shrink_by_step_and_drop_departed_keyspaces() {
         let runtime = Runtime::new().unwrap();
         let worker_pool = WorkerPool::from(runtime.handle().clone());
         let (mut fifo, ctx) = new_keyspace_fifo(&worker_pool, 0);
         fifo.restore_keyspaces(Vec::new());
+        let shared_cap =
+            |fifo: &S3Fifo| fifo.queue_state.main_queues[&SHARED_MAIN_QUEUE].capacity();
 
         // A keyspace queue created between reconciliations starts at the floor.
         admit_keyspace_segment(&mut fifo, &ctx, 1, keyspace_ident(1, 0));
@@ -1724,18 +1810,61 @@ mod tests {
             MAIN_QUEUE_MIN_SEGMENT_COUNT
         );
 
-        // A queue created after reconciliation uses the reconciled capacity.
-        fifo.set_keyspace_caps(HashMap::from([(1, 1), (3, 5)]));
-        admit_keyspace_segment(&mut fifo, &ctx, 3, keyspace_ident(3, 0));
-        assert_eq!(fifo.queue_state.main_queues[&3].capacity(), 5);
+        // Each reconciliation shrinks the queue by at most the step, and the
+        // shared queue capacity mirrors the node total.
+        let targets = HashMap::from([(1, 100)]);
+        for expected in [206, 156, 106, 100, 100] {
+            fifo.set_keyspace_targets(&targets, 50);
+            assert_eq!(fifo.queue_state.main_queues[&1].capacity(), expected);
+            assert_eq!(shared_cap(&fifo), expected);
+        }
 
-        // Keyspace 1 has no local shard any more: its segments are evicted
-        // and its queue is removed.
-        fifo.set_keyspace_caps(HashMap::from([(3, 5)]));
+        // Keyspace 1 has no IA data any more: its queue moves toward 0, then
+        // its segments are evicted and the queue is removed.
+        fifo.set_keyspace_targets(&HashMap::new(), 60);
+        assert_eq!(fifo.queue_state.main_queues[&1].capacity(), 40);
+        fifo.set_keyspace_targets(&HashMap::new(), 60);
         assert!(!fifo.queue_state.main_queues.contains_key(&1));
         assert!(ctx.get_segment_data(keyspace_ident(1, 0)).is_none());
-        assert!(fifo.get_item(keyspace_ident(3, 0)).is_some());
-        assert_eq!(fifo.queue_state.main_queue_total_size(), 1);
+        assert_eq!(fifo.queue_state.main_queue_total_size(), 0);
+        assert_eq!(shared_cap(&fifo), 0);
+    }
+
+    #[test]
+    fn test_next_keyspace_caps_shrinks_by_step_and_grows_into_freed_room() {
+        // A shrinks from 400 to 80 by one step; B is at its target and does
+        // not take the slack.
+        let caps = next_keyspace_caps(
+            &HashMap::from([(1, 400), (2, 20)]),
+            &HashMap::from([(1, 80), (2, 20)]),
+            4,
+        );
+        assert_eq!(caps, HashMap::from([(1, 396), (2, 20)]));
+
+        // B grows only by what A frees, so the total stays at the target.
+        let caps = next_keyspace_caps(
+            &HashMap::from([(1, 200), (2, 10)]),
+            &HashMap::from([(1, 10), (2, 200)]),
+            4,
+        );
+        assert_eq!(caps, HashMap::from([(1, 196), (2, 14)]));
+
+        // With room under the target total, a queue grows straight to its
+        // target. A keyspace without a queue takes no room yet.
+        let caps = next_keyspace_caps(
+            &HashMap::from([(1, 10)]),
+            &HashMap::from([(1, 50), (2, 30)]),
+            4,
+        );
+        assert_eq!(caps, HashMap::from([(1, 50)]));
+
+        // Growing queues split the limited room by their shortfalls.
+        let caps = next_keyspace_caps(
+            &HashMap::from([(1, 100), (2, 0), (3, 0)]),
+            &HashMap::from([(1, 0), (2, 30), (3, 10)]),
+            8,
+        );
+        assert_eq!(caps, HashMap::from([(1, 92), (2, 6), (3, 2)]));
     }
 
     #[test]
