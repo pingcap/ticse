@@ -698,12 +698,6 @@ lazy_static! {
         &["cf"]
     )
     .unwrap();
-    pub static ref SCHED_L0_FLOW_GAUGE: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_scheduler_l0_flow",
-        "The speed of l0 compaction flow.",
-        &["cf"]
-    )
-    .unwrap();
     pub static ref SCHED_THROTTLE_ACTION_COUNTER: IntCounterVec = {
         register_int_counter_vec!(
             "tikv_scheduler_throttle_action_total",
