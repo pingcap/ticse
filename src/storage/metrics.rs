@@ -680,11 +680,6 @@ lazy_static! {
         "The throttled write flow at scheduler level."
     )
     .unwrap();
-       pub static ref SCHED_L0_TARGET_FLOW_GAUGE: IntGauge = register_int_gauge!(
-        "tikv_scheduler_l0_target_flow",
-        "The target flow of L0."
-    )
-    .unwrap();
 
     pub static ref SCHED_MEMTABLE_GAUGE: IntGaugeVec = register_int_gauge_vec!(
         "tikv_scheduler_memtable",
