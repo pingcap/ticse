@@ -73,12 +73,15 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
             }
         }
         if let Some(ConfigValue::Module(mut flow_control)) = change.remove("flow_control") {
-            if let Some(mode) = flow_control.remove("tenant_aware_mode") {
-                let mode: String = mode.into();
+            let mode = flow_control.remove("tenant_aware_mode").map(String::from);
+            let burst = flow_control
+                .remove("tenant_aware_burst_window")
+                .map(ReadableDuration::from);
+            if mode.is_some() || burst.is_some() {
                 self.scheduler
                     .lock()
                     .unwrap()
-                    .set_tenant_store_limiter_mode(&mode)?;
+                    .update_tenant_store_limiter_config(mode.as_deref(), burst.map(|v| v.0))?;
             }
         }
         if let Some(ConfigValue::Module(mut io_rate_limit)) = change.remove("io_rate_limit") {

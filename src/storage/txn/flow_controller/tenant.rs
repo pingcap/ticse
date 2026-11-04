@@ -151,10 +151,12 @@ impl TenantStoreLimiter {
             max_pending_bytes
         };
         let mode = Mode::parse(mode).expect("validated tenant-aware mode");
+        let policy = Policy::new(burst, max_pending_bytes, now);
+        Self::publish_burst_window(&policy);
         Arc::new(Self {
             store,
             state: Mutex::new(State {
-                policy: Policy::new(burst, max_pending_bytes, now),
+                policy,
                 wal_pressure_source: None,
                 desired: mode,
                 managed: mode == Mode::Enforce,
@@ -207,18 +209,66 @@ impl TenantStoreLimiter {
     /// Publishes intent. New requests wait during ledger handoff; old receipts
     /// retain their original accounting owner through completion/cancellation.
     pub fn set_mode(&self, mode: &str) -> Result<(), String> {
-        let mode = Mode::parse(mode)?;
+        self.update_config(Some(mode), None)
+    }
+
+    /// Applies validated mode and burst intent under one state lock. Updating
+    /// the window settles only old credit; it never grants work or runs
+    /// feedback.
+    pub fn update_config(&self, mode: Option<&str>, burst: Option<Duration>) -> Result<(), String> {
+        let mode = mode.map(Mode::parse).transpose()?;
+        if burst.is_some_and(|v| !(Duration::from_millis(1)..=Duration::from_secs(1)).contains(&v))
         {
-            let mut state = self.state.lock();
-            state.desired = mode;
-            STATE
-                .with_label_values(&["transition"])
-                .set(f64::from(state.managed != (mode == Mode::Enforce)));
+            return Err("tenant-aware-burst-window must be between 1ms and 1s".to_owned());
         }
-        EVENTS.with_label_values(&["mode_requested"]).inc();
-        self.work.notify_one();
-        self.changed.notify_waiters();
+        let (mode_changed, burst_changed) = {
+            let mut state = self.state.lock();
+            let managed = state.managed;
+            let burst_changed = burst.is_some_and(|burst| {
+                state
+                    .policy
+                    .update_burst_window(burst, Instant::now(), self.pressure(), managed)
+            });
+            if burst_changed {
+                Self::publish_burst_window(&state.policy);
+            }
+            let mode_changed = mode.is_some_and(|mode| state.desired != mode);
+            if let Some(mode) = mode {
+                state.desired = mode;
+                STATE
+                    .with_label_values(&["transition"])
+                    .set(f64::from(state.managed != (mode == Mode::Enforce)));
+            }
+            (mode_changed, burst_changed)
+        };
+        if mode.is_some() {
+            EVENTS.with_label_values(&["mode_requested"]).inc();
+        }
+        if burst_changed {
+            EVENTS.with_label_values(&["burst_window_updated"]).inc();
+        }
+        if mode_changed || burst_changed {
+            self.work.notify_one();
+        }
+        if mode_changed {
+            self.changed.notify_waiters();
+        }
         Ok(())
+    }
+
+    /// Effective Policy window, including updates made while Legacy is idle.
+    #[cfg(test)]
+    pub fn burst_window(&self) -> Duration {
+        self.state.lock().policy.burst_window()
+    }
+
+    fn publish_burst_window(policy: &Policy) {
+        STATE
+            .with_label_values(&["burst_window_seconds"])
+            .set(policy.burst_window().as_secs_f64());
+        STATE
+            .with_label_values(&["bucket_capacity_bytes"])
+            .set(policy.capacity());
     }
 
     /// Requested policy; the transition gauge reports an unfinished handoff.
@@ -344,6 +394,7 @@ impl TenantStoreLimiter {
                 .with_label_values(&["hard_bytes"])
                 .set(pressure.hard as f64);
             STATE.with_label_values(&["write_bytes_proxy"]).set(1.0);
+            Self::publish_burst_window(&state.policy);
             self.publish_policy(snapshot);
             for (keyspace, label) in &self.metric_keyspaces {
                 let tenant = state.policy.tenant_snapshot(*keyspace, now);

@@ -532,8 +532,44 @@ impl Policy {
         self.inflight_requests -= 1;
     }
 
-    fn capacity(&self) -> f64 {
+    /// Configured positive-credit window, independent of the current budget.
+    pub fn burst_window(&self) -> Duration {
+        self.burst
+    }
+
+    /// Maximum positive credit at the current limited byte rate.
+    pub fn capacity(&self) -> f64 {
         self.limited_rate * self.burst.as_secs_f64()
+    }
+
+    /// Settles elapsed time under the old window, then changes only the credit
+    /// cap. Callers validate the window before applying any configuration.
+    /// A same-value update does nothing and returns false.
+    pub fn update_burst_window(
+        &mut self,
+        burst: Duration,
+        now: Instant,
+        pressure: Pressure,
+        allow_grant: bool,
+    ) -> bool {
+        if burst == self.burst {
+            return false;
+        }
+        self.refill_for_mode(now, pressure, allow_grant);
+        self.burst = burst;
+        self.balance = self
+            .balance
+            .min(if allow_grant { self.capacity() } else { 0.0 });
+        true
+    }
+
+    fn refill_for_mode(&mut self, now: Instant, pressure: Pressure, allow_grant: bool) {
+        let rate = if allow_grant {
+            self.limited_rate
+        } else {
+            finite_rate(pressure)
+        };
+        self.refill(now, rate, allow_grant);
     }
 
     fn refill(&mut self, now: Instant, rate: f64, credit_allowed: bool) {
@@ -558,12 +594,7 @@ impl Policy {
             .is_none_or(|last| now.saturating_duration_since(last) >= CONTROL_INTERVAL)
             || (emergency.is_some() && !self.global_fallback);
         // Account elapsed time at the old rate before changing the target.
-        let refill_rate = if allow_grant {
-            self.limited_rate
-        } else {
-            finite_rate(pressure)
-        };
-        self.refill(now, refill_rate, allow_grant);
+        self.refill_for_mode(now, pressure, allow_grant);
         if control_due {
             self.control(now, pressure);
         }
@@ -2322,6 +2353,165 @@ mod tests {
     fn record_load(p: &mut Policy, keyspace: u32, bytes: usize, now: Instant) {
         p.record_offered(keyspace, bytes, now);
         p.record_observed(keyspace, bytes, now);
+    }
+
+    #[test]
+    fn test_burst_update_settles_old_credit_and_does_not_fill_larger_bucket() {
+        let now = Instant::now();
+        let mut p = policy(now);
+        p.limited_rate = 1000.0;
+        p.balance = 15.0;
+        p.memory_rate = 1500.0;
+        p.wal_rate_limit = 1000.0;
+        p.wal_cut_epoch = Some(7);
+        p.wal_healthy_since = Some(now);
+        p.wal_low_headroom_since = Some(now);
+        let changed_at = now + Duration::from_millis(10);
+        assert!(p.update_burst_window(
+            Duration::from_millis(5),
+            changed_at,
+            pressure(1000.0),
+            true
+        ));
+        assert_eq!(p.balance, 5.0);
+        assert_eq!(p.capacity(), 5.0);
+        assert_eq!(p.last_refill, changed_at);
+        assert!(p.update_burst_window(
+            Duration::from_millis(20),
+            changed_at,
+            pressure(1000.0),
+            true
+        ));
+        assert_eq!(p.balance, 5.0);
+        assert_eq!(p.capacity(), 20.0);
+
+        // Reapplying the same value must not even settle elapsed credit.
+        assert!(!p.update_burst_window(
+            Duration::from_millis(20),
+            changed_at + Duration::from_secs(1),
+            pressure(1000.0),
+            true
+        ));
+        assert_eq!(p.balance, 5.0);
+        assert_eq!(p.last_refill, changed_at);
+        assert_eq!(p.last_control, None);
+        assert_eq!(p.wal_cuts, 0);
+        assert_eq!(p.growth_cuts, 0);
+        assert_eq!(p.memory_rate, 1500.0);
+        assert_eq!(p.wal_rate_limit, 1000.0);
+        assert_eq!(p.wal_cut_epoch, Some(7));
+        assert_eq!(p.wal_healthy_since, Some(now));
+        assert_eq!(p.wal_low_headroom_since, Some(now));
+        assert_eq!(p.wal_last_cut, now);
+        assert_eq!(p.wal_last_recovery, now);
+    }
+
+    #[test]
+    fn test_burst_update_repays_only_elapsed_debt_and_unmanaged_never_keeps_credit() {
+        let now = Instant::now();
+        let mut p = policy(now);
+        p.limited_rate = 1000.0;
+        p.balance = -100.0;
+        assert!(p.update_burst_window(
+            Duration::from_millis(5),
+            now + Duration::from_millis(10),
+            pressure(1000.0),
+            true
+        ));
+        assert_eq!(p.balance, -90.0);
+        assert!(p.update_burst_window(
+            Duration::from_millis(20),
+            now + Duration::from_millis(20),
+            pressure(100.0),
+            false
+        ));
+        assert_eq!(p.balance, -89.0);
+        assert!(p.update_burst_window(
+            Duration::from_millis(5),
+            now + Duration::from_secs(2),
+            pressure(100.0),
+            false
+        ));
+        assert_eq!(p.balance, 0.0);
+
+        for rate in [0.0, 1000.0] {
+            p.limited_rate = rate;
+            p.balance = 10.0;
+            p.update_burst_window(
+                Duration::from_millis(20),
+                now + Duration::from_secs(3),
+                pressure(f64::INFINITY),
+                false,
+            );
+            assert_eq!(p.balance, 0.0);
+            assert!(p.capacity().is_finite());
+            p.update_burst_window(
+                Duration::from_millis(5),
+                now + Duration::from_secs(3),
+                pressure(rate),
+                false,
+            );
+        }
+    }
+
+    #[test]
+    fn test_smaller_burst_reclassifies_queued_large_request_without_granting_in_setter() {
+        let now = Instant::now();
+        let mut p = policy(now);
+        record_load(&mut p, 1, 10_000, now);
+        let first = p.enqueue(1, 10, now).unwrap();
+        let second = p.enqueue(1, 10, now).unwrap();
+        assert!(p.tick(now, pressure(1000.0), true).is_empty());
+        let ready = p.ready.clone();
+        assert_eq!(p.next_wakeup(now), Duration::from_millis(10));
+
+        p.update_burst_window(Duration::from_millis(5), now, pressure(1000.0), true);
+        assert_eq!(p.ready, ready);
+        assert_eq!(p.snapshot().pending_requests, 2);
+        assert_eq!(p.snapshot().inflight_requests, 0);
+        assert_eq!(p.next_wakeup(now), Duration::from_millis(1));
+        let grant = p.tick(now, pressure(1000.0), true).pop().unwrap();
+        assert_eq!(grant.id, first);
+        assert_eq!(p.balance, -10.0);
+        assert_eq!(p.snapshot().pending_requests, 1);
+        assert!(p.tick(now, pressure(1000.0), true).is_empty());
+        p.refund(grant, now);
+        assert_eq!(p.balance, 0.0);
+        let grant = p.tick(now, pressure(1000.0), true).pop().unwrap();
+        assert_eq!(grant.id, second);
+        p.refund(grant, now);
+        assert!(p.drained());
+    }
+
+    #[test]
+    fn test_online_burst_changes_preserve_token_service_rate() {
+        let start = Instant::now();
+        let mut now = start;
+        let mut p = policy(now);
+        record_load(&mut p, 1, 10_000, now);
+        p.enqueue(1, 10, now).unwrap();
+        let mut granted = 0;
+        let mut shrunk = false;
+        let mut expanded = false;
+        while now.saturating_duration_since(start) <= Duration::from_secs(1) {
+            let elapsed = now.saturating_duration_since(start);
+            if !shrunk && elapsed >= Duration::from_millis(300) {
+                p.update_burst_window(Duration::from_millis(5), now, pressure(1000.0), true);
+                shrunk = true;
+            }
+            if !expanded && elapsed >= Duration::from_millis(700) {
+                p.update_burst_window(Duration::from_millis(20), now, pressure(1000.0), true);
+                expanded = true;
+            }
+            for grant in p.tick(now, pressure(1000.0), true) {
+                granted += grant.bytes;
+                p.complete(grant, now);
+                p.enqueue(1, 10, now).unwrap();
+            }
+            now += p.next_wakeup(now);
+        }
+        assert!(shrunk && expanded);
+        assert!((990..=1010).contains(&granted), "granted: {}", granted);
     }
 
     #[test]

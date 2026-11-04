@@ -816,19 +816,44 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     /// Changes the tenant-aware policy without replacing the request ledger.
     /// The controller drains existing accounting before switching enforcement.
     pub fn set_tenant_store_limiter_mode(&self, mode: &str) -> Result<(), String> {
+        self.update_tenant_store_limiter_config(Some(mode), None)
+    }
+
+    /// Returns this scheduler's effective bucket window, if it has a
+    /// controller.
+    #[cfg(test)]
+    pub fn tenant_store_limiter_burst_window(&self) -> Option<Duration> {
+        self.inner
+            .tenant_store_limiter
+            .as_ref()
+            .map(|controller| controller.burst_window())
+    }
+
+    /// Applies mode and bucket-window intent atomically to one controller.
+    /// Schedulers without a controller may configure the window for later use,
+    /// but cannot enable tenant enforcement.
+    pub fn update_tenant_store_limiter_config(
+        &self,
+        mode: Option<&str>,
+        burst: Option<Duration>,
+    ) -> Result<(), String> {
+        if burst.is_some_and(|v| !(Duration::from_millis(1)..=Duration::from_secs(1)).contains(&v))
+        {
+            return Err("tenant-aware-burst-window must be between 1ms and 1s".to_owned());
+        }
         let Some(controller) = self.inner.tenant_store_limiter.as_ref() else {
-            return if mode == "legacy" {
+            return if mode.is_none_or(|value| value == "legacy") {
                 Ok(())
             } else {
                 Err("tenant-aware Store limiting requires an enabled StoreLimiter".to_owned())
             };
         };
-        if mode != "legacy" {
+        if mode.is_some_and(|value| value != "legacy") {
             if let Some(engine) = self.inner.engine.as_ref() {
                 engine.refresh_store_memtable_pressure();
             }
         }
-        controller.set_mode(mode)
+        controller.update_config(mode, burst)
     }
 
     pub fn dump_wait_for_entries(
@@ -2688,7 +2713,10 @@ mod tests {
     use futures_executor::block_on;
     use kvproto::kvrpcpb::{BatchRollbackRequest, CheckTxnStatusRequest, Context};
     use raftstore::store::{ReadStats, WriteStats};
-    use tikv_util::{config::ReadableSize, future::paired_future_callback};
+    use tikv_util::{
+        config::{ReadableDuration, ReadableSize},
+        future::paired_future_callback,
+    };
     use tracker::{RequestInfo, Tracker};
     use txn_types::{Key, PessimisticLock, TimeStamp};
 
@@ -2992,7 +3020,7 @@ mod tests {
     }
 
     #[test]
-    fn test_tenant_store_limiter_online_mode_is_scheduler_local() {
+    fn test_tenant_store_limiter_online_configuration_is_scheduler_local() {
         use file_system::IoRateLimiter;
         use kvengine::limiter::{LimiterOptions, StoreLimiter};
 
@@ -3010,8 +3038,9 @@ mod tests {
         }));
         store.update_usage(&kvengine::ShardTag::default(), 0, || None);
         let (scheduler, engine) =
+            new_test_scheduler_with_flow_controller(Arc::new(FlowController::Cloud(store.clone())));
+        let (other_scheduler, _other_engine) =
             new_test_scheduler_with_flow_controller(Arc::new(FlowController::Cloud(store)));
-        let (other_scheduler, _other_engine) = new_test_scheduler();
         let raft_directory = tempfile::tempdir().unwrap();
         let mut raft_config = rfengine::RfEngineConfig::default();
         raft_config.disable_compaction = true;
@@ -3053,9 +3082,77 @@ mod tests {
             );
             assert_eq!(other_scheduler.tenant_store_limiter_mode(), "legacy");
         }
+        for millis in [5, 20] {
+            config_controller
+                .update_config(
+                    "storage.flow-control.tenant-aware-burst-window",
+                    &format!("{millis}ms"),
+                )
+                .unwrap();
+            assert_eq!(
+                scheduler.tenant_store_limiter_burst_window(),
+                Some(Duration::from_millis(millis))
+            );
+            assert_eq!(
+                config_controller
+                    .get_current()
+                    .storage
+                    .flow_control
+                    .tenant_aware_burst_window
+                    .0,
+                Duration::from_millis(millis)
+            );
+            assert_eq!(
+                other_scheduler.tenant_store_limiter_burst_window(),
+                Some(Duration::from_millis(20))
+            );
+        }
+        config_controller
+            .update(std::collections::HashMap::from([
+                (
+                    "storage.flow-control.tenant-aware-mode".to_owned(),
+                    "observe".to_owned(),
+                ),
+                (
+                    "storage.flow-control.tenant-aware-burst-window".to_owned(),
+                    "30ms".to_owned(),
+                ),
+            ]))
+            .unwrap();
+        assert_eq!(scheduler.tenant_store_limiter_mode(), "observe");
+        assert_eq!(
+            scheduler.tenant_store_limiter_burst_window(),
+            Some(Duration::from_millis(30))
+        );
+        for value in ["0ms", "999us", "1001ms", "invalid"] {
+            assert!(
+                config_controller
+                    .update(std::collections::HashMap::from([
+                        (
+                            "storage.flow-control.tenant-aware-mode".to_owned(),
+                            "enforce".to_owned()
+                        ),
+                        (
+                            "storage.flow-control.tenant-aware-burst-window".to_owned(),
+                            value.to_owned()
+                        ),
+                    ]))
+                    .is_err()
+            );
+            assert_eq!(scheduler.tenant_store_limiter_mode(), "observe");
+            assert_eq!(
+                scheduler.tenant_store_limiter_burst_window(),
+                Some(Duration::from_millis(30))
+            );
+            let current = config_controller.get_current();
+            assert_eq!(current.storage.flow_control.tenant_aware_mode, "observe");
+            assert_eq!(
+                current.storage.flow_control.tenant_aware_burst_window,
+                ReadableDuration::millis(30)
+            );
+        }
         for (name, value) in [
             ("tenant-aware-mode", "auto"),
-            ("tenant-aware-burst-window", "30ms"),
             ("tenant-aware-metrics-keyspaces", "[1,2]"),
         ] {
             assert!(
@@ -3063,7 +3160,7 @@ mod tests {
                     .update_config(&format!("storage.flow-control.{name}"), value)
                     .is_err()
             );
-            assert_eq!(scheduler.tenant_store_limiter_mode(), "legacy");
+            assert_eq!(scheduler.tenant_store_limiter_mode(), "observe");
         }
     }
 
@@ -3088,6 +3185,20 @@ mod tests {
             .set_tenant_store_limiter_mode("invalid")
             .unwrap_err();
         scheduler.set_tenant_store_limiter_mode("legacy").unwrap();
+        scheduler
+            .update_tenant_store_limiter_config(None, Some(Duration::from_millis(5)))
+            .unwrap();
+        scheduler
+            .update_tenant_store_limiter_config(Some("legacy"), Some(Duration::from_millis(20)))
+            .unwrap();
+        assert!(scheduler.inner.tenant_store_limiter.is_none());
+        assert_eq!(scheduler.tenant_store_limiter_burst_window(), None);
+        scheduler
+            .update_tenant_store_limiter_config(Some("enforce"), Some(Duration::from_millis(5)))
+            .unwrap_err();
+        scheduler
+            .update_tenant_store_limiter_config(Some("legacy"), Some(Duration::ZERO))
+            .unwrap_err();
     }
 
     #[test]

@@ -20,11 +20,22 @@ tenant-aware-metrics-keyspaces = []
 
 `legacy` remains the default. `observe` computes classifications but still uses
 the legacy bucket. `enforce` uses tenant selection and the managed byte bucket.
-Only the mode is online configurable. Observe and enforce require enabled flow
+The mode and burst window are online configurable. Observe and enforce require enabled flow
 control and a positive Store soft memory limit. The burst window accepts 1 ms
 through 1 s; it bounds accumulated positive credit, not legal command size.
 The metrics allowlist accepts at most 128 distinct keyspaces. Classification
 includes all tracked keyspaces, regardless of that allowlist.
+
+An online burst change settles elapsed credit using the old window and current
+accounting owner, then caps positive credit at the new capacity. Increasing the
+window does not fill the bucket immediately; decreasing it never erases debt.
+Mode and burst in one update are applied under one controller lock. Pending FIFO,
+issued receipts, refunds, feedback clocks and the ledger handoff remain intact.
+The background worker recomputes its token deadline; the setter itself grants no
+requests and runs no pressure feedback. Unmanaged Legacy/observe retain no
+positive credit; a mode handoff still uses its existing accounting owner.
+With no enabled StoreLimiter, the window may be configured without creating a
+controller; non-legacy mode still requires an enabled StoreLimiter.
 
 ## Request and accounting contract
 
@@ -210,6 +221,12 @@ handoff state. `global_fallback` includes the protection hold; `emergency_active
 separately reports a currently unsafe observation, and `fallback_hold_seconds`
 shows remaining hold time. These fields distinguish persistent pressure from
 conservative recovery. `growth_cuts` counts reductions of the learned cap.
+`burst_window_seconds` reports the effective Policy window and
+`bucket_capacity_bytes` is the current limited rate times that window. Both are
+published at initialization and when the window changes, even in idle Legacy;
+capacity otherwise follows policy rate updates. `burst_window_updated` counts
+only actual online window changes, not initialization or same-value updates.
+Other Legacy policy gauges may still retain their last observed values.
 WAL fields expose source availability, current/compacted epochs, effective ring
 length, reuse headroom, the byte cap and its cut/recovery counts.
 `wal_probe_recoveries` counts steps without new compaction progress, excluding

@@ -52,6 +52,97 @@ fn helper(
     .with_tenant_limiter(1, Some(controller.clone()))
 }
 
+#[tokio::test]
+async fn test_burst_update_notifies_work_without_granting_or_waking_handoff() {
+    let controller = new_controller("legacy", 0);
+    let work = controller.work.notified();
+    let changed = controller.changed.notified();
+    futures::pin_mut!(work, changed);
+    assert!(poll!(work.as_mut()).is_pending());
+    assert!(poll!(changed.as_mut()).is_pending());
+    controller
+        .update_config(None, Some(Duration::from_millis(5)))
+        .unwrap();
+    assert!(poll!(work.as_mut()).is_ready());
+    assert!(poll!(changed.as_mut()).is_pending());
+    assert_eq!(controller.burst_window(), Duration::from_millis(5));
+    assert!(controller.state.lock().policy.drained());
+
+    let work = controller.work.notified();
+    futures::pin_mut!(work);
+    assert!(poll!(work.as_mut()).is_pending());
+    controller
+        .update_config(None, Some(Duration::from_millis(5)))
+        .unwrap();
+    assert!(poll!(work.as_mut()).is_pending());
+    controller
+        .update_config(Some("invalid"), Some(Duration::from_millis(20)))
+        .unwrap_err();
+    assert!(poll!(work.as_mut()).is_pending());
+    assert_eq!(controller.mode(), "legacy");
+    assert_eq!(controller.burst_window(), Duration::from_millis(5));
+}
+
+#[test]
+fn test_burst_and_mode_batch_validation_prevents_partial_updates() {
+    let controller = new_controller("legacy", 0);
+    for burst in [
+        Duration::ZERO,
+        Duration::from_micros(999),
+        Duration::from_millis(1001),
+    ] {
+        controller
+            .update_config(Some("enforce"), Some(burst))
+            .unwrap_err();
+        assert_eq!(controller.mode(), "legacy");
+        assert_eq!(controller.burst_window(), Duration::from_millis(20));
+    }
+    controller
+        .update_config(Some("enforce"), Some(Duration::from_millis(5)))
+        .unwrap();
+    let state = controller.state.lock();
+    assert_eq!(state.desired, Mode::Enforce);
+    assert!(!state.managed);
+    assert_eq!(state.policy.burst_window(), Duration::from_millis(5));
+    assert_eq!(state.policy.snapshot().balance, 0.0);
+    assert_eq!(state.legacy_active, 0);
+}
+
+#[test]
+fn test_burst_update_preserves_selected_receipt_and_cancel_refunds_once() {
+    let controller = new_controller("enforce", 0);
+    let now = Instant::now();
+    let id = {
+        let mut state = controller.state.lock();
+        let id = state.policy.enqueue(1, 64, now).unwrap();
+        state.waiting.insert(
+            id,
+            Waiting {
+                notify: None,
+                grant: None,
+            },
+        );
+        controller.drive(&mut state, now);
+        assert_eq!(state.waiting[&id].grant.as_ref().unwrap().bytes, 64);
+        id
+    };
+    controller
+        .update_config(None, Some(Duration::from_millis(5)))
+        .unwrap();
+    {
+        let state = controller.state.lock();
+        assert_eq!(state.waiting[&id].grant.as_ref().unwrap().bytes, 64);
+        assert_eq!(state.policy.snapshot().inflight_bytes, 64);
+    }
+    controller.cancel(id);
+    controller.cancel(id);
+    let state = controller.state.lock();
+    assert!(state.waiting.is_empty());
+    assert_eq!(state.policy.snapshot().inflight_bytes, 0);
+    assert!(state.policy.drained());
+    assert_eq!(controller.store.total_bytes_consumed(0), 0);
+}
+
 #[test]
 fn test_wal_source_binds_once_and_is_controller_local() {
     let (directory, engine) = new_wal_engine();
@@ -300,7 +391,9 @@ async fn test_enforce_to_legacy_repay_large_request_debt_before_handoff() {
         .unwrap();
     large.mark_submitted();
     large.finish(true);
-    controller.set_mode("legacy").unwrap();
+    controller
+        .update_config(Some("legacy"), Some(Duration::from_millis(5)))
+        .unwrap();
     let mut next = Box::pin(controller.acquire(2, 1, Instant::now(), deadline()));
     assert!(poll!(next.as_mut()).is_pending());
     {
@@ -337,10 +430,14 @@ async fn test_mode_flip_charges_each_request_once() {
         .acquire(1, 64, Instant::now(), deadline())
         .await
         .unwrap();
-    controller.set_mode("enforce").unwrap();
+    controller
+        .update_config(Some("enforce"), Some(Duration::from_millis(5)))
+        .unwrap();
     let mut waiting = Box::pin(controller.acquire(2, 32, Instant::now(), deadline()));
     assert!(poll!(waiting.as_mut()).is_pending());
-    controller.set_mode("observe").unwrap();
+    controller
+        .update_config(Some("observe"), Some(Duration::from_millis(20)))
+        .unwrap();
     let mut second = waiting.await.unwrap();
     assert_eq!(controller.store.total_bytes_consumed(0), 96);
     assert_eq!(controller.state.lock().legacy_active, 2);
@@ -352,6 +449,9 @@ async fn test_mode_flip_charges_each_request_once() {
     let mut third = controller
         .acquire(3, 16, Instant::now(), deadline())
         .await
+        .unwrap();
+    controller
+        .update_config(None, Some(Duration::from_millis(5)))
         .unwrap();
     assert_eq!(controller.store.total_bytes_consumed(0), 96);
     assert_eq!(controller.state.lock().policy.snapshot().inflight_bytes, 16);
@@ -453,8 +553,14 @@ async fn test_unknown_submitted_result_retains_charge_and_blocks_handoff() {
             .acquire(1, 64, Instant::now(), deadline())
             .await
             .unwrap();
+        controller
+            .update_config(None, Some(Duration::from_millis(5)))
+            .unwrap();
         permit.mark_submitted();
         drop(permit);
+        controller
+            .update_config(None, Some(Duration::from_millis(20)))
+            .unwrap();
         controller
             .set_mode(if mode == "legacy" {
                 "enforce"

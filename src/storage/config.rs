@@ -466,8 +466,8 @@ pub struct Config {
     /// Startup-only fairness policy, independent of read-pool scheduling.
     #[online_config(skip)]
     pub scheduler_keyspace_fairness: SchedulerKeyspaceFairnessConfig,
-    // Only the tenant-aware mode supports online changes; capacity parameters
-    // and the burst window remain startup-only.
+    // Only the tenant-aware mode and burst window support online changes;
+    // pressure thresholds and the metrics allowlist remain startup-only.
     #[online_config(submodule)]
     pub flow_control: FlowControlConfig,
     // TODO: Do not support online config currently.
@@ -670,7 +670,6 @@ pub struct FlowControlConfig {
     /// enforcement.
     pub tenant_aware_mode: String,
     /// Maximum positive credit retained by the shared tenant-aware byte bucket.
-    #[online_config(skip)]
     pub tenant_aware_burst_window: ReadableDuration,
     /// Bounded metric detail only; classification always includes every tenant.
     #[online_config(skip)]
