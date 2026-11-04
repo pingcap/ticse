@@ -160,7 +160,7 @@ Key categories and why they exist:
   - `data_dir` is used for local caching and task metadata.
 - **Resource control**
   - `thread_pool_size_factor` scales worker runtime threads.
-  - `memory_upper_threshold` caps memory usage for snapshots and compaction.
+  - `memory_upper_threshold` sets the shared [memory budget](#memorylimiter).
   - `memory_profile_auto_dump.usage_threshold` controls when heap profile
     auto-dump is triggered (default 80%).
   - Auto dump uploads two symbolized heap profile objects per dump:
