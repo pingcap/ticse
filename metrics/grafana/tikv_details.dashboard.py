@@ -4604,14 +4604,6 @@ def GC() -> RowPanel:
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "tikv_gcworker_gc_tasks_vec",
-                            by_labels=["task"],
-                        ),
-                        legend_format="total-{{task}}",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_rate(
                             "tikv_storage_gc_skipped_counter",
                             by_labels=["task"],
                         ),

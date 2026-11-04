@@ -157,9 +157,6 @@ make_auto_flush_static_metric! {
         "type" => SnapTask,
     }
 
-    pub struct GcTaskCounterVec: LocalIntCounter {
-        "task" => GcCommandKind,
-    }
 
     pub struct GcTaskFailCounterVec: LocalIntCounter {
         "task" => GcCommandKind,
@@ -252,12 +249,6 @@ lazy_static! {
         "tikv_server_snapshot_task_total",
         "Total number of snapshot task",
         &["type"]
-    )
-    .unwrap();
-    pub static ref GC_GCTASK_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "tikv_gcworker_gc_tasks_vec",
-        "Counter of gc tasks processed by gc_worker",
-        &["task"]
     )
     .unwrap();
     pub static ref GC_GCTASK_FAIL_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
@@ -388,8 +379,6 @@ lazy_static! {
         GrpcMsgHistogramGlobal::from(&GRPC_MSG_HISTOGRAM_VEC);
     pub static ref SNAP_TASK_COUNTER_STATIC: SnapTaskCounterVec =
         auto_flush_from!(SNAP_TASK_COUNTER, SnapTaskCounterVec);
-    pub static ref GC_GCTASK_COUNTER_STATIC: GcTaskCounterVec =
-        auto_flush_from!(GC_GCTASK_COUNTER_VEC, GcTaskCounterVec);
     pub static ref GC_GCTASK_FAIL_COUNTER_STATIC: GcTaskFailCounterVec =
         auto_flush_from!(GC_GCTASK_FAIL_COUNTER_VEC, GcTaskFailCounterVec);
     pub static ref RESOLVE_STORE_COUNTER_STATIC: ResolveStoreCounterVec =
