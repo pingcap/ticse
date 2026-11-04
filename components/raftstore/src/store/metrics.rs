@@ -366,12 +366,6 @@ lazy_static! {
             "Bucketed histogram of sending msg duration after writing db.",
             exponential_buckets(0.00001, 2.0, 26).unwrap()
         ).unwrap();
-    pub static ref STORE_WRITE_CALLBACK_DURATION_HISTOGRAM: Histogram =
-        register_histogram!(
-            "tikv_raftstore_store_write_callback_duration_seconds",
-            "Bucketed histogram of sending callback to store thread duration.",
-            exponential_buckets(0.00001, 2.0, 26).unwrap()
-        ).unwrap();
     pub static ref STORE_WRITE_TO_DB_DURATION_HISTOGRAM: Histogram =
         register_histogram!(
             "tikv_raftstore_append_log_duration_seconds",
