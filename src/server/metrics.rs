@@ -561,7 +561,7 @@ lazy_static! {
     .unwrap();
     pub static ref RAFT_APPEND_REJECTS: IntCounter = register_int_counter!(
         "tikv_server_raft_append_rejects",
-        "Count for rejected Raft append messages"
+        "Received Raft append responses rejecting log replication"
     )
     .unwrap();
     pub static ref SNAP_LIMIT_TRANSPORT_BYTES_COUNTER: IntCounterVec = register_int_counter_vec!(
