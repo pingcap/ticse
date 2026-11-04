@@ -110,12 +110,6 @@ make_auto_flush_static_metric! {
         finished,
     }
 
-    pub label_enum CompactionGuardAction {
-        init,
-        init_failure,
-        partition,
-        skip_partition,
-    }
 
     pub struct RaftEntryFetches : LocalIntCounter {
         "type" => RaftEntryType
@@ -157,10 +151,6 @@ make_auto_flush_static_metric! {
         "type" => PerfContextType
     }
 
-    pub struct CompactionGuardActionVec: LocalIntCounter {
-        "cf" => CfNames,
-        "type" => CompactionGuardAction,
-    }
 }
 
 make_static_metric! {
@@ -812,14 +802,6 @@ lazy_static! {
         "Cache evict bytes."
     ).unwrap();
 
-    pub static ref COMPACTION_GUARD_ACTION_COUNTER_VEC: IntCounterVec =
-        register_int_counter_vec!(
-            "tikv_raftstore_compaction_guard_action_total",
-            "Total number of compaction guard actions.",
-            &["cf", "type"]
-        ).unwrap();
-    pub static ref COMPACTION_GUARD_ACTION_COUNTER: CompactionGuardActionVec =
-        auto_flush_from!(COMPACTION_GUARD_ACTION_COUNTER_VEC, CompactionGuardActionVec);
 
     pub static ref RAFT_PEER_PENDING_DURATION: Histogram =
     register_histogram!(
