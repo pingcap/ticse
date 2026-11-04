@@ -5479,6 +5479,37 @@ mod tests {
     }
 
     #[test]
+    fn test_online_config_update_preserves_trusted_kms_array_tables() {
+        let (cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        // The array header can follow another table without a [security]
+        // parent header. Missing server settings must be inserted before it.
+        fs::write(
+            &cfg.cfg_path,
+            format!(
+                "[storage]\ndata-dir = {}\n[server]\n\
+                 [[security.trusted-kms-endpoints]]\nvendor = \"aws\"\n\
+                 region = \"us-east-1\"\nendpoint = \"http://127.0.0.1:4566\"\n",
+                toml::to_string(&cfg.storage.data_dir).unwrap(),
+            ),
+        )
+        .unwrap();
+        let mut cfg = TikvConfig::from_file(Path::new(&cfg.cfg_path), None).unwrap();
+        cfg.validate().unwrap();
+        let path = cfg.cfg_path.clone();
+        let policy = cfg.security.clone();
+        let controller = ConfigController::new(cfg);
+        controller
+            .update_config("server.max-grpc-send-msg-len", "16777216")
+            .unwrap();
+
+        let mut restarted = TikvConfig::from_file(Path::new(&path), None).unwrap();
+        restarted.validate().unwrap();
+        assert_eq!(restarted.server.max_grpc_send_msg_len, 16777216);
+        assert_eq!(restarted.security, policy);
+        assert_eq!(controller.get_current().security, policy);
+    }
+
+    #[test]
     fn test_config_template_is_valid() {
         let template_config = std::include_str!("../etc/config-template.toml")
             .lines()
