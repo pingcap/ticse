@@ -628,13 +628,6 @@ lazy_static! {
             "Total number of update region size caused by compaction."
         ).unwrap();
 
-    pub static ref COMPACTION_RELATED_REGION_COUNT: HistogramVec =
-        register_histogram_vec!(
-            "compaction_related_region_count",
-            "Associated number of regions for each compaction job.",
-            &["output_level"],
-            exponential_buckets(1.0, 2.0, 20).unwrap()
-        ).unwrap();
 
 
     pub static ref SNAPSHOT_CF_KV_COUNT_VEC: HistogramVec =
