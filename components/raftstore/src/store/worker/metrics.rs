@@ -110,11 +110,6 @@ lazy_static! {
         exponential_buckets(0.00001, 2.0, 26).unwrap()
     )
     .unwrap();
-    pub static ref STALE_PEER_PENDING_DELETE_RANGE_GAUGE: Gauge = register_gauge!(
-        "tikv_pending_delete_ranges_of_stale_peer",
-        "Total number of tikv pending delete range of stale peer"
-    )
-    .unwrap();
     pub static ref LOCAL_READ_REJECT_VEC: IntCounterVec = register_int_counter_vec!(
         "tikv_raftstore_local_read_reject_total",
         "Total number of rejections from the local reader.",
