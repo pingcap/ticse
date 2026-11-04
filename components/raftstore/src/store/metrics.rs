@@ -74,17 +74,7 @@ make_auto_flush_static_metric! {
         cancel,
     }
 
-    pub label_enum RegionHashType {
-        verify,
-        compute,
-    }
 
-    pub label_enum RegionHashResult {
-        miss,
-        matched,
-        all,
-        failed,
-    }
 
     pub label_enum CfNames {
         default,
@@ -124,10 +114,6 @@ make_auto_flush_static_metric! {
     }
     pub struct SnapCfSize : LocalHistogram {
         "type" => CfNames,
-    }
-    pub struct RegionHashCounter: LocalIntCounter {
-        "type" => RegionHashType,
-        "result" => RegionHashResult,
     }
 
     pub struct AdminCmdVec : LocalIntCounter {
@@ -592,14 +578,6 @@ lazy_static! {
             exponential_buckets(8.0, 2.0, 22).unwrap()
         ).unwrap();
 
-    pub static ref REGION_HASH_COUNTER_VEC: IntCounterVec =
-        register_int_counter_vec!(
-            "tikv_raftstore_hash_total",
-            "Total number of hash has been computed.",
-            &["type", "result"]
-        ).unwrap();
-    pub static ref REGION_HASH_COUNTER: RegionHashCounter =
-        auto_flush_from!(REGION_HASH_COUNTER_VEC, RegionHashCounter);
 
     pub static ref REGION_MAX_LOG_LAG: Histogram =
         register_histogram!(
