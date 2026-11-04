@@ -103,6 +103,7 @@ impl TinyMeta {
         Ok(self.footer_and_properties.slice(off..))
     }
 
+    /// Encodes a record with a trailing CRC32C covering all preceding fields.
     pub fn marshal(&self) -> Result<Vec<u8>> {
         let include_segment_offsets = self.segment_offsets.is_some();
         let segment_offsets_len = self.segment_offsets.as_ref().map_or(0, Vec::len);
@@ -113,12 +114,13 @@ impl TinyMeta {
         };
 
         // file_id + flag + footer_and_properties.len + footer_and_properties +
-        // [segment_offsets.len + segment_offsets]
+        // [segment_offsets.len + segment_offsets] + checksum
         let cap = U64_SIZE
             + U8_SIZE
             + U32_SIZE
             + self.footer_and_properties.len()
-            + include_segment_offsets as usize * (U32_SIZE + segment_offsets_len * U32_SIZE);
+            + include_segment_offsets as usize * (U32_SIZE + segment_offsets_len * U32_SIZE)
+            + U32_SIZE;
         let mut buf = Vec::with_capacity(cap);
         buf.put_u64_le(self.file_id);
         buf.put_u8(flag.bits());
@@ -130,10 +132,14 @@ impl TinyMeta {
                 buf.put_u32_le(*offset);
             }
         }
+        let checksum = crc32c::crc32c(&buf);
+        buf.put_u32_le(checksum);
         Ok(buf)
     }
 
+    /// Verifies the complete record before returning any cached metadata.
     pub fn unmarshal(buf: &mut &[u8]) -> Result<Self> {
+        let record = *buf;
         let expected_len = U64_SIZE + U8_SIZE + U32_SIZE; // file_id + flag + footer_and_properties.len
         if buf.remaining() < expected_len {
             return Err(Error::CorruptedMetaPack(format!(
@@ -155,8 +161,8 @@ impl TinyMeta {
                 footer_and_properties_len
             )));
         }
-        let footer_and_properties = Bytes::copy_from_slice(&buf[..footer_and_properties_len]);
-        buf.advance(footer_and_properties_len);
+        let (footer_and_properties, rest) = (*buf).split_at(footer_and_properties_len);
+        *buf = rest;
 
         let segment_offsets = if !flag.contains(TinyMetaFlags::SEGMENT_OFFSETS) {
             None
@@ -183,17 +189,32 @@ impl TinyMeta {
                     segment_offsets_bytes
                 )));
             }
-            let mut segment_offsets = Vec::with_capacity(segment_offsets_len);
-            for _ in 0..segment_offsets_len {
-                segment_offsets.push(buf.get_u32_le());
-            }
-            Some(segment_offsets)
+            let (offsets, rest) = (*buf).split_at(segment_offsets_bytes);
+            *buf = rest;
+            Some(offsets)
         };
+
+        let record_len = record.len() - buf.remaining();
+        if buf.remaining() < U32_SIZE {
+            return Err(Error::CorruptedMetaPack(
+                "missing record checksum".to_owned(),
+            ));
+        }
+        if buf.get_u32_le() != crc32c::crc32c(&record[..record_len]) {
+            return Err(Error::CorruptedMetaPack(
+                "record checksum mismatch".to_owned(),
+            ));
+        }
 
         Ok(TinyMeta {
             file_id,
-            footer_and_properties,
-            segment_offsets,
+            footer_and_properties: Bytes::copy_from_slice(footer_and_properties),
+            segment_offsets: segment_offsets.map(|offsets| {
+                offsets
+                    .chunks_exact(U32_SIZE)
+                    .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+                    .collect()
+            }),
         })
     }
 }
@@ -1110,6 +1131,7 @@ fn copy_live_metas(
     while !reader.fill_buf().ctx("compact.read")?.is_empty() {
         let mut prefix = [0; U64_SIZE + U8_SIZE + U32_SIZE];
         reader.read_exact(&mut prefix).ctx("compact.read_prefix")?;
+        let mut checksum = crc32c::crc32c(&prefix);
         let mut fields = prefix.as_slice();
         let file_id = fields.get_u64_le();
         let flags = TinyMetaFlags::from_bits(fields.get_u8())
@@ -1119,28 +1141,50 @@ fn copy_live_metas(
         let mut sink = io::sink();
         let output: &mut dyn Write = if keep { writer } else { &mut sink };
         output.write_all(&prefix).ctx("compact.write_prefix")?;
-        copy_meta_bytes(reader, output, payload_len)?;
+        copy_meta_bytes(reader, output, payload_len, &mut checksum)?;
         if flags.contains(TinyMetaFlags::SEGMENT_OFFSETS) {
             reader
                 .read_exact(&mut len_bytes)
                 .ctx("compact.read_offsets_len")?;
+            checksum = crc32c::crc32c_append(checksum, &len_bytes);
             output
                 .write_all(&len_bytes)
                 .ctx("compact.write_offsets_len")?;
             let offsets_bytes = u64::from(u32::from_le_bytes(len_bytes)) * U32_SIZE as u64;
-            copy_meta_bytes(reader, output, offsets_bytes)?;
+            copy_meta_bytes(reader, output, offsets_bytes, &mut checksum)?;
         }
+        reader
+            .read_exact(&mut len_bytes)
+            .ctx("compact.read_checksum")?;
+        if u32::from_le_bytes(len_bytes) != checksum {
+            return Err(Error::CorruptedMetaPack("record checksum mismatch".to_owned()).into());
+        }
+        output.write_all(&len_bytes).ctx("compact.write_checksum")?;
         read += 1;
         kept += usize::from(keep);
     }
     Ok((read, kept))
 }
 
-/// Copies a declared field in bounded chunks, rejecting a truncated source.
-fn copy_meta_bytes(reader: &mut impl Read, writer: &mut dyn Write, len: u64) -> KvResult<()> {
-    let copied = io::copy(&mut reader.take(len), writer).ctx("compact.copy")?;
-    if copied != len {
-        return Err(Error::CorruptedMetaPack("truncated record".to_owned()).into());
+/// Copies and checksums a declared field using only the reader's buffer.
+fn copy_meta_bytes(
+    reader: &mut impl BufRead,
+    writer: &mut dyn Write,
+    mut len: u64,
+    checksum: &mut u32,
+) -> KvResult<()> {
+    while len > 0 {
+        let bytes = reader.fill_buf().ctx("compact.read_field")?;
+        if bytes.is_empty() {
+            return Err(Error::CorruptedMetaPack("truncated record".to_owned()).into());
+        }
+        let count = len.min(bytes.len() as u64) as usize;
+        *checksum = crc32c::crc32c_append(*checksum, &bytes[..count]);
+        writer
+            .write_all(&bytes[..count])
+            .ctx("compact.write_field")?;
+        reader.consume(count);
+        len -= count as u64;
     }
     Ok(())
 }
@@ -1172,13 +1216,13 @@ mod tests {
 
     use super::*;
     use crate::{
-        STORAGE_CLASS_KEY, ShardCf, ShardCfBuilder, ShardDataBuilder,
+        LevelHandler, STORAGE_CLASS_KEY, ShardCf, ShardCfBuilder, ShardDataBuilder,
         ia::{ia_file::IaFile, manager::IaManager, util::IaManagerOptionsBuilder},
         table::{
             ChecksumType, InnerKey, NO_COMPRESSION, Value,
             file::InMemFile,
             sstable::{
-                BlockCache, SsTable,
+                BlockCache, NewSsTableCtx, SsTable,
                 builder::{FOOTER_SIZE, Footer, MAGIC_NUMBER, TABLE_FORMAT_V1},
             },
         },
@@ -1321,6 +1365,112 @@ mod tests {
             TinyMeta::unmarshal(&mut encoded.as_slice()),
             Err(Error::CorruptedMetaPack(_))
         ));
+    }
+
+    #[test]
+    fn test_tiny_meta_rejects_corruption_in_every_record_field() {
+        let meta = TinyMeta {
+            file_id: 100,
+            segment_offsets: Some(vec![0, 100, 200]),
+            ..make_tiny_meta(100, 2)
+        };
+        let encoded = meta.marshal().unwrap();
+        for pos in 0..encoded.len() {
+            let mut corrupted = encoded.clone();
+            corrupted[pos] ^= 1;
+            TinyMeta::unmarshal(&mut corrupted.as_slice()).unwrap_err();
+
+            // Compaction must reject corruption even in obsolete or duplicate
+            // records, rather than publish them with a freshly computed checksum.
+            for mut live in [
+                HashSet::default(),
+                HashSet::from_iter([100]),
+                HashSet::from_iter([101]),
+            ] {
+                let mut bytes = MetaPackHeader::default().marshal();
+                bytes.extend_from_slice(&corrupted);
+                copy_live_metas(&mut bytes.as_slice(), &mut io::sink(), &mut live).unwrap_err();
+            }
+            let mut bytes = MetaPackHeader::default().marshal();
+            bytes.extend_from_slice(&encoded);
+            bytes.extend_from_slice(&corrupted);
+            copy_live_metas(
+                &mut bytes.as_slice(),
+                &mut io::sink(),
+                &mut HashSet::from_iter([100]),
+            )
+            .unwrap_err();
+        }
+    }
+
+    #[test]
+    fn test_corrupted_cached_file_id_preserves_sst_reads() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("meta.pack");
+        let mut tables = Vec::new();
+        for (id, keys) in [(100, [b"a", b"b"]), (101, [b"x", b"z"])] {
+            let mut builder =
+                sstable::Builder::new(id, 4096, NO_COMPRESSION, 0, ChecksumType::default(), None);
+            let value_buf = Value::encode_buf(0, &[0], 1, b"value");
+            for key in keys {
+                builder
+                    .add(
+                        InnerKey::from_inner_buf(key),
+                        &Value::decode(&value_buf),
+                        None,
+                    )
+                    .unwrap();
+            }
+            let mut bytes = Vec::new();
+            let result = builder.finish(0, &mut bytes).unwrap();
+            let bytes = Bytes::from(bytes);
+            let meta = TinyMeta {
+                file_id: id,
+                footer_and_properties: bytes.slice(result.tiny_meta_offset as usize..),
+                segment_offsets: None,
+            };
+            tables.push((bytes, meta));
+        }
+        assert_eq!(tables[0].0.len(), tables[1].0.len());
+        let mut encoded = tables[0].1.marshal().unwrap();
+        encoded[0] ^= 1; // Change file ID 100 to 101 without changing properties.
+        let header = MetaPackHeader::default().marshal();
+        let mut bytes = header.clone();
+        bytes.extend(encoded);
+        fs::write(&path, &bytes).unwrap();
+
+        for writable in [false, true] {
+            let reader = MetaPackReader::open(&path, writable).unwrap();
+            let mut ctx = NewSsTableCtx {
+                tiny_meta: reader
+                    .get(101)
+                    .map(SstTinyMeta::try_from)
+                    .transpose()
+                    .unwrap(),
+                ..Default::default()
+            };
+            let table = SsTable::new_with_ctx(
+                Arc::new(InMemFile::new(101, tables[1].0.clone())),
+                BlockCache::None,
+                cloud_encryption::EncryptionState::Disabled,
+                &mut ctx,
+            )
+            .unwrap();
+            let level = LevelHandler::new(1, vec![table]);
+            let mut value_buf = Vec::new();
+            let value = level.get(
+                InnerKey::from_inner_buf(b"x"),
+                u64::MAX,
+                farmhash::fingerprint64(b"x"),
+                &mut value_buf,
+            );
+            assert_eq!(value.get_value(), b"value");
+            assert!(reader.is_empty());
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                if writable { &header } else { &bytes }.as_slice()
+            );
+        }
     }
 
     #[test]
@@ -1762,7 +1912,7 @@ mod tests {
         // A read failure after all live IDs were found must still abort compaction.
         let mut reader = BufReader::new(Read::chain(bytes.as_slice(), ReadError));
         copy_live_metas(&mut reader, &mut io::sink(), &mut HashSet::from_iter([1])).unwrap_err();
-        // Exhaust the output during the offsets, after the header and payload.
+        // Exhaust the output during the checksum, after the header and payload.
         let mut output = vec![0; bytes.len() - 1];
         copy_live_metas(
             &mut bytes.as_slice(),

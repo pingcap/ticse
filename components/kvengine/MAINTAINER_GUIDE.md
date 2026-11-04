@@ -890,9 +890,11 @@ Why:
   properties, and optional IA segment offsets.
 - The startup reader loads the whole pack before parsing or repairing it, so a
   filesystem read error cannot trigger destructive repair. The shared slice
-  decoder checks declared lengths against the remaining bytes before
-  allocating record payloads. Writable opens repair invalid headers and
-  incomplete tails; duplicate file IDs retain the last complete record.
+  decoder bounds-checks lengths and verifies a CRC32C over each complete record
+  (identity, lengths, properties, footer, and IA offsets) before allocating
+  payloads. Writable opens repair invalid headers and corrupt/incomplete tails;
+  duplicate file IDs retain the last valid record. IA recovery still stats each
+  local meta file so a cache hit cannot hide a missing file and bypass recovery.
 - The pack file is opened no-follow with regular-file and link-count checks
   and restrictive creation permissions. A missing file is created empty; an
   unsafe or unreadable file is skipped without modification.
@@ -908,8 +910,9 @@ Why:
 - Compaction collects local, IA, and blacklisted SST IDs into one HashSet, then
   copies records with fixed read/write buffers. It retains the first record for
   each ID without holding metadata bodies in memory. SST contents are immutable;
-  missing IA offsets can be regenerated. Malformed input or a read error aborts
-  compaction without replacing the current generation.
+  missing IA offsets can be regenerated. Every record, including skipped ones,
+  is checksummed while copying; corruption or a read error aborts compaction
+  without replacing the current generation.
 - A potentially partial append makes the packer read-only for the process.
   Compaction failures keep the current generation writable: the old file before
   rename, the new file after rename. A directory-sync failure affects cache
