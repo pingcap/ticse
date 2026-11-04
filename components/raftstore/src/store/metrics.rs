@@ -775,10 +775,6 @@ lazy_static! {
     ).unwrap();
 
 
-    pub static ref RAFT_ENTRIES_EVICT_BYTES: IntCounter = register_int_counter!(
-        "tikv_raft_entries_evict_bytes",
-        "Cache evict bytes."
-    ).unwrap();
 
 
     pub static ref RAFT_PEER_PENDING_DURATION: Histogram =

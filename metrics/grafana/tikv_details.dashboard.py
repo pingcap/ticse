@@ -1086,17 +1086,6 @@ def Server() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Raft Entry Cache Evicts",
-                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_raft_entries_evict_bytes",
-                        ),
-                    ),
-                ],
-            ),
-            graph_panel(
                 title="Resolve address duration",
                 yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
