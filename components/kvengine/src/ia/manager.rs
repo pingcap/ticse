@@ -305,8 +305,9 @@ pub struct IaManagerOptions {
     /// The small queue uses a proportional step.
     pub cache_capacity_shrink_step: AtomicCell<ReadableSize>,
 
-    /// Give each keyspace its own main queue and capacity. Requires a
-    /// dynamic-capacity disk store. Changing it requires a restart.
+    /// Give each keyspace its own main queue and capacity. Takes effect only
+    /// with dynamic capacity on a disk store; see
+    /// [`Self::keyspace_isolation_enabled`]. Changing it requires a restart.
     pub keyspace_isolation: bool,
 
     pub disable_sync_read: bool,
@@ -322,6 +323,12 @@ pub struct IaManagerOptions {
 }
 
 impl IaManagerOptions {
+    /// Whether keyspace isolation is in effect. It needs dynamic capacity and
+    /// a disk store, and is ignored otherwise.
+    pub fn keyspace_isolation_enabled(&self) -> bool {
+        self.keyspace_isolation && self.dynamic_capacity && !self.bounded_memory_store
+    }
+
     /// Validate queue targets without treating their sum as reserved memory.
     pub fn validate_memory_store(&self) -> Result<()> {
         let small = self.mem_cap.load();
@@ -426,11 +433,6 @@ impl IaManager {
     ) -> Result<Self> {
         validate_cache_capacity_ratio(opts.cache_cap_to_total_data_size_ratio.load())?;
         validate_cache_capacity_shrink_step(opts.cache_capacity_shrink_step.load())?;
-        if opts.keyspace_isolation && (opts.bounded_memory_store || !opts.dynamic_capacity) {
-            return Err(Error::IaMgr(
-                "keyspace isolation requires a dynamic-capacity disk store".into(),
-            ));
-        }
         let memory_budget = if opts.bounded_memory_store {
             opts.validate_memory_store()?;
             let shared = opts.memory_limiter.clone().ok_or_else(|| {
@@ -683,7 +685,7 @@ impl IaManagerCore {
 
         // With keyspace isolation, restore finishes after shards are loaded and
         // `restore_segment_owners` attributes the restored segments.
-        if !self.opts.keyspace_isolation {
+        if !self.opts.keyspace_isolation_enabled() {
             self.fifo.finish_restore()?;
         }
 
@@ -718,7 +720,7 @@ impl IaManagerCore {
                     .set_segment_data(ident, FileSegmentData::InStore);
                 // Local filenames carry no keyspace, so keyspace queues wait
                 // for shard metadata. Reads still hit the indexed segments.
-                if self.opts.keyspace_isolation {
+                if self.opts.keyspace_isolation_enabled() {
                     restored.push(ident);
                 } else {
                     self.fifo.read(ident, true)?;
@@ -731,7 +733,7 @@ impl IaManagerCore {
 
     /// Whether each keyspace has its own main queue and capacity.
     pub fn keyspace_isolation(&self) -> bool {
-        self.opts.keyspace_isolation
+        self.opts.keyspace_isolation_enabled()
     }
 
     /// Put restored segments into the main queues of their keyspaces after all
@@ -739,7 +741,7 @@ impl IaManagerCore {
     /// each file of a local shard to its keyspace; segments of other files are
     /// removed. Does nothing without keyspace isolation.
     pub fn restore_segment_owners(&self, file_keyspaces: &HashMap<u64, u32>) -> Result<()> {
-        if !self.opts.keyspace_isolation {
+        if !self.opts.keyspace_isolation_enabled() {
             return Ok(());
         }
         let restored = std::mem::take(&mut *self.restored_segments.lock().unwrap());
@@ -774,7 +776,7 @@ impl IaManagerCore {
     /// Main queue that admits a new segment of `keyspace_id`.
     #[inline]
     fn cache_owner(&self, keyspace_id: u32) -> u32 {
-        if self.opts.keyspace_isolation {
+        if self.opts.keyspace_isolation_enabled() {
             keyspace_id
         } else {
             SHARED_MAIN_QUEUE
@@ -1387,7 +1389,7 @@ impl IaManagerCore {
         if self.memory_budget.is_some() {
             return Ok(());
         }
-        if self.opts.keyspace_isolation {
+        if self.opts.keyspace_isolation_enabled() {
             return Err(Error::IaMgr(
                 "keyspace isolation reconciles keyspace data sizes".into(),
             ));
@@ -1420,7 +1422,7 @@ impl IaManagerCore {
         total: u64,
         available: u64,
     ) -> Result<()> {
-        if !self.opts.keyspace_isolation {
+        if !self.opts.keyspace_isolation_enabled() {
             return Err(Error::IaMgr("keyspace isolation is disabled".into()));
         }
         *self.ia_keyspace_ids.lock().unwrap() = Some(data_sizes.keys().copied().collect());
@@ -5271,26 +5273,46 @@ pub mod tests {
     }
 
     #[test]
-    fn test_new_rejects_keyspace_isolation_without_dynamic_disk_store() {
-        let options = IaManagerOptionsBuilder::default()
-            .capacity(IaCapacity::MemoryAndDiskCap(
-                100_u64.into(),
-                vec![tempfile::tempdir().unwrap().path().to_path_buf()],
-                GIB.into(),
-            ))
-            .segment_size(1)
-            .dfs_concurrency(1, 1)
-            .keyspace_isolation(true)
-            .build()
-            .unwrap();
+    fn test_keyspace_isolation_takes_effect_only_with_dynamic_disk_store() {
+        let dir = tempfile::tempdir().unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
             .unwrap();
-        let err = IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into())
-            .err()
-            .unwrap();
-        assert!(format!("{err:?}").contains("keyspace isolation"));
+        let new_mgr = |dynamic_capacity: bool| {
+            let options = IaManagerOptionsBuilder::default()
+                .capacity(IaCapacity::MemoryAndDiskCap(
+                    100_u64.into(),
+                    vec![dir.path().to_path_buf()],
+                    GIB.into(),
+                ))
+                .segment_size(1)
+                .dfs_concurrency(1, 1)
+                .dynamic_capacity(dynamic_capacity)
+                .keyspace_isolation(true)
+                .build()
+                .unwrap();
+            IaManager::new(
+                options,
+                Arc::new(InMemFs::new()),
+                None,
+                runtime.handle().clone().into(),
+            )
+            .unwrap()
+        };
+
+        // Fixed capacity ignores the setting and keeps the shared queue.
+        let mgr = new_mgr(false);
+        assert!(!mgr.keyspace_isolation());
+        assert!(
+            mgr.notify_keyspace_data_sizes(&HashMap::new(), 0, 0)
+                .is_err()
+        );
+        drop(mgr);
+
+        let mgr = new_mgr(true);
+        assert!(mgr.keyspace_isolation());
+        assert!(mgr.notify_total_data_size(GIB, 0, 0).is_err());
     }
 }

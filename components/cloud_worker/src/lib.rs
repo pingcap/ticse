@@ -1382,7 +1382,6 @@ impl Config {
             .to_manager_options_with_main_queue_cap(paths, self.active_main_queue_cap())
             .map_err(|err| err.to_string())?;
         opts.dynamic_capacity = false;
-        opts.keyspace_isolation = false;
         opts.bounded_memory_store = self.ia_segment_store == IaSegmentStore::Memory;
         Ok(opts)
     }

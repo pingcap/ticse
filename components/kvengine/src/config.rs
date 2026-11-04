@@ -469,9 +469,6 @@ impl Config {
         if let Err(err) = validate_cache_capacity_shrink_step(self.ia.cache_capacity_shrink_step) {
             return Err(err.to_string().into());
         }
-        if self.ia.keyspace_isolation && !self.ia.dynamic_capacity {
-            return Err("ia.keyspace-isolation requires ia.dynamic-capacity".into());
-        }
         if !self.compaction_old_data_ratio.is_finite()
             || self.compaction_old_data_ratio <= 0.0
             || self.compaction_old_data_ratio > 1.0

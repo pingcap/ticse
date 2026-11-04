@@ -668,7 +668,8 @@ pub struct IaConfig {
     pub cache_capacity_shrink_step: ReadableSize,
     /// Give each keyspace its own main queue with a capacity derived from the
     /// keyspace `ia_cache_ratio` in PD keyspace meta. Keyspaces without it use
-    /// `cache-cap-to-total-data-size-ratio`. Requires `dynamic-capacity`.
+    /// `cache-cap-to-total-data-size-ratio`. Takes effect only with
+    /// `dynamic-capacity` on a disk segment store; ignored otherwise.
     #[online_config(skip)]
     pub keyspace_isolation: bool,
 
@@ -704,7 +705,7 @@ impl Default for IaConfig {
             dynamic_capacity: IA_DYNAMIC_CACHE_CAPACITY_DEF,
             cache_cap_to_total_data_size_ratio: IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF,
             cache_capacity_shrink_step: IA_CACHE_CAPACITY_SHRINK_STEP_DEF,
-            keyspace_isolation: false,
+            keyspace_isolation: true,
             disable_sync_read: false,
             sync_read_timeout: ReadableDuration(SYNC_READ_TIMEOUT),
             force_ia: false,
