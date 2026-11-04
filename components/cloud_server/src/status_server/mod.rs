@@ -641,9 +641,10 @@ impl StatusServer {
                 None => false,
             };
         }
-        // GET /config is reachable without a client certificate, so both views
-        // must hide secrets. The encoder only filters hidden fields, not
-        // skipped submodules such as `dfs` and `security`.
+        // GET /config is anonymous without TLS, and its authorized callers do
+        // not need secret values, so both views must hide secrets. The encoder
+        // only filters hidden fields, not skipped submodules such as `dfs` and
+        // `security`.
         let config = redacted_config(&cfg_controller.get_current());
         let encode_res = if full {
             // Get all config

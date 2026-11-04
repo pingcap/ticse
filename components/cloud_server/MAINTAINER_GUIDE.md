@@ -1054,10 +1054,12 @@ Endpoints allowed without cert (GET only).
 - /metrics
 - /status
 
-Because GET /config is public, both its default and `full=true` views go
-through `redacted_config` in [tikv_server.rs](src/tikv_server.rs), the same
-redaction as the startup config log. The online config encoder only drops
-`hidden` fields, so skipped submodules such as `dfs` and `security` would
+GET /config must not return secrets to any caller. It is anonymous without TLS,
+and with TLS any accepted certificate can read it, including components that
+relay it, such as TiDB for `SHOW CONFIG`. Both its default and `full=true` views
+therefore go through `redacted_config` in [tikv_server.rs](src/tikv_server.rs),
+the same redaction as the startup config log. The online config encoder only
+drops `hidden` fields, so skipped submodules such as `dfs` and `security` would
 otherwise be returned verbatim.
 
 Why gating exists.
