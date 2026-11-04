@@ -433,7 +433,13 @@ Key initialization steps.
 - Configure remote compactor addresses and concurrency limits.
 - Choose txn file worker pool size based on memory.
 - Build the PD id allocator and meta change listener.
-- Pass recovery handler and blacklist to kvengine.
+- Pass recovery handler and blacklist to kvengine. With the default-on,
+  restart-only `kvengine.meta-pack` setting, install the reader and scheduler
+  before recovery and start the cache writer only after shard loading. The
+  cache lives at `<data-dir>/metas.pack`; cache open/start failures disable it
+  without preventing startup. Stop it before closing kvengine so queued
+  metadata is available on the next restart. See the
+  [MetaPack invariants](../kvengine/MAINTAINER_GUIDE.md#134-meta-pack-and-tiny-metadata).
 
 Important constraints.
 - `max_mem_table_size` is capped to kvengine maximum.
@@ -981,17 +987,26 @@ Additional notes.
 - Import threads use IO type tagging to isolate IO metrics.
 - A periodic tick shrinks importer state to control memory usage.
 
+Cleanup trust boundary.
+- `ClearFiles.prefix` is RPC input; only the import root is derived from Store
+  configuration. Filesystem confinement belongs in `SstImporter::remove_dir`,
+  so direct RPC callers and restore clients share the same boundary. Cleanup
+  must preserve the import root and every path outside it.
+
 ## Backup and diagnostics services
 cloud_server registers several additional gRPC services.
 These are started during register_services.
 
 ### Backup service
 Backup is handled by the backup crate.
-It uses a background worker and a dedicated endpoint.
+The legacy BR gRPC service and its endpoint worker are created only when
+`backup.enable` is set at startup (default false). This does not control CSE
+native backups through `native_br` and the status server.
 
 Key points.
 - The endpoint uses RaftKv and region info accessor.
-- Config is registered for online updates.
+- When enabled, endpoint tuning is registered for online updates; enabling or
+  disabling the service requires a restart.
 - The service is registered before server start.
 
 ### Diagnostics service
