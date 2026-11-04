@@ -4070,12 +4070,6 @@ def FlowControl() -> RowPanel:
                         ),
                         legend_format="write-{{instance}}",
                     ),
-                    target(
-                        expr=expr_sum(
-                            "tikv_scheduler_throttle_flow",
-                        ).extra(" != 0"),
-                        legend_format="throttle-{{instance}}",
-                    ),
                 ],
             ),
             heatmap_panel(
