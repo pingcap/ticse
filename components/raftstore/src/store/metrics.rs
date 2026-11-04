@@ -622,12 +622,6 @@ lazy_static! {
         ).unwrap();
     pub static ref SNAPSHOT_CF_SIZE: SnapCfSize =
         auto_flush_from!(SNAPSHOT_CF_SIZE_VEC, SnapCfSize);
-    pub static ref SNAPSHOT_BUILD_TIME_HISTOGRAM: Histogram =
-        register_histogram!(
-            "tikv_snapshot_build_time_duration_secs",
-            "Bucketed histogram of snapshot build time duration.",
-            exponential_buckets(0.05, 2.0, 20).unwrap()
-        ).unwrap();
 
     pub static ref SNAPSHOT_KV_COUNT_HISTOGRAM: Histogram =
         register_histogram!(
