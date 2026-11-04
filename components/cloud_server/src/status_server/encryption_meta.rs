@@ -269,7 +269,6 @@ pub async fn derive_switch_cmek(
     let old_master_key = encryption_key_manager
         .get_or_decrypt_master_key(&meta)
         .map_err(|e| DeriveError::Internal(format!("failed to decrypt master key: {}", e)))?;
-    let old_master_key_plaintext = old_master_key.export();
 
     let new_master_key_cfg = cloud_encryption::MasterKeyConfig {
         key_id: cmek_id.clone(),
@@ -280,7 +279,7 @@ pub async fn derive_switch_cmek(
         encryption_context: encryption_context.clone(),
     };
     let encrypted_master_key = new_master_key_cfg
-        .rewrap_master_key(old_master_key_plaintext.as_ref())
+        .rewrap_master_key(&old_master_key)
         .await
         .map_err(|e| {
             DeriveError::Internal(format!("failed to encrypt master key with new CMEK: {}", e))
