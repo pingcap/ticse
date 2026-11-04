@@ -177,7 +177,6 @@ pub struct StoreWriteMetrics {
     pub task_wait: LocalHistogram,
     pub waterfall_metrics: bool,
     pub wf_before_write: LocalHistogram,
-    pub wf_kvdb_end: LocalHistogram,
     pub wf_write_end: LocalHistogram,
 }
 
@@ -187,7 +186,6 @@ impl StoreWriteMetrics {
             task_wait: STORE_WRITE_TASK_WAIT_DURATION_HISTOGRAM.local(),
             waterfall_metrics,
             wf_before_write: STORE_WF_BEFORE_WRITE_DURATION_HISTOGRAM.local(),
-            wf_kvdb_end: STORE_WF_WRITE_KVDB_END_DURATION_HISTOGRAM.local(),
             wf_write_end: STORE_WF_WRITE_END_DURATION_HISTOGRAM.local(),
         }
     }
@@ -196,7 +194,6 @@ impl StoreWriteMetrics {
         self.task_wait.flush();
         if self.waterfall_metrics {
             self.wf_before_write.flush();
-            self.wf_kvdb_end.flush();
             self.wf_write_end.flush();
         }
     }
