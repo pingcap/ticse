@@ -389,13 +389,6 @@ lazy_static! {
         exponential_buckets(1f64, 2f64, 10).unwrap()
     )
     .unwrap();
-    pub static ref GC_TASK_DURATION_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
-        "tikv_gcworker_gc_task_duration_vec",
-        "Duration of gc tasks execution",
-        &["task"],
-        exponential_buckets(0.00001, 2.0, 26).unwrap()
-    )
-    .unwrap();
     pub static ref TTL_CHECKER_PROCESSED_REGIONS_GAUGE: IntGauge = register_int_gauge!(
         "tikv_ttl_checker_processed_regions",
         "Processed regions by ttl checker"

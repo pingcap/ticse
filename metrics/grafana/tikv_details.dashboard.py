@@ -4598,18 +4598,6 @@ def GC() -> RowPanel:
     layout = Layout(title="GC")
     layout.row(
         [
-            graph_panel_histogram_quantiles(
-                title="GC tasks duration",
-                description="The time consumed when executing GC tasks",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                metric="tikv_gcworker_gc_task_duration_vec",
-                label_selectors=['type="$command"'],
-                hide_count=True,
-            ),
-        ]
-    )
-    layout.row(
-        [
             graph_panel(
                 title="TiDB GC seconds",
                 description="The GC duration",
