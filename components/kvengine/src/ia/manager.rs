@@ -684,7 +684,7 @@ impl IaManagerCore {
         }
 
         // With keyspace isolation, restore finishes after shards are loaded and
-        // `restore_segment_owners` attributes the restored segments.
+        // `restore_segment_keyspaces` attributes the restored segments.
         if !self.opts.keyspace_isolation_enabled() {
             self.fifo.finish_restore()?;
         }
@@ -740,7 +740,7 @@ impl IaManagerCore {
     /// local shards are loaded, then finish the restore. `file_keyspaces` maps
     /// each file of a local shard to its keyspace; segments of other files are
     /// removed. Does nothing without keyspace isolation.
-    pub fn restore_segment_owners(&self, file_keyspaces: &HashMap<u64, u32>) -> Result<()> {
+    pub fn restore_segment_keyspaces(&self, file_keyspaces: &HashMap<u64, u32>) -> Result<()> {
         if !self.opts.keyspace_isolation_enabled() {
             return Ok(());
         }
@@ -750,9 +750,12 @@ impl IaManagerCore {
             .into_iter()
             .map(|ident| (ident, file_keyspaces.get(&ident.file_id).copied()))
             .collect();
-        let orphans = segments.iter().filter(|(_, owner)| owner.is_none()).count();
-        info!("restore IA segment owners"; "segments" => total, "orphans" => orphans);
-        self.fifo.restore_owners(segments)?;
+        let orphans = segments
+            .iter()
+            .filter(|(_, keyspace_id)| keyspace_id.is_none())
+            .count();
+        info!("restore IA segment keyspaces"; "segments" => total, "orphans" => orphans);
+        self.fifo.restore_keyspaces(segments)?;
         self.fifo.finish_restore()
     }
 
@@ -773,9 +776,11 @@ impl IaManagerCore {
         self.ia_keyspace_ids.lock().unwrap().clone()
     }
 
-    /// Main queue that admits a new segment of `keyspace_id`.
+    /// Keyspace ID of the main queue that admits a new segment of
+    /// `keyspace_id`: itself with keyspace isolation, `SHARED_MAIN_QUEUE`
+    /// otherwise.
     #[inline]
-    fn cache_owner(&self, keyspace_id: u32) -> u32 {
+    fn cache_keyspace_id(&self, keyspace_id: u32) -> u32 {
         if self.opts.keyspace_isolation_enabled() {
             keyspace_id
         } else {
@@ -914,7 +919,7 @@ impl IaManagerCore {
         data: FileSegmentData,
     ) -> Result<()> {
         self.segments.set_segment_data(ident, data);
-        if let Err(err) = self.fifo.admit(ident, self.cache_owner(keyspace_id)) {
+        if let Err(err) = self.fifo.admit(ident, self.cache_keyspace_id(keyspace_id)) {
             self.segments.remove(ident);
             return Err(err);
         }
@@ -5161,7 +5166,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_keyspace_isolation_restores_segment_owners_after_shards_load() {
+    fn test_keyspace_isolation_restores_segment_keyspaces_after_shards_load() {
         let dir = tempfile::tempdir().unwrap();
         let first = FileSegmentIdent::new(1, 0, 10);
         let second = FileSegmentIdent::new(2, 0, 20);
@@ -5196,7 +5201,7 @@ pub mod tests {
 
         // After shards load, owned segments join keyspace queues and orphans
         // are removed.
-        mgr.restore_segment_owners(&HashMap::from([(1, 301), (2, 302)]))
+        mgr.restore_segment_keyspaces(&HashMap::from([(1, 301), (2, 302)]))
             .unwrap();
         flush_fifo(&mgr);
         for ident in [first, second] {
@@ -5216,7 +5221,7 @@ pub mod tests {
     fn test_keyspace_isolation_reconciles_after_ratios_are_read() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = new_keyspace_isolation_test_manager(dir.path(), (500 * GIB).into(), true);
-        mgr.restore_segment_owners(&HashMap::new()).unwrap();
+        mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
         flush_fifo(&mgr);
         assert!(mgr.notify_total_data_size(GIB, 0, 0).is_err());
 

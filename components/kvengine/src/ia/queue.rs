@@ -50,8 +50,8 @@ const MAIN_STORE_REMOVE_BATCH_SIZE: usize = 1024;
 // Pinned readers may prevent any release. Bound each pressure pass so cache
 // hits and other FIFO work are not starved while admission fails fast.
 const MEMORY_RECLAIM_MAX_STEPS: usize = 1024;
-/// Owner of the single main queue used when keyspace isolation is disabled.
-/// Keyspace IDs are 24-bit, so it never collides with a keyspace queue.
+/// Keyspace ID of the single main queue used when keyspace isolation is
+/// disabled. Keyspace IDs are 24-bit, so it never collides with a real one.
 pub(crate) const SHARED_MAIN_QUEUE: u32 = u32::MAX;
 /// Matches the main-queue capacity floor of the IA manager.
 const MAIN_QUEUE_MIN_SEGMENT_COUNT: i64 = 256;
@@ -120,25 +120,25 @@ impl S3FifoHandle {
     }
 
     /// Admit newly fetched remote data, including refills of tracked main
-    /// entries. A new item belongs to `owner`'s main queue; a tracked item
-    /// keeps its first owner.
-    pub(crate) fn admit(&self, ident: FileSegmentIdent, owner: u32) -> Result<()> {
+    /// entries. A new item joins the main queue of `keyspace_id`; a tracked
+    /// item keeps the keyspace that first admitted it.
+    pub(crate) fn admit(&self, ident: FileSegmentIdent, keyspace_id: u32) -> Result<()> {
         self.task_tx
-            .send(FifoTask::Admit { ident, owner })
+            .send(FifoTask::Admit { ident, keyspace_id })
             .map_err(|e| Error::IaMgr(format!("admit: send failed: {ident}: {e:?}")))?;
         Ok(())
     }
 
     /// Insert restored main-store segments into their keyspace queues without
-    /// trimming, and remove segments without an owner. Each keyspace queue
+    /// trimming, and remove segments without a keyspace. Each keyspace queue
     /// starts with a capacity that retains its restored segments.
-    pub(crate) fn restore_owners(
+    pub(crate) fn restore_keyspaces(
         &self,
         segments: Vec<(FileSegmentIdent, Option<u32>)>,
     ) -> Result<()> {
         self.task_tx
-            .send(FifoTask::RestoreOwners(segments))
-            .map_err(|e| Error::IaMgr(format!("restore owners: send failed: {e:?}")))?;
+            .send(FifoTask::RestoreKeyspaces(segments))
+            .map_err(|e| Error::IaMgr(format!("restore keyspaces: send failed: {e:?}")))?;
         Ok(())
     }
 
@@ -219,7 +219,7 @@ impl Drop for S3FifoHandle {
 enum FifoTask {
     Admit {
         ident: FileSegmentIdent,
-        owner: u32,
+        keyspace_id: u32,
     },
     Read {
         ident: FileSegmentIdent,
@@ -231,7 +231,7 @@ enum FifoTask {
         done: tokio::sync::oneshot::Sender<()>,
     },
     FinishRestore(Arc<AtomicBool>),
-    RestoreOwners(Vec<(FileSegmentIdent, Option<u32>)>),
+    RestoreKeyspaces(Vec<(FileSegmentIdent, Option<u32>)>),
     SetKeyspaceCaps(HashMap<u32, i64>),
     SavedToMainStore(FileSegmentIdent, Arc<()> /* task counter */),
     Stop,
@@ -248,10 +248,10 @@ enum FifoTask {
 impl fmt::Debug for FifoTask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FifoTask::Admit { ident, owner } => f
+            FifoTask::Admit { ident, keyspace_id } => f
                 .debug_struct("Admit")
                 .field("ident", ident)
-                .field("owner", owner)
+                .field("keyspace_id", keyspace_id)
                 .finish(),
             FifoTask::Read { ident, insert_main } => f
                 .debug_struct("Read")
@@ -264,8 +264,8 @@ impl fmt::Debug for FifoTask {
                 .field("target", target)
                 .finish(),
             FifoTask::FinishRestore(_) => f.debug_struct("FinishRestore").finish(),
-            FifoTask::RestoreOwners(segments) => f
-                .debug_struct("RestoreOwners")
+            FifoTask::RestoreKeyspaces(segments) => f
+                .debug_struct("RestoreKeyspaces")
                 .field("segments", &segments.len())
                 .finish(),
             FifoTask::SetKeyspaceCaps(caps) => f
@@ -333,8 +333,8 @@ impl S3Fifo {
         info!("s3fifo core started");
         while let Ok(task) = self.task_rx.recv() {
             match task {
-                FifoTask::Admit { ident, owner } => {
-                    self.read(ident, owner, false, true);
+                FifoTask::Admit { ident, keyspace_id } => {
+                    self.read(ident, keyspace_id, false, true);
                 }
                 FifoTask::Read { ident, insert_main } => {
                     let pos = self.read(ident, SHARED_MAIN_QUEUE, insert_main, false);
@@ -346,7 +346,7 @@ impl S3Fifo {
                     let _ = done.send(());
                 }
                 FifoTask::FinishRestore(ready) => ready.store(true, Ordering::Release),
-                FifoTask::RestoreOwners(segments) => self.restore_owners(segments),
+                FifoTask::RestoreKeyspaces(segments) => self.restore_keyspaces(segments),
                 FifoTask::SetKeyspaceCaps(caps) => self.set_keyspace_caps(caps),
                 FifoTask::SavedToMainStore(ident, _task_counter) => {
                     self.post_move_item_to_store(ident);
@@ -365,11 +365,11 @@ impl S3Fifo {
         }
     }
 
-    /// `owner` is the main queue of a newly inserted item.
+    /// A newly inserted item joins the main queue of `keyspace_id`.
     fn read(
         &mut self,
         ident: FileSegmentIdent,
-        owner: u32,
+        keyspace_id: u32,
         insert_main: bool,
         is_admission: bool,
     ) -> Option<QueueItemPos> {
@@ -398,34 +398,34 @@ impl S3Fifo {
                 pos
             }
             QueueReadResult::InsertSmall => {
-                self.queue_state.insert_small(ident, owner);
+                self.queue_state.insert_small(ident, keyspace_id);
                 self.trim_small_queue();
                 QueueItemPos::Small
             }
             QueueReadResult::InsertMain => {
-                self.promote_to_main(ident, owner);
+                self.promote_to_main(ident, keyspace_id);
                 QueueItemPos::Main
             }
         };
         Some(pos)
     }
 
-    fn promote_to_main(&mut self, ident: FileSegmentIdent, owner: u32) {
-        if self.insert_main(ident, owner) {
-            self.trim_main_queues([owner]);
+    fn promote_to_main(&mut self, ident: FileSegmentIdent, keyspace_id: u32) {
+        if self.insert_main(ident, keyspace_id) {
+            self.trim_main_queues([keyspace_id]);
         }
     }
 
     // Pressure reclamation checks space first and performs only bounded scans;
     // normal promotion additionally trims main to its configured target.
-    fn insert_main(&mut self, ident: FileSegmentIdent, owner: u32) -> bool {
-        debug!("fifo.insert_main"; "ident" => %ident, "owner" => owner);
+    fn insert_main(&mut self, ident: FileSegmentIdent, keyspace_id: u32) -> bool {
+        debug!("fifo.insert_main"; "ident" => %ident, "keyspace_id" => keyspace_id);
         #[cfg(feature = "debug-trace-ia-segments")]
         trace_segment_action(ident, SegmentAction::InsertMain);
 
         match self.segment_data_ctx.get_segment_data(ident) {
             Some(FileSegmentData::InMem(_))
-                if ident.size() > self.queue_state.main_queue_capacity(owner) as u64 =>
+                if ident.size() > self.queue_state.main_queue_capacity(keyspace_id) as u64 =>
             {
                 // Do not write a segment that the main queue cannot retain.
                 self.segment_data_ctx.remove_segment_data(ident);
@@ -446,7 +446,7 @@ impl S3Fifo {
                 return false;
             }
         }
-        self.queue_state.insert_main(ident, owner);
+        self.queue_state.insert_main(ident, keyspace_id);
         true
     }
 
@@ -502,7 +502,7 @@ impl S3Fifo {
             return false;
         };
         let item = self.queue_state.small_queue.get(ident).unwrap();
-        let (main_size, main_capacity) = self.queue_state.main_queue_usage(item.owner);
+        let (main_size, main_capacity) = self.queue_state.main_queue_usage(item.keyspace_id);
         let main_capacity = main_capacity as u64;
         if item.freq() > 1
             && ident.size() <= main_capacity
@@ -517,8 +517,8 @@ impl S3Fifo {
         let action = self.queue_state.pop_small().unwrap();
         *remaining -= 1;
         match action {
-            SmallQueueAction::PromoteToMain(ident, owner) => {
-                self.insert_main(ident, owner);
+            SmallQueueAction::PromoteToMain(ident, keyspace_id) => {
+                self.insert_main(ident, keyspace_id);
             }
             SmallQueueAction::Evict(ident) => {
                 self.segment_data_ctx.remove_segment_data(ident);
@@ -536,7 +536,9 @@ impl S3Fifo {
         let mut main_store_removals = Vec::new();
         while let Some(action) = self.queue_state.evict_small() {
             match action {
-                SmallQueueAction::PromoteToMain(tail, owner) => self.promote_to_main(tail, owner),
+                SmallQueueAction::PromoteToMain(tail, keyspace_id) => {
+                    self.promote_to_main(tail, keyspace_id)
+                }
                 SmallQueueAction::Evict(tail) => self.evict_item(tail, &mut main_store_removals),
             }
         }
@@ -544,15 +546,16 @@ impl S3Fifo {
     }
 
     fn trim_main_queue(&mut self) {
-        let owners: Vec<u32> = self.queue_state.main_queues.keys().copied().collect();
-        self.trim_main_queues(owners);
+        let keyspace_ids: Vec<u32> = self.queue_state.main_queues.keys().copied().collect();
+        self.trim_main_queues(keyspace_ids);
     }
 
-    /// Evict from the main queues of `owners` until each fits its capacity.
-    fn trim_main_queues(&mut self, owners: impl IntoIterator<Item = u32>) {
+    /// Evict from the main queues of `keyspace_ids` until each fits its
+    /// capacity.
+    fn trim_main_queues(&mut self, keyspace_ids: impl IntoIterator<Item = u32>) {
         let mut evicted = Vec::new();
-        for owner in owners {
-            let Some(queue) = self.queue_state.main_queues.get_mut(&owner) else {
+        for keyspace_id in keyspace_ids {
+            let Some(queue) = self.queue_state.main_queues.get_mut(&keyspace_id) else {
                 continue;
             };
             while let Some(tail) = QueueState::evict_main(queue) {
@@ -561,7 +564,7 @@ impl S3Fifo {
         }
         let mut main_store_removals = Vec::new();
         for tail in evicted {
-            self.queue_state.keyspace_item_owners.remove(&tail);
+            self.queue_state.item_keyspace_ids.remove(&tail);
             self.evict_item(tail, &mut main_store_removals);
         }
         self.spawn_remove_from_main_store_batch(main_store_removals);
@@ -594,29 +597,29 @@ impl S3Fifo {
         }
     }
 
-    fn restore_owners(&mut self, segments: Vec<(FileSegmentIdent, Option<u32>)>) {
+    fn restore_keyspaces(&mut self, segments: Vec<(FileSegmentIdent, Option<u32>)>) {
         let mut main_store_removals = Vec::new();
-        for (ident, owner) in segments {
+        for (ident, keyspace_id) in segments {
             // Admission or eviction may have handled the segment already.
             if self.queue_state.get_item_ref(ident).is_some() {
                 continue;
             }
-            match owner {
-                Some(owner) => {
+            match keyspace_id {
+                Some(keyspace_id) => {
                     if let Some(FileSegmentData::InStore) =
                         self.segment_data_ctx.get_segment_data(ident)
                     {
-                        self.queue_state.insert_main(ident, owner);
+                        self.queue_state.insert_main(ident, keyspace_id);
                     }
                 }
                 None => self.evict_item(ident, &mut main_store_removals),
             }
         }
         self.spawn_remove_from_main_store_batch(main_store_removals);
-        self.queue_state.owners_restored = true;
+        self.queue_state.keyspaces_restored = true;
         let initial_cap = self.queue_state.keyspace_queue_initial_cap;
-        for (&owner, queue) in &self.queue_state.main_queues {
-            if owner != SHARED_MAIN_QUEUE {
+        for (&keyspace_id, queue) in &self.queue_state.main_queues {
+            if keyspace_id != SHARED_MAIN_QUEUE {
                 let size = queue.total_size.load(Ordering::Relaxed);
                 queue.cap.store(size.max(initial_cap), Ordering::Relaxed);
             }
@@ -625,19 +628,19 @@ impl S3Fifo {
     }
 
     fn set_keyspace_caps(&mut self, caps: HashMap<u32, i64>) {
-        for (&owner, queue) in &self.queue_state.main_queues {
-            if owner != SHARED_MAIN_QUEUE {
-                let cap = caps.get(&owner).copied().unwrap_or(0);
+        for (&keyspace_id, queue) in &self.queue_state.main_queues {
+            if keyspace_id != SHARED_MAIN_QUEUE {
+                let cap = caps.get(&keyspace_id).copied().unwrap_or(0);
                 queue.cap.store(cap, Ordering::Relaxed);
             }
         }
         self.queue_state.keyspace_caps = caps;
         self.trim_main_queue();
-        self.queue_state.main_queues.retain(|&owner, queue| {
+        self.queue_state.main_queues.retain(|&keyspace_id, queue| {
             let keep =
-                owner == SHARED_MAIN_QUEUE || queue.capacity() > 0 || !queue.items.is_empty();
+                keyspace_id == SHARED_MAIN_QUEUE || queue.capacity() > 0 || !queue.items.is_empty();
             if !keep {
-                let label = owner.to_string();
+                let label = keyspace_id.to_string();
                 let _ = ENGINE_IA_KEYSPACE_MAIN_QUEUE_SIZE.remove_label_values(&[&label]);
                 let _ = ENGINE_IA_KEYSPACE_MAIN_QUEUE_CAPACITY.remove_label_values(&[&label]);
             }
@@ -647,11 +650,11 @@ impl S3Fifo {
     }
 
     fn update_main_queue_metrics(&self) {
-        for (&owner, queue) in &self.queue_state.main_queues {
-            if owner == SHARED_MAIN_QUEUE {
+        for (&keyspace_id, queue) in &self.queue_state.main_queues {
+            if keyspace_id == SHARED_MAIN_QUEUE {
                 continue;
             }
-            let label = owner.to_string();
+            let label = keyspace_id.to_string();
             ENGINE_IA_KEYSPACE_MAIN_QUEUE_SIZE
                 .with_label_values(&[&label])
                 .set(queue.total_size.load(Ordering::Relaxed));
@@ -767,8 +770,9 @@ impl S3Fifo {
 pub struct QueueItemMeta {
     freq: Cell<u8>,
     access_time: Cell<u64>,
-    /// Main queue that holds the item, or receives it on promotion.
-    owner: u32,
+    /// Keyspace whose main queue holds the item, or receives it on
+    /// promotion. `SHARED_MAIN_QUEUE` without keyspace isolation.
+    keyspace_id: u32,
 }
 
 impl fmt::Debug for QueueItemMeta {
@@ -776,7 +780,7 @@ impl fmt::Debug for QueueItemMeta {
         f.debug_struct("QueueItemMeta")
             .field("freq", &self.freq.get())
             .field("access_time", &self.access_time.get())
-            .field("owner", &self.owner)
+            .field("keyspace_id", &self.keyspace_id)
             .finish()
     }
 }
@@ -812,7 +816,7 @@ enum QueueReadResult {
 }
 
 enum SmallQueueAction {
-    PromoteToMain(FileSegmentIdent, u32 /* owner */),
+    PromoteToMain(FileSegmentIdent, u32 /* keyspace_id */),
     Evict(FileSegmentIdent),
 }
 
@@ -881,10 +885,10 @@ impl Queue {
         }
     }
 
-    fn push(&mut self, ident: FileSegmentIdent, owner: u32) {
+    fn push(&mut self, ident: FileSegmentIdent, keyspace_id: u32) {
         self.add_size(ident.size() as i64);
         let meta = QueueItemMeta {
-            owner,
+            keyspace_id,
             ..Default::default()
         };
         self.items.insert(ident, meta);
@@ -937,7 +941,7 @@ impl Queue {
 
 struct QueueState {
     small_queue: Queue,
-    /// Main queues by owner. Without keyspace isolation, only
+    /// Main queues by keyspace ID. Without keyspace isolation, only
     /// `SHARED_MAIN_QUEUE` exists. With it, each keyspace has its own queue
     /// and evicts only its own segments.
     main_queues: HashMap<u32, Queue>,
@@ -947,12 +951,12 @@ struct QueueState {
     keyspace_caps: HashMap<u32, i64>,
     /// Capacity of a new keyspace queue missing from `keyspace_caps`.
     keyspace_queue_initial_cap: i64,
-    /// Owner of each item in a keyspace main queue, so a lookup does not scan
-    /// every queue. Items of `SHARED_MAIN_QUEUE` are not indexed.
-    keyspace_item_owners: HashMap<FileSegmentIdent, u32>,
+    /// Keyspace of each item in a keyspace main queue, so a lookup does not
+    /// scan every queue. Items of `SHARED_MAIN_QUEUE` are not indexed.
+    item_keyspace_ids: HashMap<FileSegmentIdent, u32>,
     /// Whether restored segments have joined their keyspace queues. Before
     /// that, keyspace queues are unbounded so restoration never evicts.
-    owners_restored: bool,
+    keyspaces_restored: bool,
     ghost_queue: Vec<Option<FileSegmentIdent>>,
 }
 
@@ -989,19 +993,19 @@ impl QueueState {
             main_queue_size,
             keyspace_caps: HashMap::new(),
             keyspace_queue_initial_cap: avg_item_size * MAIN_QUEUE_MIN_SEGMENT_COUNT,
-            keyspace_item_owners: HashMap::new(),
-            owners_restored: false,
+            item_keyspace_ids: HashMap::new(),
+            keyspaces_restored: false,
             ghost_queue: vec![None; ghost_entries],
         }
     }
 
     fn get_main_item(&self, ident: FileSegmentIdent) -> Option<&QueueItemMeta> {
-        let owner = self
-            .keyspace_item_owners
+        let keyspace_id = self
+            .item_keyspace_ids
             .get(&ident)
             .copied()
             .unwrap_or(SHARED_MAIN_QUEUE);
-        self.main_queues.get(&owner)?.get(ident)
+        self.main_queues.get(&keyspace_id)?.get(ident)
     }
 
     fn get_item_ref(&self, ident: FileSegmentIdent) -> Option<(&QueueItemMeta, QueueItemPos)> {
@@ -1019,25 +1023,25 @@ impl QueueState {
         self.main_queues.get_mut(&SHARED_MAIN_QUEUE).unwrap()
     }
 
-    fn main_queue_capacity(&self, owner: u32) -> i64 {
-        self.main_queue_usage(owner).1
+    fn main_queue_capacity(&self, keyspace_id: u32) -> i64 {
+        self.main_queue_usage(keyspace_id).1
     }
 
-    /// Returns the size and capacity of `owner`'s main queue, including one
-    /// that is not created yet.
-    fn main_queue_usage(&self, owner: u32) -> (i64, i64) {
-        match self.main_queues.get(&owner) {
+    /// Returns the size and capacity of `keyspace_id`'s main queue, including
+    /// one that is not created yet.
+    fn main_queue_usage(&self, keyspace_id: u32) -> (i64, i64) {
+        match self.main_queues.get(&keyspace_id) {
             Some(queue) => (queue.total_size.load(Ordering::Relaxed), queue.capacity()),
-            None => (0, self.new_keyspace_queue_cap(owner)),
+            None => (0, self.new_keyspace_queue_cap(keyspace_id)),
         }
     }
 
-    fn new_keyspace_queue_cap(&self, owner: u32) -> i64 {
-        if !self.owners_restored {
+    fn new_keyspace_queue_cap(&self, keyspace_id: u32) -> i64 {
+        if !self.keyspaces_restored {
             return i64::MAX;
         }
         self.keyspace_caps
-            .get(&owner)
+            .get(&keyspace_id)
             .copied()
             .unwrap_or(self.keyspace_queue_initial_cap)
     }
@@ -1072,12 +1076,12 @@ impl QueueState {
             .is_some_and(|&x| x == ident)
     }
 
-    fn insert_small(&mut self, ident: FileSegmentIdent, owner: u32) {
+    fn insert_small(&mut self, ident: FileSegmentIdent, keyspace_id: u32) {
         debug!("fifo.insert_small"; "ident" => %ident);
         #[cfg(feature = "debug-trace-ia-segments")]
         trace_segment_action(ident, SegmentAction::InsertSmall);
 
-        self.small_queue.push(ident, owner);
+        self.small_queue.push(ident, keyspace_id);
     }
 
     fn evict_small(&mut self) -> Option<SmallQueueAction> {
@@ -1098,7 +1102,10 @@ impl QueueState {
 
         if queue_item.freq() > 1 {
             // Item meta is cleared when move to main queue.
-            Some(SmallQueueAction::PromoteToMain(tail, queue_item.owner))
+            Some(SmallQueueAction::PromoteToMain(
+                tail,
+                queue_item.keyspace_id,
+            ))
         } else {
             self.insert_ghost(tail);
             Some(SmallQueueAction::Evict(tail))
@@ -1115,15 +1122,18 @@ impl QueueState {
         self.ghost_queue[idx] = Some(ident);
     }
 
-    fn insert_main(&mut self, ident: FileSegmentIdent, owner: u32) {
-        if !self.main_queues.contains_key(&owner) {
-            let cap = Arc::new(AtomicI64::new(self.new_keyspace_queue_cap(owner)));
+    fn insert_main(&mut self, ident: FileSegmentIdent, keyspace_id: u32) {
+        if !self.main_queues.contains_key(&keyspace_id) {
+            let cap = Arc::new(AtomicI64::new(self.new_keyspace_queue_cap(keyspace_id)));
             let queue = Queue::new(cap, 0, Some(self.main_queue_size.clone()));
-            self.main_queues.insert(owner, queue);
+            self.main_queues.insert(keyspace_id, queue);
         }
-        self.main_queues.get_mut(&owner).unwrap().push(ident, owner);
-        if owner != SHARED_MAIN_QUEUE {
-            self.keyspace_item_owners.insert(ident, owner);
+        self.main_queues
+            .get_mut(&keyspace_id)
+            .unwrap()
+            .push(ident, keyspace_id);
+        if keyspace_id != SHARED_MAIN_QUEUE {
+            self.item_keyspace_ids.insert(ident, keyspace_id);
         }
     }
 
@@ -1674,7 +1684,7 @@ mod tests {
         let runtime = Runtime::new().unwrap();
         let worker_pool = WorkerPool::from(runtime.handle().clone());
         let (mut fifo, ctx) = new_keyspace_fifo(&worker_pool, 0);
-        fifo.restore_owners(Vec::new());
+        fifo.restore_keyspaces(Vec::new());
         fifo.set_keyspace_caps(HashMap::from([(1, 2), (2, 2)]));
         for start_off in 0..2 {
             admit_keyspace_segment(&mut fifo, &ctx, 1, keyspace_ident(1, start_off));
@@ -1689,7 +1699,7 @@ mod tests {
             assert!(fifo.get_item(keyspace_ident(2, start_off)).is_some());
         }
         assert_eq!(fifo.queue_state.main_queue_total_size(), 4);
-        assert_eq!(fifo.queue_state.keyspace_item_owners.len(), 4);
+        assert_eq!(fifo.queue_state.item_keyspace_ids.len(), 4);
 
         // A hit from another keyspace does not move the segment.
         fifo.read(keyspace_ident(1, 1), 2, false, false);
@@ -1705,7 +1715,7 @@ mod tests {
         let runtime = Runtime::new().unwrap();
         let worker_pool = WorkerPool::from(runtime.handle().clone());
         let (mut fifo, ctx) = new_keyspace_fifo(&worker_pool, 0);
-        fifo.restore_owners(Vec::new());
+        fifo.restore_keyspaces(Vec::new());
 
         // A keyspace queue created between reconciliations starts at the floor.
         admit_keyspace_segment(&mut fifo, &ctx, 1, keyspace_ident(1, 0));
@@ -1729,25 +1739,25 @@ mod tests {
     }
 
     #[test]
-    fn test_small_queue_promotes_to_owner_keyspace_queue() {
+    fn test_small_queue_promotes_to_segment_keyspace_queue() {
         let runtime = Runtime::new().unwrap();
         let worker_pool = WorkerPool::from(runtime.handle().clone());
         let (mut fifo, ctx) = new_keyspace_fifo(&worker_pool, 1);
-        fifo.restore_owners(Vec::new());
+        fifo.restore_keyspaces(Vec::new());
         let hot = keyspace_ident(7, 0);
         admit_keyspace_segment(&mut fifo, &ctx, 7, hot);
         assert_eq!(fifo.get_item(hot).unwrap().pos, QueueItemPos::Small);
         fifo.read(hot, 8, false, false);
         fifo.read(hot, 8, false, false);
 
-        // The next admission overflows small; the hot entry keeps its owner.
+        // The next admission overflows small; the hot entry keeps its keyspace.
         admit_keyspace_segment(&mut fifo, &ctx, 8, keyspace_ident(8, 0));
         assert!(fifo.queue_state.main_queues[&7].get(hot).is_some());
         assert!(!fifo.queue_state.main_queues.contains_key(&8));
     }
 
     #[test]
-    fn test_restore_owners_retains_restored_segments_and_removes_orphans() {
+    fn test_restore_keyspaces_retains_restored_segments_and_removes_orphans() {
         let runtime = Runtime::new().unwrap();
         let worker_pool = WorkerPool::from(runtime.handle().clone());
         let (mut fifo, ctx) = new_keyspace_fifo(&worker_pool, 0);
@@ -1765,7 +1775,7 @@ mod tests {
         }
         assert!(fifo.get_item(keyspace_ident(4, 0)).is_some());
 
-        fifo.restore_owners(vec![
+        fifo.restore_keyspaces(vec![
             (large, Some(1)),
             (small, Some(1)),
             (other, Some(2)),

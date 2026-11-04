@@ -246,7 +246,7 @@ impl Engine {
 
         info!("engine load {} shards", metas.len());
         tikv_util::init_task_local_sync(|| en.load_shards(metas, recoverer, None))?;
-        en.restore_ia_segment_owners()?;
+        en.restore_ia_segment_keyspaces()?;
         en.encryption_key_manager
             .try_set_legacy_mode_from_global_master_key(&en.master_key);
         if set_loaded {
@@ -1217,7 +1217,7 @@ impl EngineCore {
 
     /// Attribute restored IA segments to the keyspaces of the loaded shards.
     /// A file shared by several keyspaces goes to the first one found.
-    fn restore_ia_segment_owners(&self) -> Result<()> {
+    fn restore_ia_segment_keyspaces(&self) -> Result<()> {
         let IaCtx::Enabled(mgr, _) = &self.ia_ctx else {
             return Ok(());
         };
@@ -1233,7 +1233,7 @@ impl EngineCore {
                 file_keyspaces.entry(file_id).or_insert(shard.keyspace_id);
             }
         }
-        mgr.restore_segment_owners(&file_keyspaces)?;
+        mgr.restore_segment_keyspaces(&file_keyspaces)?;
         Ok(())
     }
 
