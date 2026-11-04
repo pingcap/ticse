@@ -51,6 +51,166 @@ const DATA_BATCH_SIZE: usize = 10;
 const COMPRESSION_TYPE: u8 = ZSTD_COMPRESSION;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[test]
+fn test_load_data_http_statistics_and_frozen_input() {
+    test_util::init_log_for_test();
+    let mut cluster = test_cloud_server::cluster::ServerClusterBuilder::new(
+        alloc_node_id_vec(1),
+        |_, _: &mut TikvConfig| {},
+    )
+    .pd_server_cnt(1)
+    .build_ext();
+    cluster.generate_tikv_worker_configs(
+        alloc_node_id_vec(1),
+        test_cloud_server::cluster::TikvWorkerOptions::default(),
+    );
+    let checkpoint_dir = &cluster
+        .tikv_worker_configs()
+        .values()
+        .next()
+        .unwrap()
+        .data_dir;
+    // Recover older tasks and unsupported modes through the actual worker startup.
+    for version in [0, 1, 9] {
+        let task_id = format!("http-existing-{version}");
+        let checkpoint = serde_json::json!({
+            "task_id": task_id, "integrity_check_version": version,
+            "state": "IngestedSst", "building_worker_count": 0,
+            "kvpairs_workers_ctx": {"0": {"flushed_chunk_ids": {"7":1}}}
+        });
+        let filename =
+            load_data::checkpoint::LocalFileCheckpointStorage::get_file_name_by_taskid(task_id);
+        fs::write(
+            std::path::Path::new(checkpoint_dir).join(filename),
+            serde_json::to_vec(&checkpoint).unwrap(),
+        )
+        .unwrap();
+    }
+    cluster.start_tikv_workers_on_existed_configs(2);
+    let endpoint = cluster.tikv_worker_endpoints().pop().unwrap();
+    let cluster_id = cluster.get_pd_client().get_cluster_id().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let request = |method: http::Method, query: &str, body: &'static str| {
+        let req = Request::builder()
+            .method(method)
+            .uri(format!(
+                "http://{endpoint}/load_data?cluster_id={cluster_id}&{query}"
+            ))
+            .body(Body::from(body))
+            .unwrap();
+        runtime.block_on(async {
+            let response = Client::new().request(req).await.unwrap();
+            let status = response.status();
+            let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            (status, body)
+        })
+    };
+    let query = "task_id=http-statistics";
+    for version in [0, 1, 9] {
+        let task_query = format!("task_id=http-existing-{version}");
+        let (status, body) = request(
+            http::Method::GET,
+            &format!("{task_query}&kv_statistics=true"),
+            "",
+        );
+        assert_eq!(status, StatusCode::OK);
+        let statistics: load_data::task::LoadDataKvStatistics =
+            serde_json::from_slice(&body).unwrap();
+        assert_eq!(statistics.version, 0);
+        assert_eq!(statistics.integrity_check_version, version);
+        assert_eq!(statistics.senders[&7].received_kvs, None);
+        assert_eq!(statistics.integrity_verified, version == 1);
+        let (_, body) = request(http::Method::GET, &task_query, "");
+        let progress: load_data::task::LoadTaskStates = serde_json::from_slice(&body).unwrap();
+        assert_eq!(progress.finished, version != 9);
+        if version == 9 {
+            assert!(progress.error.contains("unsupported"));
+        }
+    }
+    assert_eq!(request(http::Method::POST, query, "").0, StatusCode::OK);
+    let statistics_query = format!("{query}&kv_statistics=true");
+    let (status, body) = request(http::Method::GET, &statistics_query, "");
+    assert_eq!(status, StatusCode::OK);
+    let initial: load_data::task::LoadDataKvStatistics = serde_json::from_slice(&body).unwrap();
+    assert_eq!(initial.task_id, "http-statistics");
+    assert_eq!(initial.version, 1);
+    assert_eq!(initial.integrity_check_version, 2);
+    assert_eq!(initial.supported_integrity_check_version, 2);
+    assert!(!initial.receiving_frozen);
+    assert!(!initial.integrity_verified);
+    assert!(initial.senders.is_empty());
+    let (_, progress) = request(http::Method::GET, query, "");
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&progress)
+            .unwrap()
+            .get("senders")
+            .is_none()
+    );
+
+    // An empty task freezes and verifies known zero counts through the HTTP API.
+    assert_eq!(
+        request(http::Method::POST, &format!("{query}&build=true"), "").0,
+        StatusCode::OK
+    );
+    let deadline = std::time::Instant::now() + DEFAULT_TIMEOUT;
+    loop {
+        let (_, body) = request(http::Method::GET, &statistics_query, "");
+        let statistics: load_data::task::LoadDataKvStatistics =
+            serde_json::from_slice(&body).unwrap();
+        if statistics.integrity_verified {
+            assert!(statistics.receiving_frozen);
+            assert!(statistics.sort_dropped_kvs.values().all(|n| *n == Some(0)));
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "task did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let put_query = format!("{query}&writer_id=7&chunk_id=1");
+    let (status, body) = request(http::Method::PUT, &put_query, "late");
+    assert_eq!(status, StatusCode::CONFLICT);
+    let late: load_data::task::PutChunkResult = serde_json::from_slice(&body).unwrap();
+    assert!(late.error.contains("frozen"));
+    assert!(late.rejected_after_freeze);
+    assert_eq!(late.handled_chunk_id, 0);
+    let (status, body) = request(http::Method::PUT, &put_query, "");
+    assert_eq!(status, StatusCode::OK);
+    let probe: load_data::task::PutChunkResult = serde_json::from_slice(&body).unwrap();
+    assert!(probe.error.is_empty());
+    let (_, body) = request(
+        http::Method::POST,
+        &format!("{query}&flush=true&writer_id=7"),
+        "",
+    );
+    let flush: load_data::task::FlushResult = serde_json::from_slice(&body).unwrap();
+    assert!(flush.error.is_empty());
+    assert!(flush.flushed_chunk_ids.is_empty());
+    assert_eq!(
+        request(http::Method::GET, "task_id=missing&kv_statistics=true", "").0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(http::Method::GET, "kv_statistics=true", "").0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        request(http::Method::POST, &format!("{query}&build=true"), "").0,
+        StatusCode::OK
+    );
+    request(http::Method::DELETE, query, "");
+    // Cleanup preserves completion but must not make a late upload look accepted.
+    let (status, body) = request(http::Method::PUT, &put_query, "late-after-cleanup");
+    assert_eq!(status, StatusCode::CONFLICT);
+    let late: load_data::task::PutChunkResult = serde_json::from_slice(&body).unwrap();
+    assert!(late.finished);
+    assert!(late.canceled);
+    assert!(late.rejected_after_freeze);
+    cluster.stop_tikv_workers();
+    cluster.stop();
+}
+
 #[rstest]
 #[case(TestEncryptionMode::Legacy)]
 #[case(TestEncryptionMode::Metadata)]
@@ -161,8 +321,12 @@ fn test_load_data(#[case] encryption_mode: TestEncryptionMode) {
             .block_on(request_major_compact_on_store(store, query.as_str(), false))
     }
 
-    let (scheduler, worker_handle) =
-        init_task(load_data_config, load_data_ctx, start_ts, commit_ts);
+    let (scheduler, worker_handle) = init_task(
+        load_data_config.clone(),
+        load_data_ctx.clone(),
+        start_ts,
+        commit_ts,
+    );
 
     // Put chunks.
     let keyspace_prefix = table_key_prefix(5);
@@ -186,9 +350,34 @@ fn test_load_data(#[case] encryption_mode: TestEncryptionMode) {
         DEFAULT_TIMEOUT,
         dup_count_fn,
     );
+    let raw_kvs = DATA_COUNT + 2 * (0..DATA_COUNT).map(dup_count_fn).sum::<usize>();
+    let uploaded = scheduler.kv_statistics().unwrap();
+    assert_eq!(uploaded.version, 1);
+    assert_eq!(uploaded.senders.len(), WRITER_COUNT);
+    assert_eq!(
+        uploaded
+            .senders
+            .values()
+            .map(|s| s.received_kvs.unwrap())
+            .sum::<usize>(),
+        raw_kvs
+    );
 
     // Build.
     build(&scheduler, COMPRESSION_TYPE, DEFAULT_TIMEOUT).unwrap();
+    let statistics = scheduler.kv_statistics().unwrap();
+    let sort_dropped: usize = statistics
+        .sort_dropped_kvs
+        .values()
+        .map(|n| n.unwrap())
+        .sum();
+    let build_dropped: usize = statistics
+        .build_dropped_kvs
+        .values()
+        .map(|n| n.unwrap())
+        .sum();
+    assert_eq!(raw_kvs, DATA_COUNT + sort_dropped + build_dropped);
+    assert_eq!(statistics.senders, uploaded.senders);
     let states = scheduler.states();
     assert_eq!(states.total_kvs, DATA_COUNT);
     let checkpoint = scheduler
@@ -230,6 +419,56 @@ fn test_load_data(#[case] encryption_mode: TestEncryptionMode) {
 
     // Verify that a `table create` contains only one table id
     verify_table_creates(&cluster);
+
+    // Empty tasks and a single KV leave builders unused in the real dispatcher.
+    for data_count in [0, 1] {
+        let start_ts = block_on(load_data_ctx.pd.get_tso()).unwrap().into_inner();
+        let commit_ts = block_on(load_data_ctx.pd.get_tso()).unwrap().into_inner();
+        let (scheduler, worker_handle) = init_task(
+            LoadDataConfig {
+                kvpairs_worker_num: 1,
+                ..load_data_config.clone()
+            },
+            load_data_ctx.clone(),
+            start_ts,
+            commit_ts,
+        );
+        assert_eq!(
+            scheduler.kv_statistics().unwrap().build_dropped_kvs,
+            HashMap::new()
+        );
+        if data_count > 0 {
+            put_chunks(
+                &scheduler,
+                1,
+                data_count,
+                1,
+                |i| i_to_key_with_prefix(&table_key_prefix(6), i),
+                i_to_val,
+                |i| i.to_be_bytes().to_vec(),
+                DEFAULT_TIMEOUT,
+                |_| 0,
+            );
+        }
+        build(&scheduler, COMPRESSION_TYPE, DEFAULT_TIMEOUT).unwrap();
+        let statistics = scheduler.kv_statistics().unwrap();
+        assert_eq!(
+            statistics.build_dropped_kvs,
+            if data_count == 0 {
+                HashMap::new()
+            } else {
+                HashMap::from([(0, Some(0))])
+            }
+        );
+        assert_eq!(scheduler.states().total_kvs, data_count);
+        let recovered = scheduler
+            .checkpoint_store
+            .lock()
+            .unwrap()
+            .load_checkpoint_ctx();
+        assert_eq!(recovered.kv_statistics(), statistics);
+        cleanup(&scheduler, worker_handle);
+    }
 
     cluster.stop();
 }

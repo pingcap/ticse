@@ -133,6 +133,9 @@ impl Drop for InitTaskLockGuard<'_> {
 ///    "ingested-regions": 3}
 ///
 /// 6. clean up task: DELETE /load_data?cluster_id=%d&task_id=%s
+///
+/// 7. committed KV statistics: GET
+///    /load_data?cluster_id=%d&task_id=%s&kv_statistics=true
 pub(crate) async fn handle_load_data(
     manager: Arc<LoadDataManager>,
     parts: Parts,
@@ -156,6 +159,9 @@ pub(crate) async fn handle_load_data(
         .map(|x| x.to_string())
         .unwrap_or_default();
     if task_id.is_empty() {
+        if query_pairs.get("kv_statistics").map(|x| x.as_ref()) == Some("true") {
+            return Ok(make_response(StatusCode::BAD_REQUEST, "task_id is missing"));
+        }
         if parts.method == Method::GET {
             let tasks = manager.list_tasks();
             let json = serde_json::to_string(&tasks).unwrap();
@@ -170,7 +176,19 @@ pub(crate) async fn handle_load_data(
     }
     match parts.method {
         Method::GET => {
-            if let Some(states) = manager.get_task_states(&task_id) {
+            if query_pairs.get("kv_statistics").map(|x| x.as_ref()) == Some("true") {
+                if let Some(scheduler) = manager.running_tasks.get(&task_id) {
+                    return Ok(match scheduler.kv_statistics() {
+                        Ok(statistics) => Response::builder()
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(serde_json::to_string(&statistics).unwrap().into())
+                            .unwrap(),
+                        Err(err) => {
+                            make_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+                        }
+                    });
+                }
+            } else if let Some(states) = manager.get_task_states(&task_id) {
                 let json = serde_json::to_string(&states).unwrap();
                 return Ok(Response::builder()
                     .header(header::CONTENT_TYPE, "application/json")
@@ -333,6 +351,11 @@ pub(crate) async fn handle_load_data(
 
             let json = serde_json::to_string(&put_chunk_res).unwrap();
             Ok(Response::builder()
+                .status(if put_chunk_res.rejected_after_freeze {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::OK
+                })
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(json.into())
                 .unwrap())

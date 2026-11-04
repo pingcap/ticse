@@ -89,6 +89,16 @@ impl Dispatcher {
         let kvpairs_worker_nums = config.kvpairs_worker_num as u64;
         let building_worker_nums = config.building_worker_num as u64;
 
+        if !checkpoint_ctx.get_is_recover()
+            && checkpoint_ctx.get_state() == LoadDataWorkerState::InitTask
+        {
+            checkpoint_ctx.initialize_kvpairs_workers(kvpairs_worker_nums as usize);
+        }
+        if let Err(err) = checkpoint_ctx.validate_mode() {
+            checkpoint_ctx.canceled = true;
+            checkpoint_ctx.error = err.to_string();
+        }
+
         let mut writer2worker = HashMap::default();
         let mut flushed_files = 0;
         let mut created_files = 0;
@@ -96,8 +106,7 @@ impl Dispatcher {
 
         // recover `writer2worker` from checkpoint to ensure that the mapping from
         // `writer` to `worker` is consistent across restart.
-        for worker_id in 0..kvpairs_worker_nums {
-            let worker_ctx = checkpoint_ctx.get_kvpairs_worker_ctx(worker_id);
+        for (&worker_id, worker_ctx) in checkpoint_ctx.kvpairs_workers() {
             for writer_id in worker_ctx.flushed_chunk_ids.keys() {
                 writer2worker.insert(*writer_id, worker_id);
             }
@@ -202,6 +211,36 @@ impl Dispatcher {
                     chunk_data,
                     cb,
                 } => {
+                    if self
+                        .checkpoint_store
+                        .lock()
+                        .unwrap()
+                        .checkpoint_ctx
+                        .receiving_frozen()
+                    {
+                        let checkpoint = self.checkpoint_store.lock().unwrap();
+                        let watermark = checkpoint
+                            .checkpoint_ctx
+                            .kvpairs_workers()
+                            .values()
+                            .find_map(|worker| worker.flushed_chunk_ids.get(&writer_id))
+                            .copied()
+                            .unwrap_or(0);
+                        let rejected_after_freeze = !chunk_data.is_empty() && chunk_id > watermark;
+                        cb(PutChunkResult {
+                            rejected_after_freeze,
+                            handled_chunk_id: watermark,
+                            flushed_chunk_id: watermark,
+                            finished: self.scheduler.is_finished(),
+                            canceled: self.scheduler.is_canceled(),
+                            error: if rejected_after_freeze {
+                                "load data input is frozen".into()
+                            } else {
+                                self.scheduler.error_msg()
+                            },
+                        });
+                        continue;
+                    }
                     if self.scheduler.is_canceled() || self.scheduler.is_finished() {
                         let result = PutChunkResult {
                             handled_chunk_id: 0,
@@ -209,6 +248,7 @@ impl Dispatcher {
                             canceled: self.scheduler.is_canceled(),
                             finished: self.scheduler.is_finished(),
                             error: self.scheduler.error_msg(),
+                            ..Default::default()
                         };
                         info!(
                             "{} dispatcher skip chunk, canceled: {}, finished: {}, error message: {}",
@@ -218,6 +258,10 @@ impl Dispatcher {
                         continue;
                     }
                     if self.task_ctx.inner_key_off.is_none() {
+                        if chunk_data.is_empty() {
+                            cb(PutChunkResult::default());
+                            continue;
+                        }
                         if let Err(err) = self.init_inner_key_from_chunk(&chunk_data) {
                             error!(
                                 "{} dispatcher failed to set inner key off, error: {:?}",
@@ -233,6 +277,7 @@ impl Dispatcher {
                                 canceled: self.scheduler.is_canceled(),
                                 finished: self.scheduler.is_finished(),
                                 error: self.scheduler.error_msg(),
+                                ..Default::default()
                             });
                             continue;
                         }
@@ -264,9 +309,41 @@ impl Dispatcher {
                     flush_file_count,
                     cb,
                 } => {
+                    if !self.scheduler.is_canceled()
+                        && self
+                            .checkpoint_store
+                            .lock()
+                            .unwrap()
+                            .checkpoint_ctx
+                            .receiving_frozen()
+                    {
+                        let statistics = self.scheduler.kv_statistics().unwrap();
+                        cb(FlushStates::FlushResult {
+                            flush_result: FlushResult {
+                                flushed_chunk_ids: statistics
+                                    .senders
+                                    .iter()
+                                    .map(|(&id, s)| (id, s.flushed_chunk_id))
+                                    .collect(),
+                                received_kvs: if statistics.version == 1 {
+                                    statistics
+                                        .senders
+                                        .iter()
+                                        .map(|(&id, s)| s.received_kvs.map(|n| (id, n)))
+                                        .collect()
+                                } else {
+                                    None
+                                },
+                                finished: self.scheduler.is_finished(),
+                                ..Default::default()
+                            },
+                        });
+                        continue;
+                    }
                     if self.scheduler.is_canceled() || self.scheduler.is_finished() {
                         let flush_result = FlushResult {
                             flushed_chunk_ids: HashMap::default(),
+                            received_kvs: None,
                             canceled: self.scheduler.is_canceled(),
                             finished: self.scheduler.is_finished(),
                             error: self.scheduler.error_msg(),
@@ -446,6 +523,28 @@ impl Dispatcher {
     }
 
     fn build(&mut self, compression_type: u8, cb: Box<dyn FnOnce(()) + Send>) {
+        // The dispatcher stops routing PUTs while these FIFO barriers drain every
+        // previously routed chunk. Only then may the durable build boundary close.
+        if self.checkpoint_store.lock().unwrap().get_state() < LoadDataWorkerState::BuildingSst {
+            let mut futures = vec![];
+            for sender in self.kvpairs_worker_senders.values() {
+                let (cb, future) = tikv_util::future::paired_future_callback();
+                sender.send(KvPairsWorkerMsg::Freeze { cb }).unwrap();
+                futures.push(future);
+            }
+            for future in futures {
+                if let Err(err) = self.ctx.runtime.block_on(future).unwrap() {
+                    self.scheduler
+                        .cancel(format!("failed to freeze load data input: {err}"));
+                    cb(());
+                    return;
+                }
+            }
+            if self.scheduler.is_canceled() {
+                cb(());
+                return;
+            }
+        }
         let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
         if checkpoint_guard.get_state() < LoadDataWorkerState::BuildingSst {
             if let Err(err) = checkpoint_guard.update_build_msg(compression_type) {
@@ -455,11 +554,11 @@ impl Dispatcher {
                 );
                 // drop the guard before call `scheduler.cancel`
                 drop(checkpoint_guard);
-                cb(());
                 self.scheduler.cancel(format!(
                     "{} dispatcher error: {:?}",
                     self.task_ctx.task_id, err
                 ));
+                cb(());
                 return;
             }
         }
@@ -826,6 +925,178 @@ mod tests {
         let recovered = test_dispatcher(dir.path(), checkpoint);
         assert!(recovered.scheduler.is_finished());
         assert!(!recovered.scheduler.is_canceled());
+    }
+
+    #[test]
+    fn test_build_freezes_queued_puts_and_flushes_across_recovery() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut dispatcher = test_dispatcher(
+            dir.path(),
+            LoadDataCheckpointCtx::new(TaskContext::default()),
+        );
+        let scheduler = dispatcher.get_scheduler();
+        let (at_boundary, wait_boundary) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        scheduler
+            .sender
+            .send(LoadTaskMsg::Build {
+                compression_type: 0,
+                cb: Box::new(move |()| {
+                    at_boundary.send(()).unwrap();
+                    wait_release.recv_timeout(Duration::from_secs(10)).unwrap();
+                }),
+            })
+            .unwrap();
+        let thread = std::thread::spawn(move || dispatcher.run());
+        wait_boundary.recv_timeout(Duration::from_secs(10)).unwrap();
+        let frozen = scheduler.kv_statistics().unwrap();
+        assert!(frozen.receiving_frozen);
+        assert!(!frozen.integrity_verified);
+        let mut boundary = scheduler
+            .checkpoint_store
+            .lock()
+            .unwrap()
+            .load_checkpoint_ctx();
+        boundary.set_is_recover(true);
+        let recovered_boundary = test_dispatcher(dir.path(), boundary);
+        assert!(
+            recovered_boundary
+                .scheduler
+                .kv_statistics()
+                .unwrap()
+                .receiving_frozen
+        );
+        assert!(!recovered_boundary.scheduler.is_finished());
+
+        // Requests already waiting on build must receive the frozen account.
+        let (put_cb, put_result) = tikv_util::future::paired_future_callback();
+        scheduler
+            .sender
+            .send(LoadTaskMsg::AddChunk {
+                writer_id: 7,
+                chunk_id: 1,
+                chunk_data: Bytes::from_static(b"late"),
+                cb: put_cb,
+            })
+            .unwrap();
+        let (probe_cb, probe_result) = tikv_util::future::paired_future_callback();
+        scheduler
+            .sender
+            .send(LoadTaskMsg::AddChunk {
+                writer_id: 7,
+                chunk_id: 1,
+                chunk_data: Bytes::new(),
+                cb: probe_cb,
+            })
+            .unwrap();
+        let (flush_cb, flush_result) = tikv_util::future::paired_future_callback();
+        scheduler
+            .sender
+            .send(LoadTaskMsg::Flush {
+                writer_id: 7,
+                flush_file_count: Some(1),
+                cb: flush_cb,
+            })
+            .unwrap();
+        release.send(()).unwrap();
+        let late = futures::executor::block_on(put_result).unwrap();
+        assert!(late.error.contains("frozen"));
+        assert_eq!(late.handled_chunk_id, 0);
+        assert!(
+            futures::executor::block_on(probe_result)
+                .unwrap()
+                .error
+                .is_empty()
+        );
+        let FlushStates::FlushResult { flush_result } =
+            futures::executor::block_on(flush_result).unwrap()
+        else {
+            panic!("expected committed flush result")
+        };
+        assert!(flush_result.error.is_empty());
+        assert!(flush_result.flushed_chunk_ids.is_empty());
+        assert_eq!(scheduler.kv_statistics().unwrap().senders, frozen.senders);
+        assert!(scheduler.kv_statistics().unwrap().integrity_verified);
+
+        let mut checkpoint = scheduler
+            .checkpoint_store
+            .lock()
+            .unwrap()
+            .load_checkpoint_ctx();
+        checkpoint.set_is_recover(true);
+        let recovered = test_dispatcher(dir.path(), checkpoint);
+        assert!(
+            recovered
+                .scheduler
+                .kv_statistics()
+                .unwrap()
+                .receiving_frozen
+        );
+        assert!(recovered.scheduler.is_finished());
+        scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn test_frozen_retransmissions_preserve_watermarks_and_legacy_unknown_counts() {
+        for statistics_version in [0, 1] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let checkpoint: LoadDataCheckpointCtx = serde_json::from_value(serde_json::json!({
+                "integrity_check_version": 1, "kv_statistics_version": statistics_version,
+                "building_worker_count": 0, "state": "IngestedSst", "is_recover": true,
+                "kvpairs_workers_ctx": {"0": {
+                    "flushed_chunk_ids": {"7": 3},
+                    "received_kvs": if statistics_version == 1 { serde_json::json!({"7":5}) } else { serde_json::Value::Null }
+                }}
+            })).unwrap();
+            let mut dispatcher = test_dispatcher(dir.path(), checkpoint);
+            let scheduler = dispatcher.get_scheduler();
+            let original = scheduler.kv_statistics().unwrap();
+            let thread = std::thread::spawn(move || dispatcher.run());
+            for (chunk, data, accepted) in [
+                (2, Bytes::from_static(b"replay"), true),
+                (4, Bytes::from_static(b"late"), false),
+                (4, Bytes::new(), true),
+            ] {
+                let (cb, future) = tikv_util::future::paired_future_callback();
+                scheduler
+                    .sender
+                    .send(LoadTaskMsg::AddChunk {
+                        writer_id: 7,
+                        chunk_id: chunk,
+                        chunk_data: data,
+                        cb,
+                    })
+                    .unwrap();
+                let result = futures::executor::block_on(future).unwrap();
+                assert_eq!(result.flushed_chunk_id, 3);
+                assert_eq!(result.handled_chunk_id, 3);
+                assert_eq!(result.error.is_empty(), accepted);
+                assert_eq!(result.rejected_after_freeze, !accepted);
+            }
+            let (cb, future) = tikv_util::future::paired_future_callback();
+            scheduler
+                .sender
+                .send(LoadTaskMsg::Flush {
+                    writer_id: 7,
+                    flush_file_count: None,
+                    cb,
+                })
+                .unwrap();
+            let FlushStates::FlushResult { flush_result } =
+                futures::executor::block_on(future).unwrap()
+            else {
+                panic!("expected frozen flush result")
+            };
+            assert_eq!(flush_result.flushed_chunk_ids[&7], 3);
+            assert_eq!(
+                flush_result.received_kvs,
+                (statistics_version == 1).then(|| HashMap::from([(7, 5)]))
+            );
+            assert_eq!(scheduler.kv_statistics().unwrap(), original);
+            scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
+            thread.join().unwrap();
+        }
     }
 
     #[test]

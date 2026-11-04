@@ -714,6 +714,16 @@ If `enable_checkpoint` is set:
 - Checkpointed tasks are reconstructed and resumed.
 - A cleanup worker runs to GC finished or idle tasks.
 
+New LDW tasks fix integrity version 2 and statistics version 1 at creation;
+recovery preserves legacy modes. Build drains previously routed chunks and L0
+writes before committing the frozen input boundary. Later PUTs can probe or
+replay committed chunks, but cannot add input. Success requires received KVs to
+equal original L0 KVs and final output plus actual deduplication, as well as the
+output/SST/ingest checks. `GET /load_data?...&kv_statistics=true` returns the last
+successfully checkpointed statistics independently of live progress. See
+[`load_data_integrity.md`](../../doc/features/load_data_integrity.md) for the
+client contract and version semantics.
+
 Why this design:
 - Long ingestion tasks can survive worker restarts.
 - The cleanup worker prevents checkpoint buildup.
