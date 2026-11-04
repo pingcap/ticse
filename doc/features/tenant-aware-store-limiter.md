@@ -3,7 +3,8 @@
 This prototype changes who waits for the Store memory limiter. Under selective
 pressure it throttles high-load keyspaces first, leaving lower-load keyspaces
 outside that byte bucket. It combines the existing Store memory pressure curve
-with sustained memtable-growth feedback and a separate WAL-compaction byte cap;
+with sustained memtable-growth feedback, WAL-compaction feedback and a small-write
+backend-ready latency cap;
 it does not implement the separate admission-control cost model.
 The [Chinese design](https://pingcap.feishu.cn/wiki/UYgowKQwGiQ87Ok7Q63cWeE8nOe)
 describes the motivation and acceptance criteria. Performance claims require a
@@ -15,12 +16,13 @@ same-version workload comparison, with scheduler and Raft IO fairness enabled.
 [storage.flow-control]
 tenant-aware-mode = "legacy"
 tenant-aware-burst-window = "20ms"
+tenant-aware-backend-ready-latency-target = "5ms"
 tenant-aware-metrics-keyspaces = []
 ```
 
 `legacy` remains the default. `observe` computes classifications but still uses
 the legacy bucket. `enforce` uses tenant selection and the managed byte bucket.
-The mode and burst window are online configurable. Observe and enforce require enabled flow
+The mode, burst window and backend-ready latency target are online configurable. Observe and enforce require enabled flow
 control and a positive Store soft memory limit. The burst window accepts 1 ms
 through 1 s; it bounds accumulated positive credit, not legal command size.
 The metrics allowlist accepts at most 128 distinct keyspaces. Classification
@@ -29,7 +31,9 @@ includes all tracked keyspaces, regardless of that allowlist.
 An online burst change settles elapsed credit using the old window and current
 accounting owner, then caps positive credit at the new capacity. Increasing the
 window does not fill the bucket immediately; decreasing it never erases debt.
-Mode and burst in one update are applied under one controller lock. Pending FIFO,
+Mode, burst and latency target in one update are validated before any mutation
+and applied under one controller lock. The target accepts 1 ms through 1 s.
+Pending FIFO,
 issued receipts, refunds, feedback clocks and the ledger handoff remain intact.
 The background worker recomputes its token deadline; the setter itself grants no
 requests and runs no pressure feedback. Unmanaged Legacy/observe retain no
@@ -88,8 +92,8 @@ attribution is explicitly a proxy; those two measurements must not be confused.
 
 With fresh observations, the memory-derived budget is the lower of the legacy
 curve and an internal growth cap. The managed rate `B` is the lower of that
-memory budget and the independent WAL cap described below. Memory recovery
-cannot erase a finite WAL cap, and WAL recovery cannot override memory safety.
+memory budget, the independent WAL cap, and the backend-ready cap described
+below. Recovery in one domain cannot erase the other domains' finite caps.
 Sustained growth above the soft memory limit, with shrinking headroom, lowers this
 cap using recent local grants as its starting point. Each sufficiently spaced new
 sample can lower it once, with the existing minimum rate as a floor. This can
@@ -210,6 +214,76 @@ rfengine source, the memory-only behavior remains unchanged. Observe mode only
 computes this feedback; it does not change the legacy StoreLimiter's real rate.
 No WAL guard, RegionLimiter, persistent format or admission cost model changes.
 
+## Backend-ready latency feedback
+
+The scheduler starts a probe after flow-control permission immediately before
+`async_write`. It finishes at the existing final `on_applied` callback entrance,
+before lock cleanup and the future's notify/wake. The elapsed time includes
+Raft queues, required-quorum progress, apply and possible CDC barriers; it is
+neither pure local persist time nor the RPC time of an early response. A slow
+noncritical follower is not necessarily visible through this signal.
+
+Only foreground pessimistic lock, prewrite and commit writes with nonzero
+prepared size at most 4 KiB train the controller. Larger foreground writes have
+a separate diagnostic histogram and cannot bias the small-write threshold.
+An independent fixed 64-slot ring of 100 ms buckets and at most 4096 live timed small
+probes bounds storage. The callback takes only this publisher's short mutex; it
+cannot acquire the policy lock, drive grants, settle bytes or retain an engine.
+There is no request/Region map. Errors, callback drops, capacity overflow and
+callbacks from an invalidated observation generation are unknown evidence,
+separate from the existing unknown-byte-owner ledger. They never count as fast
+successes. Pending probes remain visible until real completion/drop, including
+after their start bucket is reused.
+
+The feedback evaluates two seconds of closed completion buckets every two
+seconds. A bad window needs at least 20 successes spread over ten 100 ms buckets,
+at least ten slow buckets constituting half the occupied buckets, and at least
+1% of successes above the target. Two consecutive bad windows permit a 20% cut.
+A single 100 ms peak straddling two windows cannot meet that time coverage.
+A probe still unfinished after at least two seconds is right-censored slow
+evidence even without successful completions; the same two-observation rule
+allows sustained stalled work to cut after roughly four to six seconds, subject
+to available grant evidence and control scheduling. Missing completions alone
+never establish health.
+
+The first cap starts at 80% of recent **actual grants**, only above the existing
+Store minimum and with fresh write demand. It does not require a previously
+limited tenant: pure IO overload must be able to create a finite budget and let
+the existing selection policy identify the largest contributor. Further cuts
+start from the lower of this cap and the other domains' current budget, rather
+than learning already throttled throughput as capacity. The positive Store
+minimum remains a floor. Legacy does not run this feedback or change its rate;
+Observe computes shadow feedback using actual legacy grants.
+
+Recovery requires fresh, sufficient small-write samples: none above target and
+at least 99% below 70% of target, no unknown observations and no overdue live
+probe. Ten seconds of these healthy observations permit a 5% increase only while
+this cap binds, limited demand is queued, memory is healthy and WAL reuse
+headroom is at least three when a WAL source exists. Recovery does not require
+a new compacted epoch. A new explicit slow sample or target-overdue probe during
+this tentative increase withdraws only that increase at the normal 100 ms
+control cadence; it need not wait for the stronger sustained-cut condition.
+Consecutive failed probes back off by 20, 40, 80 and at most 160 seconds. Unknown
+or idle observations hold the finite cap and prohibit further recovery; they
+never stop token refill or clear the cap to infinity. A mode/target update
+invalidates good/bad observation windows while retaining the cap, receipts,
+pending work, virtual positions and debt.
+
+`tikv_tenant_store_limiter_backend_ready_seconds{size="small"|"other"}` records
+successful callback latency in every mode, including Legacy. The separate
+`backend_observations_total` counter identifies eligible starts, excluded large
+writes, ready callbacks and unknown outcomes. Store state exposes the target,
+closed-window samples/slow buckets/unknown count, last-success age, pending
+probe count/a lower bound on oldest age, byte cap/binding status, cuts, probes, rollbacks and
+recovery-probe age/cooldown. Observation gauges remain live in Legacy; control
+cap/action gauges still retain the last policy state while Legacy is inactive.
+All are bounded Store-level fields without new tenant/Region cardinality.
+Capacity-overflow probes retain a scalar live-unknown count until completion or
+drop; the unknown gauge includes this count even after the start event's window
+expires. It is then replaced by a windowed unknown outcome. Retired start buckets
+publish only the fixed ring-span-minus-one-bucket age lower bound; finishing an
+older retired probe cannot overstate the remaining probes' ages.
+
 ## Bounds, observability and limitations
 
 Policy metadata is capped at 4096 keyspaces. Pending request counts and bytes are
@@ -265,7 +339,8 @@ use the new `granted` byte counter for enforce-mode grant rates.
 The controller only covers local foreground writes through this control point.
 It cannot directly throttle replicated follower traffic, background work or writes
 already admitted downstream. RegionLimiter may still delay victims independently.
-The new feedback covers local WAL reuse/compaction pressure; general disk or
-follower congestion without that signal remains outside its scope. Backend
+WAL feedback covers local reuse/compaction pressure, while callback-ready
+feedback indirectly observes the required quorum. Neither identifies a slow
+follower or directly controls replicated traffic on that follower. Backend
 fairness cannot preempt an already formed persist batch, and this limiter cannot
 guarantee victim bandwidth or latency when all tenants must limit.

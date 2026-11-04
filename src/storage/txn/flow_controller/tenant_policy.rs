@@ -12,6 +12,10 @@ use std::{
 
 use rfengine::WalPressureSnapshot;
 
+use super::backend_ready::{
+    Conditions as BackendConditions, Feedback as BackendFeedback, Observation as BackendObservation,
+};
+
 const CONTROL_INTERVAL: Duration = Duration::from_millis(100);
 const STALE_AFTER: Duration = Duration::from_secs(3);
 const HEALTHY_WINDOW: Duration = Duration::from_secs(5);
@@ -121,6 +125,12 @@ pub struct Snapshot {
     /// Low-headroom cuts from repeated eligible observations of unchanged
     /// epochs.
     pub wal_low_headroom_time_cuts: u64,
+    pub backend_rate_limit: f64,
+    pub backend_cuts: u64,
+    pub backend_probes: u64,
+    pub backend_rollbacks: u64,
+    pub backend_probe_age_seconds: f64,
+    pub backend_probe_cooldown_seconds: f64,
 }
 
 /// An on-demand view for a bounded keyspace metrics allowlist.
@@ -306,6 +316,8 @@ pub struct Policy {
     wal_headroom_two_cuts: u64,
     wal_low_headroom_cuts: u64,
     wal_low_headroom_time_cuts: u64,
+    backend_observation: Option<BackendObservation>,
+    backend_feedback: BackendFeedback,
     last_limited_wait: Instant,
     emergency_active: bool,
     // Cached once per classification, keeping allowlisted diagnostics O(1).
@@ -378,6 +390,8 @@ impl Policy {
             wal_headroom_two_cuts: 0,
             wal_low_headroom_cuts: 0,
             wal_low_headroom_time_cuts: 0,
+            backend_observation: None,
+            backend_feedback: BackendFeedback::new(now),
             last_limited_wait: now,
             emergency_active: false,
             exit_average_share: 0.0,
@@ -398,6 +412,17 @@ impl Policy {
     /// sample timestamp. No source preserves the memory-only policy.
     pub fn set_wal_pressure(&mut self, pressure: Option<WalPressureSnapshot>) {
         self.wal_pressure = pressure;
+    }
+
+    /// Caches an independent callback observation; no feedback runs here.
+    pub fn set_backend_observation(&mut self, observation: BackendObservation) {
+        self.backend_observation = Some(observation);
+    }
+
+    /// Invalidates decision windows without changing the finite cap or ledger.
+    pub fn reset_backend_evidence(&mut self, target: Duration, now: Instant) {
+        self.backend_observation = None;
+        self.backend_feedback.reset(target, now);
     }
 
     fn ensure_tenant(&mut self, keyspace: u32, now: Instant) -> Result<(), QueueFull> {
@@ -1010,7 +1035,30 @@ impl Policy {
                 self.last_recovery_step = now;
             }
         }
-        self.total_rate = self.memory_rate.min(self.wal_rate_limit);
+        let other_rate = self.memory_rate.min(self.wal_rate_limit);
+        if let Some(sample) = self.backend_observation {
+            let conditions = BackendConditions {
+                actual_grant_rate: self.granted_rate(tick),
+                demand: (sample.pending != 0 || sample.success_age <= Duration::from_millis(500))
+                    && (self.has_pending() || self.demand_rate(tick) > pressure.min_rate)
+                    && !self.global_fallback
+                    && emergency.is_none(),
+                limited_backlog: self
+                    .tenants
+                    .values()
+                    .any(|tenant| tenant.limited && !tenant.queue.is_empty()),
+                other_rate,
+                safe_to_recover: recovering
+                    && !self.global_fallback
+                    && emergency.is_none()
+                    && self
+                        .wal_pressure
+                        .is_none_or(|wal| wal.reuse_headroom() >= 3),
+                min_rate: pressure.min_rate.max(1.0),
+            };
+            self.backend_feedback.observe(now, sample, conditions);
+        }
+        self.total_rate = other_rate.min(self.backend_feedback.rate);
 
         // Metadata is retained for outstanding receipts, queues and debt. This
         // avoids recreating a tenant with a zero virtual position after a pause.
@@ -1088,8 +1136,11 @@ impl Policy {
             self.trials.clear();
             return;
         }
-        self.reason = if self.wal_rate_limit.is_finite() && self.wal_rate_limit <= self.memory_rate
+        self.reason = if self.backend_feedback.rate.is_finite()
+            && self.backend_feedback.rate <= self.memory_rate.min(self.wal_rate_limit)
         {
+            "backend_ready"
+        } else if self.wal_rate_limit.is_finite() && self.wal_rate_limit <= self.memory_rate {
             "wal_compaction"
         } else if pressure.rate.is_infinite() {
             "recovering"
@@ -1349,6 +1400,18 @@ impl Policy {
             wal_headroom_two_cuts: self.wal_headroom_two_cuts,
             wal_low_headroom_cuts: self.wal_low_headroom_cuts,
             wal_low_headroom_time_cuts: self.wal_low_headroom_time_cuts,
+            backend_rate_limit: self.backend_feedback.rate,
+            backend_cuts: self.backend_feedback.cuts,
+            backend_probes: self.backend_feedback.probes,
+            backend_rollbacks: self.backend_feedback.rollbacks,
+            backend_probe_age_seconds: self
+                .backend_feedback
+                .probe_age(self.last_control.unwrap_or(self.origin))
+                .as_secs_f64(),
+            backend_probe_cooldown_seconds: self
+                .backend_feedback
+                .probe_cooldown(self.last_control.unwrap_or(self.origin))
+                .as_secs_f64(),
         }
     }
 
@@ -1416,6 +1479,86 @@ fn finite_rate(pressure: Pressure) -> f64 {
         pressure.min_rate.max(1.0)
     } else {
         pressure.rate.max(0.0)
+    }
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+
+    #[test]
+    fn test_backend_pure_io_budget_classifies_heavy_tenant_and_keeps_victim_bypass() {
+        let origin = Instant::now();
+        let mut policy = Policy::new(Duration::from_millis(5), 1 << 20, origin);
+        for step in 1..=40 {
+            let now = origin + Duration::from_millis(step * 100);
+            policy.record_observed(1, 100, now);
+            policy.record_observed(2, 1, now);
+            policy.set_backend_observation(BackendObservation {
+                observed_at: now,
+                successes: 200,
+                slow: 200,
+                healthy: 0,
+                sample_buckets: 20,
+                slow_buckets: 20,
+                unknown: 0,
+                pending: 0,
+                oldest_pending_age: Duration::ZERO,
+                success_age: Duration::ZERO,
+            });
+            let pressure = Pressure {
+                usage: 0,
+                soft: 1000,
+                hard: 2000,
+                min_rate: 10.0,
+                rate: f64::INFINITY,
+                observed_at: now,
+                age: Duration::ZERO,
+                process_pressure: false,
+            };
+            assert!(policy.tick(now, pressure, false).is_empty());
+        }
+        let snapshot = policy.snapshot();
+        assert!(snapshot.wal_rate_limit.is_infinite());
+        assert!(snapshot.source_rate.is_infinite());
+        assert_eq!(snapshot.backend_cuts, 1);
+        assert_eq!(snapshot.total_rate, snapshot.backend_rate_limit);
+        assert_eq!(snapshot.reason, "backend_ready");
+        assert!(!snapshot.global_fallback);
+        assert!(policy.tenants[&1].limited);
+        assert!(!policy.tenants[&2].limited);
+        assert_eq!(snapshot.inflight_bytes, 0);
+        assert_eq!(snapshot.balance, 0.0);
+    }
+
+    #[test]
+    fn test_backend_target_reset_preserves_finite_cap_and_existing_receipt() {
+        let origin = Instant::now();
+        let mut policy = Policy::new(Duration::from_millis(5), 1 << 20, origin);
+        let id = policy.enqueue(1, 100, origin).unwrap();
+        let pressure = Pressure {
+            usage: 0,
+            soft: 1000,
+            hard: 2000,
+            min_rate: 10.0,
+            rate: f64::INFINITY,
+            observed_at: origin,
+            age: Duration::ZERO,
+            process_pressure: false,
+        };
+        let mut grants = policy.tick(origin, pressure, true);
+        assert_eq!(grants.len(), 1);
+        let grant = grants.pop().unwrap();
+        assert_eq!(grant.id, id);
+        policy.backend_feedback.rate = 500.0;
+        let before = policy.snapshot();
+        policy.reset_backend_evidence(Duration::from_millis(10), origin);
+        let after = policy.snapshot();
+        assert_eq!(after.backend_rate_limit, 500.0);
+        assert_eq!(before.balance, after.balance);
+        assert_eq!(before.inflight_bytes, after.inflight_bytes);
+        policy.refund(grant, origin);
+        assert!(policy.drained());
     }
 }
 

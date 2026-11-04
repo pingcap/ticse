@@ -671,6 +671,9 @@ pub struct FlowControlConfig {
     pub tenant_aware_mode: String,
     /// Maximum positive credit retained by the shared tenant-aware byte bucket.
     pub tenant_aware_burst_window: ReadableDuration,
+    /// Target for small foreground writes from submission to final callback;
+    /// includes quorum/apply/CDC and excludes the subsequent scheduler wake.
+    pub tenant_aware_backend_ready_latency_target: ReadableDuration,
     /// Bounded metric detail only; classification always includes every tenant.
     #[online_config(skip)]
     pub tenant_aware_metrics_keyspaces: Vec<u32>,
@@ -716,6 +719,7 @@ impl Default for FlowControlConfig {
             enable: true,
             tenant_aware_mode: "legacy".to_owned(),
             tenant_aware_burst_window: ReadableDuration::millis(20),
+            tenant_aware_backend_ready_latency_target: ReadableDuration::millis(5),
             tenant_aware_metrics_keyspaces: Vec::new(),
             soft_pending_compaction_bytes_limit: ReadableSize::gb(192),
             hard_pending_compaction_bytes_limit: ReadableSize::gb(1024),
@@ -751,6 +755,11 @@ impl FlowControlConfig {
             );
         }
         let mut metric_keyspaces = std::collections::HashSet::new();
+        if !(Duration::from_millis(1)..=Duration::from_secs(1))
+            .contains(&self.tenant_aware_backend_ready_latency_target.0)
+        {
+            return Err("storage.flow-control.tenant-aware-backend-ready-latency-target must be between 1ms and 1s".into());
+        }
         if self.tenant_aware_metrics_keyspaces.len() > 128
             || !self
                 .tenant_aware_metrics_keyspaces
@@ -1045,6 +1054,10 @@ mod tests {
             config.tenant_aware_burst_window,
             ReadableDuration::millis(20)
         );
+        assert_eq!(
+            config.tenant_aware_backend_ready_latency_target,
+            ReadableDuration::millis(5)
+        );
         for mode in ["legacy", "observe", "enforce"] {
             config.tenant_aware_mode = mode.to_owned();
             config.tenant_aware_metrics_keyspaces = vec![0, 1, u32::MAX];
@@ -1071,6 +1084,15 @@ mod tests {
         for burst in [Duration::ZERO, Duration::from_millis(1001)] {
             let mut config = valid.clone();
             config.tenant_aware_burst_window = ReadableDuration(burst);
+            config.validate().unwrap_err();
+        }
+        for target in [
+            Duration::ZERO,
+            Duration::from_micros(999),
+            Duration::from_millis(1001),
+        ] {
+            let mut config = valid.clone();
+            config.tenant_aware_backend_ready_latency_target = ReadableDuration(target);
             config.validate().unwrap_err();
         }
         for keyspaces in [vec![1, 1], (0..129).collect()] {

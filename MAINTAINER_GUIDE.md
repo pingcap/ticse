@@ -444,15 +444,20 @@ Why this design exists:
 ### 7.6 Tenant-aware Store flow control
 
 - The opt-in tenant policy runs after MVCC preparation and before `async_write`.
-  It uses prepared bytes and the existing Store memory-rate curve; it is not
-  CPU-cost admission or a hard memory reservation. Region eligibility precedes
+  Its prepared-byte budget is bounded by Store memory, WAL reuse and backend
+  readiness; it is not CPU-cost admission or a hard memory reservation.
+  Region eligibility precedes
   tenant byte grants, and Apply/flush work does not wait on this queue.
 - Request receipts retain their accounting owner across online configuration
   changes. Mode handoffs drain old requests and debt; burst changes settle the
   old refill window and clamp only positive credit, preserving outstanding debt.
   Cancellation refunds only known-unsubmitted tenant grants; an indeterminate
   engine result retains outstanding accounting just as it retains the latch.
-- Keep memory-source freshness separate from the controller's timer cadence.
+- Sample backend readiness at the final callback's entrance, before cleanup
+  and scheduler wake. It includes quorum/apply/CDC, not just WAL persistence.
+  Only small foreground writes train this bound; dropped or untracked pending
+  probes cannot establish healthy recovery. Keep callback observation locks
+  independent of the policy and memory-source freshness independent of timers.
   See [the byte-accounting and fallback contract](doc/features/tenant-aware-store-limiter.md).
 
 ## 8. Read path and coprocessor execution

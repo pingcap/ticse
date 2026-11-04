@@ -694,6 +694,7 @@ fn test_serde_custom_tikv_config() {
             enable: false,
             tenant_aware_mode: "legacy".to_owned(),
             tenant_aware_burst_window: ReadableDuration::millis(20),
+            tenant_aware_backend_ready_latency_target: ReadableDuration::millis(5),
             tenant_aware_metrics_keyspaces: Vec::new(),
             l0_files_threshold: 10,
             memtables_threshold: 10,

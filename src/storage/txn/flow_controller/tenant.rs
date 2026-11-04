@@ -27,7 +27,10 @@ use tikv_util::{
 };
 use tokio::sync::{Notify, oneshot};
 
-use super::tenant_policy::{EXIT_STATES, Grant, Policy, Pressure, Snapshot};
+use super::{
+    backend_ready,
+    tenant_policy::{EXIT_STATES, Grant, Policy, Pressure, Snapshot},
+};
 
 lazy_static! {
     static ref STATE: GaugeVec = register_gauge_vec!(
@@ -117,6 +120,8 @@ struct State {
     transition_by_tenant: HashMap<u32, usize>,
     last_metrics: Instant,
     last_reason: &'static str,
+    backend_target: Duration,
+    last_backend_sample: Option<Instant>,
 }
 
 /// One controller per scheduler/Store; asynchronous waits release its state
@@ -131,6 +136,7 @@ pub struct TenantStoreLimiter {
     // A fixed mapping preserves source sample identity and intervals across
     // the engine and policy clocks. It is not used for request deadlines.
     pressure_clock_origin: (TiInstant, Instant),
+    backend_observer: Arc<backend_ready::Observer>,
 }
 
 impl TenantStoreLimiter {
@@ -167,6 +173,8 @@ impl TenantStoreLimiter {
                 transition_by_tenant: HashMap::new(),
                 last_metrics: now,
                 last_reason: "normal",
+                backend_target: backend_ready::DEFAULT_TARGET,
+                last_backend_sample: None,
             }),
             changed: Notify::new(),
             work: Notify::new(),
@@ -176,6 +184,7 @@ impl TenantStoreLimiter {
                 .map(|id| (*id, id.to_string()))
                 .collect(),
             pressure_clock_origin,
+            backend_observer: backend_ready::Observer::new(backend_ready::DEFAULT_TARGET, now),
         })
     }
 
@@ -209,19 +218,31 @@ impl TenantStoreLimiter {
     /// Publishes intent. New requests wait during ledger handoff; old receipts
     /// retain their original accounting owner through completion/cancellation.
     pub fn set_mode(&self, mode: &str) -> Result<(), String> {
-        self.update_config(Some(mode), None)
+        self.update_config(Some(mode), None, None)
     }
 
-    /// Applies validated mode and burst intent under one state lock. Updating
-    /// the window settles only old credit; it never grants work or runs
-    /// feedback.
-    pub fn update_config(&self, mode: Option<&str>, burst: Option<Duration>) -> Result<(), String> {
+    /// Prevalidates and applies mode, burst and latency-target intent under one
+    /// state lock. It never grants work, runs feedback or resets byte
+    /// ownership.
+    pub fn update_config(
+        &self,
+        mode: Option<&str>,
+        burst: Option<Duration>,
+        backend_target: Option<Duration>,
+    ) -> Result<(), String> {
         let mode = mode.map(Mode::parse).transpose()?;
         if burst.is_some_and(|v| !(Duration::from_millis(1)..=Duration::from_secs(1)).contains(&v))
         {
             return Err("tenant-aware-burst-window must be between 1ms and 1s".to_owned());
         }
-        let (mode_changed, burst_changed) = {
+        if backend_target
+            .is_some_and(|v| !(Duration::from_millis(1)..=Duration::from_secs(1)).contains(&v))
+        {
+            return Err(
+                "tenant-aware-backend-ready-latency-target must be between 1ms and 1s".to_owned(),
+            );
+        }
+        let (mode_changed, burst_changed, target_changed) = {
             let mut state = self.state.lock();
             let managed = state.managed;
             let burst_changed = burst.is_some_and(|burst| {
@@ -233,13 +254,27 @@ impl TenantStoreLimiter {
                 Self::publish_burst_window(&state.policy);
             }
             let mode_changed = mode.is_some_and(|mode| state.desired != mode);
+            let target_changed =
+                backend_target.is_some_and(|target| state.backend_target != target);
+            if let Some(target) = backend_target {
+                state.backend_target = target;
+                STATE
+                    .with_label_values(&["backend_target_seconds"])
+                    .set(target.as_secs_f64());
+            }
+            if mode_changed || target_changed {
+                let target = state.backend_target;
+                self.backend_observer.reset(target);
+                state.policy.reset_backend_evidence(target, Instant::now());
+                state.last_backend_sample = None;
+            }
             if let Some(mode) = mode {
                 state.desired = mode;
                 STATE
                     .with_label_values(&["transition"])
                     .set(f64::from(state.managed != (mode == Mode::Enforce)));
             }
-            (mode_changed, burst_changed)
+            (mode_changed, burst_changed, target_changed)
         };
         if mode.is_some() {
             EVENTS.with_label_values(&["mode_requested"]).inc();
@@ -247,7 +282,10 @@ impl TenantStoreLimiter {
         if burst_changed {
             EVENTS.with_label_values(&["burst_window_updated"]).inc();
         }
-        if mode_changed || burst_changed {
+        if target_changed {
+            EVENTS.with_label_values(&["backend_target_updated"]).inc();
+        }
+        if mode_changed || burst_changed || target_changed {
             self.work.notify_one();
         }
         if mode_changed {
@@ -260,6 +298,19 @@ impl TenantStoreLimiter {
     #[cfg(test)]
     pub fn burst_window(&self) -> Duration {
         self.state.lock().policy.burst_window()
+    }
+
+    /// Effective online target; the final callback's elapsed time also includes
+    /// quorum, apply and CDC, rather than only local persistence.
+    #[cfg(test)]
+    pub fn backend_ready_target(&self) -> Duration {
+        self.state.lock().backend_target
+    }
+
+    /// Starts observation after flow-control waits. The returned guard retains
+    /// only the publisher, not this limiter, its policy or an engine.
+    pub fn backend_ready_probe(&self, bytes: usize) -> backend_ready::Probe {
+        self.backend_observer.begin(bytes, Instant::now())
     }
 
     fn publish_burst_window(policy: &Policy) {
@@ -321,6 +372,39 @@ impl TenantStoreLimiter {
     }
 
     fn drive(&self, state: &mut State, now: Instant) {
+        // Callback diagnostics are live even in Legacy. Their independent short
+        // mutex never enters this policy lock in the reverse direction.
+        if state
+            .last_backend_sample
+            .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(100))
+        {
+            let sample = self.backend_observer.snapshot(now);
+            state.policy.set_backend_observation(sample);
+            state.last_backend_sample = Some(now);
+            for (field, value) in [
+                ("backend_target_seconds", state.backend_target.as_secs_f64()),
+                (
+                    "backend_control_active",
+                    f64::from(state.managed || state.desired != Mode::Legacy),
+                ),
+                ("backend_samples", sample.successes as f64),
+                ("backend_slow_samples", sample.slow as f64),
+                ("backend_sample_buckets", sample.sample_buckets as f64),
+                ("backend_slow_buckets", sample.slow_buckets as f64),
+                ("backend_observation_unknown", sample.unknown as f64),
+                ("backend_probe_pending", sample.pending as f64),
+                (
+                    "backend_probe_oldest_seconds",
+                    sample.oldest_pending_age.as_secs_f64(),
+                ),
+                (
+                    "backend_success_age_seconds",
+                    sample.success_age.as_secs_f64(),
+                ),
+            ] {
+                STATE.with_label_values(&[field]).set(value);
+            }
+        }
         // The default policy keeps only request ownership for online handoff;
         // it does not classify tenants or scan pressure on the request path.
         if !state.managed && state.desired == Mode::Legacy {
@@ -502,6 +586,25 @@ impl TenantStoreLimiter {
             (
                 "wal_low_headroom_time_cuts",
                 snapshot.wal_low_headroom_time_cuts as f64,
+            ),
+            ("backend_rate_limit_bytes", snapshot.backend_rate_limit),
+            (
+                "backend_rate_binding",
+                f64::from(
+                    snapshot.backend_rate_limit.is_finite()
+                        && snapshot.backend_rate_limit <= snapshot.total_rate,
+                ),
+            ),
+            ("backend_cuts", snapshot.backend_cuts as f64),
+            ("backend_probes", snapshot.backend_probes as f64),
+            ("backend_rollbacks", snapshot.backend_rollbacks as f64),
+            (
+                "backend_recovery_probe_age_seconds",
+                snapshot.backend_probe_age_seconds,
+            ),
+            (
+                "backend_recovery_probe_cooldown_seconds",
+                snapshot.backend_probe_cooldown_seconds,
             ),
             ("global_fallback", f64::from(snapshot.global_fallback)),
             ("emergency_active", f64::from(snapshot.emergency_active)),

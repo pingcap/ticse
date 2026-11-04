@@ -707,6 +707,18 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     sched_pending_write_threshold,
                     &config.flow_control.tenant_aware_metrics_keyspaces,
                 );
+                controller
+                    .update_config(
+                        None,
+                        None,
+                        Some(
+                            config
+                                .flow_control
+                                .tenant_aware_backend_ready_latency_target
+                                .0,
+                        ),
+                    )
+                    .expect("validated backend-ready latency target");
                 if controller.needs_pressure_refresh() {
                     if let Some(engine) = concrete_engine.as_ref() {
                         engine.refresh_store_memtable_pressure();
@@ -816,7 +828,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     /// Changes the tenant-aware policy without replacing the request ledger.
     /// The controller drains existing accounting before switching enforcement.
     pub fn set_tenant_store_limiter_mode(&self, mode: &str) -> Result<(), String> {
-        self.update_tenant_store_limiter_config(Some(mode), None)
+        self.update_tenant_store_limiter_config(Some(mode), None, None)
     }
 
     /// Returns this scheduler's effective bucket window, if it has a
@@ -829,17 +841,25 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .map(|controller| controller.burst_window())
     }
 
-    /// Applies mode and bucket-window intent atomically to one controller.
-    /// Schedulers without a controller may configure the window for later use,
-    /// but cannot enable tenant enforcement.
+    /// Prevalidates and applies mode, bucket window and backend-ready target
+    /// atomically. Without a controller the tunables may be configured for
+    /// later use, but tenant enforcement cannot be enabled.
     pub fn update_tenant_store_limiter_config(
         &self,
         mode: Option<&str>,
         burst: Option<Duration>,
+        backend_target: Option<Duration>,
     ) -> Result<(), String> {
         if burst.is_some_and(|v| !(Duration::from_millis(1)..=Duration::from_secs(1)).contains(&v))
         {
             return Err("tenant-aware-burst-window must be between 1ms and 1s".to_owned());
+        }
+        if backend_target
+            .is_some_and(|v| !(Duration::from_millis(1)..=Duration::from_secs(1)).contains(&v))
+        {
+            return Err(
+                "tenant-aware-backend-ready-latency-target must be between 1ms and 1s".to_owned(),
+            );
         }
         let Some(controller) = self.inner.tenant_store_limiter.as_ref() else {
             return if mode.is_none_or(|value| value == "legacy") {
@@ -853,7 +873,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 engine.refresh_store_memtable_pressure();
             }
         }
-        controller.update_config(mode, burst)
+        controller.update_config(mode, burst, backend_target)
     }
 
     pub fn dump_wait_for_entries(
@@ -2173,7 +2193,24 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             });
 
             let backup_ts_checked: Option<TrackedBackupTs> = to_be_write.backup_ts_checked.take();
+            let backend_probe = if matches!(
+                tag,
+                CommandKind::acquire_pessimistic_lock
+                    | CommandKind::acquire_pessimistic_lock_resumed
+                    | CommandKind::prewrite
+                    | CommandKind::commit
+            ) {
+                self.inner
+                    .tenant_store_limiter
+                    .as_ref()
+                    .map(|controller| controller.backend_ready_probe(write_size))
+            } else {
+                None
+            };
             let on_applied = Box::new(move |res: &mut kv::Result<()>| {
+                if let Some(probe) = backend_probe {
+                    probe.finish(res.is_ok(), std::time::Instant::now());
+                }
                 drop(backup_ts_checked);
                 if res.is_ok() && has_removed_pessimistic_locks {
                     // Removing pessimistic locks when it succeeds to apply. This should be done
@@ -3117,6 +3154,10 @@ mod tests {
                     "storage.flow-control.tenant-aware-burst-window".to_owned(),
                     "30ms".to_owned(),
                 ),
+                (
+                    "storage.flow-control.tenant-aware-backend-ready-latency-target".to_owned(),
+                    "7ms".to_owned(),
+                ),
             ]))
             .unwrap();
         assert_eq!(scheduler.tenant_store_limiter_mode(), "observe");
@@ -3124,6 +3165,72 @@ mod tests {
             scheduler.tenant_store_limiter_burst_window(),
             Some(Duration::from_millis(30))
         );
+        assert_eq!(
+            scheduler
+                .inner
+                .tenant_store_limiter
+                .as_ref()
+                .unwrap()
+                .backend_ready_target(),
+            Duration::from_millis(7)
+        );
+        assert_eq!(
+            other_scheduler
+                .inner
+                .tenant_store_limiter
+                .as_ref()
+                .unwrap()
+                .backend_ready_target(),
+            Duration::from_millis(5)
+        );
+        for value in ["0ms", "999us", "1001ms", "invalid"] {
+            assert!(
+                config_controller
+                    .update(std::collections::HashMap::from([
+                        (
+                            "storage.flow-control.tenant-aware-mode".to_owned(),
+                            "enforce".to_owned()
+                        ),
+                        (
+                            "storage.flow-control.tenant-aware-burst-window".to_owned(),
+                            "1ms".to_owned()
+                        ),
+                        (
+                            "storage.flow-control.tenant-aware-backend-ready-latency-target"
+                                .to_owned(),
+                            value.to_owned()
+                        ),
+                    ]))
+                    .is_err()
+            );
+            assert_eq!(scheduler.tenant_store_limiter_mode(), "observe");
+            assert_eq!(
+                scheduler.tenant_store_limiter_burst_window(),
+                Some(Duration::from_millis(30))
+            );
+            assert_eq!(
+                scheduler
+                    .inner
+                    .tenant_store_limiter
+                    .as_ref()
+                    .unwrap()
+                    .backend_ready_target(),
+                Duration::from_millis(7)
+            );
+            let current = config_controller.get_current();
+            assert_eq!(current.storage.flow_control.tenant_aware_mode, "observe");
+            assert_eq!(
+                current.storage.flow_control.tenant_aware_burst_window,
+                ReadableDuration::millis(30)
+            );
+            assert_eq!(
+                current
+                    .storage
+                    .flow_control
+                    .tenant_aware_backend_ready_latency_target,
+                ReadableDuration::millis(7)
+            );
+        }
         for value in ["0ms", "999us", "1001ms", "invalid"] {
             assert!(
                 config_controller
@@ -3186,18 +3293,26 @@ mod tests {
             .unwrap_err();
         scheduler.set_tenant_store_limiter_mode("legacy").unwrap();
         scheduler
-            .update_tenant_store_limiter_config(None, Some(Duration::from_millis(5)))
+            .update_tenant_store_limiter_config(None, Some(Duration::from_millis(5)), None)
             .unwrap();
         scheduler
-            .update_tenant_store_limiter_config(Some("legacy"), Some(Duration::from_millis(20)))
+            .update_tenant_store_limiter_config(
+                Some("legacy"),
+                Some(Duration::from_millis(20)),
+                None,
+            )
             .unwrap();
         assert!(scheduler.inner.tenant_store_limiter.is_none());
         assert_eq!(scheduler.tenant_store_limiter_burst_window(), None);
         scheduler
-            .update_tenant_store_limiter_config(Some("enforce"), Some(Duration::from_millis(5)))
+            .update_tenant_store_limiter_config(
+                Some("enforce"),
+                Some(Duration::from_millis(5)),
+                None,
+            )
             .unwrap_err();
         scheduler
-            .update_tenant_store_limiter_config(Some("legacy"), Some(Duration::ZERO))
+            .update_tenant_store_limiter_config(Some("legacy"), Some(Duration::ZERO), None)
             .unwrap_err();
     }
 

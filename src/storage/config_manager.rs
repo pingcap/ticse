@@ -77,11 +77,18 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
             let burst = flow_control
                 .remove("tenant_aware_burst_window")
                 .map(ReadableDuration::from);
-            if mode.is_some() || burst.is_some() {
+            let backend_target = flow_control
+                .remove("tenant_aware_backend_ready_latency_target")
+                .map(ReadableDuration::from);
+            if mode.is_some() || burst.is_some() || backend_target.is_some() {
                 self.scheduler
                     .lock()
                     .unwrap()
-                    .update_tenant_store_limiter_config(mode.as_deref(), burst.map(|v| v.0))?;
+                    .update_tenant_store_limiter_config(
+                        mode.as_deref(),
+                        burst.map(|v| v.0),
+                        backend_target.map(|v| v.0),
+                    )?;
             }
         }
         if let Some(ConfigValue::Module(mut io_rate_limit)) = change.remove("io_rate_limit") {
