@@ -731,13 +731,6 @@ lazy_static! {
         "Total number of pending write tasks from io rescheduling peers"
     ).unwrap();
 
-    pub static ref STORE_INSPECT_DURTION_HISTOGRAM: HistogramVec =
-        register_histogram_vec!(
-            "tikv_raftstore_inspect_duration_seconds",
-            "Bucketed histogram of inspect duration.",
-            &["type"],
-            exponential_buckets(0.00001, 2.0, 26).unwrap()
-        ).unwrap();
 
     pub static ref STORE_SLOW_SCORE_GAUGE: Gauge =
     register_gauge!("tikv_raftstore_slow_score", "Slow score of the store.").unwrap();
