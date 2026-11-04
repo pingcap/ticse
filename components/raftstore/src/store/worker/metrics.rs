@@ -137,11 +137,6 @@ lazy_static! {
         exponential_buckets(0.00001, 2.0, 26).unwrap()
     )
     .unwrap();
-    pub static ref REGION_HASH_HISTOGRAM: Histogram = register_histogram!(
-        "tikv_raftstore_hash_duration_seconds",
-        "Bucketed histogram of raftstore hash computation duration"
-    )
-    .unwrap();
     pub static ref STALE_PEER_PENDING_DELETE_RANGE_GAUGE: Gauge = register_gauge!(
         "tikv_pending_delete_ranges_of_stale_peer",
         "Total number of tikv pending delete range of stale peer"
