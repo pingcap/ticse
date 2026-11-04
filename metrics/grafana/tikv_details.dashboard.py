@@ -4900,25 +4900,6 @@ def Snapshot() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="99.99% Snapshot size",
-                description="The snapshot size (P99.99).9999",
-                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
-                targets=[
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.9999,
-                            "tikv_snapshot_size",
-                        ),
-                        legend_format="size",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
                 title="Snapshot Actions",
                 description="Action stats for snapshot generating and applying",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_MIN),
