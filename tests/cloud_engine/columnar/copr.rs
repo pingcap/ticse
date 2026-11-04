@@ -187,6 +187,43 @@ fn test_coprocessor() {
         };
         key_range.set_start([prefix.as_slice(), &start].concat());
         key_range.set_end([prefix.as_slice(), &end].concat());
+
+        // Exercise the real builder with a columnar schema for both handle
+        // types. These request bounds used to panic before creating a reader.
+        let mut table_scan = tipb::TableScan::default();
+        table_scan.set_table_id(schema.table_id);
+        table_scan.set_primary_column_ids(schema.pk_col_ids.clone());
+        table_scan.set_columns(schema.columns.clone().into());
+        assert!(
+            snap.new_schema_from_columns(schema.table_id, table_scan.get_columns())
+                .is_some()
+        );
+        for end_len in 0..prefix.len() {
+            for end in [prefix[..end_len].to_vec(), vec![u8::MAX; end_len]] {
+                let mut malformed_range = key_range.clone();
+                malformed_range.set_end(end);
+                let result = BatchTableScanExecutor::<_, ApiV2>::new(
+                    FixtureStorage::from(Vec::<(Vec<u8>, Vec<u8>)>::new()),
+                    Arc::new(EvalConfig::default()),
+                    table_scan.clone(),
+                    vec![malformed_range],
+                    Some(snap.clone()),
+                    true,
+                    ScanRescheduleOptions::default(),
+                );
+                match result {
+                    Err(err) => assert!(
+                        err.to_string().contains(
+                            "columnar scan range end is shorter than the keyspace prefix"
+                        ),
+                        "unexpected error: {}",
+                        err
+                    ),
+                    Ok(_) => panic!("columnar scan accepted a range end of length {}", end_len),
+                }
+            }
+        }
+
         for ids in [vec![-1024], vec![-1024, 3], vec![4, -1024, 3]] {
             let columns = ids
                 .iter()
@@ -266,6 +303,23 @@ fn test_coprocessor() {
         key_range.set_start(start_key);
         key_range.set_end(end_key);
         req.set_ranges(vec![key_range.clone()].into());
+
+        // Malformed DAG requests must return an error through gRPC, and the
+        // normal request immediately afterwards must still succeed.
+        let prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        for end_len in 0..prefix.len() {
+            let mut malformed_req = req.clone();
+            malformed_req.mut_ranges()[0].set_end(prefix[..end_len].to_vec());
+            let response = client.simple_cop_request(malformed_req);
+            assert!(
+                response
+                    .get_other_error()
+                    .contains("columnar scan range end is shorter than the keyspace prefix"),
+                "unexpected response: {:?}",
+                response
+            );
+        }
+
         let cop_resp = client.simple_cop_request(req.clone());
         let mut resp = tipb::SelectResponse::default();
         resp.merge_from_bytes(cop_resp.get_data()).unwrap();
