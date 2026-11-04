@@ -246,6 +246,7 @@ impl Engine {
 
         info!("engine load {} shards", metas.len());
         tikv_util::init_task_local_sync(|| en.load_shards(metas, recoverer, None))?;
+        en.restore_ia_segment_owners()?;
         en.encryption_key_manager
             .try_set_legacy_mode_from_global_master_key(&en.master_key);
         if set_loaded {
@@ -923,6 +924,18 @@ impl EngineCore {
         shards.wl().insert(shard_id);
     }
 
+    /// Returns the IDs of keyspaces that have local shards.
+    pub fn get_local_keyspace_ids(&self) -> Vec<u32> {
+        let keyspace_ids: Vec<u32> = self.keyspace_shards.iter().map(|e| *e.key()).collect();
+        keyspace_ids
+            .into_iter()
+            .filter(|&keyspace_id| {
+                self.keyspace_shard_ids(keyspace_id)
+                    .is_some_and(|shards| !shards.rl().is_empty())
+            })
+            .collect()
+    }
+
     /// Returns a snapshot of the shard IDs of the keyspace.
     pub fn get_keyspace_shards(&self, keyspace_id: u32) -> Option<Vec<u64>> {
         let shards = self.keyspace_shard_ids(keyspace_id)?;
@@ -1212,6 +1225,28 @@ impl EngineCore {
             return Err(errs.pop().unwrap().into());
         }
         Ok(cs)
+    }
+
+    /// Attribute restored IA segments to the keyspaces of the loaded shards.
+    /// A file shared by several keyspaces goes to the first one found.
+    fn restore_ia_segment_owners(&self) -> Result<()> {
+        let IaCtx::Enabled(mgr, _) = &self.ia_ctx else {
+            return Ok(());
+        };
+        if !mgr.keyspace_isolation() {
+            return Ok(());
+        }
+        let mut file_keyspaces = HashMap::new();
+        for id_ver in self.get_all_shard_id_vers() {
+            let Some(shard) = self.get_shard(id_ver.id) else {
+                continue;
+            };
+            for file_id in shard.get_all_files() {
+                file_keyspaces.entry(file_id).or_insert(shard.keyspace_id);
+            }
+        }
+        mgr.restore_segment_owners(&file_keyspaces)?;
+        Ok(())
     }
 
     // get_all_shard_id_vers collects all the id and vers of the engine.

@@ -114,6 +114,7 @@ use tikv_util::{
 use tokio::runtime::Builder;
 
 use crate::{
+    ia_cache_ratio::{IA_CACHE_RATIO_FETCH_INTERVAL, IaCacheRatioFetcher},
     memory::MemoryTraceManager,
     node::*,
     raftkv::*,
@@ -544,6 +545,7 @@ impl TikvServer {
         let fetcher = self.init_io_utility();
         self.init_metrics_flusher(fetcher);
         self.init_cgroup_monitor();
+        self.init_ia_cache_ratio_fetcher();
         self.run_server(server_config.clone());
         self.run_status_server(server_config);
         spawn_auto_dump_observer(
@@ -1349,6 +1351,21 @@ impl TikvServer {
                     last_memory_limit = memory_limit;
                 }
             });
+    }
+
+    /// Read keyspace IA cache ratios from PD when IA keyspace isolation is on.
+    fn init_ia_cache_ratio_fetcher(&mut self) {
+        let kvengine::context::IaCtx::Enabled(ia_mgr, _) = self.raw_engines.kv.ia_ctx().clone()
+        else {
+            return;
+        };
+        if !ia_mgr.keyspace_isolation() {
+            return;
+        }
+        let mut fetcher =
+            IaCacheRatioFetcher::new(self.pd_client.clone(), self.raw_engines.kv.clone(), ia_mgr);
+        self.background_worker
+            .spawn_interval_task(IA_CACHE_RATIO_FETCH_INTERVAL, move || fetcher.fetch());
     }
 
     fn run_server(&mut self, server_config: Arc<VersionTrack<ServerConfig>>) {

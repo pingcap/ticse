@@ -572,6 +572,12 @@ impl Shard {
             mem_tbls.push(CfTable::new());
         }
         let mut shard_prepare_type = FilePrepareType::default();
+        let keyspace_id = if cs.has_snapshot() {
+            ApiV2::get_u32_keyspace_id_by_key(cs.get_snapshot().get_outer_start())
+                .unwrap_or_default()
+        } else {
+            0
+        };
         let encryption_state = if cs.has_snapshot() {
             let snap = cs.get_snapshot();
             crate::table::blobtable::validate_blob_id_map(
@@ -609,6 +615,7 @@ impl Shard {
                             .get_segment_handle(
                                 ident,
                                 fm.file_type,
+                                keyspace_id,
                                 Some(ctx.dfs.deref()),
                                 charge_ia_remote_read,
                                 false,
@@ -678,6 +685,7 @@ impl Shard {
                     strict_file_memory_quota,
                     strict_file_memory_quota_wait_timeout,
                     charge_ia_remote_read,
+                    keyspace_id,
                 )
                 .await
                 .map(|file| (id, fm, file))
@@ -828,6 +836,7 @@ impl Shard {
         strict_file_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
         strict_file_memory_quota_wait_timeout: std::time::Duration,
         charge_ia_remote_read: bool,
+        keyspace_id: u32,
     ) -> Result<Arc<dyn table::file::File>> {
         fail::fail_point!("prepare_file_memory_limit_exceeded", |_| {
             Err(Error::MemoryLimitExceeded(0))
@@ -878,6 +887,7 @@ impl Shard {
                                     data,
                                     ia_mgr,
                                     charge_ia_remote_read,
+                                    keyspace_id,
                                 )
                             })
                             .await?;
@@ -900,6 +910,7 @@ impl Shard {
                             data,
                             ia_mgr,
                             charge_ia_remote_read,
+                            keyspace_id,
                         )
                     }
                 } else if fm.is_l0_sst_with_size() {
@@ -909,6 +920,7 @@ impl Shard {
                         .get_segment_handle(
                             ident,
                             fm.file_type,
+                            keyspace_id,
                             Some(fs),
                             charge_ia_remote_read,
                             false,
@@ -930,6 +942,7 @@ impl Shard {
         data: Bytes,
         ia_mgr: &IaManager,
         charge_ia_remote_read: bool,
+        keyspace_id: u32,
     ) -> Result<Arc<dyn table::file::File>> {
         debug_assert!(fm.can_use_ia(), "{}: {:?}", id, fm);
         let table_meta_file = Arc::new(InMemFile::new(id, data));
@@ -939,6 +952,7 @@ impl Shard {
             table_meta_file,
             ia_mgr.clone(),
             charge_ia_remote_read,
+            keyspace_id,
         )?;
         Ok(Arc::new(file))
     }

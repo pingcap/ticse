@@ -1074,6 +1074,7 @@ fn test_ia_blob_usage_counts_only_overlapping_files() {
         Arc::new(InMemFile::new(blob.id(), meta)),
         mgr.clone(),
         true,
+        0,
     )
     .unwrap();
     let ia_blob = BlobTable::new(Arc::new(ia_file)).unwrap();

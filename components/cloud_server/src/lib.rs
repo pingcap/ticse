@@ -26,6 +26,7 @@ pub mod server;
 pub mod service;
 pub mod signal_handler;
 pub use raftkv::*;
+mod ia_cache_ratio;
 mod io_capacity;
 pub use io_capacity::spawn as spawn_io_capacity_observer;
 mod memory;

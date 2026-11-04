@@ -57,6 +57,144 @@ use crate::{
 const SEGMENT_SIZE: i64 = 64;
 const FREQ_UPDATE_INTERVAL: Duration = Duration::from_millis(200);
 
+#[test]
+fn test_ia_keyspace_isolation_restores_cached_segments_after_restart() {
+    let node_id = alloc_node_id();
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_ia_keyspace_isolation_restart");
+    let security_config = new_security_config();
+    let pd_wrapper = PdWrapper::new_test(1, &security_config, None);
+    let mut cluster = ServerClusterBuilder::new(vec![node_id], |_, conf: &mut TikvConfig| {
+        conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
+        conf.rocksdb.writecf.block_size = ReadableSize(512);
+        conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(2);
+        conf.coprocessor.region_split_size = ReadableSize::kb(512);
+        conf.coprocessor.region_bucket_size = ReadableSize::kb(64);
+        conf.storage.block_cache.capacity = Some(ReadableSize::kb(16).into());
+        conf.dfs = dfs_config.clone();
+        conf.kvengine.ia.segment_size = SEGMENT_SIZE;
+        conf.kvengine.ia.freq_update_interval = ReadableDuration(FREQ_UPDATE_INTERVAL);
+        // Admit remote reads directly into the main queue and its disk store.
+        conf.kvengine.ia.mem_cap = AbsoluteOrPercentSize::Abs(ReadableSize(0));
+        conf.kvengine.ia.disk_cap = AbsoluteOrPercentSize::Abs(ReadableSize::kb(1024));
+        conf.kvengine.ia.dynamic_capacity = true;
+        conf.kvengine.ia.keyspace_isolation = true;
+        conf.kvengine.block_cache_type = BlockCacheType::Quick;
+        conf.security = security_config.clone();
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_schema_manager(alloc_node_id());
+    let dfs = cluster.get_dfs().unwrap();
+    let keyspace_id = 9;
+    let table_ids = dfs
+        .get_runtime()
+        .block_on(create_keyspace_region_without_splitting_table(
+            &mut cluster,
+            keyspace_id,
+            3,
+        ));
+    let table_id = table_ids[1];
+    let kvengine = cluster.get_kvengine(node_id);
+    let mut client = cluster.new_client();
+    let ctx = Mutex::new(EvalContext::default());
+    let mut tables = None;
+    let mut update_schema = |client: &mut ClusterClient, version: i64, spec: StorageClassSpec| {
+        let kv_pairs = generate_storage_class_schema_data_for_test(
+            keyspace_id,
+            5,
+            table_id,
+            None,
+            None,
+            version,
+            spec,
+            &mut tables,
+        )
+        .unwrap();
+        put_kv_pairs(client, kv_pairs);
+    };
+    update_schema(&mut client, 10, StorageClassSpec::default());
+
+    // Write enough rows to create WriteCF Ln files, which can become IA files.
+    for start in [0, 50] {
+        client.put_kv(
+            start..start + 50,
+            |i: usize| gen_row_key(keyspace_id, table_id, i),
+            |i: usize| gen_row_val(&ctx, i),
+        );
+    }
+    must_wait(
+        || {
+            kvengine.get_all_shard_id_vers().into_iter().any(|id_ver| {
+                kvengine
+                    .get_shard_with_ver(id_ver.id, id_ver.ver)
+                    .is_ok_and(|shard| shard.get_stats().cfs[0].levels[0].num_tables > 0)
+            })
+        },
+        10,
+        || "failed to get ln files".to_string(),
+    );
+
+    // Move the table to IA so reads go through the IA segment cache.
+    let sc_spec_ia = StorageClassSpec::from(StorageClass::Ia);
+    update_schema(&mut client, 11, sc_spec_ia.clone());
+    must_wait(
+        || {
+            kvengine.get_all_shard_id_vers().into_iter().any(|id_ver| {
+                kvengine
+                    .get_shard_with_ver(id_ver.id, id_ver.ver)
+                    .is_ok_and(|shard| {
+                        shard.storage_class_spec_equals(&sc_spec_ia)
+                            && !shard.get_local_sst_files().1.is_empty()
+                    })
+            })
+        },
+        10,
+        || "failed to reload ia file".to_string(),
+    );
+
+    // Returns the persisted segments and whether each one is queued.
+    let stored_segments = |cluster: &ServerCluster| {
+        let kvengine = cluster.get_kvengine(node_id);
+        let kvengine::context::IaCtx::Enabled(ia_mgr, _) = kvengine.ia_ctx().clone() else {
+            panic!("IA must be enabled");
+        };
+        dfs.get_runtime()
+            .block_on(ia_mgr.get_local_segments())
+            .into_iter()
+            .filter(|(_, data, _)| matches!(data, kvengine::ia::types::FileSegmentData::InStore))
+            .map(|(ident, _, item)| (ident, item.is_some()))
+            .collect::<HashMap<_, _>>()
+    };
+    // Read the table until segments are persisted in the main store.
+    let mut before = HashMap::new();
+    must_wait(
+        || {
+            client.verify_data_with_ref_store();
+            before = stored_segments(&cluster);
+            !before.is_empty()
+        },
+        10,
+        || "IA reads did not persist any segment".to_string(),
+    );
+
+    // After restart, segments of the loaded shards stay cached and join the
+    // keyspace main queue.
+    cluster.stop_node(node_id);
+    cluster.start_node(node_id, |_, _| {});
+    must_wait(
+        || {
+            let after = stored_segments(&cluster);
+            before.keys().all(|ident| after.get(ident) == Some(&true))
+        },
+        10,
+        || "restored segments were not attributed to the keyspace queue".to_string(),
+    );
+    client.verify_data_with_ref_store();
+
+    cluster.stop();
+    oss.shutdown();
+}
+
 #[rstest]
 #[case::ordinary(false)]
 #[case::partitioned(true)]

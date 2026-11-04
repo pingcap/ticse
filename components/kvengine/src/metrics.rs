@@ -746,6 +746,23 @@ lazy_static! {
     ).unwrap();
 }
 
+// Keep IA keyspace queue metrics in their own `lazy_static!` block.
+// A separate block avoids a crate-wide `#![recursion_limit]` bump.
+lazy_static! {
+    pub static ref ENGINE_IA_KEYSPACE_MAIN_QUEUE_CAPACITY: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_ia_keyspace_main_queue_capacity",
+        "Capacity of the IA main queue of each keyspace",
+        &["keyspace_id"]
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_KEYSPACE_MAIN_QUEUE_SIZE: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_ia_keyspace_main_queue_size",
+        "Size of the IA main queue of each keyspace",
+        &["keyspace_id"]
+    )
+    .unwrap();
+}
+
 // Keep columnar meta cache metrics in their own `lazy_static!` block.
 // A separate block avoids a crate-wide `#![recursion_limit]` bump.
 lazy_static! {

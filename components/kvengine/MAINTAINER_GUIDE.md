@@ -1609,6 +1609,18 @@ Why:
   ratio, with a one-segment minimum so it always makes progress. Repeated
   reports converge to the latest target and each intermediate live-cap change
   bounds the work submitted by the existing full trim.
+- `keyspace-isolation` (restart-only, requires `dynamic-capacity`) gives each
+  keyspace its own main queue; the small queue stays shared. A keyspace wants
+  `max(ia_size * ratio, 256 segments)`, where the ratio is `ia_cache_ratio` in
+  PD keyspace meta (read by cloud_server every 60s) or the global ratio. The
+  node total follows the usual disk-cap and shrink-step rules, is the live
+  main cap, and is split in proportion to the wanted sizes. Each queue evicts
+  only its own segments and never borrows idle capacity. A segment belongs to
+  the keyspace whose `IaFile` first admits it; later hits from other keyspaces
+  do not move it. Local filenames carry no keyspace, so startup only indexes
+  restored segments, and `Engine::open` attributes them from shard file lists
+  after `load_shards` (orphans are removed) before restore finishes.
+  Reconciliation waits for that restore and for the first complete ratio read.
 - The ratio-derived main queue target is rounded down to a `1 GiB` boundary
   before the existing segment-count floor and disk-cap ceiling are applied.
   Startup and online updates both reject non-finite or negative ratios. Online
