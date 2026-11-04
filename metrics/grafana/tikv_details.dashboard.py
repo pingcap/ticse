@@ -1721,23 +1721,6 @@ def TTL() -> RowPanel:
             ),
         ]
     )
-    layout.row(
-        [
-            stat_panel(
-                title="TTL checker poll interval",
-                format=UNITS.MILLI_SECONDS,
-                targets=[
-                    target(
-                        expr=expr_max(
-                            "tikv_ttl_checker_poll_interval",
-                            label_selectors=['type="tikv_gc_run_interval"'],
-                            by_labels=[],  # override default by instance.
-                        ),
-                    ),
-                ],
-            ),
-        ]
-    )
     return layout.row_panel
 
 
