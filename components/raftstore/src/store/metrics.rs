@@ -67,9 +67,6 @@ make_auto_flush_static_metric! {
         success,
     }
 
-
-
-
     pub label_enum CfNames {
         default,
         lock,
@@ -88,21 +85,9 @@ make_auto_flush_static_metric! {
         fetch_unused,
     }
 
-    pub label_enum WarmUpEntryCacheType {
-        started,
-        timeout,
-        finished,
-    }
-
-
     pub struct RaftEntryFetches : LocalIntCounter {
         "type" => RaftEntryType
     }
-
-    pub struct WarmUpEntryCacheCounter : LocalIntCounter {
-        "type" => WarmUpEntryCacheType
-    }
-
 
     pub struct AdminCmdVec : LocalIntCounter {
         "type" => AdminCmdType,
@@ -112,7 +97,6 @@ make_auto_flush_static_metric! {
     pub struct RfAdminCmdVec : LocalHistogram {
         "type" => RfAdminCmdType,
     }
-
 
     pub struct WriteCmdVec : LocalIntCounter {
         "type" => WriteCmdType,
@@ -502,8 +486,6 @@ lazy_static! {
             &["type"]
         ).unwrap();
 
-
-
     pub static ref PEER_RAFT_PROCESS_DURATION: HistogramVec =
         register_histogram_vec!(
             "tikv_raftstore_raft_process_duration_secs",
@@ -519,7 +501,6 @@ lazy_static! {
             exponential_buckets(8.0, 2.0, 22).unwrap()
         ).unwrap();
 
-
     pub static ref REGION_MAX_LOG_LAG: Histogram =
         register_histogram!(
             "tikv_raftstore_log_lag",
@@ -534,14 +515,6 @@ lazy_static! {
             "Bucketed histogram of request wait time duration.",
             exponential_buckets(0.00001, 2.0, 26).unwrap()
         ).unwrap();
-
-
-
-
-
-
-
-
 
     pub static ref RAFT_ENTRY_FETCHES_VEC: IntCounterVec =
         register_int_counter_vec!(
@@ -560,21 +533,11 @@ lazy_static! {
             exponential_buckets(0.0005, 2.0, 21).unwrap()  // 500us ~ 8.7m
         ).unwrap();
 
-    pub static ref WARM_UP_ENTRY_CACHE_COUNTER_VEC: IntCounterVec =
-        register_int_counter_vec!(
-            "tikv_raftstore_prefill_entry_cache_total",
-            "Total number of prefill entry cache.",
-            &["type"]
-        ).unwrap();
-    pub static ref WARM_UP_ENTRY_CACHE_COUNTER: WarmUpEntryCacheCounter =
-        auto_flush_from!(WARM_UP_ENTRY_CACHE_COUNTER_VEC, WarmUpEntryCacheCounter);
-
     pub static ref LEADER_MISSING: IntGauge =
         register_int_gauge!(
             "tikv_raftstore_leader_missing",
             "Total number of leader missed region."
         ).unwrap();
-
 
     pub static ref RAFT_INVALID_PROPOSAL_COUNTER_VEC: IntCounterVec =
         register_int_counter_vec!(
@@ -652,19 +615,12 @@ lazy_static! {
         exponential_buckets(8.0, 2.0, 24).unwrap()
     ).unwrap();
 
-
-
-
     pub static ref RAFT_PEER_PENDING_DURATION: Histogram =
     register_histogram!(
         "tikv_raftstore_peer_pending_duration_seconds",
         "Bucketed histogram of region peer pending duration.",
         exponential_buckets(0.1, 1.5, 30).unwrap()  // 0.1s ~ 5.3 hours
     ).unwrap();
-
-
-
-
 
     pub static ref STORE_SLOW_SCORE_GAUGE: Gauge =
     register_gauge!("tikv_raftstore_slow_score", "Slow score of the store.").unwrap();
@@ -675,8 +631,6 @@ lazy_static! {
         &["reason"]
     )
     .unwrap();
-
-
 
     pub static ref PEER_GC_RAFT_LOG_COUNTER: IntCounter =
         register_int_counter!(
