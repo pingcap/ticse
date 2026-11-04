@@ -536,11 +536,6 @@ lazy_static! {
         ).unwrap();
 
 
-    pub static ref UPDATE_REGION_SIZE_BY_COMPACTION_COUNTER: IntCounter =
-        register_int_counter!(
-            "update_region_size_count_by_compaction",
-            "Total number of update region size caused by compaction."
-        ).unwrap();
 
 
 
