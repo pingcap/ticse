@@ -174,11 +174,6 @@ lazy_static! {
         exponential_buckets(0.0001, 2.0, 20).unwrap()
     )
     .unwrap();
-    pub static ref RAFT_LOG_GC_SEEK_OPERATIONS: IntCounter = register_int_counter!(
-        "tikv_raftstore_raft_log_gc_seek_operations_count",
-        "Total number of seek operations from raft log gc."
-    )
-    .unwrap();
     pub static ref LOCAL_READ_RENEW_LEASE_ADVANCE_COUNTER: IntCounter = register_int_counter!(
         "tikv_raftstore_local_read_renew_lease_advance_count",
         "Total number of renewing lease in advance from local reader."
