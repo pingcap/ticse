@@ -377,6 +377,75 @@ to the latest physical files on subsequent migrations. Restore range alignment
 must retain and merge these mappings with the selected blob files, rejecting
 conflicting references.
 
+## Online packed backup
+
+`pack_backups_from_online_snapshot_with_cfg` captures ENABLED non-default
+keyspaces at one live-PD timestamp without lightweight backups or WAL replay.
+Boundary preparation, pre-T Region scans, and scheduling-guard installation run
+concurrently across keyspaces before selecting the shared timestamp. GC
+safe-point leases then protect all sources until publication completes. Source
+scheduling guards fence capture; preparation, lease acquisition, and retry scans
+use the configured capture concurrency limit. The client buffers and decodes
+at most two Region payloads at a time. Completed memtable allocations stay in memory
+within the request's `online-pack-memtable-memory-limit` (default 1 GiB);
+captures that do not fit spill to the job's temporary directory. Zero spills
+every capture. The budget excludes receive/decode buffers and engine memory.
+All Store requests still start concurrently; receive admission applies
+backpressure to their bodies. Waiting for a receive slot is bounded by the
+attempt deadline without consuming a Store's active receive timeout. Once
+admitted, the complete Region must arrive and be buffered within that timeout.
+Materialization loads and flushes one captured Region before loading the next,
+so payload memory does not grow with the number of Regions or keyspaces.
+Each keyspace's local engine cache is reclaimed after materialization,
+so completed keyspaces do not accumulate disk usage.
+Temporary disk capacity must accommodate pending capture spills and the current
+keyspace's engine cache.
+Each capture's validated leader-local Region version and range are compared
+with the pre-T baseline, allowing only split transitions. Packing needs no
+post-capture source scan or file-reference dump: subsequent source changes do
+not invalidate captured immutable contents while DFS GC is excluded. Each
+keyspace resolves locks only after all its Regions are installed, since primary
+and secondary locks can span Regions. Resolution changes are flushed before
+publishing its independent manifest. Its `safe_ts` equals `backup_ts`: it
+promises that point in time only.
+Timestamp truncation and schema preparation remain restore-time operations.
+
+Capture groups Regions across source keyspaces by leader Store into bounded
+streaming requests. A Region is retained only after its explicit completion
+frame and payload validation. Transport failures preserve completed Regions.
+Retry discovery estimates PD page counts from the initial topology, merging
+nearby holes or scanning a whole keyspace when worthwhile. At equal page counts,
+a whole-keyspace scan may read at most twice the estimated local metadata.
+Broader responses are filtered to holes before split-only validation and
+recapture; changes to already captured ranges do not invalidate their snapshots.
+Store restarts and leader moves repeat Store preparation.
+Transient missing leaders and retryable PD failures during rediscovery keep
+the original holes pending within the same retry budget. Topology violations
+remain terminal even if another concurrent scan fails transiently. Initial
+baseline and post-T scans are bounded by the remaining attempt deadline;
+blocking scheduling-guard installation is still drained before cleanup.
+Each leader Store has one concurrent capture task that splits its Regions into
+batches and sends them serially, allowing at most one in-flight batch per Store.
+Region builds within each Store also obey its shared CPU and memory limits.
+Online packing requires the Store's V1 batch capture endpoint.
+
+Flush outputs use the online PD allocator and canonical cluster DFS paths,
+including SSTs produced by lock resolution. Every manifest enumerates typed
+file references for both existing and new files. Failed attempts leave new
+cluster files for normal DFS GC; they must not delete shared source objects.
+Callers must exclude concurrent DFS GC through manifest publication. Long-term
+retention requires DFS GC to honor published manifests' file references.
+
+Same-physical-cluster restore skips unpack only when cluster identity, content
+bucket, canonical file paths, and complete snapshot file references match the
+destination. Copied files or offline overlays still require unpacking. The
+eligibility check scans snapshot references directly and deduplicates shared
+files globally. Worker routing moves a validated manifest bound to its physical
+cluster and DFS instance into restore; raw-manifest entry points still validate
+their inputs. This avoids repeating the full check or cloning the manifest.
+The shared packed restore pipeline performs timestamp truncation, cross-keyspace
+range rewriting, schema preparation, and encryption-config synchronization.
+
 ## Full restore: store and PD recovery
 
 Full restore is less frequent but has strict correctness requirements.

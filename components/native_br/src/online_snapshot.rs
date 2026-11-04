@@ -1,5 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod batch;
+
 use std::{
     collections::HashSet,
     future::Future,
@@ -20,6 +22,7 @@ use cloud_server::status_server::{
 use futures::{StreamExt, TryStreamExt, stream};
 use http::Request;
 use hyper::Body;
+use itertools::Itertools;
 use kvengine::{
     dfs::{Dfs, FileType},
     read::ONLINE_SNAPSHOT_MEM_DATA_FORMAT_VERSION,
@@ -27,6 +30,7 @@ use kvengine::{
 use kvenginepb::ChangeSet;
 use kvproto::{
     coprocessor::DelegateResponse,
+    keyspacepb::KeyspaceMeta,
     metapb::{Peer, Region, Store},
 };
 use pd_client::{
@@ -37,7 +41,7 @@ use protobuf::Message;
 use security::{HttpClient, SecurityManager};
 use slog_global::{info, warn};
 use tikv::storage::mvcc::Key;
-use tikv_util::{box_err, box_try};
+use tikv_util::{box_err, box_try, codec::bytes::decode_bytes};
 use tokio::{runtime::Runtime, sync::watch, task::JoinHandle};
 use uuid::Uuid;
 
@@ -45,6 +49,10 @@ use crate::{
     common::{RawRegion, TableFile, send_request_to_store},
     error::{Error, Result},
     limiter::ThroughputLimiter,
+    packing::{
+        PackBackupStep, PackConfig, PackedBackupMeta, ReportPackBackupStepTrait,
+        materialize_online_pack,
+    },
     restore::RestoreConfig,
     restore_keyspace::{
         OnlineSnapshotPlacementPlan, OnlineSnapshotShard, ReportRestoreStepTrait, RestoreDeadline,
@@ -232,12 +240,12 @@ async fn scan_source_regions(
         .collect()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SourceRegionVersion {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SourceRegionVersion<K = Vec<u8>> {
     id: u64,
     version: u64,
-    start_key: Vec<u8>,
-    end_key: Vec<u8>,
+    start_key: K,
+    end_key: K,
 }
 
 impl From<&Region> for SourceRegionVersion {
@@ -251,6 +259,42 @@ impl From<&Region> for SourceRegionVersion {
     }
 }
 
+impl From<Region> for SourceRegionVersion {
+    fn from(mut region: Region) -> Self {
+        Self {
+            id: region.get_id(),
+            version: region.get_region_epoch().get_version(),
+            start_key: region.take_start_key(),
+            end_key: region.take_end_key(),
+        }
+    }
+}
+
+/// A transient topology view that borrows the captured Region's boundary keys.
+type SourceRegionVersionRef<'a> = SourceRegionVersion<&'a [u8]>;
+
+impl<K: AsRef<[u8]>> SourceRegionVersion<K> {
+    fn as_view(&self) -> SourceRegionVersionRef<'_> {
+        SourceRegionVersionRef {
+            id: self.id,
+            version: self.version,
+            start_key: self.start_key.as_ref(),
+            end_key: self.end_key.as_ref(),
+        }
+    }
+}
+
+impl<'a> From<&'a Region> for SourceRegionVersionRef<'a> {
+    fn from(region: &'a Region) -> Self {
+        Self {
+            id: region.get_id(),
+            version: region.get_region_epoch().get_version(),
+            start_key: region.get_start_key(),
+            end_key: region.get_end_key(),
+        }
+    }
+}
+
 fn source_region_versions(regions: &[(Region, Peer)]) -> Vec<SourceRegionVersion> {
     regions
         .iter()
@@ -260,41 +304,42 @@ fn source_region_versions(regions: &[(Region, Peer)]) -> Vec<SourceRegionVersion
 
 fn invalid_source_region_version_transition(detail: impl std::fmt::Display) -> Error {
     box_err!(
-        "source Region version did not follow a split-only transition during online snapshot branching; RestoreShard or a merge was observed: {}",
+        "source Region version did not follow a split-only transition during online snapshot; RestoreShard or a merge was observed: {}",
         detail
     )
 }
 
-fn validate_source_region_descendants(
-    parent: &SourceRegionVersion,
-    descendants: &[SourceRegionVersion],
+fn validate_source_region_descendants<K: AsRef<[u8]>>(
+    parent: SourceRegionVersionRef<'_>,
+    descendants: &[SourceRegionVersion<K>],
 ) -> Result<()> {
     match descendants {
         [] => Err(invalid_source_region_version_transition(format!(
             "Region {}:{} has no descendants",
             parent.id, parent.version
         ))),
-        [region] if region == parent => Ok(()),
+        [region] if region.as_view() == parent => Ok(()),
         [region] => Err(invalid_source_region_version_transition(format!(
             "expected Region {}:{} [{}, {}), got Region {}:{} [{}, {})",
             parent.id,
             parent.version,
-            log_wrappers::hex_encode_upper(&parent.start_key),
-            log_wrappers::hex_encode_upper(&parent.end_key),
+            log_wrappers::hex_encode_upper(parent.start_key),
+            log_wrappers::hex_encode_upper(parent.end_key),
             region.id,
             region.version,
-            log_wrappers::hex_encode_upper(&region.start_key),
-            log_wrappers::hex_encode_upper(&region.end_key),
+            log_wrappers::hex_encode_upper(region.start_key.as_ref()),
+            log_wrappers::hex_encode_upper(region.end_key.as_ref()),
         ))),
         [first, .., last]
-            if first.start_key != parent.start_key || last.end_key != parent.end_key =>
+            if first.start_key.as_ref() != parent.start_key
+                || last.end_key.as_ref() != parent.end_key =>
         {
             Err(invalid_source_region_version_transition(format!(
                 "Region {}:{} boundary [{}, {}) was not preserved",
                 parent.id,
                 parent.version,
-                log_wrappers::hex_encode_upper(&parent.start_key),
-                log_wrappers::hex_encode_upper(&parent.end_key),
+                log_wrappers::hex_encode_upper(parent.start_key),
+                log_wrappers::hex_encode_upper(parent.end_key),
             )))
         }
         [_, .., last] => {
@@ -333,21 +378,26 @@ fn validate_source_region_descendants(
     }
 }
 
-/// Both topologies must come from `scan_source_regions`, which guarantees an
-/// ordered, contiguous keyspace cover with unique Region IDs.
-fn validate_source_region_version_transition(
+/// Both topologies must be ordered, contiguous keyspace covers with unique
+/// Region IDs, obtained from PD scans or validated capture responses.
+/// Boundary keys may be owned or borrowed without conversion allocations.
+fn validate_source_region_version_transition<K: AsRef<[u8]>>(
     baseline: &[SourceRegionVersion],
-    observed: &[SourceRegionVersion],
+    observed: &[SourceRegionVersion<K>],
 ) -> Result<()> {
-    if baseline == observed {
+    if baseline.len() == observed.len()
+        && baseline
+            .iter()
+            .zip(observed)
+            .all(|(parent, region)| parent.as_view() == region.as_view())
+    {
         return Ok(());
     }
-
     let mut remaining = observed;
     for parent in baseline {
         let Some(last_descendant) = remaining
             .iter()
-            .position(|region| region.end_key.as_slice() >= parent.end_key.as_slice())
+            .position(|region| region.end_key.as_ref() >= parent.end_key.as_slice())
         else {
             return Err(invalid_source_region_version_transition(format!(
                 "Region {}:{} descendants do not cover its range",
@@ -355,7 +405,7 @@ fn validate_source_region_version_transition(
             )));
         };
         let (descendants, rest) = remaining.split_at(last_descendant + 1);
-        validate_source_region_descendants(parent, descendants)?;
+        validate_source_region_descendants(parent.as_view(), descendants)?;
         remaining = rest;
     }
 
@@ -556,42 +606,11 @@ async fn capture_region(
                         expected_region_id
                     ));
                 } else {
-                    let mem_table_data = response.take_mem_table_data();
-                    if mem_table_data.len() < std::mem::size_of::<u32>()
-                        || mem_table_data.as_slice().get_u32_le()
-                            != ONLINE_SNAPSHOT_MEM_DATA_FORMAT_VERSION
-                    {
-                        return Err(box_err!(
-                            "Store {} does not support full-CF online snapshot encoding",
-                            store.get_id()
-                        ));
-                    }
-                    let mut change_set = ChangeSet::default();
-                    box_try!(change_set.merge_from_bytes(&response.take_snapshot()));
-                    if !change_set.has_snapshot()
-                        || change_set.get_shard_id() != region.get_id()
-                        || change_set.get_shard_ver() != region.get_region_epoch().get_version()
-                        || response.get_mem_table_sequence()
-                            != change_set.get_snapshot().get_data_sequence()
-                    {
-                        return Err(box_err!(
-                            "online snapshot response does not match Region {}:{}",
-                            region.get_id(),
-                            region.get_region_epoch().get_version()
-                        ));
-                    }
-                    let raw_region = RawRegion::from(region.clone());
-                    if change_set.get_snapshot().get_outer_start() != raw_region.raw_start
-                        || change_set.get_snapshot().get_outer_end() != raw_region.raw_end
-                    {
-                        return Err(box_err!(
-                            "online snapshot range does not match source Region {}",
-                            region.get_id()
-                        ));
-                    }
+                    let (change_set, mem_table_data) =
+                        decode_captured_snapshot(response, &region, leader.get_store_id())?;
                     return Ok(OnlineSnapshotShard {
-                        leader,
                         region,
+                        leader,
                         change_set,
                         mem_table_data,
                     });
@@ -621,6 +640,62 @@ async fn capture_region(
             expected_region_id
         )
     }))
+}
+
+fn decode_captured_snapshot(
+    mut response: DelegateResponse,
+    region: &Region,
+    store_id: u64,
+) -> Result<(ChangeSet, Vec<u8>)> {
+    let mem_table_data = response.take_mem_table_data();
+    if mem_table_data.len() < std::mem::size_of::<u32>()
+        || mem_table_data.as_slice().get_u32_le() != ONLINE_SNAPSHOT_MEM_DATA_FORMAT_VERSION
+    {
+        return Err(box_err!(
+            "Store {} does not support full-CF online snapshot encoding",
+            store_id
+        ));
+    }
+    let mut change_set = ChangeSet::default();
+    box_try!(change_set.merge_from_bytes(response.get_snapshot()));
+    if !change_set.has_snapshot()
+        || change_set.get_shard_id() != region.get_id()
+        || change_set.get_shard_ver() != region.get_region_epoch().get_version()
+        || response.get_mem_table_sequence() != change_set.get_snapshot().get_data_sequence()
+    {
+        return Err(box_err!(
+            "online snapshot response does not match Region {}:{}",
+            region.get_id(),
+            region.get_region_epoch().get_version()
+        ));
+    }
+    let (raw_start, raw_end) =
+        decode_source_region_range(region.get_start_key(), region.get_end_key())?;
+    if change_set.get_snapshot().get_outer_start() != raw_start
+        || change_set.get_snapshot().get_outer_end() != raw_end
+    {
+        return Err(box_err!(
+            "online snapshot range does not match source Region {}",
+            region.get_id()
+        ));
+    }
+    Ok((change_set, mem_table_data))
+}
+
+/// Decodes only the bounds needed for PD scans and payload validation, without
+/// cloning Region epochs or peer lists.
+fn decode_source_region_range(mut start: &[u8], mut end: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    let start = if start.is_empty() {
+        Vec::new()
+    } else {
+        box_try!(decode_bytes(&mut start, false))
+    };
+    let end = if end.is_empty() {
+        kvengine::GLOBAL_SHARD_END_KEY.to_vec()
+    } else {
+        box_try!(decode_bytes(&mut end, false))
+    };
+    Ok((start, end))
 }
 
 fn has_same_source_region_layout(previous: &[(Region, Peer)], current: &[(Region, Peer)]) -> bool {
@@ -977,6 +1052,286 @@ fn validate_online_snapshot_concurrency(phase: &str, concurrency: usize) -> Resu
     Ok(concurrency)
 }
 
+struct PreparedOnlinePackSource {
+    keyspace: KeyspaceMeta,
+    initial_versions: Vec<SourceRegionVersion>,
+    scheduling_guard: RestoreScheduleGuard,
+}
+
+/// Discovers and validates all sources, then prepares independent ranges
+/// concurrently. Every baseline precedes the caller's common backup timestamp.
+fn prepare_online_pack_sources(
+    names: &[String],
+    pd_client: Arc<dyn PdClient>,
+    pd_control: PdControl,
+    runtime: Arc<Runtime>,
+    config: &RestoreConfig,
+    deadline: RestoreDeadline,
+) -> Result<Vec<PreparedOnlinePackSource>> {
+    let mut ids = HashSet::new();
+    let mut sources = Vec::with_capacity(names.len());
+    for name in names {
+        deadline.remaining("online pack source discovery")?;
+        let keyspace = pd_client.load_keyspace(name.clone())?;
+        if keyspace.get_name() != name
+            || keyspace.get_state() != kvproto::keyspacepb::KeyspaceState::Enabled
+            || ApiV2::is_default_keyspace(keyspace.get_id())
+            || !ids.insert(keyspace.get_id())
+        {
+            return Err(box_err!(
+                "online pack requires unique ENABLED non-default keyspaces"
+            ));
+        }
+        sources.push(keyspace);
+    }
+    // Drain blocking guard installations before dropping successful guards on
+    // failure. Dropping their JoinHandles would leave detached work.
+    runtime.block_on(async {
+        stream::iter(sources)
+            .map(|keyspace| {
+                let pd_client = pd_client.clone();
+                let mut pd_control = pd_control.clone();
+                let runtime = runtime.clone();
+                async move {
+                    deadline
+                        .run(
+                            "online pack source boundaries",
+                            ensure_source_region_boundaries(
+                                pd_client.as_ref(),
+                                keyspace.get_id(),
+                                deadline.cap_timeout(
+                                    config.timeout_split_regions.0,
+                                    "source boundaries",
+                                )?,
+                            ),
+                        )
+                        .await?;
+                    let regions = deadline
+                        .run(
+                            "online pack source baseline scan",
+                            scan_source_regions(pd_client.as_ref(), keyspace.get_id()),
+                        )
+                        .await?;
+                    let initial_versions = regions
+                        .into_iter()
+                        .map(|(region, _)| SourceRegionVersion::from(region))
+                        .collect();
+                    deadline.remaining("online pack scheduling guard installation")?;
+                    pd_control.set_timeout(deadline.cap_timeout(
+                        config.timeout_pd_control.0,
+                        "online pack scheduling guard installation",
+                    )?);
+                    let (start, end) = ApiV2::get_keyspace_range_by_id(keyspace.get_id());
+                    // The shared guard constructor blocks on its runtime; keep it
+                    // off the asynchronous source-preparation workers.
+                    let scheduling_guard = tokio::task::spawn_blocking(move || {
+                        RestoreScheduleGuard::install(
+                            pd_control,
+                            &[(start.as_slice(), end.as_slice())],
+                            true,
+                            &runtime,
+                        )
+                    })
+                    .await
+                    .map_err(|err| -> Error { box_err!(err) })??;
+                    deadline.remaining("online pack source preparation completion")?;
+                    Ok(PreparedOnlinePackSource {
+                        keyspace,
+                        initial_versions,
+                        scheduling_guard,
+                    })
+                }
+            })
+            .buffered(config.online_snapshot_capture_concurrency)
+            .collect::<Vec<Result<_>>>()
+            .await
+            .into_iter()
+            .collect()
+    })
+}
+
+fn validate_captured_source_versions<M>(
+    baseline: &[SourceRegionVersion],
+    snapshots: &[OnlineSnapshotShard<M>],
+) -> Result<()> {
+    // Capture completes out of order, but every Region's payload has already
+    // been checked against its leader-local version and range.
+    let mut captured = snapshots
+        .iter()
+        .map(|snapshot| SourceRegionVersionRef::from(&snapshot.region))
+        .collect::<Vec<_>>();
+    captured.sort_unstable_by(|left, right| left.start_key.cmp(right.start_key));
+    validate_source_region_version_transition(baseline, &captured)
+}
+
+/// Packs live keyspaces at one common timestamp without reconstructing WAL or
+/// creating target keyspaces. Each published manifest is independently
+/// complete; a later keyspace's failure does not invalidate earlier published
+/// backups while their referenced source objects remain available. New files
+/// receive IDs from online PD and are written into the cluster DFS.
+/// Callers must exclude concurrent DFS GC until publication completes.
+///
+/// Captures Regions across all source keyspaces in streamed batches grouped by
+/// leader Store. Completed Regions survive partial failures; retries capture
+/// only uncovered ranges. Requires Store support for the V1 batch endpoint.
+pub fn pack_backups_from_online_snapshot_with_cfg<T>(
+    reporter: Arc<dyn ReportPackBackupStepTrait>,
+    cfg: PackConfig,
+    names: &[String],
+    mut config: RestoreConfig,
+    pd_client: Arc<dyn PdClient>,
+    master_key: Option<MasterKey>,
+    mut summarize: impl FnMut(PackedBackupMeta) -> T,
+) -> Result<Vec<T>> {
+    if names.is_empty() || !cfg.backup_name.is_empty() {
+        return Err(box_err!(
+            "online pack requires keyspaces and no backup_name"
+        ));
+    }
+    validate_online_snapshot_concurrency("capture", config.online_snapshot_capture_concurrency)?;
+    config.dfs = cfg.dfs.clone();
+    config.security = cfg.security;
+    let runtime = Arc::new(Runtime::new().map_err(|err| -> Error { box_err!(err) })?);
+    let dfs = kvengine::dfs::new_dfs_from_config(cfg.dfs);
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("online-pack-");
+    let work_dir = box_try!(match cfg.data_dir {
+        Some(parent) => builder.tempdir_in(parent),
+        None => builder.tempdir(),
+    });
+    let mut pd_control = PdControl::new(config.pd.clone(), pd_client.get_security_mgr())?;
+    pd_control.set_timeout(config.timeout_pd_control.0);
+    let deadline = RestoreDeadline::after(config.online_snapshot_attempt_timeout.0)?;
+    let sources = prepare_online_pack_sources(
+        names,
+        pd_client.clone(),
+        pd_control.clone(),
+        runtime.clone(),
+        &config,
+        deadline,
+    )?;
+    deadline.remaining("online pack timestamp selection")?;
+    let backup_ts = runtime
+        .block_on(deadline.run("online pack timestamp selection", async {
+            Ok(pd_client.get_tso().await?)
+        }))?
+        .into_inner();
+    let job_id = Uuid::new_v4();
+    let mut leases = Vec::new();
+    let result = (|| {
+        // Protect later keyspaces while earlier ones are materialized.
+        let lease_results = runtime.block_on(async {
+            stream::iter(&sources)
+                .map(|source| {
+                    deadline.run(
+                        "online pack GC lease acquisition",
+                        KeyspaceSafePointLease::acquire(
+                            pd_client.clone(),
+                            source.keyspace.get_id(),
+                            format!("online-pack-{job_id}"),
+                            backup_ts,
+                        ),
+                    )
+                })
+                .buffered(config.online_snapshot_capture_concurrency)
+                .collect::<Vec<_>>()
+                .await
+        });
+        // Partition every result so all successful leases reach cleanup below.
+        let (acquired, errors): (Vec<_>, Vec<_>) = lease_results.into_iter().partition_result();
+        leases = acquired;
+        if let Some(err) = errors.into_iter().next() {
+            return Err(err);
+        }
+        let security_manager = pd_client.get_security_mgr();
+        let client = box_try!(security_manager.http_client(hyper::Client::builder()));
+        reporter.report_step(PackBackupStep::CaptureOnlineSnapshot);
+        // Drain capture futures before releasing scheduling guards and GC
+        // leases, including on partial failure.
+        let captures = runtime.block_on(batch::capture_online_pack_sources(
+            sources,
+            &leases,
+            &pd_control,
+            &config,
+            batch::CaptureContext {
+                pd_client: pd_client.clone(),
+                security_manager: &security_manager,
+                client: &client,
+                branch_ts: backup_ts,
+                timeout: config.timeout_restore_snapshot.0,
+                deadline,
+                buffer: batch::CaptureBuffer::new(
+                    work_dir.path().join("captures"),
+                    config.online_pack_memtable_memory_limit.0,
+                )?,
+            },
+        ))?;
+        let mut backups = Vec::with_capacity(captures.len());
+        for ((keyspace, snapshots), safe_point) in captures.into_iter().zip(&leases) {
+            let output_prefix = crate::backup::packed_backup_prefixed(
+                &dfs.get_prefix(),
+                &format!("native/online/{job_id}/{}", keyspace.get_id()),
+            );
+            deadline.remaining("online pack materialization")?;
+            safe_point.check_healthy()?;
+            let keyspace_work_path = work_dir.path().join(keyspace.get_id().to_string());
+            let packed = materialize_online_pack(
+                snapshots,
+                &keyspace,
+                backup_ts,
+                &config,
+                pd_client.clone(),
+                dfs.clone(),
+                keyspace_work_path.clone(),
+                master_key.clone(),
+                &runtime,
+                reporter.as_ref(),
+                deadline,
+            )?;
+            // Reclaim this engine's cache before processing later keyspaces.
+            // Pending capture spills remain owned by the job directory.
+            box_try!(std::fs::remove_dir_all(keyspace_work_path));
+            safe_point.check_healthy()?;
+            if pd_client.load_keyspace_by_id(keyspace.get_id())? != keyspace {
+                return Err(box_err!(
+                    "source keyspace metadata changed during online pack"
+                ));
+            }
+            let packed = PackedBackupMeta {
+                copyable_path: format!(
+                    "{}/{output_prefix}/snapshot.packed.meta",
+                    dfs.get_storage_name()
+                ),
+                packed_content: packed,
+            };
+            reporter.report_step(PackBackupStep::CreateMeta);
+            let path = format!("{output_prefix}/snapshot.packed.meta");
+            let data = box_try!(packed.packed_content.write_to_bytes());
+            // A timed-out PUT may still publish. Shared cluster files must
+            // remain available even when the publication outcome is unknown.
+            runtime.block_on(async {
+                tokio::time::timeout(
+                    deadline.remaining("online pack manifest publication")?,
+                    dfs.put_object(path.clone(), data.into(), path.clone()),
+                )
+                .await
+                .map_err(|err| -> Error { box_err!(err) })??;
+                Result::Ok(())
+            })?;
+            fail::fail_point!("online_pack_after_manifest_publication", |_| {
+                Err(box_err!("injected online pack publication failure"))
+            });
+            deadline.remaining("online pack publication completion")?;
+            backups.push(summarize(packed));
+        }
+        Ok(backups)
+    })();
+    for lease in leases {
+        runtime.block_on(lease.close());
+    }
+    result
+}
+
 /// Creates a near-current branch from live source Region leader snapshots and
 /// feeds it into the common keyspace restore pipeline.
 #[allow(clippy::too_many_arguments)]
@@ -1160,9 +1515,162 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
 
 #[cfg(test)]
 mod tests {
+    use security::GetSecurityManager;
     use test_pd_client::TestPdClient;
 
     use super::*;
+
+    #[test]
+    fn test_online_pack_prepares_keyspaces_concurrently_with_bounded_guards() {
+        use std::{convert::Infallible, sync::atomic::AtomicUsize};
+
+        use hyper::{
+            Response, Server,
+            service::{make_service_fn, service_fn},
+        };
+        use test_pd_client::{KeyspaceInfo, KeyspaceInfoProvider, PdWrapper};
+
+        struct SourceKeyspaces;
+
+        impl KeyspaceInfoProvider for SourceKeyspaces {
+            fn get_all_keyspaces(&self) -> collections::HashMap<u32, KeyspaceInfo> {
+                [txn_types::NULL_KEYSPACE_ID, 1, 2, 3, 4, 5]
+                    .into_iter()
+                    .map(|id| {
+                        let is_null = id == txn_types::NULL_KEYSPACE_ID;
+                        (
+                            id,
+                            KeyspaceInfo {
+                                id,
+                                name: if is_null {
+                                    String::new()
+                                } else {
+                                    format!("ks{id}")
+                                },
+                                keyspace_level_gc_enabled: !is_null,
+                                is_active: true,
+                            },
+                        )
+                    })
+                    .collect()
+            }
+        }
+
+        let runtime = Arc::new(Runtime::new().unwrap());
+        let pd = PdWrapper::new_test(0, &Default::default(), Some(1));
+        pd.set_keyspace_info_provider_for_mock_pd(Some(Arc::new(SourceKeyspaces)));
+        let pd_client = pd.test_client().unwrap();
+        pd_client.set_bootstrap(true);
+        // Every source and its end boundary already has its own Region.
+        runtime.block_on(async {
+            for id in 1..=5 {
+                let (start, end) = ApiV2::get_keyspace_range_by_id(id);
+                let (region, leader) = source_region_with_version(
+                    id as u64,
+                    id as u64 + 5,
+                    &Key::from_raw(&start).into_encoded(),
+                    &Key::from_raw(&end).into_encoded(),
+                );
+                pd_client.add_region(&region);
+                pd_client
+                    .region_heartbeat(
+                        1,
+                        region,
+                        leader,
+                        pd_client::RegionStat::default(),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let installed = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let observed_peak = peak.clone();
+        let observed_installed = installed.clone();
+        let make_service = make_service_fn(move |_| {
+            let active = active.clone();
+            let peak = peak.clone();
+            let installed = installed.clone();
+            let barrier = barrier.clone();
+            async move {
+                Ok::<_, Infallible>(service_fn(move |request: Request<Body>| {
+                    let active = active.clone();
+                    let peak = peak.clone();
+                    let installed = installed.clone();
+                    let barrier = barrier.clone();
+                    async move {
+                        let body = hyper::body::to_bytes(request.into_body()).await.unwrap();
+                        let rule: pd_client::pd_control::LabelRule =
+                            serde_json::from_slice(&body).unwrap();
+                        assert_eq!(rule.labels[0].value, "deny");
+                        let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(current, Ordering::SeqCst);
+                        // Serial guard installation cannot pass this barrier.
+                        let overlapped =
+                            tokio::time::timeout(Duration::from_secs(3), barrier.wait())
+                                .await
+                                .is_ok();
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        if overlapped {
+                            installed.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(if overlapped { 200 } else { 500 })
+                                .body(Body::from(r#""ok""#))
+                                .unwrap(),
+                        )
+                    }
+                }))
+            }
+        });
+        let server = runtime.spawn(async move {
+            Server::from_tcp(listener)
+                .unwrap()
+                .serve(make_service)
+                .await
+                .unwrap();
+        });
+        let mut pd_control = PdControl::new(
+            pd_client::Config::new(vec![format!("http://{address}")]),
+            pd_client.get_security_mgr(),
+        )
+        .unwrap();
+        pd_control.set_timeout(Duration::from_secs(5));
+        let names = [3, 1, 4, 2].map(|id| format!("ks{id}"));
+        let config = RestoreConfig {
+            online_snapshot_capture_concurrency: 2,
+            ..RestoreConfig::default_for_test()
+        };
+        let sources = prepare_online_pack_sources(
+            &names,
+            pd_client,
+            pd_control,
+            runtime.clone(),
+            &config,
+            RestoreDeadline::after(Duration::from_secs(10)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(observed_peak.load(Ordering::SeqCst), 2);
+        assert_eq!(observed_installed.load(Ordering::SeqCst), 4);
+        for (source, id) in sources.iter().zip([3, 1, 4, 2]) {
+            assert_eq!(source.keyspace.get_id(), id);
+            assert_eq!(source.initial_versions.len(), 1);
+            assert_eq!(source.initial_versions[0].id, id as u64);
+            assert_eq!(source.initial_versions[0].version, id as u64 + 5);
+            source.scheduling_guard.check_healthy().unwrap();
+        }
+        drop(sources);
+        server.abort();
+    }
 
     #[test]
     fn test_online_snapshot_concurrency_must_be_positive() {
@@ -1236,6 +1744,38 @@ mod tests {
             .iter()
             .map(|(region, _)| SourceRegionVersion::from(region))
             .collect()
+    }
+
+    #[test]
+    fn test_online_pack_validates_unordered_capture_versions_against_baseline() {
+        let baseline = versions(&[
+            source_region_with_version(1, 7, b"a", b"m"),
+            source_region_with_version(2, 11, b"m", b"z"),
+        ]);
+        let snapshot = |(region, leader)| OnlineSnapshotShard::<Vec<u8>> {
+            region,
+            leader,
+            change_set: ChangeSet::default(),
+            mem_table_data: vec![],
+        };
+        // Capture order is arbitrary; valid split children remain acceptable.
+        let mut captured = vec![
+            snapshot(source_region_with_version(2, 11, b"m", b"z")),
+            snapshot(source_region_with_version(1, 8, b"f", b"m")),
+            snapshot(source_region_with_version(3, 8, b"a", b"f")),
+        ];
+        validate_captured_source_versions(&baseline, &captured).unwrap();
+
+        // A RestoreShard reflected in any capture must fail without consulting PD
+        // again.
+        captured[0].region.mut_region_epoch().set_version(12);
+        let err = validate_captured_source_versions(&baseline, &captured).unwrap_err();
+        assert!(err.to_string().contains("RestoreShard"), "{err:?}");
+        assert!(err.to_string().contains("Region 2:12"), "{err:?}");
+
+        captured.pop();
+        validate_captured_source_versions(&baseline, &captured)
+            .expect_err("incomplete captured coverage");
     }
 
     #[test]

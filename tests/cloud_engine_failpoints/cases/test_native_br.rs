@@ -2034,3 +2034,342 @@ fn put(k: Vec<u8>, v: Vec<u8>) -> Mutation {
     m.set_value(v);
     m
 }
+
+#[test]
+fn test_online_pack_batch_retries_only_holes_after_split() {
+    run_online_pack_batch_hole_retry(true, 1);
+}
+
+#[test]
+fn test_online_pack_batch_retries_only_holes_after_leader_transfer() {
+    run_online_pack_batch_hole_retry(false, 1);
+}
+
+#[test]
+fn test_online_pack_batch_preserves_captures_when_dense_holes_trigger_coarse_scans() {
+    run_online_pack_batch_hole_retry(true, 3);
+}
+
+fn run_online_pack_batch_hole_retry(split: bool, regions_per_keyspace: usize) {
+    use native_br::{
+        online_snapshot::pack_backups_from_online_snapshot_with_cfg,
+        packing::{PackConfig, ReportPackBackupStepTrait},
+    };
+
+    struct Reporter;
+    impl ReportPackBackupStepTrait for Reporter {}
+
+    let runtime = Runtime::new().unwrap();
+    let _enter = runtime.enter();
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("online_pack_batch_");
+    let node_count = if split { 1 } else { 3 };
+    let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(node_count), |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.rfengine.lightweight_backup = false;
+        conf.raft_store.enable_inner_key_offset = true;
+    })
+    .build();
+    cluster.wait_region_replicated(&[], node_count);
+    let mut client = cluster.new_client();
+    for id in [1, 2] {
+        runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+            id,
+            format!("ks{id}"),
+            &Default::default(),
+            false,
+        ));
+        client.split_keyspace(id);
+        for region in 1..regions_per_keyspace {
+            client.split(&i_to_keyspace_key(id)(region * 8));
+        }
+        client.put_kv(0..32, i_to_keyspace_key(id), |_| vec![id as u8; 64]);
+        cluster.wait_region_replicated(&i_to_keyspace_key(id)(0), node_count);
+    }
+    let first_region = cluster
+        .get_pd_client()
+        .get_region(&i_to_keyspace_key(1)(0))
+        .unwrap();
+    let initial_store = cluster
+        .leader_of_region(first_region.get_id())
+        .unwrap()
+        .get_store_id();
+    if !split {
+        // Put both keyspaces on one Store to verify cross-keyspace batching.
+        let region = cluster
+            .get_pd_client()
+            .get_region(&i_to_keyspace_key(2)(0))
+            .unwrap();
+        let peer = region
+            .get_peers()
+            .iter()
+            .find(|peer| peer.get_store_id() == initial_store)
+            .unwrap()
+            .clone();
+        cluster.transfer_leader(region.get_id(), peer);
+    }
+    let control = TestPdControlServer::start(&runtime, cluster.get_pd_client(), |_| None);
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let region_count = Arc::new(AtomicUsize::new(0));
+    let requests = request_count.clone();
+    let regions = region_count.clone();
+    let _counters = FailpointGuard::new()
+        .cfg_callback("online_snapshot_batch_request", move || {
+            requests.fetch_add(1, Ordering::SeqCst);
+        })
+        .cfg_callback("online_snapshot_batch_region_start", move || {
+            regions.fetch_add(1, Ordering::SeqCst);
+        });
+    let _failure = FailpointGuard::new().cfg(
+        "online_snapshot_batch_region",
+        &format!("{regions_per_keyspace}*return"),
+    );
+    let (at_hole, _pause) = cfg_notify_once("online_snapshot_batch_before_hole_discovery");
+    let config = RestoreConfig {
+        pd: pd_client::Config::new(vec![control.endpoint().to_owned()]),
+        online_snapshot_attempt_timeout: ReadableDuration::secs(120),
+        ..RestoreConfig::default_for_test()
+    };
+    let pd_client = cluster.get_pd_client();
+    let pack_config = PackConfig {
+        dfs: dfs_config,
+        ..Default::default()
+    };
+    let backup = thread::spawn(move || {
+        pack_backups_from_online_snapshot_with_cfg(
+            Arc::new(Reporter),
+            pack_config,
+            &["ks1".into(), "ks2".into()],
+            config,
+            pd_client,
+            None,
+            std::convert::identity,
+        )
+    });
+    let resume = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), at_hole)
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    // Change both sources after half of the captures fail. Successful parent
+    // snapshots must survive broader scans even when they have since split.
+    for id in [1, 2] {
+        if split {
+            for region in 0..regions_per_keyspace {
+                client.split(&i_to_keyspace_key(id)(region * 8 + 4));
+            }
+        } else {
+            let region = cluster
+                .get_pd_client()
+                .get_region(&i_to_keyspace_key(id)(0))
+                .unwrap();
+            let peer = region
+                .get_peers()
+                .iter()
+                .find(|peer| peer.get_store_id() != initial_store)
+                .unwrap()
+                .clone();
+            cluster.transfer_leader(region.get_id(), peer);
+        }
+    }
+    resume.send(()).unwrap();
+    let backups = backup.join().unwrap().unwrap();
+    assert_eq!(backups.len(), 2);
+    assert_eq!(
+        backups
+            .iter()
+            .map(|backup| backup.packed_content.get_shards().len())
+            .sum::<usize>(),
+        (if split { 3 } else { 2 }) * regions_per_keyspace
+    );
+    assert_eq!(request_count.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        region_count.load(Ordering::SeqCst),
+        (if split { 4 } else { 3 }) * regions_per_keyspace
+    );
+    drop(_pause);
+    drop(_failure);
+    drop(_counters);
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_worker_online_pack_backup_restores_without_unpack() {
+    let runtime = Runtime::new().unwrap();
+    let _enter = runtime.enter();
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("online_pack_worker_");
+    let dfs = new_dfs_from_config(dfs_config.clone());
+    let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(3), |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.rfengine.lightweight_backup = false;
+        conf.raft_store.enable_inner_key_offset = true;
+    })
+    .build();
+    cluster.wait_region_replicated(&[], 3);
+    let mut client = cluster.new_client();
+    for id in [1, 2, 3] {
+        runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+            id,
+            format!("ks{id}"),
+            &Default::default(),
+            false,
+        ));
+        client.split_keyspace(id);
+    }
+    for id in [1, 2] {
+        client.put_kv(0..32, i_to_keyspace_key(id), |_| vec![id as u8; 64]);
+    }
+    let control = TestPdControlServer::start(&runtime, cluster.get_pd_client(), |name| {
+        name.strip_prefix("ks").and_then(|id| id.parse().ok())
+    });
+    cluster.start_tikv_workers(
+        alloc_node_id_vec(1),
+        TikvWorkerOptions {
+            pd_control_endpoints: Some(vec![control.endpoint().to_owned()]),
+            ..Default::default()
+        },
+    );
+    let api = NativeBrSvcClient::new(
+        cluster.get_pd_client().get_cluster_id().unwrap(),
+        cluster.tikv_worker_endpoints(),
+        Arc::new(SecurityManager::default()),
+    )
+    .unwrap();
+
+    // The worker publishes a complete single-keyspace manifest for each source.
+    // Packing must validate capture epochs without a second source-file dump.
+    let no_source_file_refs =
+        FailpointGuard::new().cfg("online_snapshot_source_file_refs_request", "return");
+    block_on(api.online_pack_backup(100, &["ks1", "ks2"])).unwrap();
+    let packed = TryWaiter::timeout(60)
+        .interval_dur(Duration::from_millis(100))
+        .try_wait_result(|| {
+            let task = block_on(api.get_task_status(100)).unwrap();
+            match task.state() {
+                TaskState::Done { info } => {
+                    Ok(serde_json::from_value::<Vec<PackedBackupView>>(info.clone()).unwrap())
+                }
+                TaskState::Error { error } => panic!("online pack failed: {}", error),
+                _ => Err("packing"),
+            }
+        })
+        .unwrap();
+    drop(no_source_file_refs);
+    assert_eq!(packed.len(), 2);
+    assert_eq!(packed[0].backup_ts, packed[1].backup_ts);
+    assert!(block_on(
+        all_dfs_workers_match(&cluster, |s| !s.enabled && !s.running)
+    ));
+
+    // The restore task must bypass all unpack steps and preserve the source.
+    let direct_checks = Arc::new(AtomicUsize::new(0));
+    let observed_checks = direct_checks.clone();
+    let direct_check_guard =
+        FailpointGuard::new().cfg_callback("packed_backup_direct_restore_check", move || {
+            observed_checks.fetch_add(1, Ordering::SeqCst);
+        });
+    block_on(api.restore_packed_backup(101, &packed[0].path, "ks3", None)).unwrap();
+    TryWaiter::timeout(60)
+        .interval_dur(Duration::from_millis(100))
+        .must_wait(
+            || {
+                let task = block_on(api.get_task_status(101)).unwrap();
+                assert!(
+                    !matches!(task.state(), TaskState::Error { .. }),
+                    "{:?}",
+                    task.state()
+                );
+                if !task.state().is_done() {
+                    return false;
+                }
+                let history = serde_json::to_string(&task).unwrap();
+                assert!(!history.contains("AllocateNewIds"), "{}", history);
+                assert!(!history.contains("MoveTableFiles"), "{}", history);
+                true
+            },
+            || "online packed restore did not finish".to_owned(),
+        );
+    assert_eq!(direct_checks.load(Ordering::SeqCst), 1);
+    drop(direct_check_guard);
+    let read_ts = client.get_ts().into_inner();
+    for id in [1, 3] {
+        for key in 0..32 {
+            assert_eq!(
+                client
+                    .get_key_version(&i_to_keyspace_key(id)(key), read_ts)
+                    .unwrap(),
+                Some(vec![1; 64]),
+            );
+        }
+    }
+
+    // Failure after publication leaves a readable manifest and its shared files.
+    let publication_failure =
+        FailpointGuard::new().cfg("online_pack_after_manifest_publication", "return");
+    block_on(api.online_pack_backup(102, &["ks1", "ks2"])).unwrap();
+    TryWaiter::timeout(60)
+        .interval_dur(Duration::from_millis(100))
+        .must_wait(
+            || {
+                matches!(
+                    block_on(api.get_task_status(102)).unwrap().state(),
+                    TaskState::Error { .. }
+                )
+            },
+            || "publication failure was not reported".to_owned(),
+        );
+    drop(publication_failure);
+    let (objects, _) = dfs
+        .list_objects("", Some("packed_backup/native/online/"), Some(1000))
+        .unwrap();
+    let manifests = objects
+        .into_iter()
+        .filter(|o| o.key.ends_with("snapshot.packed.meta"))
+        .collect::<Vec<_>>();
+    assert_eq!(manifests.len(), 3);
+    for object in manifests {
+        let bytes = runtime
+            .block_on(dfs.get_object(object.key.clone(), object.key, Default::default()))
+            .unwrap();
+        let manifest: kvenginepb::PackedBackup = protobuf::parse_from_bytes(&bytes).unwrap();
+        for file in &manifest.content_file_refs {
+            assert!(
+                runtime
+                    .block_on(dfs.exist(file.file_abs_path.clone(), file.file_abs_path.clone()))
+                    .unwrap()
+            );
+        }
+    }
+
+    // A body larger than the URI limit is accepted over HTTP. These names do
+    // not exist, so source discovery fails after the request becomes a task.
+    let names = (0..2000)
+        .map(|id| format!("keyspace-{id:056}"))
+        .collect::<Vec<_>>();
+    let keyspaces = names.iter().map(String::as_str).collect::<Vec<_>>();
+    assert!(serde_json::to_vec(&keyspaces).unwrap().len() > u16::MAX as usize);
+    block_on(api.online_pack_backup(103, &keyspaces)).unwrap();
+    TryWaiter::timeout(30)
+        .interval_dur(Duration::from_millis(100))
+        .must_wait(
+            || {
+                let task = block_on(api.get_task_status(103)).unwrap();
+                match task.state() {
+                    TaskState::Error { error } => {
+                        assert!(error.contains("keyspace not found"), "{}", error);
+                        true
+                    }
+                    state => {
+                        assert!(!state.is_done(), "unexpected success: {:?}", state);
+                        false
+                    }
+                }
+            },
+            || "large JSON request did not reach source discovery".to_owned(),
+        );
+    cluster.stop();
+    drop(control);
+    drop(dfs);
+    oss.shutdown();
+}

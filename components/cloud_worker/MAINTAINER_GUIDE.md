@@ -921,6 +921,34 @@ backed-up PD metadata and reports sizes only for `ENABLED` keyspaces. Metadata
 records that cannot be parsed are omitted, and each backup's details reports
 their number as `skipped_keyspace_count`.
 
+`PUT /api/v1/x/task/pack_backup/<id>` accepts a JSON body containing
+`{"pack_mode":"online_snapshot","keyspaces":["ks1","ks2"]}` so thousand-keyspace
+requests do not depend on URI length limits. The body is limited to 1 MiB,
+including streamed requests; larger bodies return HTTP 413. Task IDs come from
+the URL, and nonempty body parameters cannot be combined with query parameters.
+Empty bodies and `{}` retain the legacy query interface. Pack parameters are
+validated before task creation; execution borrows the validated keyspace names.
+The request creates one independently restorable manifest per live keyspace at
+a common PD timestamp. It rejects `backup_name` and storage overrides because
+newly flushed files belong to the live physical cluster. The result is an array of
+packed-backup views; legacy single-keyspace backup packing keeps its existing
+response. Preparation, GC-lease acquisition, and retry scans across keyspaces
+use `online-snapshot-capture-concurrency`. Capture runs one concurrent task per
+leader Store, with serial batches combining Regions from all sources. Retries
+retain completed snapshots and rediscover only uncovered ranges. Stores must
+support the V1 batch capture endpoint.
+`native-br.online-pack-memtable-memory-limit` bounds retained memtable allocations
+per request (default 1 GiB); captures exceeding it spill to local temporary files.
+Zero spills every capture. Receive/decode buffers and engine memory are additional.
+Materialization flushes each Region before loading the next, then resolves
+cross-Region transactions after the keyspace is fully installed.
+The restore-packed task skips unpack
+when the manifest's physical cluster and complete canonical file references
+match local DFS; other manifests retain the normal unpack path. The eligibility
+check runs on a blocking worker once and transfers the validated manifest into
+restore without cloning or rechecking its file references. Scheduling DFS
+GC separately from online packing is the caller's responsibility.
+
 The actual parameters are in code and may evolve.
 The key correctness points are in the restore state machine.
 
