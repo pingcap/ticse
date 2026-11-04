@@ -336,12 +336,6 @@ lazy_static! {
             "Bucketed histogram of store write task size of raft writebatch.",
             exponential_buckets(8.0, 2.0, 24).unwrap()
         ).unwrap();
-    pub static ref STORE_WRITE_KVDB_DURATION_HISTOGRAM: Histogram =
-        register_histogram!(
-            "tikv_raftstore_store_write_kvdb_duration_seconds",
-            "Bucketed histogram of store write kv db duration.",
-            exponential_buckets(0.00001, 2.0, 26).unwrap()
-        ).unwrap();
     pub static ref STORE_WRITE_RAFTDB_DURATION_HISTOGRAM: Histogram =
         register_histogram!(
             "tikv_raftstore_store_write_raftdb_duration_seconds",
