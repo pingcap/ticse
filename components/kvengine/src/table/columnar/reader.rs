@@ -70,8 +70,8 @@ use crate::{
         blobtable::BlobTables,
         columnar::{
             columnar::{
-                Block, ColumnBuffer, ColumnMeta, ColumnarFile, TableMeta, decompress_pack,
-                get_fixed_size,
+                Block, ColumnBuffer, ColumnMeta, ColumnarFile, TableMeta, check_pack_size,
+                decompress_pack, get_fixed_size,
             },
             get_primary_key,
         },
@@ -562,7 +562,13 @@ impl ColumnarColumnReader {
             self.row_idx_in_pack = row_idx;
             return Ok(());
         }
+        if row_idx > self.col_meta.rows() {
+            return Err(table::Error::InvalidFileSize);
+        }
         if self.pack_row_start <= row_idx && row_idx < self.pack_row_end {
+            if row_idx - self.pack_row_start >= self.pack_buffer.length() {
+                return Err(table::Error::InvalidFileSize);
+            }
             self.row_idx_in_pack = row_idx - self.pack_row_start;
             return Ok(());
         }
@@ -575,9 +581,15 @@ impl ColumnarColumnReader {
             .col_meta
             .pack_offsets
             .search_pack_idx(from_pack_idx, row_idx as u32);
-        self.load_pack(pack_idx).await?;
-        if row_idx >= self.pack_row_start {
-            self.row_idx_in_pack = row_idx - self.pack_row_start;
+        if self.load_pack(pack_idx).await? {
+            // A filtered pack advances to its end without materializing rows.
+            return Ok(());
+        }
+        self.row_idx_in_pack = row_idx
+            .checked_sub(self.pack_row_start)
+            .ok_or(table::Error::InvalidFileSize)?;
+        if self.row_idx_in_pack > self.pack_buffer.length() {
+            return Err(table::Error::InvalidFileSize);
         }
         Ok(())
     }
@@ -615,7 +627,11 @@ impl ColumnarColumnReader {
         let mut first_row_idx = None;
         let num_packs = self.col_meta.pack_offsets.num_packs();
         while read_row < limit {
-            let remain = self.pack_buffer.length() - self.row_idx_in_pack;
+            let remain = self
+                .pack_buffer
+                .length()
+                .checked_sub(self.row_idx_in_pack)
+                .ok_or(table::Error::InvalidFileSize)?;
             if remain == 0 {
                 let next_pack_idx = self.pack_idx + 1;
                 if next_pack_idx >= num_packs {
@@ -676,6 +692,9 @@ impl ColumnarColumnReader {
         }
         let ((pack_start, pack_row_start), (pack_end, pack_row_end)) =
             self.col_meta.get_pack_offset(pack_idx);
+        let expected_rows = pack_row_end
+            .checked_sub(pack_row_start)
+            .ok_or(table::Error::InvalidFileSize)? as usize;
         if let Some(packs_filter) = &self.packs_filter {
             // If the pack is not support filter, result is Unknown, treat it as Some.
             if packs_filter[pack_idx] == FilterOpResult::None {
@@ -688,14 +707,26 @@ impl ColumnarColumnReader {
                 return Ok(true);
             }
         }
-        self.pack_loader
+        self.pack_buffer.reset();
+        if let Err(err) = self
+            .pack_loader
             .load_pack(
                 &mut self.pack_buffer,
                 pack_start,
                 pack_end,
                 &mut self.decryption_buf,
             )
-            .await?;
+            .await
+        {
+            self.pack_buffer.reset();
+            return Err(err);
+        }
+        // Metadata only declares the row space. Verify the decoded pack before
+        // using that declaration to position any ordinary or late-read cursor.
+        if self.pack_buffer.length() != expected_rows {
+            self.pack_buffer.reset();
+            return Err(table::Error::InvalidFileSize);
+        }
         // Count only successful physical loads; cache hits and filtered packs
         // do not contribute to late-materialization read statistics.
         self.loaded_packs = self.loaded_packs.saturating_add(1);
@@ -703,6 +734,7 @@ impl ColumnarColumnReader {
         self.pack_idx = pack_idx;
         self.pack_row_start = pack_row_start as usize;
         self.pack_row_end = pack_row_end as usize;
+        self.row_idx_in_pack = 0;
         Ok(false)
     }
 }
@@ -1253,7 +1285,13 @@ impl PackLoader {
         pack_end_offset: u32,
         decryption_buf: &mut Vec<u8>,
     ) -> crate::table::Result<()> {
-        let length = (pack_end_offset - pack_offset) as usize;
+        let length = pack_end_offset
+            .checked_sub(pack_offset)
+            .ok_or(table::Error::InvalidFileSize)? as usize;
+        check_pack_size(length)?;
+        if u64::from(pack_end_offset) > self.file.size() {
+            return Err(table::Error::InvalidFileSize);
+        }
         if let Some(encryption_key) = self.encryption_key.clone() {
             decryption_buf.resize(length, 0);
             if self.file.is_sync() {
@@ -1289,8 +1327,10 @@ impl PackLoader {
                 self.read_from_segment_cache(None, pack_offset).await?;
             }
         }
-        decompress_pack(&self.compressed_buf, &mut self.uncompressed_buf);
-        col_buf.parse(&self.uncompressed_buf);
+        decompress_pack(&self.compressed_buf, &mut self.uncompressed_buf)?;
+        if !col_buf.parse(&self.uncompressed_buf)?.is_empty() {
+            return Err(table::Error::InvalidFileSize);
+        }
         Ok(())
     }
 }

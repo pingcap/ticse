@@ -1184,6 +1184,11 @@ Why:
   each table shares one 64 MiB budget for encoded metadata, column descriptors,
   and decompression. Fixed-width columns align packs with the handle column;
   variable-width columns may have different pack boundaries but equal row counts.
+- Each data pack is limited to 64 MiB both on disk and after decompression.
+  Check lengths before allocating or reading, and propagate CRC, codec and
+  buffer-framing errors. Pack offsets only declare row counts: compare each
+  decoded pack's actual rows with its metadata interval before positioning a
+  normal or late-read cursor. Reject cursor bounds violations as errors.
 - Installation and compaction that relies on LSM levels must load files through
   `ColumnarFile::open_for_level`: L0/L1 require `snap_ver` for version ordering,
   including on cache hits. L2 may omit it; generic `open` cannot require it.

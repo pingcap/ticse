@@ -78,6 +78,18 @@ pub const COLUMNAR_MAGIC: u32 = 0xc01e32ae;
 // allocating. Data packs are governed separately by the columnar reader.
 pub(crate) const MAX_COLUMNAR_METADATA_SIZE: usize = 64 * 1024 * 1024;
 
+// Bound both the encoded read and the decoded contents of a single data pack.
+// The minimum is a size prefix, a nonempty LZ4 block, compression tag, and CRC.
+pub(crate) const MAX_COLUMNAR_PACK_SIZE: usize = 64 * 1024 * 1024;
+const MIN_COLUMNAR_PACK_SIZE: usize = 4 + 1 + 1 + 4;
+
+pub(crate) fn check_pack_size(size: usize) -> Result<()> {
+    if !(MIN_COLUMNAR_PACK_SIZE..=MAX_COLUMNAR_PACK_SIZE).contains(&size) {
+        return Err(Error::InvalidFileSize);
+    }
+    Ok(())
+}
+
 pub(crate) fn check_metadata_size(size: usize) -> Result<()> {
     if size > MAX_COLUMNAR_METADATA_SIZE {
         return Err(Error::InvalidFileSize);
@@ -286,6 +298,8 @@ impl TableMeta {
             buf = remained;
             let id =
                 i32::try_from(col.col_info.get_column_id()).map_err(|_| Error::InvalidFileSize)?;
+            // These are declared row counts. The reader also checks each loaded
+            // pack's actual row count before positioning a cursor in it.
             if id == HANDLE_COL_ID
                 || is_version_column(id as i64)
                 || col.rows() != handle_column.rows()
@@ -304,7 +318,7 @@ impl TableMeta {
             handle_column.fixed_size,
             handle_column.nullable,
         );
-        let remain = handle_index_buf.parse_metadata(&uncompressed_buf)?;
+        let remain = handle_index_buf.parse(&uncompressed_buf)?;
         let num_packs = handle_column.pack_offsets.num_packs();
         let handle_count = handle_index_buf.length();
         if !remain.is_empty() || !(num_packs..=num_packs + 1).contains(&handle_count) {
@@ -744,7 +758,7 @@ impl ColumnMeta {
             }
             let uncompressed = decompress_metadata_pack(min_max_buf, decompression_budget)?;
             let mut min_max = MinMaxIndex::new(col_id, fixed_size, nullable);
-            let remain = min_max.min_max.parse_metadata(&uncompressed)?;
+            let remain = min_max.min_max.parse(&uncompressed)?;
             let num_packs = pack_offsets.num_packs();
             if min_max.min_max.length() != num_packs * 2 || remain.len() != num_packs * 2 {
                 return Err(Error::InvalidFileSize);
@@ -854,8 +868,10 @@ impl PackOffsets {
         for _ in 0..offsets_len {
             row_offsets.push(buf.get_u32_le());
         }
-        if offsets.windows(2).any(|w| w[0] >= w[1])
-            || row_offsets[0] != 0
+        if offsets.windows(2).any(|w| {
+            w[1].checked_sub(w[0])
+                .is_none_or(|len| check_pack_size(len as usize).is_err())
+        }) || row_offsets[0] != 0
             || row_offsets.windows(2).any(|w| w[0] >= w[1])
         {
             return None;
@@ -1829,34 +1845,9 @@ impl ColumnBuffer {
         }
     }
 
-    pub(crate) fn parse<'a>(&mut self, mut uncompressed_pack: &'a [u8]) -> &'a [u8] {
-        self.kind = ColumnBufferKind::Materialized;
-        let _pack_format = uncompressed_pack.get_u16();
-        let _encoding_type = uncompressed_pack.get_u16();
-        let length = uncompressed_pack.get_u32_le() as usize;
-        let data_end_offset = if self.fixed_size == 0 {
-            self.offsets.truncate(0);
-            let offsets_end_idx = (length + 1) * 4;
-            let offsets = bytemuck::cast_slice(&uncompressed_pack[..offsets_end_idx]);
-            self.offsets.extend_from_slice(offsets);
-            uncompressed_pack = &uncompressed_pack[offsets_end_idx..];
-            self.offsets.last().copied().unwrap() as usize
-        } else {
-            length * self.fixed_size
-        };
-        self.data_buf.truncate(0);
-        self.data_buf
-            .extend_from_slice(&uncompressed_pack[..data_end_offset]);
-        uncompressed_pack = &uncompressed_pack[data_end_offset..];
-        if self.nullable {
-            self.nulls.truncate(0);
-            self.nulls.extend_from_slice(&uncompressed_pack[..length]);
-            uncompressed_pack = &uncompressed_pack[length..]
-        }
-        uncompressed_pack
-    }
-
-    fn parse_metadata<'a>(&mut self, mut buf: &'a [u8]) -> Result<&'a [u8]> {
+    /// Parses the shared data/index buffer format, checking framing before use.
+    pub(crate) fn parse<'a>(&mut self, mut buf: &'a [u8]) -> Result<&'a [u8]> {
+        self.reset();
         let header = take_bytes(&mut buf, 4)?;
         if (&header[..2]).get_u16_le() != PACK_FORMAT
             || (&header[2..]).get_u16_le() != ENCODING_TYPE_NONE
@@ -2526,22 +2517,32 @@ pub(crate) fn get_primary_key(col_info: &ColumnInfo) -> bool {
     col_info.flag().contains(FieldTypeFlag::PRIMARY_KEY)
 }
 
-fn decompress_metadata_pack(mut buf: &[u8], remaining: &mut usize) -> Result<AVec<u8>> {
+fn decompress_metadata_pack(buf: &[u8], remaining: &mut usize) -> Result<AVec<u8>> {
+    let mut out = avec![];
+    decompress_pack_with_limit(buf, &mut out, *remaining)?;
+    *remaining -= out.len();
+    Ok(out)
+}
+
+pub(crate) fn decompress_pack(buf: &[u8], out_buf: &mut AVec<u8>) -> Result<()> {
+    decompress_pack_with_limit(buf, out_buf, MAX_COLUMNAR_PACK_SIZE)
+}
+
+fn decompress_pack_with_limit(mut buf: &[u8], out_buf: &mut AVec<u8>, limit: usize) -> Result<()> {
+    check_pack_size(buf.len())?;
     let checksum_offset = buf.len().checked_sub(4).ok_or(Error::InvalidFileSize)?;
     let checksum = (&buf[checksum_offset..]).get_u32_le();
     buf = &buf[..checksum_offset];
     if crc32fast::hash(buf) != checksum {
-        return Err(Error::InvalidChecksum("columnar metadata pack".into()));
+        return Err(Error::InvalidChecksum("columnar pack".into()));
     }
     let (&compression_type, payload) = buf.split_last().ok_or(Error::InvalidFileSize)?;
     if compression_type != LZ4_COMPRESSION {
-        return Err(Error::Other(
-            "unsupported columnar metadata compression".into(),
-        ));
+        return Err(Error::Other("unsupported columnar compression".into()));
     }
     buf = payload;
     let decompressed_len = read_u32(&mut buf)? as usize;
-    if decompressed_len > *remaining {
+    if decompressed_len > limit {
         return Err(Error::InvalidFileSize);
     }
     // LZ4 cannot expand a block by more than 255 bytes per encoded byte.
@@ -2549,34 +2550,13 @@ fn decompress_metadata_pack(mut buf: &[u8], remaining: &mut usize) -> Result<AVe
     if decompressed_len > buf.len().saturating_mul(255) {
         return Err(Error::InvalidFileSize);
     }
-    let mut out = avec![0; decompressed_len];
-    let actual_len = lz4::block::decompress_to_buffer(buf, Some(decompressed_len as i32), &mut out)
-        .map_err(|e| Error::Other(format!("invalid columnar metadata compression: {e}")))?;
+    out_buf.resize(decompressed_len, 0);
+    let actual_len = lz4::block::decompress_to_buffer(buf, Some(decompressed_len as i32), out_buf)
+        .map_err(|e| Error::Other(format!("invalid columnar compression: {e}")))?;
     if actual_len != decompressed_len {
         return Err(Error::InvalidFileSize);
     }
-    *remaining -= actual_len;
-    Ok(out)
-}
-
-pub(crate) fn decompress_pack(mut compressed_pack: &[u8], out_buf: &mut AVec<u8>) {
-    let check_sum_offset = compressed_pack.len() - 4;
-    let checksum = (&compressed_pack[check_sum_offset..]).get_u32_le();
-    compressed_pack = &compressed_pack[..check_sum_offset];
-    if crc32fast::hash(compressed_pack) != checksum {
-        panic!("checksum mismatch");
-    }
-    let last_offset = compressed_pack.len() - 1;
-    let compression_type = compressed_pack[last_offset];
-    compressed_pack = &compressed_pack[..last_offset];
-    if compression_type == LZ4_COMPRESSION {
-        let decompressed_len = compressed_pack.get_u32_le() as usize;
-        out_buf.resize(decompressed_len, 0);
-        lz4::block::decompress_to_buffer(compressed_pack, Some(decompressed_len as i32), out_buf)
-            .unwrap();
-    } else {
-        panic!("unsupported compression type");
-    }
+    Ok(())
 }
 
 pub(crate) fn compress_pack(uncompressed_buf: &[u8], compressed_buf: &mut Vec<u8>) -> Vec<u8> {

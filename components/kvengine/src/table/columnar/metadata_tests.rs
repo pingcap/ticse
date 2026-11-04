@@ -15,13 +15,15 @@
 use std::sync::Mutex;
 
 use bytes::Bytes;
+use futures::executor::block_on;
 use proptest::{arbitrary::any, collection::vec, proptest};
 
 use super::*;
 use crate::table::{
     add_property,
     columnar::{
-        ColumnarFileBuilder, ColumnarTableBuildOptions, ColumnarTableBuilder,
+        ColumnarColumnReader, ColumnarFileBuilder, ColumnarReader, ColumnarTableBuildOptions,
+        ColumnarTableBuilder, ColumnarTableReader, LateColumnAccessor, LateReadSlot,
         reader::tests::new_schema,
     },
     file::{FileMmapGuard, InMemFile, MmapData},
@@ -93,6 +95,206 @@ fn replace_properties(data: &[u8], props: &[u8]) -> Vec<u8> {
     footer.properties_size = props.len() as u32;
     footer.write_to(&mut out);
     out
+}
+
+fn column_positions(data: &[u8]) -> Vec<usize> {
+    let (_, _, _, offsets) = layout(data);
+    let mut buf = &data[offsets.index_offset() as usize..];
+    let stored_columns = read_u32(&mut buf).unwrap() - 1;
+    (0..stored_columns)
+        .map(|_| {
+            let position = data.len() - buf.len();
+            buf = parse_column_meta(buf).unwrap().1;
+            position
+        })
+        .collect()
+}
+
+fn replace_row_offsets(data: &mut [u8], fixed: &[u32], variable: &[u32]) {
+    for position in column_positions(data) {
+        let (column, _) = parse_column_meta(&data[position..]).unwrap();
+        let rows =
+            if column.fixed_size == 0 && column.col_info.get_column_id() != HANDLE_COL_ID as i64 {
+                variable
+            } else {
+                fixed
+            };
+        assert_eq!(rows.len(), column.pack_offsets.offsets.len());
+        let start = position + 4 + rows.len() * 4;
+        for (bytes, row) in data[start..start + rows.len() * 4]
+            .chunks_exact_mut(4)
+            .zip(rows)
+        {
+            bytes.copy_from_slice(&row.to_le_bytes());
+        }
+    }
+}
+
+#[test]
+fn test_columnar_metadata_pack_ranges_reject_short_and_truncated_reads() {
+    for common in [false, true] {
+        let data = valid_file(common, 2);
+        let (_, _, _, offsets) = layout(&data);
+        for position in column_positions(&data) {
+            let (column, _) = parse_column_meta(&data[position..]).unwrap();
+            let start = column.pack_offsets.offsets[0];
+            let end = column.pack_offsets.offsets[1];
+            for short in [true, false] {
+                let mut bad = data.clone();
+                let bad_end = if short { start + 1 } else { end - 1 };
+                bad[position + 8..position + 12].copy_from_slice(&bad_end.to_le_bytes());
+                // Only table-meta changes; every byte of every data pack stays intact.
+                assert_eq!(
+                    &bad[..offsets.index_offset() as usize],
+                    &data[..offsets.index_offset() as usize]
+                );
+                let file = open(bad).unwrap();
+                if short {
+                    assert!(matches!(file.try_get_table(1), Err(Error::InvalidFileSize)));
+                } else {
+                    let mut reader =
+                        ColumnarTableReader::new(&file, new_schema(1, common), None, None).unwrap();
+                    for _ in 0..2 {
+                        assert!(matches!(
+                            block_on(reader.seek(&[])),
+                            Err(Error::InvalidChecksum(_))
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_columnar_pack_size_is_rejected_before_allocation_or_io() {
+    for end in [1, MAX_COLUMNAR_PACK_SIZE as u32 + 1, u32::MAX] {
+        let mut column = ColumnMeta::new(new_schema(1, false).handle_column.clone(), false);
+        column.pack_offsets.push(end, 1);
+        let mut encoded = vec![];
+        column.pack_offsets.write_to(&mut encoded);
+        assert!(PackOffsets::parse(&encoded).is_none());
+        let file = Arc::new(FooterOnlyFile {
+            footer: Bytes::new(),
+            reads: Mutex::new(vec![]),
+        });
+        // Also check the loader directly, independently of metadata parsing.
+        // The sparse file reports u64::MAX bytes and permits no data reads.
+        let mut reader =
+            ColumnarColumnReader::new(file.clone(), Arc::new(column), false, None, 0, 1, None)
+                .unwrap();
+        assert!(matches!(
+            block_on(reader.set_row_idx(usize::MAX)),
+            Err(Error::InvalidFileSize)
+        ));
+        assert!(matches!(
+            block_on(reader.set_row_idx(0)),
+            Err(Error::InvalidFileSize)
+        ));
+        assert!(file.reads.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn test_columnar_metadata_rows_are_checked_against_loaded_packs() {
+    for common in [false, true] {
+        let data = valid_file(common, 2);
+        let (_, _, _, offsets) = layout(&data);
+        let mut bad = data.clone();
+        replace_row_offsets(&mut bad, &[0, 12, 14, 15], &[0, 13, 14, 15]);
+        assert_eq!(
+            &bad[..offsets.index_offset() as usize],
+            &data[..offsets.index_offset() as usize]
+        );
+        let file = open(bad).unwrap();
+        // The declarations agree at table level, just as in the reported bypass.
+        assert_eq!(file.try_get_table(1).unwrap().handle_column.rows(), 15);
+        let schema = new_schema(1, common);
+        let mut reader = ColumnarTableReader::new(&file, schema.clone(), None, None).unwrap();
+        let handle = if common {
+            vec![2]
+        } else {
+            2i64.to_le_bytes().to_vec()
+        };
+        for _ in 0..2 {
+            assert!(matches!(
+                block_on(reader.seek(&handle)),
+                Err(Error::InvalidFileSize)
+            ));
+        }
+        // Late reads use the same checked load, even without a normal seek.
+        let mut accessor = LateColumnAccessor::new(&file, &schema, 2, None).unwrap();
+        let mut to = ColumnBuffer::new_from_col_info(&schema.columns[1]);
+        let slots = [LateReadSlot {
+            physical_row_idx: 12,
+            selected_output_idx: 0,
+        }];
+        assert!(matches!(
+            block_on(accessor.read_selected(&slots, &mut to)),
+            Err(Error::InvalidFileSize)
+        ));
+
+        // A later mismatch must also propagate through read(), after seek succeeded.
+        let mut bad = data.clone();
+        replace_row_offsets(&mut bad, &[0, 2, 14, 15], &[0, 2, 14, 15]);
+        let file = open(bad).unwrap();
+        let mut reader = ColumnarTableReader::new(&file, schema.clone(), None, None).unwrap();
+        block_on(reader.seek(&[])).unwrap();
+        assert!(matches!(
+            block_on(reader.read(&mut Block::new(&schema), 16)),
+            Err(Error::InvalidFileSize)
+        ));
+    }
+}
+
+#[test]
+fn test_columnar_data_pack_decode_errors_are_fallible() {
+    let valid = compress_pack(b"payload", &mut vec![]);
+    let mut out = avec![];
+    for len in 0..valid.len() {
+        decompress_pack(&valid[..len], &mut out).unwrap_err();
+    }
+    for size in [u32::MAX, MAX_COLUMNAR_PACK_SIZE as u32 + 1, 1] {
+        let mut bad = valid.clone();
+        bad[..4].copy_from_slice(&size.to_le_bytes());
+        let pos = bad.len() - 4;
+        let checksum = crc32fast::hash(&bad[..pos]);
+        bad[pos..].copy_from_slice(&checksum.to_le_bytes());
+        decompress_pack(&bad, &mut out).unwrap_err();
+    }
+    // Correct CRC with invalid LZ4 contents must return the codec error.
+    let mut bad = vec![8, 0, 0, 0, 255, LZ4_COMPRESSION];
+    let checksum = crc32fast::hash(&bad);
+    bad.extend_from_slice(&checksum.to_le_bytes());
+    decompress_pack(&bad, &mut out).unwrap_err();
+    // Unsupported compression must not panic either.
+    let mut bad = valid.clone();
+    let pos = bad.len() - 5;
+    bad[pos] = 255;
+    let checksum = crc32fast::hash(&bad[..pos + 1]);
+    bad[pos + 1..].copy_from_slice(&checksum.to_le_bytes());
+    decompress_pack(&bad, &mut out).unwrap_err();
+
+    let mut column = ColumnBuffer::new(1, 0, true);
+    column.push_value(b"value");
+    let mut wire = vec![];
+    column.write_to(&mut wire);
+    for len in 0..wire.len() {
+        column.parse(&wire[..len]).unwrap_err();
+    }
+    for (position, value) in [(0, 255), (2, 255), (8, 1), (12, 255)] {
+        let mut bad = wire.clone();
+        bad[position] = value;
+        column.parse(&bad).unwrap_err();
+    }
+    let mut bad = wire.clone();
+    bad[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    column.parse(&bad).unwrap_err();
+    let mut bad = wire.clone();
+    *bad.last_mut().unwrap() = 2;
+    column.parse(&bad).unwrap_err();
+    column.parse(&wire).unwrap();
+    assert_eq!(column.length(), 1);
 }
 
 #[test]
@@ -389,5 +591,8 @@ proptest! {
         let _ = parse_column_meta(&data);
         let _ = PackOffsets::parse(&data);
         let _ = decompress(&data);
+        for fixed_size in [0, 8] {
+            let _ = ColumnBuffer::new(1, fixed_size, true).parse(&data);
+        }
     }
 }
