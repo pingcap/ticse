@@ -4888,19 +4888,6 @@ def Snapshot() -> RowPanel:
                     ),
                 ],
             ),
-            graph_panel(
-                title="Snapshot transport speed",
-                description="The speed of sending or receiving snapshot",
-                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_snapshot_limit_transport_bytes",
-                            by_labels=["instance", "type"],
-                        )
-                    ),
-                ],
-            ),
         ]
     )
     layout.row(

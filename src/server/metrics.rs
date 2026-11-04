@@ -143,9 +143,6 @@ make_auto_flush_static_metric! {
         "type" => SnapTask,
     }
 
-    pub struct SnapLimitTransportBytesVec:LocalIntCounter{
-        "type" => SnapTask,
-    }
 
 
 
@@ -364,10 +361,6 @@ lazy_static! {
         TXN_PROTOCOL_CALLER_AUDIT_COUNTER_VEC,
         TxnRpcCallerAuditCounterVec
     );
-    pub static ref SNAP_LIMIT_TRANSPORT_BYTES_COUNTER_STATIC: SnapLimitTransportBytesVec = auto_flush_from!(
-        SNAP_LIMIT_TRANSPORT_BYTES_COUNTER,
-        SnapLimitTransportBytesVec
-    );
 }
 
 lazy_static! {
@@ -472,12 +465,6 @@ lazy_static! {
     pub static ref RAFT_APPEND_REJECTS: IntCounter = register_int_counter!(
         "tikv_server_raft_append_rejects",
         "Received Raft append responses rejecting log replication"
-    )
-    .unwrap();
-    pub static ref SNAP_LIMIT_TRANSPORT_BYTES_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "tikv_snapshot_limit_transport_bytes",
-        "Total snapshot limit transport used",
-        &["type"],
     )
     .unwrap();
     pub static ref MEMORY_LIMIT_GAUGE: Gauge = register_gauge!(
