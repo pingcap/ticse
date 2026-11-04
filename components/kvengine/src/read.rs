@@ -858,6 +858,7 @@ impl SnapAccessCore {
     /// is none.
     #[maybe_async::both]
     pub async fn get(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
+        let start = Instant::now_coarse();
         let mut version = version;
         if version == 0 {
             version = u64::MAX;
@@ -880,6 +881,7 @@ impl SnapAccessCore {
             item.owned_blob = Some(self.fetch_blob(inner_key, item.val.get_blob_ref()).await);
             item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
         }
+        ENGINE_GET_DURATION.observe(start.saturating_elapsed_secs());
         item
     }
 
