@@ -622,10 +622,6 @@ lazy_static! {
         vec![0.0, 1.0, 2.0, 3.0]
     ).unwrap();
 
-    pub static ref ENGINE_PREPARE_LOAD_REMOTE_FILE: IntCounter = register_int_counter!(
-        "kv_engine_prepare_load_remote_file",
-        "Total number of remote files loaded during preparing changeset"
-    ).unwrap();
 
 
     pub static ref ENGINE_SST_CRYPT_DURATION_VEC: HistogramVec = register_histogram_vec!(

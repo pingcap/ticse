@@ -6772,7 +6772,10 @@ def KvEngine() -> RowPanel:
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "kv_engine_prepare_load_remote_file",
+                            "kv_engine_prepare_counter",
+                            label_selectors=[
+                                'metric=~"remote_files|remote_ia_files|remote_auto_ia_files"'
+                            ],
                             by_labels=[],
                         ),
                         legend_format="s3",
