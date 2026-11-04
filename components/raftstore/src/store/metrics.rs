@@ -721,10 +721,6 @@ lazy_static! {
     ).unwrap();
 
 
-    pub static ref STORE_IO_RESCHEDULE_PEER_TOTAL_GAUGE: IntGauge = register_int_gauge!(
-        "tikv_raftstore_io_reschedule_region_total",
-        "Total number of io rescheduling peers"
-    ).unwrap();
 
     pub static ref STORE_IO_RESCHEDULE_PENDING_TASKS_TOTAL_GAUGE: IntGauge = register_int_gauge!(
         "tikv_raftstore_io_reschedule_pending_tasks_total",
