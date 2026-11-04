@@ -4824,19 +4824,6 @@ def Snapshot() -> RowPanel:
                     ),
                 ],
             ),
-            graph_panel(
-                title="Snapshot state count",
-                description="The number of snapshots in different states",
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "tikv_raftstore_snapshot_traffic_total",
-                            by_labels=["type"],
-                        ),
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
         ]
     )
     layout.row(

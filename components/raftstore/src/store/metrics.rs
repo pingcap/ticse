@@ -541,12 +541,6 @@ lazy_static! {
             &["type"]
         ).unwrap();
 
-    pub static ref STORE_SNAPSHOT_TRAFFIC_GAUGE_VEC: IntGaugeVec =
-        register_int_gauge_vec!(
-            "tikv_raftstore_snapshot_traffic_total",
-            "Total number of raftstore snapshot traffic.",
-            &["type"]
-        ).unwrap();
 
     pub static ref STORE_SNAPSHOT_VALIDATION_FAILURE_COUNTER_VEC: IntCounterVec =
         register_int_counter_vec!(
