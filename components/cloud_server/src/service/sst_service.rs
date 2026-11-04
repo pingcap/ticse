@@ -164,6 +164,9 @@ where
         let router = self.router.clone();
         let importer = self.importer.clone();
         async move {
+            let _timer = sst_importer::metrics::IMPORTER_INGEST_DURATION
+                .with_label_values(&[label])
+                .start_timer();
             // check api version
             if !importer.as_ref().check_api_version(&ssts)? {
                 return Err(Error::IncompatibleApiVersion);
