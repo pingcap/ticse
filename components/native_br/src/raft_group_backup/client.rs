@@ -77,7 +77,9 @@ impl RaftGroupBackupClient {
     }
 
     /// Collects a complete keyspace checkpoint and publishes its manifest.
-    /// The caller owns timestamp selection and backup-name ordering.
+    /// The caller owns timestamp selection, backup-name ordering, and GC
+    /// protection for continuity between backups. The manifest records the
+    /// effective GC boundary observed after capture as `safe_ts`.
     /// The force option refreshes snapshots from durable metadata without
     /// forcing a data flush; already covered snapshot indexes are reused.
     pub async fn backup(
@@ -99,8 +101,19 @@ impl RaftGroupBackupClient {
             .into_iter()
             .map(|(_, export)| export)
             .collect();
-        let backup_key =
-            publish_backup_meta(dfs, self.cluster_id, backup_ts, candidates, keyspace_id).await?;
+        // Read after capture: even if GC protection expired during an outage,
+        // the manifest must not promise history that GC could have removed.
+        let gc_states = self.pd_client.get_all_keyspaces_gc_states().await?;
+        let safe_ts = backup_safe_ts(&gc_states, keyspace_id)?;
+        let backup_key = publish_backup_meta(
+            dfs,
+            self.cluster_id,
+            backup_ts,
+            safe_ts,
+            candidates,
+            keyspace_id,
+        )
+        .await?;
         info!("raft-group backup done";
             "cluster_id" => self.cluster_id,
             "keyspace_id" => keyspace_id, "backup_ts" => backup_ts,
@@ -373,4 +386,56 @@ impl RaftGroupBackupClient {
 
 fn decode_region_error(bytes: &[u8]) -> Result<errorpb::Error> {
     protobuf::parse_from_bytes(bytes).map_err(|error| Error::RangeRequestFailed(error.to_string()))
+}
+
+// Match the effective GC boundary used by KVEngine, including keyspaces that
+// inherit the cluster-level GC state.
+fn backup_safe_ts(states: &txn_types::ClusterGcStates, keyspace: u32) -> Result<u64> {
+    let local = states.keyspace_gc_states.get(&keyspace);
+    let inherits_global = local.map_or(keyspace == txn_types::DEFAULT_KEYSPACE_ID, |state| {
+        !state.is_keyspace_level_gc
+    });
+    let state = if inherits_global {
+        states
+            .keyspace_gc_states
+            .get(&txn_types::NULL_KEYSPACE_ID)
+            .or(local)
+    } else {
+        local
+    };
+    state
+        .map(|state| state.gc_safe_point.into_inner())
+        .ok_or_else(|| {
+            Error::RangeRequestFailed(format!("missing GC state for keyspace {keyspace}"))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use txn_types::{ClusterGcStates, GcState, NULL_KEYSPACE_ID};
+
+    use super::*;
+
+    #[test]
+    fn test_backup_safe_ts_uses_effective_gc_boundary() {
+        let mut global = GcState::default(NULL_KEYSPACE_ID);
+        global.gc_safe_point = 100.into();
+        let mut local = GcState::default(42);
+        local.gc_safe_point = 200.into();
+        let mut states = ClusterGcStates::new(
+            [(NULL_KEYSPACE_ID, global), (42, local)]
+                .into_iter()
+                .collect(),
+            Instant::now(),
+        );
+        assert_eq!(backup_safe_ts(&states, 0).unwrap(), 100);
+        assert_eq!(backup_safe_ts(&states, 42).unwrap(), 200);
+        states
+            .keyspace_gc_states
+            .get_mut(&42)
+            .unwrap()
+            .is_keyspace_level_gc = false;
+        assert_eq!(backup_safe_ts(&states, 42).unwrap(), 100);
+        backup_safe_ts(&states, 43).unwrap_err();
+    }
 }

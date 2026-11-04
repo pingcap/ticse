@@ -1175,6 +1175,13 @@ fn test_worker_reconciles_raft_group_backup_config() {
             .iter()
             .all(|(raft, peer)| Control::load(raft, *peer).is_running() == enabled)
     };
+    // Give the first manifest a nonzero history boundary to preserve.
+    runtime
+        .block_on(pd_client.advance_txn_safe_point(1, 100.into()))
+        .unwrap();
+    runtime
+        .block_on(pd_client.advance_gc_safe_point(1, 100.into()))
+        .unwrap();
     let backup_client = RaftGroupBackupClient::new(pd_client, Default::default()).unwrap();
     for keyspace in 2..=4 {
         runtime
@@ -1249,6 +1256,10 @@ fn test_worker_reconciles_raft_group_backup_config() {
     );
     assert!(has_mode(3, true));
     let backup_name = backups(1)[0].clone();
+    let manifest =
+        native_br::raft_group_backup::load_backup_meta(dfs.as_ref(), &backup_name).unwrap();
+    assert_eq!(manifest.safe_ts, 100);
+    assert!(manifest.safe_ts <= manifest.backup_ts);
     let mut expected = client.dump_ref_store();
     expected.retain(|key, _| ApiV2::get_u32_keyspace_id_by_key(key) == Some(1));
     expected.rewrite_keyspace_prefix(5);
@@ -1514,7 +1525,7 @@ fn test_raft_group_backup_publishes_once_per_store_for_all_regions() {
         let restored = restore_keyspace(
             SOURCE_KEYSPACE_ID,
             TARGET_KEYSPACE_ID,
-            backup.as_str(),
+            &backup.name,
             None,
             RestoreContext {
                 dfs: dfs.clone(),

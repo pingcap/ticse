@@ -200,7 +200,7 @@ fn test_random_all_impl(options: RandomTestOptions) {
 
     // Set the first service safe point for backup before starting workloads.
     let ts = block_on(pd_client.get_tso()).unwrap();
-    backup::update_service_safe_point(pd_client.as_ref(), ts.into_inner()).unwrap();
+    block_on(backup::GC_SERVICE.update(pd_client.as_ref(), ts.into_inner())).unwrap();
 
     let dfs_conf = dfs_config.clone();
     let s3fs = new_dfs_from_config(dfs_conf);

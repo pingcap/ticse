@@ -28,14 +28,13 @@ use crate::{
         get_latest_backup_meta, send_request_to_store,
     },
     error::{Error, SharedError},
+    gc::GcService,
     metrics::NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD,
     pd_meta::{PdMetaProvider, backup_pd_keyspace_meta},
 };
 
-const BACKUP_GC_SERVICE_NAME: &str = "native_br";
-// `BACKUP_SERVICE_SAFEPOINT_TTL` should not be too long, as failure of backup
-// will block GC.
-const BACKUP_SERVICE_SAFEPOINT_TTL: Duration = Duration::from_secs(12 * 60 * 60); // 12 hour.
+/// Shared cluster-wide GC barrier owned by lightweight backups.
+pub const GC_SERVICE: GcService = GcService::Cluster { name: "native_br" };
 
 pub const BACKUP_TS_WAIT_TIMEOUT_DEFAULT: ReadableDuration = ReadableDuration::secs(30);
 pub const BACKUP_TS_TTL_DEFAULT: ReadableDuration = ReadableDuration::secs(60);
@@ -197,22 +196,6 @@ pub fn execute_lightweight_backup(
     Ok(())
 }
 
-pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Result<()> {
-    block_on(pd_client.update_service_safe_point(
-        BACKUP_GC_SERVICE_NAME.to_string(),
-        TimeStamp::from(safepoint),
-        BACKUP_SERVICE_SAFEPOINT_TTL,
-    ))
-    .map_err(|err| {
-        let err = Error::PdError(err);
-        error!("fail to update gc service safepoint";
-            "service_id" => BACKUP_GC_SERVICE_NAME,
-            "safepoint" => safepoint,
-            "err" => ?err);
-        err
-    })
-}
-
 pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
     match block_on(pd_client.get_min_tso()) {
         Ok(ts) => Ok(ts.into_inner()),
@@ -247,7 +230,7 @@ pub fn backup_cluster(
     // Incremental backup keeps running in production env, so we only update service
     // safepoint when backup succeed. Therefore the first backup cannot be used as
     // we don't set safepoint before backup for logical simplicity.
-    update_service_safe_point(pd_client, backup_ts)?;
+    block_on(GC_SERVICE.update(pd_client, backup_ts))?;
     Ok(ret)
 }
 

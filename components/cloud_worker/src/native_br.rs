@@ -1426,6 +1426,7 @@ impl NativeBrManager {
             runtime.handle(),
             RaftGroupBackupClient::new(pd_client.clone(), RaftGroupBackupClientConfig::default())
                 .expect("create Raft-group backup client"),
+            pd_client.clone(),
             backup_worker.handle(),
         );
         raft_group_backup

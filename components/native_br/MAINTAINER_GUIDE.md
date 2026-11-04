@@ -247,6 +247,9 @@ Key design choices:
 - **Backup_ts from PD**: The backup timestamp is anchored on PD's TSO
   so all stores share a consistent time boundary.
 - **GC protection follows the entry point**:
+  - [Shared GC operations](src/gc.rs) own service registration, strict updates,
+    removal, and the 12-hour TTL. Only initialization may adopt a newer PD
+    boundary; schedulers own renewal timing and advancement after publication.
   - `backup_cluster` advances the shared native-BR service safepoint only after
     a successful backup.
   - A periodic `BackupWorker` attempts to pin that shared service at
@@ -511,9 +514,12 @@ requirements for the replay/restore boundary:
 - Callers coordinate Raft-group backup directly through `native_br`, independently
   of cloud-worker HTTP tasks. [The client](src/raft_group_backup/client.rs) owns
   authentication and request policy; `BackupWorker` retains batching and
-  timestamp ordering. One retry budget covers transport failures and incomplete
-  coverage. Disabling retries preserves Store errors for callers that
-  require immediate feedback.
+  timestamp ordering. Manifests record `safe_ts` from the effective PD GC state
+  after Region capture, so they promise only history retained throughout capture.
+  The cloud-worker policy controller owns GC protection and advances it only
+  after publication succeeds. Standalone callers own continuity between backups.
+  One retry budget covers transport failures and incomplete coverage. Disabling
+  retries preserves Store errors for callers that require immediate feedback.
 - Use the `raft_group_backup` namespace consistently across Rust APIs, HTTP
   routes, configuration, metrics, failpoints, and manifest paths. Keep producers
   and consumers aligned when changing these external names.

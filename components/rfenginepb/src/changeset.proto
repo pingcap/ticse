@@ -200,6 +200,8 @@ message RaftGroupBackupMeta {
     uint64 cluster_id = 1;
     uint64 backup_ts = 2;
     repeated RegionExport regions = 3;
+    // Earliest MVCC timestamp retained throughout Region capture.
+    uint64 safe_ts = 4;
 }
 
 // Store RPC response. Every requested Region has a result, including failures.

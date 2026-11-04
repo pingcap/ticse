@@ -6475,6 +6475,7 @@ pub struct RaftGroupBackupMeta {
     pub cluster_id: u64,
     pub backup_ts: u64,
     pub regions: ::protobuf::RepeatedField<RegionExport>,
+    pub safe_ts: u64,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -6545,6 +6546,21 @@ impl RaftGroupBackupMeta {
     pub fn take_regions(&mut self) -> ::protobuf::RepeatedField<RegionExport> {
         ::std::mem::replace(&mut self.regions, ::protobuf::RepeatedField::new())
     }
+
+    // uint64 safe_ts = 4;
+
+
+    pub fn get_safe_ts(&self) -> u64 {
+        self.safe_ts
+    }
+    pub fn clear_safe_ts(&mut self) {
+        self.safe_ts = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_safe_ts(&mut self, v: u64) {
+        self.safe_ts = v;
+    }
 }
 
 impl ::protobuf::Message for RaftGroupBackupMeta {
@@ -6578,6 +6594,13 @@ impl ::protobuf::Message for RaftGroupBackupMeta {
                 3 => {
                     ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.regions)?;
                 },
+                4 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.safe_ts = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -6600,6 +6623,9 @@ impl ::protobuf::Message for RaftGroupBackupMeta {
             let len = value.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         };
+        if self.safe_ts != 0 {
+            my_size += ::protobuf::rt::value_size(4, self.safe_ts, ::protobuf::wire_format::WireTypeVarint);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -6617,6 +6643,9 @@ impl ::protobuf::Message for RaftGroupBackupMeta {
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         };
+        if self.safe_ts != 0 {
+            os.write_uint64(4, self.safe_ts)?;
+        }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -6674,6 +6703,11 @@ impl ::protobuf::Message for RaftGroupBackupMeta {
                     |m: &RaftGroupBackupMeta| { &m.regions },
                     |m: &mut RaftGroupBackupMeta| { &mut m.regions },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "safe_ts",
+                    |m: &RaftGroupBackupMeta| { &m.safe_ts },
+                    |m: &mut RaftGroupBackupMeta| { &mut m.safe_ts },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<RaftGroupBackupMeta>(
                     "RaftGroupBackupMeta",
                     fields,
@@ -6699,6 +6733,7 @@ impl ::protobuf::Clear for RaftGroupBackupMeta {
         self.cluster_id = 0;
         self.backup_ts = 0;
         self.regions.clear();
+        self.safe_ts = 0;
         self.unknown_fields.clear();
     }
 }
@@ -6711,6 +6746,7 @@ impl ::protobuf::PbPrint for RaftGroupBackupMeta {
         ::protobuf::PbPrint::fmt(&self.cluster_id, "cluster_id", buf);
         ::protobuf::PbPrint::fmt(&self.backup_ts, "backup_ts", buf);
         ::protobuf::PbPrint::fmt(&self.regions, "regions", buf);
+        ::protobuf::PbPrint::fmt(&self.safe_ts, "safe_ts", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -6724,6 +6760,7 @@ impl ::std::fmt::Debug for RaftGroupBackupMeta {
         ::protobuf::PbPrint::fmt(&self.cluster_id, "cluster_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.backup_ts, "backup_ts", &mut s);
         ::protobuf::PbPrint::fmt(&self.regions, "regions", &mut s);
+        ::protobuf::PbPrint::fmt(&self.safe_ts, "safe_ts", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -7779,20 +7816,21 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     (\rB\0\x12\x14\n\ncluster_id\x18\x05\x20\x01(\x04B\0\x122\n\x0csegment_d\
     ata\x18\x06\x20\x03(\x0b2\x1a.rfpb.RaftEntrySegmentDataB\0\x12\x12\n\x08\
     store_id\x18\x07\x20\x01(\x04B\0\x122\n\x11initial_snapshots\x18\x08\x20\
-    \x03(\x0b2\x15.rfpb.InitialSnapshotB\0:\0\"i\n\x13RaftGroupBackupMeta\
+    \x03(\x0b2\x15.rfpb.InitialSnapshotB\0:\0\"|\n\x13RaftGroupBackupMeta\
     \x12\x14\n\ncluster_id\x18\x01\x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\
     \x02\x20\x01(\x04B\0\x12%\n\x07regions\x18\x03\x20\x03(\x0b2\x12.rfpb.Re\
-    gionExportB\0:\0\"H\n\x17RaftGroupBackupResponse\x12+\n\x07results\x18\
-    \x01\x20\x03(\x0b2\x18.rfpb.RegionExportResultB\0:\0\"p\n\x12RegionExpor\
-    tResult\x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12&\n\x06export\
-    \x18\x02\x20\x01(\x0b2\x12.rfpb.RegionExportH\0B\0\x12\x11\n\x05error\
-    \x18\x05\x20\x01(\x0cH\0B\0B\x08\n\x06result:\0\"\x90\x01\n\x0cRegionExp\
-    ort\x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x17\n\repoch_versio\
-    n\x18\x02\x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\
-    \x12\x11\n\x07end_key\x18\x04\x20\x01(\x0cB\0\x12(\n\x05state\x18\x05\
-    \x20\x01(\x0b2\x17.rfpb.RegionExportStateB\0:\0*=\n\x18RegionExportState\
-    Version\x12\x0f\n\x0bUnspecified\x10\0\x12\x06\n\x02V1\x10\x01\x12\x06\n\
-    \x02V2\x10\x02\x1a\0B\0b\x06proto3\
+    gionExportB\0\x12\x11\n\x07safe_ts\x18\x04\x20\x01(\x04B\0:\0\"H\n\x17Ra\
+    ftGroupBackupResponse\x12+\n\x07results\x18\x01\x20\x03(\x0b2\x18.rfpb.R\
+    egionExportResultB\0:\0\"p\n\x12RegionExportResult\x12\x13\n\tregion_id\
+    \x18\x01\x20\x01(\x04B\0\x12&\n\x06export\x18\x02\x20\x01(\x0b2\x12.rfpb\
+    .RegionExportH\0B\0\x12\x11\n\x05error\x18\x05\x20\x01(\x0cH\0B\0B\x08\n\
+    \x06result:\0\"\x90\x01\n\x0cRegionExport\x12\x13\n\tregion_id\x18\x01\
+    \x20\x01(\x04B\0\x12\x17\n\repoch_version\x18\x02\x20\x01(\x04B\0\x12\
+    \x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07end_key\x18\x04\
+    \x20\x01(\x0cB\0\x12(\n\x05state\x18\x05\x20\x01(\x0b2\x17.rfpb.RegionEx\
+    portStateB\0:\0*=\n\x18RegionExportStateVersion\x12\x0f\n\x0bUnspecified\
+    \x10\0\x12\x06\n\x02V1\x10\x01\x12\x06\n\x02V2\x10\x02\x1a\0B\0b\x06prot\
+    o3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

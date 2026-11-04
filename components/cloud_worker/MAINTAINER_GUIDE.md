@@ -823,6 +823,17 @@ serialization and bounded concurrency. Positive interval changes only reschedule
 backups. This deliberately provides no full reconciliation: unchanged policies
 do not repair out-of-band TiKV mode changes. Failed requests retry with backoff;
 backup execution reuses the existing worker's batching and timestamp ordering.
+GC protection uses a separate per-keyspace service barrier through
+[native_br's shared GC operations](../native_br/src/gc.rs). The controller owns
+renewal timing and barrier lifetime.
+It renews while idle, waiting for admission, or executing requests, so failed
+backups retain the previous recovery boundary. Only successful manifest
+publication permits advancing the barrier to that backup's timestamp. Policy
+removal waits for in-flight work before releasing the barrier; a zero interval
+releases it after export has been disabled. Process shutdown leaves the TTL in
+place for a successor to reclaim. An outage longer than the TTL can break
+continuity; renewal failures must remain visible rather than silently adopting
+a newer boundary.
 
 ### API surface (conceptual)
 

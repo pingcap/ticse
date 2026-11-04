@@ -23,10 +23,7 @@ use tikv_util::{
 
 use crate::{
     backup,
-    backup::{
-        BackupConfig, BackupType, IncrementalBackupFile, Result, SharedResult,
-        update_service_safe_point,
-    },
+    backup::{BackupConfig, BackupType, IncrementalBackupFile, Result, SharedResult},
     error::{Error, SharedError},
     metrics::{NATIVE_BR_BACKUP_BATCH_SIZE, NATIVE_BR_BACKUP_ERROR, NATIVE_BR_BACKUP_SUCCESS},
     pd_meta::{PdMetaProvider, PdMetaWatchCache},
@@ -43,10 +40,18 @@ pub struct InstantBackupResult {
     pub backup_ts: u64,
 }
 
+/// Manifest identity and timestamp of a successfully published Raft-group
+/// backup.
+#[derive(Debug)]
+pub struct RaftGroupBackupResult {
+    pub name: String,
+    pub backup_ts: u64,
+}
+
 #[derive(Clone)]
 enum BackupOutput {
     Normal(Arc<InstantBackupResult>),
-    RaftGroup(Arc<String>),
+    RaftGroup(Arc<RaftGroupBackupResult>),
 }
 
 impl BackupOutput {
@@ -57,7 +62,7 @@ impl BackupOutput {
         }
     }
 
-    fn into_raft_group(self) -> Arc<String> {
+    fn into_raft_group(self) -> Arc<RaftGroupBackupResult> {
         match self {
             Self::RaftGroup(result) => result,
             Self::Normal(_) => unreachable!("normal result for raft-group backup"),
@@ -200,13 +205,13 @@ impl BackupWorker {
     }
 
     /// Creates one self-contained raft-group backup for `keyspace_id` and
-    /// returns its manifest name. The force option refreshes snapshots from
-    /// durable metadata without forcing a data flush.
+    /// returns its manifest name and timestamp. The force option refreshes
+    /// snapshots from durable metadata without forcing a data flush.
     pub async fn instant_raft_group_backup(
         &self,
         keyspace_id: u32,
         force_generate_initial_snapshot: bool,
-    ) -> Result<Arc<String>> {
+    ) -> Result<Arc<RaftGroupBackupResult>> {
         self.handle
             .instant_raft_group_backup(keyspace_id, force_generate_initial_snapshot)
             .await
@@ -290,7 +295,7 @@ impl BackupWorkerHandle {
         &self,
         keyspace_id: u32,
         force_generate_initial_snapshot: bool,
-    ) -> Result<Arc<String>> {
+    ) -> Result<Arc<RaftGroupBackupResult>> {
         self.request_backup(InstantBackupType::RaftGroup {
             keyspace_id,
             force_generate_initial_snapshot,
@@ -369,35 +374,13 @@ impl BackupRunner {
             self.periodic_backup,
             PeriodicBackup::Lightweight { interval } if !interval.is_zero()
         ) {
-            match Self::init_service_safe_point(self.pd_client.as_ref()) {
+            match block_on(backup::GC_SERVICE.pin(self.pd_client.as_ref())) {
                 Ok(safe_point) => {
                     info!("backup worker: init service safe point: {}", safe_point);
                 }
                 Err(e) => {
                     warn!("backup worker: init service safe point failed"; "err" => ?e);
                 }
-            }
-        }
-    }
-
-    fn init_service_safe_point(pd_client: &dyn PdClient) -> Result<u64> {
-        let mut safe_point = block_on(pd_client.get_gc_safe_point())?;
-        loop {
-            match update_service_safe_point(pd_client, safe_point) {
-                Ok(()) => {
-                    info!("backup service safe point pinned"; "safepoint" => safe_point);
-                    return Ok(safe_point);
-                }
-                Err(Error::PdError(pd_client::Error::UnsafeServiceGcSafePoint {
-                    requested,
-                    current_minimal,
-                })) => {
-                    debug_assert_eq!(requested, safe_point.into());
-                    safe_point = current_minimal.into_inner();
-                    info!("backup service safe point advanced before it was pinned";
-                        "current" => safe_point);
-                }
-                Err(err) => return Err(err),
             }
         }
     }
@@ -581,10 +564,10 @@ impl BackupRunner {
                     CompletedBackup::RaftGroup { path, keyspace_id } => {
                         info!("raft-group backup succeeded"; "path" => ?path);
                         self.last_raft_group_backup_ts = backup_ts;
-                        BackupOutput::RaftGroup(Arc::new(raft_group_backup::backup_name(
+                        BackupOutput::RaftGroup(Arc::new(RaftGroupBackupResult {
+                            name: raft_group_backup::backup_name(backup_ts, keyspace_id),
                             backup_ts,
-                            keyspace_id,
-                        )))
+                        }))
                     }
                 };
                 for req in batch.reqs {
@@ -608,7 +591,7 @@ impl BackupRunner {
     }
 
     fn try_update_service_safe_point(&mut self, backup_ts: u64) {
-        if let Err(err) = update_service_safe_point(self.pd_client.as_ref(), backup_ts) {
+        if let Err(err) = block_on(backup::GC_SERVICE.update(self.pd_client.as_ref(), backup_ts)) {
             error!("backup worker: update safepoint failed"; "err" => ?err);
             NATIVE_BR_BACKUP_ERROR.inc();
         }
@@ -739,32 +722,4 @@ enum CompletedBackup {
         path: String,
         keyspace_id: u32,
     },
-}
-
-#[cfg(test)]
-mod tests {
-    use test_pd_client::TestPdClient;
-
-    use super::*;
-
-    #[test]
-    fn test_init_service_safe_point() {
-        test_util::init_log_for_test();
-
-        let pd_client = TestPdClient::new(1, false);
-        pd_client.set_bootstrap(true);
-        pd_client.set_gc_safe_point(1000).unwrap();
-
-        assert_eq!(
-            BackupRunner::init_service_safe_point(&pd_client).unwrap(),
-            1000
-        );
-
-        update_service_safe_point(&pd_client, 2000).unwrap();
-        // Will try to init with 1000.
-        assert_eq!(
-            BackupRunner::init_service_safe_point(&pd_client).unwrap(),
-            2000
-        );
-    }
 }

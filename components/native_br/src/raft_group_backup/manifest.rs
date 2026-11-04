@@ -16,7 +16,7 @@ use slog_global::info;
 use super::BACKUP_DIR;
 use crate::{
     backup::{IncrementalBackupFile, backup_file_full_path_in},
-    error::{RaftGroupBackupError, Result},
+    error::{Error, RaftGroupBackupError, Result},
     region_scan::keyspace_region_range,
 };
 
@@ -104,8 +104,12 @@ pub(crate) fn build_backup_meta(
     candidates: Vec<RegionExport>,
     cluster_id: u64,
     backup_ts: u64,
+    safe_ts: u64,
     keyspace_id: u32,
 ) -> Result<RaftGroupBackupMeta> {
+    if safe_ts > backup_ts {
+        return Err(Error::TsError(safe_ts, backup_ts));
+    }
     let (keyspace_start, keyspace_end) = keyspace_region_range(keyspace_id);
     let selected =
         select_region_tree(candidates, &keyspace_start, &keyspace_end).ok_or_else(|| {
@@ -117,6 +121,7 @@ pub(crate) fn build_backup_meta(
     let mut meta = RaftGroupBackupMeta::new();
     meta.cluster_id = cluster_id;
     meta.backup_ts = backup_ts;
+    meta.safe_ts = safe_ts;
     for export in selected {
         meta.regions.push(export);
     }
@@ -128,10 +133,11 @@ pub(crate) async fn publish_backup_meta(
     dfs: &dyn Dfs,
     cluster_id: u64,
     backup_ts: u64,
+    safe_ts: u64,
     candidates: Vec<RegionExport>,
     keyspace_id: u32,
 ) -> Result<String> {
-    let meta = build_backup_meta(candidates, cluster_id, backup_ts, keyspace_id)?;
+    let meta = build_backup_meta(candidates, cluster_id, backup_ts, safe_ts, keyspace_id)?;
     let first_region = &meta.regions[0];
     let first_state = first_region.get_state();
     let mut min_exported_index = first_state.exported_index;
@@ -149,6 +155,7 @@ pub(crate) async fn publish_backup_meta(
         "path" => &key,
         "keyspace_id" => keyspace_id,
         "backup_ts" => backup_ts,
+        "safe_ts" => safe_ts,
         "selected_region_count" => meta.regions.len(),
         "min_exported_index" => min_exported_index,
         "max_exported_index" => max_exported_index,
@@ -183,6 +190,20 @@ mod tests {
     use rfenginepb::RegionExportState;
 
     use super::*;
+
+    #[test]
+    fn test_manifest_preserves_safe_ts_and_rejects_expired_backup() {
+        let (start, end) = keyspace_region_range(42);
+        let regions = vec![candidate(1, start, end, 1, 100)];
+        let meta = build_backup_meta(regions.clone(), 7, 200, 100, 42).unwrap();
+        let decoded = decode_backup_meta(&meta.write_to_bytes().unwrap()).unwrap();
+        assert_eq!(decoded.safe_ts, 100);
+        assert_eq!(decoded.backup_ts, 200);
+        assert!(matches!(
+            build_backup_meta(regions, 7, 200, 201, 42),
+            Err(Error::TsError(201, 200)),
+        ));
+    }
 
     #[test]
     fn test_backup_names_separate_keyspaces_at_same_timestamp() {

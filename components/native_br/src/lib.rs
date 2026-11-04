@@ -11,6 +11,7 @@ pub mod backup;
 pub mod backup_worker;
 pub mod common;
 pub mod error;
+pub mod gc;
 pub mod limiter;
 pub mod lock;
 pub mod metrics;
