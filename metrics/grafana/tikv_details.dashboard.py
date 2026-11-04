@@ -1719,18 +1719,6 @@ def TTL() -> RowPanel:
                     ),
                 ],
             ),
-            graph_panel(
-                title="TTL checker actions",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_ttl_checker_actions", by_labels=["type"]
-                        ),
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
         ]
     )
     layout.row(

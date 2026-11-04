@@ -366,12 +366,6 @@ lazy_static! {
         "Processed regions by ttl checker"
     )
     .unwrap();
-    pub static ref TTL_CHECKER_ACTIONS_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "tikv_ttl_checker_actions",
-        "Actions of ttl checker",
-        &["type"]
-    )
-    .unwrap();
     pub static ref TTL_CHECKER_COMPACT_DURATION_HISTOGRAM: Histogram = register_histogram!(
         "tikv_ttl_checker_compact_duration",
         "Duration of ttl checker compact files execution",
