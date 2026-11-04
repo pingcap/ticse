@@ -513,17 +513,17 @@ fn test_manual_batch_commands_rejects_invalid_protobuf() {
     let (mut sender, mut receiver) = raw_client
         .duplex_streaming(&method, CallOption::default())
         .unwrap();
-    let _ = block_on(sender.send((
+    block_on(sender.send((
         GrpcSlice::from(vec![0xff, 0xff, 0xff, 0xff]),
         WriteFlags::default(),
-    )));
-    drop(sender);
+    )))
+    .expect("failed to send malformed protobuf");
 
     let (result_tx, result_rx) = std::sync::mpsc::channel();
-    thread::spawn(move || {
+    let receiver_thread = thread::spawn(move || {
         let ended_with_error = match block_on(receiver.next()) {
-            Some(Err(_)) | None => true,
-            Some(Ok(_)) => false,
+            Some(Err(_)) => true,
+            Some(Ok(_)) | None => false,
         };
         let _ = result_tx.send(ended_with_error);
     });
@@ -533,6 +533,8 @@ fn test_manual_batch_commands_rejects_invalid_protobuf() {
             .expect("invalid protobuf stream did not terminate"),
         "invalid protobuf must terminate the stream with an error"
     );
+    receiver_thread.join().unwrap();
+    drop(sender);
 }
 
 fn task_limited_cluster(max_tasks_per_keyspace: usize) -> (ServerCluster, ClusterClient) {

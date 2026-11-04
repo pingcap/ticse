@@ -633,6 +633,7 @@ mod tests {
         let rpc_pool = RpcWorkerPoolHandle::new(pool.handle());
 
         let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
         let (finished_tx, finished_rx) = mpsc::channel();
         rpc_pool
             .spawn(
@@ -645,6 +646,9 @@ mod tests {
                     while timer.elapsed() < Duration::from_millis(50) {
                         std::hint::black_box(());
                     }
+                    release_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("fairness setup did not release the noisy task");
                     finished_tx.send(()).unwrap();
                 },
             )
@@ -677,6 +681,7 @@ mod tests {
                 },
             )
             .unwrap();
+        release_tx.send(()).unwrap();
 
         finished_rx
             .recv_timeout(Duration::from_secs(5))

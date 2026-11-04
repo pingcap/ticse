@@ -774,6 +774,7 @@ fn test_read_pool_task_details_match_their_requests() {
 }
 
 const RPC_POLL_CPU_METRIC: &str = "tikv_yatp_pool_keyspace_rpc_poll_cpu_duration_seconds";
+const SECONDS_PER_HOUR: u64 = 60 * 60;
 
 #[derive(Clone)]
 struct RpcMetricReporter;
@@ -861,7 +862,13 @@ fn test_inactive_rpc_stream_metrics_are_removed_from_prometheus() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    let _failpoint = FailpointGuard::new().cfg("yatp_keyspace_now_secs", "return(1000000)");
+    // Use a value relative to the current monotonic clock so the test remains
+    // deterministic on runners whose uptime is already greater than a fixed
+    // timestamp.
+    let future_now_secs = (tikv_util::time::Instant::now_coarse().second().max(0) as u64)
+        .saturating_add(SECONDS_PER_HOUR);
+    let failpoint_action = format!("return({future_now_secs})");
+    let _failpoint = FailpointGuard::new().cfg("yatp_keyspace_now_secs", &failpoint_action);
     read_pool.maintain_keyspaces_if_needed();
 
     let deadline = Instant::now() + Duration::from_secs(5);
