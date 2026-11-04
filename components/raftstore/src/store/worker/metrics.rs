@@ -137,12 +137,6 @@ lazy_static! {
         exponential_buckets(0.00001, 2.0, 26).unwrap()
     )
     .unwrap();
-    pub static ref COMPACT_RANGE_CF: HistogramVec = register_histogram_vec!(
-        "tikv_compact_range_cf_duration_seconds",
-        "Bucketed histogram of compact range for cf execution",
-        &["cf"]
-    )
-    .unwrap();
     pub static ref REGION_HASH_HISTOGRAM: Histogram = register_histogram!(
         "tikv_raftstore_hash_duration_seconds",
         "Bucketed histogram of raftstore hash computation duration"
