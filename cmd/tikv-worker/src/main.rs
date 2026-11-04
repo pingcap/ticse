@@ -241,6 +241,7 @@ fn main() {
 fn config_for_logging(config: &Config) -> Config {
     let mut log_config = config.clone();
     log_config.dfs = config.dfs.redacted_for_logging();
+    log_config.security.master_key = config.security.master_key.redacted_for_logging();
     log_config
 }
 
@@ -375,6 +376,24 @@ mod tests {
         assert_eq!(logged["dfs"]["azure"]["connection-string"], "[REDACTED]");
         assert_eq!(logged["dfs"]["azure"]["account-key"], "[REDACTED]");
         assert_eq!(logged["dfs"]["s3-bucket"], "worker-bucket");
+    }
+
+    #[test]
+    fn test_startup_config_json_redacts_master_key_cipher_text() {
+        let mut config = Config::default();
+        config.security.master_key.cipher_text = "worker-wrapped-master-key".to_string();
+        config.security.master_key.key_id = "worker-kms-key-id".to_string();
+
+        let log_json = serde_json::to_string(&config_for_logging(&config)).unwrap();
+        assert!(!log_json.contains("worker-wrapped-master-key"));
+        assert_eq!(
+            config.security.master_key.cipher_text,
+            "worker-wrapped-master-key"
+        );
+        let logged: serde_json::Value = serde_json::from_str(&log_json).unwrap();
+        let master_key = &logged["security"]["master-key"];
+        assert_eq!(master_key["cipher-text"], "[REDACTED]");
+        assert_eq!(master_key["key-id"], "worker-kms-key-id");
     }
 
     #[test]
