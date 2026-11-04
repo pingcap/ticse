@@ -306,8 +306,8 @@ pub struct IaManagerOptions {
     pub cache_capacity_shrink_step: AtomicCell<ReadableSize>,
 
     /// Give each keyspace its own main queue and capacity. Takes effect only
-    /// with dynamic capacity on a disk store; see
-    /// [`Self::keyspace_isolation_enabled`]. Changing it requires a restart.
+    /// with dynamic capacity; see [`Self::keyspace_isolation_enabled`].
+    /// Changing it requires a restart.
     pub keyspace_isolation: bool,
 
     pub disable_sync_read: bool,
@@ -323,10 +323,10 @@ pub struct IaManagerOptions {
 }
 
 impl IaManagerOptions {
-    /// Whether keyspace isolation is in effect. It needs dynamic capacity and
-    /// a disk store, and is ignored otherwise.
+    /// Whether keyspace isolation is in effect. It needs dynamic capacity,
+    /// which memory stores reject, and is ignored otherwise.
     pub fn keyspace_isolation_enabled(&self) -> bool {
-        self.keyspace_isolation && self.dynamic_capacity && !self.bounded_memory_store
+        self.keyspace_isolation && self.dynamic_capacity
     }
 
     /// Validate queue targets without treating their sum as reserved memory.
@@ -5273,7 +5273,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_keyspace_isolation_takes_effect_only_with_dynamic_disk_store() {
+    fn test_keyspace_isolation_takes_effect_only_with_dynamic_capacity() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
