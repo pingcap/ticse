@@ -5079,10 +5079,11 @@ fn files_to_tables(
 fn files_to_columnar_tables(
     files: Vec<Arc<dyn File>>,
     columnar_meta_cache: ColumnarMetaCache,
+    level: u32,
 ) -> table::Result<Vec<ColumnarFile>> {
     files
         .into_iter()
-        .map(|f| ColumnarFile::open(f, None, columnar_meta_cache.clone()))
+        .map(|f| ColumnarFile::open_for_level(f, None, columnar_meta_cache.clone(), level))
         .collect()
 }
 
@@ -8347,7 +8348,7 @@ async fn compact_columnar_l0_files(
         None,
     )
     .await?;
-    let col_tbls = files_to_columnar_tables(col_files, ctx.columnar_meta_cache.clone())?;
+    let col_tbls = files_to_columnar_tables(col_files, ctx.columnar_meta_cache.clone(), 0)?;
     for col_tbl in &col_tbls {
         stats.input_kv_from_columnar += col_tbl.get_estimated_kv_size() as u64;
         stats.input_rows_from_columnar += col_tbl.estimated_rows()? as u64;
@@ -8492,7 +8493,7 @@ async fn compact_columnar_l1_files(
     if l1_tbl_files.is_empty() {
         return Ok(ret);
     }
-    let l1_tbls = files_to_columnar_tables(l1_tbl_files, ctx.columnar_meta_cache.clone())?;
+    let l1_tbls = files_to_columnar_tables(l1_tbl_files, ctx.columnar_meta_cache.clone(), 1)?;
     let mut smallest = l1_tbls.iter().map(|f| f.get_smallest()).min().unwrap();
     let mut biggest = l1_tbls.iter().map(|f| f.get_biggest()).max().unwrap();
     for tbl in &l1_tbls {
@@ -8511,7 +8512,7 @@ async fn compact_columnar_l1_files(
         None,
     )
     .await?;
-    let mut l2_tbls = files_to_columnar_tables(l2_tbl_files, ctx.columnar_meta_cache.clone())?;
+    let mut l2_tbls = files_to_columnar_tables(l2_tbl_files, ctx.columnar_meta_cache.clone(), 2)?;
     l2_tbls.sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()));
     for col_tbl in l1_tbls.iter().chain(l2_tbls.iter()) {
         stats.input_kv_from_columnar += col_tbl.get_estimated_kv_size() as u64;
@@ -8673,7 +8674,7 @@ async fn compact_all_columnar_files(
             None,
         )
         .await?;
-        let mut tbls = files_to_columnar_tables(tbl_files, ctx.columnar_meta_cache.clone())?;
+        let mut tbls = files_to_columnar_tables(tbl_files, ctx.columnar_meta_cache.clone(), level)?;
         if level == 2 {
             tbls.sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()));
         }
@@ -9759,10 +9760,12 @@ mod tests {
         table::{
             LZ4_COMPRESSION, NO_COMPRESSION, Value,
             blobtable::BlobRef,
+            columnar::{ColumnarFileCache, ColumnarLevels, tests::new_schema},
             fts::{
                 IntPk, new_tracked_index_meta,
                 test_util::{SchemaBuilder, new_schema_file},
             },
+            tiny_meta::TypedTinyMeta,
         },
     };
 
@@ -9770,7 +9773,82 @@ mod tests {
     fn test_columnar_compaction_rejects_invalid_file_metadata() {
         for data in [vec![], vec![0u8; 16]] {
             let file: Arc<dyn File> = Arc::new(crate::table::file::InMemFile::new(1, data.into()));
-            assert!(files_to_columnar_tables(vec![file], ColumnarMetaCache::new(1024)).is_err());
+            assert!(files_to_columnar_tables(vec![file], ColumnarMetaCache::new(1024), 0).is_err());
+        }
+    }
+
+    #[test]
+    fn test_columnar_load_requires_snap_version_only_for_l0_l1() {
+        for level in 0..=2 {
+            for snap_version in [None, Some(100.into())] {
+                let schema = new_schema(1, false);
+                let mut block = Block::new(&schema);
+                block.handles.push_value(&1i64.to_le_bytes());
+                block.versions.push_version(100, false);
+                block.columns[0].push_value(&1i64.to_le_bytes());
+                block.columns[1].push_value(b"value");
+                let mut table =
+                    ColumnarTableBuilder::new(schema, Default::default(), None, 1, level);
+                table.append_block(&block, 0);
+                let mut builder = ColumnarFileBuilder::new(1, snap_version, None);
+                builder.add_table(table);
+                let file: Arc<dyn File> = Arc::new(crate::table::file::InMemFile::new(
+                    1,
+                    builder.build().0.into(),
+                ));
+                let meta = FileMeta {
+                    level: level as u8,
+                    file_type: FileType::Columnar,
+                    ..Default::default()
+                };
+                let meta_cache = ColumnarMetaCache::new(1024);
+                let file_cache = ColumnarFileCache::new(16, 1024 * 1024);
+                let mut cs = ChangeSet::new(Default::default());
+                let reject = level < 2 && snap_version.is_none();
+
+                // Repeat with the same cache: even a cached L2-compatible file
+                // without snap_ver must be rejected when installed at L0/L1.
+                for _ in 0..2 {
+                    let result = cs.add_file(
+                        1,
+                        file.clone(),
+                        &meta,
+                        BlockCache::None,
+                        None,
+                        Some(file_cache.clone()),
+                        FtsCache::disabled(),
+                        EncryptionState::Disabled,
+                        meta_cache.clone(),
+                        TypedTinyMeta::None,
+                        None,
+                    );
+                    if reject {
+                        assert!(result.unwrap_err().to_string().contains("missing snap_ver"));
+                        assert!(cs.col_files.is_empty());
+                    } else {
+                        result.unwrap();
+                        let loaded = cs.col_files.get(&1).unwrap();
+                        assert_eq!(loaded.get_snap_version(), snap_version);
+                        let mut levels = ColumnarLevels::new();
+                        levels.add_file(level as usize, loaded.clone());
+                        levels.add_file(level as usize, loaded.clone());
+                        levels.sort();
+                    }
+                    assert!(file_cache.get(&1).is_some());
+                }
+
+                let result = files_to_columnar_tables(vec![file], meta_cache, level);
+                if reject {
+                    match result {
+                        Err(table::Error::Other(message)) => {
+                            assert!(message.contains("missing snap_ver"));
+                        }
+                        _ => panic!("L0/L1 compaction must reject missing snap_ver"),
+                    }
+                } else {
+                    assert_eq!(result.unwrap()[0].estimated_rows().unwrap(), 1);
+                }
+            }
         }
     }
 

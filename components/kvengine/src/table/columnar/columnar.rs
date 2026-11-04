@@ -932,6 +932,26 @@ pub struct ColumnarFile {
 }
 
 impl ColumnarFile {
+    /// Opens a file for installation or compaction at the given LSM level.
+    /// L0/L1 require a snapshot version for ordering; L2 files may omit it.
+    /// Check after `open` so cached files are validated for the requested level
+    /// too.
+    pub fn open_for_level(
+        file: Arc<dyn File>,
+        cache: Option<ColumnarFileCache>,
+        columnar_meta_cache: ColumnarMetaCache,
+        level: u32,
+    ) -> crate::table::Result<Self> {
+        let file = Self::open(file, cache, columnar_meta_cache)?;
+        if level < 2 && file.get_snap_version().is_none() {
+            return Err(Error::Other(format!(
+                "columnar L{level} file {} is missing snap_ver",
+                file.id()
+            )));
+        }
+        Ok(file)
+    }
+
     pub fn open(
         file: Arc<dyn File>,
         cache: Option<ColumnarFileCache>,

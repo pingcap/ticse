@@ -158,7 +158,12 @@ impl ChangeSet {
             FileType::Columnar => {
                 self.col_files.insert(
                     id,
-                    ColumnarFile::open(file, columnar_file_cache, columnar_meta_cache.clone())?,
+                    ColumnarFile::open_for_level(
+                        file,
+                        columnar_file_cache,
+                        columnar_meta_cache.clone(),
+                        meta.get_level(),
+                    )?,
                 );
             }
             FileType::Schema => {

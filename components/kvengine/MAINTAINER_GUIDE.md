@@ -1184,6 +1184,9 @@ Why:
   each table shares one 64 MiB budget for encoded metadata, column descriptors,
   and decompression. Fixed-width columns align packs with the handle column;
   variable-width columns may have different pack boundaries but equal row counts.
+- Installation and compaction that relies on LSM levels must load files through
+  `ColumnarFile::open_for_level`: L0/L1 require `snap_ver` for version ordering,
+  including on cache hits. L2 may omit it; generic `open` cannot require it.
 - Table metadata can carry pack-level MVCC flags for delete markers and
   repeated handles. Readers must ignore missing or malformed flags and fall
   back to the normal handle/version path.
