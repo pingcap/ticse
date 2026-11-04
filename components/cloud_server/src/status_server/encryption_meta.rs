@@ -52,6 +52,48 @@ impl Default for EncryptionMetaGenMode {
     }
 }
 
+impl EncryptionMetaGenMode {
+    /// Authorizes and pins network KMS targets before accessing any key
+    /// material. The test vendor performs no network requests and keeps its
+    /// test metadata.
+    pub async fn resolve_kms_target(
+        &mut self,
+        security_config: &security::SecurityConfig,
+    ) -> Result<(), DeriveError> {
+        let (vendor, region, endpoint) = match self {
+            Self::RotateDataKey { .. } => return Ok(()),
+            Self::EnableCmek {
+                vendor,
+                region,
+                endpoint,
+                ..
+            }
+            | Self::SwitchCmek {
+                vendor,
+                region,
+                endpoint,
+                ..
+            } => (vendor, region, endpoint),
+        };
+        if vendor.parse::<cloud_encryption::KmsVendor>().ok()
+            == Some(cloud_encryption::KmsVendor::Test)
+        {
+            return Ok(());
+        }
+        let (resolved_region, resolved_endpoint) = security_config
+            .resolve_kms_target(
+                vendor,
+                region.as_deref().unwrap_or_default(),
+                endpoint.as_deref().unwrap_or_default(),
+            )
+            .await
+            .map_err(DeriveError::BadRequest)?;
+        *region = Some(resolved_region);
+        *endpoint = Some(resolved_endpoint);
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EncryptionMetaGenResponse {
     pub file_id: u64,
@@ -75,6 +117,9 @@ pub enum DeriveResult {
 /// Error during meta derivation, with HTTP status code.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum DeriveError {
+    #[error("bad request: {0}")]
+    BadRequest(String),
+
     #[error("not found: {0}")]
     NotFound(String),
 
@@ -88,6 +133,7 @@ pub enum DeriveError {
 impl DeriveError {
     pub fn status_code(&self) -> StatusCode {
         match self {
+            DeriveError::BadRequest(_) => StatusCode::BAD_REQUEST,
             DeriveError::NotFound(_) => StatusCode::NOT_FOUND,
             DeriveError::Conflict(_) => StatusCode::CONFLICT,
             DeriveError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,

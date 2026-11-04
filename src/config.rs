@@ -5377,6 +5377,41 @@ mod tests {
     }
 
     #[test]
+    fn test_trusted_kms_endpoints_require_restart_and_reject_online_updates() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.security.trusted_kms_endpoints = vec![security::TrustedKmsEndpoint {
+            vendor: "aws".to_owned(),
+            region: "us-east-1".to_owned(),
+            endpoint: "http://127.0.0.1:4566".to_owned(),
+        }];
+        cfg.write_to_file(&cfg.cfg_path).unwrap();
+        let original = fs::read(&cfg.cfg_path).unwrap();
+        let controller = ConfigController::new(cfg.clone());
+
+        // Online updates must neither change the live policy nor persist a new
+        // policy that would silently become trusted on the next restart.
+        for field in [
+            "security.trusted-kms-endpoints",
+            "security.trusted-kms-endpoints.0.endpoint",
+        ] {
+            controller.update_config(field, "[]").unwrap_err();
+            assert_eq!(controller.get_current().security, cfg.security);
+            assert_eq!(fs::read(&cfg.cfg_path).unwrap(), original);
+        }
+
+        // An administrator's file change takes effect only when loaded for a
+        // new process, not through the online file-reload path.
+        let mut next = cfg.clone();
+        next.security.trusted_kms_endpoints[0].endpoint = "http://127.0.0.1:4567".to_owned();
+        next.write_to_file(&next.cfg_path).unwrap();
+        controller.update_from_toml_file().unwrap();
+        assert_eq!(controller.get_current().security, cfg.security);
+        let restarted = TikvConfig::from_file(Path::new(&cfg.cfg_path), None).unwrap();
+        restarted.security.validate().unwrap();
+        assert_eq!(restarted.security, next.security);
+    }
+
+    #[test]
     fn test_config_template_is_valid() {
         let template_config = std::include_str!("../etc/config-template.toml")
             .lines()

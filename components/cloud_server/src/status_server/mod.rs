@@ -3205,10 +3205,11 @@ impl StatusServer {
         req: Request<Body>,
         engine: kvengine::Engine,
         pd_client: Arc<dyn PdClient>,
+        security_config: &SecurityConfig,
     ) -> hyper::Result<Response<Body>> {
         let body = hyper::body::to_bytes(req.into_body()).await?;
 
-        let request: EncryptionMetaGenRequest = match serde_json::from_slice(&body) {
+        let mut request: EncryptionMetaGenRequest = match serde_json::from_slice(&body) {
             Ok(r) => r,
             Err(e) => {
                 return Ok(make_response(
@@ -3217,6 +3218,10 @@ impl StatusServer {
                 ));
             }
         };
+
+        if let Err(e) = request.mode.resolve_kms_target(security_config).await {
+            return Ok(make_response(e.status_code(), e.to_string()));
+        }
 
         let shard = match engine.get_shard(request.region_id) {
             Some(s) => s,
@@ -4662,7 +4667,7 @@ impl StatusServer {
                                 .await
                             }
                             (Method::POST, path) if path.starts_with("/encryption/gen-meta") => {
-                                Self::generate_encryption_meta(req, ctx.kvengine.clone(), ctx.pd_client.clone()).await
+                                Self::generate_encryption_meta(req, ctx.kvengine.clone(), ctx.pd_client.clone(), &ctx.security_config).await
                             },
                             (Method::GET, path) if path.starts_with("/encryption/get-meta") => {
                                 Self::handle_get_encryption_meta(

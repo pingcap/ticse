@@ -2,7 +2,10 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 mod http;
+mod kms_target;
 mod metrics;
+pub use kms_target::TrustedKmsEndpoint;
+
 pub use crate::http::{
     Error as HttpClientError, HttpClient, HttpClientOptions, HttpServerConnection, RestfulClient,
     Result as HttpResult, TlsAcceptor, TlsPeerIdentity, TlsStream, is_http_client_authorized,
@@ -43,6 +46,9 @@ pub struct SecurityConfig {
     pub override_ssl_target: String,
     pub cert_allowed_cn: HashSet<String>,
     pub redact_info_log: Option<bool>,
+    /// Additional KMS targets allowed for encryption metadata generation.
+    /// Loaded at startup; changes require a restart.
+    pub trusted_kms_endpoints: Vec<TrustedKmsEndpoint>,
     pub encryption: EncryptionConfig,
     pub master_key: cloud_encryption::MasterKeyConfig,
 }
@@ -109,13 +115,19 @@ impl Default for SecurityConfig {
             redact_info_log: None,
             encryption: EncryptionConfig::default(),
             master_key: cloud_encryption::MasterKeyConfig::default(),
+            trusted_kms_endpoints: Vec::new(),
         }
     }
 }
 
 impl SecurityConfig {
-    /// Validates ca, cert and private key.
+    /// Validates TLS files and the startup KMS destination policy.
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        for target in &self.trusted_kms_endpoints {
+            target
+                .validate()
+                .map_err(|e| format!("invalid security.trusted-kms-endpoints: {e}"))?;
+        }
         check_key_file("ca key", &self.ca_path)?;
         check_key_file("cert key", &self.cert_path)?;
         check_key_file("private key", &self.key_path)?;

@@ -19,6 +19,87 @@ use tokio::runtime::Runtime;
 
 use crate::{create_keyspace_meta, new_security_config};
 
+#[test]
+fn test_gen_meta_enforces_startup_kms_targets_without_tls() {
+    use std::{io::ErrorKind, net::TcpListener};
+
+    test_util::init_log_for_test();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let trusted_endpoint = endpoint.clone();
+    let nodes = alloc_node_id_vec(1);
+    let cluster = ServerClusterBuilder::new(nodes.clone(), move |_, conf: &mut TikvConfig| {
+        conf.dfs.s3_endpoint = "memory".to_owned();
+        conf.security.trusted_kms_endpoints = vec![security::TrustedKmsEndpoint {
+            vendor: "aws".to_owned(),
+            region: "us-east-1".to_owned(),
+            endpoint: trusted_endpoint.clone(),
+        }];
+    })
+    .build();
+    let status_addr = cluster.status_addr(nodes[0]);
+    let runtime = Runtime::new().unwrap();
+    runtime.block_on(async {
+        let client = Client::new();
+        // A missing shard isolates target authorization from key provisioning:
+        // trusted requests reach shard lookup, while untrusted requests stop
+        // before it, without credentials, decryption, or outbound KMS traffic.
+        for mode in ["enable_cmek", "switch_cmek"] {
+            for (vendor, region, target, expected) in [
+                ("aws", "us-east-1", endpoint.as_str(), StatusCode::NOT_FOUND),
+                (
+                    "aws",
+                    "us-east-1",
+                    "http://untrusted.invalid",
+                    StatusCode::BAD_REQUEST,
+                ),
+                (
+                    "aws",
+                    "us-west-2",
+                    endpoint.as_str(),
+                    StatusCode::BAD_REQUEST,
+                ),
+                (
+                    "aliyun",
+                    "us-east-1",
+                    endpoint.as_str(),
+                    StatusCode::BAD_REQUEST,
+                ),
+                ("aws", "untrusted.invalid/", "", StatusCode::BAD_REQUEST),
+            ] {
+                let body = serde_json::json!({
+                    "keyspace_id": 1,
+                    "region_id": u64::MAX,
+                    "mode": mode,
+                    "cmek_id": "key",
+                    "vendor": vendor,
+                    "region": region,
+                    "endpoint": target,
+                });
+                let req = Request::post(format!("http://{status_addr}/encryption/gen-meta"))
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let resp = client.request(req).await.unwrap();
+                let actual = resp.status();
+                let response_body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+                assert_eq!(
+                    actual, expected,
+                    "{mode}, {vendor}, {region}, {target}: {response_body:?}"
+                );
+            }
+        }
+        let req = Request::post(format!("http://{status_addr}/config"))
+            .body(Body::from(r#"{"security.trusted-kms-endpoints":"[]"}"#))
+            .unwrap();
+        let resp = client.request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("can not be changed"));
+    });
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
 fn get_region_for_keyspace(pd_client: &dyn PdClient, keyspace_id: u32) -> kvproto::metapb::Region {
     let ks_start_key = api_version::ApiV2::get_keyspace_prefix_by_id(keyspace_id);
     let encoded_key = txn_types::Key::from_raw(&ks_start_key).into_encoded();
