@@ -4598,20 +4598,6 @@ def GC() -> RowPanel:
     layout = Layout(title="GC")
     layout.row(
         [
-            graph_panel(
-                title="GC tasks",
-                description="The count of GC tasks processed by gc_worker",
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_storage_gc_skipped_counter",
-                            by_labels=["task"],
-                        ),
-                        legend_format="skipped-{{task}}",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
             graph_panel_histogram_quantiles(
                 title="GC tasks duration",
                 description="The time consumed when executing GC tasks",
