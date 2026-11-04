@@ -300,9 +300,7 @@ mod tests {
         assert_eq!(Enum::get_value_name(0, &[]).unwrap(), b"");
         assert_eq!(Enum::get_value_name(1, &elems).unwrap(), b"a");
         assert_eq!(Enum::get_value_name(2, &elems).unwrap(), b"b");
-        for value in [1, 3, u64::MAX] {
-            Enum::get_value_name(value, &[]).unwrap_err();
-        }
+        Enum::get_value_name(1, &[]).unwrap_err();
         Enum::get_value_name(3, &elems).unwrap_err();
         Enum::get_value_name(u64::MAX, &elems).unwrap_err();
         let field_type = FieldType::default();

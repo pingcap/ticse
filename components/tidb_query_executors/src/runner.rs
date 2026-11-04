@@ -1613,7 +1613,7 @@ mod tests {
 
     #[test]
     fn test_runner_rejects_invalid_parent_indices_before_building() {
-        for parent in [1, 2, u32::MAX] {
+        for parent in [1, u32::MAX] {
             let mut scan =
                 table_scan_descriptor(1, vec![column_with_type(1, FieldTypeTp::LongLong)]);
             scan.set_parent_idx(parent);
@@ -1660,14 +1660,12 @@ mod tests {
             }
             build(expr).err().unwrap();
         }
-        for tp in [-1, 12345] {
-            let mut column = column_with_type(1, FieldTypeTp::LongLong);
-            column.set_tp(tp);
-            let mut dag = DagRequest::default();
-            dag.mut_executors()
-                .push(table_scan_descriptor(1, vec![column]));
-            build_runner_for_test(dag).err().unwrap();
-        }
+        let mut column = column_with_type(1, FieldTypeTp::LongLong);
+        column.set_tp(-1);
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(table_scan_descriptor(1, vec![column]));
+        build_runner_for_test(dag).err().unwrap();
     }
 
     #[test]

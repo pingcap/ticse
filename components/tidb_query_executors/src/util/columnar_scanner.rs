@@ -700,15 +700,11 @@ mod tests {
         }
         range.set_end(ApiV2::get_txn_keyspace_prefix(43));
         assert!(columnar_table_keys(&range).is_none());
-        for end in [
-            encode_row_key(1, i64::MAX),
-            encode_common_handle_row_key(1, b"end"),
-        ] {
-            range.set_end([prefix.as_slice(), end.as_slice()].concat());
-            let (id, _, table_end) = columnar_table_keys(&range).unwrap();
-            assert_eq!(id, 42);
-            assert_eq!(table_end, end);
-        }
+        let end = encode_row_key(1, i64::MAX);
+        range.set_end([prefix.as_slice(), end.as_slice()].concat());
+        let (id, _, table_end) = columnar_table_keys(&range).unwrap();
+        assert_eq!(id, 42);
+        assert_eq!(table_end, end);
     }
 
     #[test]

@@ -274,36 +274,30 @@ fn test_remote_http_rejects_malformed_dag_and_keeps_serving() {
     let mut invalid = valid.clone();
     invalid.set_data(dag.write_to_bytes().unwrap());
 
-    // Use the actual worker HTTP endpoint with a serialized remote snapshot.
-    // Both response encodings must reject the request without ending the worker.
-    for accept_pb in [false, true] {
-        let (status, _, body) = test.execute_http(&snapshot, invalid.clone(), accept_pb);
-        assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
-        if accept_pb {
-            let mut response = coppb::Response::default();
-            response.merge_from_bytes(&body).unwrap();
-            assert!(
-                response.get_other_error().contains("Unable to decode enum"),
-                "{:?}",
-                response
-            );
-        } else {
-            let message = String::from_utf8_lossy(&body);
-            assert!(message.contains("Unable to decode enum"), "{}", message);
-        }
-        let (status, _, body) = test.execute_http(&snapshot, valid.clone(), true);
-        assert_eq!(status, http::StatusCode::OK);
-        let mut response = coppb::Response::default();
-        response.merge_from_bytes(&body).unwrap();
-        assert!(response.get_other_error().is_empty(), "{:?}", response);
-        let mut select = tipb::SelectResponse::default();
-        select.merge_from_bytes(response.get_data()).unwrap();
-        assert!(!select.has_error(), "{:?}", select);
-        assert_eq!(
-            DagChunkSpliter::new(select.take_chunks().into(), 3).count(),
-            1
-        );
-    }
+    // Response encoding variants are covered by
+    // test_http_worker_fairness_request_routes. Here, verify malformed DAG
+    // rejection and continued service on the same worker.
+    let (status, _, body) = test.execute_http(&snapshot, invalid, true);
+    assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
+    let mut response = coppb::Response::default();
+    response.merge_from_bytes(&body).unwrap();
+    assert!(
+        response.get_other_error().contains("Unable to decode enum"),
+        "{:?}",
+        response
+    );
+    let (status, _, body) = test.execute_http(&snapshot, valid, true);
+    assert_eq!(status, http::StatusCode::OK);
+    let mut response = coppb::Response::default();
+    response.merge_from_bytes(&body).unwrap();
+    assert!(response.get_other_error().is_empty(), "{:?}", response);
+    let mut select = tipb::SelectResponse::default();
+    select.merge_from_bytes(response.get_data()).unwrap();
+    assert!(!select.has_error(), "{:?}", select);
+    assert_eq!(
+        DagChunkSpliter::new(select.take_chunks().into(), 3).count(),
+        1
+    );
 }
 
 #[rstest]

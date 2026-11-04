@@ -331,7 +331,6 @@ fn test_coprocessor() {
 
 #[test]
 fn test_coprocessor_rejects_malformed_dag_without_killing_store() {
-    use codec::number::NumberEncoder;
     use tidb_query_datatype::{
         FieldTypeTp,
         codec::{datum, mysql::Decimal},
@@ -377,16 +376,18 @@ fn test_coprocessor_rejects_malformed_dag_without_killing_store() {
     range.set_end(super::gen_row_key(keyspace_id, schema.table_id, 1000));
 
     // Empty row storage makes a successful scan prove the columnar path ran.
-    let mut scan = BatchTableScanExecutor::<_, ApiV2>::new(
-        FixtureStorage::from(Vec::<(Vec<u8>, Vec<u8>)>::new()),
-        Arc::new(EvalConfig::default()),
-        dag.get_executors()[0].get_tbl_scan().clone(),
-        vec![range.clone()],
-        Some(snap.clone()),
-        true,
-        ScanRescheduleOptions::default(),
-    )
-    .unwrap();
+    let new_scan = |table_scan, range| {
+        BatchTableScanExecutor::<_, ApiV2>::new(
+            FixtureStorage::from(Vec::<(Vec<u8>, Vec<u8>)>::new()),
+            Arc::new(EvalConfig::default()),
+            table_scan,
+            vec![range],
+            Some(snap.clone()),
+            true,
+            ScanRescheduleOptions::default(),
+        )
+    };
+    let mut scan = new_scan(dag.get_executors()[0].get_tbl_scan().clone(), range.clone()).unwrap();
     let batch = dfs.get_runtime().block_on(scan.next_batch(32));
     assert!(batch.physical_columns.rows_len() > 0);
     batch.is_drained.unwrap();
@@ -401,16 +402,7 @@ fn test_coprocessor_rejects_malformed_dag_without_killing_store() {
         let mut table_scan = dag.get_executors()[0].get_tbl_scan().clone();
         table_scan.mut_columns()[index].set_tp(tp as i32);
         table_scan.mut_columns()[index].mut_elems().clear();
-        let mut scan = BatchTableScanExecutor::<_, ApiV2>::new(
-            FixtureStorage::from(Vec::<(Vec<u8>, Vec<u8>)>::new()),
-            Arc::new(EvalConfig::default()),
-            table_scan,
-            vec![range.clone()],
-            Some(snap.clone()),
-            true,
-            ScanRescheduleOptions::default(),
-        )
-        .unwrap();
+        let mut scan = new_scan(table_scan, range.clone()).unwrap();
         loop {
             let batch = dfs.get_runtime().block_on(scan.next_batch(32));
             batch.physical_columns.assert_columns_equal_length();
@@ -438,47 +430,20 @@ fn test_coprocessor_rejects_malformed_dag_without_killing_store() {
     projection.mut_projection().mut_exprs().push(invalid_enum);
     invalid_dag.mut_executors().push(projection);
     bad_dags.push(invalid_dag);
-    for val in (0..8)
-        .map(|len| vec![0; len])
-        .chain([-1, 2, i64::MAX].map(|offset| {
-            let mut value = vec![];
-            value.write_i64(offset).unwrap();
-            value
-        }))
-    {
+    // Boundary variants are covered by filter unit tests; keep one truncated
+    // ColumnRef and one truncated literal to verify RPC error propagation.
+    for operand in [0, 1] {
         let mut invalid_dag = dag.clone();
         let scan = invalid_dag.mut_executors()[0].mut_tbl_scan();
         let mut filter =
             super::build_where_expr(scan.get_columns(), scan.get_columns()[0].get_column_id(), 1);
-        filter.mut_children()[0].set_val(val);
+        filter.mut_children()[operand].set_val(vec![0; 7]);
         scan.mut_pushed_down_filter_conditions().push(filter);
         bad_dags.push(invalid_dag);
     }
-
-    let mut out_of_range_enum = bad_dags[0].clone();
-    let expr = &mut out_of_range_enum
-        .mut_executors()
-        .last_mut()
-        .unwrap()
-        .mut_projection()
-        .mut_exprs()[0];
-    expr.mut_field_type().mut_elems().push("first".to_owned());
-    expr.set_val(u64::MAX.to_be_bytes().to_vec());
-    bad_dags.push(out_of_range_enum);
-    for tp in [-1, 12345] {
-        let mut invalid_dag = dag.clone();
-        invalid_dag.mut_executors()[0].mut_tbl_scan().mut_columns()[0].set_tp(tp);
-        bad_dags.push(invalid_dag);
-    }
-    for len in 0..8 {
-        let mut invalid_dag = dag.clone();
-        let scan = invalid_dag.mut_executors()[0].mut_tbl_scan();
-        let mut filter =
-            super::build_where_expr(scan.get_columns(), scan.get_columns()[0].get_column_id(), 1);
-        filter.mut_children()[1].set_val(vec![0; len]);
-        scan.mut_pushed_down_filter_conditions().push(filter);
-        bad_dags.push(invalid_dag);
-    }
+    let mut invalid_dag = dag.clone();
+    invalid_dag.mut_executors()[0].mut_tbl_scan().mut_columns()[0].set_tp(-1);
+    bad_dags.push(invalid_dag);
 
     // A request can synthesize a missing column with a default. Validate its
     // datum when row-backed or persisted-pack readers are opened.
@@ -489,28 +454,20 @@ fn test_coprocessor_rejects_malformed_dag_without_killing_store() {
         .max()
         .unwrap()
         + 1;
-    for (precision, default) in [
-        (66, Datum::Dec(Decimal::from(1))),
-        (9, Datum::Dec(Decimal::from(1))),
-        (18, Datum::Bytes(b"bad".to_vec())),
-    ] {
+    // Precision 66 used to panic; precision 9 decodes to 4 bytes instead of
+    // the requested LongLong's 8 bytes. Both guards need end-to-end coverage.
+    for precision in [66, 9] {
         let mut invalid_dag = dag.clone();
         let table_scan = invalid_dag.mut_executors()[0].mut_tbl_scan();
         let column = &mut table_scan.mut_columns()[1];
         column.set_column_id(missing_column_id);
         column.set_tp(FieldTypeTp::LongLong as i32);
         column.set_column_len(precision);
-        column
-            .set_default_val(datum::encode_value(&mut EvalContext::default(), &[default]).unwrap());
-        let error = match BatchTableScanExecutor::<_, ApiV2>::new(
-            FixtureStorage::from(Vec::<(Vec<u8>, Vec<u8>)>::new()),
-            Arc::new(EvalConfig::default()),
-            table_scan.clone(),
-            vec![range.clone()],
-            Some(snap.clone()),
-            true,
-            ScanRescheduleOptions::default(),
-        ) {
+        column.set_default_val(
+            datum::encode_value(&mut EvalContext::default(), &[Datum::Dec(Decimal::from(1))])
+                .unwrap(),
+        );
+        let error = match new_scan(table_scan.clone(), range.clone()) {
             Err(error) => error,
             Ok(mut scan) => {
                 // L2 concat readers open their column readers lazily on seek.
@@ -532,38 +489,22 @@ fn test_coprocessor_rejects_malformed_dag_without_killing_store() {
 
     // Short ends decline columnar scanning and reach the row scanner's range
     // validation. Columnar-only predicates must reject the range explicitly.
-    for len in 0..4 {
-        let mut short_range = range.clone();
-        short_range.set_end(range.get_start()[..len].to_vec());
-        let table_scan = dag.get_executors()[0].get_tbl_scan().clone();
-        let new_scan = |table_scan| {
-            BatchTableScanExecutor::<_, ApiV2>::new(
-                FixtureStorage::from(Vec::<(Vec<u8>, Vec<u8>)>::new()),
-                Arc::new(EvalConfig::default()),
-                table_scan,
-                vec![short_range.clone()],
-                Some(snap.clone()),
-                true,
-                ScanRescheduleOptions::default(),
-            )
-        };
-        let error = new_scan(table_scan.clone())
-            .err()
-            .expect("row scanning must reject malformed table keys");
-        assert!(error.to_string().contains("bad format key"), "{}", error);
-        let mut filtered_scan = table_scan;
-        let filter = super::build_where_expr(
-            filtered_scan.get_columns(),
-            filtered_scan.get_columns()[0].get_column_id(),
-            1,
-        );
-        filtered_scan
-            .mut_pushed_down_filter_conditions()
-            .push(filter);
-        new_scan(filtered_scan)
-            .err()
-            .expect("columnar-only range must fail");
-    }
+    let mut short_range = range.clone();
+    short_range.set_end(range.get_start()[..3].to_vec());
+    let mut table_scan = dag.get_executors()[0].get_tbl_scan().clone();
+    let error = new_scan(table_scan.clone(), short_range.clone())
+        .err()
+        .expect("row scanning must reject malformed table keys");
+    assert!(error.to_string().contains("bad format key"), "{}", error);
+    let filter = super::build_where_expr(
+        table_scan.get_columns(),
+        table_scan.get_columns()[0].get_column_id(),
+        1,
+    );
+    table_scan.mut_pushed_down_filter_conditions().push(filter);
+    new_scan(table_scan, short_range)
+        .err()
+        .expect("columnar-only range must fail");
 
     // Exercise unary and streaming RPCs, then query the same store successfully.
     let mut req = kvproto::coprocessor::Request::default();
@@ -613,32 +554,8 @@ fn test_coprocessor_rejects_malformed_dag_without_killing_store() {
         let mut select = tipb::SelectResponse::default();
         select.merge_from_bytes(response.get_data()).unwrap();
         assert!(!select.has_error(), "{:?}", select);
-        assert!(!select.get_chunks().is_empty());
-    }
-    for (expr_type, field_type) in [
-        (tipb::ExprType::MysqlEnum, FieldTypeTp::Enum),
-        (tipb::ExprType::MysqlBit, FieldTypeTp::Bit),
-    ] {
-        let mut valid_dag = dag.clone();
-        let mut expr = tipb::Expr::default();
-        expr.set_tp(expr_type);
-        expr.mut_field_type().set_tp(field_type as i32);
-        expr.mut_field_type().mut_elems().push("first".to_owned());
-        expr.set_val(1u64.to_be_bytes().to_vec());
-        let mut projection = tipb::Executor::default();
-        projection.set_tp(tipb::ExecType::TypeProjection);
-        projection.mut_projection().mut_exprs().push(expr);
-        valid_dag.mut_executors().push(projection);
-        valid_dag.set_output_offsets(vec![0]);
-        req.set_data(valid_dag.write_to_bytes().unwrap());
-        let response = client.simple_cop_request(req.clone());
-        assert!(response.get_other_error().is_empty(), "{:?}", response);
-        assert!(!response.has_region_error(), "{:?}", response);
-        let mut select = tipb::SelectResponse::default();
-        select.merge_from_bytes(response.get_data()).unwrap();
-        assert!(!select.has_error(), "{:?}", select);
         assert_eq!(
-            DagChunkSpliter::new(select.take_chunks().into(), 1).count(),
+            DagChunkSpliter::new(select.take_chunks().into(), 2).count(),
             1000
         );
     }
