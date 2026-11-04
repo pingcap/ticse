@@ -490,6 +490,11 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
                     },
                     resp_mar: Marshaller {
                         ser: |bytes, output| {
+                            // Non-inline GrpcSlice clones share the underlying
+                            // grpc_slice storage and only adjust its refcount;
+                            // they do not copy the response body. Inline slices
+                            // copy only their small inline storage. The resulting
+                            // cost is negligible compared with protobuf encoding.
                             *output = bytes.clone();
                             Ok(())
                         },
