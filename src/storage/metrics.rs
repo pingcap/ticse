@@ -681,12 +681,6 @@ lazy_static! {
     )
     .unwrap();
 
-    pub static ref SCHED_MEMTABLE_GAUGE: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_scheduler_memtable",
-        "The number of memtables.",
-        &["cf"]
-    )
-    .unwrap();
     pub static ref SCHED_THROTTLE_ACTION_COUNTER: IntCounterVec = {
         register_int_counter_vec!(
             "tikv_scheduler_throttle_action_total",
