@@ -49,6 +49,13 @@ fn cold_test_region() -> metapb::Region {
 }
 
 fn new_test_engines_with_region(region: &metapb::Region) -> (Engines, TempDir) {
+    new_test_engines_with_options(region, |_| {})
+}
+
+pub(crate) fn new_test_engines_with_options(
+    region: &metapb::Region,
+    customize: impl FnOnce(&mut kvengine::Options),
+) -> (Engines, TempDir) {
     let tmp_dir = ::test_util::temp_dir("test_node_", true);
     let data_dir = tmp_dir.path();
 
@@ -80,6 +87,7 @@ fn new_test_engines_with_region(region: &metapb::Region) -> (Engines, TempDir) {
     let kv_cfg = kvengine::config::Config::default();
     let mut kv_opts = kvengine::Options::default();
     kv_opts.local_dirs = vec![data_dir.to_path_buf()];
+    customize(&mut kv_opts);
 
     let kvengine = kvengine::Engine::open(
         dfs,

@@ -64,6 +64,7 @@ use crate::{
     compaction::prefetch::StreamedInputs,
     dfs,
     dfs::FileType,
+    engine::{GcStatesCache, WatchedGcState},
     metrics::{
         ENGINE_COMPACTION_PROCESS_BYTES_TOTAL, ENGINE_COMPACTION_PROCESS_ROWS_TOTAL,
         ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT,
@@ -1502,13 +1503,26 @@ macro_rules! try_set_alloc_ids_for_request {
 const MAX_COMPACTION_EXPAND_SIZE: u64 = 256 * 1024 * 1024;
 
 impl Engine {
+    /// Selects legacy APIs within polling mode, returning the previous
+    /// selection.
     pub fn set_fallback_to_legacy_gc_api(&self, fallback: bool) -> bool {
-        self.fallback_to_legacy_gc_api
-            .swap(fallback, Ordering::Release)
+        let GcStatesCache::Polling {
+            fallback_to_legacy, ..
+        } = &self.cluster_gc_states
+        else {
+            panic!("legacy GC publication requires polling mode");
+        };
+        fallback_to_legacy.swap(fallback, Ordering::AcqRel)
     }
 
+    /// Returns whether polling currently uses the legacy safe point APIs.
     pub fn fallback_to_legacy_gc_api(&self) -> bool {
-        self.fallback_to_legacy_gc_api.load(Ordering::Acquire)
+        match &self.cluster_gc_states {
+            GcStatesCache::Watch(_) => false,
+            GcStatesCache::Polling {
+                fallback_to_legacy, ..
+            } => fallback_to_legacy.load(Ordering::Acquire),
+        }
     }
 
     #[deprecated(note = "Legacy code kept for fallback.")]
@@ -1582,9 +1596,10 @@ impl Engine {
         }
     }
 
+    /// Replaces the full view while retaining explicit legacy source selection.
     pub fn update_cluster_gc_states_cache(&self, gc_states: ClusterGcStates) {
         // Check if there's still any keyspaces configured to use unified GC. If any,
-        // print a warning log.
+        // print an error log.
         // There are two ways to GC for a keyspace: keyspace level GC and unified GC,
         // the latter of which is not expected to be enabled anymore for user
         // keyspaces. But there are exceptions:
@@ -1609,46 +1624,148 @@ impl Engine {
             })
             .peekable();
         if unified_gc_keyspaces.peek().is_some() {
-            warn!("some keyspaces are still using unified GC"; "keyspace_ids" => ?unified_gc_keyspaces.collect::<Vec<_>>());
+            error!("some keyspaces are still using unified GC"; "keyspace_ids" => ?unified_gc_keyspaces.collect::<Vec<_>>());
         }
-        self.cluster_gc_states.put(Arc::new(gc_states));
+        let GcStatesCache::Polling { states, .. } = &self.cluster_gc_states else {
+            panic!("complete GC state publication requires polling mode");
+        };
+        states.put(Arc::new(gc_states));
     }
 
+    /// Applies ordered Watch changes. The first valid response resets the
+    /// cache; readers may observe missing scopes or a partially applied
+    /// response. PD is authoritative: later changes replace earlier values even
+    /// when their safe points decrease.
+    pub fn apply_gc_states_changes(&self, reset: bool, changes: Vec<txn_types::GcStateChange>) {
+        use txn_types::GcStateChange::{Removed, Upsert};
+
+        let GcStatesCache::Watch(states) = &self.cluster_gc_states else {
+            panic!("GC state changes require Watch mode");
+        };
+        if reset {
+            // Remove historical scopes but retain capacity for the immediate reload;
+            // shrinking here would force reallocation. Clear locks one shard at a time.
+            states.clear();
+            fail_point!("kvengine_gc_states_after_reset");
+        }
+        for change in changes {
+            match change {
+                Upsert(state) => {
+                    if !state.is_keyspace_level_gc
+                        && state.keyspace_id != txn_types::NULL_KEYSPACE_ID
+                        && state.keyspace_id != txn_types::DEFAULT_KEYSPACE_ID
+                    {
+                        error!("changed keyspace is still using unified GC"; "keyspace_id" => state.keyspace_id);
+                    }
+                    states.insert(
+                        state.keyspace_id,
+                        WatchedGcState {
+                            is_keyspace_level_gc: state.is_keyspace_level_gc,
+                            gc_safe_point: state.gc_safe_point,
+                        },
+                    );
+                }
+                Removed(id) => {
+                    states.remove(&id);
+                }
+            }
+            // Test callbacks must run after every DashMap guard has been released.
+            fail_point!("kvengine_gc_states_after_change");
+        }
+    }
+
+    /// Copies requested raw scope safe points for bounded metrics reads.
+    /// Missing scopes are omitted; cached zero values are retained. GC
+    /// decisions must use `get_gc_safe_point` to resolve unified/default
+    /// scopes.
+    pub fn gc_safe_points_for_keyspaces(
+        &self,
+        keyspaces: impl IntoIterator<Item = u32>,
+    ) -> Vec<(u32, u64)> {
+        match &self.cluster_gc_states {
+            GcStatesCache::Watch(states) => keyspaces
+                .into_iter()
+                .filter_map(|id| {
+                    states
+                        .get(&id)
+                        .map(|state| (id, state.gc_safe_point.into_inner()))
+                })
+                .collect(),
+            GcStatesCache::Polling { states, .. } => states.read(|snapshot| {
+                keyspaces
+                    .into_iter()
+                    .filter_map(|id| {
+                        snapshot
+                            .keyspace_gc_states
+                            .get(&id)
+                            .map(|state| (id, state.gc_safe_point.into_inner()))
+                    })
+                    .collect()
+            }),
+        }
+    }
+
+    /// Returns the cached scope count; Watch's shard counts are not one atomic
+    /// snapshot.
+    pub fn gc_states_cache_len(&self) -> usize {
+        match &self.cluster_gc_states {
+            GcStatesCache::Watch(states) => states.len(),
+            GcStatesCache::Polling { states, .. } => states.read(|s| s.keyspace_gc_states.len()),
+        }
+    }
+
+    /// Resolves the effective GC boundary using the startup mode's scope rules.
     pub fn get_gc_safe_point(&self, keyspace_id: u32) -> TimeStamp {
-        if self.fallback_to_legacy_gc_api() {
-            #[allow(deprecated)]
-            return self.get_keyspace_gc_safepoint_v2(keyspace_id).into();
-        }
-        self.get_gc_safe_point_from_cluster_gc_states(keyspace_id)
-            .unwrap_or_default()
-    }
-
-    fn get_gc_safe_point_from_cluster_gc_states(&self, keyspace_id: u32) -> Option<TimeStamp> {
-        let gc_states = self.cluster_gc_states.get_cloned();
-        if gc_states.keyspace_gc_states.is_empty() {
-            return None;
-        }
-
-        let null_keyspace_gc_state = gc_states
-            .keyspace_gc_states
-            .get(&txn_types::NULL_KEYSPACE_ID);
-        gc_states
-            .keyspace_gc_states
-            .get(&keyspace_id)
-            .map(|gc_state| {
-                if keyspace_id != txn_types::NULL_KEYSPACE_ID && !gc_state.is_keyspace_level_gc {
-                    null_keyspace_gc_state.unwrap_or(gc_state).gc_safe_point
-                } else {
-                    gc_state.gc_safe_point
+        match &self.cluster_gc_states {
+            GcStatesCache::Watch(states) => {
+                // Copy scalars and release the shard guard before looking up null:
+                // the two keys may share a shard, whose writer could be waiting.
+                let scope = states
+                    .get(&keyspace_id)
+                    .map(|s| (s.is_keyspace_level_gc, s.gc_safe_point));
+                match scope {
+                    Some((false, point)) if keyspace_id != txn_types::NULL_KEYSPACE_ID => states
+                        .get(&txn_types::NULL_KEYSPACE_ID)
+                        .map_or(point, |s| s.gc_safe_point),
+                    Some((_, point)) => point,
+                    None => TimeStamp::zero(),
                 }
-            })
-            .or_else(|| {
-                if keyspace_id == txn_types::DEFAULT_KEYSPACE_ID {
-                    null_keyspace_gc_state.map(|gc_state| gc_state.gc_safe_point)
-                } else {
-                    None
+            }
+            GcStatesCache::Polling {
+                states,
+                fallback_to_legacy,
+            } => {
+                if fallback_to_legacy.load(Ordering::Acquire) {
+                    #[allow(deprecated)]
+                    return self.get_keyspace_gc_safepoint_v2(keyspace_id).into();
                 }
-            })
+                states.read(|snapshot| {
+                    let null = snapshot
+                        .keyspace_gc_states
+                        .get(&txn_types::NULL_KEYSPACE_ID);
+                    snapshot
+                        .keyspace_gc_states
+                        .get(&keyspace_id)
+                        .map(|state| {
+                            if keyspace_id != txn_types::NULL_KEYSPACE_ID
+                                && !state.is_keyspace_level_gc
+                            {
+                                null.unwrap_or(state).gc_safe_point
+                            } else {
+                                state.gc_safe_point
+                            }
+                        })
+                        .or_else(|| {
+                            if keyspace_id == txn_types::DEFAULT_KEYSPACE_ID {
+                                null.map(|state| state.gc_safe_point)
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_default()
+                })
+            }
+        }
     }
 
     pub(crate) fn run_compaction(&self, compact_rx: tikv_util::mpsc::Receiver<CompactMsg>) {

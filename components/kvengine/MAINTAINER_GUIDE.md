@@ -961,14 +961,25 @@ Why:
 
 ### 15.4 Safe Point Integration
 
-- Compaction uses GC safe point to drop old versions.
-- Prefer API v2 safe points; fallback to v1 when allowed.
-- Keyspace id is derived from shard range prefix.
+- Compaction resolves effective safe points through
+  [`get_gc_safe_point`](src/compaction.rs). Keyspace id comes from the shard range
+  prefix; raw scope safe points are for metrics.
+- Watch returns zero for missing scopes, including default. Known unified-GC
+  scopes use null's point when present, otherwise their own. Complete polling
+  snapshots retain the default-missing fallback to null.
+- Engine construction fixes Watch or polling mode. Watch readers may observe
+  partial cache publication. Received PD states replace earlier values in order,
+  including lower safe points. The cache is not a historical high-water mark;
+  accepting a decrease cannot restore deleted data or retract issued compactions.
 
 Why:
 
-- GC must respect transactional visibility across keyspaces;
-- Safe point is globally coordinated but applied locally during compaction.
+- Initial Watch state may span multiple responses. The default keyspace (ID 0)
+  can use independent GC and is distinct from the null scope used for unified GC.
+  Its absence does not establish its GC mode; using null's point before its own
+  state arrives could prematurely delete versions it still needs.
+- Safe partial publication relies on PD's authoritative safe points and fixed
+  keyspace GC modes. Runtime GC-mode changes are unsupported.
 
 ### 15.5 Remote Compaction
 
