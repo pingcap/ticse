@@ -168,12 +168,6 @@ lazy_static! {
         "Total number of stale read requests directly executed by local reader."
     )
     .unwrap();
-    pub static ref RAFT_LOG_GC_WRITE_DURATION_HISTOGRAM: Histogram = register_histogram!(
-        "tikv_raftstore_raft_log_gc_write_duration_secs",
-        "Bucketed histogram of write duration of raft log gc.",
-        exponential_buckets(0.0001, 2.0, 20).unwrap()
-    )
-    .unwrap();
     pub static ref LOCAL_READ_RENEW_LEASE_ADVANCE_COUNTER: IntCounter = register_int_counter!(
         "tikv_raftstore_local_read_renew_lease_advance_count",
         "Total number of renewing lease in advance from local reader."
