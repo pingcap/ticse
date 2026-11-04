@@ -724,11 +724,6 @@ lazy_static! {
         )
         .unwrap()
     };
-    pub static ref SCHED_DISCARD_RATIO_GAUGE: IntGauge = register_int_gauge!(
-        "tikv_scheduler_discard_ratio",
-        "The discard ratio for flow control."
-    )
-    .unwrap();
     pub static ref SCHED_THROTTLE_CF_GAUGE: IntGaugeVec = register_int_gauge_vec!(
         "tikv_scheduler_throttle_cf",
         "The CF being throttled.",
