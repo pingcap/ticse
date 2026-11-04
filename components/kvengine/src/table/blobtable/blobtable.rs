@@ -1,6 +1,6 @@
 // Copyright 2023 PingCAP, Inc.
 
-use std::{cmp, collections::HashMap, sync::Arc};
+use std::{cmp, collections::HashMap, convert::TryFrom, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
@@ -8,7 +8,7 @@ use cloud_encryption::EncryptionKey;
 use kvenginepb::BlobCreate;
 use schema::schema::StorageClass;
 
-use super::{BlobRef, builder::*};
+use super::{BlobRef, BlobTables, builder::*};
 use crate::{
     error::IoContext,
     ia::{ia_auto_file::IaAutoFile, types::FileSegmentIdent},
@@ -26,7 +26,7 @@ fn verify_blob_checksum(checksum_type: u8, meta_slice: &[u8], data_slice: &[u8])
     }
 
     let checksum = LittleEndian::read_u32(meta_slice);
-    let got_checksum = ChecksumType::from(checksum_type).checksum(data_slice);
+    let got_checksum = ChecksumType::try_from(checksum_type)?.checksum(data_slice);
     if checksum != got_checksum {
         Err(Error::InvalidChecksum("blob checksum mismatch".to_owned()))
     } else {
@@ -494,7 +494,7 @@ impl BoundedDataSet for BlobTable {
 }
 
 pub struct BlobPrefetcher {
-    tables: Arc<HashMap<u64, BlobTable>>,
+    tables: Arc<BlobTables>,
     tbl_buffers: HashMap<u64, (u32, Vec<u8>)>,
     prefetch_size: usize,
     /// Whether blobs are read in descending key order, i.e. descending offsets
@@ -507,7 +507,7 @@ pub struct BlobPrefetcher {
 
 impl BlobPrefetcher {
     pub fn new(
-        tables: Arc<HashMap<u64, BlobTable>>,
+        tables: Arc<BlobTables>,
         prefetch_size: usize,
         encryption_key: Option<EncryptionKey>,
         reversed: bool,
@@ -526,7 +526,7 @@ impl BlobPrefetcher {
     pub fn get(&mut self, blob_ref: &BlobRef) -> Result<&[u8]> {
         let blob_table = self
             .tables
-            .get(&blob_ref.fid)
+            .get_by_ref(blob_ref)
             .ok_or_else(|| Error::Other(format!("blob table not found, fid: {}", blob_ref.fid)))?;
         let data_size = blob_entry_len(blob_ref);
         let (buffer_offset, buffer) = self
@@ -661,6 +661,32 @@ mod tests {
             b"plain".to_vec(),
             KEY_TYPE_AES_256_CTR_LEGACY,
         )
+    }
+
+    #[test]
+    fn test_mapped_blob_prefetch_preserves_encryption_id() {
+        let key = new_test_encryption_key();
+        let mut builder = BlobTableBuilder::new(
+            1,
+            ZSTD_COMPRESSION,
+            0,
+            0,
+            BLOB_BLOCK_SIZE,
+            Some(key.clone()),
+        );
+        let value = b"encrypted renamed blob".repeat(100);
+        let reference = builder
+            .add_blob(InnerKey::from_inner_buf(b"key"), 1, &value, None)
+            .unwrap();
+        let table = BlobTable::new(Arc::new(InMemFile::new(900, builder.finish()))).unwrap();
+        let tables = Arc::new(BlobTables {
+            files: HashMap::from([(900, table)]),
+            id_map: HashMap::from([(1, 900)]),
+        });
+        assert_eq!(tables.get_by_ref(&reference).unwrap().id(), 900);
+        let mut prefetcher = BlobPrefetcher::new(tables, 4096, Some(key), false);
+        assert_eq!(prefetcher.get(&reference).unwrap(), value);
+        assert_eq!(reference.fid, 1);
     }
 
     /// Compaction copies stored blobs as they are when the compression settings
@@ -816,7 +842,7 @@ mod tests {
         let table = BlobTable::new(Arc::new(file)).unwrap();
         let blob_tables: HashMap<u64, BlobTable> = [(1, table.clone())].into();
         let mut prefetcher =
-            BlobPrefetcher::new(Arc::new(blob_tables), 1000, encryption_key, false);
+            BlobPrefetcher::new(Arc::new(blob_tables.into()), 1000, encryption_key, false);
         for i in 0..100 {
             let expected_val = format!("val_{:03}", i);
             let val = prefetcher.get(&offsets[i]).unwrap();
@@ -895,7 +921,7 @@ mod tests {
             read_bytes: AtomicU64::new(0),
         });
         let table = BlobTable::new(file.clone()).unwrap();
-        let blob_tables = Arc::new(HashMap::from([(1, table)]));
+        let blob_tables: Arc<BlobTables> = Arc::new(HashMap::from([(1, table)]).into());
 
         // Scan the middle of the table, as a seek followed by a scan does.
         let scanned_refs = &blob_refs[50..150];
@@ -1103,7 +1129,8 @@ mod tests {
             data[off..off + 4].copy_from_slice(&block_offset.to_le_bytes());
             if fix_checksum {
                 let index_end = footer.properties_offset as usize;
-                let checksum = ChecksumType::from(footer.checksum_type)
+                let checksum = ChecksumType::try_from(footer.checksum_type)
+                    .unwrap()
                     .checksum(&data[index_off + 4..index_end]);
                 data[index_off..index_off + 4].copy_from_slice(&checksum.to_le_bytes());
             }
@@ -1310,7 +1337,7 @@ mod tests {
             let table = BlobTable::new(file).unwrap();
             let blob_tables: HashMap<u64, BlobTable> = [(1, table)].into();
             let mut prefetcher =
-                BlobPrefetcher::new(Arc::new(blob_tables), 1000, encryption_key, false);
+                BlobPrefetcher::new(Arc::new(blob_tables.into()), 1000, encryption_key, false);
 
             let result = prefetcher.get(&blob_ref);
             assert!(

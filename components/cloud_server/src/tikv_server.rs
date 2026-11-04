@@ -1208,7 +1208,6 @@ impl TikvServer {
         } else {
             Box::new(server.transport())
         };
-        let transport_idle = Box::new(server.transport_idle());
         let split_config_manager =
             SplitConfigManager::new(Arc::new(VersionTrack::new(self.config.split.clone())));
         cfg_controller.register(
@@ -1224,7 +1223,6 @@ impl TikvServer {
         node.start(
             self.raw_engines.clone(),
             transport,
-            transport_idle,
             pd_worker,
             txn_file_lock_resolve_scheduler,
             store_meta.clone(),
@@ -1628,6 +1626,7 @@ impl TikvServer {
         kv_opts.dfs_load_memory_limit = dfs_load_memory_limit;
         kv_opts.remote_compactor_addr = conf.dfs.remote_compactor_addr.clone();
         kv_opts.enable_safe_point_v2 = conf.gc.enable_safe_point_v2;
+        kv_opts.enable_watch_gc_states = conf.raft_store.enable_watch_gc_states;
         kv_opts.disable_safe_point_fallback_v1 = conf.gc.disable_safe_point_fallback_v1;
         let cf_opt = &conf.rocksdb.writecf;
         kv_opts.table_builder_options.block_size = cf_opt.block_size.0 as usize;

@@ -46,7 +46,7 @@ use crate::{
     prepare::FilePrepareType,
     table::{
         self, BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, SnapVersion, TxnFile,
-        blobtable::blobtable::BlobTable,
+        blobtable::BlobTables,
         columnar::{ColumnarLevel, ColumnarLevels, VectorIndexDef},
         file::InMemFile,
         fts::FtsLevels,
@@ -573,6 +573,10 @@ impl Shard {
         let mut shard_prepare_type = FilePrepareType::default();
         let encryption_state = if cs.has_snapshot() {
             let snap = cs.get_snapshot();
+            crate::table::blobtable::validate_blob_id_map(
+                &snap.blob_id_map,
+                snap.get_blob_creates().iter().map(|b| b.id),
+            )?;
             shard_prepare_type = FilePrepareType::from_snapshot(snap);
             ids = Self::collect_ids_from_snapshot(snap, ctx.prepare_type);
             if !write_cf_only {
@@ -2559,7 +2563,7 @@ impl Shard {
     /// `Options::blob_gc_garbage_ratio`. The score is the garbage ratio, so
     /// blob GC never outranks a size-triggered compaction.
     fn get_blob_gc_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
-        if data.blob_tbl_map.is_empty() || data.has_unconverted_l0s() {
+        if data.blob_tbl_map.files.is_empty() || data.has_unconverted_l0s() {
             return None;
         }
         // After a split, the sibling shard shares the SSTs and blob tables
@@ -2589,6 +2593,7 @@ impl Shard {
         }
         let total_blob_size = data
             .blob_tbl_map
+            .files
             .values()
             .map(|blob_table| blob_table.estimated_blob_size_in_bound(shard_bound))
             .sum::<u64>();
@@ -3512,7 +3517,12 @@ impl Shard {
             .levels
             .iter()
             .flat_map(|level| level.tables.iter().map(|t| t.try_get_auto_ia_file()))
-            .chain(data.blob_tbl_map.values().map(|t| t.try_get_auto_ia_file()));
+            .chain(
+                data.blob_tbl_map
+                    .files
+                    .values()
+                    .map(|t| t.try_get_auto_ia_file()),
+            );
         let mut transited_to_ia = 0;
         for auto_file in auto_files {
             let Some(auto_file) = auto_file else {
@@ -3621,7 +3631,7 @@ pub(crate) struct ShardDataBuilder {
     cfs: Option<[ShardCf; 3]>,
     unloaded_tbls: Option<HashMap<u64, FileMeta>>,
     limiter: Option<RegionLimiter>,
-    blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+    blob_tbls: Option<Arc<BlobTables>>,
     lock_txn_files: Option<Vec<TxnFile>>,
     schema: Option<(
         i64, // schema_version
@@ -3685,7 +3695,7 @@ impl ShardDataBuilder {
         self.limiter = Some(RegionLimiter::new_from(&self.old.limiter))
     }
 
-    pub(crate) fn set_blob_tbls(&mut self, blob_tbls: HashMap<u64, BlobTable>) {
+    pub(crate) fn set_blob_tbls(&mut self, blob_tbls: BlobTables) {
         self.blob_tbls = Some(Arc::new(blob_tbls));
     }
 
@@ -3855,7 +3865,7 @@ impl ShardData {
             inner_key_offset,
             vec![CfTable::with_implementation(memtable_implementation)],
             vec![],
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)],
             HashMap::new(),
             vec![],
@@ -3877,7 +3887,7 @@ impl ShardData {
         inner_key_off: usize,
         mem_tbls: Vec<memtable::CfTable>,
         l0_tbls: Vec<L0Table>,
-        blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
+        blob_tbl_map: Arc<BlobTables>,
         cfs: [ShardCf; 3],
         unloaded_tbls: HashMap<u64, FileMeta>,
         lock_txn_files: Vec<TxnFile>,
@@ -3930,7 +3940,7 @@ pub(crate) struct ShardDataCore {
     pub(crate) mem_tbls: Vec<memtable::CfTable>,
     pub(crate) lock_txn_files: Vec<TxnFile>,
     pub(crate) l0_tbls: Vec<L0Table>,
-    pub(crate) blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
+    pub(crate) blob_tbl_map: Arc<BlobTables>,
     pub(crate) cfs: [ShardCf; 3],
     /// Tables that are not loaded from DFS yet.
     pub(crate) unloaded_tbls: HashMap<u64, FileMeta>,
@@ -4080,7 +4090,7 @@ impl ShardDataCore {
         let mut local_files = Vec::new();
         let mut ia_files = Vec::new();
 
-        for (&file_id, tbl) in self.blob_tbl_map.iter() {
+        for (&file_id, tbl) in self.blob_tbl_map.files.iter() {
             if !distinguish_ia || tbl.is_sync() {
                 local_files.push(file_id);
                 continue;
@@ -4099,7 +4109,7 @@ impl ShardDataCore {
     }
 
     pub(crate) fn get_all_blob_files(&self) -> Vec<u64> {
-        let mut blob_file_ids = self.blob_tbl_map.keys().copied().collect::<Vec<_>>();
+        let mut blob_file_ids = self.blob_tbl_map.files.keys().copied().collect::<Vec<_>>();
         blob_file_ids.sort_unstable();
         blob_file_ids
     }
@@ -4248,6 +4258,7 @@ impl ShardDataCore {
     pub(crate) fn get_ia_blob_size(&self) -> u64 {
         let bound = self.data_bound();
         self.blob_tbl_map
+            .files
             .values()
             .filter(|table| table.is_storage_class_ia() && bound.overlap_bound(table.data_bound()))
             .map(|table| {
@@ -5384,7 +5395,7 @@ mod tests {
     use super::*;
     use crate::table::{
         LZ4_COMPRESSION, NO_COMPRESSION, Value,
-        blobtable::builder::BlobTableBuilder,
+        blobtable::{blobtable::BlobTable, builder::BlobTableBuilder},
         file::InMemFile,
         memtable::CfTable,
         sstable::{BlockCache, SsTable, test_util::new_table_builder_for_test},
@@ -5470,7 +5481,7 @@ mod tests {
             ShardCf::new(LOCK_CF),
             ShardCf::new(EXTRA_CF),
         ]);
-        builder.set_blob_tbls(HashMap::from([(blob.id(), blob)]));
+        builder.set_blob_tbls(HashMap::from([(blob.id(), blob)]).into());
         shard.set_data(builder.build());
         shard.refresh_states();
         shard
