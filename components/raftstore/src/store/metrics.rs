@@ -803,12 +803,6 @@ lazy_static! {
         exponential_buckets(0.1, 1.5, 30).unwrap()  // 0.1s ~ 5.3 hours
     ).unwrap();
 
-    pub static ref HIBERNATED_PEER_STATE_GAUGE: HibernatedPeerStateGauge = register_static_int_gauge_vec!(
-        HibernatedPeerStateGauge,
-        "tikv_raftstore_hibernated_peer_state",
-        "Number of peers in hibernated state.",
-        &["state"],
-    ).unwrap();
 
     pub static ref STORE_IO_RESCHEDULE_PEER_TOTAL_GAUGE: IntGauge = register_int_gauge!(
         "tikv_raftstore_io_reschedule_region_total",

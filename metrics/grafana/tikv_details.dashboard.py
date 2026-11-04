@@ -1063,18 +1063,6 @@ def Server() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Hibernate Peers",
-                description="The number of peers in hibernated state",
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "tikv_raftstore_hibernated_peer_state",
-                            by_labels=["instance", "state"],
-                        ),
-                    ),
-                ],
-            ),
-            graph_panel(
                 title="Memory trace",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 targets=[
