@@ -61,7 +61,7 @@ lazy_static! {
     ).unwrap();
     pub static ref IMPORTER_APPLY_BYTES: Histogram = register_histogram!(
         "tikv_import_apply_bytes",
-        "Bucketed histogram of importer apply bytes",
+        "Key and value bytes accepted from each applied KV file",
         exponential_buckets(1024.0, 2.0, 20).unwrap()
     )
     .unwrap();
