@@ -69,10 +69,6 @@ make_auto_flush_static_metric! {
     }
 
 
-    pub label_enum SnapTask {
-        send,
-        recv,
-    }
 
     pub label_enum ResolveStore {
         resolving,
@@ -139,9 +135,6 @@ make_auto_flush_static_metric! {
     }
 
 
-    pub struct SnapTaskCounterVec: LocalIntCounter {
-        "type" => SnapTask,
-    }
 
 
 
@@ -229,12 +222,6 @@ impl RpcStreamPool {
 }
 
 lazy_static! {
-    pub static ref SNAP_TASK_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "tikv_server_snapshot_task_total",
-        "Total number of snapshot task",
-        &["type"]
-    )
-    .unwrap();
     pub static ref RESOLVE_STORE_COUNTER: IntCounterVec = register_int_counter_vec!(
         "tikv_server_resolve_store_total",
         "Total number of resolving store",
@@ -345,8 +332,6 @@ lazy_static! {
         auto_flush_from!(GRPC_MSG_HISTOGRAM_VEC, GrpcMsgHistogramVec);
     pub static ref GRPC_MSG_HISTOGRAM_GLOBAL: GrpcMsgHistogramGlobal =
         GrpcMsgHistogramGlobal::from(&GRPC_MSG_HISTOGRAM_VEC);
-    pub static ref SNAP_TASK_COUNTER_STATIC: SnapTaskCounterVec =
-        auto_flush_from!(SNAP_TASK_COUNTER, SnapTaskCounterVec);
     pub static ref RESOLVE_STORE_COUNTER_STATIC: ResolveStoreCounterVec =
         auto_flush_from!(RESOLVE_STORE_COUNTER, ResolveStoreCounterVec);
     pub static ref GRPC_MSG_FAIL_COUNTER: GrpcMsgFailCounterVec =

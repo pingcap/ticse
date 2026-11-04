@@ -4873,26 +4873,6 @@ def Snapshot() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Snapshot Actions",
-                description="Action stats for snapshot generating and applying",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_MIN),
-                targets=[
-                    target(
-                        expr=expr_sum_delta(
-                            "tikv_server_snapshot_task_total",
-                            range_selector="1m",
-                            by_labels=["type"],
-                        ),
-                        legend_format="{{type}}",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
                 title="Snapshot pending applies",
                 description="The number of snapshots waiting to be applied",
                 yaxes=yaxes(left_format=UNITS.SHORT),
