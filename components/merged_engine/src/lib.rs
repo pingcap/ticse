@@ -2439,6 +2439,10 @@ mod large_memtable_tests {
             master_key: MasterKey::new(&[1u8; 32]),
             config: MergedEngineConfig {
                 force_ia: false,
+                meta_pack: MetaPackConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             security_config: Arc::new(SecurityConfig::default()),

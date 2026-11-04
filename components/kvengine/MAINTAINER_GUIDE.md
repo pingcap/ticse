@@ -842,7 +842,8 @@ Why:
 ### 13.4 Meta Pack And Tiny Metadata
 
 - MetaPack is a local, non-authoritative cache for non-L0 SST footer,
-  properties, and optional IA segment offsets.
+  properties, and optional IA segment offsets. It is disabled by default;
+  enabling it requires a restart.
 - The startup reader loads the whole pack before parsing or repairing it, so a
   filesystem read error cannot trigger destructive repair. The shared slice
   decoder bounds-checks lengths and verifies a CRC32C over each complete record

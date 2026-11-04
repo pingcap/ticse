@@ -668,6 +668,7 @@ fn prepare_cluster_inner(
 ) {
     let node_ids = alloc_node_id_vec(1);
     let cluster = ServerClusterBuilder::new(node_ids.clone(), move |_, conf| {
+        conf.kvengine.meta_pack.enabled = true;
         conf.rocksdb.writecf.write_buffer_size = ReadableSize(1024);
         conf.rocksdb.writecf.block_size = ReadableSize(256);
         conf.rocksdb.writecf.target_file_size_base = ReadableSize(2048);

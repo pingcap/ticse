@@ -430,7 +430,7 @@ Key initialization steps.
 - Configure remote compactor addresses and concurrency limits.
 - Choose txn file worker pool size based on memory.
 - Build the PD id allocator and meta change listener.
-- Pass recovery handler and blacklist to kvengine. With the default-on,
+- Pass recovery handler and blacklist to kvengine. With the default-off,
   restart-only `kvengine.meta-pack` setting, install the reader and scheduler
   before recovery and start the cache writer only after shard loading. The
   cache lives at `<data-dir>/metas.pack`; cache open/start failures disable it

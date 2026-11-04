@@ -22,7 +22,9 @@ use crate::{alloc_node_id, generate_keyspace_key};
 #[test]
 fn test_meta_pack_reuses_metadata_on_server_restart() {
     let node = alloc_node_id();
-    let mut cluster = ServerCluster::new(vec![node], |_, _| {});
+    let mut cluster = ServerCluster::new(vec![node], |_, conf| {
+        conf.kvengine.meta_pack.enabled = true;
+    });
     let path = Path::new(&cluster.get_node_config(node).storage.data_dir).join("metas.pack");
     let key = generate_keyspace_key(42);
     let mut client = cluster.new_client();
@@ -85,9 +87,8 @@ fn test_meta_pack_reuses_metadata_on_server_restart() {
 #[test]
 fn test_meta_pack_disabled_or_unavailable_allows_server_startup() {
     let node = alloc_node_id();
-    let mut cluster = ServerCluster::new(vec![node], |_, conf| {
-        conf.kvengine.meta_pack.enabled = false;
-    });
+    let mut cluster = ServerCluster::new(vec![node], |_, _| {});
+    assert!(!cluster.get_node_config(node).kvengine.meta_pack.enabled);
     let path = Path::new(&cluster.get_node_config(node).storage.data_dir).join("metas.pack");
     assert!(!path.exists());
     cluster.stop_node(node);

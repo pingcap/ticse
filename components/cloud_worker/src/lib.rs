@@ -1523,10 +1523,10 @@ report-wru = false
     #[test]
     fn test_replication_meta_pack_enablement_deserialization() {
         let cases = [
-            ("", true),
+            ("", false),
             (
                 "[replication-worker.merged-engine.meta-pack]\nmax-pending = 1000",
-                true,
+                false,
             ),
             (
                 "[replication-worker.merged-engine.meta-pack]\nenabled = true",
