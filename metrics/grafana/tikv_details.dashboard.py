@@ -758,12 +758,6 @@ that can make a TiKV instance temporarily unavailable.""",
                         legend_format=r"stall-{{instance}}-{{db}}",
                     ),
                     target(
-                        expr=expr_sum_rate(
-                            "tikv_raftstore_store_write_msg_block_wait_duration_seconds_count",
-                        ),
-                        legend_format=r"store-write-channelfull-{{instance}}",
-                    ),
-                    target(
                         expr=expr_sum(
                             "tikv_raftstore_process_busy",
                             by_labels=["instance", "type"],

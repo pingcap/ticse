@@ -85,7 +85,6 @@ pub struct RaftMetrics {
     pub event_time: RaftEventDurationVec,
     pub peer_msg_len: LocalHistogram,
     pub commit_log: LocalHistogram,
-    pub write_block_wait: LocalHistogram,
     pub propose_log_size: LocalHistogram,
 
     // waterfall metrics
@@ -123,7 +122,6 @@ impl RaftMetrics {
             event_time: RaftEventDurationVec::from(&RAFT_EVENT_DURATION_VEC),
             peer_msg_len: PEER_MSG_LEN.local(),
             commit_log: PEER_COMMIT_LOG_HISTOGRAM.local(),
-            write_block_wait: STORE_WRITE_MSG_BLOCK_WAIT_DURATION_HISTOGRAM.local(),
             propose_log_size: PEER_PROPOSE_LOG_SIZE_HISTOGRAM.local(),
             waterfall_metrics,
             wf_batch_wait: STORE_WF_BATCH_WAIT_DURATION_HISTOGRAM.local(),
@@ -158,7 +156,6 @@ impl RaftMetrics {
         self.event_time.flush();
         self.peer_msg_len.flush();
         self.commit_log.flush();
-        self.write_block_wait.flush();
         self.propose_log_size.flush();
 
         if self.waterfall_metrics {
