@@ -282,15 +282,6 @@ def Duration() -> RowPanel:
                     target(
                         expr=expr_histogram_quantile(
                             0.99,
-                            "tikv_raftstore_append_log_duration_seconds",
-                            is_optional_quantile=True,
-                        ),
-                        legend_format="Write Raft Log-" + OPTIONAL_QUANTILE_INPUT,
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.99,
                             "tikv_raftstore_request_wait_time_duration_secs",
                             is_optional_quantile=True,
                         ),
