@@ -4876,15 +4876,6 @@ def Snapshot() -> RowPanel:
                     target(
                         expr=expr_histogram_quantile(
                             0.99,
-                            "tikv_server_send_snapshot_duration_seconds",
-                            is_optional_quantile=True,
-                        ),
-                        legend_format="send-" + OPTIONAL_QUANTILE_INPUT,
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.99,
                             "tikv_raftstore_snapshot_duration_seconds",
                             label_selectors=['type="apply"'],
                             is_optional_quantile=True,
