@@ -125,6 +125,7 @@ zstd-sys = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
+cloud_encryption = { workspace = true, features = ["testexport"] }
 criterion = "0.3"
 proptest = { workspace = true }
 rstest = { workspace = true }

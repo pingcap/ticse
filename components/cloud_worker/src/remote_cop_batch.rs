@@ -34,7 +34,7 @@ use crate::{
     remote_cop::{record_remote_cop_outcome, record_remote_cop_scan_stats},
     server::{
         Context, DEFAULT_COP_TIMEOUT, get_cop_req_tag, get_dfs_remote_cache_addr,
-        is_strict_file_memory_quota_err,
+        is_strict_file_memory_quota_err, memory_pressure_response,
     },
     worker_limiter::Permit,
 };
@@ -118,6 +118,16 @@ pub(crate) async fn handle_remote_coprocessor_batch(
     ctx: Arc<Context>,
     request: hyper::Request<Body>,
 ) -> hyper::Result<hyper::Response<Body>> {
+    // Reject new batches before reading their body, as the unary route does.
+    // No item has run, so the store's 503 retry repeats no work.
+    if ctx.memory_pressure() {
+        record_remote_cop_outcome(
+            RemoteCopRequestType::Unknown,
+            RemoteCopRequestOutcome::failure,
+        );
+        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
+        return Ok(memory_pressure_response());
+    }
     // The store sends a fixed-length body that stays alive for the whole
     // batch. Charge it before reading, and reject chunked bodies rather than
     // buffering them without a bound.
@@ -468,6 +478,12 @@ async fn execute_remote_coprocessor_batch_item(
             )
             .with_reason(RemoteCopFailureType::queue_full)
         })?;
+    // Recheck after the permit wait, as the unary route does, and fail only
+    // this item, like a snapshot that the memory limiter rejects.
+    if ctx.memory_pressure() {
+        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
+        return Ok(Err(tikv::coprocessor::Error::MemoryQuotaExceeded));
+    }
     let admission = BatchItemAdmission::new(data, permit);
 
     let snap_start = Instant::now_coarse();

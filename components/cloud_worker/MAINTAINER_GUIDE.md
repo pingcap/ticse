@@ -319,7 +319,8 @@ Analyze requests, because its items skip the unary route's DAG-only steps, the
 TopN paging rewrite and IA prefetch; full-sampling Analyze is its store-side
 caller. `server.rs` only routes the request;
 `remote_cop_batch.rs` owns its HTTP admission and execution. Its V2 envelope
-carries one top V1 body plus ordinal child task IDs and bodies. The body's
+carries one top V1 body plus ordinal child task IDs and bodies. Like the unary
+route, it returns 503 at RSS high water before reading the body. The body's
 content length is charged to the worker memory limiter before it is read. The
 combined response is not capped: `cop_max_resp_size` only bounds DAG handlers,
 so the unary Analyze route returns responses of any size, and a cap here would
@@ -349,17 +350,20 @@ item's permit, processing gauge, and body and snapshot memory charges until its
 DFS downloads and blocking file work drain. Only the item task, which can still
 be aborted, starts the scan. The worker is the only merge boundary: the
 finalizer merges compatible outputs into the top response and serializes
-non-mergeable outputs separately. It runs without a limiter permit and without
-a deadline: every item that produced a result already ran under a permit, and a
-finalizer can only start once its items are done or stopped, so item admission
-bounds finalizer concurrency. A wait or a timeout here would only hold or
+non-mergeable outputs separately. Unary and batch execution use the same handler
+output; unary materializes it immediately, while batch keeps it until merging.
+The finalizer runs without a limiter permit and without a deadline: every item
+that produced a result already ran under a permit, and a finalizer can only
+start once its items are done or stopped, so item admission bounds finalizer
+concurrency. A wait or a timeout here would only hold or
 discard results whose scans are finished; HTTP cancellation still stops it. It
 encodes the outer response under the top request's tracker and resource tag, so
 attribution covers the batch end to end. An infrastructure failure rejects the
 whole batch without starting later serial items; ordinary per-item coprocessor
 errors remain finalizer inputs. Memory pressure is an item
-outcome, not an infrastructure failure: a snapshot that the memory limiter
-rejects, or a strict file-memory-quota wait timeout, answers that item as
+outcome, not an infrastructure failure: RSS high water after the permit wait,
+a snapshot that the memory limiter rejects, or a strict file-memory-quota wait
+timeout answers that item as
 `MemoryQuotaExceeded`, which the client retries as `server_is_busy`. The unary
 route returns HTTP 503 instead, but a batch 503 would make the store repeat
 the items that finished, so a worker short of memory might never complete a
