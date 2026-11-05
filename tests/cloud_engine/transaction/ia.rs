@@ -3,6 +3,8 @@
 use std::{
     collections::{HashMap, HashSet},
     convert::TryInto,
+    fs,
+    path::Path,
     time::Duration,
 };
 
@@ -10,7 +12,9 @@ use bytes::Bytes;
 use futures::{executor::block_on, future::try_join_all};
 use kvengine::{
     context::IaCtx,
-    ia::{types::FileSegmentIdent, util::IaConfig},
+    dfs::FileType,
+    ia::{ia_file::table_meta_file_local_path, types::FileSegmentIdent, util::IaConfig},
+    table::{get_local_dir, sstable::new_filename, tiny_meta::MetaPackReader},
 };
 use kvproto::{coprocessor as coppb, kvrpcpb};
 use matches::assert_matches;
@@ -36,6 +40,64 @@ use crate::random_value;
 const DATA_COUNT: usize = 120;
 const PERSISTED_ONLY_DATA_COUNT: usize = 40;
 const TXN_FILE_MAX_CHUNK_SIZE: usize = 1024;
+
+#[test]
+fn test_meta_pack_recovers_missing_ia_meta_on_restart() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _enter = rt.enter();
+    let (mut cluster, keyspace_id, table_id, node_ids) =
+        prepare_cluster_inner(true, PoolMode::Default, true);
+    let node = node_ids[0];
+    let pack_path = Path::new(&cluster.get_node_config(node).storage.data_dir).join("metas.pack");
+    let files = {
+        let engine = cluster.get_kvengine(node);
+        let IaCtx::Enabled(manager, dirs) = engine.ia_ctx() else {
+            panic!("IA must be enabled");
+        };
+        assert!(manager.get_meta_fd_cache().is_some());
+        let shard = cluster
+            .get_latest_shard_by_key(&make_row_key(keyspace_id, table_id, &[]))
+            .unwrap();
+        let (_, ids) = shard.get_local_sst_files();
+        assert!(!ids.is_empty());
+        ids.into_iter()
+            .map(|id| {
+                (
+                    id,
+                    table_meta_file_local_path(id, FileType::Sst, get_local_dir(dirs, id)),
+                    new_filename(id, get_local_dir(&engine.opts.local_dirs, id)),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    cluster.stop_node(node);
+
+    // Keep complete cached metadata and remote SSTs, but remove both local
+    // sources so recovery must download the missing IA metadata from DFS.
+    let reader = MetaPackReader::open(&pack_path, false).unwrap();
+    for (id, meta_path, sst_path) in &files {
+        let meta = reader.get(*id).expect("live IA SST must be cached");
+        assert!(meta.segment_offsets.as_ref().unwrap().len() >= 2);
+        fs::remove_file(meta_path).unwrap();
+        if sst_path.exists() {
+            fs::remove_file(sst_path).unwrap();
+        }
+    }
+
+    cluster.restart_node(node, Duration::ZERO, false, |_, _| {});
+    for (_, meta_path, _) in &files {
+        assert!(
+            meta_path.is_file(),
+            "missing recovered {}",
+            meta_path.display()
+        );
+    }
+    let mut client = cluster.new_client();
+    let (existed, deleted) = client.verify_data_with_ref_store();
+    assert_eq!(existed, DATA_COUNT);
+    assert_eq!(deleted, 0);
+    cluster.stop();
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PoolMode {
