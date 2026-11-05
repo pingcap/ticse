@@ -324,8 +324,8 @@ Why this matters.
 
 Invariant.
 - Configs that select a program to execute or the user it runs as must be
-  `#[online_config(skip)]`, so `POST /config` and PD cannot change them. For
-  example, `backup.hadoop` is deploy-time only because HDFS backups execute
+  `#[online_config(skip)]`, so `POST /config` cannot change them. For example,
+  `backup.hadoop` is deploy-time only because HDFS backups execute
   `{backup.hadoop.home}/bin/hdfs`.
 
 ## Identity, StoreIdent, and bootstrap
