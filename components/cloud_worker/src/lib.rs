@@ -354,7 +354,7 @@ fn start_server_impl(
 
     // `memory_upper_threshold` represents the total cop-worker memory budget;
     // subtract block and metadata caches so the residual MemoryLimiter cap
-    // covers admitted request and memory-store bytes.
+    // covers request, memory-store, and completed-response bytes.
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
     let cop_block_cache_size = config.cop_block_cache_size.0;
     let meta_file_cache_size = config.meta_file_cache_size();
