@@ -232,13 +232,28 @@ impl TenantStoreLimiter {
         state.raft_io_batch_shadow = Some(Box::new(RaftIoBatchShadow::new(source)));
     }
 
+    /// Reports whether the local batch observer is available for online
+    /// control.
+    pub fn has_raft_io_batch_source(&self) -> bool {
+        self.state.lock().raft_io_batch_shadow.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn latency_rate_control_enabled(&self) -> (bool, bool) {
+        let state = self.state.lock();
+        (
+            state.policy.backend_rate_control_active(),
+            state.policy.raft_io_rate_control_enabled(),
+        )
+    }
+
     /// Publishes intent. New requests wait during ledger handoff; old receipts
     /// retain their original accounting owner through completion/cancellation.
     pub fn set_mode(&self, mode: &str) -> Result<(), String> {
-        self.update_config(Some(mode), None, None, None)
+        self.update_config(Some(mode), None, None, None, None, None)
     }
 
-    /// Prevalidates and applies mode, burst, latency target and WAL feedback
+    /// Prevalidates and applies mode, burst, latency target and feedback
     /// intent under one state lock. It never grants work, runs feedback or
     /// resets byte ownership.
     pub fn update_config(
@@ -247,6 +262,8 @@ impl TenantStoreLimiter {
         burst: Option<Duration>,
         backend_target: Option<Duration>,
         wal_rate_control: Option<bool>,
+        backend_ready_rate_control: Option<bool>,
+        raft_io_rate_control: Option<bool>,
     ) -> Result<(), String> {
         let mode = mode.map(Mode::parse).transpose()?;
         if burst.is_some_and(|v| !(Duration::from_millis(1)..=Duration::from_secs(1)).contains(&v))
@@ -260,29 +277,37 @@ impl TenantStoreLimiter {
                 "tenant-aware-backend-ready-latency-target must be between 1ms and 1s".to_owned(),
             );
         }
-        let (mode_changed, burst_changed, target_changed, wal_changed) = {
+        let (mode_changed, burst_changed, target_changed, wal_changed, latency_changed) = {
             let mut state = self.state.lock();
             let managed = state.managed;
+            let now = Instant::now();
             let burst_changed = burst.is_some_and(|burst| {
                 state
                     .policy
-                    .update_burst_window(burst, Instant::now(), self.pressure(), managed)
+                    .update_burst_window(burst, now, self.pressure(), managed)
             });
             if burst_changed {
                 Self::publish_burst_window(&state.policy);
             }
             let wal_changed = wal_rate_control.is_some_and(|enabled| {
-                state.policy.update_wal_rate_control(
-                    enabled,
-                    Instant::now(),
+                state
+                    .policy
+                    .update_wal_rate_control(enabled, now, self.pressure(), managed)
+            });
+            let mode_changed = mode.is_some_and(|mode| state.desired != mode);
+            let raft_io_changed = raft_io_rate_control
+                .is_some_and(|enabled| enabled != state.policy.raft_io_rate_control_enabled());
+            let backend_was_active = state.policy.backend_rate_control_active();
+            let latency_changed = (backend_ready_rate_control.is_some()
+                || raft_io_rate_control.is_some())
+                && state.policy.update_latency_rate_control(
+                    backend_ready_rate_control,
+                    raft_io_rate_control,
+                    now,
                     self.pressure(),
                     managed,
-                )
-            });
-            if wal_changed {
-                self.publish_policy(state.policy.snapshot());
-            }
-            let mode_changed = mode.is_some_and(|mode| state.desired != mode);
+                );
+            let backend_changed = backend_was_active != state.policy.backend_rate_control_active();
             let target_changed =
                 backend_target.is_some_and(|target| state.backend_target != target);
             if let Some(target) = backend_target {
@@ -291,11 +316,20 @@ impl TenantStoreLimiter {
                     .with_label_values(&["backend_target_seconds"])
                     .set(target.as_secs_f64());
             }
-            if mode_changed || target_changed || wal_changed {
+            if mode_changed || target_changed || wal_changed || backend_changed {
                 let target = state.backend_target;
                 self.backend_observer.reset(target);
-                state.policy.reset_backend_evidence(target, Instant::now());
+                state.policy.reset_backend_evidence(target, now);
                 state.last_backend_sample = None;
+            }
+            if mode_changed || raft_io_changed {
+                if let Some(shadow) = &mut state.raft_io_batch_shadow {
+                    shadow.reset_decisions();
+                }
+                state.policy.set_raft_io_rate_limit(f64::INFINITY);
+            }
+            if wal_changed || latency_changed {
+                self.publish_policy(state.policy.snapshot());
             }
             if let Some(mode) = mode {
                 state.desired = mode;
@@ -303,7 +337,13 @@ impl TenantStoreLimiter {
                     .with_label_values(&["transition"])
                     .set(f64::from(state.managed != (mode == Mode::Enforce)));
             }
-            (mode_changed, burst_changed, target_changed, wal_changed)
+            (
+                mode_changed,
+                burst_changed,
+                target_changed,
+                wal_changed,
+                latency_changed,
+            )
         };
         if mode.is_some() {
             EVENTS.with_label_values(&["mode_requested"]).inc();
@@ -319,7 +359,12 @@ impl TenantStoreLimiter {
                 .with_label_values(&["wal_rate_control_updated"])
                 .inc();
         }
-        if mode_changed || burst_changed || target_changed || wal_changed {
+        if latency_changed {
+            EVENTS
+                .with_label_values(&["latency_rate_control_updated"])
+                .inc();
+        }
+        if mode_changed || burst_changed || target_changed || wal_changed || latency_changed {
             self.work.notify_one();
         }
         if mode_changed {
@@ -425,7 +470,10 @@ impl TenantStoreLimiter {
                 ("backend_target_seconds", state.backend_target.as_secs_f64()),
                 (
                     "backend_control_active",
-                    f64::from(state.managed || state.desired != Mode::Legacy),
+                    f64::from(
+                        (state.managed || state.desired != Mode::Legacy)
+                            && state.policy.backend_rate_control_active(),
+                    ),
                 ),
                 ("backend_samples", sample.successes as f64),
                 ("backend_slow_samples", sample.slow as f64),
@@ -492,6 +540,9 @@ impl TenantStoreLimiter {
             shadow.sample(now, safety, || {
                 policy.raft_io_shadow_load(now, pressure.min_rate)
             });
+            if state.managed && target && policy.raft_io_rate_control_enabled() {
+                state.policy.set_raft_io_rate_limit(shadow.cap());
+            }
         }
         if now.duration_since(state.last_metrics) >= Duration::from_millis(100) {
             state.last_metrics = now;
@@ -646,6 +697,19 @@ impl TenantStoreLimiter {
                 snapshot.wal_low_headroom_time_cuts as f64,
             ),
             ("backend_rate_limit_bytes", snapshot.backend_rate_limit),
+            (
+                "backend_ready_rate_control_enabled",
+                f64::from(snapshot.backend_ready_rate_control_enabled),
+            ),
+            (
+                "raft_io_rate_control_enabled",
+                f64::from(snapshot.raft_io_rate_control_enabled),
+            ),
+            ("raft_io_rate_limit_bytes", snapshot.raft_io_rate_limit),
+            (
+                "raft_io_rate_binding",
+                f64::from(snapshot.raft_io_rate_binding),
+            ),
             (
                 "backend_rate_binding",
                 f64::from(

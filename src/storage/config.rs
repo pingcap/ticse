@@ -674,9 +674,15 @@ pub struct FlowControlConfig {
     /// Target for small foreground writes from submission to final callback;
     /// includes quorum/apply/CDC and excludes the subsequent scheduler wake.
     pub tenant_aware_backend_ready_latency_target: ReadableDuration,
+    /// Applies the backend-ready rate cap when Raft IO feedback is disabled.
+    /// Disabling it preserves backend-ready observations.
+    pub tenant_aware_backend_ready_rate_control_enabled: bool,
     /// Enables independent WAL rate feedback and its backend-recovery gate.
     /// Disabling it preserves WAL observation and the engine's writer guard.
     pub tenant_aware_wal_rate_control_enabled: bool,
+    /// Applies the Raft IO rate cap in enforce mode and supersedes the
+    /// backend-ready cap. Requires the startup Raft IO batch observer.
+    pub tenant_aware_raft_io_rate_control_enabled: bool,
     /// Bounded metric detail only; classification always includes every tenant.
     #[online_config(skip)]
     pub tenant_aware_metrics_keyspaces: Vec<u32>,
@@ -723,7 +729,9 @@ impl Default for FlowControlConfig {
             tenant_aware_mode: "legacy".to_owned(),
             tenant_aware_burst_window: ReadableDuration::millis(20),
             tenant_aware_backend_ready_latency_target: ReadableDuration::millis(5),
+            tenant_aware_backend_ready_rate_control_enabled: true,
             tenant_aware_wal_rate_control_enabled: true,
+            tenant_aware_raft_io_rate_control_enabled: false,
             tenant_aware_metrics_keyspaces: Vec::new(),
             soft_pending_compaction_bytes_limit: ReadableSize::gb(192),
             hard_pending_compaction_bytes_limit: ReadableSize::gb(1024),
@@ -787,7 +795,7 @@ impl FlowControlConfig {
                         .into(),
                 );
         }
-        if self.tenant_aware_mode != "legacy"
+        if (self.tenant_aware_mode != "legacy" || self.tenant_aware_raft_io_rate_control_enabled)
             && (!self.enable || self.soft_store_mem_limit.unwrap().0 == 0)
         {
             return Err("tenant-aware Store limiting requires storage.flow-control.enable and a positive soft-store-mem-limit".into());
@@ -1062,13 +1070,14 @@ mod tests {
             config.tenant_aware_backend_ready_latency_target,
             ReadableDuration::millis(5)
         );
-        assert!(config.tenant_aware_wal_rate_control_enabled);
-        assert!(
-            toml::from_str::<FlowControlConfig>("")
-                .unwrap()
-                .tenant_aware_wal_rate_control_enabled
-        );
+        let defaults: FlowControlConfig = toml::from_str("").unwrap();
+        assert_eq!(defaults, config);
+        assert!(defaults.tenant_aware_backend_ready_rate_control_enabled);
+        assert!(defaults.tenant_aware_wal_rate_control_enabled);
+        assert!(!defaults.tenant_aware_raft_io_rate_control_enabled);
+        config.tenant_aware_backend_ready_rate_control_enabled = false;
         config.tenant_aware_wal_rate_control_enabled = false;
+        config.tenant_aware_raft_io_rate_control_enabled = true;
         for mode in ["legacy", "observe", "enforce"] {
             config.tenant_aware_mode = mode.to_owned();
             config.tenant_aware_metrics_keyspaces = vec![0, 1, u32::MAX];
@@ -1127,6 +1136,10 @@ mod tests {
         config.enable = false;
         config.soft_store_mem_limit = Some(ReadableSize(0));
         config.validate().unwrap();
+        config.tenant_aware_raft_io_rate_control_enabled = true;
+        config.validate().unwrap_err();
+        config.enable = true;
+        config.validate().unwrap_err();
     }
 
     #[test]

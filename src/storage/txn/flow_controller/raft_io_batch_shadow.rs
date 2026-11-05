@@ -1,7 +1,6 @@
 // Copyright 2026 PingCAP, Inc.
 
-//! Store-local Raft IO pressure evidence. The candidate cap is only published
-//! as telemetry and never enters the live StoreLimiter policy.
+//! Store-local Raft IO pressure evidence and candidate write limits.
 
 use std::{
     sync::Arc,
@@ -20,6 +19,7 @@ const BASELINE_WINDOWS: usize = 30;
 const MAX_SPARSE_WINDOWS: u64 = 5;
 const BUSY_FRACTION: f64 = 0.9;
 const BAD_WINDOWS: u64 = 3;
+const INITIAL_GRANT_SECONDS: u64 = 5;
 const HEALTHY_SECONDS: u64 = 10;
 const CUT_INTERVAL: u64 = 5;
 const ROLLBACK_DELAY: u64 = 20;
@@ -27,7 +27,7 @@ const ROLLBACK_DELAY: u64 = 20;
 lazy_static! {
     static ref STATE: GaugeVec = register_gauge_vec!(
         "tikv_tenant_store_limiter_raft_io_shadow_state",
-        "Store-local batch evidence and hypothetical rate in native units.",
+        "Store-local batch evidence and candidate rate in native units.",
         &["field"]
     )
     .unwrap();
@@ -42,10 +42,16 @@ lazy_static! {
 pub(super) struct Load {
     pub active: usize,
     pub grant: f64,
+    /// Offered prepared bytes per second, measured before admission.
     pub demand: f64,
     pub competition: bool,
+    /// Dominant tenant during local competition with actual recent grants.
+    pub dominant_granting: Option<u32>,
+    /// Whether local prepared writes are still waiting for admission.
+    pub queued: bool,
     pub bypass_budget: f64,
-    pub effective_rate: f64,
+    /// The independent memory and WAL ceiling before applying the IO cap.
+    pub safety_rate: f64,
     pub min_rate: f64,
 }
 
@@ -125,10 +131,17 @@ struct Evidence {
     stalled_batch: Option<u64>,
 }
 
+struct GrantHistory {
+    tenant: u32,
+    first: u64,
+    last: u64,
+}
+
 struct Decisions {
     bad: u64,
     healthy: u64,
-    last_grant: f64,
+    recovering_nonbinding: bool,
+    grant_history: Option<GrantHistory>,
     anchor: Option<f64>,
     cap: f64,
     probe_from: Option<f64>,
@@ -141,7 +154,8 @@ impl Default for Decisions {
         Self {
             bad: 0,
             healthy: 0,
-            last_grant: 0.0,
+            recovering_nonbinding: false,
+            grant_history: None,
             anchor: None,
             cap: f64::INFINITY,
             probe_from: None,
@@ -155,22 +169,43 @@ impl Decisions {
     fn clear_streaks(&mut self) {
         self.bad = 0;
         self.healthy = 0;
-        self.last_grant = 0.0;
-        if self.cap.is_infinite() {
-            self.anchor = None;
+        self.grant_history = None;
+    }
+
+    fn observe_grant(&mut self, second: u64, tenant: Option<u32>) {
+        let Some(tenant) = tenant else {
+            self.grant_history = None;
+            return;
+        };
+        if let Some(history) = &mut self.grant_history
+            && history.tenant == tenant
+            && second == history.last + 1
+        {
+            history.last = second;
+        } else {
+            self.grant_history = Some(GrantHistory {
+                tenant,
+                first: second,
+                last: second,
+            });
         }
+    }
+
+    fn grant_history_seconds(&self) -> u64 {
+        self.grant_history.as_ref().map_or(0, |h| h.last - h.first)
     }
 
     fn evaluate(&mut self, second: u64, load: &Load, evidence: Evidence) -> &'static str {
         if evidence.overloaded && load.competition {
             self.healthy = 0;
-            if self.cap.is_infinite() {
-                let before_episode = self.anchor.unwrap_or(self.last_grant);
-                self.anchor = Some(before_episode.max(load.grant));
-            }
             self.bad = (self.bad + 1).min(BAD_WINDOWS);
             if self.bad < BAD_WINDOWS {
                 return "high_evidence";
+            }
+            // The byte ledger divides by five even during ramp-up. Wait until
+            // one dominant tenant has been granting across the whole interval.
+            if self.cap.is_infinite() && self.grant_history_seconds() < INITIAL_GRANT_SECONDS {
+                return "awaiting_grant_history";
             }
             if evidence.stalled_batch.is_some() && evidence.stalled_batch == self.last_stalled_batch
             {
@@ -179,33 +214,41 @@ impl Decisions {
             if second < self.next_change {
                 return "cooldown";
             }
-            if let Some(previous) = self.probe_from.take() {
+            if let Some(previous) = self.probe_from.take()
+                && previous < load.safety_rate
+            {
                 self.cap = previous;
                 self.next_change = second + ROLLBACK_DELAY;
                 self.last_stalled_batch = evidence.stalled_batch;
                 return "would_rollback";
             }
-            let rate = load.grant.min(load.effective_rate).min(self.cap);
+            // Independent protection already constrains the bucket. A new
+            // IO cut would only add a second response to that same episode.
+            if self.cap >= load.safety_rate
+                && (self.cap.is_finite() || load.grant >= load.safety_rate)
+                && load.safety_rate.is_finite()
+            {
+                return "safety_binding";
+            }
+            let rate = load.grant.min(load.safety_rate).min(self.cap);
+            let anchor = self.anchor.unwrap_or(load.grant);
             let floor = load
                 .min_rate
-                .max(self.anchor.unwrap_or(load.grant) * 0.7)
+                .max(anchor * 0.7)
                 .max(load.bypass_budget / 0.9);
             let candidate = (rate * 0.9).max(floor);
             if candidate >= rate {
                 return "at_floor";
             }
             self.cap = candidate;
+            self.anchor = Some(anchor);
             self.next_change = second + CUT_INTERVAL;
             self.last_stalled_batch = evidence.stalled_batch;
             return "would_cut";
         }
 
         self.bad = 0;
-        self.last_grant = load.grant;
-        if self.cap.is_infinite() {
-            self.anchor = None;
-        }
-        if !evidence.healthy || load.demand <= load.min_rate {
+        if !evidence.healthy || (!load.queued && load.demand <= load.min_rate) {
             self.healthy = 0;
             return if evidence.overloaded {
                 "no_competition"
@@ -214,13 +257,24 @@ impl Decisions {
             };
         }
 
-        self.healthy += evidence.seconds;
+        // A grant already limited by this cap cannot show it is safe to remove.
+        let safety_binding = self.cap >= load.safety_rate;
+        if self.cap.is_finite() && safety_binding && load.queued {
+            self.healthy = 0;
+            return "safety_binding";
+        }
+        let nonbinding = !load.queued && (safety_binding || load.demand < self.cap * 0.9);
+        if nonbinding != self.recovering_nonbinding {
+            self.healthy = 0;
+            self.recovering_nonbinding = nonbinding;
+        }
+        self.healthy = (self.healthy + evidence.seconds).min(HEALTHY_SECONDS);
         if self.cap.is_infinite() || self.healthy < HEALTHY_SECONDS || second < self.next_change {
             return "healthy";
         }
         self.healthy = 0;
         self.probe_from = None;
-        if self.cap >= load.effective_rate || self.cap >= load.grant {
+        if nonbinding {
             self.cap = f64::INFINITY;
             self.anchor = None;
             return "would_release";
@@ -271,6 +325,19 @@ impl Shadow {
             sparse: Sparse::default(),
             decisions: Decisions::default(),
         }
+    }
+
+    /// Returns the current candidate limit in prepared bytes per second.
+    pub fn cap(&self) -> f64 {
+        self.decisions.cap
+    }
+
+    /// Starts a fresh control episode while retaining the learned baseline.
+    pub fn reset_decisions(&mut self) {
+        self.decisions = Decisions::default();
+        self.sparse = Sparse::default();
+        self.context.invalid = true;
+        self.publish_decisions();
     }
 
     pub fn sample(&mut self, now: Instant, safety: Option<Safety>, load: impl FnOnce() -> Load) {
@@ -329,6 +396,9 @@ impl Shadow {
                     ("local_active_tenants", load.active as f64),
                     ("local_competition", f64::from(load.competition)),
                     ("local_grant_bytes_per_sec", load.grant),
+                    ("local_offered_bytes_per_sec", load.demand),
+                    ("local_queued", f64::from(load.queued)),
+                    ("local_safety_rate_bytes_per_sec", load.safety_rate),
                     ("bypass_budget_bytes_per_sec", load.bypass_budget),
                 ] {
                     set(field, value);
@@ -392,6 +462,11 @@ impl Shadow {
             return "baseline_learning";
         };
 
+        if self.sparse.seconds != 0 && self.sparse.competition != load.competition {
+            self.sparse = Sparse::default();
+            self.decisions.clear_streaks();
+        }
+        self.decisions.observe_grant(second, load.dominant_granting);
         let stalled = context
             .oldest
             .filter(|(_, age)| *age > baseline.high * 4)
@@ -401,10 +476,6 @@ impl Shadow {
             // Ongoing stalls have no completed sample yet.
             self.sparse = Sparse::default();
         } else {
-            if self.sparse.seconds != 0 && self.sparse.competition != load.competition {
-                self.sparse = Sparse::default();
-                self.decisions.clear_streaks();
-            }
             window.merge(self.sparse.window);
             window_seconds += self.sparse.seconds;
             if window.batches() < MIN_BATCHES {
@@ -453,6 +524,10 @@ impl Shadow {
                 seconds(self.baseline.as_ref().map(|b| b.low)),
             ),
             ("bad_windows", self.decisions.bad as f64),
+            (
+                "grant_history_seconds",
+                self.decisions.grant_history_seconds() as f64,
+            ),
             ("healthy_seconds", self.decisions.healthy as f64),
             ("candidate_rate_bytes_per_sec", self.decisions.cap),
         ] {
@@ -485,8 +560,10 @@ mod tests {
             grant: 100.0,
             demand: 110.0,
             competition: true,
+            dominant_granting: Some(1),
+            queued: false,
             bypass_budget: 5.0,
-            effective_rate: f64::INFINITY,
+            safety_rate: f64::INFINITY,
             min_rate: 1.0,
         }
     }
@@ -498,6 +575,25 @@ mod tests {
             healthy: false,
             stalled_batch,
         }
+    }
+
+    fn healthy() -> Evidence {
+        Evidence {
+            seconds: 1,
+            overloaded: false,
+            healthy: true,
+            stalled_batch: None,
+        }
+    }
+
+    fn decide(
+        decisions: &mut Decisions,
+        second: u64,
+        load: &Load,
+        evidence: Evidence,
+    ) -> &'static str {
+        decisions.observe_grant(second, load.dominant_granting);
+        decisions.evaluate(second, load, evidence)
     }
 
     #[test]
@@ -515,37 +611,159 @@ mod tests {
         let mut decisions = Decisions::default();
         let mut load = mixed_load();
         load.competition = false;
+        load.dominant_granting = None;
         for second in 1..=5 {
             assert_eq!(
-                decisions.evaluate(second, &load, high(None)),
+                decide(&mut decisions, second, &load, high(None)),
                 "no_competition"
             );
         }
         load.competition = true;
+        load.dominant_granting = Some(1);
         for second in 6..=7 {
             assert_eq!(
-                decisions.evaluate(second, &load, high(None)),
+                decide(&mut decisions, second, &load, high(None)),
                 "high_evidence"
             );
         }
-        let healthy = Evidence {
-            seconds: 1,
-            overloaded: false,
-            healthy: true,
-            stalled_batch: None,
-        };
-        assert_eq!(decisions.evaluate(8, &load, healthy), "healthy");
+        assert_eq!(decide(&mut decisions, 8, &load, healthy()), "healthy");
         assert!(decisions.cap.is_infinite());
-        assert_eq!(decisions.evaluate(9, &load, high(None)), "high_evidence");
-        assert_eq!(decisions.evaluate(10, &load, high(None)), "high_evidence");
-        assert_eq!(decisions.evaluate(11, &load, high(None)), "would_cut");
+        for second in 9..=10 {
+            assert_eq!(
+                decide(&mut decisions, second, &load, high(None)),
+                "high_evidence"
+            );
+        }
+        assert_eq!(decide(&mut decisions, 11, &load, high(None)), "would_cut");
         assert_eq!(decisions.cap, 90.0);
+    }
+
+    #[test]
+    fn test_raft_io_batch_shadow_waits_for_a_complete_grant_history() {
+        let mut decisions = Decisions::default();
+        let mut load = mixed_load();
+        load.grant = 40.0;
+        for second in 1..BAD_WINDOWS {
+            assert_eq!(
+                decide(&mut decisions, second, &load, high(None)),
+                "high_evidence"
+            );
+        }
+        assert_eq!(
+            decide(&mut decisions, BAD_WINDOWS, &load, high(None)),
+            "awaiting_grant_history"
+        );
+        load.dominant_granting = Some(2);
+        for second in BAD_WINDOWS + 1..=BAD_WINDOWS + INITIAL_GRANT_SECONDS {
+            assert_eq!(
+                decide(&mut decisions, second, &load, high(None)),
+                "awaiting_grant_history"
+            );
+        }
+        assert!(decisions.cap.is_infinite());
+        load.grant = 100.0;
+        assert_eq!(
+            decide(
+                &mut decisions,
+                BAD_WINDOWS + INITIAL_GRANT_SECONDS + 1,
+                &load,
+                high(None),
+            ),
+            "would_cut"
+        );
+        assert_eq!(decisions.anchor, Some(100.0));
+        assert_eq!(decisions.cap, 90.0);
+    }
+
+    #[test]
+    fn test_raft_io_batch_shadow_probes_with_queued_demand_and_rolls_back() {
+        let mut decisions = Decisions {
+            cap: 90.0,
+            ..Decisions::default()
+        };
+        let mut load = mixed_load();
+        load.safety_rate = 100.0;
+        load.grant = 90.0;
+        load.demand = 60.0;
+        load.queued = true;
+        for second in 1..HEALTHY_SECONDS {
+            assert_eq!(decisions.evaluate(second, &load, healthy()), "healthy");
+        }
+        assert_eq!(
+            decisions.evaluate(HEALTHY_SECONDS, &load, healthy()),
+            "would_probe"
+        );
+        assert_eq!(decisions.cap, 94.5);
+
+        for second in HEALTHY_SECONDS + 1..HEALTHY_SECONDS + CUT_INTERVAL {
+            decisions.evaluate(second, &load, high(None));
+        }
+        assert_eq!(
+            decisions.evaluate(HEALTHY_SECONDS + CUT_INTERVAL, &load, high(None)),
+            "would_rollback"
+        );
+        assert_eq!(decisions.cap, 90.0);
+    }
+
+    #[test]
+    fn test_raft_io_batch_shadow_does_not_cut_under_binding_safety() {
+        let mut decisions = Decisions::default();
+        let mut load = mixed_load();
+        load.safety_rate = 100.0;
+        load.queued = true;
+        for second in 1..=INITIAL_GRANT_SECONDS {
+            decide(&mut decisions, second, &load, high(None));
+        }
+        let ready = INITIAL_GRANT_SECONDS + 1;
+        assert_eq!(
+            decide(&mut decisions, ready, &load, high(None)),
+            "safety_binding"
+        );
+        assert!(decisions.cap.is_infinite());
+        assert!(decisions.anchor.is_none());
+
+        load.safety_rate = 120.0;
+        assert_eq!(
+            decide(&mut decisions, ready + 1, &load, high(None)),
+            "would_cut"
+        );
+        assert_eq!(decisions.cap, 90.0);
+
+        load.safety_rate = 80.0;
+        load.grant = 75.0;
+        assert_eq!(
+            decide(&mut decisions, ready + 1 + CUT_INTERVAL, &load, high(None),),
+            "safety_binding"
+        );
+        assert_eq!(decisions.cap, 90.0);
+    }
+
+    #[test]
+    fn test_raft_io_batch_shadow_releases_after_sustained_nonbinding_health() {
+        let mut decisions = Decisions {
+            cap: 90.0,
+            ..Decisions::default()
+        };
+        let mut load = mixed_load();
+        load.safety_rate = 80.0;
+        load.queued = true;
+        assert_eq!(decisions.evaluate(1, &load, healthy()), "safety_binding");
+        load.queued = false;
+        for second in 2..=HEALTHY_SECONDS {
+            assert_eq!(decisions.evaluate(second, &load, healthy()), "healthy");
+        }
+        assert_eq!(
+            decisions.evaluate(HEALTHY_SECONDS + 1, &load, healthy()),
+            "would_release"
+        );
+        assert!(decisions.cap.is_infinite());
     }
 
     #[test]
     fn test_raft_io_batch_shadow_memory_protection_breaks_evidence() {
         let mut shadow = Shadow::new(Arc::default());
         let load = mixed_load();
+        shadow.decisions.cap = 90.0;
         shadow.decisions.evaluate(1, &load, high(None));
         shadow.decisions.evaluate(2, &load, high(None));
         let mut context = WindowContext::default();
@@ -565,7 +783,7 @@ mod tests {
             "memory_protection"
         );
         assert_eq!(shadow.decisions.bad, 0);
-        assert!(shadow.decisions.cap.is_infinite());
+        assert_eq!(shadow.cap(), 90.0);
         assert_eq!(
             shadow.decisions.evaluate(4, &load, high(None)),
             "high_evidence"
@@ -576,15 +794,30 @@ mod tests {
     fn test_raft_io_batch_shadow_deduplicates_stalled_batch() {
         let mut decisions = Decisions::default();
         let load = mixed_load();
-        for second in 1..=2 {
-            decisions.evaluate(second, &load, high(Some(19)));
+        for second in 1..=INITIAL_GRANT_SECONDS {
+            decide(&mut decisions, second, &load, healthy());
         }
-        assert_eq!(decisions.evaluate(3, &load, high(Some(19))), "would_cut");
+        let cut_at = INITIAL_GRANT_SECONDS + BAD_WINDOWS;
+        for second in INITIAL_GRANT_SECONDS + 1..cut_at {
+            decide(&mut decisions, second, &load, high(Some(19)));
+        }
         assert_eq!(
-            decisions.evaluate(9, &load, high(Some(19))),
+            decide(&mut decisions, cut_at, &load, high(Some(19))),
+            "would_cut"
+        );
+        assert_eq!(
+            decide(&mut decisions, cut_at + CUT_INTERVAL, &load, high(Some(19))),
             "same_stalled_batch"
         );
-        assert_eq!(decisions.evaluate(10, &load, high(Some(20))), "would_cut");
+        assert_eq!(
+            decide(
+                &mut decisions,
+                cut_at + CUT_INTERVAL + 1,
+                &load,
+                high(Some(20))
+            ),
+            "would_cut"
+        );
         assert_eq!(decisions.cap, 81.0);
     }
 }

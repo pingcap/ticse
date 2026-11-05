@@ -398,6 +398,16 @@ impl Feedback {
         self.healthy_since = None;
     }
 
+    /// Discards a learned cap and its recovery probe when control is disabled.
+    pub fn clear_rate(&mut self, now: Instant) {
+        self.reset(self.target, now);
+        self.rate = f64::INFINITY;
+        self.probe_before = None;
+        self.probe_started = None;
+        self.next_probe_after = now;
+        self.probe_failures = 0;
+    }
+
     /// Current probe duration, not the age of a request or a byte receipt.
     pub fn probe_age(&self, now: Instant) -> Duration {
         self.probe_started

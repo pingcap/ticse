@@ -491,9 +491,19 @@
 # quorum/apply/CDC, excluding the subsequent scheduler wake. Online: 1ms..1s.
 # tenant-aware-backend-ready-latency-target = "5ms"
 
+## Online backend-ready rate feedback. False keeps backend-ready observations
+## and removes its cap. Enabling Raft IO rate feedback also removes this cap.
+# tenant-aware-backend-ready-rate-control-enabled = true
+
 ## Online WAL entrance-rate feedback. False retains epoch observations and
 ## writer safety guards, but removes its cap and backend-recovery headroom gate.
 # tenant-aware-wal-rate-control-enabled = true
+
+## Online Raft IO rate feedback in tenant-aware enforce mode. It uses the
+## existing byte bucket and the Store's physical batch observations.
+## Requires raftstore.io-worker-batch-shadow at startup. Disabling this
+## setting removes the Raft IO cap and keeps batch observation active.
+# tenant-aware-raft-io-rate-control-enabled = false
 
 ## Startup-only metric detail, at most 128 unique IDs. All active keyspaces
 ## participate in classification, even when they are absent from this list.
@@ -612,8 +622,9 @@
 ## Restart to change the allowlist.
 # io-worker-metrics-keyspaces = []
 
-## Observe physical Raft IO batches and evaluate Store pressure in shadow.
-## Requires IO worker keyspace fairness. Restart to change this switch.
+## Observe physical Raft IO batches and evaluate Store pressure. Required for
+## tenant-aware Raft IO rate feedback. Requires IO worker keyspace fairness.
+## Restart to change this switch.
 # io-worker-batch-shadow = false
 
 ## Interval to compact unnecessary Raft log.

@@ -132,6 +132,10 @@ pub struct Snapshot {
     pub wal_low_headroom_time_cuts: u64,
     /// Whether WAL headroom alone closes the backend recovery gate.
     pub backend_recovery_wal_gate_blocked: bool,
+    pub backend_ready_rate_control_enabled: bool,
+    pub raft_io_rate_control_enabled: bool,
+    pub raft_io_rate_limit: f64,
+    pub raft_io_rate_binding: bool,
     pub backend_rate_limit: f64,
     pub backend_cuts: u64,
     pub backend_probes: u64,
@@ -329,6 +333,9 @@ pub struct Policy {
     wal_low_headroom_time_cuts: u64,
     backend_observation: Option<BackendObservation>,
     backend_feedback: BackendFeedback,
+    backend_ready_rate_control_enabled: bool,
+    raft_io_rate_control_enabled: bool,
+    raft_io_rate_limit: f64,
     last_limited_wait: Instant,
     emergency_active: bool,
     // Cached once per classification, keeping allowlisted diagnostics O(1).
@@ -405,6 +412,9 @@ impl Policy {
             wal_low_headroom_time_cuts: 0,
             backend_observation: None,
             backend_feedback: BackendFeedback::new(now),
+            backend_ready_rate_control_enabled: true,
+            raft_io_rate_control_enabled: false,
+            raft_io_rate_limit: f64::INFINITY,
             last_limited_wait: now,
             emergency_active: false,
             exit_average_share: 0.0,
@@ -639,6 +649,65 @@ impl Policy {
                 .is_none_or(|wal| wal.reuse_headroom() >= 3)
     }
 
+    /// Selects at most one latency feedback source and settles the old refill
+    /// rate before the next control tick. Request ownership stays on this
+    /// ledger.
+    pub fn update_latency_rate_control(
+        &mut self,
+        backend: Option<bool>,
+        raft_io: Option<bool>,
+        now: Instant,
+        pressure: Pressure,
+        allow_grant: bool,
+    ) -> bool {
+        let backend = backend.unwrap_or(self.backend_ready_rate_control_enabled);
+        let raft_io = raft_io.unwrap_or(self.raft_io_rate_control_enabled);
+        if backend == self.backend_ready_rate_control_enabled
+            && raft_io == self.raft_io_rate_control_enabled
+        {
+            return false;
+        }
+        self.refill_for_mode(now, pressure, allow_grant);
+        let backend_was_active = self.backend_rate_control_active();
+        self.backend_ready_rate_control_enabled = backend;
+        self.raft_io_rate_control_enabled = raft_io;
+        if backend_was_active != self.backend_rate_control_active() {
+            self.backend_feedback.clear_rate(now);
+            self.backend_observation = None;
+        }
+        if !raft_io {
+            self.set_raft_io_rate_limit(f64::INFINITY);
+        }
+        self.last_control = None;
+        true
+    }
+
+    pub fn backend_rate_control_active(&self) -> bool {
+        self.backend_ready_rate_control_enabled && !self.raft_io_rate_control_enabled
+    }
+
+    pub fn raft_io_rate_control_enabled(&self) -> bool {
+        self.raft_io_rate_control_enabled
+    }
+
+    /// Installs a newly sampled IO cap for the next grant decision.
+    pub fn set_raft_io_rate_limit(&mut self, rate: f64) {
+        if self.raft_io_rate_limit != rate {
+            self.raft_io_rate_limit = rate;
+            self.last_control = None;
+        }
+    }
+
+    fn effective_raft_io_rate_limit(&self) -> f64 {
+        // Emergency fallback applies to every tenant. Use its own safety
+        // budget during the hold so the IO cap cannot also throttle victims.
+        if self.raft_io_rate_control_enabled && !self.global_fallback {
+            self.raft_io_rate_limit
+        } else {
+            f64::INFINITY
+        }
+    }
+
     fn refill_for_mode(&mut self, now: Instant, pressure: Pressure, allow_grant: bool) {
         if allow_grant {
             self.refill_managed(now);
@@ -773,7 +842,8 @@ impl Policy {
         let (mut active, mut grant, mut demand, mut dominant, mut other_load) =
             (0, 0.0, 0.0, 0.0, 0.0);
         let mut dominant_load = 0.0;
-        for tenant in self.tenants.values() {
+        let mut dominant_granting = None;
+        for (&keyspace, tenant) in &self.tenants {
             let rates = tenant.rates(tick);
             let current =
                 rates.offered_short > 0.0 || rates.granted_short > 0.0 || !tenant.queue.is_empty();
@@ -782,22 +852,26 @@ impl Policy {
                 continue;
             }
             active += 1;
-            demand += rates.load();
+            demand += rates.offered();
             if rates.granted_long > dominant {
                 other_load += dominant_load;
                 dominant = rates.granted_long;
                 dominant_load = rates.load();
+                dominant_granting = (rates.granted_short > 0.0).then_some(keyspace);
             } else {
                 other_load += rates.load();
             }
         }
+        let competition = active >= 2 && dominant >= min_rate && dominant >= 0.8 * grant;
         RaftIoLoad {
             active,
             grant,
             demand,
-            competition: active >= 2 && dominant >= min_rate && dominant >= 0.8 * grant,
+            competition,
+            dominant_granting: dominant_granting.filter(|_| competition),
             bypass_budget: other_load,
-            effective_rate: self.total_rate,
+            safety_rate: self.memory_rate.min(self.wal_rate_limit),
+            queued: self.has_pending(),
             min_rate,
         }
     }
@@ -806,16 +880,19 @@ impl Policy {
         RaftIoSafety {
             memory: self.global_fallback
                 || self.emergency_active
-                || self.memory_rate.is_finite()
                 || pressure.process_pressure
                 || pressure.age > STALE_AFTER
-                || (pressure.soft != 0 && pressure.usage >= pressure.soft),
+                || (pressure.soft != 0 && pressure.usage >= pressure.soft)
+                || pressure.rate.is_finite(),
             wal: self
                 .wal_pressure
                 .is_some_and(|wal| wal.reuse_headroom() <= 1),
             wal_epoch: self.wal_pressure.map(|wal| wal.current_epoch_id),
             wal_cuts: self.wal_cuts,
-            learning_blocked: self.wal_rate_limit.is_finite()
+            // A retained memory recovery cap still rules out a fresh
+            // baseline, but cannot block IO recovery if it no longer binds.
+            learning_blocked: self.memory_rate.is_finite()
+                || self.wal_rate_limit.is_finite()
                 || self.backend_feedback.rate.is_finite(),
         }
     }
@@ -1154,7 +1231,9 @@ impl Policy {
             }
         }
         let other_rate = self.memory_rate.min(self.wal_rate_limit);
-        if let Some(sample) = self.backend_observation {
+        if self.backend_rate_control_active()
+            && let Some(sample) = self.backend_observation
+        {
             let conditions = BackendConditions {
                 actual_grant_rate: self.granted_rate(tick),
                 demand: (sample.pending != 0 || sample.success_age <= Duration::from_millis(500))
@@ -1174,7 +1253,9 @@ impl Policy {
             };
             self.backend_feedback.observe(now, sample, conditions);
         }
-        self.total_rate = other_rate.min(self.backend_feedback.rate);
+        self.total_rate = other_rate
+            .min(self.backend_feedback.rate)
+            .min(self.effective_raft_io_rate_limit());
 
         // Metadata is retained for outstanding receipts, queues and debt. This
         // avoids recreating a tenant with a zero virtual position after a pause.
@@ -1255,7 +1336,11 @@ impl Policy {
             self.trials.clear();
             return;
         }
-        self.reason = if self.backend_feedback.rate.is_finite()
+        self.reason = if self.effective_raft_io_rate_limit().is_finite()
+            && self.effective_raft_io_rate_limit() <= self.memory_rate.min(self.wal_rate_limit)
+        {
+            "raft_io"
+        } else if self.backend_feedback.rate.is_finite()
             && self.backend_feedback.rate <= self.memory_rate.min(self.wal_rate_limit)
         {
             "backend_ready"
@@ -1521,6 +1606,11 @@ impl Policy {
             wal_low_headroom_cuts: self.wal_low_headroom_cuts,
             wal_low_headroom_time_cuts: self.wal_low_headroom_time_cuts,
             backend_recovery_wal_gate_blocked: !self.backend_wal_recovery_allowed(),
+            backend_ready_rate_control_enabled: self.backend_ready_rate_control_enabled,
+            raft_io_rate_control_enabled: self.raft_io_rate_control_enabled,
+            raft_io_rate_limit: self.effective_raft_io_rate_limit(),
+            raft_io_rate_binding: self.reason == "raft_io"
+                && self.effective_raft_io_rate_limit().is_finite(),
             backend_rate_limit: self.backend_feedback.rate,
             backend_cuts: self.backend_feedback.cuts,
             backend_probes: self.backend_feedback.probes,
@@ -2955,6 +3045,64 @@ mod tests {
         let grant = p.tick(now, pressure(100.0), true).pop().unwrap();
         assert_eq!(grant.id, next_victim);
         assert!(!grant.limited);
+    }
+
+    #[test]
+    fn test_raft_io_cap_is_selective_and_online_disable_keeps_debt() {
+        let now = Instant::now();
+        let mut p = policy(now);
+        let healthy = Pressure {
+            usage: 800,
+            ..pressure(1000.0)
+        };
+        p.backend_feedback.rate = 80.0;
+        assert!(p.update_latency_rate_control(None, Some(true), now, healthy, true));
+        assert!(!p.backend_rate_control_active());
+        assert!(p.backend_feedback.rate.is_infinite());
+        p.set_raft_io_rate_limit(200.0);
+
+        record_load(&mut p, 1, 900, now);
+        record_load(&mut p, 2, 10, now);
+        let offender = p.enqueue(1, 500, now).unwrap();
+        let victim = p.enqueue(2, 1, now).unwrap();
+        let mut grants = p.tick(now, healthy, true);
+        assert_eq!(grants.len(), 2);
+        assert_eq!(grants[0].id, victim);
+        assert!(!grants[0].limited);
+        assert_eq!(grants[1].id, offender);
+        assert!(grants[1].limited);
+        assert_eq!(p.total_rate, 200.0);
+        assert_eq!(p.balance, -500.0);
+
+        let queued = p.enqueue(1, 500, now).unwrap();
+        assert!(p.update_latency_rate_control(None, Some(false), now, healthy, true));
+        assert!(p.backend_rate_control_active());
+        assert!(p.tick(now, healthy, true).is_empty());
+        assert_eq!(p.total_rate, 1000.0);
+        assert_eq!(p.balance, -500.0);
+        assert_eq!(p.inflight_requests, 2);
+        p.refund(grants.pop().unwrap(), now);
+        p.complete(grants.pop().unwrap(), now);
+        let grant = p.tick(now, healthy, true).pop().unwrap();
+        assert_eq!(grant.id, queued);
+        p.refund(grant, now);
+        assert!(p.drained());
+    }
+
+    #[test]
+    fn test_raft_io_cap_does_not_tighten_global_memory_fallback() {
+        let now = Instant::now();
+        let mut p = policy(now);
+        let hard = Pressure {
+            usage: 2000,
+            ..pressure(300.0)
+        };
+        p.update_latency_rate_control(None, Some(true), now, hard, true);
+        p.set_raft_io_rate_limit(200.0);
+        p.tick(now, hard, true);
+        assert!(p.global_fallback);
+        assert_eq!(p.total_rate, 300.0);
+        assert!(!p.snapshot().raft_io_rate_binding);
     }
 
     #[test]

@@ -3,9 +3,9 @@
 This prototype changes who waits for the Store memory limiter. Under selective
 pressure it throttles high-load keyspaces first, leaving lower-load keyspaces
 outside that byte bucket. It combines the existing Store memory pressure curve
-with sustained memtable-growth feedback, WAL-compaction feedback and a small-write
-backend-ready latency cap;
-it does not implement the separate admission-control cost model.
+with sustained memtable-growth feedback, WAL-compaction feedback and either
+small-write backend-ready latency or local Raft IO batch feedback. It uses
+prepared write bytes for charging.
 The [Chinese design](https://pingcap.feishu.cn/wiki/UYgowKQwGiQ87Ok7Q63cWeE8nOe)
 describes the motivation and acceptance criteria. Performance claims require a
 same-version workload comparison, with scheduler and Raft IO fairness enabled.
@@ -17,15 +17,19 @@ same-version workload comparison, with scheduler and Raft IO fairness enabled.
 tenant-aware-mode = "legacy"
 tenant-aware-burst-window = "20ms"
 tenant-aware-backend-ready-latency-target = "5ms"
+tenant-aware-backend-ready-rate-control-enabled = true
+tenant-aware-raft-io-rate-control-enabled = false
 tenant-aware-wal-rate-control-enabled = true
 tenant-aware-metrics-keyspaces = []
 ```
 
 `legacy` remains the default. `observe` computes classifications but still uses
 the legacy bucket. `enforce` uses tenant selection and the managed byte bucket.
-The mode, burst window, backend-ready latency target and WAL rate feedback
-switch are online configurable. Observe and enforce require enabled flow
-control and a positive Store soft memory limit. The burst window accepts 1 ms
+The mode, burst window, backend-ready latency target and all three rate feedback
+switches are online configurable. Observe, enforce and Raft IO rate feedback
+require enabled flow control and a positive Store soft memory limit. Raft IO rate
+feedback also requires startup settings `raftstore.io-worker-batch-shadow = true`
+and `raftstore.io-worker-keyspace-fairness = true`. The burst window accepts 1 ms
 through 1 s; it bounds accumulated positive credit, not legal command size.
 The metrics allowlist accepts at most 128 distinct keyspaces. Classification
 includes all tracked keyspaces, regardless of that allowlist.
@@ -33,8 +37,9 @@ includes all tracked keyspaces, regardless of that allowlist.
 An online burst change settles elapsed credit using the old window and current
 accounting owner, then caps positive credit at the new capacity. Increasing the
 window does not fill the bucket immediately; decreasing it never erases debt.
-Mode, burst, latency target and WAL feedback in one update are validated before any mutation
-and applied under one controller lock. The target accepts 1 ms through 1 s.
+Mode, burst, latency target and feedback switches in one update are validated
+before any mutation and applied under one controller lock. The target accepts
+1 ms through 1 s.
 Pending FIFO,
 issued receipts, refunds, feedback clocks and the ledger handoff remain intact.
 The background worker recomputes its token deadline; the setter itself grants no
@@ -106,7 +111,7 @@ attribution is explicitly a proxy; those two measurements must not be confused.
 
 With fresh observations, the memory-derived budget is the lower of the legacy
 curve and an internal growth cap. The managed rate `B` is the lower of that
-memory budget, the independent WAL cap, and the backend-ready cap described
+memory budget, the independent WAL cap, and the selected latency cap described
 below. Recovery in one domain cannot erase the other domains' finite caps.
 Sustained growth above the soft memory limit, with shrinking headroom, lowers this
 cap using recent local grants as its starting point. Each sufficiently spaced new
@@ -230,6 +235,12 @@ No WAL guard, RegionLimiter, persistent format or admission cost model changes.
 
 ## Backend-ready latency feedback
 
+`tenant-aware-backend-ready-rate-control-enabled = false` leaves this feedback
+in observation only. Enabling Raft IO rate feedback also makes backend-ready
+feedback observation only, regardless of the backend switch. When effective
+backend-ready control changes, its learned cap and recovery evidence are cleared.
+The latency observations remain available with either control switch setting.
+
 The scheduler starts a probe after flow-control permission immediately before
 `async_write`. It finishes at the existing final `on_applied` callback entrance,
 before lock cleanup and the future's notify/wake. The elapsed time includes
@@ -298,6 +309,31 @@ expires. It is then replaced by a windowed unknown outcome. Retired start bucket
 publish only the fixed ring-span-minus-one-bucket age lower bound; finishing an
 older retired probe cannot overstate the remaining probes' ages.
 
+## Raft IO batch feedback
+
+The batch observer times a physical Raft write batch from first task selection
+to successful local persistence. It also measures the age of an unfinished batch
+so that sustained stalls can be detected while completion samples are missing.
+The Store learns a latency baseline from valid quiet windows and holds that
+baseline during pressure. Cold, idle or invalid observations cannot establish
+recovery. The batch observer collects measurements in every mode. In enforce
+mode the controller also evaluates the candidate cap, which affects the managed
+byte bucket only when the Raft IO rate switch is enabled. Global memory fallback
+takes precedence.
+
+Three bad windows provide pressure evidence. The first rate cut also requires
+five seconds of evidence from consecutive recent grant observations for the
+same dominant local tenant under competition. This ties the cap to traffic the
+Store can control. The resulting rate uses the existing tenant selection and
+limited bucket. Changing the Raft IO rate switch resets its control history,
+while the learned baseline and request accounting remain intact.
+
+After ten healthy seconds, the controller can remove the cap if the queue is
+empty and either the memory/WAL budget is already as low or offered demand is
+below 90% of the Raft IO cap. Otherwise it probes a 5% increase when the Raft IO
+cap is binding. Three new bad windows roll back the probe, with cuts spaced by
+at least five seconds and another probe held back for 20 seconds.
+
 ## Bounds, observability and limitations
 
 Policy metadata is capped at 4096 keyspaces. Pending request counts and bytes are
@@ -321,6 +357,10 @@ length, reuse headroom, the byte cap and its cut/recovery counts.
 infinite while disabled. `backend_recovery_wal_gate_blocked` reports only the
 WAL headroom recovery condition, not whether every other recovery condition is
 healthy. `wal_rate_control_updated` counts actual switch changes.
+`raft_io_rate_control_enabled` and `backend_ready_rate_control_enabled` report
+the configured switches. `raft_io_rate_limit_bytes` and `raft_io_rate_binding`
+show the applied Raft IO cap and whether it limits `B`. `backend_control_active`
+shows whether backend-ready control is effective.
 `wal_probe_recoveries` counts steps without new compaction progress, excluding
 compaction-credit steps and idle cap removal. `wal_steady_rotations` counts
 headroom-two epoch-advance observations retaining a finite cap because compaction
@@ -357,8 +397,9 @@ use the new `granted` byte counter for enforce-mode grant rates.
 The controller only covers local foreground writes through this control point.
 It cannot directly throttle replicated follower traffic, background work or writes
 already admitted downstream. RegionLimiter may still delay victims independently.
-WAL feedback covers local reuse/compaction pressure, while callback-ready
-feedback indirectly observes the required quorum. Neither identifies a slow
-follower or directly controls replicated traffic on that follower. Backend
-fairness cannot preempt an already formed persist batch, and this limiter cannot
-guarantee victim bandwidth or latency when all tenants must limit.
+WAL feedback covers local reuse/compaction pressure, Raft IO feedback covers
+local physical writes, and callback-ready feedback indirectly observes the
+required quorum. Each Store can use its local Raft IO signal to limit its own
+foreground writers. Backend fairness cannot preempt an already formed persist
+batch, and this limiter cannot guarantee victim bandwidth or latency when all
+tenants must limit.

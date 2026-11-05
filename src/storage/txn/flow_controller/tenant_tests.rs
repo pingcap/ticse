@@ -61,7 +61,7 @@ async fn test_burst_update_notifies_work_without_granting_or_waking_handoff() {
     assert!(poll!(work.as_mut()).is_pending());
     assert!(poll!(changed.as_mut()).is_pending());
     controller
-        .update_config(None, Some(Duration::from_millis(5)), None, None)
+        .update_config(None, Some(Duration::from_millis(5)), None, None, None, None)
         .unwrap();
     assert!(poll!(work.as_mut()).is_ready());
     assert!(poll!(changed.as_mut()).is_pending());
@@ -72,11 +72,18 @@ async fn test_burst_update_notifies_work_without_granting_or_waking_handoff() {
     futures::pin_mut!(work);
     assert!(poll!(work.as_mut()).is_pending());
     controller
-        .update_config(None, Some(Duration::from_millis(5)), None, None)
+        .update_config(None, Some(Duration::from_millis(5)), None, None, None, None)
         .unwrap();
     assert!(poll!(work.as_mut()).is_pending());
     controller
-        .update_config(Some("invalid"), Some(Duration::from_millis(20)), None, None)
+        .update_config(
+            Some("invalid"),
+            Some(Duration::from_millis(20)),
+            None,
+            None,
+            None,
+            None,
+        )
         .unwrap_err();
     assert!(poll!(work.as_mut()).is_pending());
     assert_eq!(controller.mode(), "legacy");
@@ -92,13 +99,20 @@ fn test_burst_and_mode_batch_validation_prevents_partial_updates() {
         Duration::from_millis(1001),
     ] {
         controller
-            .update_config(Some("enforce"), Some(burst), None, None)
+            .update_config(Some("enforce"), Some(burst), None, None, None, None)
             .unwrap_err();
         assert_eq!(controller.mode(), "legacy");
         assert_eq!(controller.burst_window(), Duration::from_millis(20));
     }
     controller
-        .update_config(Some("enforce"), Some(Duration::from_millis(5)), None, None)
+        .update_config(
+            Some("enforce"),
+            Some(Duration::from_millis(5)),
+            None,
+            None,
+            None,
+            None,
+        )
         .unwrap();
     let state = controller.state.lock();
     assert_eq!(state.desired, Mode::Enforce);
@@ -122,6 +136,8 @@ fn test_backend_target_batch_validation_keeps_mode_burst_and_receipts_atomic() {
                 Some(Duration::from_millis(1)),
                 Some(target),
                 Some(false),
+                None,
+                None,
             )
             .unwrap_err();
         assert_eq!(controller.mode(), "legacy");
@@ -137,6 +153,8 @@ fn test_backend_target_batch_validation_keeps_mode_burst_and_receipts_atomic() {
             Some(Duration::from_millis(1)),
             Some(Duration::from_millis(10)),
             Some(false),
+            None,
+            None,
         )
         .unwrap_err();
     assert_eq!(
@@ -149,6 +167,8 @@ fn test_backend_target_batch_validation_keeps_mode_burst_and_receipts_atomic() {
             Some(Duration::ZERO),
             Some(Duration::from_millis(10)),
             Some(false),
+            None,
+            None,
         )
         .unwrap_err();
     assert_eq!(
@@ -175,6 +195,8 @@ async fn test_backend_target_and_mode_updates_do_not_move_byte_owners() {
             Some(Duration::from_millis(5)),
             Some(Duration::from_millis(10)),
             Some(false),
+            None,
+            None,
         )
         .unwrap();
     assert!(!controller.wal_rate_control_enabled());
@@ -203,6 +225,8 @@ async fn test_backend_target_and_mode_updates_do_not_move_byte_owners() {
             Some(Duration::from_millis(1)),
             Some(Duration::from_millis(2)),
             Some(true),
+            None,
+            None,
         )
         .unwrap();
     assert!(controller.wal_rate_control_enabled());
@@ -254,7 +278,7 @@ fn test_burst_update_preserves_selected_receipt_and_cancel_refunds_once() {
         id
     };
     controller
-        .update_config(None, Some(Duration::from_millis(5)), None, None)
+        .update_config(None, Some(Duration::from_millis(5)), None, None, None, None)
         .unwrap();
     {
         let state = controller.state.lock();
@@ -285,7 +309,7 @@ async fn test_wal_toggle_notifies_once_without_waking_handoff_or_recharging_lega
         assert!(poll!(work.as_mut()).is_pending());
         assert!(poll!(changed.as_mut()).is_pending());
         controller
-            .update_config(None, None, None, Some(enabled))
+            .update_config(None, None, None, Some(enabled), None, None)
             .unwrap();
         assert!(poll!(work.as_mut()).is_ready());
         assert!(poll!(changed.as_mut()).is_pending());
@@ -297,7 +321,7 @@ async fn test_wal_toggle_notifies_once_without_waking_handoff_or_recharging_lega
         futures::pin_mut!(work);
         assert!(poll!(work.as_mut()).is_pending());
         controller
-            .update_config(None, None, None, Some(enabled))
+            .update_config(None, None, None, Some(enabled), None, None)
             .unwrap();
         assert!(poll!(work.as_mut()).is_pending());
     }
@@ -327,7 +351,7 @@ fn test_wal_toggle_keeps_selected_receipt_and_live_backend_probe() {
     };
     for enabled in [false, true, false] {
         controller
-            .update_config(None, None, None, Some(enabled))
+            .update_config(None, None, None, Some(enabled), None, None)
             .unwrap();
         let state = controller.state.lock();
         assert_eq!(state.waiting[&id].grant.as_ref().unwrap().bytes, 64);
@@ -601,7 +625,14 @@ async fn test_enforce_to_legacy_repay_large_request_debt_before_handoff() {
     large.mark_submitted();
     large.finish(true);
     controller
-        .update_config(Some("legacy"), Some(Duration::from_millis(5)), None, None)
+        .update_config(
+            Some("legacy"),
+            Some(Duration::from_millis(5)),
+            None,
+            None,
+            None,
+            None,
+        )
         .unwrap();
     let mut next = Box::pin(controller.acquire(2, 1, Instant::now(), deadline()));
     assert!(poll!(next.as_mut()).is_pending());
@@ -640,12 +671,26 @@ async fn test_mode_flip_charges_each_request_once() {
         .await
         .unwrap();
     controller
-        .update_config(Some("enforce"), Some(Duration::from_millis(5)), None, None)
+        .update_config(
+            Some("enforce"),
+            Some(Duration::from_millis(5)),
+            None,
+            None,
+            None,
+            None,
+        )
         .unwrap();
     let mut waiting = Box::pin(controller.acquire(2, 32, Instant::now(), deadline()));
     assert!(poll!(waiting.as_mut()).is_pending());
     controller
-        .update_config(Some("observe"), Some(Duration::from_millis(20)), None, None)
+        .update_config(
+            Some("observe"),
+            Some(Duration::from_millis(20)),
+            None,
+            None,
+            None,
+            None,
+        )
         .unwrap();
     let mut second = waiting.await.unwrap();
     assert_eq!(controller.store.total_bytes_consumed(0), 96);
@@ -660,7 +705,7 @@ async fn test_mode_flip_charges_each_request_once() {
         .await
         .unwrap();
     controller
-        .update_config(None, Some(Duration::from_millis(5)), None, None)
+        .update_config(None, Some(Duration::from_millis(5)), None, None, None, None)
         .unwrap();
     assert_eq!(controller.store.total_bytes_consumed(0), 96);
     assert_eq!(controller.state.lock().policy.snapshot().inflight_bytes, 16);
@@ -763,12 +808,26 @@ async fn test_unknown_submitted_result_retains_charge_and_blocks_handoff() {
             .await
             .unwrap();
         controller
-            .update_config(None, Some(Duration::from_millis(5)), None, Some(false))
+            .update_config(
+                None,
+                Some(Duration::from_millis(5)),
+                None,
+                Some(false),
+                None,
+                None,
+            )
             .unwrap();
         permit.mark_submitted();
         drop(permit);
         controller
-            .update_config(None, Some(Duration::from_millis(20)), None, Some(true))
+            .update_config(
+                None,
+                Some(Duration::from_millis(20)),
+                None,
+                Some(true),
+                None,
+                None,
+            )
             .unwrap();
         controller
             .set_mode(if mode == "legacy" {

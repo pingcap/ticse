@@ -462,6 +462,10 @@ Why this design exists:
   Only small foreground writes train this bound; dropped or untracked pending
   probes cannot establish healthy recovery. Keep callback observation locks
   independent of the policy and memory-source freshness independent of timers.
+- Raft IO rate control uses the Store's physical batch observer and leaves
+  callback latency in observation only. It limits local foreground writers
+  through the same byte ledger and defers to global memory fallback. A
+  nonbinding memory recovery cap must allow Raft IO recovery to proceed.
   See [the byte-accounting and fallback contract](doc/features/tenant-aware-store-limiter.md).
 
 ## 8. Read path and coprocessor execution
