@@ -185,12 +185,46 @@ fn test_dispatch_change_kvengine() {
     cfg_controller
         .update(change(
             "kvengine.remote-coprocessor-min-process-duration",
-            "200ms",
+            "250ms",
         ))
         .unwrap();
     assert_eq!(
         track.value().remote_coprocessor_min_process_duration.0,
-        Duration::from_millis(200)
+        Duration::from_millis(250)
+    );
+
+    cfg_controller
+        .update(change(
+            "kvengine.remote-coprocessor-load-aware-idle-threshold",
+            "0.2",
+        ))
+        .unwrap();
+    assert_eq!(
+        track.value().remote_coprocessor_load_aware_idle_threshold,
+        0.2
+    );
+
+    cfg_controller
+        .update(change(
+            "kvengine.remote-coprocessor-load-aware-busy-threshold",
+            "0.6",
+        ))
+        .unwrap();
+    assert_eq!(
+        track.value().remote_coprocessor_load_aware_busy_threshold,
+        0.6
+    );
+
+    // An idle threshold at or above the busy threshold is rejected.
+    cfg_controller
+        .update(change(
+            "kvengine.remote-coprocessor-load-aware-idle-threshold",
+            "0.7",
+        ))
+        .unwrap_err();
+    assert_eq!(
+        track.value().remote_coprocessor_load_aware_idle_threshold,
+        0.2
     );
 
     cfg_controller
