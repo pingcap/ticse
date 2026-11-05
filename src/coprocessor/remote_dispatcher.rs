@@ -426,6 +426,10 @@ impl RemoteContext {
         lazy_pattern_reason: Option<RemoteDecisionReason>,
     ) -> Option<RemoteDecisionReason> {
         let kv_cfg = self.kvengine_config.value();
+        let configured_min_blocks_size = kv_cfg.remote_coprocessor_min_blocks_size;
+        if blocks_size < calc_min_blocks_size(start_ts, configured_min_blocks_size) {
+            return None;
+        }
         // Remote pays an object-store read per range, so a request that reads
         // only a few blocks per range runs slower there whatever the CPU load.
         if blocks_size / num_ranges.max(1) < kv_cfg.remote_coprocessor_min_blocks_size_per_range {
@@ -434,10 +438,6 @@ impl RemoteContext {
                 false,
                 self.cpu_ratio(),
             );
-            return None;
-        }
-        let configured_min_blocks_size = kv_cfg.remote_coprocessor_min_blocks_size;
-        if blocks_size < calc_min_blocks_size(start_ts, configured_min_blocks_size) {
             return None;
         }
         let reason = match load_state {
@@ -2315,6 +2315,20 @@ mod tests {
         );
         let busy = Some(RemoteLoadState::RemoteAllowed);
         let young_ts = TimeStamp::max();
+
+        // A request below the blocks-size minimum stays local without a reason.
+        let token = ::tracker::GLOBAL_TRACKERS
+            .insert(::tracker::Tracker::new(::tracker::RequestInfo::default()));
+        ::tracker::set_tls_tracker_token(token);
+        assert_eq!(
+            remote_ctx.remote_offload_reason(busy, 50, 100, young_ts, None),
+            None
+        );
+        let mut reason = "unset";
+        ::tracker::with_tls_tracker(|tracker| reason = tracker.req_info.remote_decision_reason);
+        ::tracker::clear_tls_tracker_token();
+        ::tracker::GLOBAL_TRACKERS.remove(token);
+        assert_eq!(reason, "");
 
         // 1000 blocks over 100 ranges is 10 per range: a random-read request.
         assert_eq!(
